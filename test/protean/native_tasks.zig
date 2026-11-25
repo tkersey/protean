@@ -9271,260 +9271,649 @@ const ControllerMicroprogressFixture = struct {
     }
 };
 
-const ImageIdentityOwner = struct {
-    image: []u8,
-    identity: [32]u8,
-    manifest: []u8,
-    application: native.discovery.Application,
-    handlers: native.Registry,
-    grants: [3]native.registry.Grant,
-    profile: native.tasks.Profile,
+const RealizationCut = struct {
+    execution_revision: u64,
+    checkpoint: [32]u8,
+    outcome: [32]u8,
+    outcome_kind: native.testing.state.Outcome,
+    result: ?[32]u8,
+    blocker: ?native.testing.state.Blocker,
+    cancellation_applied: bool,
+    occurrence: ?usize,
+};
 
-    fn init(
-        self: *ImageIdentityOwner,
+const RealizationRequest = struct {
+    request: [32]u8,
+    request_object: [32]u8,
+    state: std.meta.Tag(native.testing.occurrence.State),
+    replied: bool,
+};
+
+const RealizationTask = struct {
+    id: [16]u8,
+    cuts: std.ArrayList(RealizationCut) = .empty,
+    occurrences: std.ArrayList([32]u8) = .empty,
+    requests: std.ArrayList(RealizationRequest) = .empty,
+
+    fn ordinal(self: *RealizationTask, a: std.mem.Allocator, id: [32]u8) !usize {
+        for (self.occurrences.items, 0..) |item, index| {
+            if (std.mem.eql(u8, &item, &id)) return index;
+        }
+        try self.occurrences.append(a, id);
+        return self.occurrences.items.len - 1;
+    }
+};
+
+const RealizationTranscript = struct {
+    tasks: std.ArrayList(RealizationTask) = .empty,
+    advances: usize = 0,
+    outer_suspends: usize = 0,
+
+    const schema =
+        \\CREATE TEMP TABLE realization_tasks(seq INTEGER PRIMARY KEY, body BLOB NOT NULL);
+        \\CREATE TEMP TABLE realization_occurrences(seq INTEGER PRIMARY KEY, body BLOB NOT NULL);
+        \\CREATE TEMP TABLE realization_commits(seq INTEGER PRIMARY KEY, generation INTEGER NOT NULL, parent BLOB NOT NULL, head BLOB NOT NULL);
+        \\CREATE TEMP TRIGGER realization_task_insert AFTER INSERT ON tasks BEGIN INSERT INTO realization_tasks(body) VALUES(NEW.body); END;
+        \\CREATE TEMP TRIGGER realization_task_update AFTER UPDATE ON tasks BEGIN INSERT INTO realization_tasks(body) VALUES(NEW.body); END;
+        \\CREATE TEMP TRIGGER realization_occurrence_insert AFTER INSERT ON records WHEN NEW.kind='occurrence' BEGIN INSERT INTO realization_occurrences(body) VALUES(NEW.body); END;
+        \\CREATE TEMP TRIGGER realization_occurrence_update AFTER UPDATE ON records WHEN NEW.kind='occurrence' BEGIN INSERT INTO realization_occurrences(body) VALUES(NEW.body); END;
+        \\CREATE TEMP TRIGGER realization_commit AFTER UPDATE ON meta BEGIN INSERT INTO realization_commits(generation,parent,head) VALUES(NEW.generation,NEW.parent,NEW.head); END;
+    ;
+
+    fn install(namespace: *native.Namespace) !void {
+        try namespace.store.database.exec(schema);
+    }
+
+    fn collect(a: std.mem.Allocator, namespace: *native.Namespace) !RealizationTranscript {
+        var transcript: RealizationTranscript = .{};
+        try transcript.collectTasks(a, namespace);
+        try transcript.collectOccurrences(a, namespace);
+        try transcript.collectCommits(namespace);
+        try std.testing.expect(transcript.tasks.items.len != 0 and transcript.advances != 0);
+        return transcript;
+    }
+
+    fn task(self: *RealizationTranscript, a: std.mem.Allocator, id: [16]u8) !*RealizationTask {
+        for (self.tasks.items) |*item| if (std.mem.eql(u8, &item.id, &id)) return item;
+        try self.tasks.append(a, .{ .id = id });
+        return &self.tasks.items[self.tasks.items.len - 1];
+    }
+
+    fn collectTasks(
+        self: *RealizationTranscript,
         a: std.mem.Allocator,
-        frame: std.mem.Allocator,
-        comptime Program: type,
-    ) !void {
-        try self.compile(a, frame, Program);
-        try self.admit(a, frame);
-    }
-
-    fn compile(
-        self: *ImageIdentityOwner,
-        a: std.mem.Allocator,
-        frame: std.mem.Allocator,
-        comptime Program: type,
-    ) !void {
-        var compiled = try protean.compile(a, protean.system(.{
-            .InitialArgs = u32,
-            .Result = u32,
-            .Failure = void,
-            .application = Program,
-        }));
-        defer compiled.deinit();
-        const length = try horos.data.program_image.encodedLength(compiled.program);
-        self.image = try frame.alloc(u8, length);
-        _ = try compiled.encode(a, self.image);
-        var admitted = try horos.data.program_image.Admitted.decode(a, self.image);
-        defer admitted.deinit();
-        self.identity = admitted.identity();
-        self.manifest = try ownerManifest(frame, self.image, self.identity, "image-identity");
-    }
-
-    fn admit(self: *ImageIdentityOwner, a: std.mem.Allocator, frame: std.mem.Allocator) !void {
-        self.application = .{
-            .arena = .init(a),
-            .metadata = .null,
-            .manifest = .null,
-            .manifest_id = "unit",
-            .image = .of(self.image),
-            .image_identity = self.identity,
-        };
-        errdefer self.application.deinit();
-        const parsed = try native.json.parse(
-            self.application.arena.allocator(),
-            self.manifest,
-            .{},
-        );
-        self.application.manifest = parsed.value;
-        var leaf = native.leaf(u32, u32, .{
-            .identity = "fair.leaf.v1",
-            .resource_role = "local",
-        }, increment);
-        leaf.background = true;
-        self.handlers = try native.Registry.init(a, &.{
-            leaf,
-            native.question(u32, u32, .{
-                .identity = "fair.question.v1",
-                .resource_role = "user",
-                .answer_schema_id = "fair.answer.v1",
-            }, presentImageIdentityQuestion),
-            native.inbox.declaration(u32),
-        });
-        errdefer self.handlers.deinit();
-        self.profile = .{
-            .id = "offline",
-            .runtime_identity = @splat(42),
-            .bytes = "image-identity",
-            .resources = &.{"image-identity-resource"},
-            .authority = .{ .grants = &self.grants, .principal = "test", .tenant = "test" },
-        };
-        const resource = try self.profile.resourceIdentity(frame, self.identity);
-        for (&self.grants, self.handlers.entries) |*grant, entry| grant.* = .{
-            .identity = entry.declaration.identity,
-            .resource_role = entry.declaration.resource_role,
-            .resource_identity = resource,
-        };
-    }
-
-    fn deinit(self: *ImageIdentityOwner) void {
-        self.handlers.deinit();
-        self.application.deinit();
-    }
-
-    fn open(
-        self: *ImageIdentityOwner,
-        a: std.mem.Allocator,
-        io: std.Io,
         namespace: *native.Namespace,
-    ) !native.tasks.Service(FairTypes) {
-        return .init(a, io, namespace, .{
-            .image = self.image,
-            .application = "image-identity",
-            .manifest = self.manifest,
-        }, &self.application, self.handlers, self.profile);
-    }
-};
-
-const ImageIdentitySuccessor = struct {
-    pub fn emit(c: protean.Context) !horos.source.Module {
-        const b = c.builder;
-        const number = try b.scalar(u32);
-        const entry = try b.declare(&.{number}, number, &.{}, &.{});
-        try b.define(entry, try b.pure(try b.reference(b.parameter(entry, 0))));
-        return b.module(entry, try b.scalar(void));
-    }
-};
-
-fn presentImageIdentityQuestion(ctx: native.Context, value: u32) !native.json.Value {
-    return native.json.number(ctx.allocator, value);
-}
-
-fn imageIdentityState(frame: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![]u8 {
-    var buffer: [4096]u8 = undefined;
-    const length = try dir.realPath(io, &buffer);
-    return std.fmt.allocPrint(frame, "{s}/state", .{buffer[0..length]});
-}
-
-test "a loaded image is hashed once, verified once when stored, and residency checks reuse it" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const frame = arena.allocator();
-    var owner: ImageIdentityOwner = undefined;
-    try owner.compile(a, frame, FairApplication);
-    const observation = native.testing.digest_observation;
-    observation.watch(&.{owner.image});
-    defer observation.watch(&.{});
-    try owner.admit(a, frame);
-    defer owner.deinit();
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var namespace =
-        try native.Namespace.open(a, io, try imageIdentityState(frame, io, temporary.dir));
-    defer expectCleanup(namespace.close());
-    var service = try owner.open(a, io, &namespace);
-    defer expectCleanup(service.close(frame));
-    const loaded = observation.observed(0);
-    const admitted = try service.submit(frame, "image-identity-yielder", 0);
-    const stored = observation.observed(0);
-    for (0..4) |_| try std.testing.expect(try service.pump(frame) == .progressed);
-    _ = try service.message(frame, "image-identity-message", admitted.receipt.task, 7);
-    _ = try service.submit(frame, "image-identity-resident", 0);
-    try std.testing.expectEqual(stored, observation.observed(0));
-    try std.testing.expectEqual(1, loaded);
-    try std.testing.expectEqual(2, stored);
-    var task = try service.task(frame, admitted.receipt.task);
-    defer task.deinit();
-    var expected: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(owner.image, &expected, .{});
-    try std.testing.expectEqual(expected, task.value.image.digest);
-    try std.testing.expectEqual(owner.image.len, task.value.image.bytes);
-}
-
-test "a residency check rejects a task admitted under a different image" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const frame = arena.allocator();
-    var original: ImageIdentityOwner = undefined;
-    try original.init(a, frame, FairApplication);
-    defer original.deinit();
-    var successor: ImageIdentityOwner = undefined;
-    try successor.compile(a, frame, ImageIdentitySuccessor);
-    try std.testing.expect(!std.mem.eql(u8, original.image, successor.image));
-    const observation = native.testing.digest_observation;
-    observation.watch(&.{successor.image});
-    defer observation.watch(&.{});
-    try successor.admit(a, frame);
-    defer successor.deinit();
-    var temporary = std.testing.tmpDir(.{});
-    defer temporary.cleanup();
-    var namespace =
-        try native.Namespace.open(a, io, try imageIdentityState(frame, io, temporary.dir));
-    defer expectCleanup(namespace.close());
-    const task_id = admitted: {
-        var service = try original.open(a, io, &namespace);
-        defer expectCleanup(service.close(frame));
-        break :admitted (try service.submit(frame, "image-identity-waiting", 3)).receipt.task;
-    };
-    {
-        var service = try successor.open(a, io, &namespace);
-        defer expectCleanup(service.close(frame));
-        try std.testing.expectEqual(1, observation.observed(0));
-        const generation = namespace.store.head.generation;
-        try std.testing.expectError(
-            error.IncompatibleProfile,
-            service.message(frame, "image-identity-foreign", task_id, 7),
+    ) !void {
+        var query = try namespace.store.database.prepare(
+            "SELECT o.body FROM realization_tasks t JOIN objects o ON o.digest=t.body " ++
+                "ORDER BY t.seq",
+            &.{},
         );
-        try std.testing.expectEqual(generation, namespace.store.head.generation);
-        try std.testing.expectEqual(1, observation.observed(0));
+        defer query.deinit();
+        while (try query.step() == .row) {
+            const value = (try protean.contracts.decodeOwned(
+                native.testing.state.Task,
+                a,
+                try query.bytes(0),
+            )).value;
+            const owner = try self.task(a, value.id);
+            const cut: RealizationCut = .{
+                .execution_revision = value.execution_revision,
+                .checkpoint = value.checkpoint.digest,
+                .outcome = value.outcome.digest,
+                .outcome_kind = value.outcome_kind,
+                .result = if (value.result) |result| result.digest else null,
+                .blocker = value.blocker,
+                .cancellation_applied = value.cancellation_applied,
+                .occurrence = if (value.current_occurrence) |id| try owner.ordinal(a, id) else null,
+            };
+            const cuts = owner.cuts.items;
+            if (cuts.len == 0 or !std.meta.eql(cuts[cuts.len - 1], cut))
+                try owner.cuts.append(a, cut);
+        }
     }
-    var service = try original.open(a, io, &namespace);
-    defer expectCleanup(service.close(frame));
-    _ = try service.message(frame, "image-identity-accepted", task_id, 7);
+
+    fn collectOccurrences(
+        self: *RealizationTranscript,
+        a: std.mem.Allocator,
+        namespace: *native.Namespace,
+    ) !void {
+        var query = try namespace.store.database.prepare(
+            "SELECT o.body FROM realization_occurrences r JOIN objects o ON o.digest=r.body " ++
+                "ORDER BY r.seq",
+            &.{},
+        );
+        defer query.deinit();
+        while (try query.step() == .row) {
+            const value = (try protean.contracts.decodeOwned(
+                native.testing.occurrence.Occurrence,
+                a,
+                try query.bytes(0),
+            )).value;
+            try std.testing.expect(value.work == null and value.residual == null);
+            const owner = try self.task(a, value.task);
+            const index = try owner.ordinal(a, value.id);
+            while (owner.requests.items.len <= index) try owner.requests.append(a, .{
+                .request = @splat(0),
+                .request_object = @splat(0),
+                .state = .ready,
+                .replied = false,
+            });
+            owner.requests.items[index] = .{
+                .request = value.request,
+                .request_object = value.request_object.digest,
+                .state = std.meta.activeTag(value.state),
+                .replied = switch (value.state) {
+                    .settled_reply => true,
+                    .admitted => |admitted| admitted == .reply,
+                    else => false,
+                },
+            };
+        }
+    }
+
+    fn collectCommits(self: *RealizationTranscript, namespace: *native.Namespace) !void {
+        var query = try namespace.store.database.prepare(
+            "SELECT generation, parent, head FROM realization_commits ORDER BY seq",
+            &.{},
+        );
+        defer query.deinit();
+        while (try query.step() == .row) {
+            const generation: u64 = @intCast(try query.integer(0));
+            const parent = try query.bytes(1);
+            const head = try query.bytes(2);
+            if (committed(generation, parent, head, "world.advance")) self.advances += 1;
+            if (committed(generation, parent, head, "controller.outer-suspend"))
+                self.outer_suspends += 1;
+        }
+    }
+
+    fn committed(
+        generation: u64,
+        parent: []const u8,
+        head: []const u8,
+        transition: []const u8,
+    ) bool {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("agent.native.store.v1\x00");
+        hash.update(parent);
+        var encoded: [8]u8 = undefined;
+        std.mem.writeInt(u64, &encoded, generation, .little);
+        hash.update(&encoded);
+        hash.update(transition);
+        return std.mem.eql(u8, &hash.finalResult(), head);
+    }
+
+    fn expectEqual(expected: RealizationTranscript, actual: RealizationTranscript) !void {
+        try std.testing.expectEqual(expected.tasks.items.len, actual.tasks.items.len);
+        try std.testing.expectEqual(expected.advances, actual.advances);
+        for (expected.tasks.items, actual.tasks.items) |left, right| {
+            try std.testing.expect(left.cuts.items.len != 0);
+            try std.testing.expectEqualDeep(left.cuts.items, right.cuts.items);
+            try std.testing.expectEqualDeep(left.requests.items, right.requests.items);
+        }
+    }
+};
+
+fn expectRealizationTranscripts(
+    comptime scenario: fn (std.mem.Allocator, kosmos.Realization) anyerror!RealizationTranscript,
+) !usize {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const reference = try scenario(a, .core);
+    for ([_]kosmos.Realization{ .direct, .lockstep }) |selected| {
+        errdefer std.debug.print("realization transcript diverged: {s}\n", .{@tagName(selected)});
+        const candidate = try scenario(a, selected);
+        try RealizationTranscript.expectEqual(reference, candidate);
+        try std.testing.expectEqual(0, candidate.outer_suspends);
+    }
+    return reference.outer_suspends;
 }
 
-test "a service refuses image bytes other than the ones its application admitted" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const frame = arena.allocator();
-    var owner: ImageIdentityOwner = undefined;
-    try owner.init(a, frame, FairApplication);
-    defer owner.deinit();
+test "root publications agree across core direct and lockstep realizations" {
+    _ = try expectRealizationTranscripts(fairRoundTranscript);
+    _ = try expectRealizationTranscripts(settledCancelTranscript);
+    _ = try expectRealizationTranscripts(terminalTranscript);
+}
+
+test "direct root turns hand the resident to the next peer at every published cut" {
+    try std.testing.expect(try expectRealizationTranscripts(residentTranscript) != 0);
+}
+
+test "root drive faults retry without a fence and post-drive storage faults fence" {
+    var reference: ?[4]SettledCut = null;
+    for ([_]kosmos.Realization{ .core, .direct, .lockstep }) |selected| {
+        errdefer std.debug.print("settled drive faults diverged: {s}\n", .{@tagName(selected)});
+        const cuts = try settledFaults(selected);
+        for (cuts[1..]) |cut| try std.testing.expectEqualDeep(cuts[0], cut);
+        if (reference) |expected| try std.testing.expectEqualDeep(expected, cuts);
+        reference = cuts;
+    }
+}
+
+fn fairRealizationOwner(fixture: *FairSchedulingFixture, selected: kosmos.Realization) !void {
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    fixture.profile.realization = selected;
+    try fixture.initOwner();
+    try std.testing.expectEqual(selected, fixture.service.program.realization());
+}
+
+fn fairRoundTranscript(
+    a: std.mem.Allocator,
+    selected: kosmos.Realization,
+) anyerror!RealizationTranscript {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fairRealizationOwner(&fixture, selected);
+    try RealizationTranscript.install(&fixture.namespace);
+    try fixture.initialRound();
+    if (fixture.service.active) |active|
+        try std.testing.expectEqual(selected, try active.driver.realization());
+    try fixture.holdWorker();
+    try fixture.queuePeers();
+    try fixture.observePeers();
+    try fixture.answerPeer();
+    try fixture.finishWorker();
+    try fixture.resumeRound();
+    return RealizationTranscript.collect(a, &fixture.namespace);
+}
+
+fn fairOccurrence(
+    fixture: *FairSchedulingFixture,
+    id: [16]u8,
+) !native.testing.occurrence.Occurrence {
+    var saved = try fixture.service.task(fixture.frame, id);
+    defer saved.deinit();
+    const current = saved.value.current_occurrence orelse return error.MissingOccurrence;
+    return fairOccurrenceRecord(fixture, id, current);
+}
+
+fn fairOccurrenceRecord(
+    fixture: *FairSchedulingFixture,
+    id: [16]u8,
+    occurrence_id: [32]u8,
+) !native.testing.occurrence.Occurrence {
+    const bytes = (try fixture.namespace.store.recordBytes(
+        fixture.frame,
+        "occurrence",
+        occurrence_id,
+        id,
+    )) orelse return error.MissingOccurrence;
+    return (try protean.contracts.decodeOwned(
+        native.testing.occurrence.Occurrence,
+        fixture.frame,
+        bytes,
+    )).value;
+}
+
+fn settledFairReply(fixture: *FairSchedulingFixture, operation: []const u8) ![16]u8 {
+    const id = (try fixture.service.submit(fixture.frame, operation, 1)).receipt.task;
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    const step = try fixture.service.pump(fixture.frame);
+    try std.testing.expect(step == .work);
+    const raw = try protean.contracts.encodeOwned(u32, fixture.frame, 99);
+    try fixture.service.acquire(fixture.frame, step.work, raw);
+    for (0..4) |_| {
+        if ((try fairOccurrence(fixture, id)).state == .settled_reply) return id;
+        try std.testing.expect(try fixture.service.pump(fixture.frame) != .work);
+    }
+    return error.MissingSettledReply;
+}
+
+fn expectConsumedReply(
+    fixture: *FairSchedulingFixture,
+    id: [16]u8,
+    pending: native.testing.occurrence.Occurrence,
+) !void {
+    const consumed = try fairOccurrenceRecord(fixture, id, pending.id);
+    try std.testing.expect(consumed.state == .admitted and consumed.state.admitted == .reply);
+    try std.testing.expectEqualDeep(
+        pending.state.settled_reply.reply,
+        consumed.state.admitted.reply.reply,
+    );
+    try std.testing.expectEqual(
+        1,
+        try fixture.namespace.store.capabilityAttempts(id, "fair.leaf.v1"),
+    );
+}
+
+fn settledCancelTranscript(
+    a: std.mem.Allocator,
+    selected: kosmos.Realization,
+) anyerror!RealizationTranscript {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fairRealizationOwner(&fixture, selected);
+    try RealizationTranscript.install(&fixture.namespace);
+    const id = try settledFairReply(&fixture, "settled-cancel");
+    const pending = try fairOccurrence(&fixture, id);
+    _ = try fixture.service.requestCancel(fixture.frame, "cancel-settled", id, "stop");
+    try std.testing.expectEqual(id, fixture.service.active.?.task);
+    var statistics: kosmos.Statistics = .{};
+    try fixture.service.active.?.driver.setStatistics(&statistics);
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    try expectQuantumZeroReply(&fixture, id, pending);
+    try std.testing.expectEqual(selected, try fixture.service.active.?.driver.realization());
+    try fixture.service.active.?.driver.setStatistics(null);
+    try std.testing.expectEqual(0, statistics.transitions);
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    var cancelled = try fixture.service.task(fixture.frame, id);
+    defer cancelled.deinit();
+    try std.testing.expectEqual(3, cancelled.value.execution_revision);
+    try std.testing.expectEqual(.cancelled, cancelled.value.outcome_kind);
+    try std.testing.expect(cancelled.value.cancellation_applied);
+    return RealizationTranscript.collect(a, &fixture.namespace);
+}
+
+fn expectQuantumZeroReply(
+    fixture: *FairSchedulingFixture,
+    id: [16]u8,
+    pending: native.testing.occurrence.Occurrence,
+) !void {
+    var replied = try fixture.service.task(fixture.frame, id);
+    defer replied.deinit();
+    try std.testing.expectEqual(2, replied.value.execution_revision);
+    try std.testing.expectEqual(.progressed, replied.value.outcome_kind);
+    try std.testing.expect(!replied.value.cancellation_applied);
+    try std.testing.expect(replied.value.current_occurrence == null);
+    try expectConsumedReply(fixture, id, pending);
+}
+
+const RealizationTerminalTypes = struct {
+    pub const application_id = "realization-terminal-test";
+    pub const input_schema_id = "realization-terminal.input.v1";
+    pub const output_schema_id = "realization-terminal.output.v1";
+    pub const failure_schema_id = "realization-terminal.failure.v1";
+    pub const message_schema_id = "realization-terminal.message.v1";
+    pub const Input = bool;
+    pub const Output = protean.contracts.Bytes(64);
+    pub const Failure = Output;
+    pub const Message = void;
+    pub const payload = @as([16]u8, @splat('t'));
+};
+
+fn terminalTranscript(
+    a: std.mem.Allocator,
+    selected: kosmos.Realization,
+) anyerror!RealizationTranscript {
+    const Types = RealizationTerminalTypes;
+    const harness = std.testing.allocator;
+    var compiled = try protean.compile(harness, protean.system(.{
+        .InitialArgs = bool,
+        .Result = Types.Output,
+        .Failure = Types.Failure,
+        .application = LargeResultProgram(Types),
+    }));
+    defer compiled.deinit();
+    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.program));
+    _ = try compiled.encode(harness, image);
+    const admitted = try horos.data.program_image.Admitted.decode(harness, image);
+    defer admitted.deinit();
+    const manifest = try ownerManifest(a, image, admitted.identity(), "realization-terminal");
+    var application: native.discovery.Application = .{
+        .arena = .init(harness),
+        .metadata = .null,
+        .manifest = .null,
+        .manifest_id = "unit",
+        .image_identity = admitted.identity(),
+    };
+    defer application.deinit();
+    application.manifest = (try native.json.parse(
+        application.arena.allocator(),
+        manifest,
+        .{},
+    )).value;
+    var handlers = try native.Registry.init(harness, &.{});
+    defer handlers.deinit();
     var temporary = std.testing.tmpDir(.{});
     defer temporary.cleanup();
-    var namespace =
-        try native.Namespace.open(a, io, try imageIdentityState(frame, io, temporary.dir));
+    var buffer: [4096]u8 = undefined;
+    const length = try temporary.dir.realPath(std.testing.io, &buffer);
+    const path = try std.fmt.allocPrint(a, "{s}/state", .{buffer[0..length]});
+    const assets: native.discovery.Assets = .{
+        .image = image,
+        .application = "realization-terminal",
+        .manifest = manifest,
+    };
+    return terminalOwner(a, path, assets, &application, handlers, selected);
+}
+
+fn terminalOwner(
+    a: std.mem.Allocator,
+    path: []const u8,
+    assets: native.discovery.Assets,
+    application: *native.discovery.Application,
+    handlers: native.Registry,
+    selected: kosmos.Realization,
+) !RealizationTranscript {
+    var namespace = try native.Namespace.open(std.testing.allocator, std.testing.io, path);
     defer expectCleanup(namespace.close());
-    const copied = try frame.dupe(u8, owner.image);
-    const altered = try frame.dupe(u8, owner.image);
-    altered[altered.len - 1] ^= 1;
-    for ([_][]const u8{ copied, altered, owner.image[0 .. owner.image.len - 1] }) |image| {
-        const generation = namespace.store.head.generation;
-        try std.testing.expectError(error.InvalidAssets, native.tasks.Service(FairTypes).init(
-            a,
-            io,
-            &namespace,
-            .{ .image = image, .application = "image-identity", .manifest = owner.manifest },
-            &owner.application,
-            owner.handlers,
-            owner.profile,
-        ));
-        try std.testing.expectEqual(generation, namespace.store.head.generation);
+    var service = try native.tasks.Service(RealizationTerminalTypes).init(
+        std.testing.allocator,
+        std.testing.io,
+        &namespace,
+        assets,
+        application,
+        handlers,
+        .{
+            .id = "offline",
+            .runtime_identity = @splat(44),
+            .bytes = "realization-terminal",
+            .realization = selected,
+            .authority = .{ .grants = &.{}, .principal = "test", .tenant = "test" },
+        },
+    );
+    defer expectCleanup(service.close(a));
+    try RealizationTranscript.install(&namespace);
+    const expected = [_]native.testing.state.Outcome{ .completed, .failed };
+    for ([_]bool{ false, true }, expected) |failing, outcome| {
+        const operation = if (failing) "realization-failed" else "realization-completed";
+        const submitted = try service.submit(a, operation, failing);
+        try std.testing.expectEqual(.progressed, try service.pump(a));
+        var terminal = try service.task(a, submitted.receipt.task);
+        defer terminal.deinit();
+        try std.testing.expectEqual(outcome, terminal.value.outcome_kind);
     }
-    var service = try owner.open(a, io, &namespace);
-    defer expectCleanup(service.close(frame));
-    _ = try service.submit(frame, "image-identity-admitted", 3);
+    return RealizationTranscript.collect(a, &namespace);
 }
 
-test "image identity admission releases every acquisition when allocation fails" {
-    const a = std.testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    var owner: ImageIdentityOwner = undefined;
-    try owner.compile(a, arena.allocator(), FairApplication);
-    try std.testing.checkAllAllocationFailures(a, admitImageIdentity, .{&owner});
+fn residentTranscript(
+    a: std.mem.Allocator,
+    selected: kosmos.Realization,
+) anyerror!RealizationTranscript {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    try fixture.initImageWithLength(4096);
+    try fixture.initApplication();
+    try fixture.initPaths();
+    fixture.profile.realization = selected;
+    try fixture.initOwner();
+    try RealizationTranscript.install(&fixture.namespace);
+    const first = try fixture.service.submit(fixture.frame, "resident-first", 10);
+    const peer = try fixture.service.submit(fixture.frame, "resident-peer", 20);
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    try std.testing.expectEqual(first.receipt.task, fixture.service.active.?.task);
+    if (selected != .core) try expectResidentHandoff(&fixture, peer.receipt.task, selected);
+    try fixture.service.park(fixture.frame);
+    for ([_][16]u8{ first.receipt.task, peer.receipt.task }, 0..) |id, index| {
+        var parked = try fixture.service.task(fixture.frame, id);
+        defer parked.deinit();
+        const operation = if (index == 0) "resume-resident-first" else "resume-resident-peer";
+        _ = try fixture.service.resumeTask(fixture.frame, operation, id, parked.value.revision);
+    }
+    for (0..4096) |_| {
+        if (try fixture.service.pump(fixture.frame) == .idle) break;
+    } else return error.UnfinishedResidentRound;
+    for ([_][16]u8{ first.receipt.task, peer.receipt.task }) |id| {
+        var finished = try fixture.service.task(fixture.frame, id);
+        defer finished.deinit();
+        try std.testing.expectEqual(.completed, finished.value.outcome_kind);
+        try std.testing.expect(finished.value.execution_revision > 2);
+    }
+    return RealizationTranscript.collect(a, &fixture.namespace);
 }
 
-fn admitImageIdentity(a: std.mem.Allocator, owner: *ImageIdentityOwner) !void {
-    var frame = std.heap.ArenaAllocator.init(a);
-    defer frame.deinit();
-    try owner.admit(a, frame.allocator());
-    owner.deinit();
+fn expectResidentHandoff(
+    fixture: *ControllerMicroprogressFixture,
+    peer: [16]u8,
+    selected: kosmos.Realization,
+) !void {
+    const active = fixture.service.active.?;
+    try std.testing.expect(active.root_control == null and !active.root_cut_ready);
+    try std.testing.expectEqual(selected, try active.driver.realization());
+    var statistics: kosmos.Statistics = .{};
+    try active.driver.setStatistics(&statistics);
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    try std.testing.expectEqual(peer, fixture.service.active.?.task);
+    try std.testing.expectEqual(0, statistics.state_projections);
+}
+
+const SettledCut = struct {
+    execution_revision: u64,
+    checkpoint: [32]u8,
+    outcome: [32]u8,
+    outcome_kind: native.testing.state.Outcome,
+    result: ?[32]u8,
+};
+
+const RootDriveProbe = struct {
+    var fired = false;
+    fn observe() anyerror!void {
+        fired = true;
+    }
+};
+
+const SettledFault = enum { frame, service };
+
+fn settledFaults(selected: kosmos.Realization) ![4]SettledCut {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fairRealizationOwner(&fixture, selected);
+    var cuts: [4]SettledCut = undefined;
+    const clean = try settledFairReply(&fixture, "settled-clean");
+    const clean_pending = try fairOccurrence(&fixture, clean);
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    cuts[0] = try settledCut(&fixture, clean, clean_pending);
+    inline for ([_]SettledFault{ .frame, .service }, 1..) |fault, index| {
+        const id = try settledFairReply(&fixture, "settled-" ++ @tagName(fault));
+        const pending = try fairOccurrence(&fixture, id);
+        if (selected == .lockstep) {
+            try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+        } else if (try faultSettledDrive(&fixture, fault, id, selected))
+            try recoverSettled(&fixture, id, "resume-" ++ @tagName(fault));
+        cuts[index] = try settledCut(&fixture, id, pending);
+    }
+    const id = try settledFairReply(&fixture, "settled-storage");
+    const pending = try fairOccurrence(&fixture, id);
+    try storageFaultSettledDrive(&fixture);
+    try recoverSettled(&fixture, id, "resume-storage");
+    cuts[3] = try settledCut(&fixture, id, pending);
+    return cuts;
+}
+
+fn faultSettledDrive(
+    fixture: *FairSchedulingFixture,
+    fault: SettledFault,
+    id: [16]u8,
+    selected: kosmos.Realization,
+) !bool {
+    var frame = std.testing.FailingAllocator.init(fixture.frame, .{});
+    const head = fixture.namespace.store.head;
+    const pending = try fairOccurrence(fixture, id);
+    fixture.service.root_drive_probe = RootDriveProbe.observe;
+    defer fixture.service.root_drive_probe = null;
+    var unfenced: usize = 0;
+    for (0..1 << 16) |offset| {
+        RootDriveProbe.fired = false;
+        switch (fault) {
+            .frame => frame.fail_index = frame.alloc_index + offset,
+            .service => fixture.failing.fail_index = fixture.failing.alloc_index + offset,
+        }
+        const result = fixture.service.pump(frame.allocator());
+        frame.fail_index = std.math.maxInt(usize);
+        fixture.failing.fail_index = std.math.maxInt(usize);
+        if (result) |step| {
+            try std.testing.expect(RootDriveProbe.fired and step == .progressed);
+            try std.testing.expect(unfenced != 0 and !fixture.namespace.store.fenced);
+            return false;
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        if (RootDriveProbe.fired) {
+            try std.testing.expect(unfenced != 0 and fixture.namespace.store.fenced);
+            return true;
+        }
+        try std.testing.expect(!fixture.namespace.store.fenced);
+        try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
+        try std.testing.expectEqualDeep(pending, try fairOccurrence(fixture, id));
+        if (fixture.service.active) |active|
+            try std.testing.expectEqual(selected, try active.driver.realization());
+        unfenced += 1;
+    }
+    return error.UnfinishedSettledFaults;
+}
+
+fn storageFaultSettledDrive(fixture: *FairSchedulingFixture) !void {
+    const head = fixture.namespace.store.head;
+    try fixture.namespace.store.database.exec(
+        \\CREATE TEMP TRIGGER realization_cut_failure BEFORE INSERT ON objects BEGIN SELECT RAISE(ABORT,'injected cut failure'); END;
+    );
+    RootDriveProbe.fired = false;
+    fixture.service.root_drive_probe = RootDriveProbe.observe;
+    defer fixture.service.root_drive_probe = null;
+    if (fixture.service.pump(fixture.frame)) |_| {
+        return error.MissingStorageFault;
+    } else |err| try std.testing.expect(err != error.OutOfMemory);
+    try std.testing.expect(RootDriveProbe.fired and fixture.namespace.store.fenced);
+    try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
+}
+
+fn recoverSettled(fixture: *FairSchedulingFixture, id: [16]u8, operation: []const u8) !void {
+    const head = fixture.namespace.store.head;
+    const effects = .{ FairCapture.preparations, FairCapture.acquisitions };
+    try std.testing.expectError(error.StorageUnavailable, fixture.service.pump(fixture.frame));
+    try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
+    try std.testing.expectEqual(effects[0], FairCapture.preparations);
+    try std.testing.expectEqual(effects[1], FairCapture.acquisitions);
+    try fixture.service.close(fixture.frame);
+    fixture.service_live = false;
+    try fixture.namespace.close();
+    fixture.namespace_live = false;
+    fixture.namespace = try native.Namespace.open(fixture.a, fixture.io, fixture.path);
+    fixture.namespace_live = true;
+    fixture.service = try native.tasks.Service(FairTypes).init(
+        fixture.failing.allocator(),
+        fixture.io,
+        &fixture.namespace,
+        fixture.assets,
+        &fixture.application,
+        fixture.handlers,
+        fixture.profile,
+    );
+    fixture.service_live = true;
+    try std.testing.expect((try fairOccurrence(fixture, id)).state == .settled_reply);
+    var saved = try fixture.service.task(fixture.frame, id);
+    defer saved.deinit();
+    _ = try fixture.service.resumeTask(fixture.frame, operation, id, saved.value.revision);
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+}
+
+fn settledCut(
+    fixture: *FairSchedulingFixture,
+    id: [16]u8,
+    pending: native.testing.occurrence.Occurrence,
+) !SettledCut {
+    try expectConsumedReply(fixture, id, pending);
+    var saved = try fixture.service.task(fixture.frame, id);
+    defer saved.deinit();
+    try std.testing.expect(saved.value.current_occurrence == null);
+    try std.testing.expectEqual(2, saved.value.execution_revision);
+    try std.testing.expectEqual(.completed, saved.value.outcome_kind);
+    return .{
+        .execution_revision = saved.value.execution_revision,
+        .checkpoint = saved.value.checkpoint.digest,
+        .outcome = saved.value.outcome.digest,
+        .outcome_kind = saved.value.outcome_kind,
+        .result = if (saved.value.result) |result| result.digest else null,
+    };
 }

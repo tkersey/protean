@@ -17,6 +17,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const controllerResidualControl = Residuals.controllerResidualControl;
         const controllerResidualIds = Recovery.controllerResidualIds;
         const dispatch = Worker.dispatch;
+        const driveRoot = Root.driveRoot;
         const hasLocalCustody = Lifecycle.hasLocalCustody;
         const interpretCapture = Worker.interpretCapture;
         const pendingRecovery = reconciliation_ops.pendingRecovery;
@@ -441,6 +442,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const driver = try resident(self, a, initial);
             const quantum: u64 = if (control == .reply and initial.cancellation != null and
                 !initial.cancellation_applied) 0 else 256;
+            std.debug.assert(self.active.?.driver == driver);
+            if (try driver.realization() != .core)
+                return driveRoot(self, a, initial, driver, control, quantum);
             _ = consumed;
             const encoded_control =
                 try contracts.encodeOwned(data.invocation.Control, self.allocator, control);

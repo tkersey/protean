@@ -223,6 +223,11 @@ pub const Driver = opaque {
         if (!owner.live) return error.InvalidState;
         return owner.resident.realization();
     }
+    pub fn setStatistics(self: *Driver, statistics: ?*kosmos.Statistics) !void {
+        const owner = self.storage();
+        if (!owner.live) return error.InvalidState;
+        try owner.resident.setStatistics(statistics);
+    }
     pub fn runtimeBinding(self: *Driver) !kosmos.RuntimeCapsule.Binding {
         const owner = self.storage();
         if (!owner.live) return error.InvalidState;

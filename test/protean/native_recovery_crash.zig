@@ -38,6 +38,9 @@ fn stopAt(point: []const u8) !void {
     try emit(.{ .cut = phase, .witness = witness });
     while (true) try process_io.sleep(.fromSeconds(1), .awake); // tiger: event-loop
 }
+fn stopDriven() anyerror!void {
+    try stopAt(if (witness.recovery == null) "original-driven" else "lookup-driven");
+}
 fn stopReconstruction(point: []const u8, task: [16]u8, operation: [32]u8) !void {
     witness = .{ .task = task, .occurrence = operation };
     try stopAt(point);
@@ -318,6 +321,7 @@ fn executeCrash(
     try stopAt(if (witness.recovery == null) "original-captured" else "lookup-captured");
     _ = try service.pump(a);
     try stopAt(if (witness.recovery == null) "original-settled" else "lookup-settled");
+    service.root_drive_probe = stopDriven;
     _ = try service.pump(a);
     try stopAt(if (witness.recovery == null) "original-completed" else "lookup-completed");
     return error.UnknownCut;
@@ -339,7 +343,8 @@ fn verify(a: std.mem.Allocator, service: *Service, namespace: *native.Namespace)
         phase,
         "-interpreted",
     );
-    const settled = std.mem.endsWith(u8, phase, "-settled");
+    const settled = std.mem.endsWith(u8, phase, "-settled") or
+        std.mem.endsWith(u8, phase, "-driven");
     const completed = std.mem.endsWith(u8, phase, "-completed");
     const unknown = !ready and !captured and !settled and !completed;
     const expected: std.meta.Tag(

@@ -159,11 +159,22 @@ fn measureScheduler(
         const operation = try std.fmt.allocPrint(request.allocator(), "waiting-{d}", .{i});
         id.* = (try service.submit(request.allocator(), operation, 1)).receipt.task;
     }
+    var pumps: usize = 0;
+    var pump_ns_max: i96 = 0;
     for (0..count) |_| {
         var request = std.heap.ArenaAllocator.init(a);
         defer request.deinit();
+        const start = std.Io.Clock.awake.now(io).nanoseconds;
         try std.testing.expect(try service.pump(request.allocator()) == .progressed);
+        pump_ns_max = @max(pump_ns_max, std.Io.Clock.awake.now(io).nanoseconds - start);
+        pumps += 1;
     }
+    std.debug.print("scheduler_admission tasks={d} realization={s} pumps={d} pump_ns_max={d}\n", .{
+        count,
+        @tagName(service.program.realization()),
+        pumps,
+        pump_ns_max,
+    });
     const head = namespace.store.head;
     for (0..8) |sample| {
         var request = std.heap.ArenaAllocator.init(a);

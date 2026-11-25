@@ -92,11 +92,39 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.allocator.free(self.active.?.root_control.?);
             self.active.?.root_control = null;
             self.active.?.root_cut_ready = false;
-            const encoded = publication.outcome;
-            defer a.free(encoded);
+            return finishRoot(self, a, initial, driver, control, consumed, publication);
+        }
+        pub fn driveRoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            driver: *evaluator.Driver,
+            control: data.invocation.Control,
+            quantum: u64,
+        ) anyerror!Step {
+            std.debug.assert(quantum <= 256);
+            std.debug.assert(self.active.?.root_control == null);
+            const consumed = try rootConsumed(self, a, initial, control);
+            const publication = try driver.drive(a, control, quantum);
+            return finishRoot(self, a, initial, driver, control, consumed, publication);
+        }
+        fn finishRoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            driver: *evaluator.Driver,
+            control: data.invocation.Control,
+            consumed: ?occurrence.Occurrence,
+            publication: evaluator.Driver.Publication,
+        ) anyerror!Step {
             // Kosmos may now be ahead of storage. Any failure below fences all
             // further effects; restart uses the old checkpoint and saved reply.
             errdefer store(self).fence();
+            std.debug.assert(self.active.?.driver == driver);
+            std.debug.assert(self.active.?.root_control == null and !self.active.?.root_cut_ready);
+            const encoded = publication.outcome;
+            defer a.free(encoded);
+            try probeRootDrive(self);
             var outcome = try data.invocation.decode(data.invocation.Outcome, a, encoded);
             defer outcome.deinit();
             if (outcome.value == .needs_capacity) return error.Capacity;
@@ -132,6 +160,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 checked_output,
                 checked_failure,
             );
+        }
+        fn probeRootDrive(self: *Self) !void {
+            if (comptime @import("builtin").is_test) if (self.root_drive_probe) |probe| try probe();
         }
         fn rootCutReady(self: *Self, driver: *evaluator.Driver) !bool {
             // Physical pumping is transactional. An allocation failure leaves
