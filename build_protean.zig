@@ -140,6 +140,7 @@ const BuildGraph = struct {
     recovery_probe: ?*std.Build.Step.Compile = null,
     clang_inputs: std.Build.LazyPath = undefined,
     default_musl: bool = undefined,
+    realizations: Realizations = undefined,
     kosmos_source: std.Build.LazyPath = undefined,
     sqlite_source: std.Build.LazyPath = undefined,
     adaptive_image: std.Build.LazyPath = undefined,
@@ -253,6 +254,7 @@ const BuildGraph = struct {
                 s.bootstrap_horos = true;
             }
         }
+        s.realizations = realizationOptions(s.b);
         s.native_direct = s.b.option(
             bool,
             "native-direct",
@@ -825,6 +827,7 @@ const BuildGraph = struct {
             s.native_direct and linuxX86(s.b.graph.host),
             s.sqlite_source,
             &s.native_guard.step,
+            s.realizations,
         );
         // Host-default Linux packaging selects musl. Explicit unsupported target
         // requests are rejected by the public helper before creating emitters.
@@ -903,6 +906,7 @@ const BuildGraph = struct {
             s.native_direct,
             s.sqlite_source,
             &s.native_guard.step,
+            s.realizations,
         );
         s.public_environment = public.module;
         s.clang_inputs = public.clang_inputs;
@@ -1667,6 +1671,28 @@ const NativeEnvironment = struct {
     clang_inputs: std.Build.LazyPath,
 };
 
+const ProductRealization = enum { core, direct };
+const TestRealization = enum { core, direct, lockstep };
+const Realizations = struct { product: ProductRealization, tests: TestRealization };
+
+fn realizationOptions(b: *std.Build) Realizations {
+    const product = b.option(
+        ProductRealization,
+        "kosmos-realization",
+        "Default Kosmos realization of product services",
+    ) orelse .core;
+    const inherited: TestRealization = switch (product) {
+        .core => .core,
+        .direct => .direct,
+    };
+    const tests = b.option(
+        TestRealization,
+        "test-realization",
+        "Kosmos realization of test services that do not pin one",
+    ) orelse inherited;
+    return .{ .product = product, .tests = tests };
+}
+
 fn nativeEnvironment(
     host_tool: *std.Build.Step.Compile,
     target: std.Build.ResolvedTarget,
@@ -1680,6 +1706,7 @@ fn nativeEnvironment(
     direct: bool,
     sqlite_source: std.Build.LazyPath,
     gate: *std.Build.Step,
+    realizations: Realizations,
 ) NativeEnvironment {
     const b = host_tool.step.owner;
     const options = b.addOptions();
@@ -1690,6 +1717,8 @@ fn nativeEnvironment(
     );
     options.addOption(u32, "state_format", @import("build_native.zig").state_format);
     options.addOption([]const u8, "host_version", @import("build.zig.zon").version);
+    options.addOption([]const u8, "kosmos_realization", @tagName(realizations.product));
+    options.addOption([]const u8, "test_realization", @tagName(realizations.tests));
     // The exact admitted 0.17 compiler still supplies build-time translate-c.
     // Keep translation bound to that target/compiler tuple; @cImport is gone.
     const translated = b.addTranslateC(.{

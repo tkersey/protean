@@ -22,6 +22,26 @@ pub fn cleanupComplete(outcome: data.invocation.Outcome) bool {
     };
 }
 
+pub const build_realization = optionRealization(@import("native_options").kosmos_realization);
+pub const test_realization = optionRealization(@import("native_options").test_realization);
+
+comptime {
+    if (build_realization == .lockstep) @compileError("product builds never select lockstep");
+}
+
+fn optionRealization(comptime tag: []const u8) kosmos.Realization {
+    return std.meta.stringToEnum(kosmos.Realization, tag) orelse
+        @compileError("unknown Kosmos realization: " ++ tag);
+}
+
+pub fn admitRealization(
+    selected: kosmos.Realization,
+    test_build: bool,
+) error{UnsupportedRealization}!kosmos.Realization {
+    if (selected == .lockstep and !test_build) return error.UnsupportedRealization;
+    return selected;
+}
+
 pub const Profile = struct {
     id: []const u8,
     runtime_identity: state.Digest,
@@ -36,6 +56,12 @@ pub const Profile = struct {
     resources: []const []const u8 = &.{},
     placement: ?*const @import("../placement.zig").Configuration = null,
     semantic_construction: ?SemanticPolicy = null,
+    realization: ?kosmos.Realization = null,
+
+    pub fn launchRealization(self: Profile, test_build: bool) !kosmos.Realization {
+        const fallback = if (test_build) test_realization else build_realization;
+        return admitRealization(self.realization orelse fallback, test_build);
+    }
 
     pub fn validate(self: Profile) !void {
         _ = try name(self.id);

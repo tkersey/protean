@@ -20,6 +20,9 @@ const task_types = @import("tasks/types.zig");
 
 pub const cleanupComplete = task_types.cleanupComplete;
 pub const Profile = task_types.Profile;
+pub const admitRealization = task_types.admitRealization;
+pub const build_realization = task_types.build_realization;
+pub const test_realization = task_types.test_realization;
 pub const SemanticPolicy = task_types.SemanticPolicy;
 pub const FrozenInputs = task_types.FrozenInputs;
 pub const Admission = task_types.Admission;

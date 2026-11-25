@@ -770,7 +770,7 @@ fn assertWrongReplyState(
     var bound = try data.invocation.decode(data.invocation.Result, a, acquired);
     defer bound.deinit();
     try std.testing.expectEqualSlices(u8, &.{1}, bound.value.value);
-    var prepared = try kosmos.Prepared.init(a, image);
+    var prepared = try kosmos.Prepared.initRealization(a, image, .core);
     defer prepared.deinit();
     var reference = try kosmos.Resident.restore(a, &prepared, checkpoint);
     defer if (reference.live) {

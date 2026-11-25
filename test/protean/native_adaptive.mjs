@@ -109,6 +109,17 @@ try {
     assert.equal(unsupported.stderr, 'protean: unsupported state format; use a fresh state directory for this release\n');
   }
 
+  assert.equal(manifest.kosmos_realization, 'core');
+  const launchRealization = selected => spawnSync(app.command, ['serve', '--transport', 'stdio', '--offline',
+    '--kosmos-realization', selected], {cwd: app.data, env: {PATH: '/nonexistent', HOME: app.data}, input: '',
+    encoding: 'utf8', timeout: 30_000});
+  for (const selected of ['core', 'direct']) {
+    const accepted = launchRealization(selected);
+    assert.equal(accepted.status, 0, `${selected}: ${accepted.error ?? accepted.stderr}`);
+  }
+  const lockstep = launchRealization('lockstep');
+  assert.equal(lockstep.status, 64);
+  assert.equal(lockstep.stderr, 'protean: UnsupportedRealization\n');
   assert.equal(manifest.compiler.version, '0.17.1');
   assert.equal(manifest.artifact_sha256, createHash('sha256').update(readFileSync(app.executable)).digest('hex'));
   assert.equal(manifest.program_sha256, application.program_sha256);

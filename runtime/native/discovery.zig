@@ -520,6 +520,9 @@ pub const Application = struct {
             @tagName(@import("builtin").zig_backend),
         ));
         try json.put(scratch, &report, "embedded_manifest_sha256", json.string(self.manifest_id));
+        try json.put(scratch, &report, "kosmos_realization", json.string(
+            @import("native_options").kosmos_realization,
+        ));
         try json.put(scratch, &report, "protocol_schema_sha256", json.string(
             self.protocol_schema_sha256,
         ));

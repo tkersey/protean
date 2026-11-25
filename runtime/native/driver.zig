@@ -98,15 +98,17 @@ pub const Program = opaque {
     fn storage(self: *Program) *ProgramStorage {
         return @ptrCast(@alignCast(self));
     }
-    pub fn open(a: std.mem.Allocator, image: Content) !*Program {
-        return openSelected(a, image, null);
+    pub fn open(a: std.mem.Allocator, image: []const u8, selected: kosmos.Realization) !*Program {
+        return openSelected(a, image, null, selected);
     }
     /// Runtime selection is made by the task owner after artifact approval.
     pub fn openSelected(
         a: std.mem.Allocator,
         image: Content,
         runtime: ?*const kosmos.RuntimeArtifact,
+        selected: kosmos.Realization,
     ) !*Program {
+        std.debug.assert(runtime == null or selected == .core);
         const owner = try a.create(ProgramStorage);
         errdefer a.destroy(owner);
         owner.* = .{
@@ -114,12 +116,17 @@ pub const Program = opaque {
             .prepared = undefined,
             .image = capsuleReference(image),
         };
-        owner.prepared = if (runtime) |selected| try kosmos.Prepared.initWithRuntime(
+        owner.prepared = if (runtime) |artifact| try kosmos.Prepared.initWithRuntime(
             a,
-            image.bytes,
-            selected,
-        ) else try kosmos.Prepared.init(a, image.bytes);
+            image,
+            artifact,
+        ) else try kosmos.Prepared.initRealization(a, image, selected);
+        select(&owner.prepared);
+        std.debug.assert(runtime == null or owner.prepared.realization == .core);
         return @ptrCast(owner);
+    }
+    pub fn realization(self: *Program) kosmos.Realization {
+        return self.storage().prepared.realization;
     }
     pub fn close(self: *Program) !void {
         const owner = self.storage();
@@ -143,6 +150,14 @@ pub const Program = opaque {
     }
 };
 
+fn select(prepared: *kosmos.Prepared) void {
+    if (prepared.realization != .core and prepared.runtime.content.value.hooks.enabled())
+        prepared.realization = .core;
+    std.debug.assert(
+        prepared.realization == .core or !prepared.runtime.content.value.hooks.enabled(),
+    );
+}
+
 pub const Driver = opaque {
     fn storage(self: *Driver) *Storage {
         return @ptrCast(@alignCast(self));
@@ -161,7 +176,7 @@ pub const Driver = opaque {
         instance: data.invocation.Instance,
         runtime: ?*const kosmos.RuntimeArtifact,
     ) !*Driver {
-        const program = try Program.openSelected(a, image, runtime);
+        const program = try Program.openSelected(a, image, runtime, .core);
         errdefer program.destroyUnreferenced();
         const driver = try start(a, program, instance);
         driver.storage().own_program = true;
@@ -179,7 +194,7 @@ pub const Driver = opaque {
     ) !*Driver {
         var envelope = try kosmos.RuntimeCapsule.read(a, bytes);
         defer envelope.deinit();
-        const program = try Program.openSelected(a, image, runtime);
+        const program = try Program.openSelected(a, image, runtime, .core);
         errdefer program.destroyUnreferenced();
         const owner = try a.create(Storage);
         errdefer a.destroy(owner);
@@ -203,6 +218,11 @@ pub const Driver = opaque {
         return @ptrCast(owner);
     }
 
+    pub fn realization(self: *Driver) !kosmos.Realization {
+        const owner = self.storage();
+        if (!owner.live) return error.InvalidState;
+        return owner.resident.realization();
+    }
     pub fn runtimeBinding(self: *Driver) !kosmos.RuntimeCapsule.Binding {
         const owner = self.storage();
         if (!owner.live) return error.InvalidState;
@@ -634,4 +654,88 @@ fn expectRestoredPublication(
     defer outcome.deinit();
     try std.testing.expectEqualSlices(u8, &.{ 1, 42 }, outcome.value.completed);
     try restored.close();
+}
+
+fn yieldingImage() ![52]u8 {
+    var image: [52]u8 = undefined;
+    _ = try std.fmt.hexToBytes(
+        &image,
+        "41424c5f4250493303000000200000000000000001000001020a00000001000001000100" ++
+            "00020000070100000000000000000000",
+    );
+    return image;
+}
+
+fn expectStartedRealization(
+    a: std.mem.Allocator,
+    program: *Program,
+    expected: kosmos.Realization,
+) !void {
+    const driver = try Driver.start(a, program, .{ .initial_args = &.{ 1, 42 } });
+    defer driver.destroy() catch |err| {
+        std.debug.panic("realization test driver destruction failed: {s}", .{@errorName(err)});
+    };
+    defer driver.retire() catch |err| {
+        std.debug.panic("realization test driver retirement failed: {s}", .{@errorName(err)});
+    };
+    try std.testing.expectEqual(expected, try driver.realization());
+}
+
+test "builtin program residents start on the selected realization" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    for ([_]kosmos.Realization{ .core, .direct, .lockstep }) |selected| {
+        const program = try Program.open(a, &image, selected);
+        defer program.close() catch |err| {
+            std.debug.panic("realization test program close failed: {s}", .{@errorName(err)});
+        };
+        try std.testing.expectEqual(selected, program.realization());
+        try expectStartedRealization(a, program, selected);
+    }
+}
+
+test "runtime-selected programs and drivers stay on the semantic core" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const builtin = try Program.open(a, &image, .direct);
+    defer builtin.close() catch |err| {
+        std.debug.panic("builtin test program close failed: {s}", .{@errorName(err)});
+    };
+    var runtime = try builtin.retainRuntime();
+    defer runtime.deinit();
+    const selected = try Program.openSelected(a, &image, &runtime, .core);
+    defer selected.close() catch |err| {
+        std.debug.panic("selected test program close failed: {s}", .{@errorName(err)});
+    };
+    try std.testing.expectEqual(.core, selected.realization());
+    try expectStartedRealization(a, selected, .core);
+    const driver = try Driver.openSelected(a, &image, .{ .initial_args = &.{ 1, 42 } }, &runtime);
+    defer driver.destroy() catch |err| {
+        std.debug.panic("selected test driver destruction failed: {s}", .{@errorName(err)});
+    };
+    defer driver.retire() catch |err| {
+        std.debug.panic("selected test driver retirement failed: {s}", .{@errorName(err)});
+    };
+    try std.testing.expectEqual(.core, try driver.realization());
+}
+
+test "hook-enabled runtimes keep builtin selections on the semantic core" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    for ([_]kosmos.Realization{ .direct, .lockstep }) |selected| {
+        var prepared = try kosmos.Prepared.initRealization(a, &image, selected);
+        defer prepared.deinit();
+        select(&prepared);
+        try std.testing.expectEqual(selected, prepared.realization);
+        prepared.runtime.content.value.hooks = .{ .storage = true };
+        select(&prepared);
+        try std.testing.expectEqual(.core, prepared.realization);
+        var owner: ProgramStorage = .{
+            .parent = a,
+            .prepared = prepared,
+            .image = kosmos.RuntimeCapsule.reference(&image),
+        };
+        try expectStartedRealization(a, @ptrCast(&owner), .core);
+        try std.testing.expectEqual(0, owner.residents);
+    }
 }

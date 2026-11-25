@@ -51,7 +51,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .application = application,
                 .handlers = handlers,
                 .profile = profile,
-                .program = try evaluator.Program.open(a, application.image),
+                .program = try evaluator.Program.open(
+                    a,
+                    assets.image,
+                    try profile.launchRealization(@import("builtin").is_test),
+                ),
             };
             errdefer self.program.close() catch |err| {
                 std.log.err("unpublished program cleanup failed: {s}", .{@errorName(err)});

@@ -4240,6 +4240,58 @@ const FairCapture = struct {
     }
 };
 
+test "launch realization selects the service program outside the durable profile" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    try std.testing.expectEqual(
+        native.tasks.test_realization,
+        fixture.service.program.realization(),
+    );
+    const yielder = try fixture.service.submit(fixture.frame, "relaunched-yielder", 0);
+    try std.testing.expect(try fixture.service.pump(fixture.frame) == .progressed);
+    var execution: u64 = 1;
+    for ([_]kosmos.Realization{ .direct, .lockstep, .core }) |selected| {
+        execution = try relaunchYielder(&fixture, yielder.receipt.task, selected, execution);
+    }
+    try std.testing.expectEqual(4, execution);
+    try std.testing.expectEqual(.core, try fixture.service.active.?.driver.realization());
+}
+
+fn relaunchYielder(
+    fixture: *FairSchedulingFixture,
+    id: [16]u8,
+    selected: kosmos.Realization,
+    execution: u64,
+) !u64 {
+    try fixture.service.close(fixture.a);
+    fixture.service_live = false;
+    fixture.profile.realization = selected;
+    fixture.service = try native.tasks.Service(FairTypes).init(
+        fixture.failing.allocator(),
+        fixture.io,
+        &fixture.namespace,
+        fixture.assets,
+        &fixture.application,
+        fixture.handlers,
+        fixture.profile,
+    );
+    fixture.service_live = true;
+    try std.testing.expectEqual(selected, fixture.service.program.realization());
+    var saved = try fixture.service.task(fixture.frame, id);
+    defer saved.deinit();
+    try std.testing.expectEqual(execution, saved.value.execution_revision);
+    const operation = try std.fmt.allocPrint(fixture.frame, "resume-{s}", .{@tagName(selected)});
+    _ = try fixture.service.resumeTask(fixture.frame, operation, id, saved.value.revision);
+    try std.testing.expect(try fixture.service.pump(fixture.frame) == .progressed);
+    var advanced = try fixture.service.task(fixture.frame, id);
+    defer advanced.deinit();
+    try std.testing.expectEqual(execution + 1, advanced.value.execution_revision);
+    return execution + 1;
+}
+
 test "public session owns worker lifetime and publishes acquired results" {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();

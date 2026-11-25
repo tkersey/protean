@@ -7479,9 +7479,10 @@ fn forgeAlternativeInstrumentCheckpoint(
         try store.object(a, try store.objectReference(child.program, null), null),
     );
     defer program.deinit();
-    var prepared = try kosmos.Prepared.init(
+    var prepared = try kosmos.Prepared.initRealization(
         a,
         try store.object(a, program.value.image, null),
+        .core,
     );
     defer prepared.deinit();
     var resident = try kosmos.Resident.start(

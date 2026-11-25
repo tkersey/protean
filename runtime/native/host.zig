@@ -1,5 +1,6 @@
 //! One stdin reader and stdout writer; protocol admission grants no effects.
 const std = @import("std");
+const kosmos = @import("kosmos");
 const json = @import("json.zig");
 const protocol = @import("protocol.zig");
 const registry = @import("registry.zig");
@@ -463,6 +464,7 @@ fn runApplication(
         assets,
         handlers,
         artifact_identity.sha256,
+        options.realization,
     );
     var profile = initial.profile;
     defer if (comptime @hasDecl(Environment, "release")) {
@@ -505,6 +507,7 @@ fn offlineProfile(
     assets: discovery.Assets,
     handlers: registry.Registry,
     runtime_identity: [32]u8,
+    realization: ?kosmos.Realization,
 ) !OfflineProfile {
     const grants = try profile_allocator.alloc(registry.Grant, handlers.entries.len);
     for (handlers.entries, grants) |entry, *grant| grant.* = .{
@@ -521,6 +524,7 @@ fn offlineProfile(
         .id = "offline",
         .runtime_identity = runtime_identity,
         .bytes = profile_bytes,
+        .realization = realization,
         .authority = .{
             .grants = grants,
             .principal = try std.fmt.allocPrint(profile_allocator, "uid:{d}", .{c.geteuid()}),
@@ -1869,7 +1873,9 @@ fn printHelp(comptime Environment: type, io: std.Io) !void {
             "urable tasks. Without it, serve provides discovery only.\nTask selecti" ++
             "on is required when more than one applicable task exists.\nWith --oper" ++
             "ation-id, resume/cancel/respond require --task-id; resume also require" ++
-            "s --expected-revision. Preserve those parameters on retries.\n",
+            "s --expected-revision. Preserve those parameters on retries.\n" ++
+            "--kosmos-realization core|direct overrides this build's default Kosmos " ++
+            "realization for one launch; saved tasks remain compatible.\n",
     );
 }
 fn printManifest(
@@ -1908,6 +1914,7 @@ const LaunchOptions = struct {
     profile_task: ?[]const u8 = null,
     task_text: ?[]const u8 = null,
     authorize_inference: bool = false,
+    realization: ?kosmos.Realization = null,
     human_options: HumanOptions = .{},
     fn parse(comptime Environment: type, command: []const u8, args: anytype) !LaunchOptions {
         var result: LaunchOptions = .{
@@ -1960,6 +1967,11 @@ const LaunchOptions = struct {
             self.profile_task = args.next() orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--authorize-inference") and !self.authorize_inference) {
             self.authorize_inference = true;
+        } else if (std.mem.eql(u8, arg, "--kosmos-realization") and self.realization == null) {
+            self.realization = try launchRealization(
+                args.next() orelse return error.InvalidArguments,
+                @import("builtin").is_test,
+            );
         } else try self.consumeAuthentication(arg, args);
     }
     fn consumeAuthentication(self: *LaunchOptions, arg: []const u8, args: anytype) !void {
@@ -2130,6 +2142,69 @@ const LaunchOptions = struct {
                 self.human_options.checkpoint_output == null)) return error.InvalidArguments;
     }
 };
+
+fn launchRealization(text: []const u8, test_build: bool) !kosmos.Realization {
+    const selected = std.meta.stringToEnum(kosmos.Realization, text) orelse
+        return error.InvalidArguments;
+    return tasks.admitRealization(selected, test_build);
+}
+
+test "launch realization selects core or direct and refuses product lockstep" {
+    try std.testing.expectEqual(.core, try launchRealization("core", false));
+    try std.testing.expectEqual(.direct, try launchRealization("direct", false));
+    try std.testing.expectEqual(.lockstep, try launchRealization("lockstep", true));
+    try std.testing.expectError(
+        error.UnsupportedRealization,
+        launchRealization("lockstep", false),
+    );
+    try std.testing.expectError(error.InvalidArguments, launchRealization("Direct", false));
+    const Arguments = struct {
+        items: []const []const u8,
+        index: usize = 0,
+        fn next(self: *@This()) ?[]const u8 {
+            if (self.index == self.items.len) return null;
+            self.index += 1;
+            return self.items[self.index - 1];
+        }
+    };
+    const flag = "--kosmos-realization";
+    var direct: Arguments = .{ .items = &.{ "--offline", "--state-dir", "s", flag, "direct" } };
+    const options = try LaunchOptions.parse(struct {}, "status", &direct);
+    try std.testing.expectEqual(.direct, options.realization.?);
+    var omitted: Arguments = .{ .items = &.{ "--offline", "--state-dir", "s" } };
+    const unselected = try LaunchOptions.parse(struct {}, "status", &omitted);
+    try std.testing.expect(unselected.realization == null);
+    for ([_][]const []const u8{
+        &.{ "--offline", "--state-dir", "s", flag, "core", flag, "core" },
+        &.{ "--offline", "--state-dir", "s", flag },
+        &.{ "--offline", "--state-dir", "s", flag, "lockstep-candidate" },
+    }) |items| {
+        var rejected: Arguments = .{ .items = items };
+        try std.testing.expectError(
+            error.InvalidArguments,
+            LaunchOptions.parse(struct {}, "status", &rejected),
+        );
+    }
+}
+
+test "offline launch profiles carry realization outside their durable bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var handlers = try registry.Registry.init(std.testing.allocator, &.{});
+    defer handlers.deinit();
+    const Types = struct {
+        pub const application_id = "realization-profile";
+    };
+    const assets: discovery.Assets = .{ .image = "", .application = "{}", .manifest = "{}" };
+    const unselected = try offlineProfile(Types, a, assets, handlers, @splat(7), null);
+    try std.testing.expect(unselected.profile.realization == null);
+    for ([_]kosmos.Realization{ .core, .direct }) |selected| {
+        const launched = try offlineProfile(Types, a, assets, handlers, @splat(7), selected);
+        try std.testing.expectEqual(selected, launched.profile.realization.?);
+        try std.testing.expectEqualStrings(unselected.profile.bytes, launched.profile.bytes);
+    }
+}
 
 fn newInstance(io: std.Io) ![32]u8 {
     var bytes: [16]u8 = undefined;

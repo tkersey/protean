@@ -164,6 +164,16 @@ in `artifact_zig_backend`. Custom entries can obtain the same JSON from
 `discovery.Application.describeBuild`. `licenses` exposes
 the required Protean, Horos, Kosmos, Zig, SQLite, and applicable musl notices.
 
+`describe-build` also reports `kosmos_realization`, the Kosmos realization that
+task services select for the packaged semantic core. It is `core` unless the
+product is built with `-Dkosmos-realization=direct`. One launch can override it
+with `--kosmos-realization core|direct`. The selection is not durable task
+identity: relaunching the same executable with another realization keeps saved
+tasks compatible. Programs that run any other interpreter artifact, including a
+rewritten one, always use the semantic core. Only test builds accept `lockstep`,
+through `-Dtest-realization` or an explicit test profile. In this release a root
+that starts on `direct` continues on the core from its first advance.
+
 ## Operate a task
 
 ```sh
