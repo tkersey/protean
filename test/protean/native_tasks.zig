@@ -4241,6 +4241,10 @@ const FairCapture = struct {
 };
 
 test "launch realization selects the service program outside the durable profile" {
+    try law(launchRealizationLaw());
+}
+
+fn launchRealizationLaw() !void {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fixture.initAssets();
@@ -8454,14 +8458,26 @@ const ReceiptLookupHarness = struct {
 };
 
 test "controller microprogress preserves park import and cancellation without a guest cut" {
+    try law(microprogressLaw());
+}
+
+fn microprogressLaw() !void {
     try controllerMicroprogress(false);
 }
 
 test "controller outer capsule moves without compatibility acquiring an execution obligation" {
+    try law(outerCapsuleLaw());
+}
+
+fn outerCapsuleLaw() !void {
     try controllerMicroprogress(true);
 }
 
 test "resident computation yields to queued peers at a cut or eight bounded owner turns" {
+    try law(residentYieldLaw());
+}
+
+fn residentYieldLaw() !void {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     try fixture.initImageWithLength(4096);
@@ -9457,6 +9473,13 @@ const RealizationTranscript = struct {
     }
 };
 
+fn law(outcome: anyerror!void) anyerror!void {
+    outcome catch |err| {
+        std.debug.print("law failed with error.{s}\n", .{@errorName(err)});
+        return err;
+    };
+}
+
 fn expectRealizationTranscripts(
     comptime scenario: fn (std.mem.Allocator, kosmos.Realization) anyerror!RealizationTranscript,
 ) !usize {
@@ -9474,16 +9497,28 @@ fn expectRealizationTranscripts(
 }
 
 test "root publications agree across core direct and lockstep realizations" {
+    try law(publicationAgreementLaw());
+}
+
+fn publicationAgreementLaw() !void {
     _ = try expectRealizationTranscripts(fairRoundTranscript);
     _ = try expectRealizationTranscripts(settledCancelTranscript);
     _ = try expectRealizationTranscripts(terminalTranscript);
 }
 
 test "direct root turns hand the resident to the next peer at every published cut" {
+    try law(residentHandoffLaw());
+}
+
+fn residentHandoffLaw() !void {
     try std.testing.expect(try expectRealizationTranscripts(residentTranscript) != 0);
 }
 
 test "root drive faults retry without a fence and post-drive storage faults fence" {
+    try law(driveFaultLaw());
+}
+
+fn driveFaultLaw() !void {
     var reference: ?[4]SettledCut = null;
     for ([_]kosmos.Realization{ .core, .direct, .lockstep }) |selected| {
         errdefer std.debug.print("settled drive faults diverged: {s}\n", .{@tagName(selected)});
@@ -9921,14 +9956,26 @@ fn settledCut(
 }
 
 test "an undeclared core-only call on a reused direct root is a detected fallback" {
+    try law(reusedFallbackLaw());
+}
+
+fn reusedFallbackLaw() !void {
     for ([_]bool{ true, false }) |strict| try undeclaredFallback(strict);
 }
 
 test "an undeclared core-only call is detected when another task retires its root" {
+    try law(crossTaskFallbackLaw());
+}
+
+fn crossTaskFallbackLaw() !void {
     for ([_]bool{ true, false }) |strict| try crossTaskFallback(strict);
 }
 
 test "a declared core episode that fails before conversion ends when its root is reused at home" {
+    try law(failedEpisodeLaw());
+}
+
+fn failedEpisodeLaw() !void {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fairRealizationOwner(&fixture, .direct);
@@ -9948,6 +9995,10 @@ test "a declared core episode that fails before conversion ends when its root is
 }
 
 test "a declared controller realization returns the root to its home realization" {
+    try law(controllerRealizationLaw());
+}
+
+fn controllerRealizationLaw() !void {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fairRealizationOwner(&fixture, .direct);
@@ -9979,6 +10030,10 @@ test "a declared controller realization returns the root to its home realization
 }
 
 test "the root branch follows the live resident realization, not the program selection" {
+    try law(rootBranchLaw());
+}
+
+fn rootBranchLaw() !void {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     try fixture.initImageWithLength(4096);
@@ -9999,6 +10054,10 @@ test "the root branch follows the live resident realization, not the program sel
 }
 
 test "legacy outer operations finish on the core and their next resident returns home" {
+    try law(legacyOperationsLaw());
+}
+
+fn legacyOperationsLaw() !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -10018,6 +10077,10 @@ test "legacy outer operations finish on the core and their next resident returns
 }
 
 test "direct turns park export and move without an outer operation and import on the core" {
+    try law(directPlacementLaw());
+}
+
+fn directPlacementLaw() !void {
     for ([_]kosmos.Realization{ .core, .direct }) |destination| {
         errdefer std.debug.print("direct placement failed: {s}\n", .{@tagName(destination)});
         try directPlacement(destination);
