@@ -43,11 +43,15 @@ jobs:
           - lane: authoring
             groups: authoring-https
           - lane: native
-            groups: native-smoke,native-placement
+            groups: native-smoke,native-placement,realization-placement
             identity: PROTEAN_PRODUCT_IDENTITY
             archive: PROTEAN_PRODUCT_ARCHIVE
           - lane: direct
             groups: direct-smoke
+          - lane: realization-direct
+            groups: realization-direct
+          - lane: realization-lockstep
+            groups: realization-lockstep
           - lane: downstream
             groups: downstream
             identity: PROTEAN_DOWNSTREAM_IDENTITY

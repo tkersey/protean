@@ -4,7 +4,7 @@ The required workflow must complete in **one attempt within 600 seconds of its
 trigger**. The budget includes runner queueing, setup, acquisition, compilation,
 every selected test, TigerStyle, and the terminal gate. The terminal `native`
 gate measures from the run's `created_at`, rejects `run_attempt != 1`, and
-requires TigerStyle and all four qualification lanes to succeed.
+requires TigerStyle and all six qualification lanes to succeed.
 
 Pull requests and main pushes run on GitHub-hosted Linux x86-64 runners with
 exact Zig 0.17.1 and safe optimization.
@@ -21,9 +21,11 @@ groups as local qualification, against a private checkout of the commit.
 
 | Lane | Groups | Checks |
 | --- | --- | --- |
-| `authoring` | `authoring-https` | Source inventory, `check-protean`, `check-native-hash` and `check-native-https`: authoring, model/value contracts, construction, compile-time rejection, helper integrity, adaptive asset emission, formatting, the single SHA-256 entry point, the bundled-Clang header and failure witness, runtime SHA-256 dispatch for the baseline x86-64 CPU against the software oracle, wire checks and the independent HTTPS endpoint. |
-| `native` | `native-smoke`, `native-placement` | Build the adaptive product with LLVM; verify its manifest and protocol/state rejection through the isolated native deployment; execute the same binary through authenticated transfer, reopen, refusal and duplicate-acceptance checks. |
-| `direct` | `direct-smoke` | Build the product with direct Zig x86-64 code generation and Zig’s bundled Clang for SQLite and the POSIX shim, check direct SHA-256 dispatch against the software oracle, and run the same deployment smoke. |
+| `authoring` | `authoring-https` | Source inventory, `check-protean` and `check-native-https`: authoring, model/value contracts, construction, compile-time rejection, helper integrity, adaptive asset emission, formatting, the bundled-Clang header and failure witness, wire checks and the independent HTTPS endpoint. |
+| `native` | `native-smoke`, `native-placement`, `realization-placement` | Build the adaptive product with LLVM; verify its manifest and protocol/state rejection through the isolated native deployment; execute the same binary through authenticated transfer, reopen, refusal and duplicate-acceptance checks, once on its default realization and once launched with `--kosmos-realization direct`. |
+| `direct` | `direct-smoke` | Build the product with direct Zig x86-64 code generation and Zig’s bundled Clang for SQLite and the POSIX shim, run the split SHA-256 vectors against the direct fallback, and run the same deployment smoke. |
+| `realization-direct` | `realization-direct` | Build and run the native owner task suite, the adaptive owner suite and the kill/reopen recovery fixture with `-Dtest-realization=direct`. Tests that pin the core keep running on it. |
+| `realization-lockstep` | `realization-lockstep` | The same suites with `-Dtest-realization=lockstep`, so every unpinned root turn is a core-versus-direct differential. |
 | `downstream` | `downstream` | Independently acquire, authenticate, package, build, install and execute the public `addNativeSystem` consumer; reject altered Horos and Kosmos inputs. |
 
 The `native` and `downstream` lanes each upload a small build-identity file. The
@@ -49,9 +51,11 @@ starts.
 
 The macOS workflow has one job, `macOS fallback`, which runs the complete local
 macOS `zig build qualify` on the self-hosted runner: TigerStyle and its launcher
-fixtures, authoring and the bundled-Clang witness, baseline-CPU SHA-256 against
-the software oracle, the LLVM product with its smoke and placement checks, and
-the downstream consumer with its identity comparison.
+fixtures, authoring and the bundled-Clang witness, the LLVM product with its smoke
+and placement checks on both realizations, and the downstream consumer with its
+identity comparison. It does not run the realization owner, adaptive and
+recovery groups: on the self-hosted Mac each of them alone needs about 460 to
+600 seconds from a cold compiler cache.
 It must finish within 600 seconds of its trigger. It is a separate workflow and
 check, so it never replaces or hides a hosted result. It does not exercise Linux
 x86-64, runtime SHA-256 dispatch or the direct backend; the next hosted run does.
@@ -66,7 +70,9 @@ its emulated compiler took 422 seconds to build the product alone.
 
 ## Coverage deliberately reduced
 
-Required verification is the essential set above. The native task, adaptive and
+Required verification is the essential set above. The realization lanes run the
+native task and adaptive owner suites and crash recovery only on the non-core
+realizations; the core default keeps the reduction below. The native task, adaptive and
 projection owner suites, owner support and crash recovery, the workspace
 execution, retention and history tests, source-oracle correspondence, and the
 recurrence driver's capture/SIGKILL/reopen witnesses on both backends are no

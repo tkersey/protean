@@ -121,7 +121,7 @@ Python during acquisition, authoring, public-API building, installation, inspect
 and offline execution. Source and compiler caches are authenticated or reused
 without deleting unrelated local data.
 
-CI runs the same groups on Linux in four parallel lanes plus TigerStyle. The
+CI runs the same groups on Linux in six parallel lanes plus TigerStyle. The
 complete workflow must finish within 600 seconds. GitHub-hosted runners run it
 by default. When none of their jobs start, CI runs full macOS qualification on
 the Mac's self-hosted runner as a separate `macOS fallback` check. See

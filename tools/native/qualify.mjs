@@ -143,10 +143,16 @@ function inventory(work, prefix) {
   }
   add('native-smoke', smoke(prefix, 'stage2_llvm'), ['product']);
   add('native-placement', [process.execPath, 'test/protean/native_placement.mjs', join(prefix, 'bin/protean')], ['product']);
+  add('realization-placement', [process.execPath, 'test/protean/native_placement.mjs', join(prefix, 'bin/protean'),
+    'direct'], ['product']);
+  for (const realization of ['direct', 'lockstep'])
+    add('realization-' + realization, buildIn(join(prefix, 'realization-' + realization), 'check-native-owner-tasks',
+      'check-native-owner-adaptive', 'check-native-recovery-crash', '-Dtest-realization=' + realization), ['setup']);
   add('downstream-identity', [process.execPath, 'test/protean/installations.mjs', inputs, join(prefix, 'bin/protean')], ['product']);
   add('downstream', [process.execPath, 'test/protean/installations.mjs', inputs], ['setup']);
   const full = ['tigerstyle', 'tigerstyle-integration', 'setup', ...(mac ? ['native-build-and-tests'] :
-    ['authoring-https', 'product', 'direct-product', 'direct-smoke']), 'native-smoke', 'native-placement', 'downstream-identity'];
+    ['authoring-https', 'product', 'direct-product', 'direct-smoke']), 'native-smoke', 'native-placement', 'realization-placement',
+    'downstream-identity'];
   return {commands, full};
 }
 

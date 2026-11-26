@@ -8,6 +8,7 @@ import {deployment} from './native_deployment.mjs';
 import {ProteanClient} from '../support/stdio-client.mts';
 
 const app = deployment(process.argv[2], 'protean');
+const realization = process.argv[3] ? ['--kosmos-realization', process.argv[3]] : [];
 const sites = ['source', 'destination'].map((name, index) => {
   const seed = Buffer.alloc(32, index + 1);
   const privateKey = createPrivateKey({key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]), format: 'der', type: 'pkcs8'});
@@ -21,7 +22,7 @@ const hex = bytes => Buffer.from(bytes).toString('hex');
 const request = (client, tag, value, timeout = 120_000) => client.call('placement', {request: {tag, value}}, timeout);
 const config = (site, peers = []) => writeFileSync(site.config, JSON.stringify({signing_key_file: site.key, transport_directory: site.spool, staging_limits: {bytes: 1073741824, files: 16}, peers}), {mode: 0o600});
 const launch = async site => {
-  const client = new ProteanClient(app.command, ['--offline', '--state-dir', site.state, '--placement-config', site.config], {cwd: app.data, env: {PATH: '/nonexistent'}});
+  const client = new ProteanClient(app.command, ['--offline', '--state-dir', site.state, '--placement-config', site.config, ...realization], {cwd: app.data, env: {PATH: '/nonexistent'}});
   client.child.stderr.on('data', bytes => process.stderr.write(bytes));
   const initialized = await client.initialize();
   assert.equal(initialized.capabilities.placement, true);

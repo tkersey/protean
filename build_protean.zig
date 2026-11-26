@@ -1,5 +1,6 @@
 const std = @import("std");
 const QualificationGroups = struct {
+    owner: []const []const []const u8,
     adaptive: []const []const []const u8,
     workspace: []const []const []const u8,
 };
@@ -1458,7 +1459,7 @@ const BuildGraph = struct {
             const tests = if (comptime std.mem.eql(u8, group[0], "adaptive"))
                 s.native_graph.testModuleGrouped(checks, suite, s.groups.adaptive, null)
             else
-                s.native_graph.testModuleGrouped(checks, suite, &.{&.{".test"}}, null);
+                s.native_graph.testModuleGrouped(checks, suite, s.groups.owner, null);
             if (linuxX86(s.b.graph.host)) tests.use_llvm = false;
             if (comptime std.mem.eql(u8, group[0], "tasks"))
                 s.nativeEmbeddingDiagnostic(suite);
