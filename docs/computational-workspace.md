@@ -528,10 +528,14 @@ The selection's `level` distinguishes `guest_cut` from `outer_execution`;
 unfinished physical evaluator progress is not a new committed guest cut.
 
 The native controller also advances in bounded physical steps. Its guest
-execution revision changes only when a guest cut is published. Parking,
-eviction, export, or placement retains an unfinished operation as an outer
-capsule with its exact accepted control. Recovery resumes that operation before
-applying newer cancellation intent; an acquired response is consumed once.
+execution revision changes only when a guest cut is published. On the core,
+parking, eviction, export, or placement retains an unfinished operation as an
+outer capsule with its exact accepted control. Recovery resumes that operation
+before applying newer cancellation intent; an acquired response is consumed once.
+A controller on another Kosmos realization publishes a cut at every turn, so it
+never leaves an outer capsule. A saved outer capsule always finishes on the core.
+Controller realization is a declared core episode: the root continues on the
+core until its next cut and then returns to its selected realization.
 
 ### Optional native placement
 

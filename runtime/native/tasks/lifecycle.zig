@@ -30,6 +30,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const rootImage = Controller.rootImage;
         const rootOperation = Controller.rootOperation;
         const rootProvenance = Controller.rootProvenance;
+        const rootRealization = Controller.rootRealization;
         const task = Tasks.task;
         const validateRootOperation = Controller.validateRootOperation;
         pub fn init(
@@ -177,12 +178,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn resident(self: *Self, a: std.mem.Allocator, value: state.Task) !*evaluator.Driver {
             try compatible(self, value);
             if (self.active) |active| {
-                if (active.subject == .root and same(&active.task, &value.id) and
-                    active.execution_revision == value.execution_revision and
-                    active.realization_revision == value.realization_revision)
-                    return active.driver;
+                if (try reusableRoot(self, active, value)) return active.driver;
                 try retire(self, a);
             }
+            return openRoot(self, a, value);
+        }
+        fn reusableRoot(self: *Self, active: task_types.Active, value: state.Task) !bool {
+            if (active.subject != .root or !same(&active.task, &value.id) or
+                active.execution_revision != value.execution_revision or
+                active.realization_revision != value.realization_revision) return false;
+            if (active.root_control != null) return true;
+            if (try active.driver.realization() == active.home) return true;
+            if (!active.core_episode) {
+                if (self.strict_realization) return error.UndeclaredRealizationFallback;
+                self.realization_fallbacks += 1;
+            }
+            return false;
+        }
+        fn openRoot(self: *Self, a: std.mem.Allocator, value: state.Task) !*evaluator.Driver {
+            std.debug.assert(self.active == null);
+            const home = try rootRealization(self, a, value);
             var pending = try rootOperation(self, a, value);
             defer if (pending) |*saved| saved.deinit();
             const root_control =
@@ -249,6 +264,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .driver = driver,
                 .root_control = root_control,
                 .root_cut_ready = root_cut_ready,
+                .home = home,
+                .core_episode = root_control != null,
             };
             if (pending) |saved| if (saved.value.pending) |operation_value| {
                 self.active.?.root_quantum = operation_value.guest_quantum;

@@ -51,7 +51,11 @@ instead of trusting a list of helper names. Native application authors choose po
 and are trusted not to mutate Builder internals or forge admission metadata. Raw
 Horos authoring without the same Protean gate carries no protected-system claim.
 
-The native host delegates to Kosmos and returns original canonical outcomes. Inspection
+The native host delegates to Kosmos and returns original canonical outcomes. The
+build default and a launch override choose the Kosmos realization of the packaged
+semantic core; it is not durable task identity. Programs on any other interpreter
+artifact, including a rewritten one, run on the semantic core. Import validation
+re-observes roots on that core as the reference engine. Inspection
 is a non-authoritative view. Missing input stays parked; cleanup can itself park.
 Killing an execution worker produces no authoritative successor or cleanup proof.
 Content identity, conversation identity and delivery occurrence are distinct; whole

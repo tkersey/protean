@@ -88,6 +88,7 @@ const Storage = struct {
 const ProgramStorage = struct {
     parent: std.mem.Allocator,
     prepared: kosmos.Prepared,
+    core_reference: ?kosmos.Prepared = null,
     image: kosmos.RuntimeCapsule.Reference,
     residents: usize = 0,
 };
@@ -121,12 +122,23 @@ pub const Program = opaque {
             image,
             artifact,
         ) else try kosmos.Prepared.initRealization(a, image, selected);
+        errdefer owner.prepared.deinit();
         select(&owner.prepared);
         std.debug.assert(runtime == null or owner.prepared.realization == .core);
+        if (owner.prepared.realization != .core) {
+            owner.core_reference = try owner.prepared.clone();
+            owner.core_reference.?.realization = .core;
+        }
         return @ptrCast(owner);
     }
     pub fn realization(self: *Program) kosmos.Realization {
         return self.storage().prepared.realization;
+    }
+    pub fn reference(self: *Program) *const kosmos.Prepared {
+        const owner = self.storage();
+        const selected = if (owner.core_reference) |*core| core else &owner.prepared;
+        std.debug.assert(selected.realization == .core);
+        return selected;
     }
     pub fn close(self: *Program) !void {
         const owner = self.storage();
@@ -136,6 +148,7 @@ pub const Program = opaque {
     fn destroyUnreferenced(self: *Program) void {
         const owner = self.storage();
         std.debug.assert(owner.residents == 0);
+        if (owner.core_reference) |*core| core.deinit();
         owner.prepared.deinit();
         owner.parent.destroy(owner);
     }
@@ -325,12 +338,26 @@ pub const Driver = opaque {
         program: *Program,
         instance: data.invocation.Instance,
     ) !*Driver {
+        return startPrepared(a, program, &program.storage().prepared, instance);
+    }
+    pub fn startReference(
+        a: std.mem.Allocator,
+        program: *Program,
+        instance: data.invocation.Instance,
+    ) !*Driver {
+        return startPrepared(a, program, program.reference(), instance);
+    }
+    fn startPrepared(
+        a: std.mem.Allocator,
+        program: *Program,
+        prepared: *const kosmos.Prepared,
+        instance: data.invocation.Instance,
+    ) !*Driver {
         const owner = try a.create(Storage);
         errdefer a.destroy(owner);
         owner.parent = a;
         owner.program = program;
         owner.own_program = false;
-        const prepared = &program.storage().prepared;
         owner.resident = switch (instance) {
             .initial_args => |args| try kosmos.Resident.start(a, prepared, args),
             .state => |state| try kosmos.Resident.restore(a, prepared, state),

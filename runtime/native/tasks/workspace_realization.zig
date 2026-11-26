@@ -504,6 +504,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             runtime: *kosmos.RuntimeArtifact,
         ) !Admission {
             const driver = try resident(self, a, parent);
+            self.active.?.declareCoreEpisode();
             const source_code = try driver.runtimeBytes(a);
             defer a.free(source_code);
             const target_code = try runtime.encode(a);

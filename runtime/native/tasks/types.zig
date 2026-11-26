@@ -274,7 +274,14 @@ pub const Active = struct {
     root_control: ?[]u8 = null,
     root_quantum: u64 = 0,
     root_cut_ready: bool = false,
+    home: kosmos.Realization = .core,
+    core_episode: bool = false,
     driver: *evaluator.Driver,
+
+    pub fn declareCoreEpisode(self: *Active) void {
+        std.debug.assert(self.subject == .root);
+        self.core_episode = true;
+    }
 };
 
 pub fn same(a: []const u8, b: []const u8) bool {

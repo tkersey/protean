@@ -171,8 +171,22 @@ with `--kosmos-realization core|direct`. The selection is not durable task
 identity: relaunching the same executable with another realization keeps saved
 tasks compatible. Programs that run any other interpreter artifact, including a
 rewritten one, always use the semantic core. Only test builds accept `lockstep`,
-through `-Dtest-realization` or an explicit test profile. In this release a root
-that starts on `direct` continues on the core from its first advance.
+through `-Dtest-realization` or an explicit test profile.
+
+A root whose resident runs on a realization other than the core advances by
+publication: each owner turn applies the accepted control and publishes one cut
+of at most 256 guest transitions, with its outcome and checkpoint, in one Kosmos
+publication. There is no base-step preemption inside a guest transition, so no
+unfinished operation outlives the turn. The eight-turn resident burst and
+outer-capsule suspension apply only to core residents. An outer capsule saved by
+an earlier core resident (park, eviction, export or placement of an unfinished
+operation) finishes on the core; the root returns to its selected realization at
+its next cut. Archive import and placement re-observe every application root on
+the reference engine, the packaged semantic core, whatever realization the
+importing service selected. Allocation failure there remains `OutOfMemory`.
+A root that silently leaves its realization outside a declared core episode
+fails test builds with `UndeclaredRealizationFallback`; product services count it
+in `realization_fallbacks` and return the root to its realization.
 
 ## Operate a task
 
@@ -282,6 +296,9 @@ new admissions append behind existing continuations. With a fixed set of `N`
 continuously eligible tasks and continued host pumping, a task has at most `N-1`
 peer transitions ahead of its next turn. A drive executes at most 256 Kosmos
 steps; storage, restoration and adapter work do not have a wall-clock deadline.
+On the core a turn pumps at most 65,536 base steps, and a resident keeps at most
+eight bounded turns before a queued peer runs. On another realization one turn is
+one published cut, and the next peer runs at the following pump.
 The deterministic native fixture checks both initial yielders reach execution
 revision 1 in two pumps and a newcomer cannot overtake queued continuations.
 With one acquisition held and six peers admitted, its 35-pump observation window

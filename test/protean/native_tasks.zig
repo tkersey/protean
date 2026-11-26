@@ -8468,6 +8468,7 @@ test "resident computation yields to queued peers at a cut or eight bounded owne
     try fixture.initApplication();
     try fixture.initPaths();
     try fixture.initOwner();
+    try std.testing.expectEqual(.core, fixture.service.program.realization());
     const first = try fixture.service.submit(fixture.frame, "resident-first", 10);
     const peer = try fixture.service.submit(fixture.frame, "resident-peer", 20);
     var retained_turns: u32 = 0;
@@ -8500,6 +8501,7 @@ fn controllerMicroprogress(comptime moving: bool) !void {
     try fixture.initApplication();
     try fixture.initPaths();
     try fixture.initOwner();
+    try std.testing.expectEqual(.core, fixture.service.program.realization());
     try fixture.captureProgress();
     try fixture.forgeRootOperation();
     try fixture.configurePlacement();
@@ -8654,7 +8656,7 @@ const ControllerMicroprogressFixture = struct {
         self.handlers_live = true;
         self.profile = .{ .id = "offline", .runtime_identity = @splat(
             42,
-        ), .bytes = "controller-profile", .authority = .{
+        ), .bytes = "controller-profile", .realization = .core, .authority = .{
             .grants = &.{},
             .principal = "test",
             .tenant = "test",
@@ -9917,3 +9919,540 @@ fn settledCut(
         .result = if (saved.value.result) |result| result.digest else null,
     };
 }
+
+test "an undeclared core-only call on a reused direct root is a detected fallback" {
+    for ([_]bool{ true, false }) |strict| try undeclaredFallback(strict);
+}
+
+test "a declared controller realization returns the root to its home realization" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fairRealizationOwner(&fixture, .direct);
+    const id = try directYielder(&fixture, "realize-home");
+    var saved = try fixture.service.task(fixture.frame, id);
+    defer saved.deinit();
+    _ = try fixture.service.workspaceRealizeController(fixture.frame, "realize-packaged", id, .{
+        .expected = .{ .cut = .{
+            .epoch = saved.value.controller_epoch,
+            .execution_revision = saved.value.execution_revision,
+            .realization_revision = saved.value.realization_revision,
+        } },
+        .runtime = .{ .packaged = .{} },
+    });
+    const realized = fixture.service.active.?;
+    try std.testing.expect(realized.core_episode);
+    try std.testing.expectEqual(.core, try realized.driver.realization());
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    try std.testing.expectEqual(0, fixture.service.realization_fallbacks);
+    const returned = fixture.service.active.?;
+    try std.testing.expect(!returned.core_episode);
+    try std.testing.expectEqual(.direct, try returned.driver.realization());
+    var advanced = try fixture.service.task(fixture.frame, id);
+    defer advanced.deinit();
+    const execution = saved.value.execution_revision + 1;
+    try std.testing.expectEqual(execution, advanced.value.execution_revision);
+    const realization = saved.value.realization_revision + 1;
+    try std.testing.expectEqual(realization, advanced.value.realization_revision);
+}
+
+test "the root branch follows the live resident realization, not the program selection" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    try fixture.initImageWithLength(4096);
+    try fixture.initApplication();
+    try fixture.initPaths();
+    fixture.profile.realization = .direct;
+    try fixture.initOwner();
+    try std.testing.expectEqual(.direct, fixture.service.program.realization());
+    const id = (try fixture.service.submit(fixture.frame, "core-home", 10)).receipt.task;
+    try installCoreHome(&fixture, id);
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    const active = fixture.service.active.?;
+    try std.testing.expect(active.root_control != null);
+    try std.testing.expectEqual(.core, try active.driver.realization());
+    var current = try fixture.service.task(fixture.frame, id);
+    defer current.deinit();
+    try std.testing.expectEqual(0, current.value.execution_revision);
+}
+
+test "legacy outer operations finish on the core and their next resident returns home" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    inline for (.{
+        .{ legacyReopenTranscript, true },
+        .{ legacyMoveTranscript, false },
+    }) |scenario| {
+        const reference = try scenario[0](a, .core);
+        try std.testing.expectEqual(scenario[1], reference.outer_suspends != 0);
+        for ([_]kosmos.Realization{ .direct, .lockstep }) |home| {
+            errdefer std.debug.print("legacy operation diverged: {s}\n", .{@tagName(home)});
+            const candidate = try scenario[0](a, home);
+            try RealizationTranscript.expectEqual(reference, candidate);
+            try std.testing.expectEqual(reference.outer_suspends, candidate.outer_suspends);
+        }
+    }
+}
+
+test "direct turns park export and move without an outer operation and import on the core" {
+    for ([_]kosmos.Realization{ .core, .direct }) |destination| {
+        errdefer std.debug.print("direct placement failed: {s}\n", .{@tagName(destination)});
+        try directPlacement(destination);
+    }
+}
+
+const ImportValidationProbe = struct {
+    var core: usize = 0;
+    var other: usize = 0;
+    var calls: usize = 0;
+    var armed: ?*TransientAllocation = null;
+    var offset: usize = 0;
+    fn observe(selected: kosmos.Realization) anyerror!void {
+        if (selected == .core) core += 1 else other += 1;
+        calls += 1;
+        const transient = armed orelse return;
+        transient.fail_index =
+            if (calls == 1) transient.index + offset else std.math.maxInt(usize);
+    }
+    fn reset() void {
+        core = 0;
+        other = 0;
+        calls = 0;
+    }
+    fn expectCore() !void {
+        try std.testing.expect(core != 0);
+        try std.testing.expectEqual(0, other);
+    }
+};
+
+fn directYielder(fixture: *FairSchedulingFixture, operation: []const u8) ![16]u8 {
+    const id = (try fixture.service.submit(fixture.frame, operation, 0)).receipt.task;
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    const active = fixture.service.active.?;
+    try std.testing.expectEqual(id, active.task);
+    try std.testing.expectEqual(.direct, active.home);
+    try std.testing.expect(!active.core_episode and active.root_control == null);
+    try std.testing.expectEqual(.direct, try active.driver.realization());
+    return id;
+}
+
+fn undeclaredFallback(strict: bool) !void {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fairRealizationOwner(&fixture, .direct);
+    try std.testing.expect(fixture.service.strict_realization);
+    fixture.service.strict_realization = strict;
+    const id = try directYielder(&fixture, "fallback-yielder");
+    const head = fixture.namespace.store.head;
+    _ = try fixture.service.active.?.driver.runtimeBinding();
+    try std.testing.expectEqual(.core, try fixture.service.active.?.driver.realization());
+    if (strict) {
+        try std.testing.expectError(
+            error.UndeclaredRealizationFallback,
+            fixture.service.pump(fixture.frame),
+        );
+        try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
+        try std.testing.expectEqual(0, fixture.service.realization_fallbacks);
+        return;
+    }
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    try std.testing.expectEqual(1, fixture.service.realization_fallbacks);
+    try std.testing.expectEqual(id, fixture.service.active.?.task);
+    try std.testing.expectEqual(.direct, try fixture.service.active.?.driver.realization());
+    var advanced = try fixture.service.task(fixture.frame, id);
+    defer advanced.deinit();
+    try std.testing.expectEqual(2, advanced.value.execution_revision);
+}
+
+fn installCoreHome(fixture: *ControllerMicroprogressFixture, id: [16]u8) !void {
+    var saved = try fixture.service.task(fixture.frame, id);
+    defer saved.deinit();
+    const previous = fixture.service.active.?;
+    try std.testing.expectEqual(.direct, try previous.driver.realization());
+    try previous.driver.retire();
+    try previous.driver.destroy();
+    fixture.service.active = null;
+    const checkpoint =
+        try fixture.namespace.store.object(fixture.frame, saved.value.checkpoint, null);
+    var runtime = try fixture.service.program.retainRuntime();
+    defer runtime.deinit();
+    const driver = try native.testing.evaluator.Driver.openSelected(
+        fixture.service.allocator,
+        fixture.image,
+        .{ .state = checkpoint },
+        &runtime,
+    );
+    fixture.service.active = .{
+        .task = id,
+        .execution_revision = saved.value.execution_revision,
+        .realization_revision = saved.value.realization_revision,
+        .home = .core,
+        .driver = driver,
+    };
+}
+
+fn rootPending(namespace: *native.Namespace, frame: std.mem.Allocator, id: [16]u8) !bool {
+    const identity = native.testing.state.controllerExecutionIdentity(id);
+    const bytes = (try namespace.store.recordBytes(frame, "root_operation", identity, id)) orelse
+        return false;
+    const saved =
+        try protean.contracts.decodeOwned(native.testing.state.RootOperation, frame, bytes);
+    return saved.value.pending != null;
+}
+
+fn expectArchiveCut(frame: std.mem.Allocator, path: []const u8, id: [16]u8) !void {
+    const archive = native.testing.archive;
+    var reader = try archive.Reader.open(frame, path);
+    defer reader.deinit();
+    const identity = native.testing.state.controllerExecutionIdentity(id);
+    const body = archive.record(reader.manifest.value, .root_operation, identity) orelse return;
+    const bytes = try reader.object(frame, body, null);
+    const saved =
+        try protean.contracts.decodeOwned(native.testing.state.RootOperation, frame, bytes);
+    try std.testing.expect(saved.value.pending == null);
+}
+
+fn resumeParked(service: anytype, frame: std.mem.Allocator, id: [16]u8) !void {
+    var parked = try service.task(frame, id);
+    defer parked.deinit();
+    if (parked.value.schedule != .parked) return;
+    _ = try service.resumeTask(frame, "resume-realization", id, parked.value.revision);
+}
+
+fn finishHome(
+    service: anytype,
+    frame: std.mem.Allocator,
+    id: [16]u8,
+    home: kosmos.Realization,
+) !void {
+    for (0..4096) |_| {
+        if (try service.pump(frame) == .idle) break;
+        const active = service.active orelse continue;
+        if (active.root_control == null)
+            try std.testing.expectEqual(home, try active.driver.realization());
+    } else return error.UnfinishedHomeRound;
+    try std.testing.expectEqual(0, service.realization_fallbacks);
+    var finished = try service.task(frame, id);
+    defer finished.deinit();
+    try std.testing.expectEqual(.completed, finished.value.outcome_kind);
+}
+
+fn finishLegacy(
+    service: anytype,
+    frame: std.mem.Allocator,
+    id: [16]u8,
+    home: kosmos.Realization,
+) !void {
+    try resumeParked(service, frame, id);
+    for (0..4096) |_| {
+        try std.testing.expectEqual(.progressed, try service.pump(frame));
+        const active = service.active.?;
+        try std.testing.expectEqual(.core, try active.driver.realization());
+        try std.testing.expect(active.core_episode);
+        var current = try service.task(frame, id);
+        defer current.deinit();
+        if (current.value.execution_revision != 0) break;
+        try std.testing.expect(active.root_control != null);
+    } else return error.UnfinishedLegacyOperation;
+    try std.testing.expect(service.active.?.root_control == null);
+    try std.testing.expectEqual(.progressed, try service.pump(frame));
+    try std.testing.expectEqual(home, try service.active.?.driver.realization());
+    if (home != .core) try std.testing.expect(!service.active.?.core_episode);
+    try finishHome(service, frame, id, home);
+}
+
+fn legacyOwner(fixture: *ControllerMicroprogressFixture) !void {
+    try fixture.initImageWithLength(4096);
+    try fixture.initApplication();
+    try fixture.initPaths();
+    try fixture.initOwner();
+    try std.testing.expectEqual(.core, fixture.service.program.realization());
+}
+
+fn legacyPark(fixture: *ControllerMicroprogressFixture) ![16]u8 {
+    fixture.submitted = try fixture.service.submit(fixture.frame, "legacy-operation", 10);
+    const id = fixture.submitted.receipt.task;
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    try std.testing.expect(fixture.service.active.?.root_control != null);
+    try fixture.service.park(fixture.frame);
+    var parked = try fixture.service.task(fixture.frame, id);
+    defer parked.deinit();
+    try std.testing.expectEqual(0, parked.value.execution_revision);
+    try std.testing.expect(try rootPending(&fixture.namespace, fixture.frame, id));
+    return id;
+}
+
+fn legacyReopenTranscript(
+    a: std.mem.Allocator,
+    home: kosmos.Realization,
+) anyerror!RealizationTranscript {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    try legacyOwner(&fixture);
+    try RealizationTranscript.install(&fixture.namespace);
+    const id = try legacyPark(&fixture);
+    try fixture.service.close(fixture.frame);
+    fixture.service_live = false;
+    fixture.profile.realization = home;
+    fixture.service = try native.tasks.Service(FairTypes).init(
+        fixture.a,
+        fixture.io,
+        &fixture.namespace,
+        fixture.assets,
+        &fixture.application,
+        fixture.handlers,
+        fixture.profile,
+    );
+    fixture.service_live = true;
+    try finishLegacy(&fixture.service, fixture.frame, id, home);
+    return RealizationTranscript.collect(a, &fixture.namespace);
+}
+
+fn legacyMoveTranscript(
+    a: std.mem.Allocator,
+    home: kosmos.Realization,
+) anyerror!RealizationTranscript {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = true };
+    defer fixture.deinit();
+    try legacyOwner(&fixture);
+    const id = try legacyPark(&fixture);
+    try fixture.configurePlacement();
+    try moveOwner(&fixture, home, true);
+    try finishLegacy(&fixture.imported, fixture.frame, id, home);
+    return RealizationTranscript.collect(a, &fixture.destination);
+}
+
+fn moveOwner(
+    fixture: *ControllerMicroprogressFixture,
+    destination: kosmos.Realization,
+    outer: bool,
+) !void {
+    fixture.service.profile.placement = &fixture.source_config;
+    const cut = try fixture.service.placementCut(fixture.frame, fixture.subject);
+    try std.testing.expectEqual(outer, cut.outer != null);
+    _ = try fixture.service.placementFreeze(
+        fixture.frame,
+        fixture.subject,
+        "destination",
+        cut,
+        @splat(34),
+    );
+    fixture.offer = try fixture.service.placementOffer(
+        fixture.frame,
+        fixture.subject,
+        "destination",
+        fixture.bundle,
+    );
+    try fixture.service.close(fixture.frame);
+    fixture.service_live = false;
+    try fixture.namespace.close();
+    fixture.namespace_live = false;
+    fixture.failing = std.testing.FailingAllocator.init(fixture.a, .{});
+    fixture.destination_profile = fixture.profile;
+    fixture.destination_profile.realization = destination;
+    fixture.destination_profile.placement = &fixture.destination_config;
+    try fixture.openDestination(fixture.copy_path, fixture.destination_profile);
+    try RealizationTranscript.install(&fixture.destination);
+    fixture.imported.import_validation_probe = ImportValidationProbe.observe;
+    ImportValidationProbe.reset();
+    const decision = try fixture.imported.placementAccept(
+        fixture.frame,
+        "realization-accept",
+        "source",
+        fixture.offer.?,
+        fixture.bundle,
+    );
+    try std.testing.expect(decision.value.verdict == .accepted);
+    try ImportValidationProbe.expectCore();
+}
+
+fn directPlacement(destination: kosmos.Realization) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    try fixture.initImageWithLength(4096);
+    try fixture.initApplication();
+    try fixture.initPaths();
+    fixture.profile.realization = .direct;
+    try fixture.initOwner();
+    try RealizationTranscript.install(&fixture.namespace);
+    const id = try directPark(&fixture);
+    try directExport(&fixture, id, destination);
+    try fixture.configurePlacement();
+    try moveOwner(&fixture, destination, false);
+    var moved = try fixture.imported.task(fixture.frame, id);
+    defer moved.deinit();
+    try std.testing.expectEqual(2, moved.value.execution_revision);
+    try std.testing.expect(!try rootPending(&fixture.destination, fixture.frame, id));
+    try resumeParked(&fixture.imported, fixture.frame, id);
+    try finishHome(&fixture.imported, fixture.frame, id, destination);
+}
+
+fn directPark(fixture: *ControllerMicroprogressFixture) ![16]u8 {
+    fixture.submitted = try fixture.service.submit(fixture.frame, "direct-park", 10);
+    const id = fixture.submitted.receipt.task;
+    for (0..2) |_| {
+        try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+        const active = fixture.service.active.?;
+        try std.testing.expect(active.root_control == null and active.outer_operation == null);
+        try std.testing.expectEqual(.direct, try active.driver.realization());
+    }
+    try fixture.service.park(fixture.frame);
+    var parked = try fixture.service.task(fixture.frame, id);
+    defer parked.deinit();
+    try std.testing.expectEqual(2, parked.value.execution_revision);
+    try std.testing.expect(!try rootPending(&fixture.namespace, fixture.frame, id));
+    const transcript = try RealizationTranscript.collect(fixture.frame, &fixture.namespace);
+    try std.testing.expectEqual(0, transcript.outer_suspends);
+    try std.testing.expectEqual(2, transcript.advances);
+    return id;
+}
+
+fn directExport(
+    fixture: *ControllerMicroprogressFixture,
+    id: [16]u8,
+    destination: kosmos.Realization,
+) !void {
+    const path = try std.fmt.allocPrint(fixture.frame, "{s}/direct-export.bundle", .{
+        fixture.path_buffer[0..fixture.length],
+    });
+    _ = try fixture.service.exportCheckpoint(fixture.frame, id, path);
+    try expectArchiveCut(fixture.frame, path, id);
+    var source = try fixture.service.task(fixture.frame, id);
+    defer source.deinit();
+    try fixture.service.close(fixture.frame);
+    fixture.service_live = false;
+    try fixture.namespace.close();
+    fixture.namespace_live = false;
+    var profile = fixture.profile;
+    profile.realization = destination;
+    try importDirectArchive(fixture, profile, path, source.value);
+    try fixture.initOwner();
+}
+
+const ImportFault = enum { service, validation };
+
+fn importDirectArchive(
+    fixture: *ControllerMicroprogressFixture,
+    profile: native.tasks.Profile,
+    path: []const u8,
+    source: native.testing.state.Task,
+) !void {
+    for ([_]ImportFault{ .service, .validation }) |fault| {
+        const destination = try std.fmt.allocPrint(fixture.frame, "{s}/import-{s}", .{
+            fixture.path_buffer[0..fixture.length],
+            @tagName(fault),
+        });
+        try importArchiveUnderFaults(fixture, profile, destination, path, source, fault);
+    }
+}
+
+fn importArchiveUnderFaults(
+    fixture: *ControllerMicroprogressFixture,
+    profile: native.tasks.Profile,
+    destination: []const u8,
+    path: []const u8,
+    source: native.testing.state.Task,
+    fault: ImportFault,
+) !void {
+    var namespace = try native.Namespace.open(fixture.a, fixture.io, destination);
+    defer expectCleanup(namespace.close());
+    var failing: TransientAllocation = .{ .parent = fixture.a };
+    var frame: TransientAllocation = .{ .parent = fixture.frame };
+    var service = try native.tasks.Service(FairTypes).init(
+        failing.allocator(),
+        fixture.io,
+        &namespace,
+        fixture.assets,
+        &fixture.application,
+        fixture.handlers,
+        profile,
+    );
+    defer expectCleanup(service.close(fixture.frame));
+    service.import_validation_probe = ImportValidationProbe.observe;
+    ImportValidationProbe.reset();
+    ImportValidationProbe.armed = if (fault == .validation) &frame else null;
+    defer ImportValidationProbe.armed = null;
+    const injected = if (fault == .validation) &frame else &failing;
+    try importFaults(&service, injected, &namespace, frame.allocator(), path, fault);
+    try ImportValidationProbe.expectCore();
+    var imported = try service.task(fixture.frame, source.id);
+    defer imported.deinit();
+    try std.testing.expectEqualDeep(source.checkpoint, imported.value.checkpoint);
+    try std.testing.expectEqualDeep(source.outcome, imported.value.outcome);
+}
+
+fn importFaults(
+    service: *native.tasks.Service(FairTypes),
+    injected: *TransientAllocation,
+    namespace: *native.Namespace,
+    frame: std.mem.Allocator,
+    path: []const u8,
+    fault: ImportFault,
+) !void {
+    const head = namespace.store.head;
+    for (0..1 << 16) |offset| {
+        ImportValidationProbe.calls = 0;
+        ImportValidationProbe.offset = offset;
+        if (fault == .service) injected.fail_index = injected.index + offset;
+        const result = service.importCheckpoint(frame, "realization-import", path);
+        injected.fail_index = std.math.maxInt(usize);
+        const err = if (result) |_| return else |err| err;
+        const validated = fault == .service or ImportValidationProbe.calls == 1;
+        if (err == error.OutOfMemory and validated and !namespace.store.fenced and
+            std.meta.eql(head, namespace.store.head)) continue;
+        std.debug.print("import fault {s} at {d}: {s}, validated {}, fenced {}\n", .{
+            @tagName(fault),
+            offset,
+            @errorName(err),
+            validated,
+            namespace.store.fenced,
+        });
+        return error.ImportFaultNotRetryable;
+    }
+    return error.UnfinishedImportFaults;
+}
+
+const TransientAllocation = struct {
+    parent: std.mem.Allocator,
+    index: usize = 0,
+    fail_index: usize = std.math.maxInt(usize),
+
+    fn allocator(self: *TransientAllocation) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *TransientAllocation = @ptrCast(@alignCast(context));
+        defer self.index += 1;
+        if (self.index == self.fail_index) return null;
+        return self.parent.rawAlloc(len, alignment, ra);
+    }
+    fn resize(
+        context: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        len: usize,
+        ra: usize,
+    ) bool {
+        const self: *TransientAllocation = @ptrCast(@alignCast(context));
+        return self.parent.rawResize(memory, alignment, len, ra);
+    }
+    fn remap(
+        context: *anyopaque,
+        memory: []u8,
+        alignment: std.mem.Alignment,
+        len: usize,
+        ra: usize,
+    ) ?[*]u8 {
+        const self: *TransientAllocation = @ptrCast(@alignCast(context));
+        return self.parent.rawRemap(memory, alignment, len, ra);
+    }
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *TransientAllocation = @ptrCast(@alignCast(context));
+        self.parent.rawFree(memory, alignment, ra);
+    }
+};

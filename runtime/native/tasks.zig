@@ -83,6 +83,12 @@ pub fn Service(comptime Types: type) type {
         compiler_facts: ?*CompilerFacts = null,
         root_drive_probe: if (@import("builtin").is_test) ?*const fn () anyerror!void else void =
             if (@import("builtin").is_test) null else {},
+        import_validation_probe: if (@import("builtin").is_test)
+            ?*const fn (kosmos.Realization) anyerror!void
+        else
+            void = if (@import("builtin").is_test) null else {},
+        strict_realization: bool = @import("builtin").is_test,
+        realization_fallbacks: u64 = 0,
         // Import may use ordinary mutation projections only through an existing
         // matching receipt. Missing receipts must never execute a new mutation.
         workspace_replay: ?struct {

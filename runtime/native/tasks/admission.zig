@@ -85,7 +85,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const driver = try evaluator.Driver.start(self.allocator, self.program, .{
                 .initial_args = execution_input,
             });
-            self.active = .{ .task = task_id, .execution_revision = 0, .driver = driver };
+            self.active = .{
+                .task = task_id,
+                .execution_revision = 0,
+                .home = self.program.realization(),
+                .driver = driver,
+            };
             errdefer if (!store(self).fenced) {
                 retire(self, a) catch {
                     store(self).fence();

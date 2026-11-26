@@ -200,17 +200,46 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.CorruptState;
             return value.image;
         }
+        fn programRoot(self: *Self, a: std.mem.Allocator, value: state.Task) !bool {
+            if (value.controller_runtime != null) return false;
+            return std.meta.eql(try rootImage(self, a, value), value.image);
+        }
+        pub fn rootRealization(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: state.Task,
+        ) !kosmos.Realization {
+            return if (try programRoot(self, a, value)) self.program.realization() else .core;
+        }
         pub fn rootDriver(
             self: *Self,
             a: std.mem.Allocator,
             value: state.Task,
             instance: data.invocation.Instance,
         ) !*evaluator.Driver {
-            const reference = try rootImage(self, a, value);
-            if (value.controller_runtime == null and std.meta.eql(reference, value.image))
+            if (try programRoot(self, a, value))
                 return evaluator.Driver.start(self.allocator, self.program, instance);
-            const image = try store(self).objectContent(a, reference, null);
-            defer a.free(image.bytes);
+            return selectedRootDriver(self, a, value, instance);
+        }
+        pub fn referenceRootDriver(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: state.Task,
+            instance: data.invocation.Instance,
+        ) !*evaluator.Driver {
+            if (try programRoot(self, a, value))
+                return evaluator.Driver.startReference(self.allocator, self.program, instance);
+            return selectedRootDriver(self, a, value, instance);
+        }
+        fn selectedRootDriver(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: state.Task,
+            instance: data.invocation.Instance,
+        ) !*evaluator.Driver {
+            const reference = try rootImage(self, a, value);
+            const image = try store(self).object(a, reference, null);
+            defer a.free(image);
             var runtime =
                 try controllerRuntime(self, a, value.id, reference, value.controller_runtime);
             defer runtime.deinit();

@@ -8,6 +8,7 @@ const discovery = @import("../discovery.zig");
 const json = @import("../json.zig");
 const values = @import("../values.zig");
 const archive_api = @import("../archive.zig");
+const evaluator = @import("../driver.zig");
 const task_types = @import("types.zig");
 const Admission = task_types.Admission;
 const PlacementImport = task_types.PlacementImport;
@@ -32,7 +33,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const replay = Records.replay;
         const retire = Lifecycle.retire;
         const retirePlacementFiles = Transport.retirePlacementFiles;
-        const rootDriver = Controller.rootDriver;
+        const referenceRootDriver = Controller.referenceRootDriver;
         const rootOperation = Controller.rootOperation;
         const store = Lifecycle.store;
         const validateArchiveAdmissions = Occurrences.validateArchiveAdmissions;
@@ -567,13 +568,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const guest_checkpoint =
                     try store(self).object(self.allocator, value.checkpoint, null);
                 defer self.allocator.free(guest_checkpoint);
-                break :restored try rootDriver(self, a, value, .{ .state = guest_checkpoint });
+                break :restored try referenceRootDriver(
+                    self,
+                    a,
+                    value,
+                    .{ .state = guest_checkpoint },
+                );
             };
             var driver_live = true;
             defer if (driver_live) {
                 driver.retire() catch store(self).fence();
                 driver.destroy() catch store(self).fence();
             };
+            try probeImportValidation(self, driver);
             const publication = try driver.drive(a, .none, 0);
             const observed = publication.outcome;
             defer a.free(observed);
@@ -588,12 +595,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!same(@tagName(decoded.value), @tagName(value.outcome_kind)))
                 return error.InvalidArchive;
             try validateCancellation(a, value, decoded.value, checkpoint);
+            try probeImportValidation(self, driver);
             // All guest/cut checks are complete. Result mapping consumes the
             // separately owned outcome, so it need not overlap the evaluator.
             try driver.retire();
             try driver.destroy();
             driver_live = false;
             try validateImportedOutcome(self, a, value, pending, decoded.value);
+        }
+        fn probeImportValidation(self: *Self, driver: *evaluator.Driver) !void {
+            if (comptime @import("builtin").is_test)
+                if (self.import_validation_probe) |probe| try probe(try driver.realization());
         }
         fn validateImportedOutcome(
             self: *Self,
