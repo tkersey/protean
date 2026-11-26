@@ -53,8 +53,11 @@ The macOS workflow runs four lanes on the self-hosted runner, one job each and
 one at a time (`max-parallel: 1`), then a terminal `macOS fallback` job that
 requires all four. Each lane runs `zig build qualify -- --lane NAME` with its own
 600-second deadline, and its job fails unless it finishes within 600 seconds of
-the lane's own start. The lanes are recorded under `lanes` in
-`tools/native/qualification_groups.json`:
+the lane's own start. The 600 seconds bound each lane, not the fallback run: the
+owner chose this per-lane budget on 2026-11-26, so the four serial lanes may
+together take up to 2,400 seconds plus queueing, and the 600-second limit on the
+whole run applies only to the hosted workflow. The lanes are recorded under
+`lanes` in `tools/native/qualification_groups.json`:
 
 | Lane | Groups | Checks |
 | --- | --- | --- |
@@ -130,6 +133,21 @@ hosted run does. The runner keeps a persistent cache directory, advertised as
 dispatched commit directly on the Mac as its owner. A run with an empty cache can
 exceed ten minutes per lane.
 
+`max-parallel: 1` serializes only this workflow's lanes. The Mac hosts two
+self-hosted runners, registered separately with GitHub (`actions/runners`):
+`mac-backup-protean-macos` for this repository and `mac-backup-paredros-macos`
+for PAREDROS, both online with the labels `self-hosted`, `macOS`, `ARM64` and
+`mac-backup`. Locally each is its own launchd service
+(`actions.runner.tkersey-protean.mac-backup-protean-macos` and
+`actions.runner.tkersey-paredros.mac-backup-paredros-macos`) with its own work
+folder under `~/actions-runners` and its own cache (`PROTEAN_CI_CACHE`,
+`PAREDROS_CI_CACHE`). Each runner takes one job at a time, but nothing orders the
+two: a Protean fallback lane can run at the same time as a PAREDROS job on the
+Mac, such as its macOS fallback or its `simulation` build and run, and both share
+the 12 cores with any local builds. In the last 60 runs of each repository the
+two runners' jobs did not overlap. The lane times below are for the load averages
+given with them; a concurrent PAREDROS job raises that load like any other build.
+
 A Linux container under Rosetta could not fit the Linux lanes in 600 seconds:
 its emulated compiler took 422 seconds to build the product alone.
 
@@ -139,20 +157,25 @@ its emulated compiler took 422 seconds to build the product alone.
 and `zig build qualify` prints the record when it starts a lane or group. They
 were measured with `zig build qualify` on a 12-core Apple silicon Mac shared with
 other builds. Cold means the lane compiled a new candidate's binaries; warm
-means they were cached. The cold lanes ran in order in one full run of a
-candidate that differed from the measured head only by one unused constant, so
-the `downstream` lane found the product the `native` lane had just built; it
-always builds the consumer from fresh sources. Load averages were 3 to 12 for
-the cold run and 10 to 27 for the warm run.
+means they were cached. The `native`, `realization-direct` and
+`realization-lockstep` cold figures come from one full run of a candidate that
+differed from the measured head only by one unused constant, at load averages of
+3 to 12; the warm run had load averages of 10 to 27. In that run the `downstream`
+lane found the product the `native` lane had just built and took 192 seconds. A
+CI job does not rely on that: the `downstream` cold figure below was measured as
+a separate `zig build qualify -- --lane downstream` on a candidate whose product
+no lane had built, so it built the product (192 seconds) and then the consumer
+from fresh sources with the identity comparison (204 seconds), at load averages
+of 4.7 to 6.2. The consumer is always built from fresh sources.
 
 | Lane | Cold | Warm |
 | --- | --- | --- |
 | `native` (its `native-build-and-tests` group) | 366 s (309 s) | 98 s (72 s) |
-| `downstream` | 192 s | 206 s |
+| `downstream` | 400 s | 206 s |
 | `realization-direct` | 411 s | 80 s |
 | `realization-lockstep` | 414 s | 87 s |
 
-Each lane fits 600 seconds cold at that load, with at least 186 seconds to
+Each lane fits 600 seconds cold at those loads, with at least 186 seconds to
 spare. Under heavier load it does not: with load averages of 14 to 60 from other
 builds, `realization-direct` and `realization-lockstep` each exceeded their
 deadline cold, still compiling or just starting their tests, and passed warm in
@@ -193,8 +216,9 @@ extended diagnostics still include them.
 ## Local feedback
 
 Local verification uses a **600-second wall-clock deadline per lane**,
-including setup and compilation. On Linux full qualification is one lane; on
-macOS it is the four fallback lanes in order, and `--lane NAME` runs one of them.
+including setup and compilation, the per-lane budget the owner chose on
+2026-11-26. On Linux full qualification is one lane; on macOS it is the four
+fallback lanes in order, and `--lane NAME` runs one of them.
 The first lane's deadline counts from `zig build` start. `zig build qualify`
 terminates commands and descendants at the deadline and reports unfinished
 groups as incomplete.

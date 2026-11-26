@@ -44,7 +44,7 @@ jobs:
             exit 1
           fi
           elapsed=$(( $(date +%s) - LANE_STARTED ))
-          echo "Lane ${{ matrix.lane }} from its start through qualification: ${elapsed}s (maximum 600s)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Lane ${{ matrix.lane }} from its start through qualification: ${elapsed}s (maximum 600s per lane, owner decision 2026-11-26)" | tee -a "$GITHUB_STEP_SUMMARY"
           test "$elapsed" -le 600
   macos:
     name: macOS fallback

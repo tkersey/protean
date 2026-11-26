@@ -215,7 +215,7 @@ try {
   pending = lanes.flatMap(lane => lane.groups);
   planned = undefined;
   console.log('Protean local qualification', candidate, process.platform, process.arch,
-    '600s per lane');
+    '600 s per lane (owner decision 2026-11-26)');
   for (const [index, lane] of lanes.entries()) {
     const laneStart = performance.now();
     const laneDeadline = index === 0 ? deadline : laneStart + budget;

@@ -105,9 +105,12 @@ directly.
 
 Use `zig build qualify -- --list` to see the inventory. To investigate groups
 with their prerequisites, run `zig build qualify -- --group NAME[,NAME...]`.
-Every run shares one 600-second deadline, measured from the `zig build`
-invocation. On a translated x86-64 Linux guest on Apple silicon, export
-`ZIG_DEBUG_CMD=1` before invoking Zig.
+Each lane has its own 600-second deadline, the per-lane budget the owner chose
+on 2026-11-26. On Linux the whole run is one lane, measured from the `zig build`
+invocation; on macOS full qualification runs the four fallback lanes in order,
+the first measured from `zig build` start and each later one from its own start.
+On a translated x86-64 Linux guest on Apple silicon, export `ZIG_DEBUG_CMD=1`
+before invoking Zig.
 
 Owner, workspace, correspondence and recurrence suites are diagnostics, not
 qualification. Run them directly with their build steps, for example
@@ -124,7 +127,8 @@ without deleting unrelated local data.
 CI runs the same groups on Linux in six parallel lanes plus TigerStyle. The
 complete workflow must finish within 600 seconds. GitHub-hosted runners run it
 by default. When none of their jobs start, CI runs full macOS qualification on
-the Mac's self-hosted runner as a separate `macOS fallback` check. See
+the Mac's self-hosted runner as a separate `macOS fallback` check, in four serial
+lanes that each must finish within their own 600 seconds. See
 [CI](.github/CI.md). Exact-head results belong to
 the PR; a previous run does not qualify a changed candidate.
 
