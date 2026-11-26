@@ -75,6 +75,7 @@ pub const testing = if (@import("builtin").is_test) struct {
     pub const archive = @import("archive.zig");
     pub const evaluator = @import("driver.zig");
     pub const root_turns = @import("root_turns.zig");
+    pub const Connection = @import("host.zig").Connection;
     pub const workspace_publication = @import("tasks/workspace_publication.zig");
     pub const workspace_consumers = @import("tasks/workspace_consumers.zig");
     pub const workspace_replay = @import("tasks/workspace_replay.zig");

@@ -190,7 +190,10 @@ Every root resident retires through one check, whether it is reused, replaced
 by another task, parked, closed or finished. A root that has left its
 realization for the core outside a declared core episode fails test builds with
 `UndeclaredRealizationFallback`; product services count it in
-`realization_fallbacks` and return the root to its realization. A declared
+`realization_fallbacks` and return the root to its realization. The count is
+product-observable: `initialize` reports it when the connection starts and
+`ping` reports its current value, both as a decimal string, or `null` when the
+launch has no state directory. A declared
 episode ends as soon as the resident is reused still at home, so a declaration
 whose core-only call failed before converting the resident exempts nothing
 later.

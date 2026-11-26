@@ -10161,6 +10161,7 @@ fn undeclaredFallback(strict: bool) !void {
     try fairRealizationOwner(&fixture, .direct);
     try std.testing.expect(fixture.service.strict_realization);
     fixture.service.strict_realization = strict;
+    try expectHostFallbacks(&fixture, .initialize, "0");
     const id = try directYielder(&fixture, "fallback-yielder");
     const head = fixture.namespace.store.head;
     _ = try fixture.service.active.?.driver.runtimeBinding();
@@ -10172,16 +10173,47 @@ fn undeclaredFallback(strict: bool) !void {
         );
         try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
         try std.testing.expectEqual(0, fixture.service.realization_fallbacks);
+        try expectHostFallbacks(&fixture, .ping, "0");
         fixture.service.strict_realization = false;
         return;
     }
     try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
     try std.testing.expectEqual(1, fixture.service.realization_fallbacks);
+    try expectHostFallbacks(&fixture, .ping, "1");
+    try expectHostFallbacks(&fixture, .initialize, "1");
     try std.testing.expectEqual(id, fixture.service.active.?.task);
     try std.testing.expectEqual(.direct, try fixture.service.active.?.driver.realization());
     var advanced = try fixture.service.task(fixture.frame, id);
     defer advanced.deinit();
     try std.testing.expectEqual(2, advanced.value.execution_revision);
+}
+
+fn expectHostFallbacks(
+    fixture: *FairSchedulingFixture,
+    method: native.protocol.Method,
+    expected: []const u8,
+) !void {
+    var client: native.client.Client(FairTypes) = .{ .service = &fixture.service };
+    var connection: native.testing.Connection(FairTypes) = .{
+        .application = &fixture.application,
+        .instance = "fallback-host",
+        .artifact_identity = @splat(0),
+        .client = &client,
+    };
+    var params = native.json.object();
+    var versions: std.array_list.Managed(native.json.Value) = .init(fixture.frame);
+    try versions.append(native.json.string(native.protocol.version));
+    try native.json.put(fixture.frame, &params, "protocol_versions", .{ .array = versions });
+    if (method != .initialize) connection.initialized = true;
+    const response = try connection.call(fixture.frame, .{
+        .id = .{ .integer = 1 },
+        .method = method,
+        .params = if (method == .initialize) params else native.json.object(),
+    });
+    const result = native.json.get(response, "result") orelse return error.MissingResult;
+    const fallbacks = native.json.get(result, "realization_fallbacks") orelse
+        return error.MissingRealizationFallbacks;
+    try std.testing.expectEqualStrings(expected, try native.json.text(fallbacks));
 }
 
 fn crossTaskFallback(strict: bool) !void {
@@ -10208,6 +10240,7 @@ fn crossTaskFallback(strict: bool) !void {
     }
     try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
     try std.testing.expectEqual(1, fixture.service.realization_fallbacks);
+    try expectHostFallbacks(&fixture, .ping, "1");
     try std.testing.expectEqual(second, fixture.service.active.?.task);
     try std.testing.expectEqual(.direct, try fixture.service.active.?.driver.realization());
 }

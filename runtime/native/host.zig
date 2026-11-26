@@ -59,7 +59,7 @@ pub fn reportFailure(err: anyerror) u8 {
     _ = c.write(c.STDERR_FILENO, message.ptr, message.len);
     return 74;
 }
-fn Connection(comptime Types: type) type {
+pub fn Connection(comptime Types: type) type {
     return struct {
         application: *const discovery.Application,
         instance: []const u8,
@@ -71,7 +71,7 @@ fn Connection(comptime Types: type) type {
         limits: protocol.Limits = .{},
         client: ?*client_api.Client(Types) = null,
         launch_profile: ?discovery.LaunchProfile = null,
-        fn call(self: *@This(), a: std.mem.Allocator, request: protocol.Call) !json.Value {
+        pub fn call(self: *@This(), a: std.mem.Allocator, request: protocol.Call) !json.Value {
             if (request.method == .initialize) return self.initialize(a, request);
             if (!self.initialized) return protocol.failure(
                 a,
@@ -142,7 +142,13 @@ fn Connection(comptime Types: type) type {
         fn ping(self: *@This(), a: std.mem.Allocator, request: protocol.Call) !json.Value {
             var result = json.object();
             try json.put(a, &result, "server_instance_id", json.string(self.instance));
+            try json.put(a, &result, "realization_fallbacks", try self.realizationFallbacks(a));
             return protocol.response(a, request.id, result);
+        }
+        fn realizationFallbacks(self: *@This(), a: std.mem.Allocator) !json.Value {
+            const client = self.client orelse return .null;
+            const count = client.service.realization_fallbacks;
+            return json.string(try std.fmt.allocPrint(a, "{d}", .{count}));
         }
         fn describe(self: *@This(), a: std.mem.Allocator, request: protocol.Call) !json.Value {
             const launch = if (self.client) |client|
@@ -288,6 +294,7 @@ fn Connection(comptime Types: type) type {
                 json.string(@tagName(client.service.program.realization()))
             else
                 .null);
+            try json.put(a, &result, "realization_fallbacks", try self.realizationFallbacks(a));
             return protocol.response(a, request.id, result);
         }
         fn describeCapabilities(self: *@This(), a: std.mem.Allocator) !json.Value {

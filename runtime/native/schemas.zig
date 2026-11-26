@@ -759,7 +759,10 @@ fn addControlResults(
         a,
         definitions,
         "ping.result",
-        try shape(a, &.{.{ "server_instance_id", id }}, &.{}),
+        try shape(a, &.{
+            .{ "server_instance_id", id },
+            .{ "realization_fallbacks", try nullable(a, ctx.count) },
+        }, &.{}),
     );
     try json.put(
         a,
@@ -964,6 +967,7 @@ fn addInitialization(ctx: SchemaContext, definitions: *json.Value) !void {
                     "kosmos_realization",
                     try nullable(a, try enumeration(a, &.{ "core", "direct" })),
                 },
+                .{ "realization_fallbacks", try nullable(a, ctx.count) },
             },
             &.{},
         ),
