@@ -5,11 +5,18 @@ permissions:
   contents: read
   actions: read
 jobs:
-  macos:
-    name: macOS fallback
+  lane:
+    name: macOS fallback / ${{ matrix.lane }}
     runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        lane: [native, downstream, realization-direct, realization-lockstep]
     steps:
+      - name: Record the lane start
+        run: echo "LANE_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -22,23 +29,31 @@ jobs:
           mirror: https://zigmirror.com
           use-tool-cache: true
           use-cache: false
-      - name: Qualify the essential macOS set
+      - name: Qualify the lane
         run: |
           if [ -n "${PROTEAN_CI_CACHE:-}" ]; then
             export ZIG_GLOBAL_CACHE_DIR="$PROTEAN_CI_CACHE/zig-global" ZIG_LOCAL_CACHE_DIR="$PROTEAN_CI_CACHE/zig-local"
           fi
-          zig build qualify
-      - name: Require completion within ten minutes
+          zig build qualify -- --lane "${{ matrix.lane }}"
+      - name: Require the lane within ten minutes
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           if [ "$RUN_ATTEMPT" != 1 ]; then
             echo 'Qualification requires the first attempt of its run.'
             exit 1
           fi
-          elapsed=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '(now - (.created_at | fromdate)) | floor')
-          echo "Complete workflow from trigger through qualification: ${elapsed}s (maximum 600s)" | tee -a "$GITHUB_STEP_SUMMARY"
+          elapsed=$(( $(date +%s) - LANE_STARTED ))
+          echo "Lane ${{ matrix.lane }} from its start through qualification: ${elapsed}s (maximum 600s)" | tee -a "$GITHUB_STEP_SUMMARY"
           test "$elapsed" -le 600
+  macos:
+    name: macOS fallback
+    needs: lane
+    if: ${{ always() }}
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 5
+    steps:
+      - name: Require every lane
+        env:
+          LANES: ${{ needs.lane.result }}
+        run: test "$LANES" = success

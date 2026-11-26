@@ -21,12 +21,15 @@ delete env.ZIG_PROGRESS;
 delete env.ZIG_LOCAL_PKG_DIR;
 const listing = options.length === 1 && options[0] === '--list';
 const selection = options.length === 2 && options[0] === '--group' ? options[1].split(',') : null;
-assert(options.length === 0 || listing || selection?.every(Boolean),
-  'usage: zig build qualify [-- --list | -- --group NAME[,NAME...]]');
+const laneName = options.length === 2 && options[0] === '--lane' ? options[1] : null;
+assert(options.length === 0 || listing || selection?.every(Boolean) || laneName,
+  'usage: zig build qualify [-- --list | -- --group NAME[,NAME...] | -- --lane NAME]');
 const source = realpathSync(resolve(import.meta.dirname, '../..'));
 const measuredHost = mac ? 'macOS arm64' : 'Linux x86-64';
-const measured = new Map(JSON.parse(readFileSync(join(source, 'tools/native/qualification_groups.json'))).measured
-  .filter(entry => entry.host === measuredHost).map(entry => [entry.group, entry]));
+const recorded = JSON.parse(readFileSync(join(source, 'tools/native/qualification_groups.json')));
+const measured = new Map(recorded.measured.filter(entry => entry.host === measuredHost)
+  .map(entry => [entry.group, entry]));
+const hostLanes = recorded.lanes.filter(lane => lane.host === measuredHost);
 const seconds = ms => (ms / 1000).toFixed(3) + 's';
 const inputs = '.protean-native/inputs';
 const controller = new AbortController();
@@ -49,10 +52,11 @@ function sharedDeadline() {
 }
 const deadline = sharedDeadline();
 const origin = deadline - budget;
+let activeDeadline = deadline;
 const identityKeys = ['program_sha256', 'application_assets_sha256', 'dependencies', 'compiler', 'target',
   'artifact_zig_backend'];
 const git = (cwd, ...args) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-C', cwd, ...args],
-  {env, encoding: 'utf8', timeout: Math.max(1, Math.ceil(Math.min(budget, deadline - performance.now())))}).trimEnd();
+  {env, encoding: 'utf8', timeout: Math.max(1, Math.ceil(Math.min(budget, activeDeadline - performance.now())))}).trimEnd();
 const clean = cwd => {
   assert.equal(git(cwd, 'status', '--porcelain', '--untracked-files=all',
     '--ignore-submodules=none'), '', 'qualification requires the complete committed candidate');
@@ -154,9 +158,9 @@ function inventory(work, prefix) {
       'check-native-owner-adaptive', 'check-native-recovery-crash', '-Dtest-realization=' + realization), ['setup']);
   add('downstream-identity', [process.execPath, 'test/protean/installations.mjs', inputs, join(prefix, 'bin/protean')], ['product']);
   add('downstream', [process.execPath, 'test/protean/installations.mjs', inputs], ['setup']);
-  const full = ['tigerstyle', 'tigerstyle-integration', 'setup', ...(mac ? ['native-build-and-tests'] :
-    ['authoring-https', 'product', 'laws', 'direct-product', 'direct-smoke']), 'native-smoke', 'native-placement',
-    'realization-placement', 'downstream-identity'];
+  const full = hostLanes.length ? hostLanes : [{name: 'full', groups: ['tigerstyle', 'tigerstyle-integration',
+    'setup', 'authoring-https', 'product', 'laws', 'direct-product', 'direct-smoke', 'native-smoke',
+    'native-placement', 'realization-placement', 'downstream-identity']}];
   return {commands, full};
 }
 
@@ -172,9 +176,17 @@ function selected(commands, names) {
   return [...result];
 }
 
+function plan(commands, full) {
+  if (selection) return [{name: 'selected', groups: selected(commands, selection)}];
+  const lanes = laneName ? full.filter(lane => lane.name === laneName) : full;
+  assert(lanes.length > 0, 'unknown qualification lane: ' + laneName);
+  return lanes.map(lane => ({name: lane.name, groups: selected(commands, lane.groups)}));
+}
+
 if (listing) {
   const {commands, full} = inventory(source, '');
-  console.log('Full qualification:', full.join(', '));
+  for (const lane of plan(commands, full))
+    console.log('Full qualification lane', lane.name, 'runs', lane.groups.join(', '));
   for (const name of commands.keys()) console.log('--group', name, 'runs', selected(commands, [name]).join(', '));
   process.exit(0);
 }
@@ -183,7 +195,7 @@ let lease, pending = [], passed = 0, skipped = 0;
 let planned, invalidSelection;
 try {
   const {commands, full} = inventory(source, '');
-  planned = selection ? selected(commands, selection) : full;
+  planned = plan(commands, full).flatMap(lane => lane.groups);
 } catch (error) { invalidSelection = error; }
 const ran = new Set();
 try {
@@ -199,23 +211,37 @@ try {
   mkdirSync(directory, {recursive: true});
   const work = checkout(directory, candidate);
   const {commands, full} = inventory(work, lease.path);
-  pending = selection ? selected(commands, selection) : [...full];
+  const lanes = plan(commands, full);
+  pending = lanes.flatMap(lane => lane.groups);
   planned = undefined;
   console.log('Protean local qualification', candidate, process.platform, process.arch,
-    '600s shared');
-  while (pending.length) {
-    const name = pending[0], [program, ...args] = commands.get(name).command;
-    const start = performance.now();
-    const conditional = name === 'tigerstyle-integration' && !selection?.includes(name);
-    if (name === 'setup') seedArchives(work);
-    const recorded = measured.get(name);
-    console.log('Starting', name, ...(recorded ? [`(recorded ${recorded.cold} s cold, ${recorded.warm} s warm)`] : []));
-    const code = await runQualificationCommand(program, args, {cwd: work, env, signal: controller.signal,
-      deadline, allowedExitCodes: conditional ? [0, 77] : [0]});
-    if (code === 77) { skipped++; console.log('Skipped', name, '(launcher inputs unchanged)'); }
-    else { passed++; console.log('Passed', name, seconds(performance.now() - start)); }
-    ran.add(name);
-    pending.shift();
+    '600s per lane');
+  for (const [index, lane] of lanes.entries()) {
+    const laneStart = performance.now();
+    const laneDeadline = index === 0 ? deadline : laneStart + budget;
+    activeDeadline = laneDeadline;
+    const recordedLane = measured.get('lane-' + lane.name);
+    console.log('Starting lane', lane.name,
+      ...(recordedLane ? [`(recorded ${recordedLane.cold} s cold, ${recordedLane.warm} s warm)`] : []));
+    for (const name of lane.groups) {
+      if (ran.has(name)) { pending.shift(); continue; }
+      const [program, ...args] = commands.get(name).command;
+      const start = performance.now();
+      const conditional = name === 'tigerstyle-integration' && !selection?.includes(name);
+      if (name === 'setup') seedArchives(work);
+      const recorded = measured.get(name);
+      console.log('Starting', name,
+        ...(recorded ? [`(recorded ${recorded.cold} s cold, ${recorded.warm} s warm)`] : []));
+      const code = await runQualificationCommand(program, args, {cwd: work, env, signal: controller.signal,
+        deadline: laneDeadline, allowedExitCodes: conditional ? [0, 77] : [0]});
+      if (code === 77) { skipped++; console.log('Skipped', name, '(launcher inputs unchanged)'); }
+      else { passed++; console.log('Passed', name, seconds(performance.now() - start)); }
+      ran.add(name);
+      pending.shift();
+    }
+    assert(performance.now() < laneDeadline, 'lane ' + lane.name + ' exceeded its 600 s deadline');
+    const laneOrigin = index === 0 ? origin : laneStart;
+    console.log('Passed lane', lane.name, seconds(performance.now() - laneOrigin));
   }
   const identityPath = process.env.PROTEAN_PRODUCT_IDENTITY;
   if (identityPath && (ran.has('product') || ran.has('native-build-and-tests'))) {
@@ -230,8 +256,8 @@ try {
   lease.release();
   lease = undefined;
   controller.signal.throwIfAborted();
-  assert(performance.now() < deadline, 'deadline exceeded');
-  console.log(selection ? 'Selected groups passed:' : 'Qualified', selection?.join(', ') ?? candidate);
+  console.log(selection ? 'Selected groups passed:' : laneName ? 'Qualified lane ' + laneName + ':' : 'Qualified',
+    selection?.join(', ') ?? candidate);
 } catch (error) {
   console.error(error.message);
   console.error('Incomplete qualification. Remaining groups:', (planned ?? pending).join(', '));

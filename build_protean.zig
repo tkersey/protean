@@ -5,8 +5,10 @@ const QualificationGroups = struct {
     adaptive: []const []const []const u8,
     workspace: []const []const []const u8,
     measured: []const GroupSeconds,
+    lanes: []const Lane,
 };
 const GroupSeconds = struct { group: []const u8, host: []const u8, cold: u32, warm: u32 };
+const Lane = struct { name: []const u8, host: []const u8, groups: []const []const u8 };
 const Graph = struct {
     b: *std.Build,
     optimize: std.lang.Optimize,

@@ -40,10 +40,20 @@
     ["WORK-01", "AUT-07", "OWN-02"],
     ["collected history", "WORK-14", "delegated model interpretation"]
   ],
+  "lanes": [
+    {"name": "native", "host": "macOS arm64", "groups": ["tigerstyle", "tigerstyle-integration",
+      "native-build-and-tests", "native-smoke", "native-placement", "realization-placement"]},
+    {"name": "downstream", "host": "macOS arm64", "groups": ["downstream-identity"]},
+    {"name": "realization-direct", "host": "macOS arm64", "groups": ["realization-direct"]},
+    {"name": "realization-lockstep", "host": "macOS arm64", "groups": ["realization-lockstep"]}
+  ],
   "measured": [
-    {"group": "laws", "host": "macOS arm64", "cold": 226, "warm": 30},
-    {"group": "native-build-and-tests", "host": "macOS arm64", "cold": 411, "warm": 27},
-    {"group": "realization-direct", "host": "macOS arm64", "cold": 396, "warm": 47},
-    {"group": "realization-lockstep", "host": "macOS arm64", "cold": 397, "warm": 69}
+    {"group": "lane-native", "host": "macOS arm64", "cold": 366, "warm": 98},
+    {"group": "lane-downstream", "host": "macOS arm64", "cold": 192, "warm": 206},
+    {"group": "lane-realization-direct", "host": "macOS arm64", "cold": 411, "warm": 80},
+    {"group": "lane-realization-lockstep", "host": "macOS arm64", "cold": 414, "warm": 87},
+    {"group": "native-build-and-tests", "host": "macOS arm64", "cold": 309, "warm": 72},
+    {"group": "realization-direct", "host": "macOS arm64", "cold": 411, "warm": 80},
+    {"group": "realization-lockstep", "host": "macOS arm64", "cold": 414, "warm": 87}
   ]
 }

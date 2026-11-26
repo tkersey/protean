@@ -49,57 +49,94 @@ runs from other repositories. `workflow_run` uses the workflow from the default
 branch. Dispatch the macOS workflow manually to cover a hosted queue that never
 starts.
 
-The macOS workflow has one job, `macOS fallback`, which runs the complete local
-macOS `zig build qualify` on the self-hosted runner: TigerStyle and its launcher
-fixtures, authoring and the bundled-Clang witness, the LLVM product with its smoke
-and placement checks on both realizations, the realization laws, and the
-downstream consumer with its identity comparison. The laws are the `laws` group:
-`check-native-laws` compiles only the root-execution law tests of the owner task
-suite, in the same build as the product, and runs them as four processes. Each
-law test drives its fixtures on the core, direct and lockstep realizations
-itself: transcript agreement and the quantum-zero reply under cancellation,
-drive faults and the post-drive fence, resident handoff and serialization
-counts, park, export and placement without an outer operation, import
-re-observation on the core and its allocation failures, legacy outer capsules,
-the fallback detector, and the core-pinned microprogress, outer-capsule and
-eight-turn tests. The fallback does not run the complete realization owner,
-adaptive and recovery groups, which the hosted realization lanes run: on the
-self-hosted Mac each of them alone needs about 390 to 600 seconds from a cold
-compiler cache.
-It must finish within 600 seconds of its trigger. It is a separate workflow and
-check, so it never replaces or hides a hosted result. It does not exercise Linux
-x86-64, runtime SHA-256 dispatch or the direct backend; the next hosted run does.
-The Apple silicon baseline CPU always has SHA-2, so macOS selects the accelerated
-path at compile time. The runner keeps a
-persistent cache directory, advertised as `PROTEAN_CI_CACHE`, for Zig's global
-and local caches. It executes the dispatched commit directly on the Mac as its
-owner. Its first run with an empty cache can exceed ten minutes.
+The macOS workflow runs four lanes on the self-hosted runner, one job each and
+one at a time (`max-parallel: 1`), then a terminal `macOS fallback` job that
+requires all four. Each lane runs `zig build qualify -- --lane NAME` with its own
+600-second deadline, and its job fails unless it finishes within 600 seconds of
+the lane's own start. The lanes are recorded under `lanes` in
+`tools/native/qualification_groups.json`:
+
+| Lane | Groups | Checks |
+| --- | --- | --- |
+| `native` | `tigerstyle`, `tigerstyle-integration`, `native-build-and-tests`, `native-smoke`, `native-placement`, `realization-placement` | TigerStyle and its launcher fixtures; one build of the LLVM product, authoring, the bundled-Clang witness, the HTTPS endpoint and the realization laws; the product smoke; placement on the default realization and launched with `--kosmos-realization direct`. |
+| `downstream` | `downstream-identity` | The downstream consumer built from fresh sources and its identity comparison with the product. |
+| `realization-direct` | `realization-direct` | The native task owner suite, the adaptive owner suite and the kill/reopen recovery fixture with `-Dtest-realization=direct`, as in the hosted lane. |
+| `realization-lockstep` | `realization-lockstep` | The same suites with `-Dtest-realization=lockstep`, as in the hosted lane. |
+
+So the fallback runs the owner, adaptive, recovery-crash and placement groups on
+direct and lockstep, the same groups as the hosted `native`,
+`realization-direct` and `realization-lockstep` lanes. Full local qualification
+on macOS runs the same four lanes in this order, each against its own 600-second
+deadline; the first lane's deadline counts from `zig build` start.
+
+The laws are the `laws` group: `check-native-laws` compiles only the
+root-execution law tests of the owner task suite, in the same build as the
+product, and runs them as four processes. A failing law prints `law failed with
+error.NAME` before the runner's `Failed Zig test NAME` line, so a law failure is
+distinguishable from a compile, runner or environmental failure, which reports
+no law. The tests and the realizations they drive:
+
+- On core, direct and lockstep: transcript agreement with the quantum-zero
+  reply under cancellation, terminal results and rejection (`root publications
+  agree`); resident handoff and serialization counts (`direct root turns hand the
+  resident`); drive faults and the post-drive fence (`root drive faults`); legacy
+  outer capsules finishing on the core under a core, direct or lockstep home
+  (`legacy outer operations finish`); and the launch selection (`launch
+  realization selects the service`).
+- On a direct source with core and direct destinations: park, export and
+  placement without an outer operation, import re-observation on the core and its
+  allocation failures (`direct turns park`).
+- On direct only: the fallback detector (`undeclared core-only`, both tests),
+  declared core episodes (`declared core episode`, `declared controller
+  realization`) and the live-realization branch (`root branch follows`).
+- On the core only, pinned: microprogress, outer-capsule mobility and the
+  eight-turn burst (`controller microprogress`, `controller outer capsule`,
+  `resident computation yields`).
+
+Every transcript those tests collect also replays each root turn like for like:
+Protean records the turn's input checkpoint, control and quantum as the owner
+handed them to the resident, and the replay runs each task's sequence of turns in
+isolation through core two-phase driving (`beginAdvance`, base-step pumps to the
+cut, then publication) and through one direct publication, and requires the live
+checkpoint and outcome bytes from both. This is the comparison lockstep cannot
+make, since both lockstep engines receive the publication control.
+
+The fallback is a separate workflow and check, so it never replaces or hides a
+hosted result. It does not exercise Linux x86-64 or the direct backend; the next
+hosted run does. The runner keeps a persistent cache directory, advertised as
+`PROTEAN_CI_CACHE`, for Zig's global and local caches. It executes the
+dispatched commit directly on the Mac as its owner. A run with an empty cache can
+exceed ten minutes per lane.
 
 A Linux container under Rosetta could not fit the Linux lanes in 600 seconds:
 its emulated compiler took 422 seconds to build the product alone.
 
-## Measured group times
+## Measured lane times
 
 `tools/native/qualification_groups.json` records these times under `measured`,
-and `zig build qualify` prints the record when it starts a group. They were
-measured with `zig build qualify` on a 12-core Apple silicon Mac shared with
-other builds (load average about 4 to 20). Cold means the candidate's test
-binaries and product were compiled in the run; warm means they were cached.
+and `zig build qualify` prints the record when it starts a lane or group. They
+were measured with `zig build qualify` on a 12-core Apple silicon Mac shared with
+other builds. Cold means the lane compiled a new candidate's binaries; warm
+means they were cached. The cold lanes ran in order in one full run of a
+candidate that differed from the measured head only by one unused constant, so
+the `downstream` lane found the product the `native` lane had just built; it
+always builds the consumer from fresh sources. Load averages were 3 to 12 for
+the cold run and 10 to 27 for the warm run.
 
-| Group | Cold | Warm |
+| Lane | Cold | Warm |
 | --- | --- | --- |
-| `laws` | 226 s | 30 s |
-| `native-build-and-tests` (macOS, includes the laws) | 411 s | 27 s |
-| `realization-direct` | 396 s | 47 s |
-| `realization-lockstep` | 397 s | 69 s |
-| full `zig build qualify` | over 600 s | 245 s |
+| `native` (its `native-build-and-tests` group) | 366 s (309 s) | 98 s (72 s) |
+| `downstream` | 192 s | 206 s |
+| `realization-direct` | 411 s | 80 s |
+| `realization-lockstep` | 414 s | 87 s |
 
-The laws compile beside the product. Before they were added,
-`native-build-and-tests` took 307 s cold and 16 s warm, and a full warm run
-258 s. A full run that compiles a new candidate already exceeded 600 s here
-before the laws were added: `downstream-identity`, which builds the consumer
-from fresh sources, did not finish within the deadline in either case. The
-warm full run fits.
+Each lane fits 600 seconds cold at that load, with at least 186 seconds to
+spare. Under heavier load it does not: with load averages of 14 to 60 from other
+builds, `realization-direct` and `realization-lockstep` each exceeded their
+deadline cold, still compiling or just starting their tests, and passed warm in
+the same conditions. A single job for all four lanes would need about 1,380
+seconds cold; before the lanes, full macOS qualification already exceeded 600
+seconds cold.
 
 The hosted lanes have not been timed: this branch has not run on hosted
 runners. On Linux x86-64 the owner and adaptive test binaries use Zig's
@@ -111,8 +148,8 @@ their first hosted run.
 
 Required verification is the essential set above. The realization lanes run the
 native task and adaptive owner suites and crash recovery only on the non-core
-realizations, and full qualification runs only their realization laws; the core
-default keeps the reduction below. The native task, adaptive and
+realizations, which full macOS qualification also runs; full Linux qualification
+runs only their realization laws. The core default keeps the reduction below. The native task, adaptive and
 projection owner suites, owner support and crash recovery, the workspace
 execution, retention and history tests, source-oracle correspondence, and the
 recurrence driver's capture/SIGKILL/reopen witnesses on both backends are no
@@ -133,10 +170,12 @@ extended diagnostics still include them.
 
 ## Local feedback
 
-Local verification uses a **600-second shared wall-clock deadline** on macOS
-and Linux, including setup and compilation. `zig build qualify` terminates
-commands and descendants at that deadline and reports unfinished groups as
-incomplete.
+Local verification uses a **600-second wall-clock deadline per lane**,
+including setup and compilation. On Linux full qualification is one lane; on
+macOS it is the four fallback lanes in order, and `--lane NAME` runs one of them.
+The first lane's deadline counts from `zig build` start. `zig build qualify`
+terminates commands and descendants at the deadline and reports unfinished
+groups as incomplete.
 
 The supported product platforms remain macOS arm64 and Linux x86-64 musl.
 Native macOS verification supplements the required Linux workflow; emulation or
@@ -147,6 +186,7 @@ zig build qualify
 zig build qualify -- --list
 zig build qualify -- --group downstream
 zig build qualify -- --group laws
+zig build qualify -- --lane realization-direct
 ```
 
 Transport archives remain untrusted until native acquisition authenticates
