@@ -95,47 +95,41 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.allocator.free(self.active.?.root_control.?);
             self.active.?.root_control = null;
             self.active.?.root_cut_ready = false;
-            const turn: RootTurn = .{
-                .control = control,
-                .quantum = self.active.?.root_quantum,
-                .form = .two_phase,
-            };
-            return finishRoot(self, a, initial, driver, turn, consumed, publication);
+            return finishRoot(self, a, initial, driver, .two_phase, control, consumed, publication);
         }
         pub fn driveRoot(
             self: *Self,
             a: std.mem.Allocator,
             initial: state.Task,
             driver: *evaluator.Driver,
-            control: data.invocation.Control,
-            quantum: u64,
+            applied: root_turns.Request,
         ) anyerror!Step {
-            std.debug.assert(quantum <= 256);
+            std.debug.assert(applied.quantum <= root_turns.guest_quantum);
             std.debug.assert(self.active.?.root_control == null);
+            const control = applied.control;
             const consumed = try rootConsumed(self, a, initial, control);
-            const turn: RootTurn = .{
-                .control = control,
-                .quantum = quantum,
-                .form = .publication,
-            };
-            const publication = try driver.drive(a, turn.control, turn.quantum);
-            return finishRoot(self, a, initial, driver, turn, consumed, publication);
+            const publication = try driver.drive(a, control, applied.quantum);
+            return finishRoot(
+                self,
+                a,
+                initial,
+                driver,
+                .publication,
+                control,
+                consumed,
+                publication,
+            );
         }
-        const RootTurn = struct {
-            control: data.invocation.Control,
-            quantum: u64,
-            form: root_turns.Form,
-        };
         fn finishRoot(
             self: *Self,
             a: std.mem.Allocator,
             initial: state.Task,
             driver: *evaluator.Driver,
-            turn: RootTurn,
+            form: root_turns.Form,
+            control: data.invocation.Control,
             consumed: ?occurrence.Occurrence,
             publication: evaluator.Driver.Publication,
         ) anyerror!Step {
-            const control = turn.control;
             // Kosmos may now be ahead of storage. Any failure below fences all
             // further effects; restart uses the old checkpoint and saved reply.
             errdefer store(self).fence();
@@ -143,7 +137,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             std.debug.assert(self.active.?.root_control == null and !self.active.?.root_cut_ready);
             const encoded = publication.outcome;
             defer a.free(encoded);
-            try observeRootTurn(self, initial, turn, publication);
+            try observeRootPublication(self, initial, form, publication);
             try probeRootDrive(self);
             var outcome = try data.invocation.decode(data.invocation.Outcome, a, encoded);
             defer outcome.deinit();
@@ -184,21 +178,47 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn probeRootDrive(self: *Self) !void {
             if (comptime @import("builtin").is_test) if (self.root_drive_probe) |probe| try probe();
         }
-        fn observeRootTurn(
+        pub fn observeRootBegin(
             self: *Self,
             initial: state.Task,
-            turn: RootTurn,
+            control: data.invocation.Control,
+            source: root_turns.Source,
+        ) !void {
+            if (comptime !@import("builtin").is_test) return;
+            const observer = self.root_turn_observer orelse return;
+            try observer.begin(observer.context, .{
+                .task = initial.id,
+                .execution_revision = initial.execution_revision,
+                .input = initial.checkpoint,
+                .control = control,
+                .source = source,
+            });
+        }
+        pub fn observeCarriedRoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            control: []const u8,
+            carried: u64,
+        ) !void {
+            if (comptime !@import("builtin").is_test) return;
+            if (self.root_turn_observer == null) return;
+            var decoded = try decodeOwned(data.invocation.Control, a, control);
+            defer decoded.deinit();
+            try observeRootBegin(self, initial, decoded.value, .{ .carried = carried });
+        }
+        fn observeRootPublication(
+            self: *Self,
+            initial: state.Task,
+            form: root_turns.Form,
             publication: evaluator.Driver.Publication,
         ) !void {
             if (comptime !@import("builtin").is_test) return;
             const observer = self.root_turn_observer orelse return;
-            try observer.observe(observer.context, .{
+            try observer.publish(observer.context, .{
                 .task = initial.id,
                 .execution_revision = initial.execution_revision,
-                .input = initial.checkpoint,
-                .control = turn.control,
-                .quantum = turn.quantum,
-                .form = turn.form,
+                .form = form,
                 .checkpoint = storage.digest(publication.checkpoint),
                 .outcome = storage.digest(publication.outcome),
             });

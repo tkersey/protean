@@ -6,6 +6,7 @@ const occurrence = @import("../occurrence.zig");
 const json = @import("../json.zig");
 const workspace = @import("../workspace_state.zig");
 const task_types = @import("types.zig");
+const root_turns = @import("../root_turns.zig");
 const Step = task_types.Step;
 const same = task_types.same;
 
@@ -20,6 +21,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const driveRoot = Root.driveRoot;
         const hasLocalCustody = Lifecycle.hasLocalCustody;
         const interpretCapture = Worker.interpretCapture;
+        const observeRootBegin = Root.observeRootBegin;
         const pendingRecovery = reconciliation_ops.pendingRecovery;
         const pumpControllerResidual = Residuals.pumpControllerResidual;
         const pumpControllerSuccession = Succession.pumpControllerSuccession;
@@ -440,20 +442,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             try requireCustody(self, a, initial.id, null);
             const driver = try resident(self, a, initial);
-            const quantum: u64 = if (control == .reply and initial.cancellation != null and
-                !initial.cancellation_applied) 0 else 256;
+            const cancelling = initial.cancellation != null and !initial.cancellation_applied;
+            const applied = root_turns.request(control, cancelling);
+            try observeRootBegin(self, initial, control, .{ .cancelling = cancelling });
             std.debug.assert(self.active.?.driver == driver);
             if (try driver.realization() != .core)
-                return driveRoot(self, a, initial, driver, control, quantum);
+                return driveRoot(self, a, initial, driver, applied);
             _ = consumed;
             const encoded_control =
-                try contracts.encodeOwned(data.invocation.Control, self.allocator, control);
-            driver.beginAdvance(control, quantum) catch |err| {
+                try contracts.encodeOwned(data.invocation.Control, self.allocator, applied.control);
+            driver.beginAdvance(applied.control, applied.quantum) catch |err| {
                 self.allocator.free(encoded_control);
                 return err;
             };
             self.active.?.root_control = encoded_control;
-            self.active.?.root_quantum = quantum;
+            self.active.?.root_quantum = applied.quantum;
             return pumpRoot(self, a, initial);
         }
     };

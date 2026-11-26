@@ -9490,12 +9490,30 @@ fn expectDrivingFormsAgree(service: anytype) !usize {
     const recorder: *root_turns.Recorder = @ptrCast(@alignCast(observer.context));
     var replay = try root_turns.Replay.init(std.testing.allocator, service.assets.image);
     defer replay.deinit();
-    for (recorder.turns.items) |turn| {
-        const found = try replay.check(0, turn, &service.namespace.store, .both) orelse continue;
-        std.debug.print("root turn {x} revision {d} quantum {d} live {s} diverged on {s}\n", .{
+    try expectRecordedFormsAgree(recorder, &replay, &service.namespace.store);
+    return recorder.turns.items.len;
+}
+
+fn expectRecordedFormsAgree(
+    recorder: *native.testing.root_turns.Recorder,
+    replay: *native.testing.root_turns.Replay,
+    store: anytype,
+) !void {
+    for (recorder.underived.items) |turn| {
+        std.debug.print("root turn {x} revision {d} {s} published without a derived input\n", .{
             turn.task,
             turn.execution_revision,
-            turn.quantum,
+            @tagName(turn.form),
+        });
+        return error.UnderivedRootTurn;
+    }
+    for (recorder.turns.items) |turn| {
+        const found = try replay.check(0, turn, store, .both) orelse continue;
+        std.debug.print("root turn {x} revision {d} {s} quantum {d} live {s} diverged on {s}\n", .{
+            turn.task,
+            turn.execution_revision,
+            @tagName(turn.kind),
+            turn.quantum(),
             @tagName(turn.form),
             @tagName(found.form),
         });
@@ -9503,7 +9521,6 @@ fn expectDrivingFormsAgree(service: anytype) !usize {
     }
     try std.testing.expectEqual(recorder.turns.items.len, replay.replayed[0]);
     try std.testing.expectEqual(recorder.turns.items.len, replay.replayed[1]);
-    return recorder.turns.items.len;
 }
 
 fn law(outcome: anyerror!void) anyerror!void {

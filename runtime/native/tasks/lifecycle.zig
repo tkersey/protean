@@ -15,11 +15,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Controller = @import("controller_state.zig").Operations(Types, Self);
         const Transport = @import("placement_transport.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
+        const Root = @import("root_execution.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
         const Recovery = @import("work_recovery.zig").Operations(Types, Self);
         const compatible = Controller.compatible;
         const controllerRuntime = Controller.controllerRuntime;
         const event = Records.event;
+        const observeCarriedRoot = Root.observeCarriedRoot;
         const persist = Records.persist;
         const recover = Recovery.recover;
         const recoverControllerResiduals = Recovery.recoverControllerResiduals;
@@ -219,6 +221,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var root_cut_ready = false;
             const driver = if (pending != null and pending.?.value.pending != null) restored: {
                 const operation_value = pending.?.value.pending.?;
+                const carried = operation_value.guest_quantum;
+                try observeCarriedRoot(self, a, value, root_control.?, carried);
                 root_cut_ready = try validateRootOperation(self, a, value, pending.?.value);
                 const bytes = try store(self).object(a, operation_value.capsule, null);
                 defer a.free(bytes);

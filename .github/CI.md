@@ -93,13 +93,25 @@ no law. The tests and the realizations they drive:
   eight-turn burst (`controller microprogress`, `controller outer capsule`,
   `resident computation yields`).
 
-Every transcript those tests collect also replays each root turn like for like:
-Protean records the turn's input checkpoint, control and quantum as the owner
-handed them to the resident, and the replay runs each task's sequence of turns in
-isolation through core two-phase driving (`beginAdvance`, base-step pumps to the
-cut, then publication) and through one direct publication, and requires the live
-checkpoint and outcome bytes from both. This is the comparison lockstep cannot
-make, since both lockstep engines receive the publication control.
+Every transcript those tests collect also replays each root turn like for like.
+`advance` derives a turn's control and quantum once, through
+`root_turns.request`, before it chooses between two-phase driving and one
+publication, and both forms apply that one derivation. The test observer records
+the rule's input at that point: the input checkpoint, the control and whether a
+cancellation was pending. A turn resumed from an outer operation that this
+observer did not see begin records the control and quantum the operation
+carries, and only a quantum the rule can derive for that control. When the turn
+publishes, the observer pairs the cut with the recorded input; a published turn
+without one fails the law (`UnderivedRootTurn`). The replay derives each form's
+control and quantum from the recorded input through the same `root_turns.request`
+and runs each task's sequence of turns in isolation through core two-phase
+driving (`beginAdvance`, base-step pumps to the cut, then publication) and
+through one direct publication, and requires the live checkpoint and outcome
+bytes from both (`DrivingFormsDiverged`). A quantum or control applied in only
+one form, or written to both the argument and the stored `root_quantum` of one
+form, therefore changes the live cut but not the replay. This is the comparison
+lockstep cannot make, since both lockstep engines receive the publication
+control.
 
 The fallback is a separate workflow and check, so it never replaces or hides a
 hosted result. It does not exercise Linux x86-64 or the direct backend; the next
