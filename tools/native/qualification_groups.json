@@ -10,7 +10,8 @@
       "public session", "read-only namespace", "derived attempt index", "round robin progresses",
       "retained captures and recovery", "controller microprogress", "controller outer capsule",
       "resident computation yields", "undeclared core-only", "declared controller realization",
-      "root branch follows", "native_notification.", "native_attempt_views.", "native_responses.",
+      "declared core episode", "root branch follows", "native_notification.", "native_attempt_views.",
+      "native_responses.",
       "model_custody.", "recursive_participant.", "participant.test.c", "participant.test.p",
       "participant.test.a", "native_owner_tests."]
   ],

@@ -45,6 +45,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const publicationEvent = Records.publicationEvent;
         const putRootOperation = Controller.putRootOperation;
         const record = Records.record;
+        const release = Lifecycle.release;
         const resident = Lifecycle.resident;
         const residualProgressEvent = Residuals.residualProgressEvent;
         const retainedWorkspaceWork = Programs.retainedWorkspaceWork;
@@ -388,9 +389,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // client JSON. Failure below still fences the uncommitted owner;
             // restart uses the prior durable cut and acquired reply.
             if (outcome == .completed or outcome == .failed or outcome == .cancelled) {
-                try driver.close();
-                try driver.destroy();
-                self.active = null;
+                std.debug.assert(self.active.?.driver == driver);
+                try release(self, a, .close);
             }
             if (consumed) |prior| try consumeRootOccurrence(self, a, &value, prior);
             try publishRootOutcome(self, a, &value, outcome, checked_output, checked_failure);
@@ -415,9 +415,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: state.Task,
             driver: *evaluator.Driver,
         ) !Step {
-            try driver.close();
-            try driver.destroy();
-            self.active = null;
+            std.debug.assert(self.active.?.driver == driver);
+            try release(self, a, .close);
             var value = initial;
             value.revision = try std.math.add(u64, value.revision, 1);
             value.blocker = .denied;

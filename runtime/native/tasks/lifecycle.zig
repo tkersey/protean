@@ -167,13 +167,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return custody;
         }
         pub fn retire(self: *Self, a: std.mem.Allocator) !void {
-            try retainRootOperation(self, a);
-            if (self.active) |active| {
-                try active.driver.retire();
-                try active.driver.destroy();
-                if (active.root_control) |bytes| self.allocator.free(bytes);
-                self.active = null;
+            if (self.active != null) try release(self, a, .retire);
+        }
+        pub fn release(self: *Self, a: std.mem.Allocator, ending: task_types.Release) !void {
+            try observeRealization(self, self.active.?);
+            if (ending == .retire) try retainRootOperation(self, a);
+            const active = self.active.?;
+            switch (ending) {
+                .retire => try active.driver.retire(),
+                .close => try active.driver.close(),
             }
+            try active.driver.destroy();
+            if (active.root_control) |bytes| self.allocator.free(bytes);
+            self.active = null;
+        }
+        fn observeRealization(self: *Self, active: task_types.Active) !void {
+            if (active.subject != .root or active.home == .core or active.core_episode) return;
+            if (try active.driver.realization() != .core) return;
+            if (self.strict_realization) return error.UndeclaredRealizationFallback;
+            self.realization_fallbacks += 1;
         }
         pub fn resident(self: *Self, a: std.mem.Allocator, value: state.Task) !*evaluator.Driver {
             try compatible(self, value);
@@ -188,12 +200,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 active.execution_revision != value.execution_revision or
                 active.realization_revision != value.realization_revision) return false;
             if (active.root_control != null) return true;
-            if (try active.driver.realization() == active.home) return true;
-            if (!active.core_episode) {
-                if (self.strict_realization) return error.UndeclaredRealizationFallback;
-                self.realization_fallbacks += 1;
-            }
-            return false;
+            if (try active.driver.realization() != active.home) return false;
+            self.active.?.core_episode = false;
+            return true;
         }
         fn openRoot(self: *Self, a: std.mem.Allocator, value: state.Task) !*evaluator.Driver {
             std.debug.assert(self.active == null);

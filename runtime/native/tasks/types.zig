@@ -265,6 +265,7 @@ pub const DispatchGate = union(enum) {
 };
 pub const ActiveSubject =
     union(enum) { root, work: state.Digest, preparation: state.Digest, residual: state.Digest };
+pub const Release = enum { retire, close };
 pub const Active = struct {
     task: state.TaskId,
     subject: ActiveSubject = .root,

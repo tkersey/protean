@@ -184,9 +184,14 @@ operation) finishes on the core; the root returns to its selected realization at
 its next cut. Archive import and placement re-observe every application root on
 the reference engine, the packaged semantic core, whatever realization the
 importing service selected. Allocation failure there remains `OutOfMemory`.
-A root that silently leaves its realization outside a declared core episode
-fails test builds with `UndeclaredRealizationFallback`; product services count it
-in `realization_fallbacks` and return the root to its realization.
+Every root resident retires through one check, whether it is reused, replaced
+by another task, parked, closed or finished. A root that has left its
+realization for the core outside a declared core episode fails test builds with
+`UndeclaredRealizationFallback`; product services count it in
+`realization_fallbacks` and return the root to its realization. A declared
+episode ends as soon as the resident is reused still at home, so a declaration
+whose core-only call failed before converting the resident exempts nothing
+later.
 
 ## Operate a task
 

@@ -9924,6 +9924,29 @@ test "an undeclared core-only call on a reused direct root is a detected fallbac
     for ([_]bool{ true, false }) |strict| try undeclaredFallback(strict);
 }
 
+test "an undeclared core-only call is detected when another task retires its root" {
+    for ([_]bool{ true, false }) |strict| try crossTaskFallback(strict);
+}
+
+test "a declared core episode that fails before conversion ends when its root is reused at home" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fairRealizationOwner(&fixture, .direct);
+    const id = try directYielder(&fixture, "episode-yielder");
+    try failRealizationBeforeConversion(&fixture, id);
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    try std.testing.expectEqual(id, fixture.service.active.?.task);
+    try std.testing.expectEqual(.direct, try fixture.service.active.?.driver.realization());
+    _ = try fixture.service.active.?.driver.runtimeBinding();
+    const head = fixture.namespace.store.head;
+    try std.testing.expectError(
+        error.UndeclaredRealizationFallback,
+        fixture.service.pump(fixture.frame),
+    );
+    try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
+    fixture.service.strict_realization = false;
+}
+
 test "a declared controller realization returns the root to its home realization" {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
@@ -10053,6 +10076,7 @@ fn undeclaredFallback(strict: bool) !void {
         );
         try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
         try std.testing.expectEqual(0, fixture.service.realization_fallbacks);
+        fixture.service.strict_realization = false;
         return;
     }
     try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
@@ -10062,6 +10086,63 @@ fn undeclaredFallback(strict: bool) !void {
     var advanced = try fixture.service.task(fixture.frame, id);
     defer advanced.deinit();
     try std.testing.expectEqual(2, advanced.value.execution_revision);
+}
+
+fn crossTaskFallback(strict: bool) !void {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fairRealizationOwner(&fixture, .direct);
+    fixture.service.strict_realization = strict;
+    const first = (try fixture.service.submit(fixture.frame, "fallback-first", 0)).receipt.task;
+    const second = (try fixture.service.submit(fixture.frame, "fallback-second", 0)).receipt.task;
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    try std.testing.expectEqual(first, fixture.service.active.?.task);
+    _ = try fixture.service.active.?.driver.runtimeBinding();
+    try std.testing.expectEqual(.core, try fixture.service.active.?.driver.realization());
+    const head = fixture.namespace.store.head;
+    if (strict) {
+        try std.testing.expectError(
+            error.UndeclaredRealizationFallback,
+            fixture.service.pump(fixture.frame),
+        );
+        try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
+        try std.testing.expectEqual(first, fixture.service.active.?.task);
+        fixture.service.strict_realization = false;
+        return;
+    }
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    try std.testing.expectEqual(1, fixture.service.realization_fallbacks);
+    try std.testing.expectEqual(second, fixture.service.active.?.task);
+    try std.testing.expectEqual(.direct, try fixture.service.active.?.driver.realization());
+}
+
+fn failRealizationBeforeConversion(fixture: *FairSchedulingFixture, id: [16]u8) !void {
+    var saved = try fixture.service.task(fixture.frame, id);
+    defer saved.deinit();
+    const head = fixture.namespace.store.head;
+    for (0..1 << 16) |offset| {
+        fixture.failing.fail_index = fixture.failing.alloc_index + offset;
+        const result = fixture.service.workspaceRealizeController(
+            fixture.frame,
+            "episode-realize",
+            id,
+            .{
+                .expected = .{ .cut = .{
+                    .epoch = saved.value.controller_epoch,
+                    .execution_revision = saved.value.execution_revision,
+                    .realization_revision = saved.value.realization_revision,
+                } },
+                .runtime = .{ .packaged = .{} },
+            },
+        );
+        fixture.failing.fail_index = std.math.maxInt(usize);
+        try std.testing.expectError(error.OutOfMemory, result);
+        try std.testing.expect(!fixture.namespace.store.fenced);
+        try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
+        const active = fixture.service.active orelse continue;
+        if (active.core_episode and try active.driver.realization() == .direct) return;
+    }
+    return error.UnreachedEpisodeFault;
 }
 
 fn installCoreHome(fixture: *ControllerMicroprogressFixture, id: [16]u8) !void {

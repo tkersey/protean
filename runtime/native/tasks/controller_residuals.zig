@@ -35,6 +35,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const replay = Records.replay;
         const requireArchiveRecord = Occurrences.requireArchiveRecord;
         const requireCustody = Lifecycle.requireCustody;
+        const release = Lifecycle.release;
         const retire = Lifecycle.retire;
         const snapshotRecord = Records.snapshotRecord;
         const store = Lifecycle.store;
@@ -842,9 +843,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.active.?.execution_revision = residual.execution_revision;
             if (terminal) {
                 subjectRemove(self, .{ .task = task_id, .residual = id });
-                try driver.close();
-                try driver.destroy();
-                self.active = null;
+                std.debug.assert(self.active.?.driver == driver);
+                try release(self, a, .close);
             }
             return .progressed;
         }
