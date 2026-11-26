@@ -167,9 +167,11 @@ the required Protean, Horos, Kosmos, Zig, SQLite, and applicable musl notices.
 `describe-build` also reports `kosmos_realization`, the Kosmos realization that
 task services select for the packaged semantic core. It is `core` unless the
 product is built with `-Dkosmos-realization=direct`. One launch can override it
-with `--kosmos-realization core|direct`. The selection is not durable task
-identity: relaunching the same executable with another realization keeps saved
-tasks compatible. Programs that run any other interpreter artifact, including a
+with `--kosmos-realization core|direct`. The `initialize` result reports the
+realization the launched task service actually selected as `kosmos_realization`,
+or `null` when the launch has no state directory. The selection is not durable
+task identity: relaunching the same executable with another realization keeps
+saved tasks compatible. Programs that run any other interpreter artifact, including a
 rewritten one, always use the semantic core. Only test builds accept `lockstep`,
 through `-Dtest-realization` or an explicit test profile.
 

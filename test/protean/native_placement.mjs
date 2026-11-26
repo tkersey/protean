@@ -26,6 +26,7 @@ const launch = async site => {
   client.child.stderr.on('data', bytes => process.stderr.write(bytes));
   const initialized = await client.initialize();
   assert.equal(initialized.capabilities.placement, true);
+  if (realization.length) assert.equal(initialized.kosmos_realization, realization[1]);
   return client;
 };
 let active;

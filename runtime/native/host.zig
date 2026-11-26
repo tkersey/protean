@@ -284,6 +284,10 @@ fn Connection(comptime Types: type) type {
             const limits = try json.parse(a, limits_bytes, .{});
             try json.put(a, &result, "limits", limits.value);
             try json.put(a, &result, "capabilities", try self.describeCapabilities(a));
+            try json.put(a, &result, "kosmos_realization", if (self.client) |client|
+                json.string(@tagName(client.service.program.realization()))
+            else
+                .null);
             return protocol.response(a, request.id, result);
         }
         fn describeCapabilities(self: *@This(), a: std.mem.Allocator) !json.Value {

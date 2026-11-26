@@ -960,6 +960,10 @@ fn addInitialization(ctx: SchemaContext, definitions: *json.Value) !void {
                 .{ "native_artifact_sha256", digest },
                 .{ "limits", limits_schema },
                 .{ "capabilities", capabilities },
+                .{
+                    "kosmos_realization",
+                    try nullable(a, try enumeration(a, &.{ "core", "direct" })),
+                },
             },
             &.{},
         ),

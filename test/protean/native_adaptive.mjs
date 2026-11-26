@@ -117,6 +117,17 @@ try {
     const accepted = launchRealization(selected);
     assert.equal(accepted.status, 0, `${selected}: ${accepted.error ?? accepted.stderr}`);
   }
+  for (const [selection, expected] of [[[], manifest.kosmos_realization], ...['core', 'direct'].map(selected =>
+    [['--kosmos-realization', selected], selected])]) {
+    const launched = new ProteanClient(app.command, ['--offline', '--state-dir', join(app.data, 'realization state'),
+      ...selection], {cwd: app.data, env: {PATH: '/nonexistent', HOME: app.data}});
+    try { assert.equal((await launched.initialize()).kosmos_realization, expected, selection.join(' ')); }
+    finally { await launched.close(); }
+  }
+  const discovery = new ProteanClient(app.command, ['--offline', '--kosmos-realization', 'direct'],
+    {cwd: app.data, env: {PATH: '/nonexistent', HOME: app.data}});
+  try { assert.equal((await discovery.initialize()).kosmos_realization, null); }
+  finally { await discovery.close(); }
   const lockstep = launchRealization('lockstep');
   assert.equal(lockstep.status, 64);
   assert.equal(lockstep.stderr, 'protean: UnsupportedRealization\n');
