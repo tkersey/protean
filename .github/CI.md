@@ -81,8 +81,9 @@ no law. The tests and the realizations they drive:
   agree`); resident handoff and serialization counts (`direct root turns hand the
   resident`); drive faults and the post-drive fence (`root drive faults`); legacy
   outer capsules finishing on the core under a core, direct or lockstep home
-  (`legacy outer operations finish`); and the launch selection (`launch
-  realization selects the service`).
+  (`legacy outer operations finish`); the launch selection (`launch
+  realization selects the service`); and seeded workloads whose cuts depend on
+  the quantum (`generated root workloads`).
 - On a direct source with core and direct destinations: park, export and
   placement without an outer operation, import re-observation on the core and its
   allocation failures (`direct turns park`).
@@ -112,6 +113,15 @@ one form, or written to both the argument and the stored `root_quantum` of one
 form, therefore changes the live cut but not the replay. This is the comparison
 lockstep cannot make, since both lockstep engines receive the publication
 control.
+
+`generated root workloads` drives, on each realization, two seeded sets of six
+tasks; each spins 0 to 320 iterations, asks for one reply, and spins 0 to 320
+more, and about half are cancelled while their reply is settled but unconsumed.
+After the law it replays every turn once more at another quantum (128 for a turn
+at 256, 256 for a turn at 0) and fails with `QuantumInsensitiveWorkload` unless
+some turn at each quantum changes its cut. Each realization publishes 87 turns:
+65 of the 82 at quantum 256 change their cut at 128, and all 5 at quantum 0
+change theirs at 256.
 
 The fallback is a separate workflow and check, so it never replaces or hides a
 hosted result. It does not exercise Linux x86-64 or the direct backend; the next

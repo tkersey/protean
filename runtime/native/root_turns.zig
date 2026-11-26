@@ -154,6 +154,22 @@ pub const Recorder = struct {
 pub const Cut = struct { checkpoint: state.Digest, outcome: state.Digest };
 pub const Divergence = struct { form: Form, replayed: Cut };
 
+pub const Quanta = struct {
+    turns: u64 = 0,
+    full: u64 = 0,
+    full_sensitive: u64 = 0,
+    zero: u64 = 0,
+    zero_sensitive: u64 = 0,
+
+    pub fn add(self: *Quanta, other: Quanta) void {
+        self.turns += other.turns;
+        self.full += other.full;
+        self.full_sensitive += other.full_sensitive;
+        self.zero += other.zero;
+        self.zero_sensitive += other.zero_sensitive;
+    }
+};
+
 const Lane = struct { driver: ?*evaluator.Driver = null, last: state.Digest = @splat(0) };
 const Key = struct { scope: u8, task: state.TaskId };
 
@@ -167,6 +183,7 @@ pub const Replay = struct {
     lanes: std.AutoArrayHashMapUnmanaged(Key, [2]Lane) = .empty,
     replayed: [2]u64 = .{ 0, 0 },
     restored: u64 = 0,
+    quanta: Quanta = .{},
 
     pub fn init(a: std.mem.Allocator, image: []const u8) !Replay {
         const owned = try a.dupe(u8, image);
@@ -213,6 +230,29 @@ pub const Replay = struct {
             if (!std.meta.eql(replayed, live(turn))) return .{ .form = form, .replayed = replayed };
         }
         return null;
+    }
+
+    pub fn measure(self: *Replay, turn: Recorded, store: *storage.Store) !void {
+        var control =
+            try contracts.decodeOwned(data.invocation.Control, self.allocator, turn.control);
+        defer control.deinit();
+        const applied = request(control.value, turn.cancelling);
+        const probe: Request = .{
+            .control = applied.control,
+            .quantum = if (applied.quantum == 0) guest_quantum else applied.quantum / 2,
+        };
+        var lane: Lane = .{};
+        defer stop(&lane);
+        const probed = try self.drive(&lane, .publication, turn, probe, store);
+        const sensitive: u64 = @intFromBool(!std.meta.eql(probed, live(turn)));
+        self.quanta.turns += 1;
+        if (applied.quantum == 0) {
+            self.quanta.zero += 1;
+            self.quanta.zero_sensitive += sensitive;
+        } else {
+            self.quanta.full += 1;
+            self.quanta.full_sensitive += sensitive;
+        }
     }
 
     fn drive(

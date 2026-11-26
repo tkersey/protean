@@ -5121,6 +5121,10 @@ const FairSchedulingFixture = struct {
     held_cleanup: bool = false,
 
     fn initAssets(self: *@This()) !void {
+        try self.initAssetsWith(FairApplication);
+    }
+
+    fn initAssetsWith(self: *@This(), comptime Program: type) !void {
         FairCapture.preparations = 0;
         FairCapture.acquisitions = 0;
         self.compiled = try protean.compile(
@@ -5129,7 +5133,7 @@ const FairSchedulingFixture = struct {
                 .InitialArgs = u32,
                 .Result = u32,
                 .Failure = void,
-                .application = FairApplication,
+                .application = Program,
             }),
         );
         self.compiled_ready = true;
@@ -9522,6 +9526,180 @@ fn expectRecordedFormsAgree(
     try std.testing.expectEqual(recorder.turns.items.len, replay.replayed[0]);
     try std.testing.expectEqual(recorder.turns.items.len, replay.replayed[1]);
 }
+
+test "generated root workloads agree on both driving forms at every quantum" {
+    try law(generatedQuantaLaw());
+}
+
+const generated_quanta_seeds = 2;
+const generated_quanta_tasks = 6;
+const generated_quanta_steps_max = 320;
+
+fn generatedQuantaLaw() !void {
+    for ([_]kosmos.Realization{ .core, .direct, .lockstep }) |selected| {
+        var total: native.testing.root_turns.Quanta = .{};
+        for (0..generated_quanta_seeds) |seed| {
+            errdefer std.debug.print("generated quanta seed {d} on {s}\n", .{
+                seed,
+                @tagName(selected),
+            });
+            total.add(try generatedQuanta(seed, selected));
+        }
+        std.debug.print("generated quanta {s}: {d} turns; {d} of {d} at quantum 256 " ++
+            "change at 128; {d} of {d} at quantum 0 change at 256\n", .{
+            @tagName(selected),
+            total.turns,
+            total.full_sensitive,
+            total.full,
+            total.zero_sensitive,
+            total.zero,
+        });
+        if (total.full_sensitive == 0 or total.zero_sensitive == 0)
+            return error.QuantumInsensitiveWorkload;
+    }
+}
+
+const GeneratedTask = struct { id: [16]u8, cancel: bool, cancelled: bool = false };
+
+fn generatedQuanta(
+    seed: u64,
+    selected: kosmos.Realization,
+) !native.testing.root_turns.Quanta {
+    const root_turns = native.testing.root_turns;
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssetsWith(GeneratedQuantaApplication);
+    try fixture.initHandlers();
+    fixture.profile.realization = selected;
+    try fixture.initOwner();
+    var recorder: root_turns.Recorder = .{ .allocator = std.testing.allocator };
+    defer recorder.deinit();
+    fixture.service.root_turn_observer = recorder.observer();
+    var prng = std.Random.DefaultPrng.init(seed);
+    const random = prng.random();
+    var tasks: [generated_quanta_tasks]GeneratedTask = undefined;
+    for (&tasks, 0..) |*item, index| {
+        const before = random.uintAtMost(u32, generated_quanta_steps_max);
+        const after = random.uintAtMost(u32, generated_quanta_steps_max);
+        const operation = try std.fmt.allocPrint(fixture.frame, "generated-{d}", .{index});
+        const input = after * GeneratedQuantaApplication.after_stride + before;
+        const admitted = try fixture.service.submit(fixture.frame, operation, input);
+        item.* = .{ .id = admitted.receipt.task, .cancel = random.boolean() };
+    }
+    try driveGenerated(&fixture, &tasks);
+    var replay = try root_turns.Replay.init(std.testing.allocator, fixture.assets.image);
+    defer replay.deinit();
+    try expectRecordedFormsAgree(&recorder, &replay, &fixture.namespace.store);
+    for (recorder.turns.items) |turn| try replay.measure(turn, &fixture.namespace.store);
+    return replay.quanta;
+}
+
+fn driveGenerated(fixture: *FairSchedulingFixture, tasks: []GeneratedTask) !void {
+    const raw = try protean.contracts.encodeOwned(u32, fixture.frame, 99);
+    for (0..1 << 16) |_| {
+        const step = try fixture.service.pump(fixture.frame);
+        if (step == .work) try fixture.service.acquire(fixture.frame, step.work, raw);
+        var finished = true;
+        for (tasks) |*item| {
+            var current = try fixture.service.task(fixture.frame, item.id);
+            defer current.deinit();
+            if (current.value.terminal()) continue;
+            finished = false;
+            if (!item.cancel or item.cancelled) continue;
+            const pending = current.value.current_occurrence orelse continue;
+            const reply = try fairOccurrenceRecord(fixture, item.id, pending);
+            if (reply.state != .settled_reply) continue;
+            const operation = try std.fmt.allocPrint(fixture.frame, "generated-cancel-{x}", .{
+                item.id,
+            });
+            _ = try fixture.service.requestCancel(fixture.frame, operation, item.id, "stop");
+            item.cancelled = true;
+        }
+        if (finished) return;
+    }
+    return error.UnfinishedGeneratedWorkload;
+}
+
+const GeneratedQuantaApplication = struct {
+    const Id = horos.data.program.Id;
+    const steps_mask: u32 = 1023;
+    const after_stride: u32 = steps_mask + 1;
+
+    pub fn emit(c: protean.Context) !horos.source.Module {
+        const b = c.builder;
+        const number = try b.scalar(u32);
+        const leaf = try horos_authoring.interop.operationId(
+            c.author,
+            try c.external("fair.leaf.v1", try c.schema(u32), try c.schema(u32), .read),
+        );
+        const finish = try b.declare(&.{number}, number, &.{}, &.{});
+        const spin = try b.declare(&.{ number, number }, number, &.{leaf}, &.{});
+        const entry = try b.declare(&.{number}, number, &.{leaf}, &.{});
+        try b.define(finish, try countdown(b, finish, after_stride, try b.pure(try argument(
+            b,
+            finish,
+            0,
+        ))));
+        const requested = try b.bind(
+            try b.variable(number),
+            try b.term(.{ .perform = .{
+                .effect = leaf,
+                .payload = try argument(b, spin, 1),
+            } }),
+            try b.term(.{ .call = .{
+                .function = finish,
+                .arguments = &.{try masked(b, try argument(b, spin, 1), ~steps_mask)},
+            } }),
+        );
+        try b.define(spin, try countdown(b, spin, 1, requested));
+        try b.define(entry, try b.term(.{ .call = .{
+            .function = spin,
+            .arguments = &.{
+                try masked(b, try argument(b, entry, 0), steps_mask),
+                try argument(b, entry, 0),
+            },
+        } }));
+        return b.module(entry, try b.scalar(void));
+    }
+
+    fn argument(b: *horos.source.Builder, function: Id, index: usize) !Id {
+        return b.reference(b.parameter(function, index));
+    }
+
+    fn masked(b: *horos.source.Builder, value: Id, mask: u32) !Id {
+        return b.primitive(try b.scalar(u32), .integer_bit_and, &.{
+            value,
+            try b.constant(u32, mask),
+        }, 0);
+    }
+
+    fn countdown(b: *horos.source.Builder, function: Id, stride: u32, done: Id) !Id {
+        const parameters = b.functions.items[@intCast(function)].parameters.len;
+        var arguments: [2]Id = undefined;
+        arguments[0] = try b.value(.{ .schema = try b.scalar(u32), .expression = .{ .primitive = .{
+            .opcode = .integer_sub,
+            .operands = &.{ try argument(b, function, 0), try b.constant(u32, stride) },
+            .failures = &.{.{
+                .kind = .arithmetic_overflow,
+                .value = try b.failureLiteral(try b.constant(void, {})),
+            }},
+        } } });
+        for (1..parameters) |index| arguments[index] = try argument(b, function, index);
+        return b.term(.{ .conditional = .{
+            .condition = try b.primitive(
+                try b.scalar(bool),
+                .equal,
+                &.{ try argument(b, function, 0), try b.constant(u32, 0) },
+                0,
+            ),
+            .when_true = done,
+            .when_false = try b.term(.{ .call = .{
+                .function = function,
+                .arguments = arguments[0..parameters],
+            } }),
+        } });
+    }
+};
 
 fn law(outcome: anyerror!void) anyerror!void {
     outcome catch |err| {
