@@ -15,6 +15,15 @@
       "model_custody.", "recursive_participant.", "participant.test.c", "participant.test.p",
       "participant.test.a", "native_owner_tests."]
   ],
+  "laws": [
+    ["legacy outer operations finish"],
+    ["direct root turns hand the resident"],
+    ["root publications agree", "root drive faults"],
+    ["direct turns park", "undeclared core-only", "declared core episode",
+      "declared controller realization", "root branch follows", "launch realization selects the service",
+      "controller microprogress", "controller outer capsule", "resident computation yields",
+      "native_owner_tests."]
+  ],
   "adaptive": [
     ["adaptive_controls.", "adaptive_reports.", "adaptive_recovery."],
     ["projection_recovery."],
@@ -30,5 +39,11 @@
     ["BUILD-", "WORK-C03", "WORK-06", "WORK-08", "exposure carries", "workspace commands", "deep recursive workspace"],
     ["WORK-01", "AUT-07", "OWN-02"],
     ["collected history", "WORK-14", "delegated model interpretation"]
+  ],
+  "measured": [
+    {"group": "laws", "host": "macOS arm64", "cold": 226, "warm": 30},
+    {"group": "native-build-and-tests", "host": "macOS arm64", "cold": 411, "warm": 27},
+    {"group": "realization-direct", "host": "macOS arm64", "cold": 396, "warm": 47},
+    {"group": "realization-lockstep", "host": "macOS arm64", "cold": 397, "warm": 69}
   ]
 }

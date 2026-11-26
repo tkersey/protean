@@ -1,9 +1,12 @@
 const std = @import("std");
 const QualificationGroups = struct {
     owner: []const []const []const u8,
+    laws: []const []const []const u8,
     adaptive: []const []const []const u8,
     workspace: []const []const []const u8,
+    measured: []const GroupSeconds,
 };
+const GroupSeconds = struct { group: []const u8, host: []const u8, cold: u32, warm: u32 };
 const Graph = struct {
     b: *std.Build,
     optimize: std.lang.Optimize,
@@ -1461,8 +1464,10 @@ const BuildGraph = struct {
             else
                 s.native_graph.testModuleGrouped(checks, suite, s.groups.owner, null);
             if (linuxX86(s.b.graph.host)) tests.use_llvm = false;
-            if (comptime std.mem.eql(u8, group[0], "tasks"))
+            if (comptime std.mem.eql(u8, group[0], "tasks")) {
                 s.nativeEmbeddingDiagnostic(suite);
+                s.nativeLaws(suite);
+            }
             s.b.step(
                 "build-native-owner-" ++ group[0] ++ "-check",
                 "Build the retained native " ++ group[0] ++ " test executable",
@@ -1473,6 +1478,21 @@ const BuildGraph = struct {
             }).step);
             s.native_owner_integration.dependOn(checks);
         }
+    }
+
+    fn nativeLaws(s: *BuildGraph, suite: *std.Build.Module) void {
+        const laws = s.b.step(
+            "check-native-laws",
+            "Qualify the realization laws of native root execution",
+        );
+        var filters: std.ArrayList([]const u8) = .empty;
+        for (s.groups.laws) |group| filters.appendSlice(
+            s.b.allocator,
+            group,
+        ) catch @panic("out of memory");
+        const tests = s.native_graph.compileTests(suite, filters.items);
+        if (linuxX86(s.b.graph.host)) tests.use_llvm = false;
+        s.native_graph.runGrouped(laws, tests, s.groups.laws);
     }
 
     fn nativeEmbeddingDiagnostic(s: *BuildGraph, suite: *std.Build.Module) void {

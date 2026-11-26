@@ -24,6 +24,9 @@ const selection = options.length === 2 && options[0] === '--group' ? options[1].
 assert(options.length === 0 || listing || selection?.every(Boolean),
   'usage: zig build qualify [-- --list | -- --group NAME[,NAME...]]');
 const source = realpathSync(resolve(import.meta.dirname, '../..'));
+const measuredHost = mac ? 'macOS arm64' : 'Linux x86-64';
+const measured = new Map(JSON.parse(readFileSync(join(source, 'tools/native/qualification_groups.json'))).measured
+  .filter(entry => entry.host === measuredHost).map(entry => [entry.group, entry]));
 const seconds = ms => (ms / 1000).toFixed(3) + 's';
 const inputs = '.protean-native/inputs';
 const controller = new AbortController();
@@ -135,8 +138,9 @@ function inventory(work, prefix) {
     inputs, zig, ...(network === 'offline' ? ['--offline'] : [])]);
   add('authoring-https', build('check-protean', 'check-native-hash', 'check-native-https'), ['setup']);
   add('product', build('protean'), ['setup']);
-  if (mac) add('native-build-and-tests', build('protean', 'check-protean', 'check-native-hash',
-    'check-native-https'), ['setup']);
+  add('laws', build('check-native-laws'), ['setup']);
+  if (mac) add('native-build-and-tests', build('protean', 'check-protean', 'check-native-https', 'check-native-laws'),
+    ['setup']);
   if (linux) {
     add('direct-product', buildIn(directPrefix, 'protean', 'check-native-direct-hash', ...direct), ['setup']);
     add('direct-smoke', smoke(directPrefix, 'stage2_x86_64'), ['direct-product']);
@@ -151,8 +155,8 @@ function inventory(work, prefix) {
   add('downstream-identity', [process.execPath, 'test/protean/installations.mjs', inputs, join(prefix, 'bin/protean')], ['product']);
   add('downstream', [process.execPath, 'test/protean/installations.mjs', inputs], ['setup']);
   const full = ['tigerstyle', 'tigerstyle-integration', 'setup', ...(mac ? ['native-build-and-tests'] :
-    ['authoring-https', 'product', 'direct-product', 'direct-smoke']), 'native-smoke', 'native-placement', 'realization-placement',
-    'downstream-identity'];
+    ['authoring-https', 'product', 'laws', 'direct-product', 'direct-smoke']), 'native-smoke', 'native-placement',
+    'realization-placement', 'downstream-identity'];
   return {commands, full};
 }
 
@@ -204,7 +208,8 @@ try {
     const start = performance.now();
     const conditional = name === 'tigerstyle-integration' && !selection?.includes(name);
     if (name === 'setup') seedArchives(work);
-    console.log('Starting', name);
+    const recorded = measured.get(name);
+    console.log('Starting', name, ...(recorded ? [`(recorded ${recorded.cold} s cold, ${recorded.warm} s warm)`] : []));
     const code = await runQualificationCommand(program, args, {cwd: work, env, signal: controller.signal,
       deadline, allowedExitCodes: conditional ? [0, 77] : [0]});
     if (code === 77) { skipped++; console.log('Skipped', name, '(launcher inputs unchanged)'); }

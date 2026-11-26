@@ -52,10 +52,20 @@ starts.
 The macOS workflow has one job, `macOS fallback`, which runs the complete local
 macOS `zig build qualify` on the self-hosted runner: TigerStyle and its launcher
 fixtures, authoring and the bundled-Clang witness, the LLVM product with its smoke
-and placement checks on both realizations, and the downstream consumer with its
-identity comparison. It does not run the realization owner, adaptive and
-recovery groups: on the self-hosted Mac each of them alone needs about 460 to
-600 seconds from a cold compiler cache.
+and placement checks on both realizations, the realization laws, and the
+downstream consumer with its identity comparison. The laws are the `laws` group:
+`check-native-laws` compiles only the root-execution law tests of the owner task
+suite, in the same build as the product, and runs them as four processes. Each
+law test drives its fixtures on the core, direct and lockstep realizations
+itself: transcript agreement and the quantum-zero reply under cancellation,
+drive faults and the post-drive fence, resident handoff and serialization
+counts, park, export and placement without an outer operation, import
+re-observation on the core and its allocation failures, legacy outer capsules,
+the fallback detector, and the core-pinned microprogress, outer-capsule and
+eight-turn tests. The fallback does not run the complete realization owner,
+adaptive and recovery groups, which the hosted realization lanes run: on the
+self-hosted Mac each of them alone needs about 390 to 600 seconds from a cold
+compiler cache.
 It must finish within 600 seconds of its trigger. It is a separate workflow and
 check, so it never replaces or hides a hosted result. It does not exercise Linux
 x86-64, runtime SHA-256 dispatch or the direct backend; the next hosted run does.
@@ -68,11 +78,41 @@ owner. Its first run with an empty cache can exceed ten minutes.
 A Linux container under Rosetta could not fit the Linux lanes in 600 seconds:
 its emulated compiler took 422 seconds to build the product alone.
 
+## Measured group times
+
+`tools/native/qualification_groups.json` records these times under `measured`,
+and `zig build qualify` prints the record when it starts a group. They were
+measured with `zig build qualify` on a 12-core Apple silicon Mac shared with
+other builds (load average about 4 to 20). Cold means the candidate's test
+binaries and product were compiled in the run; warm means they were cached.
+
+| Group | Cold | Warm |
+| --- | --- | --- |
+| `laws` | 226 s | 30 s |
+| `native-build-and-tests` (macOS, includes the laws) | 411 s | 27 s |
+| `realization-direct` | 396 s | 47 s |
+| `realization-lockstep` | 397 s | 69 s |
+| full `zig build qualify` | over 600 s | 245 s |
+
+The laws compile beside the product. Before they were added,
+`native-build-and-tests` took 307 s cold and 16 s warm, and a full warm run
+258 s. A full run that compiles a new candidate already exceeded 600 s here
+before the laws were added: `downstream-identity`, which builds the consumer
+from fresh sources, did not finish within the deadline in either case. The
+warm full run fits.
+
+The hosted lanes have not been timed: this branch has not run on hosted
+runners. On Linux x86-64 the owner and adaptive test binaries use Zig's
+self-hosted backend, so their compile time differs from the Mac's. Check the
+`realization-direct` and `realization-lockstep` lanes against the budget on
+their first hosted run.
+
 ## Coverage deliberately reduced
 
 Required verification is the essential set above. The realization lanes run the
 native task and adaptive owner suites and crash recovery only on the non-core
-realizations; the core default keeps the reduction below. The native task, adaptive and
+realizations, and full qualification runs only their realization laws; the core
+default keeps the reduction below. The native task, adaptive and
 projection owner suites, owner support and crash recovery, the workspace
 execution, retention and history tests, source-oracle correspondence, and the
 recurrence driver's capture/SIGKILL/reopen witnesses on both backends are no
@@ -106,6 +146,7 @@ cross-compilation does not replace the native platform checks.
 zig build qualify
 zig build qualify -- --list
 zig build qualify -- --group downstream
+zig build qualify -- --group laws
 ```
 
 Transport archives remain untrusted until native acquisition authenticates
