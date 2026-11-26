@@ -9326,6 +9326,7 @@ const RealizationTranscript = struct {
     tasks: std.ArrayList(RealizationTask) = .empty,
     advances: usize = 0,
     outer_suspends: usize = 0,
+    turns: usize = 0,
 
     const schema =
         \\CREATE TEMP TABLE realization_tasks(seq INTEGER PRIMARY KEY, body BLOB NOT NULL);
@@ -9338,15 +9339,24 @@ const RealizationTranscript = struct {
         \\CREATE TEMP TRIGGER realization_commit AFTER UPDATE ON meta BEGIN INSERT INTO realization_commits(generation,parent,head) VALUES(NEW.generation,NEW.parent,NEW.head); END;
     ;
 
-    fn install(namespace: *native.Namespace) !void {
-        try namespace.store.database.exec(schema);
+    fn install(a: std.mem.Allocator, service: anytype) !void {
+        try service.namespace.store.database.exec(schema);
+        try observe(a, service);
     }
 
-    fn collect(a: std.mem.Allocator, namespace: *native.Namespace) !RealizationTranscript {
+    fn observe(a: std.mem.Allocator, service: anytype) !void {
+        const recorder = try a.create(native.testing.root_turns.Recorder);
+        recorder.* = .{ .allocator = a };
+        service.root_turn_observer = recorder.observer();
+    }
+
+    fn collect(a: std.mem.Allocator, service: anytype) !RealizationTranscript {
+        const namespace = service.namespace;
         var transcript: RealizationTranscript = .{};
         try transcript.collectTasks(a, namespace);
         try transcript.collectOccurrences(a, namespace);
         try transcript.collectCommits(namespace);
+        transcript.turns = try expectDrivingFormsAgree(service);
         try std.testing.expect(transcript.tasks.items.len != 0 and transcript.advances != 0);
         return transcript;
     }
@@ -9465,6 +9475,7 @@ const RealizationTranscript = struct {
     fn expectEqual(expected: RealizationTranscript, actual: RealizationTranscript) !void {
         try std.testing.expectEqual(expected.tasks.items.len, actual.tasks.items.len);
         try std.testing.expectEqual(expected.advances, actual.advances);
+        try std.testing.expectEqual(expected.turns, actual.turns);
         for (expected.tasks.items, actual.tasks.items) |left, right| {
             try std.testing.expect(left.cuts.items.len != 0);
             try std.testing.expectEqualDeep(left.cuts.items, right.cuts.items);
@@ -9472,6 +9483,28 @@ const RealizationTranscript = struct {
         }
     }
 };
+
+fn expectDrivingFormsAgree(service: anytype) !usize {
+    const root_turns = native.testing.root_turns;
+    const observer = service.root_turn_observer orelse return error.UnobservedRootTurns;
+    const recorder: *root_turns.Recorder = @ptrCast(@alignCast(observer.context));
+    var replay = try root_turns.Replay.init(std.testing.allocator, service.assets.image);
+    defer replay.deinit();
+    for (recorder.turns.items) |turn| {
+        const found = try replay.check(0, turn, &service.namespace.store, .both) orelse continue;
+        std.debug.print("root turn {x} revision {d} quantum {d} live {s} diverged on {s}\n", .{
+            turn.task,
+            turn.execution_revision,
+            turn.quantum,
+            @tagName(turn.form),
+            @tagName(found.form),
+        });
+        return error.DrivingFormsDiverged;
+    }
+    try std.testing.expectEqual(recorder.turns.items.len, replay.replayed[0]);
+    try std.testing.expectEqual(recorder.turns.items.len, replay.replayed[1]);
+    return recorder.turns.items.len;
+}
 
 fn law(outcome: anyerror!void) anyerror!void {
     outcome catch |err| {
@@ -9544,7 +9577,7 @@ fn fairRoundTranscript(
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fairRealizationOwner(&fixture, selected);
-    try RealizationTranscript.install(&fixture.namespace);
+    try RealizationTranscript.install(a, &fixture.service);
     try fixture.initialRound();
     if (fixture.service.active) |active|
         try std.testing.expectEqual(selected, try active.driver.realization());
@@ -9554,7 +9587,7 @@ fn fairRoundTranscript(
     try fixture.answerPeer();
     try fixture.finishWorker();
     try fixture.resumeRound();
-    return RealizationTranscript.collect(a, &fixture.namespace);
+    return RealizationTranscript.collect(a, &fixture.service);
 }
 
 fn fairOccurrence(
@@ -9623,7 +9656,7 @@ fn settledCancelTranscript(
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fairRealizationOwner(&fixture, selected);
-    try RealizationTranscript.install(&fixture.namespace);
+    try RealizationTranscript.install(a, &fixture.service);
     const id = try settledFairReply(&fixture, "settled-cancel");
     const pending = try fairOccurrence(&fixture, id);
     _ = try fixture.service.requestCancel(fixture.frame, "cancel-settled", id, "stop");
@@ -9641,7 +9674,7 @@ fn settledCancelTranscript(
     try std.testing.expectEqual(3, cancelled.value.execution_revision);
     try std.testing.expectEqual(.cancelled, cancelled.value.outcome_kind);
     try std.testing.expect(cancelled.value.cancellation_applied);
-    return RealizationTranscript.collect(a, &fixture.namespace);
+    return RealizationTranscript.collect(a, &fixture.service);
 }
 
 fn expectQuantumZeroReply(
@@ -9743,7 +9776,7 @@ fn terminalOwner(
         },
     );
     defer expectCleanup(service.close(a));
-    try RealizationTranscript.install(&namespace);
+    try RealizationTranscript.install(a, &service);
     const expected = [_]native.testing.state.Outcome{ .completed, .failed };
     for ([_]bool{ false, true }, expected) |failing, outcome| {
         const operation = if (failing) "realization-failed" else "realization-completed";
@@ -9753,7 +9786,7 @@ fn terminalOwner(
         defer terminal.deinit();
         try std.testing.expectEqual(outcome, terminal.value.outcome_kind);
     }
-    return RealizationTranscript.collect(a, &namespace);
+    return RealizationTranscript.collect(a, &service);
 }
 
 fn residentTranscript(
@@ -9767,7 +9800,7 @@ fn residentTranscript(
     try fixture.initPaths();
     fixture.profile.realization = selected;
     try fixture.initOwner();
-    try RealizationTranscript.install(&fixture.namespace);
+    try RealizationTranscript.install(a, &fixture.service);
     const first = try fixture.service.submit(fixture.frame, "resident-first", 10);
     const peer = try fixture.service.submit(fixture.frame, "resident-peer", 20);
     try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
@@ -9789,7 +9822,7 @@ fn residentTranscript(
         try std.testing.expectEqual(.completed, finished.value.outcome_kind);
         try std.testing.expect(finished.value.execution_revision > 2);
     }
-    return RealizationTranscript.collect(a, &fixture.namespace);
+    return RealizationTranscript.collect(a, &fixture.service);
 }
 
 fn expectResidentHandoff(
@@ -10333,7 +10366,7 @@ fn legacyReopenTranscript(
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     try legacyOwner(&fixture);
-    try RealizationTranscript.install(&fixture.namespace);
+    try RealizationTranscript.install(a, &fixture.service);
     const id = try legacyPark(&fixture);
     try fixture.service.close(fixture.frame);
     fixture.service_live = false;
@@ -10348,8 +10381,9 @@ fn legacyReopenTranscript(
         fixture.profile,
     );
     fixture.service_live = true;
+    try RealizationTranscript.observe(a, &fixture.service);
     try finishLegacy(&fixture.service, fixture.frame, id, home);
-    return RealizationTranscript.collect(a, &fixture.namespace);
+    return RealizationTranscript.collect(a, &fixture.service);
 }
 
 fn legacyMoveTranscript(
@@ -10363,7 +10397,7 @@ fn legacyMoveTranscript(
     try fixture.configurePlacement();
     try moveOwner(&fixture, home, true);
     try finishLegacy(&fixture.imported, fixture.frame, id, home);
-    return RealizationTranscript.collect(a, &fixture.destination);
+    return RealizationTranscript.collect(a, &fixture.imported);
 }
 
 fn moveOwner(
@@ -10396,7 +10430,7 @@ fn moveOwner(
     fixture.destination_profile.realization = destination;
     fixture.destination_profile.placement = &fixture.destination_config;
     try fixture.openDestination(fixture.copy_path, fixture.destination_profile);
-    try RealizationTranscript.install(&fixture.destination);
+    try RealizationTranscript.install(fixture.frame, &fixture.imported);
     fixture.imported.import_validation_probe = ImportValidationProbe.observe;
     ImportValidationProbe.reset();
     const decision = try fixture.imported.placementAccept(
@@ -10418,7 +10452,7 @@ fn directPlacement(destination: kosmos.Realization) !void {
     try fixture.initPaths();
     fixture.profile.realization = .direct;
     try fixture.initOwner();
-    try RealizationTranscript.install(&fixture.namespace);
+    try RealizationTranscript.install(fixture.frame, &fixture.service);
     const id = try directPark(&fixture);
     try directExport(&fixture, id, destination);
     try fixture.configurePlacement();
@@ -10445,7 +10479,7 @@ fn directPark(fixture: *ControllerMicroprogressFixture) ![16]u8 {
     defer parked.deinit();
     try std.testing.expectEqual(2, parked.value.execution_revision);
     try std.testing.expect(!try rootPending(&fixture.namespace, fixture.frame, id));
-    const transcript = try RealizationTranscript.collect(fixture.frame, &fixture.namespace);
+    const transcript = try RealizationTranscript.collect(fixture.frame, &fixture.service);
     try std.testing.expectEqual(0, transcript.outer_suspends);
     try std.testing.expectEqual(2, transcript.advances);
     return id;

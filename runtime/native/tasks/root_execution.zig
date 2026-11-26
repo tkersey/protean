@@ -14,6 +14,8 @@ const OccurrenceSubject = task_types.OccurrenceSubject;
 const Step = task_types.Step;
 const name = task_types.name;
 const same = task_types.same;
+const root_turns = @import("../root_turns.zig");
+const storage = @import("../store.zig");
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -93,7 +95,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.allocator.free(self.active.?.root_control.?);
             self.active.?.root_control = null;
             self.active.?.root_cut_ready = false;
-            return finishRoot(self, a, initial, driver, control, consumed, publication);
+            const turn: RootTurn = .{
+                .control = control,
+                .quantum = self.active.?.root_quantum,
+                .form = .two_phase,
+            };
+            return finishRoot(self, a, initial, driver, turn, consumed, publication);
         }
         pub fn driveRoot(
             self: *Self,
@@ -106,18 +113,29 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             std.debug.assert(quantum <= 256);
             std.debug.assert(self.active.?.root_control == null);
             const consumed = try rootConsumed(self, a, initial, control);
-            const publication = try driver.drive(a, control, quantum);
-            return finishRoot(self, a, initial, driver, control, consumed, publication);
+            const turn: RootTurn = .{
+                .control = control,
+                .quantum = quantum,
+                .form = .publication,
+            };
+            const publication = try driver.drive(a, turn.control, turn.quantum);
+            return finishRoot(self, a, initial, driver, turn, consumed, publication);
         }
+        const RootTurn = struct {
+            control: data.invocation.Control,
+            quantum: u64,
+            form: root_turns.Form,
+        };
         fn finishRoot(
             self: *Self,
             a: std.mem.Allocator,
             initial: state.Task,
             driver: *evaluator.Driver,
-            control: data.invocation.Control,
+            turn: RootTurn,
             consumed: ?occurrence.Occurrence,
             publication: evaluator.Driver.Publication,
         ) anyerror!Step {
+            const control = turn.control;
             // Kosmos may now be ahead of storage. Any failure below fences all
             // further effects; restart uses the old checkpoint and saved reply.
             errdefer store(self).fence();
@@ -125,6 +143,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             std.debug.assert(self.active.?.root_control == null and !self.active.?.root_cut_ready);
             const encoded = publication.outcome;
             defer a.free(encoded);
+            try observeRootTurn(self, initial, turn, publication);
             try probeRootDrive(self);
             var outcome = try data.invocation.decode(data.invocation.Outcome, a, encoded);
             defer outcome.deinit();
@@ -165,15 +184,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn probeRootDrive(self: *Self) !void {
             if (comptime @import("builtin").is_test) if (self.root_drive_probe) |probe| try probe();
         }
+        fn observeRootTurn(
+            self: *Self,
+            initial: state.Task,
+            turn: RootTurn,
+            publication: evaluator.Driver.Publication,
+        ) !void {
+            if (comptime !@import("builtin").is_test) return;
+            const observer = self.root_turn_observer orelse return;
+            try observer.observe(observer.context, .{
+                .task = initial.id,
+                .execution_revision = initial.execution_revision,
+                .input = initial.checkpoint,
+                .control = turn.control,
+                .quantum = turn.quantum,
+                .form = turn.form,
+                .checkpoint = storage.digest(publication.checkpoint),
+                .outcome = storage.digest(publication.outcome),
+            });
+        }
         fn rootCutReady(self: *Self, driver: *evaluator.Driver) !bool {
             // Physical pumping is transactional. An allocation failure leaves
             // the accepted operation live and retryable without fencing storage.
             if (!self.active.?.root_cut_ready) {
-                var progress = try driver.pump(65536);
-                defer progress.deinit();
-                if (progress == .suspended) return false;
-                if (progress != .event or progress.event.value != .cut)
-                    return error.InvalidRuntimeProgress;
+                if (!try driver.pumpCut(evaluator.root_base_quantum)) return false;
                 self.active.?.root_cut_ready = true;
             }
             return true;

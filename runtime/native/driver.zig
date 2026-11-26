@@ -66,6 +66,8 @@ fn capsuleReference(content: Content) kosmos.RuntimeCapsule.Reference {
     return .{ .digest = content.reference.digest, .bytes = content.reference.bytes };
 }
 
+pub const root_base_quantum: u64 = 65536;
+
 const SegmentOrigin = struct {
     input: kosmos.RuntimeCapsule.Reference,
     image: kosmos.RuntimeCapsule.Reference,
@@ -315,6 +317,14 @@ pub const Driver = opaque {
         const result = try owner.resident.pump(base_quantum);
         self.clearReceipt();
         return result;
+    }
+
+    pub fn pumpCut(self: *Driver, base_quantum: u64) !bool {
+        var progress = try self.pump(base_quantum);
+        defer progress.deinit();
+        if (progress == .suspended) return false;
+        if (progress != .event or progress.event.value != .cut) return error.InvalidRuntimeProgress;
+        return true;
     }
 
     /// Retain an owner receipt through durable publication and later eviction.
