@@ -217,8 +217,10 @@ the cancellation; importing `store.zig` there fails as a file in two modules. On
 the previous head the admission quantum and the committed cancellation failed only
 the transcript comparison of `root publications agree` (`TestExpectedEqual`),
 not a root turn law. Inside the executor, where the form is chosen, each of these
-fails the law with `DrivingFormsDiverged` and no other error, in the given number
-of law tests on direct, core and lockstep: admission handing quantum 1 (4, 3, 4),
+failed the law with `DrivingFormsDiverged` and no other error on ed80794, before
+`Root.begin` stopped calling Kosmos and before `executor outward values agree`
+existed, in the given number of law tests on direct, core and lockstep; these
+counts were not measured again on the current head: admission handing quantum 1 (4, 3, 4),
 a rewritten cancellation reason (2, 1, 2), a pending cancellation's quantum 0
 reply handed at 256 (2, 1, 2), quantum 256 for every publication (4, 3, 4) and a
 reason halved inside a helper (2, 1, 2), all on the publication form; and in
@@ -235,6 +237,24 @@ such turn and misses it when that input is odd. Before the root kept the request
 it handed, a two-phase quantum changed inside the executor failed five tests as
 `InvalidArchive`, since the scheduler persisted the outer operation with its own
 quantum; the suspension now persists the handed request.
+
+The routes found after that round fail to compile when re-injected into the task
+modules, each with the error the executor surface or the table gives:
+`Root.retainTurn` after `Root.begin` unwrapped as an optional (`expected optional
+type, found 'driver.Suspension'`), a completed turn's segment read in admission
+or after `Root.step` (`no field named 'segment' in struct 'driver.Turned'`),
+`Root.reusable`, `Root.runtimeBinding`, `Root.publishCapsule` and
+`Root.declareCoreEpisode` in lifecycle or the controller realization (`no field or
+member function named ...`), the roots cast to a witness (`root source file struct
+'executor' has no member named 'Witness'`), the launch module's witness
+(`no module named 'protean_launch' available within module 'protean_native'`),
+the product default (`... has no member named 'product_realization'`) and a read
+through `@import("root")` (`root source file struct 'test_runner' has no member
+named 'evaluator'`). Added to the executor itself, an accessor returning the
+realization, a segment on `Turned` and an optional `retainTurn` stop at the
+table in `executor.zig`. A pun of the roots handle onto a public type that has
+a realization field, such as `Status`, compiles; the roots' storage holds no
+realization, so it reads unrelated bytes.
 
 `generated root workloads` drives, on the realization `-Dtest-realization`
 selects, two seeded sets of six tasks; each spins 0 to 320 iterations, asks for
