@@ -45,8 +45,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             profile: Profile,
         ) !Self {
             try profile.validate();
-            const roots = profile.roots orelse
-                (try evaluator.Roots.launch(a, assets.image, null)).roots;
+            const roots = profile.roots orelse try evaluator.Roots.openDefault(a, assets.image);
             var self: Self = .{
                 .allocator = a,
                 .io = io,
@@ -183,16 +182,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn resident(self: *Self, a: std.mem.Allocator, value: state.Task) !*evaluator.Root {
             try compatible(self, value);
             if (self.active) |active| {
-                if (try reusableRoot(active, value)) return active.driver.root;
+                if (reusableRoot(active, value)) return active.driver.root;
                 try retire(self, a);
             }
             return openRoot(self, a, value);
         }
-        fn reusableRoot(active: task_types.Active, value: state.Task) !bool {
-            if (active.subject != .root or !same(&active.task, &value.id) or
-                active.execution_revision != value.execution_revision or
-                active.realization_revision != value.realization_revision) return false;
-            return active.driver.root.reusable();
+        fn reusableRoot(active: task_types.Active, value: state.Task) bool {
+            return active.subject == .root and same(&active.task, &value.id) and
+                active.execution_revision == value.execution_revision and
+                active.realization_revision == value.realization_revision;
         }
         fn openRoot(self: *Self, a: std.mem.Allocator, value: state.Task) !*evaluator.Root {
             std.debug.assert(self.active == null);

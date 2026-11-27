@@ -337,7 +337,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (saved.value.execution_revision != active.execution_revision)
                 return error.CorruptState;
             const root = active.driver.root;
-            const suspension = try root.retainTurn(rootProvenance(saved.value)) orelse return;
+            const suspension = try root.retainTurn(rootProvenance(saved.value));
             const capsule = suspension.capsule;
             const control =
                 try contracts.encodeOwned(data.invocation.Control, a, suspension.control);

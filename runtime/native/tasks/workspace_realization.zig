@@ -504,7 +504,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             runtime: *kosmos.RuntimeArtifact,
         ) !Admission {
             const driver = try resident(self, a, parent);
-            driver.declareCoreEpisode();
             const source_code = try driver.runtimeBytes(a);
             defer a.free(source_code);
             const target_code = try runtime.encode(a);
@@ -522,7 +521,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .target_code = target_code,
             };
             const decision = try driver.realize(
-                try driver.runtimeBinding(),
                 runtime,
                 rootProvenance(parent),
                 .{ .context = &publisher, .publish = ControllerRealizationPublisher.publish },
@@ -579,7 +577,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 failure: ?anyerror = null,
                 fn publish(
                     context: *anyopaque,
-                    _: kosmos.RuntimeCapsule.Binding,
                     source_capsule: []const u8,
                     target_capsule: []const u8,
                 ) kosmos.RuntimeCapsule.SwitchDecision {

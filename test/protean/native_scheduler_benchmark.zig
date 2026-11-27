@@ -120,8 +120,8 @@ fn schedulerCase(
     defer a.free(path);
     var namespace = try native.Namespace.open(a, io, path);
     defer @import("native_test_support.zig").cleanup("namespace close", namespace.close());
-    const launched = try native.testing.evaluator.Roots.launch(a, assets.image, null);
-    defer @import("native_test_support.zig").cleanup("roots close", launched.roots.close());
+    const launched = try @import("protean_launch").launch(a, assets.image, null);
+    defer @import("native_test_support.zig").cleanup("roots close", launched.close());
     var launched_profile = profile;
     launched_profile.roots = launched.roots;
     var service = try native.tasks.Service(fixtures.FairTypes).init(

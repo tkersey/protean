@@ -11,7 +11,7 @@ test "recursive participant native execution restores repeated typed demand" {
 }
 
 const protocol = horos.data.invocation;
-const evaluator = native.testing.evaluator;
+const evaluator = @import("protean_launch");
 
 const Launch = struct {
     selection: ?kosmos.Realization = null,
@@ -24,7 +24,7 @@ const Launch = struct {
         profile: *native.tasks.Profile,
     ) !void {
         if (self.launched == null)
-            self.launched = try evaluator.Roots.launch(a, image, self.selection);
+            self.launched = try evaluator.launch(a, image, self.selection);
         profile.roots = self.launched.?.roots;
     }
 
@@ -47,7 +47,7 @@ const Launch = struct {
     fn close(self: *Launch) void {
         const owned = self.launched orelse return;
         self.launched = null;
-        owned.roots.close() catch |err| {
+        owned.close() catch |err| {
             std.debug.panic("launched roots close failed: {s}", .{@errorName(err)});
         };
     }
@@ -10351,7 +10351,7 @@ fn failedEpisodeLaw() !void {
     try std.testing.expectEqual(id, fixture.service.active.?.task);
     const root = fixture.service.active.?.driver.root;
     try std.testing.expectEqual(.direct, try fixture.launch.witness().rootRealization(root));
-    _ = try root.runtimeBinding();
+    try fixture.launch.witness().convertUndeclared(root);
     const head = fixture.namespace.store.head;
     try std.testing.expectError(
         error.UndeclaredRealizationFallback,
@@ -10505,7 +10505,7 @@ fn undeclaredFallback(strict: bool) !void {
     try expectHostFallbacks(&fixture, .initialize, "0");
     const id = try directYielder(&fixture, "fallback-yielder");
     const head = fixture.namespace.store.head;
-    _ = try fixture.service.active.?.driver.root.runtimeBinding();
+    try witness.convertUndeclared(fixture.service.active.?.driver.root);
     const converted = fixture.service.active.?.driver.root;
     try std.testing.expectEqual(.core, try witness.rootRealization(converted));
     if (strict) {
@@ -10542,7 +10542,7 @@ fn expectHostFallbacks(
         .instance = "fallback-host",
         .artifact_identity = @splat(0),
         .client = &client,
-        .witness = fixture.launch.witness(),
+        .status = fixture.launch.witness().status(),
     };
     var params = native.json.object();
     var versions: std.array_list.Managed(native.json.Value) = .init(fixture.frame);
@@ -10570,7 +10570,7 @@ fn crossTaskFallback(strict: bool) !void {
     const second = (try fixture.service.submit(fixture.frame, "fallback-second", 0)).receipt.task;
     try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
     try std.testing.expectEqual(first, fixture.service.active.?.task);
-    _ = try fixture.service.active.?.driver.root.runtimeBinding();
+    try witness.convertUndeclared(fixture.service.active.?.driver.root);
     const converted = fixture.service.active.?.driver.root;
     try std.testing.expectEqual(.core, try witness.rootRealization(converted));
     const head = fixture.namespace.store.head;

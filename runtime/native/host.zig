@@ -71,7 +71,7 @@ pub fn Connection(comptime Types: type) type {
         recovery_offset: usize = 0,
         limits: protocol.Limits = .{},
         client: ?*client_api.Client(Types) = null,
-        witness: ?*evaluator.Witness = null,
+        status: ?evaluator.Status = null,
         launch_profile: ?discovery.LaunchProfile = null,
         pub fn call(self: *@This(), a: std.mem.Allocator, request: protocol.Call) !json.Value {
             if (request.method == .initialize) return self.initialize(a, request);
@@ -148,8 +148,8 @@ pub fn Connection(comptime Types: type) type {
             return protocol.response(a, request.id, result);
         }
         fn realizationFallbacks(self: *@This(), a: std.mem.Allocator) !json.Value {
-            const witness = self.witness orelse return .null;
-            return json.string(try std.fmt.allocPrint(a, "{d}", .{witness.fallbacks()}));
+            const status = self.status orelse return .null;
+            return json.string(try std.fmt.allocPrint(a, "{d}", .{status.fallbacks.*}));
         }
         fn describe(self: *@This(), a: std.mem.Allocator, request: protocol.Call) !json.Value {
             const launch = if (self.client) |client|
@@ -291,8 +291,8 @@ pub fn Connection(comptime Types: type) type {
             const limits = try json.parse(a, limits_bytes, .{});
             try json.put(a, &result, "limits", limits.value);
             try json.put(a, &result, "capabilities", try self.describeCapabilities(a));
-            try json.put(a, &result, "kosmos_realization", if (self.witness) |witness|
-                json.string(@tagName(witness.realization()))
+            try json.put(a, &result, "kosmos_realization", if (self.status) |status|
+                json.string(@tagName(status.realization))
             else
                 .null);
             try json.put(a, &result, "realization_fallbacks", try self.realizationFallbacks(a));
@@ -423,6 +423,7 @@ fn failureKind(err: anyerror) protocol.Kind {
 pub fn run(
     comptime Types: type,
     comptime Environment: type,
+    comptime Launcher: type,
     init: std.process.Init,
     assets: discovery.Assets,
 ) !u8 {
@@ -436,18 +437,19 @@ pub fn run(
     }
     if (std.mem.eql(u8, command, "describe-build") or std.mem.eql(u8, command, "licenses")) {
         if (args.next() != null) return 64;
-        try printManifest(Types, Environment, init, assets);
+        try printManifest(Types, Environment, init, assets, Launcher.product_realization);
         return 0;
     }
     var options = LaunchOptions.parse(Environment, command, &args) catch |err| {
         _ = reportFailure(err);
         return 64;
     };
-    return runApplication(Types, Environment, init, assets, &options);
+    return runApplication(Types, Environment, Launcher, init, assets, &options);
 }
 fn runApplication(
     comptime Types: type,
     comptime Environment: type,
+    comptime Launcher: type,
     init: std.process.Init,
     assets: discovery.Assets,
     options: *LaunchOptions,
@@ -476,8 +478,11 @@ fn runApplication(
     defer if (comptime @hasDecl(Environment, "release")) {
         if (profile.environment) |owner| Environment.release(owner);
     };
-    const launched = try launchRoots(a, assets.image, namespace != null, options.realization);
-    defer if (launched) |owned| owned.roots.close() catch |err| {
+    const launched = if (namespace != null)
+        try Launcher.launch(a, assets.image, options.realization)
+    else
+        null;
+    defer if (launched) |owned| owned.close() catch |err| {
         _ = reportFailure(err);
     };
     if (launched) |owned| profile.roots = owned.roots;
@@ -503,7 +508,7 @@ fn runApplication(
         .profile = &profile,
         .grants = initial.grants,
         .service = &service,
-        .witness = if (launched) |owned| owned.witness else null,
+        .status = if (launched) |owned| owned.witness.status() else null,
         .application = &application,
         .instance = &instance,
         .artifact_identity = artifact_identity,
@@ -511,15 +516,6 @@ fn runApplication(
     if (try launch.configure()) |code| return code;
     if (try launch.finalize()) |code| return code;
     return launch.execute();
-}
-fn launchRoots(
-    a: std.mem.Allocator,
-    image: []const u8,
-    stateful: bool,
-    selection: ?kosmos.Realization,
-) !?evaluator.Launched {
-    if (!stateful) return null;
-    return try evaluator.Roots.launch(a, image, selection);
 }
 const OfflineProfile = struct { profile: tasks.Profile, grants: []registry.Grant };
 fn offlineProfile(
@@ -562,7 +558,7 @@ fn Launch(comptime Types: type, comptime Environment: type) type {
         profile: *tasks.Profile,
         grants: []registry.Grant,
         service: *?tasks.Service(Types),
-        witness: ?*evaluator.Witness,
+        status: ?evaluator.Status,
         application: *discovery.Application,
         instance: []const u8,
         artifact_identity: identity.Identity,
@@ -705,7 +701,7 @@ fn Launch(comptime Types: type, comptime Environment: type) type {
                 .instance = self.instance,
                 .artifact_identity = self.artifact_identity.sha256,
                 .client = if (client) |*value| value else null,
-                .witness = if (client != null) self.witness else null,
+                .status = if (client != null) self.status else null,
                 // Derive once from the finalized immutable launch inputs, using the
                 // same resource identity that issued the capability grants above.
                 .launch_profile = if (client != null) .{
@@ -1904,6 +1900,7 @@ fn printManifest(
     comptime Environment: type,
     init: std.process.Init,
     assets: discovery.Assets,
+    realization: kosmos.Realization,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(init.gpa);
     defer arena.deinit();
@@ -1912,7 +1909,7 @@ fn printManifest(
     defer handlers.deinit();
     var application = try discovery.Application.init(Types, a, assets, handlers);
     defer application.deinit();
-    const report = try application.describeBuild(a, init.io);
+    const report = try application.describeBuild(a, init.io, realization);
     try std.Io.File.stdout().writeStreamingAll(init.io, report);
     try std.Io.File.stdout().writeStreamingAll(init.io, "\n");
 }

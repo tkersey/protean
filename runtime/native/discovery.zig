@@ -500,12 +500,12 @@ pub const Application = struct {
         self.* = undefined;
     }
 
-    pub fn borrows(self: *const Application, assets: Assets) bool {
-        return self.image.bytes.ptr == assets.image.ptr and
-            self.image.bytes.len == assets.image.len;
-    }
-
-    pub fn describeBuild(self: *const Application, a: std.mem.Allocator, io: std.Io) ![]u8 {
+    pub fn describeBuild(
+        self: *const Application,
+        a: std.mem.Allocator,
+        io: std.Io,
+        realization: @import("protean_evaluator").Realization,
+    ) ![]u8 {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const scratch = arena.allocator();
@@ -520,9 +520,7 @@ pub const Application = struct {
             @tagName(@import("builtin").zig_backend),
         ));
         try json.put(scratch, &report, "embedded_manifest_sha256", json.string(self.manifest_id));
-        try json.put(scratch, &report, "kosmos_realization", json.string(
-            @tagName(@import("protean_evaluator").product_realization),
-        ));
+        try json.put(scratch, &report, "kosmos_realization", json.string(@tagName(realization)));
         try json.put(scratch, &report, "protocol_schema_sha256", json.string(
             self.protocol_schema_sha256,
         ));

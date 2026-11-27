@@ -71,6 +71,7 @@ pub fn addNativeSystem(b: *std.Build, dependency: *std.Build.Dependency, options
         .data = dependency.module("horos_data_host"),
         .contracts = dependency.module("protean_contracts_host"),
         .native = dependency.module("protean_native"),
+        .launch = dependency.module("protean_launch"),
         .native_contracts = dependency.module("protean_native_contracts"),
         .native_protean = dependency.module("protean_native_types"),
         .native_data = dependency.module("protean_native_data"),
@@ -92,6 +93,7 @@ pub const Modules = struct {
     data: *std.Build.Module,
     contracts: *std.Build.Module,
     native: *std.Build.Module,
+    launch: *std.Build.Module,
     native_contracts: *std.Build.Module,
     native_protean: *std.Build.Module,
     native_data: *std.Build.Module,
@@ -142,6 +144,7 @@ pub fn addWithModules(b: *std.Build, modules: Modules, options: Options) Product
         .strip = optimize != .debug,
         .imports = &.{
             .{ .name = "protean_native", .module = modules.native },
+            .{ .name = "protean_launch", .module = modules.launch },
             .{ .name = "environment", .module = environment },
             .{ .name = "application_types", .module = types },
             .{ .name = "protean_contracts", .module = modules.native_contracts },

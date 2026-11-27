@@ -176,6 +176,8 @@ const BuildGraph = struct {
     checked_kosmos: *std.Build.Module = undefined,
     checked_environment: *std.Build.Module = undefined,
     checked_evaluator: *std.Build.Module = undefined,
+    checked_launch: *std.Build.Module = undefined,
+    public_launch: *std.Build.Module = undefined,
     checked_options: *std.Build.Step.Options = undefined,
     native_suite: *std.Build.Module = undefined,
     host_tool: *std.Build.Step.Compile = undefined,
@@ -917,6 +919,7 @@ const BuildGraph = struct {
             s.realizations,
         );
         s.public_environment = public.module;
+        s.public_launch = public.launch;
         const public_evaluator = public.evaluator;
         const public_options = public.options;
         s.clang_inputs = public.clang_inputs;
@@ -942,6 +945,10 @@ const BuildGraph = struct {
             public_evaluator
         else
             s.host_environment.evaluator;
+        s.checked_launch = if (native_on_host)
+            public.launch
+        else
+            s.host_environment.launch;
         s.checked_options = if (native_on_host)
             public_options
         else
@@ -1122,6 +1129,11 @@ const BuildGraph = struct {
         ) catch @panic("out of memory");
         s.b.modules.put(
             s.b.allocator,
+            s.b.dupe("protean_launch"),
+            s.public_launch,
+        ) catch @panic("out of memory");
+        s.b.modules.put(
+            s.b.allocator,
             s.b.dupe("protean_native_data"),
             s.native_data,
         ) catch @panic("out of memory");
@@ -1145,6 +1157,7 @@ const BuildGraph = struct {
             .data = s.data,
             .contracts = s.contracts,
             .native = s.public_environment,
+            .launch = s.public_launch,
             .native_data = s.native_data,
             .native_contracts = s.native_contracts,
             .native_protean = s.native_protean,
@@ -1419,6 +1432,7 @@ const BuildGraph = struct {
         s.native_suite.strip = s.optimize != .debug;
         s.native_suite.addImport("kosmos", s.checked_kosmos);
         s.native_suite.addImport("protean_native", s.checked_environment);
+        s.native_suite.addImport("protean_launch", s.checked_launch);
         const adaptive_test_types = s.native_graph.module("examples/adaptive/types.zig");
         const adaptive_report = s.native_graph.module("examples/adaptive/report.zig");
         adaptive_report.addImport("application_types", adaptive_test_types);
@@ -1518,20 +1532,41 @@ const BuildGraph = struct {
         laws.dependOn(blind);
         const member = "no field or member function named 'realization' in ";
         const service = "in struct 'tasks.Service(realization_types.Types)'";
-        for ([_][2][]const u8{
-            .{ "realization_service_roots", member ++ "'driver.Roots'" },
-            .{ "realization_active_root", member ++ "'driver.Root'" },
-            .{ "realization_service_program", "no field named 'program' " ++ service },
+        const executor = "root source file struct 'executor' has no member named ";
+        const Control = struct { []const u8, []const u8, bool };
+        for ([_]Control{
+            .{ "realization_service_roots", member ++ "'driver.Roots'", true },
+            .{ "realization_active_root", member ++ "'driver.Root'", true },
+            .{ "realization_service_program", "no field named 'program' " ++ service, true },
             .{
                 "realization_profile",
                 "no field named 'realization' in struct 'tasks.types.Profile'",
+                true,
             },
-            .{ "realization_service_witness", "no field named 'witness' " ++ service },
-            .{ "realization_task_default", "has no member named 'test_realization'" },
-            .{ "realization_native_options", "has no member named 'test_realization'" },
-            .{ "realization_driver", "'realization' is not marked 'pub'" },
-            .{ "realization_test_default", "test builds expose no default realization" },
-            .{ "realization_selection", "'test_selection' is not marked 'pub'" },
+            .{ "realization_service_witness", "no field named 'witness' " ++ service, true },
+            .{ "realization_task_default", "has no member named 'test_realization'", true },
+            .{ "realization_native_options", "has no member named 'test_realization'", true },
+            .{ "realization_driver", "'realization' is not marked 'pub'", true },
+            .{ "realization_test_default", executor ++ "'product_realization'", true },
+            .{ "realization_selection", executor ++ "'test_selection'", true },
+            .{ "realization_product_default", executor ++ "'product_realization'", false },
+            .{
+                "realization_launch_module",
+                "no module named 'protean_launch' available within module 'root'",
+                false,
+            },
+            .{ "realization_witness_cast", executor ++ "'Witness'", true },
+            .{ "realization_retained_turn", "comparison of 'driver.Suspension' with null", true },
+            .{
+                "realization_turn_segment",
+                "no field named 'segment' in struct 'driver.Turned'",
+                true,
+            },
+            .{
+                "realization_reuse",
+                "no field or member function named 'reusable' in 'driver.Root'",
+                true,
+            },
         }) |control| {
             const root = s.b.createModule(.{
                 .root_source_file = s.b.path(
@@ -1545,7 +1580,10 @@ const BuildGraph = struct {
                 },
             });
             root.addOptions("native_options", s.checked_options);
-            const rejected = s.b.addTest(.{ .name = control[0], .root_module = root });
+            const rejected = if (control[2])
+                s.b.addTest(.{ .name = control[0], .root_module = root })
+            else
+                s.b.addObject(.{ .name = control[0], .root_module = root });
             rejected.expect_errors = .{ .contains = control[1] };
             rejected.step.dependOn(s.native_graph.gate);
             blind.dependOn(&rejected.step);
@@ -1669,7 +1707,7 @@ const BuildGraph = struct {
         ) catch @panic(
             "out of memory",
         );
-        evaluator_unit_tests.init(s.b, .{ .existing = s.checked_evaluator });
+        evaluator_unit_tests.init(s.b, .{ .existing = s.checked_launch });
         evaluator_unit_tests.optimize = s.optimize;
         _ = s.native_graph.testModule(s.native_owner_support, evaluator_unit_tests);
         const crash_module = s.native_graph.module("test/protean/native_recovery_crash.zig");
@@ -1755,6 +1793,7 @@ const BuildGraph = struct {
 const NativeEnvironment = struct {
     module: *std.Build.Module,
     evaluator: *std.Build.Module,
+    launch: *std.Build.Module,
     options: *std.Build.Step.Options,
     clang_inputs: std.Build.LazyPath,
 };
@@ -1805,7 +1844,17 @@ fn nativeEnvironment(
     );
     options.addOption(u32, "state_format", @import("build_native.zig").state_format);
     options.addOption([]const u8, "host_version", @import("build.zig.zon").version);
-    const evaluator = evaluatorModule(b, target, optimize, kosmos, data, contracts, realizations);
+    const launch = launchModule(b, target, optimize, kosmos, data, contracts, realizations);
+    const evaluator = b.createModule(.{
+        .root_source_file = b.path("runtime/native/executor.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = optimize != .debug,
+        .imports = &.{
+            .{ .name = "kosmos", .module = kosmos },
+            .{ .name = "protean_launch", .module = launch },
+        },
+    });
     // The exact admitted 0.17 compiler still supplies build-time translate-c.
     // Keep translation bound to that target/compiler tuple; @cImport is gone.
     const translated = b.addTranslateC(.{
@@ -1841,12 +1890,13 @@ fn nativeEnvironment(
     return .{
         .module = module,
         .evaluator = evaluator,
+        .launch = launch,
         .options = options,
         .clang_inputs = library.clang_inputs,
     };
 }
 
-fn evaluatorModule(
+fn launchModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
@@ -1858,7 +1908,7 @@ fn evaluatorModule(
     const selections = b.addOptions();
     selections.addOption([]const u8, "product_realization", @tagName(realizations.product));
     selections.addOption([]const u8, "test_realization", @tagName(realizations.tests));
-    const evaluator = b.createModule(.{
+    const launch = b.createModule(.{
         .root_source_file = b.path("runtime/native/driver.zig"),
         .target = target,
         .optimize = optimize,
@@ -1869,8 +1919,8 @@ fn evaluatorModule(
             .{ .name = "protean_contracts", .module = contracts },
         },
     });
-    evaluator.addOptions("evaluator_options", selections);
-    return evaluator;
+    launch.addOptions("evaluator_options", selections);
+    return launch;
 }
 
 // Keep nested Node qualifiers on the build's selected toolchain and prefix.

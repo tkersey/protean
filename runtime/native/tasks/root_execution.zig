@@ -99,7 +99,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             root: *evaluator.Root,
             control: data.invocation.Control,
             consumed: ?occurrence.Occurrence,
-            publication: evaluator.Driver.Publication,
+            publication: evaluator.Turned,
         ) anyerror!Step {
             // Kosmos may now be ahead of storage. Any failure below fences all
             // further effects; restart uses the old checkpoint and saved reply.
