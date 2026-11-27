@@ -180,34 +180,41 @@ the task service drives with a separate witness that the launcher keeps to
 report the realization and fallbacks. The native module imports only the
 executor, which has no default, launch or witness. Every root turn, including
 admission's first publication, goes through a root handle that chooses
-publication or two-phase driving from its live realization at the turn's first
-step; what it returns to the task service is the same either way, except that a
-two-phase turn can remain pending across steps.
+publication or two-phase driving from facts that are the same on every
+realization: the root's origin and whether the turn was already handed to
+Kosmos. What it returns to the task service, including whether a turn remains
+pending after a step, is the same on every realization.
 
-A root whose resident runs on a realization other than the core advances by
-publication: each owner turn applies the accepted control and publishes one cut
-of at most 256 guest transitions, with its outcome and checkpoint, in one Kosmos
-publication. There is no base-step preemption inside a guest transition, so no
-unfinished operation outlives the turn. The eight-turn resident burst and
-outer-capsule suspension apply only to core residents. An outer capsule saved by
-an earlier core resident (park, eviction, export or placement of an unfinished
-operation) finishes on the core; the root returns to its selected realization at
-its next cut. Archive import and placement re-observe every application root on
-the reference engine, the packaged semantic core, whatever realization the
-importing service selected. Allocation failure there remains `OutOfMemory`.
-Every root resident is checked when it retires, whether it is replaced by
-another task, parked, closed or finished, and when a reused root first steps or
-retains its next turn away from home. The root declares the core episodes its own
-core-only calls open (retaining an unpublished turn, reading its runtime bytes,
-switching its runtime); a root that has left its realization for the core outside
-such an episode fails test builds with `UndeclaredRealizationFallback`, and
-product services count it in `realization_fallbacks`. Either way the root returns
-home from its current state when it first steps its next turn. The count is
-product-observable: `initialize` reports it when the connection starts and
+A program root, started from the packaged program, advances by publication on
+every realization, the core included: each owner turn applies the accepted
+control and publishes one cut of at most 256 guest transitions, with its outcome
+and checkpoint, in one Kosmos publication, so a step runs the whole turn. There
+is no base-step preemption inside a guest transition, so no unfinished operation
+outlives the turn. A selected root, whose program or runtime the owner chose
+(including a root whose runtime switch committed a runtime other than the
+packaged one), and a turn already handed to Kosmos (an outer capsule restored,
+or a turn retained before it was stepped) are pumped on the core on every
+realization: in base steps to the cut, then published. Base-step slicing,
+outer-capsule suspension of an unfinished operation and the eight-turn resident
+burst apply only to such pumped turns. An outer capsule saved earlier (park,
+eviction, export or placement of an unfinished operation) finishes on the core;
+the root returns home at the first step of its next requested turn. Archive
+import and placement re-observe every application root on the reference engine,
+the packaged semantic core, whatever realization the importing service selected.
+Allocation failure there remains `OutOfMemory`. Every root resident is checked
+when it retires, whether it is replaced by another task, parked, closed or
+finished, and when a reused root first steps or retains its next turn away from
+home. The root declares the core episodes its own core-only calls open
+(retaining an unpublished turn, reading its runtime bytes, switching its
+runtime); a root that has left its realization for the core outside such an
+episode fails test builds with `UndeclaredRealizationFallback`, and product
+services count it in `realization_fallbacks`. Either way the root returns home
+from its current state at the first step of its next requested turn. The count
+is product-observable: `initialize` reports it when the connection starts and
 `ping` reports its current value, both as a decimal string, or `null` when the
-launch has no state directory. A declared episode ends as soon as the root
-first steps a turn still at home, so a declaration whose core-only call failed
-before converting the resident exempts nothing later.
+launch has no state directory. A declared episode ends as soon as the root first
+steps a turn still at home, so a declaration whose core-only call failed before
+converting the resident exempts nothing later.
 
 ## Operate a task
 
@@ -317,9 +324,11 @@ new admissions append behind existing continuations. With a fixed set of `N`
 continuously eligible tasks and continued host pumping, a task has at most `N-1`
 peer transitions ahead of its next turn. A drive executes at most 256 Kosmos
 steps; storage, restoration and adapter work do not have a wall-clock deadline.
-On the core a turn pumps at most 65,536 base steps, and a resident keeps at most
-eight bounded turns before a queued peer runs. On another realization one turn is
-one published cut, and the next peer runs at the following pump.
+A pumped turn (a selected root's, or one already handed to Kosmos) pumps at most
+65,536 base steps per owner pump on every realization, and its resident keeps at
+most eight bounded turns before a queued peer runs. A program root's turn is one
+published cut on every realization, the core included, and the next peer runs at
+the following pump.
 The deterministic native fixture checks both initial yielders reach execution
 revision 1 in two pumps and a newcomer cannot overtake queued continuations.
 With one acquisition held and six peers admitted, its 35-pump observation window

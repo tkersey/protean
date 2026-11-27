@@ -56,11 +56,12 @@ build default and a launch override choose the Kosmos realization of the package
 semantic core; it is not durable task identity. Only the launch module reads
 that choice and the build's defaults: a launch receives the roots the task
 service drives and a separate witness it keeps for status, and the native module
-sees only the executor, where each root decides at its turn's first step whether
-the turn reaches Kosmos as one publication or as an advance pumped to its cut.
-Everything the executor returns to scheduling, admission, lifecycle, workspace
-and recovery code is the same in both forms, except that a two-phase turn can
-remain pending across steps.
+sees only the executor, where a program root's requested turn reaches Kosmos as
+one publication on every realization, and a selected root's turn, or one already
+handed to Kosmos, as an advance pumped to its cut on the core. Everything the
+executor returns to scheduling, admission, lifecycle, workspace and recovery
+code, including whether a turn remains pending across steps, is the same on
+every realization.
 Programs on any other interpreter artifact, including a rewritten one, run on
 the semantic core. Import validation
 re-observes roots on that core as the reference engine. Inspection
