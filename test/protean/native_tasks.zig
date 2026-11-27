@@ -9586,27 +9586,26 @@ const generated_quanta_tasks = 6;
 const generated_quanta_steps_max = 320;
 
 fn generatedQuantaLaw() !void {
-    for ([_]kosmos.Realization{ .core, .direct, .lockstep }) |selected| {
-        var total: native.testing.root_turns.Quanta = .{};
-        for (0..generated_quanta_seeds) |seed| {
-            errdefer std.debug.print("generated quanta seed {d} on {s}\n", .{
-                seed,
-                @tagName(selected),
-            });
-            total.add(try generatedQuanta(seed, selected));
-        }
-        std.debug.print("generated quanta {s}: {d} turns; {d} of {d} at quantum 256 " ++
-            "change at 128; {d} of {d} at quantum 0 change at 256\n", .{
+    const selected = native.tasks.test_realization;
+    var total: native.testing.root_turns.Quanta = .{};
+    for (0..generated_quanta_seeds) |seed| {
+        errdefer std.debug.print("generated quanta seed {d} on {s}\n", .{
+            seed,
             @tagName(selected),
-            total.turns,
-            total.full_sensitive,
-            total.full,
-            total.zero_sensitive,
-            total.zero,
         });
-        if (total.full_sensitive == 0 or total.zero_sensitive == 0)
-            return error.QuantumInsensitiveWorkload;
+        total.add(try generatedQuanta(seed, selected));
     }
+    std.debug.print("generated quanta {s}: {d} turns; {d} of {d} at quantum 256 " ++
+        "change at 128; {d} of {d} at quantum 0 change at 256\n", .{
+        @tagName(selected),
+        total.turns,
+        total.full_sensitive,
+        total.full,
+        total.zero_sensitive,
+        total.zero,
+    });
+    if (total.full_sensitive == 0 or total.zero_sensitive == 0)
+        return error.QuantumInsensitiveWorkload;
 }
 
 const GeneratedTask = struct { id: [16]u8, cancel: bool, cancelled: bool = false };
