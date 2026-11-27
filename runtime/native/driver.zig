@@ -527,6 +527,7 @@ pub const Driver = opaque {
 const RootsStorage = struct {
     parent: std.mem.Allocator,
     program: *Program,
+    rooted: usize = 0,
     strict: bool = builtin.is_test,
     fallbacks: u64 = 0,
     observer: Observation = unobserved,
@@ -594,6 +595,7 @@ pub const Roots = opaque {
     }
     pub fn close(self: *Roots) !void {
         const owner = self.storage();
+        if (owner.rooted != 0) return error.UnfinishedSession;
         try owner.program.close();
         owner.parent.destroy(owner);
     }
@@ -674,6 +676,7 @@ pub const Roots = opaque {
         instance: ?data.invocation.Instance,
     ) *Root {
         owner.* = .{ .allocator = a, .roots = self.storage(), .driver = driver, .origin = origin };
+        self.storage().rooted += 1;
         driver.watch(self.storage(), subject);
         if (instance) |started| switch (started) {
             .initial_args => |args| driver.handoff(.{ .start = args }),
@@ -882,6 +885,7 @@ pub const Root = opaque {
         const owner = self.storage();
         try owner.driver.destroy();
         self.endTurn();
+        owner.roots.rooted -= 1;
         owner.allocator.destroy(owner);
     }
 };
