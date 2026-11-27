@@ -9370,8 +9370,41 @@ const RealizationTranscript = struct {
         try transcript.collectOccurrences(a, namespace);
         try transcript.collectCommits(namespace);
         transcript.turns = try expectDrivingFormsAgree(service);
+        try transcript.expectObserved(service);
         try std.testing.expect(transcript.tasks.items.len != 0 and transcript.advances != 0);
         return transcript;
+    }
+
+    fn expectObserved(self: *const RealizationTranscript, service: anytype) !void {
+        const observer = service.root_turn_observer orelse return error.UnobservedRootTurns;
+        const Recorder = native.testing.root_turns.Recorder;
+        const recorder: *Recorder = @ptrCast(@alignCast(observer.context));
+        for (self.tasks.items) |item| {
+            const cuts = item.cuts.items;
+            if (cuts.len < 2) continue;
+            for (cuts[0 .. cuts.len - 1], cuts[1..]) |before, after| {
+                if (after.execution_revision != before.execution_revision + 1) continue;
+                if (recorded(recorder, item.id, before.execution_revision)) continue;
+                std.debug.print("root turn {x} revision {d} committed without a handoff\n", .{
+                    item.id,
+                    before.execution_revision,
+                });
+                return error.UnderivedRootTurn;
+            }
+        }
+    }
+
+    fn recorded(
+        recorder: *const native.testing.root_turns.Recorder,
+        id: [16]u8,
+        execution_revision: u64,
+    ) bool {
+        for (recorder.turns.items) |turn| {
+            const derived = turn.derived;
+            if (std.mem.eql(u8, &derived.task, &id) and
+                derived.execution_revision == execution_revision) return true;
+        }
+        return false;
     }
 
     fn task(self: *RealizationTranscript, a: std.mem.Allocator, id: [16]u8) !*RealizationTask {
@@ -9583,18 +9616,15 @@ fn generatedQuanta(
     selected: kosmos.Realization,
 ) !native.testing.root_turns.Quanta {
     const root_turns = native.testing.root_turns;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fixture.initAssetsWith(GeneratedQuantaApplication);
     try fixture.initHandlers();
     fixture.profile.realization = selected;
     try fixture.initOwner();
-    var recorder: root_turns.Recorder = .{
-        .allocator = std.testing.allocator,
-        .store = &fixture.namespace.store,
-    };
-    defer recorder.deinit();
-    fixture.service.root_turn_observer = recorder.observer();
+    try RealizationTranscript.install(arena.allocator(), &fixture.service);
     var prng = std.Random.DefaultPrng.init(seed);
     const random = prng.random();
     var tasks: [generated_quanta_tasks]GeneratedTask = undefined;
@@ -9607,9 +9637,11 @@ fn generatedQuanta(
         item.* = .{ .id = admitted.receipt.task, .cancel = random.boolean() };
     }
     try driveGenerated(&fixture, &tasks);
+    _ = try RealizationTranscript.collect(arena.allocator(), &fixture.service);
+    const observer = fixture.service.root_turn_observer.?;
+    const recorder: *root_turns.Recorder = @ptrCast(@alignCast(observer.context));
     var replay = try root_turns.Replay.init(std.testing.allocator, fixture.assets.image);
     defer replay.deinit();
-    try expectRecordedFormsAgree(&recorder, &replay, &fixture.namespace.store);
     for (recorder.turns.items) |turn| try replay.measure(turn, &fixture.namespace.store);
     return replay.quanta;
 }
