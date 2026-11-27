@@ -692,7 +692,6 @@ pub const Root = opaque {
     pub fn begin(self: *Root, turn: Request) !void {
         const owner = self.storage();
         if (owner.turn != null) return error.InvalidState;
-        try self.settle();
         const owned = try owner.allocator.dupe(u8, payload(turn.control));
         owner.turn = .{
             .control = withPayload(turn.control, owned),
@@ -706,6 +705,7 @@ pub const Root = opaque {
         const current = owner.turn orelse return error.InvalidState;
         switch (current.phase) {
             .requested => {
+                try self.settle();
                 if (try owner.driver.realization() == .core) {
                     try owner.driver.beginAdvance(current.control, current.quantum);
                     owner.turn.?.phase = .advancing;
@@ -759,6 +759,7 @@ pub const Root = opaque {
         const owner = self.storage();
         const current = owner.turn orelse return error.InvalidState;
         if (current.phase == .requested) {
+            try self.observeHome();
             owner.core_episode = true;
             if (!owner.foreign_runtime) try self.rebase();
             try owner.driver.beginAdvance(current.control, current.quantum);
