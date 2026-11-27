@@ -6,6 +6,7 @@ const kosmos = @import("kosmos");
 const data = @import("horos_data");
 const selections = @import("evaluator_options");
 
+pub const Realization = kosmos.Realization;
 pub const root_base_quantum: u64 = 65536;
 pub const turn_pumps_max: usize = 1 << 20;
 

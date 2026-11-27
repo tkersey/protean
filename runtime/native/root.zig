@@ -30,6 +30,7 @@ pub const configuration = @import("configuration.zig");
 pub const workspace = @import("workspace_state.zig");
 pub const workspace_instrument = @import("workspace_instrument.zig");
 pub const tasks = @import("tasks.zig");
+pub const evaluator = @import("protean_evaluator");
 pub const Session = @import("session.zig").Session;
 pub const placement = @import("placement.zig");
 pub const placement_configuration = @import("placement_configuration.zig");
