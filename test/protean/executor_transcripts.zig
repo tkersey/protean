@@ -246,6 +246,16 @@ const pinned = [_][]const Op{
         complete(.cancel, 256, .none),
         complete(.none, 0, .none),
     },
+    &.{
+        .{ .start = .selected },
+        .{ .realize = .{ .runtime = .packaged, .decision = .committed } },
+        complete(.reply, 256, .none),
+        complete(.none, 0, .{ .root = 0 }),
+        .{ .step = .none },
+        .{ .step = .{ .root = 0 } },
+        complete(.resume_yield, 0, .none),
+        .{ .realize = .{ .runtime = .packaged, .decision = .committed } },
+    },
 };
 
 fn complete(control: ControlKind, quantum: u64, fault: Fault) Op {
