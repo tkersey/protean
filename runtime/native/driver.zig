@@ -9,6 +9,7 @@ const selections = @import("evaluator_options");
 pub const Realization = kosmos.Realization;
 pub const root_base_quantum: u64 = 65536;
 pub const turn_pumps_max: usize = 1 << 20;
+pub const turn_work_max: u64 = turn_pumps_max * root_base_quantum;
 
 const watching = builtin.is_test;
 
@@ -627,6 +628,7 @@ pub const Roots = opaque {
         verifier: kosmos.RuntimeCapsule.Verifier,
         pending: Pending,
     ) !*Root {
+        if (pending.quantum > turn_work_max) return error.UnfinishedTurn;
         const owner = try a.create(RootStorage);
         errdefer a.destroy(owner);
         const owned = try a.dupe(u8, payload(pending.control));
@@ -692,6 +694,7 @@ pub const Root = opaque {
     pub fn begin(self: *Root, turn: Request) !void {
         const owner = self.storage();
         if (owner.turn != null) return error.InvalidState;
+        if (turn.quantum > turn_work_max) return error.UnfinishedTurn;
         const owned = try owner.allocator.dupe(u8, payload(turn.control));
         owner.turn = .{
             .control = withPayload(turn.control, owned),
@@ -701,6 +704,15 @@ pub const Root = opaque {
         };
     }
     pub fn step(self: *Root, output: std.mem.Allocator) !?Turned {
+        return self.drive(output, root_base_quantum);
+    }
+    pub fn complete(self: *Root, output: std.mem.Allocator, turn: Request) !Turned {
+        try self.begin(turn);
+        const result = try self.drive(output, std.math.maxInt(u64)) orelse
+            return error.UnfinishedTurn;
+        return result;
+    }
+    fn drive(self: *Root, output: std.mem.Allocator, base_quantum: u64) !?Turned {
         const owner = self.storage();
         const current = owner.turn orelse return error.InvalidState;
         switch (current.phase) {
@@ -709,29 +721,22 @@ pub const Root = opaque {
                 if (try owner.driver.realization() == .core) {
                     try owner.driver.beginAdvance(current.control, current.quantum);
                     owner.turn.?.phase = .advancing;
-                    return self.advance(output);
+                    return self.advance(output, base_quantum);
                 }
                 const publication =
                     try owner.driver.drive(output, current.control, current.quantum);
                 self.endTurn();
                 return turned(publication);
             },
-            .advancing => return self.advance(output),
+            .advancing => return self.advance(output, base_quantum),
             .cut => return try self.publishCut(output),
         }
     }
-    fn advance(self: *Root, output: std.mem.Allocator) !?Turned {
+    fn advance(self: *Root, output: std.mem.Allocator, base_quantum: u64) !?Turned {
         const owner = self.storage();
-        if (!try owner.driver.pumpCut(root_base_quantum)) return null;
+        if (!try owner.driver.pumpCut(base_quantum)) return null;
         owner.turn.?.phase = .cut;
         return try self.publishCut(output);
-    }
-    pub fn complete(self: *Root, output: std.mem.Allocator, turn: Request) !Turned {
-        try self.begin(turn);
-        for (0..turn_pumps_max) |_| {
-            if (try self.step(output)) |result| return result;
-        }
-        return error.UnfinishedTurn;
     }
     fn publishCut(self: *Root, output: std.mem.Allocator) !Turned {
         const owner = self.storage();

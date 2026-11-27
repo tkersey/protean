@@ -9,6 +9,7 @@ pub const Handoff = launch.Handoff;
 pub const Observer = launch.Observer;
 pub const root_base_quantum = launch.root_base_quantum;
 pub const turn_pumps_max = launch.turn_pumps_max;
+pub const turn_work_max = launch.turn_work_max;
 pub const admit = launch.admit;
 pub const Program = launch.Program;
 pub const Driver = launch.Driver;
