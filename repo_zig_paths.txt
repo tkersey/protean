@@ -162,6 +162,17 @@ src/tool_construction_contracts.zig
 src/tools.zig
 src/workspace_contracts.zig
 test/authoring_tests.zig
+test/compile_fail/realization_active_root.zig
+test/compile_fail/realization_driver.zig
+test/compile_fail/realization_native_options.zig
+test/compile_fail/realization_profile.zig
+test/compile_fail/realization_selection.zig
+test/compile_fail/realization_service_program.zig
+test/compile_fail/realization_service_roots.zig
+test/compile_fail/realization_service_witness.zig
+test/compile_fail/realization_task_default.zig
+test/compile_fail/realization_test_default.zig
+test/compile_fail/realization_types.zig
 test/consumers/adaptive/build.zig
 test/consumers/adaptive/entry.zig
 test/consumers/adaptive/package_surface.zig

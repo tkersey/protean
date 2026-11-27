@@ -176,6 +176,7 @@ const BuildGraph = struct {
     checked_kosmos: *std.Build.Module = undefined,
     checked_environment: *std.Build.Module = undefined,
     checked_evaluator: *std.Build.Module = undefined,
+    checked_options: *std.Build.Step.Options = undefined,
     native_suite: *std.Build.Module = undefined,
     host_tool: *std.Build.Step.Compile = undefined,
     workspace_peer: *std.Build.Step.Compile = undefined,
@@ -917,6 +918,7 @@ const BuildGraph = struct {
         );
         s.public_environment = public.module;
         const public_evaluator = public.evaluator;
+        const public_options = public.options;
         s.clang_inputs = public.clang_inputs;
         // Executed native checks use the delivered ABI when it runs on this
         // host. This also shares its C library instead of compiling a GNU-only
@@ -940,6 +942,10 @@ const BuildGraph = struct {
             public_evaluator
         else
             s.host_environment.evaluator;
+        s.checked_options = if (native_on_host)
+            public_options
+        else
+            s.host_environment.options;
     }
 
     fn workspaceGeneral(s: *BuildGraph) void {
@@ -1501,6 +1507,49 @@ const BuildGraph = struct {
         const tests = s.native_graph.compileTests(suite, filters.items);
         if (linuxX86(s.b.graph.host)) tests.use_llvm = false;
         s.native_graph.runGrouped(laws, tests, s.groups.laws);
+        s.realizationControls(laws);
+    }
+
+    fn realizationControls(s: *BuildGraph, laws: *std.Build.Step) void {
+        const blind = s.b.step(
+            "check-realization-blind",
+            "Reject realization reads from code outside the root turn executor",
+        );
+        laws.dependOn(blind);
+        const member = "no field or member function named 'realization' in ";
+        const service = "in struct 'tasks.Service(realization_types.Types)'";
+        for ([_][2][]const u8{
+            .{ "realization_service_roots", member ++ "'driver.Roots'" },
+            .{ "realization_active_root", member ++ "'driver.Root'" },
+            .{ "realization_service_program", "no field named 'program' " ++ service },
+            .{
+                "realization_profile",
+                "no field named 'realization' in struct 'tasks.types.Profile'",
+            },
+            .{ "realization_service_witness", "no field named 'witness' " ++ service },
+            .{ "realization_task_default", "has no member named 'test_realization'" },
+            .{ "realization_native_options", "has no member named 'test_realization'" },
+            .{ "realization_driver", "'realization' is not marked 'pub'" },
+            .{ "realization_test_default", "test builds expose no default realization" },
+            .{ "realization_selection", "'test_selection' is not marked 'pub'" },
+        }) |control| {
+            const root = s.b.createModule(.{
+                .root_source_file = s.b.path(
+                    s.b.fmt("test/compile_fail/{s}.zig", .{control[0]}),
+                ),
+                .target = s.native_graph.target orelse s.b.graph.host,
+                .optimize = s.optimize,
+                .imports = &.{
+                    .{ .name = "protean_native", .module = s.checked_environment },
+                    .{ .name = "protean_evaluator", .module = s.checked_evaluator },
+                },
+            });
+            root.addOptions("native_options", s.checked_options);
+            const rejected = s.b.addTest(.{ .name = control[0], .root_module = root });
+            rejected.expect_errors = .{ .contains = control[1] };
+            rejected.step.dependOn(s.native_graph.gate);
+            blind.dependOn(&rejected.step);
+        }
     }
 
     fn nativeEmbeddingDiagnostic(s: *BuildGraph, suite: *std.Build.Module) void {
@@ -1706,6 +1755,7 @@ const BuildGraph = struct {
 const NativeEnvironment = struct {
     module: *std.Build.Module,
     evaluator: *std.Build.Module,
+    options: *std.Build.Step.Options,
     clang_inputs: std.Build.LazyPath,
 };
 
@@ -1788,7 +1838,12 @@ fn nativeEnvironment(
     module.addOptions("native_options", options);
     const library = nativeLibrary(host_tool, target, optimize, sqlite_source, gate, direct);
     module.linkLibrary(library.library);
-    return .{ .module = module, .evaluator = evaluator, .clang_inputs = library.clang_inputs };
+    return .{
+        .module = module,
+        .evaluator = evaluator,
+        .options = options,
+        .clang_inputs = library.clang_inputs,
+    };
 }
 
 fn evaluatorModule(
