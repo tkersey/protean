@@ -53,11 +53,14 @@ Horos authoring without the same Protean gate carries no protected-system claim.
 
 The native host delegates to Kosmos and returns original canonical outcomes. The
 build default and a launch override choose the Kosmos realization of the packaged
-semantic core; it is not durable task identity. Only the evaluator module reads
-that choice: a launch receives the roots the task service drives and a witness
-it keeps for status, and each root decides from its live realization whether a
-turn reaches Kosmos as one publication or as an advance pumped to its cut, so no
-scheduling, admission, lifecycle or recovery code can see the realization.
+semantic core; it is not durable task identity. Only the launch module reads
+that choice and the build's defaults: a launch receives the roots the task
+service drives and a separate witness it keeps for status, and the native module
+sees only the executor, where each root decides at its turn's first step whether
+the turn reaches Kosmos as one publication or as an advance pumped to its cut.
+Everything the executor returns to scheduling, admission, lifecycle, workspace
+and recovery code is the same in both forms, except that a two-phase turn can
+remain pending across steps.
 Programs on any other interpreter artifact, including a rewritten one, run on
 the semantic core. Import validation
 re-observes roots on that core as the reference engine. Inspection

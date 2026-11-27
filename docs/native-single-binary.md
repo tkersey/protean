@@ -174,12 +174,15 @@ task identity: relaunching the same executable with another realization keeps
 saved tasks compatible. Programs that run any other interpreter artifact, including a
 rewritten one, always use the semantic core. Only test builds accept `lockstep`,
 through `-Dtest-realization` or an explicit test launch. The selection belongs to
-the launch, not the profile: `evaluator.Roots.launch` takes it, resolves the
-build's default, and returns the roots the task service drives with a witness
-that the launcher keeps to report the realization and fallbacks. Every root turn,
-including admission's first publication, goes through a root handle that chooses
-publication or two-phase driving from its live realization; the task service
-never sees which.
+the launch, not the profile: the launch module's `launch` (module
+`protean_launch`) takes it, resolves the build's default, and returns the roots
+the task service drives with a separate witness that the launcher keeps to
+report the realization and fallbacks. The native module imports only the
+executor, which has no default, launch or witness. Every root turn, including
+admission's first publication, goes through a root handle that chooses
+publication or two-phase driving from its live realization at the turn's first
+step; what it returns to the task service is the same either way, except that a
+two-phase turn can remain pending across steps.
 
 A root whose resident runs on a realization other than the core advances by
 publication: each owner turn applies the accepted control and publishes one cut
@@ -192,15 +195,18 @@ operation) finishes on the core; the root returns to its selected realization at
 its next cut. Archive import and placement re-observe every application root on
 the reference engine, the packaged semantic core, whatever realization the
 importing service selected. Allocation failure there remains `OutOfMemory`.
-Every root resident retires through one check, whether it is reused, replaced
-by another task, parked, closed or finished. A root that has left its
-realization for the core outside a declared core episode fails test builds with
-`UndeclaredRealizationFallback`; product services count it in
-`realization_fallbacks` and return the root to its realization. The count is
+Every root resident is checked when it retires, whether it is replaced by
+another task, parked, closed or finished, and when a reused root begins its next
+turn away from home. The root declares the core episodes its own core-only calls
+open (retaining an unpublished turn, reading its runtime bytes, switching its
+runtime); a root that has left its realization for the core outside such an
+episode fails test builds with `UndeclaredRealizationFallback`, and product
+services count it in `realization_fallbacks`. Either way the root returns home
+from its current state when its next turn begins. The count is
 product-observable: `initialize` reports it when the connection starts and
 `ping` reports its current value, both as a decimal string, or `null` when the
 launch has no state directory. A declared
-episode ends as soon as the resident is reused still at home, so a declaration
+episode ends as soon as the root begins a turn still at home, so a declaration
 whose core-only call failed before converting the resident exempts nothing
 later.
 

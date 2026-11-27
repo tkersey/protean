@@ -98,30 +98,69 @@ no law. The tests and the realizations they drive:
   eight-turn burst (`controller microprogress`, `controller outer capsule`,
   `resident computation yields`).
 
-Only the evaluator module chooses how a root turn reaches Kosmos. A launch
-passes its selection, or none for the build's default, to `Roots.launch` and
-receives the roots the task service drives and a witness the launch keeps. The
-service holds only the roots. Scheduling, admission, lifecycle and recovery
-start, restore and reuse `Root` handles and give each turn's
+Two modules separate choosing the driving form from using it. The launch module
+(`protean_launch`, `runtime/native/driver.zig`) holds the realization defaults,
+`launch`, `Launched` and the `Witness`. The native module imports only the
+executor surface (`protean_evaluator`, `runtime/native/executor.zig`), which
+re-exports `Program`, `Driver`, `Roots`, `Root` and the turn types and has no
+default, launch or witness; no native-module file can import the launch module.
+A launch passes its selection, or none for the build's default, to `launch` and
+receives the roots the task service drives and a witness, a separate object the
+launch keeps; `Launched.close` releases both. The product entry hands the launch
+module to `run`, which launches through it and reports in `describe-build` the
+product default it reads there. A service opened without launched roots gets the
+build's default through `Roots.openDefault`, which returns no witness. Host
+status, the tests and PAREDROS read the realization, the fallback count and the
+observer through the witness their launch returned.
+
+Scheduling, admission, lifecycle, workspace and recovery code give each turn's
 `root_turns.request`, or for admission's first publication `root_turns.admission`
-(no control, quantum 0), to `Root.begin`; `Root.step` then hands it to Kosmos as
-one publication when the root's live realization is not the core, and on the
-core as an advance it pumps to the cut and publishes. The realization defaults
-are options of the evaluator module, not of the native module; the profile has
-no realization; `Roots`, `Root` and `Active` expose none; and the driver's and
-program's realization accessors are private to the evaluator. Host status, the
-tests and PAREDROS read the realization, the fallback count and the observer
-through the witness their launch returned. `check-realization-blind`, which
-`check-native-laws` depends on, compiles ten controls that read the realization
-the way scheduling code could and requires each to fail with its stated error:
-through the service's roots, the active root, a program field, the profile, a
-witness field, `native.tasks`, `native_options`, a driver, the product default
-in a test build and the evaluator's test selection. A native-module file that
-imports `driver.zig` by path does not build, because that file already belongs
-to the evaluator module. Scheduling can still observe that a turn remains
-pending after a step, which happens only in two-phase driving of a turn longer
-than one pump, and it could launch a second evaluator and run it; neither reads
-the service's realization.
+(no control, quantum 0), to `Root.begin`, which records it without calling
+Kosmos. `Root.step` hands it on: as one publication when the root's live
+realization is not the core, and on the core as an advance it pumps to the cut
+and publishes. What the executor returns to that code is the same in both forms
+except for one inherent difference: a two-phase turn can remain pending across
+steps, which `Root.step` reports by returning null and `Root.awaitingPublication`
+by its cut being ready. A completed turn returns only its outcome and checkpoint.
+`Root.retainTurn` retains a turn in both forms: one not yet handed to Kosmos is
+rebased onto a fresh core resident at the root's current cut and advanced there,
+so its capsule is the same bytes in every form, and one already pumped keeps its
+progress. `Root.realize` rebases the same way before it switches the runtime,
+takes the expected binding itself and gives its publisher only the source and
+target capsules. `Root.runtimeBytes` returns the same bytes in every form. Reuse
+is decided inside the executor: lifecycle reuses a root by task and revisions
+alone, and a root whose resident left its home for the core returns home from its
+current state when its next turn begins. The executor declares the core episodes
+its own core-only calls open; `UndeclaredRealizationFallback` remains for a
+conversion it did not declare.
+
+`runtime/native/executor.zig` checks this at compile time: every public function
+of `Root` and `Roots` must appear in its table with exactly the declared result,
+only `Root.step` and `Root.awaitingPublication` may return an optional or a flag,
+and no declared result may contain a realization, `Driver.Segment`,
+`Driver.Publication`, a runtime binding, a capsule receipt or statistics
+(`Roots.prepare` returns a guest preparation whose realization is the core by
+construction). The law `executor outward values agree` drives core, direct and
+lockstep roots through the same calls and compares every value they return except
+the pending flag: the admission cut, the retained capsule, control and quantum,
+the cut of the root restored from that capsule, the runtime bytes, the
+preparation's realization, the realization decision with its source and target
+capsules, and the next two cuts.
+
+`check-realization-blind`, which `check-native-laws` depends on, compiles sixteen
+controls that read the realization or the form the way scheduling code could and
+requires each to fail with its stated error: through the service's roots, the
+active root, a program field, the profile, a witness field, `native.tasks`,
+`native_options`, a driver, the product default in a test build and, compiled as
+a product object, in a product build, the evaluator's test selection, an import
+of the launch module from a product object, a cast of the roots to a witness, a
+retained turn compared with null, a completed turn's segment and root reuse. A
+native-module file that imports `driver.zig` by path does not build, because that
+file already belongs to the launch module. Scheduling can still observe that a
+turn remains pending after a step, which happens only in two-phase driving of a
+turn longer than one pump; it could open other roots, on the build's default or a
+chosen realization, and observe the same on them. Nothing it receives carries a
+realization or a default.
 
 Every transcript those tests collect also checks each root turn against an
 oracle that takes nothing from the code that chooses the driving form. In test
@@ -137,12 +176,16 @@ settled reply from the store, and derives the turn's input from them alone: the
 input checkpoint, the control (the settled reply; the cancellation reason when a
 cancellation is pending and the occurrence is ready, awaiting or unsent, or there
 is none; `resume_yield` after a yield; otherwise `none`) and whether a
-cancellation is pending. For every turn the law requires that Kosmos was handed
-exactly the control and quantum the admission rule or `root_turns.request`
-gives for that input, and that core two-phase driving (`beginAdvance`, base-step
-pumps to the cut, then publication) and one direct publication, each replayed in
-isolation from the derived input, reach the live checkpoint and outcome
-(`DrivingFormsDiverged`). A turn handed while a store transaction is open, one
+cancellation is pending. For every turn the law requires that the control and
+quantum the evaluator's `Driver` was given before its resident call are those the
+admission rule or `root_turns.request` gives for that input, and that core
+two-phase driving (`beginAdvance`, base-step pumps to the cut, then publication)
+and one direct publication, each replayed in isolation from the derived input
+through the same `Driver` wrapper, reach the live checkpoint and outcome
+(`DrivingFormsDiverged`). The observer sits in that wrapper, ahead of the
+resident call, and the replay drives through it too, so a change inside the
+wrapper applied equally to both forms leaves the law silent; only archive
+validation, when it restores a two-phase capsule, can catch such a change. A turn handed while a store transaction is open, one
 whose records call for no turn, a two-phase close without an observed start, a
 committed step of a task's execution revision without a recorded turn, and a
 task whose first stored cut is not the one its observed admission published fail
