@@ -1550,11 +1550,6 @@ const BuildGraph = struct {
             .{ "realization_test_default", executor ++ "'product_realization'", true },
             .{ "realization_selection", executor ++ "'test_selection'", true },
             .{ "realization_product_default", executor ++ "'product_realization'", false },
-            .{
-                "realization_launch_module",
-                "no module named 'protean_launch' available within module 'root'",
-                false,
-            },
             .{ "realization_witness_cast", executor ++ "'Witness'", true },
             .{ "realization_retained_turn", "comparison of 'driver.Suspension' with null", true },
             .{
@@ -1588,6 +1583,18 @@ const BuildGraph = struct {
             rejected.step.dependOn(s.native_graph.gate);
             blind.dependOn(&rejected.step);
         }
+        const native_scope = s.b.allocator.create(std.Build.Module) catch @panic("out of memory");
+        native_scope.init(s.b, .{ .existing = s.checked_environment });
+        native_scope.root_source_file = s.b.path("test/compile_fail/realization_launch_module.zig");
+        const launch_import = s.b.addObject(.{
+            .name = "realization_launch_module",
+            .root_module = native_scope,
+        });
+        launch_import.expect_errors = .{
+            .contains = "no module named 'protean_launch' available within module 'root'",
+        };
+        launch_import.step.dependOn(s.native_graph.gate);
+        blind.dependOn(&launch_import.step);
     }
 
     fn nativeEmbeddingDiagnostic(s: *BuildGraph, suite: *std.Build.Module) void {
