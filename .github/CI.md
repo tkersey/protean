@@ -85,8 +85,9 @@ no law. The tests and the realizations they drive:
   resident`); drive faults and the post-drive fence (`root drive faults`); legacy
   outer capsules finishing on the core under a core, direct or lockstep home
   (`legacy outer operations finish`); the launch selection (`launch
-  realization selects the service`); and seeded workloads whose cuts depend on
-  the quantum (`generated root workloads`).
+  realization selects the service`).
+- On the realization `-Dtest-realization` selects: seeded workloads whose cuts
+  depend on the quantum (`generated root workloads`).
 - On a direct source with core and direct destinations: park, export and
   placement without an outer operation, import re-observation on the core and its
   allocation failures (`direct turns park`).
@@ -97,34 +98,67 @@ no law. The tests and the realizations they drive:
   eight-turn burst (`controller microprogress`, `controller outer capsule`,
   `resident computation yields`).
 
-Every transcript those tests collect also replays each root turn like for like.
-`advance` derives a turn's control and quantum once, through
-`root_turns.request`, before it chooses between two-phase driving and one
-publication, and both forms apply that one derivation. The test observer records
-the rule's input at that point: the input checkpoint, the control and whether a
-cancellation was pending. A turn resumed from an outer operation that this
-observer did not see begin records the control and quantum the operation
-carries, and only a quantum the rule can derive for that control. When the turn
-publishes, the observer pairs the cut with the recorded input; a published turn
-without one fails the law (`UnderivedRootTurn`). The replay derives each form's
-control and quantum from the recorded input through the same `root_turns.request`
-and runs each task's sequence of turns in isolation through core two-phase
-driving (`beginAdvance`, base-step pumps to the cut, then publication) and
-through one direct publication, and requires the live checkpoint and outcome
-bytes from both (`DrivingFormsDiverged`). A quantum or control applied in only
-one form, or written to both the argument and the stored `root_quantum` of one
-form, therefore changes the live cut but not the replay. This is the comparison
-lockstep cannot make, since both lockstep engines receive the publication
-control.
+Every transcript those tests collect also checks each root turn against an
+oracle that takes nothing from the code that chooses the driving form. In test
+builds the Kosmos driver reports what it hands a watched root resident: the
+control and quantum of `beginAdvance`, and the control, quantum, checkpoint and
+outcome of each publication. `resident()` watches every driver it returns for a
+root turn. When a turn starts (a `beginAdvance`, or a publication that is not the
+`none`, quantum 0 close of a started two-phase turn), the test observer reads the
+task's committed record, its current occurrence and any settled reply from the
+store, and derives the turn's input from them alone: the input checkpoint, the
+control (the settled reply; the cancellation reason when a cancellation is
+pending and the occurrence is ready, awaiting or unsent, or there is none;
+`resume_yield` after a yield; otherwise `none`) and whether a cancellation is
+pending. For every turn the law requires that Kosmos was handed exactly the
+control and quantum `root_turns.request` gives for that input, and that core
+two-phase driving (`beginAdvance`, base-step pumps to the cut, then
+publication) and one direct publication, each replayed in isolation from the
+derived input, reach the live checkpoint and outcome (`DrivingFormsDiverged`).
+A turn handed while a store transaction is open, one whose records call for no
+turn, a two-phase close without an observed start, and a committed step of a
+task's execution revision without a recorded turn fail the law
+(`UnderivedRootTurn`).
 
-`generated root workloads` drives, on each realization, two seeded sets of six
-tasks; each spins 0 to 320 iterations, asks for one reply, and spins 0 to 320
-more, and about half are cancelled while their reply is settled but unconsumed.
-After the law it replays every turn once more at another quantum (128 for a turn
-at 256, 256 for a turn at 0) and fails with `QuantumInsensitiveWorkload` unless
-some turn at each quantum changes its cut. Each realization publishes 87 turns:
-65 of the 82 at quantum 256 change their cut at 128, and all 5 at quantum 0
-change theirs at 256.
+So a control or quantum applied in one form fails the law wherever the code
+applies it, before or after the branch or inside a helper, as long as a test
+drives such a turn: the handoff no longer matches the input the records derive,
+or the cut no longer matches the replay. Lockstep cannot make this comparison,
+since both lockstep engines receive the publication control. The law does not
+compare a pump's base-step budget, which does not choose the cut. Its
+derivation restates the scheduler's rule over the stored records, so a change
+to that rule on both forms also fails it until the oracle is changed with it.
+A two-phase turn resumed by an owner whose observer did not see it start is
+underived; the tests that reopen or move a pending outer operation carry the
+observer to the new owner. The settled-cancellation scenario checks the law as
+each turn publishes, before its own expectations about that turn.
+
+Re-injected on a scratch copy, these each fail the law with
+`DrivingFormsDiverged` and no other error: on the publication form, a rewritten
+cancellation reason or a dropped pending cancellation chosen before the branch,
+quantum 256 handed after it, and a cancellation reason halved inside a helper the
+publication path calls; in two-phase driving, a quantum of at most 128 or a
+rewritten control. With `-Dtest-realization=direct` or `lockstep` every
+publication-form change fails `generated root workloads` and `root publications
+agree`; with the core selected, the two-phase changes fail two to four law tests
+and the publication-form changes fail `root publications agree`. A pending
+cancellation dropped for only the tasks whose identifier starts with an even byte
+fails on direct and lockstep, and on the core only when the scenario's one
+cancelled task on direct or lockstep has such an identifier. The round 4 observer
+let the rewritten reason, the dropped cancellation and the half-dropped
+cancellation through: they failed as an unexpected step result or
+`QuantumInsensitiveWorkload`, or not at all.
+
+`generated root workloads` drives, on the realization `-Dtest-realization`
+selects, two seeded sets of six tasks; each spins 0 to 320 iterations, asks for
+one reply, and spins 0 to 320 more, and about half are cancelled while their
+reply is settled but unconsumed. After the law it replays every turn once more
+at another quantum (128 for a turn at 256, 256 for a turn at 0) and fails with
+`QuantumInsensitiveWorkload` unless some turn at each quantum changes its cut.
+On each of core, direct and lockstep it publishes 87 turns: 65 of the 82 at
+quantum 256 change their cut at 128, and all 5 at quantum 0 change theirs at
+256. The `laws` group runs it on the core; the direct and lockstep owner
+groups run it on theirs.
 
 The fallback is a separate workflow and check, so it never replaces or hides a
 hosted result. It does not exercise Linux x86-64 or the direct backend; the next
@@ -144,9 +178,13 @@ folder under `~/actions-runners` and its own cache (`PROTEAN_CI_CACHE`,
 `PAREDROS_CI_CACHE`). Each runner takes one job at a time, but nothing orders the
 two: a Protean fallback lane can run at the same time as a PAREDROS job on the
 Mac, such as its macOS fallback or its `simulation` build and run, and both share
-the 12 cores with any local builds. In the last 60 runs of each repository the
-two runners' jobs did not overlap. The lane times below are for the load averages
-given with them; a concurrent PAREDROS job raises that load like any other build.
+the 12 cores with any local builds. Their histories have not yet shown the two
+together, which is not evidence that they cannot run together: in the last 100
+runs of each repository, through 26 November, the Protean runner ran 16 jobs on
+22 November, all before the PAREDROS runner's first job, and one 6-second
+dispatch on 26 November, after its last. The lane times below are for the load
+averages given with them; a concurrent PAREDROS job raises that load like any
+other build.
 
 A Linux container under Rosetta could not fit the Linux lanes in 600 seconds:
 its emulated compiler took 422 seconds to build the product alone.
