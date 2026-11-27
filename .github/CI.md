@@ -115,37 +115,106 @@ observer through the witness their launch returned.
 
 Scheduling, admission, lifecycle, workspace and recovery code give each turn's
 `root_turns.request`, or for admission's first publication `root_turns.admission`
-(no control, quantum 0), to `Root.begin`, which records it without calling
-Kosmos. `Root.step` hands it on: as one publication when the root's live
-realization is not the core, and on the core as an advance it pumps to the cut
-and publishes. What the executor returns to that code is the same in both forms
-except for one inherent difference: a two-phase turn can remain pending across
-steps, which `Root.step` reports by returning null and `Root.awaitingPublication`
-by its cut being ready. A completed turn returns only its outcome and checkpoint.
-`Root.retainTurn` retains a turn in both forms: one not yet handed to Kosmos is
-rebased onto a fresh core resident at the root's current cut and advanced there,
-so its capsule is the same bytes in every form, and one already pumped keeps its
-progress. `Root.realize` rebases the same way before it switches the runtime,
-takes the expected binding itself and gives its publisher only the source and
-target capsules. `Root.runtimeBytes` returns the same bytes in every form. Reuse
-is decided inside the executor: lifecycle reuses a root by task and revisions
-alone, and a root whose resident left its home for the core returns home from its
-current state when its next turn begins. The executor declares the core episodes
-its own core-only calls open; `UndeclaredRealizationFallback` remains for a
-conversion it did not declare.
+(no control, quantum 0), to `Root.begin`, which only records it: it calls nothing
+in Kosmos and frees nothing. `Root.step` hands it on. A root whose resident left
+its home for the core first returns home from its current state; the turn then
+goes as one publication when the root's live realization is not the core, and on
+the core as an advance pumped to the cut and published. `Root.complete` is
+`Root.begin` and the whole turn in one call; on the core it pumps the cut with an
+unbounded base-step budget. A completed turn returns only its outcome and
+checkpoint. Reuse is decided inside the executor: lifecycle reuses a root by task
+and revisions alone. The executor declares the core episodes its own core-only
+calls open; `UndeclaredRealizationFallback` remains for a conversion it did not
+declare, and `Root.step` and `Root.retainTurn` report it before they hand a turn.
 
-`runtime/native/executor.zig` checks this at compile time: every public function
-of `Root` and `Roots` must appear in its table with exactly the declared result,
-only `Root.step` and `Root.awaitingPublication` may return an optional or a flag,
-and no declared result may contain a realization, `Driver.Segment`,
-`Driver.Publication`, a runtime binding, a capsule receipt or statistics
-(`Roots.prepare` returns a guest preparation whose realization is the core by
-construction). The law `executor outward values agree` drives core, direct and
-lockstep roots through the same calls and compares every value they return except
-the pending flag: the admission cut, the retained capsule, control and quantum,
-the cut of the root restored from that capsule, the runtime bytes, the
-preparation's realization, the realization decision with its source and target
-capsules, and the next two cuts.
+The executor's boundary is behavioural. For the same calls in the same order it
+returns the same values and the same errors on core, direct and lockstep, with one
+exception: a two-phase turn can remain pending across steps, which `Root.step`
+reports by returning null and `Root.awaitingPublication` by its cut being ready,
+and `Root.retainTurn` retains a pending turn with its progress. These rules make
+the rest hold:
+
+- A failed step leaves its turn requested at the state it started from, on every
+  form. The publication form has this from Kosmos, which rolls back a failed
+  publication. Before the executor hands a requested turn to the core two-phase,
+  it records the state the turn starts from (the last publication's checkpoint,
+  the bytes the resident started from, or a snapshot); when a later step of that
+  turn fails, it starts a fresh core resident from that state, releases the
+  advanced one and returns the turn to requested. So `awaitingPublication` is
+  false after a failure, and `Root.retainTurn`, and through it
+  `retainRootOperation`, retain the same bytes on every form. A turn restored
+  from an outer capsule, and a turn on a runtime realized away from its root's
+  program, stay where Kosmos left them; every form drives both on the core.
+- `Root.retainTurn` rebases a turn not yet handed to Kosmos onto a fresh core
+  resident at the root's current cut and advances it there, so its capsule is the
+  same bytes in every form. `Root.realize` rebases the same way before it switches
+  the runtime, takes the expected binding itself and gives its publisher only the
+  source and target capsules. `Root.runtimeBytes` returns the same bytes in every
+  form.
+- `Roots.restore` refuses `Origin.program` with `ForeignProgram`, before it
+  allocates, unless its image and runtime are the roots' packaged program;
+  `Origin.selected` restores onto the core and stays there on every form.
+- A turn's work is bounded by its quantum, which Kosmos applies on every form: no
+  turn does more guest work than its quantum allows. `Root.begin`, and so
+  `Root.complete` and admission, and `Roots.restore` refuse a quantum above
+  `turn_work_max` (`turn_pumps_max` times `root_base_quantum`) with
+  `UnfinishedTurn` before Kosmos sees it. No form caps the base steps of a turn
+  within that bound.
+- A `Turned` stays valid until the root's next `step`, `complete`, `retainTurn`,
+  `realize`, `retire`, `close` or `destroy`, on every form.
+
+The boundary does not hide the form from every observer. These residuals are
+accepted:
+
+- Allocation. The service allocator sees different allocation counts in each
+  form, so a failure injected by allocation count can hit a different call, and
+  return a different error, in each form. A fresh core resident started after a
+  failed step can itself fail to allocate; the step then returns that error and
+  leaves the turn where Kosmos left it. Statistics attached through the witness
+  do not follow a resident the executor replaces.
+- Puns. `@ptrCast` of a `*Root` onto a native struct that mirrors the root's
+  storage reads its home realization; a pun of the roots onto a public type with
+  a realization field, such as `Status`, reads unrelated bytes, since the roots'
+  storage holds no realization.
+- The launcher. `run` in `runtime/native/host.zig` takes the launch module as its
+  comptime `Launcher` parameter, so native code there can read
+  `Launcher.product_realization`; it reads it only for `describe-build`.
+- Handles. The outward table checks the results of `Root` and `Roots`, not the
+  handles they return: `Roots.reference` returns a `*Driver`, whose public calls
+  include what the table forbids on a root, such as `Driver.drive` returning a
+  `Driver.Publication`.
+- Coverage. PAREDROS's R2 drives only the core in its qualification.
+
+`runtime/native/executor.zig` checks the result types at compile time: every
+public function of `Root` and `Roots` must appear in its table with exactly the
+declared result, only `Root.step` and `Root.awaitingPublication` may return an
+optional or a flag, and no declared result may contain a realization,
+`Driver.Segment`, `Driver.Publication`, a runtime binding, a capsule receipt or
+statistics (`Roots.prepare` returns a guest preparation whose realization is the
+core by construction). The law `executor outward values agree` drives core,
+direct and lockstep roots through the same calls and compares every value they
+return except the pending flag: the admission cut, the retained capsule, control
+and quantum, the cut of the root restored from that capsule, the runtime bytes,
+the preparation's realization, the realization decision with its source and
+target capsules, and the next two cuts.
+
+The law `executor sequences agree` drives core, direct and lockstep roots through
+four scripted sequences and compares, in order, every value and error each call
+returns, except the pending flag while a turn is pending; it also requires the
+documented results on the core. The sequences: a failed admission and two failed
+publications (the output allocator fails at its first allocation), each followed
+by `awaitingPublication`, a retention or a retry and the next turn; a capsule of
+another program restored as `Origin.program` and as `Origin.selected`, each
+followed by retention, two turns and the runtime bytes; a turn and a `begin` whose
+quantum exceeds `turn_work_max`, retention after each, bounded turns and a
+restore with such a quantum; and a turn, `Root.runtimeBytes` (a core episode off
+the core), `begin`, whether the turn's checkpoint is still allocated (a free
+recorded by the root's allocator), retention and completion. On `68d4541` it fails
+on direct and lockstep at `awaiting after failed admission`, `restored as program
+begin` and `turn checkpoint survives begin`. The work bound diverges there only
+when it can be reached: with `root_base_quantum` and `turn_pumps_max` set to 1 on
+a scratch copy, every sequence diverges at its admission (`UnfinishedTurn` on the
+core only); this head passes under the same setting.
 
 `check-realization-blind`, which `check-native-laws` depends on, compiles sixteen
 controls that read the realization or the form the way scheduling code could and
@@ -153,14 +222,17 @@ requires each to fail with its stated error: through the service's roots, the
 active root, a program field, the profile, a witness field, `native.tasks`,
 `native_options`, a driver, the product default in a test build and, compiled as
 a product object, in a product build, the evaluator's test selection, an import
-of the launch module from a product object, a cast of the roots to a witness, a
-retained turn compared with null, a completed turn's segment and root reuse. A
-native-module file that imports `driver.zig` by path does not build, because that
-file already belongs to the launch module. Scheduling can still observe that a
-turn remains pending after a step, which happens only in two-phase driving of a
-turn longer than one pump; it could open other roots, on the build's default or a
-chosen realization, and observe the same on them. Nothing it receives carries a
-realization or a default.
+of the launch module, a cast of the roots to a witness, a retained turn compared
+with null, a completed turn's segment and root reuse. The launch-module control
+is compiled as an object with the native module's own imports, so it compiles,
+and the check fails, once the native module can import `protean_launch`; with
+that import added on a scratch copy it fails, where the earlier control, which
+had only its own two imports, still passed. A native-module file that imports
+`driver.zig` by path does not build, because that file already belongs to the
+launch module. Scheduling can still observe that a turn remains pending after a
+step, which happens only in two-phase driving of a turn longer than one pump; it
+could open other roots, on the build's default or a chosen realization, and
+observe the same on them. Nothing it receives carries a realization or a default.
 
 Every transcript those tests collect also checks each root turn against an
 oracle that takes nothing from the code that chooses the driving form. In test
@@ -218,7 +290,7 @@ the previous head the admission quantum and the committed cancellation failed on
 the transcript comparison of `root publications agree` (`TestExpectedEqual`),
 not a root turn law. Inside the executor, where the form is chosen, each of these
 failed the law with `DrivingFormsDiverged` and no other error on ed80794, before
-`Root.begin` stopped calling Kosmos and before `executor outward values agree`
+`Root.begin` stopped handing a turn to Kosmos and before `executor outward values agree`
 existed, in the given number of law tests on direct, core and lockstep; these
 counts were not measured again on the current head: admission handing quantum 1 (4, 3, 4),
 a rewritten cancellation reason (2, 1, 2), a pending cancellation's quantum 0

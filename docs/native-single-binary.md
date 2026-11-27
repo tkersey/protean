@@ -196,19 +196,18 @@ its next cut. Archive import and placement re-observe every application root on
 the reference engine, the packaged semantic core, whatever realization the
 importing service selected. Allocation failure there remains `OutOfMemory`.
 Every root resident is checked when it retires, whether it is replaced by
-another task, parked, closed or finished, and when a reused root begins its next
-turn away from home. The root declares the core episodes its own core-only calls
-open (retaining an unpublished turn, reading its runtime bytes, switching its
-runtime); a root that has left its realization for the core outside such an
-episode fails test builds with `UndeclaredRealizationFallback`, and product
-services count it in `realization_fallbacks`. Either way the root returns home
-from its current state when its next turn begins. The count is
+another task, parked, closed or finished, and when a reused root first steps or
+retains its next turn away from home. The root declares the core episodes its own
+core-only calls open (retaining an unpublished turn, reading its runtime bytes,
+switching its runtime); a root that has left its realization for the core outside
+such an episode fails test builds with `UndeclaredRealizationFallback`, and
+product services count it in `realization_fallbacks`. Either way the root returns
+home from its current state when it first steps its next turn. The count is
 product-observable: `initialize` reports it when the connection starts and
 `ping` reports its current value, both as a decimal string, or `null` when the
-launch has no state directory. A declared
-episode ends as soon as the root begins a turn still at home, so a declaration
-whose core-only call failed before converting the resident exempts nothing
-later.
+launch has no state directory. A declared episode ends as soon as the root
+first steps a turn still at home, so a declaration whose core-only call failed
+before converting the resident exempts nothing later.
 
 ## Operate a task
 
