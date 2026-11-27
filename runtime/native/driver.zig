@@ -67,6 +67,8 @@ const SegmentOrigin = struct {
     initial: bool,
 };
 
+const Basis = struct { bytes: []u8, initial: bool };
+
 const Storage = struct {
     parent: std.mem.Allocator,
     program: *Program,
@@ -77,6 +79,7 @@ const Storage = struct {
     capsule: ?*kosmos.CapsuleReceipt,
     capsule_provenance: ?kosmos.RuntimeCapsule.Provenance,
     segment_origin: ?SegmentOrigin,
+    started: ?Basis = null,
     advancing: bool = false,
     watch: Watch = unwatched,
 };
@@ -320,6 +323,30 @@ pub const Driver = opaque {
         if (owner.capsule) |previous| previous.deinit();
         owner.capsule = null;
         owner.capsule_provenance = null;
+        if (owner.started) |started| owner.parent.free(started.bytes);
+        owner.started = null;
+    }
+    fn boundary(self: *Driver) !Basis {
+        const owner = self.storage();
+        if (!owner.live) return error.InvalidState;
+        if (owner.started) |started| {
+            owner.started = null;
+            return started;
+        }
+        if (owner.checkpoint) |receipt|
+            return .{ .bytes = try owner.parent.dupe(u8, receipt.bytes()), .initial = false };
+        return .{ .bytes = try self.snapshot(owner.parent), .initial = false };
+    }
+    fn abandon(self: *Driver) !void {
+        const owner = self.storage();
+        if (!owner.live) return error.InvalidState;
+        if (owner.advancing and owner.capsule == null) _ = try self.retainCapsule(.{
+            .execution = @splat(0),
+            .custody = @splat(0),
+            .publication = null,
+        });
+        try self.retire();
+        try self.destroy();
     }
 
     pub fn beginAdvance(self: *Driver, control: data.invocation.Control, guest_quantum: u64) !void {
@@ -390,6 +417,15 @@ pub const Driver = opaque {
         owner.parent = a;
         owner.program = program;
         owner.own_program = false;
+        const input = switch (instance) {
+            .initial_args => |args| args,
+            .state => |state| state,
+        };
+        const started: ?Basis = if (prepared.realization == .core) .{
+            .bytes = try a.dupe(u8, input),
+            .initial = instance == .initial_args,
+        } else null;
+        errdefer if (started) |basis| a.free(basis.bytes);
         owner.resident = switch (instance) {
             .initial_args => |args| try kosmos.Resident.start(a, prepared, args),
             .state => |state| try kosmos.Resident.restore(a, prepared, state),
@@ -399,13 +435,11 @@ pub const Driver = opaque {
         owner.checkpoint = null;
         owner.capsule = null;
         owner.capsule_provenance = null;
+        owner.started = started;
         owner.advancing = false;
         owner.watch = unwatched;
         owner.segment_origin = .{
-            .input = capsuleReference(.of(switch (instance) {
-                .initial_args => |args| args,
-                .state => |state| state,
-            })),
+            .input = kosmos.RuntimeCapsule.reference(input),
             .image = program.storage().image,
             .runtime = prepared.runtime.identity,
             .initial = instance == .initial_args,
@@ -507,6 +541,7 @@ pub const Driver = opaque {
             const state = try owner.resident.takeCheckpoint(owner.parent);
             owner.parent.free(state);
         }
+        self.clearReceipt();
         owner.live = false;
         owner.program.storage().residents -= 1;
         if (owner.own_program) try owner.program.close();
@@ -686,6 +721,7 @@ const Turn = struct {
     quantum: u64,
     owned: []u8,
     phase: Phase,
+    basis: ?Basis = null,
 };
 
 const RootStorage = struct {
@@ -727,28 +763,59 @@ pub const Root = opaque {
     fn drive(self: *Root, output: std.mem.Allocator, base_quantum: u64) !?Turned {
         const owner = self.storage();
         const current = owner.turn orelse return error.InvalidState;
-        switch (current.phase) {
-            .requested => {
-                try self.settle();
-                if (try owner.driver.realization() == .core) {
-                    try owner.driver.beginAdvance(current.control, current.quantum);
-                    owner.turn.?.phase = .advancing;
-                    return self.advance(output, base_quantum);
-                }
+        if (current.phase == .requested) {
+            try self.settle();
+            if (try owner.driver.realization() != .core) {
                 const publication =
                     try owner.driver.drive(output, current.control, current.quantum);
                 self.endTurn();
                 return turned(publication);
+            }
+        }
+        return self.drivePhases(output, base_quantum) catch |err| {
+            try self.revert();
+            return err;
+        };
+    }
+    fn drivePhases(self: *Root, output: std.mem.Allocator, base_quantum: u64) !?Turned {
+        switch (self.storage().turn.?.phase) {
+            .requested => {
+                try self.hand();
+                return self.advance(output, base_quantum);
             },
             .advancing => return self.advance(output, base_quantum),
             .cut => return try self.publishCut(output),
         }
+    }
+    fn hand(self: *Root) !void {
+        const owner = self.storage();
+        const current = &owner.turn.?;
+        if (current.basis == null and !owner.foreign_runtime)
+            current.basis = try owner.driver.boundary();
+        try owner.driver.beginAdvance(current.control, current.quantum);
+        current.phase = .advancing;
     }
     fn advance(self: *Root, output: std.mem.Allocator, base_quantum: u64) !?Turned {
         const owner = self.storage();
         if (!try owner.driver.pumpCut(base_quantum)) return null;
         owner.turn.?.phase = .cut;
         return try self.publishCut(output);
+    }
+    fn revert(self: *Root) !void {
+        const owner = self.storage();
+        if (owner.turn == null) return;
+        const current = &owner.turn.?;
+        if (current.phase == .requested) return;
+        const basis = current.basis orelse return;
+        const next = try Driver.startReference(
+            owner.allocator,
+            owner.driver.storage().program,
+            if (basis.initial) .{ .initial_args = basis.bytes } else .{ .state = basis.bytes },
+        );
+        errdefer discard(next);
+        try self.replace(next);
+        current.phase = .requested;
+        if (basis.initial) next.handoff(.{ .start = basis.bytes });
     }
     fn publishCut(self: *Root, output: std.mem.Allocator) !Turned {
         const owner = self.storage();
@@ -763,6 +830,7 @@ pub const Root = opaque {
         const owner = self.storage();
         const current = owner.turn orelse return;
         owner.allocator.free(current.owned);
+        if (current.basis) |basis| owner.allocator.free(basis.bytes);
         owner.turn = null;
     }
     pub fn awaitingPublication(self: *Root) bool {
@@ -779,8 +847,7 @@ pub const Root = opaque {
             try self.observeHome();
             owner.core_episode = true;
             if (!owner.foreign_runtime) try self.rebase();
-            try owner.driver.beginAdvance(current.control, current.quantum);
-            owner.turn.?.phase = .advancing;
+            try self.hand();
         }
         return .{
             .capsule = try owner.driver.retainCapsule(provenance),
@@ -818,12 +885,16 @@ pub const Root = opaque {
     }
     fn rebase(self: *Root) !void {
         const owner = self.storage();
-        const previous = owner.driver;
-        const state = try previous.snapshot(owner.allocator);
+        const state = try owner.driver.snapshot(owner.allocator);
         defer owner.allocator.free(state);
-        const program = previous.storage().program;
+        const program = owner.driver.storage().program;
         const next = try Driver.startReference(owner.allocator, program, .{ .state = state });
         errdefer discard(next);
+        try self.replace(next);
+    }
+    fn replace(self: *Root, next: *Driver) !void {
+        const owner = self.storage();
+        const previous = owner.driver;
         next.storage().watch = previous.storage().watch;
         next.storage().own_program = previous.storage().own_program;
         previous.storage().own_program = false;
@@ -831,8 +902,7 @@ pub const Root = opaque {
             previous.storage().own_program = next.storage().own_program;
             next.storage().own_program = false;
         }
-        try previous.retire();
-        try previous.destroy();
+        try previous.abandon();
         owner.driver = next;
     }
     fn settle(self: *Root) !void {
