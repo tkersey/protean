@@ -53,10 +53,10 @@
   "measured": [
     {"group": "lane-native", "host": "macOS arm64", "cold": 366, "warm": 98},
     {"group": "lane-downstream", "host": "macOS arm64", "cold": 400, "warm": 206},
-    {"group": "lane-realization-direct", "host": "macOS arm64", "cold": 453, "warm": 80},
-    {"group": "lane-realization-lockstep", "host": "macOS arm64", "cold": 466, "warm": 87},
+    {"group": "lane-realization-direct", "host": "macOS arm64", "cold": 455, "warm": 80},
+    {"group": "lane-realization-lockstep", "host": "macOS arm64", "cold": 443, "warm": 87},
     {"group": "native-build-and-tests", "host": "macOS arm64", "cold": 309, "warm": 72},
-    {"group": "realization-direct", "host": "macOS arm64", "cold": 445, "warm": 80},
-    {"group": "realization-lockstep", "host": "macOS arm64", "cold": 462, "warm": 87}
+    {"group": "realization-direct", "host": "macOS arm64", "cold": 447, "warm": 80},
+    {"group": "realization-lockstep", "host": "macOS arm64", "cold": 439, "warm": 87}
   ]
 }
