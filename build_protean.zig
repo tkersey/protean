@@ -175,6 +175,7 @@ const BuildGraph = struct {
     public_environment: *std.Build.Module = undefined,
     checked_kosmos: *std.Build.Module = undefined,
     checked_environment: *std.Build.Module = undefined,
+    checked_evaluator: *std.Build.Module = undefined,
     native_suite: *std.Build.Module = undefined,
     host_tool: *std.Build.Step.Compile = undefined,
     workspace_peer: *std.Build.Step.Compile = undefined,
@@ -915,6 +916,7 @@ const BuildGraph = struct {
             s.realizations,
         );
         s.public_environment = public.module;
+        const public_evaluator = public.evaluator;
         s.clang_inputs = public.clang_inputs;
         // Executed native checks use the delivered ABI when it runs on this
         // host. This also shares its C library instead of compiling a GNU-only
@@ -934,6 +936,10 @@ const BuildGraph = struct {
             s.public_environment
         else
             s.host_environment.module;
+        s.checked_evaluator = if (native_on_host)
+            public_evaluator
+        else
+            s.host_environment.evaluator;
     }
 
     fn workspaceGeneral(s: *BuildGraph) void {
@@ -1609,6 +1615,14 @@ const BuildGraph = struct {
         native_unit_tests.init(s.b, .{ .existing = s.checked_environment });
         native_unit_tests.optimize = s.optimize;
         _ = s.native_graph.testModule(s.native_owner_support, native_unit_tests);
+        const evaluator_unit_tests = s.b.allocator.create(
+            std.Build.Module,
+        ) catch @panic(
+            "out of memory",
+        );
+        evaluator_unit_tests.init(s.b, .{ .existing = s.checked_evaluator });
+        evaluator_unit_tests.optimize = s.optimize;
+        _ = s.native_graph.testModule(s.native_owner_support, evaluator_unit_tests);
         const crash_module = s.native_graph.module("test/protean/native_recovery_crash.zig");
         crash_module.strip = s.optimize != .debug;
         crash_module.addImport("kosmos", s.checked_kosmos);
@@ -1691,6 +1705,7 @@ const BuildGraph = struct {
 
 const NativeEnvironment = struct {
     module: *std.Build.Module,
+    evaluator: *std.Build.Module,
     clang_inputs: std.Build.LazyPath,
 };
 
@@ -1740,8 +1755,7 @@ fn nativeEnvironment(
     );
     options.addOption(u32, "state_format", @import("build_native.zig").state_format);
     options.addOption([]const u8, "host_version", @import("build.zig.zon").version);
-    options.addOption([]const u8, "kosmos_realization", @tagName(realizations.product));
-    options.addOption([]const u8, "test_realization", @tagName(realizations.tests));
+    const evaluator = evaluatorModule(b, target, optimize, kosmos, data, contracts, realizations);
     // The exact admitted 0.17 compiler still supplies build-time translate-c.
     // Keep translation bound to that target/compiler tuple; @cImport is gone.
     const translated = b.addTranslateC(.{
@@ -1768,12 +1782,40 @@ fn nativeEnvironment(
             .{ .name = "protean", .module = protean },
             .{ .name = "_native_dependency_admission", .module = admission },
             .{ .name = "native_c", .module = translated_module },
+            .{ .name = "protean_evaluator", .module = evaluator },
         },
     });
     module.addOptions("native_options", options);
     const library = nativeLibrary(host_tool, target, optimize, sqlite_source, gate, direct);
     module.linkLibrary(library.library);
-    return .{ .module = module, .clang_inputs = library.clang_inputs };
+    return .{ .module = module, .evaluator = evaluator, .clang_inputs = library.clang_inputs };
+}
+
+fn evaluatorModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    kosmos: *std.Build.Module,
+    data: *std.Build.Module,
+    contracts: *std.Build.Module,
+    realizations: Realizations,
+) *std.Build.Module {
+    const selections = b.addOptions();
+    selections.addOption([]const u8, "product_realization", @tagName(realizations.product));
+    selections.addOption([]const u8, "test_realization", @tagName(realizations.tests));
+    const evaluator = b.createModule(.{
+        .root_source_file = b.path("runtime/native/driver.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = optimize != .debug,
+        .imports = &.{
+            .{ .name = "kosmos", .module = kosmos },
+            .{ .name = "horos_data", .module = data },
+            .{ .name = "protean_contracts", .module = contracts },
+        },
+    });
+    evaluator.addOptions("evaluator_options", selections);
+    return evaluator;
 }
 
 // Keep nested Node qualifiers on the build's selected toolchain and prefix.

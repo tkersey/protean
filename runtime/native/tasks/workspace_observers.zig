@@ -1003,7 +1003,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (!activeObserver(self, work.value)) return error.CorruptState;
                 if (observer.selection.source.level != .outer_execution or
                     !std.meta.eql(observer.source_work, value.id)) continue;
-                const driver = self.active.?.driver;
+                const driver = self.active.?.driver.work;
                 const capsule = try driver.retainCapsule(runtimeProvenance(value.*));
                 const code = try driver.runtimeBytes(a);
                 defer a.free(code);

@@ -4,7 +4,7 @@ const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
 const kosmos = @import("kosmos");
 const workspace = @import("../workspace_state.zig");
 const task_types = @import("types.zig");
@@ -241,7 +241,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     var program =
                         try workspaceProgram(ctx.self, ctx.a, ctx.task_id, ctx.work.program);
                     defer program.deinit();
-                    var packaged = try ctx.self.program.retainRuntime();
+                    var packaged = try ctx.self.roots.retainRuntime();
                     defer packaged.deinit();
                     const input_reference = if (ctx.prior) |before|
                         before.checkpoint.?

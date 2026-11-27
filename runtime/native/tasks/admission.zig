@@ -3,7 +3,7 @@ const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
+const root_turns = @import("../root_turns.zig");
 const discovery = @import("../discovery.zig");
 const construction = @import("../program_construction.zig");
 const task_types = @import("types.zig");
@@ -82,21 +82,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const execution_input =
                 try submissionExecutionInput(self, a, task_id, input, input_bytes);
             defer a.free(execution_input);
-            const driver = try evaluator.Driver.start(self.allocator, self.program, .{
+            const root = try self.roots.start(self.allocator, task_id, .{
                 .initial_args = execution_input,
             });
             self.active = .{
                 .task = task_id,
                 .execution_revision = 0,
-                .home = self.program.realization(),
-                .driver = driver,
+                .driver = .{ .root = root },
             };
             errdefer if (!store(self).fenced) {
                 retire(self, a) catch {
                     store(self).fence();
                 };
             };
-            const publication = try driver.drive(a, .none, 0);
+            const publication = try root.complete(a, root_turns.admission);
             // Retain the new receipt if durable admission fails after publish.
             errdefer store(self).fence();
             const outcome = publication.outcome;

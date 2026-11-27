@@ -4,7 +4,7 @@ const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
 const json = @import("../json.zig");
 const values = @import("../values.zig");
 const workspace = @import("../workspace_state.zig");
@@ -334,7 +334,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Step {
             const id = operation_value.id;
             try retire(self, a);
-            var runtime = try self.program.retainRuntime();
+            var runtime = try self.roots.retainRuntime();
             defer runtime.deinit();
             const driver = evaluator.Driver.openSelected(
                 self.allocator,
@@ -352,7 +352,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .task = parent.id,
                 .subject = .{ .preparation = id },
                 .execution_revision = 0,
-                .driver = driver,
+                .driver = .{ .work = driver },
             };
             const publication = driver.drive(a, .none, 256) catch |err| {
                 try retire(self, a);

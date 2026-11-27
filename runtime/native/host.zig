@@ -7,6 +7,7 @@ const registry = @import("registry.zig");
 const discovery = @import("discovery.zig");
 const client_api = @import("client.zig");
 const tasks = @import("tasks.zig");
+const evaluator = @import("protean_evaluator");
 const Namespace = @import("namespace.zig").Namespace;
 const transport_api = @import("transport.zig");
 const Session = @import("session.zig").Session;
@@ -70,6 +71,7 @@ pub fn Connection(comptime Types: type) type {
         recovery_offset: usize = 0,
         limits: protocol.Limits = .{},
         client: ?*client_api.Client(Types) = null,
+        witness: ?*evaluator.Witness = null,
         launch_profile: ?discovery.LaunchProfile = null,
         pub fn call(self: *@This(), a: std.mem.Allocator, request: protocol.Call) !json.Value {
             if (request.method == .initialize) return self.initialize(a, request);
@@ -146,9 +148,8 @@ pub fn Connection(comptime Types: type) type {
             return protocol.response(a, request.id, result);
         }
         fn realizationFallbacks(self: *@This(), a: std.mem.Allocator) !json.Value {
-            const client = self.client orelse return .null;
-            const count = client.service.realization_fallbacks;
-            return json.string(try std.fmt.allocPrint(a, "{d}", .{count}));
+            const witness = self.witness orelse return .null;
+            return json.string(try std.fmt.allocPrint(a, "{d}", .{witness.fallbacks()}));
         }
         fn describe(self: *@This(), a: std.mem.Allocator, request: protocol.Call) !json.Value {
             const launch = if (self.client) |client|
@@ -290,8 +291,8 @@ pub fn Connection(comptime Types: type) type {
             const limits = try json.parse(a, limits_bytes, .{});
             try json.put(a, &result, "limits", limits.value);
             try json.put(a, &result, "capabilities", try self.describeCapabilities(a));
-            try json.put(a, &result, "kosmos_realization", if (self.client) |client|
-                json.string(@tagName(client.service.program.realization()))
+            try json.put(a, &result, "kosmos_realization", if (self.witness) |witness|
+                json.string(@tagName(witness.realization()))
             else
                 .null);
             try json.put(a, &result, "realization_fallbacks", try self.realizationFallbacks(a));
@@ -469,18 +470,17 @@ fn runApplication(
     var profile_arena = std.heap.ArenaAllocator.init(a);
     defer profile_arena.deinit();
     const profile_allocator = profile_arena.allocator();
-    const initial = try offlineProfile(
-        Types,
-        profile_allocator,
-        assets,
-        handlers,
-        artifact_identity.sha256,
-        options.realization,
-    );
+    const initial =
+        try offlineProfile(Types, profile_allocator, assets, handlers, artifact_identity.sha256);
     var profile = initial.profile;
     defer if (comptime @hasDecl(Environment, "release")) {
         if (profile.environment) |owner| Environment.release(owner);
     };
+    const launched = try launchRoots(a, assets.image, namespace != null, options.realization);
+    defer if (launched) |owned| owned.roots.close() catch |err| {
+        _ = reportFailure(err);
+    };
+    if (launched) |owned| profile.roots = owned.roots;
     var service: ?tasks.Service(Types) = null;
     defer if (service) |*owner| owner.close(a) catch |err| {
         _ = reportFailure(err);
@@ -503,6 +503,7 @@ fn runApplication(
         .profile = &profile,
         .grants = initial.grants,
         .service = &service,
+        .witness = if (launched) |owned| owned.witness else null,
         .application = &application,
         .instance = &instance,
         .artifact_identity = artifact_identity,
@@ -511,6 +512,15 @@ fn runApplication(
     if (try launch.finalize()) |code| return code;
     return launch.execute();
 }
+fn launchRoots(
+    a: std.mem.Allocator,
+    image: []const u8,
+    stateful: bool,
+    selection: ?kosmos.Realization,
+) !?evaluator.Launched {
+    if (!stateful) return null;
+    return try evaluator.Roots.launch(a, image, selection);
+}
 const OfflineProfile = struct { profile: tasks.Profile, grants: []registry.Grant };
 fn offlineProfile(
     comptime Types: type,
@@ -518,7 +528,6 @@ fn offlineProfile(
     assets: discovery.Assets,
     handlers: registry.Registry,
     runtime_identity: [32]u8,
-    realization: ?kosmos.Realization,
 ) !OfflineProfile {
     const grants = try profile_allocator.alloc(registry.Grant, handlers.entries.len);
     for (handlers.entries, grants) |entry, *grant| grant.* = .{
@@ -535,7 +544,6 @@ fn offlineProfile(
         .id = "offline",
         .runtime_identity = runtime_identity,
         .bytes = profile_bytes,
-        .realization = realization,
         .authority = .{
             .grants = grants,
             .principal = try std.fmt.allocPrint(profile_allocator, "uid:{d}", .{c.geteuid()}),
@@ -554,6 +562,7 @@ fn Launch(comptime Types: type, comptime Environment: type) type {
         profile: *tasks.Profile,
         grants: []registry.Grant,
         service: *?tasks.Service(Types),
+        witness: ?*evaluator.Witness,
         application: *discovery.Application,
         instance: []const u8,
         artifact_identity: identity.Identity,
@@ -696,6 +705,7 @@ fn Launch(comptime Types: type, comptime Environment: type) type {
                 .instance = self.instance,
                 .artifact_identity = self.artifact_identity.sha256,
                 .client = if (client) |*value| value else null,
+                .witness = if (client != null) self.witness else null,
                 // Derive once from the finalized immutable launch inputs, using the
                 // same resource identity that issued the capability grants above.
                 .launch_profile = if (client != null) .{
@@ -2157,7 +2167,7 @@ const LaunchOptions = struct {
 fn launchRealization(text: []const u8, test_build: bool) !kosmos.Realization {
     const selected = std.meta.stringToEnum(kosmos.Realization, text) orelse
         return error.InvalidArguments;
-    return tasks.admitRealization(selected, test_build);
+    return evaluator.admit(selected, test_build);
 }
 
 test "launch realization selects core or direct and refuses product lockstep" {
@@ -2198,23 +2208,8 @@ test "launch realization selects core or direct and refuses product lockstep" {
     }
 }
 
-test "offline launch profiles carry realization outside their durable bytes" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var handlers = try registry.Registry.init(std.testing.allocator, &.{});
-    defer handlers.deinit();
-    const Types = struct {
-        pub const application_id = "realization-profile";
-    };
-    const assets: discovery.Assets = .{ .image = "", .application = "{}", .manifest = "{}" };
-    const unselected = try offlineProfile(Types, a, assets, handlers, @splat(7), null);
-    try std.testing.expect(unselected.profile.realization == null);
-    for ([_]kosmos.Realization{ .core, .direct }) |selected| {
-        const launched = try offlineProfile(Types, a, assets, handlers, @splat(7), selected);
-        try std.testing.expectEqual(selected, launched.profile.realization.?);
-        try std.testing.expectEqualStrings(unselected.profile.bytes, launched.profile.bytes);
-    }
+test "launch profiles carry no realization" {
+    try std.testing.expect(!@hasField(tasks.Profile, "realization"));
 }
 
 fn newInstance(io: std.Io) ![32]u8 {

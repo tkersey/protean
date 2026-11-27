@@ -820,7 +820,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return error.InvalidArchive;
                 break :chosen try owned.admitted.clone();
             } else chosen: {
-                var packaged = try self.program.prepare(a, image);
+                var packaged = try self.roots.prepare(a, image);
                 defer packaged.deinit();
                 if (!std.meta.eql(runtime_ref.digest, packaged.runtime.identity) or
                     runtime_ref.bytes != packaged.runtime.core.?.encoded_length)

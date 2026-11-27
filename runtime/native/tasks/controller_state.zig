@@ -4,7 +4,7 @@ const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
 const kosmos = @import("kosmos");
 const json = @import("../json.zig");
 const workspace = @import("../workspace_state.zig");
@@ -200,26 +200,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.CorruptState;
             return value.image;
         }
-        fn programRoot(self: *Self, a: std.mem.Allocator, value: state.Task) !bool {
+        pub fn programRoot(self: *Self, a: std.mem.Allocator, value: state.Task) !bool {
             if (value.controller_runtime != null) return false;
             return std.meta.eql(try rootImage(self, a, value), value.image);
         }
-        pub fn rootRealization(
-            self: *Self,
-            a: std.mem.Allocator,
-            value: state.Task,
-        ) !kosmos.Realization {
-            return if (try programRoot(self, a, value)) self.program.realization() else .core;
-        }
-        pub fn rootDriver(
+        pub fn rootResident(
             self: *Self,
             a: std.mem.Allocator,
             value: state.Task,
             instance: data.invocation.Instance,
-        ) !*evaluator.Driver {
+        ) !*evaluator.Root {
             if (try programRoot(self, a, value))
-                return evaluator.Driver.start(self.allocator, self.program, instance);
-            return selectedRootDriver(self, a, value, instance);
+                return self.roots.start(self.allocator, value.id, instance);
+            const reference = try rootImage(self, a, value);
+            const image = try store(self).object(a, reference, null);
+            defer a.free(image);
+            var runtime =
+                try controllerRuntime(self, a, value.id, reference, value.controller_runtime);
+            defer runtime.deinit();
+            return self.roots.startSelected(self.allocator, value.id, image, instance, &runtime);
         }
         pub fn referenceRootDriver(
             self: *Self,
@@ -228,15 +227,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             instance: data.invocation.Instance,
         ) !*evaluator.Driver {
             if (try programRoot(self, a, value))
-                return evaluator.Driver.startReference(self.allocator, self.program, instance);
-            return selectedRootDriver(self, a, value, instance);
-        }
-        fn selectedRootDriver(
-            self: *Self,
-            a: std.mem.Allocator,
-            value: state.Task,
-            instance: data.invocation.Instance,
-        ) !*evaluator.Driver {
+                return self.roots.reference(self.allocator, instance);
             const reference = try rootImage(self, a, value);
             const image = try store(self).object(a, reference, null);
             defer a.free(image);
@@ -252,7 +243,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             image: state.Reference,
             reference: ?state.Reference,
         ) !kosmos.RuntimeArtifact {
-            const ref = reference orelse return self.program.retainRuntime();
+            const ref = reference orelse return self.roots.retainRuntime();
             var selected = try workspaceRuntime(self, a, task_id, ref.digest, null);
             defer selected.record.deinit();
             errdefer selected.admitted.deinit();
@@ -345,10 +336,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer saved.deinit();
             if (saved.value.execution_revision != active.execution_revision)
                 return error.CorruptState;
-            const capsule = try active.driver.retainCapsule(rootProvenance(saved.value));
+            const root = active.driver.root;
+            const capsule = try root.retainTurn(rootProvenance(saved.value)) orelse return;
             const dependencies = try capsuleDependencies(a, capsule);
             defer a.free(dependencies);
-            const code = try active.driver.runtimeBytes(a);
+            const code = try root.runtimeBytes(a);
             defer a.free(code);
             try store(self).begin();
             defer store(self).rollback();

@@ -199,7 +199,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var admitted = if (subject.runtime) |ref|
                 try kosmos.RuntimeArtifact.init(a, try source.object(a, ref, null), ref.digest)
             else
-                try self.program.retainRuntime();
+                try self.roots.retainRuntime();
             defer admitted.deinit();
             _ = try renderSemanticSource(
                 self,

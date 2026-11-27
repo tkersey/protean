@@ -504,7 +504,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             runtime: *kosmos.RuntimeArtifact,
         ) !Admission {
             const driver = try resident(self, a, parent);
-            self.active.?.declareCoreEpisode();
+            driver.declareCoreEpisode();
             const source_code = try driver.runtimeBytes(a);
             defer a.free(source_code);
             const target_code = try runtime.encode(a);
@@ -725,7 +725,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const image = try store(self).object(a, program.description.image, null);
             defer a.free(image);
             var generic: ?kosmos.Prepared =
-                if (selected.* == null) try self.program.prepare(self.allocator, image) else null;
+                if (selected.* == null) try self.roots.prepare(self.allocator, image) else null;
             defer if (generic) |*item| item.deinit();
             const target_artifact = if (selected.*) |*item| &item.admitted else &generic.?.runtime;
             const driver = try workspaceResident(self, a, work);

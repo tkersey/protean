@@ -5,7 +5,7 @@ const contracts = @import("protean_contracts");
 const state = @import("state.zig");
 const occurrence = @import("occurrence.zig");
 const Namespace = @import("namespace.zig").Namespace;
-const evaluator = @import("driver.zig");
+const evaluator = @import("protean_evaluator");
 const kosmos = @import("kosmos");
 const registry = @import("registry.zig");
 const discovery = @import("discovery.zig");
@@ -20,9 +20,6 @@ const task_types = @import("tasks/types.zig");
 
 pub const cleanupComplete = task_types.cleanupComplete;
 pub const Profile = task_types.Profile;
-pub const admitRealization = task_types.admitRealization;
-pub const build_realization = task_types.build_realization;
-pub const test_realization = task_types.test_realization;
 pub const SemanticPolicy = task_types.SemanticPolicy;
 pub const FrozenInputs = task_types.FrozenInputs;
 pub const Admission = task_types.Admission;
@@ -57,7 +54,8 @@ pub fn Service(comptime Types: type) type {
         application: *const discovery.Application,
         handlers: registry.Registry,
         profile: Profile,
-        program: *evaluator.Program,
+        roots: *evaluator.Roots,
+        owns_roots: bool,
         active: ?Active = null,
         /// Only this process's explicit admissions/resumes are runnable. Merely
         /// opening a namespace never resumes a persisted task.
@@ -83,16 +81,10 @@ pub fn Service(comptime Types: type) type {
         compiler_facts: ?*CompilerFacts = null,
         root_drive_probe: if (@import("builtin").is_test) ?*const fn () anyerror!void else void =
             if (@import("builtin").is_test) null else {},
-        root_turn_observer: if (@import("builtin").is_test)
-            ?@import("driver.zig").Observer
-        else
-            void = if (@import("builtin").is_test) null else {},
         import_validation_probe: if (@import("builtin").is_test)
-            ?*const fn (kosmos.Realization) anyerror!void
+            ?*const fn (*evaluator.Driver) anyerror!void
         else
             void = if (@import("builtin").is_test) null else {},
-        strict_realization: bool = @import("builtin").is_test,
-        realization_fallbacks: u64 = 0,
         // Import may use ordinary mutation projections only through an existing
         // matching receipt. Missing receipts must never execute a new mutation.
         workspace_replay: ?struct {

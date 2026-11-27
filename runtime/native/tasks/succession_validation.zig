@@ -4,7 +4,7 @@ const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
 const json = @import("../json.zig");
 const values = @import("../values.zig");
 const workspace = @import("../workspace_state.zig");
@@ -275,8 +275,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 });
                 const initial = try std.mem.concat(a, u8, &.{ anchor, converted });
                 const image =
-                    try store(self).objectContent(a, successor.description.image, null);
-                var runtime = try self.program.retainRuntime();
+                    try store(self).object(a, successor.description.image, null);
+                var runtime = try self.roots.retainRuntime();
                 defer runtime.deinit();
                 const driver = try evaluator.Driver.openSelected(
                     self.allocator,

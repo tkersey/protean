@@ -4,7 +4,7 @@ const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
 const kosmos = @import("kosmos");
 const registry = @import("../registry.zig");
 const json = @import("../json.zig");
@@ -22,26 +22,6 @@ pub fn cleanupComplete(outcome: data.invocation.Outcome) bool {
     };
 }
 
-pub const build_realization = optionRealization(@import("native_options").kosmos_realization);
-pub const test_realization = optionRealization(@import("native_options").test_realization);
-
-comptime {
-    if (build_realization == .lockstep) @compileError("product builds never select lockstep");
-}
-
-fn optionRealization(comptime tag: []const u8) kosmos.Realization {
-    return std.meta.stringToEnum(kosmos.Realization, tag) orelse
-        @compileError("unknown Kosmos realization: " ++ tag);
-}
-
-pub fn admitRealization(
-    selected: kosmos.Realization,
-    test_build: bool,
-) error{UnsupportedRealization}!kosmos.Realization {
-    if (selected == .lockstep and !test_build) return error.UnsupportedRealization;
-    return selected;
-}
-
 pub const Profile = struct {
     id: []const u8,
     runtime_identity: state.Digest,
@@ -56,12 +36,7 @@ pub const Profile = struct {
     resources: []const []const u8 = &.{},
     placement: ?*const @import("../placement.zig").Configuration = null,
     semantic_construction: ?SemanticPolicy = null,
-    realization: ?kosmos.Realization = null,
-
-    pub fn launchRealization(self: Profile, test_build: bool) !kosmos.Realization {
-        const fallback = if (test_build) test_realization else build_realization;
-        return admitRealization(self.realization orelse fallback, test_build);
-    }
+    roots: ?*evaluator.Roots = null,
 
     pub fn validate(self: Profile) !void {
         _ = try name(self.id);
@@ -275,13 +250,30 @@ pub const Active = struct {
     root_control: ?[]u8 = null,
     root_quantum: u64 = 0,
     root_cut_ready: bool = false,
-    home: kosmos.Realization = .core,
-    core_episode: bool = false,
-    driver: *evaluator.Driver,
+    driver: Resident,
+};
 
-    pub fn declareCoreEpisode(self: *Active) void {
-        std.debug.assert(self.subject == .root);
-        self.core_episode = true;
+pub const Resident = union(enum) {
+    root: *evaluator.Root,
+    work: *evaluator.Driver,
+
+    pub fn retire(self: Resident) !void {
+        switch (self) {
+            .root => |root| try root.retire(),
+            .work => |driver| try driver.retire(),
+        }
+    }
+    pub fn close(self: Resident) !void {
+        switch (self) {
+            .root => |root| try root.close(),
+            .work => |driver| try driver.close(),
+        }
+    }
+    pub fn destroy(self: Resident) !void {
+        switch (self) {
+            .root => |root| try root.destroy(),
+            .work => |driver| try driver.destroy(),
+        }
     }
 };
 

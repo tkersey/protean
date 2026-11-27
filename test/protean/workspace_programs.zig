@@ -5186,7 +5186,7 @@ fn snapshotContextMutationRejection(
 }
 
 fn snapshotContextReadRuntime(fixture: anytype) !void {
-    var read_runtime = try fixture.service.*.program.retainRuntime();
+    var read_runtime = try fixture.service.*.roots.retainRuntime();
     defer read_runtime.deinit();
     var read_source = try kosmos.RuntimeCompiler.exportSource(fixture.a, &read_runtime);
     defer read_source.deinit();
@@ -5723,7 +5723,7 @@ fn snapshotContextDerive(fixture: anytype) !void {
         document,
         &diagnostic,
     );
-    var packaged_runtime = try fixture.service.*.program.retainRuntime();
+    var packaged_runtime = try fixture.service.*.roots.retainRuntime();
     defer packaged_runtime.deinit();
     const roots = [_][32]u8{kosmos.RuntimeCompiler.approvedRootIdentity(&packaged_runtime)};
     const previous_policy = fixture.service.*.profile.semantic_construction;

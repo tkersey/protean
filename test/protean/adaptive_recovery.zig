@@ -1782,7 +1782,7 @@ fn retainInvalidOutputHandoff(
                         active.subject == .root and std.meta.eql(active.task, task),
                     );
                     try std.testing.expect(
-                        active.root_control == null and !active.root_cut_ready,
+                        active.root_control == null and !active.driver.root.awaitingPublication(),
                     );
                     try std.testing.expectEqual(
                         before.value.execution_revision,
@@ -1803,7 +1803,7 @@ fn retainInvalidOutputHandoff(
                         fixture.service.allocator,
                         control,
                     );
-                    active.driver.beginAdvance(control, 256) catch |err| {
+                    active.driver.root.begin(.{ .control = control, .quantum = 256 }) catch |err| {
                         fixture.service.allocator.free(encoded);
                         return err;
                     };

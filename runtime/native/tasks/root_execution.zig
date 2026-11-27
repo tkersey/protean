@@ -3,7 +3,7 @@ const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
 const json = @import("../json.zig");
 const values = @import("../values.zig");
 const workspace = @import("../workspace_state.zig");
@@ -78,7 +78,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 initial.id,
                 initial.controller_runtime,
             );
-            const driver = try resident(self, a, initial);
+            const root = try resident(self, a, initial);
             var decoded = try decodeOwned(
                 data.invocation.Control,
                 a,
@@ -87,34 +87,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer decoded.deinit();
             const control = decoded.value;
             const consumed = try rootConsumed(self, a, initial, control);
-            if (!try rootCutReady(self, driver)) return .progressed;
-            // Publication is transactional too. Keep the completed-cut phase
-            // on failure so retry cannot apply the accepted command twice.
-            const publication = try driver.drive(a, .none, 0);
+            const publication = try root.step(a) orelse return .progressed;
             self.allocator.free(self.active.?.root_control.?);
             self.active.?.root_control = null;
-            self.active.?.root_cut_ready = false;
-            return finishRoot(self, a, initial, driver, control, consumed, publication);
-        }
-        pub fn driveRoot(
-            self: *Self,
-            a: std.mem.Allocator,
-            initial: state.Task,
-            driver: *evaluator.Driver,
-            applied: root_turns.Request,
-        ) anyerror!Step {
-            std.debug.assert(applied.quantum <= root_turns.guest_quantum);
-            std.debug.assert(self.active.?.root_control == null);
-            const control = applied.control;
-            const consumed = try rootConsumed(self, a, initial, control);
-            const publication = try driver.drive(a, control, applied.quantum);
-            return finishRoot(self, a, initial, driver, control, consumed, publication);
+            return finishRoot(self, a, initial, root, control, consumed, publication);
         }
         fn finishRoot(
             self: *Self,
             a: std.mem.Allocator,
             initial: state.Task,
-            driver: *evaluator.Driver,
+            root: *evaluator.Root,
             control: data.invocation.Control,
             consumed: ?occurrence.Occurrence,
             publication: evaluator.Driver.Publication,
@@ -122,8 +104,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // Kosmos may now be ahead of storage. Any failure below fences all
             // further effects; restart uses the old checkpoint and saved reply.
             errdefer store(self).fence();
-            std.debug.assert(self.active.?.driver == driver);
-            std.debug.assert(self.active.?.root_control == null and !self.active.?.root_cut_ready);
+            std.debug.assert(self.active.?.driver.root == root);
+            std.debug.assert(self.active.?.root_control == null);
             const encoded = publication.outcome;
             defer a.free(encoded);
             try probeRootDrive(self);
@@ -139,21 +121,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 checked_output =
                     decodeRootResult(self, Types.Output, a, initial, output) catch |err| {
                         if (err != error.InvalidResultReference) return err;
-                        return rejectResult(self, a, initial, driver);
+                        return rejectResult(self, a, initial, root);
                     };
             } else if (outcome.value == .failed) {
                 const failure = outcome.value.failed.value;
                 checked_failure =
                     decodeRootResult(self, Types.Failure, a, initial, failure) catch |err| {
                         if (err != error.InvalidResultReference) return err;
-                        return rejectResult(self, a, initial, driver);
+                        return rejectResult(self, a, initial, root);
                     };
             }
             return publishRootCut(
                 self,
                 a,
                 initial,
-                driver,
+                root,
                 control,
                 consumed,
                 publication.checkpoint,
@@ -165,15 +147,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn probeRootDrive(self: *Self) !void {
             if (comptime @import("builtin").is_test) if (self.root_drive_probe) |probe| try probe();
-        }
-        fn rootCutReady(self: *Self, driver: *evaluator.Driver) !bool {
-            // Physical pumping is transactional. An allocation failure leaves
-            // the accepted operation live and retryable without fencing storage.
-            if (!self.active.?.root_cut_ready) {
-                if (!try driver.pumpCut(evaluator.root_base_quantum)) return false;
-                self.active.?.root_cut_ready = true;
-            }
-            return true;
         }
         fn decodeRootResult(
             self: *Self,
@@ -346,7 +319,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             initial: state.Task,
-            driver: *evaluator.Driver,
+            root: *evaluator.Root,
             control: data.invocation.Control,
             consumed: ?occurrence.Occurrence,
             checkpoint: []const u8,
@@ -386,7 +359,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // client JSON. Failure below still fences the uncommitted owner;
             // restart uses the prior durable cut and acquired reply.
             if (outcome == .completed or outcome == .failed or outcome == .cancelled) {
-                std.debug.assert(self.active.?.driver == driver);
+                std.debug.assert(self.active.?.driver.root == root);
                 try release(self, a, .close);
             }
             if (consumed) |prior| try consumeRootOccurrence(self, a, &value, prior);
@@ -410,9 +383,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             initial: state.Task,
-            driver: *evaluator.Driver,
+            root: *evaluator.Root,
         ) !Step {
-            std.debug.assert(self.active.?.driver == driver);
+            std.debug.assert(self.active.?.driver.root == root);
             try release(self, a, .close);
             var value = initial;
             value.revision = try std.math.add(u64, value.revision, 1);

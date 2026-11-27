@@ -405,7 +405,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 };
             }
             return .{
-                .admitted = try self.program.retainRuntime(),
+                .admitted = try self.roots.retainRuntime(),
                 .guest = program.value.description.image,
             };
         }

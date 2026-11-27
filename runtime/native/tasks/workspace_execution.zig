@@ -4,7 +4,7 @@ const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
 const kosmos = @import("kosmos");
 const workspace = @import("../workspace_state.zig");
 const instrument = @import("../workspace_instrument.zig");
@@ -86,7 +86,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value: workspace.Work,
             trace: kosmos.RuntimeInstrumentation.Output,
         ) !workspace.RuntimeTrace {
-            const driver = self.active.?.driver;
+            const driver = self.active.?.driver.work;
             const capsule =
                 try driver.publishCapsule(a, .outer_execution, runtimeProvenance(value));
             defer capsule.deinit();
@@ -318,7 +318,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             ?state.Reference,
                             pending.capsule,
                         ) else null,
-                    )) return active.driver;
+                    )) return active.driver.work;
                 try retire(self, a);
             }
             var artifact = try self.workspaceProgram(a, value.task, value.program);
@@ -338,7 +338,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer if (selected) |*item| item.deinit();
             if (selected) |item| if (!std.meta.eql(value.runtime.?, item.record.value.artifact))
                 return error.InvalidRuntime;
-            var packaged = try self.program.retainRuntime();
+            var packaged = try self.roots.retainRuntime();
             defer packaged.deinit();
             const driver = if (value.outer_operation) |pending| restored: {
                 break :restored try workspaceRestoreCapsule(
@@ -361,7 +361,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = value.execution_revision,
                 .realization_revision = value.realization_revision,
                 .outer_operation = if (value.outer_operation) |pending| pending.capsule else null,
-                .driver = driver,
+                .driver = .{ .work = driver },
             };
             return driver;
         }

@@ -50,7 +50,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer selected.deinit();
                 return kosmos.Prepared.initWithRuntime(a, image, &selected.admitted);
             }
-            return self.program.prepare(a, image);
+            return self.roots.prepare(a, image);
         }
         pub fn workspaceInspectionBytes(
             self: *Self,

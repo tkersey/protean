@@ -18,7 +18,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const controllerResidualControl = Residuals.controllerResidualControl;
         const controllerResidualIds = Recovery.controllerResidualIds;
         const dispatch = Worker.dispatch;
-        const driveRoot = Root.driveRoot;
         const hasLocalCustody = Lifecycle.hasLocalCustody;
         const interpretCapture = Worker.interpretCapture;
         const pendingRecovery = reconciliation_ops.pendingRecovery;
@@ -150,7 +149,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             if (step != .progressed or subject.work != null or subject.residual != null or
                 active.subject != .root or !same(&active.task, &subject.task) or
-                active.root_control == null or active.root_cut_ready or self.resident_turns == 7)
+                active.root_control == null or active.driver.root.awaitingPublication() or
+                self.resident_turns == 7)
             {
                 self.resident_turns = 0;
                 return;
@@ -440,16 +440,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 initial.controller_runtime,
             );
             try requireCustody(self, a, initial.id, null);
-            const driver = try resident(self, a, initial);
+            const root = try resident(self, a, initial);
             const cancelling = initial.cancellation != null and !initial.cancellation_applied;
             const applied = root_turns.request(control, cancelling);
-            std.debug.assert(self.active.?.driver == driver);
-            if (try driver.realization() != .core)
-                return driveRoot(self, a, initial, driver, applied);
+            std.debug.assert(self.active.?.driver.root == root);
             _ = consumed;
             const encoded_control =
                 try contracts.encodeOwned(data.invocation.Control, self.allocator, applied.control);
-            driver.beginAdvance(applied.control, applied.quantum) catch |err| {
+            root.begin(applied) catch |err| {
                 self.allocator.free(encoded_control);
                 return err;
             };

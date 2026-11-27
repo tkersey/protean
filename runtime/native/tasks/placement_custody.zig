@@ -86,7 +86,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         program.value.description.image,
                     )) return error.InvalidRuntime;
             }
-            var packaged = try self.program.retainRuntime();
+            var packaged = try self.roots.retainRuntime();
             defer packaged.deinit();
             const manifest =
                 if (selected) |runtime|

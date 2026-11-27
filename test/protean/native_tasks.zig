@@ -11,6 +11,47 @@ test "recursive participant native execution restores repeated typed demand" {
 }
 
 const protocol = horos.data.invocation;
+const evaluator = native.testing.evaluator;
+
+const Launch = struct {
+    selection: ?kosmos.Realization = null,
+    launched: ?evaluator.Launched = null,
+
+    fn roots(
+        self: *Launch,
+        a: std.mem.Allocator,
+        image: []const u8,
+        profile: *native.tasks.Profile,
+    ) !void {
+        if (self.launched == null)
+            self.launched = try evaluator.Roots.launch(a, image, self.selection);
+        profile.roots = self.launched.?.roots;
+    }
+
+    fn select(
+        self: *Launch,
+        a: std.mem.Allocator,
+        image: []const u8,
+        profile: *native.tasks.Profile,
+        selection: ?kosmos.Realization,
+    ) !void {
+        self.close();
+        self.selection = selection;
+        try self.roots(a, image, profile);
+    }
+
+    fn witness(self: *Launch) *evaluator.Witness {
+        return self.launched.?.witness;
+    }
+
+    fn close(self: *Launch) void {
+        const owned = self.launched orelse return;
+        self.launched = null;
+        owned.roots.close() catch |err| {
+            std.debug.panic("launched roots close failed: {s}", .{@errorName(err)});
+        };
+    }
+};
 const Inbox = protean.inbox.Profile(u32);
 const T = struct {
     pub const application_id = "task-owner-test";
@@ -4250,10 +4291,6 @@ fn launchRealizationLaw() !void {
     try fixture.initAssets();
     try fixture.initHandlers();
     try fixture.initOwner();
-    try std.testing.expectEqual(
-        native.tasks.test_realization,
-        fixture.service.program.realization(),
-    );
     const yielder = try fixture.service.submit(fixture.frame, "relaunched-yielder", 0);
     try std.testing.expect(try fixture.service.pump(fixture.frame) == .progressed);
     var execution: u64 = 1;
@@ -4261,7 +4298,8 @@ fn launchRealizationLaw() !void {
         execution = try relaunchYielder(&fixture, yielder.receipt.task, selected, execution);
     }
     try std.testing.expectEqual(4, execution);
-    try std.testing.expectEqual(.core, try fixture.service.active.?.driver.realization());
+    const root = fixture.service.active.?.driver.root;
+    try std.testing.expectEqual(.core, try fixture.launch.witness().rootRealization(root));
 }
 
 fn relaunchYielder(
@@ -4272,7 +4310,7 @@ fn relaunchYielder(
 ) !u64 {
     try fixture.service.close(fixture.a);
     fixture.service_live = false;
-    fixture.profile.realization = selected;
+    try fixture.launch.select(fixture.a, fixture.assets.image, &fixture.profile, selected);
     fixture.service = try native.tasks.Service(FairTypes).init(
         fixture.failing.allocator(),
         fixture.io,
@@ -4283,7 +4321,7 @@ fn relaunchYielder(
         fixture.profile,
     );
     fixture.service_live = true;
-    try std.testing.expectEqual(selected, fixture.service.program.realization());
+    try std.testing.expectEqual(selected, fixture.launch.witness().realization());
     var saved = try fixture.service.task(fixture.frame, id);
     defer saved.deinit();
     try std.testing.expectEqual(execution, saved.value.execution_revision);
@@ -5056,6 +5094,7 @@ const FairSchedulingFixture = struct {
     handlers: native.Registry = undefined,
     grants: [3]native.registry.Grant = undefined,
     profile: native.tasks.Profile = undefined,
+    launch: Launch = .{},
     temporary: std.testing.TmpDir = undefined,
     path_buffer: [4096]u8 = undefined,
     length: usize = undefined,
@@ -5235,6 +5274,7 @@ const FairSchedulingFixture = struct {
         self.namespace = try native.Namespace.open(self.a, self.io, self.path);
         self.namespace_live = true;
         self.failing = std.testing.FailingAllocator.init(self.a, .{});
+        try self.launch.roots(self.a, self.assets.image, &self.profile);
         self.service = try native.tasks.Service(FairTypes).init(
             self.failing.allocator(),
             self.io,
@@ -5575,6 +5615,7 @@ const FairSchedulingFixture = struct {
         if (self.second_turn_ready) self.second_turn.deinit();
         if (self.arena_ready) self.arena.deinit();
         if (self.service_live) expectCleanup(self.service.close(self.a));
+        self.launch.close();
         if (self.namespace_live) expectCleanup(self.namespace.close());
         if (self.path_ready) self.a.free(self.path);
         if (self.temporary_ready) self.temporary.cleanup();
@@ -8488,7 +8529,7 @@ fn residentYieldLaw() !void {
     try fixture.initApplication();
     try fixture.initPaths();
     try fixture.initOwner();
-    try std.testing.expectEqual(.core, fixture.service.program.realization());
+    try std.testing.expectEqual(.core, fixture.launch.witness().realization());
     const first = try fixture.service.submit(fixture.frame, "resident-first", 10);
     const peer = try fixture.service.submit(fixture.frame, "resident-peer", 20);
     var retained_turns: u32 = 0;
@@ -8497,7 +8538,7 @@ fn residentYieldLaw() !void {
         try std.testing.expectEqual(first.receipt.task, fixture.service.active.?.task);
         retained_turns += 1;
         if (fixture.service.active.?.root_control == null or
-            fixture.service.active.?.root_cut_ready) break;
+            fixture.service.active.?.driver.root.awaitingPublication()) break;
         if (turn == 0) _ = try fixture.service.submit(fixture.frame, "resident-newcomer", 30);
     }
     try std.testing.expect(retained_turns > 1);
@@ -8521,7 +8562,7 @@ fn controllerMicroprogress(comptime moving: bool) !void {
     try fixture.initApplication();
     try fixture.initPaths();
     try fixture.initOwner();
-    try std.testing.expectEqual(.core, fixture.service.program.realization());
+    try std.testing.expectEqual(.core, fixture.launch.witness().realization());
     try fixture.captureProgress();
     try fixture.forgeRootOperation();
     try fixture.configurePlacement();
@@ -8548,6 +8589,7 @@ const ControllerMicroprogressFixture = struct {
     application: native.discovery.Application = undefined,
     handlers: native.Registry = undefined,
     profile: native.tasks.Profile = undefined,
+    launch: Launch = .{ .selection = .core },
     temporary: std.testing.TmpDir = undefined,
     path_buffer: [4096]u8 = undefined,
     length: usize = undefined,
@@ -8581,6 +8623,7 @@ const ControllerMicroprogressFixture = struct {
     destination: native.Namespace = undefined,
     failing: std.testing.FailingAllocator = undefined,
     destination_profile: native.tasks.Profile = undefined,
+    destination_launch: Launch = .{},
     imported: native.tasks.Service(FairTypes) = undefined,
     restored: protean.contracts.Decoded(native.testing.state.Task) = undefined,
     retry: native.tasks.Admission = undefined,
@@ -8676,7 +8719,7 @@ const ControllerMicroprogressFixture = struct {
         self.handlers_live = true;
         self.profile = .{ .id = "offline", .runtime_identity = @splat(
             42,
-        ), .bytes = "controller-profile", .realization = .core, .authority = .{
+        ), .bytes = "controller-profile", .authority = .{
             .grants = &.{},
             .principal = "test",
             .tenant = "test",
@@ -8724,6 +8767,7 @@ const ControllerMicroprogressFixture = struct {
     fn initOwner(self: *ControllerMicroprogressFixture) !void {
         self.namespace = try native.Namespace.open(self.a, self.io, self.path);
         self.namespace_live = true;
+        try self.launch.roots(self.a, self.assets.image, &self.profile);
         self.service = try native.tasks.Service(FairTypes).init(
             self.a,
             self.io,
@@ -9008,7 +9052,7 @@ const ControllerMicroprogressFixture = struct {
         self.failing.resize_fail_index = self.failing.resize_index;
         try std.testing.expectError(error.OutOfMemory, self.imported.pump(self.frame));
         try std.testing.expect(!self.destination.store.fenced);
-        try std.testing.expect(self.imported.active.?.root_cut_ready);
+        try std.testing.expect(self.imported.active.?.driver.root.awaitingPublication());
         try std.testing.expect(self.imported.active.?.root_control != null);
         self.failing.fail_index = std.math.maxInt(usize);
         self.failing.resize_fail_index = std.math.maxInt(usize);
@@ -9018,7 +9062,7 @@ const ControllerMicroprogressFixture = struct {
         try std.testing.expectEqual(1, self.retried.value.execution_revision);
         if (self.imported.active) |active| {
             try std.testing.expect(active.root_control == null);
-            try std.testing.expect(!active.root_cut_ready);
+            try std.testing.expect(!active.driver.root.awaitingPublication());
         }
     }
 
@@ -9068,14 +9112,10 @@ const ControllerMicroprogressFixture = struct {
     }
 
     fn finishPhysicalCut(self: *ControllerMicroprogressFixture) !void {
-        try std.testing.expect(!self.imported.active.?.root_cut_ready);
-        while (!self.imported.active.?.root_cut_ready) {
-            var progress = try self.imported.active.?.driver.pump(65536);
-            defer progress.deinit();
-            if (progress == .suspended) continue;
-            try std.testing.expect(progress == .event and progress.event.value == .cut);
-            self.imported.active.?.root_cut_ready = true;
-        }
+        const root = self.imported.active.?.driver.root;
+        try std.testing.expect(!root.awaitingPublication());
+        try self.launch.witness().finishCut(root);
+        try std.testing.expect(root.awaitingPublication());
     }
 
     fn closeDestination(self: *ControllerMicroprogressFixture) !void {
@@ -9279,11 +9319,13 @@ const ControllerMicroprogressFixture = struct {
         if (self.retried_live) self.retried.deinit();
         if (self.restored_live) self.restored.deinit();
         if (self.imported_live) expectCleanup(self.imported.close(self.frame));
+        self.destination_launch.close();
         if (self.destination_live) expectCleanup(self.destination.close());
         if (self.root_record_live) self.root_record.deinit();
         if (self.partial_live) self.partial.deinit();
         if (self.original_live) self.original.deinit();
         if (self.service_live) expectCleanup(self.service.close(self.frame));
+        self.launch.close();
         if (self.namespace_live) expectCleanup(self.namespace.close());
         if (self.temporary_live) self.temporary.cleanup();
         if (self.handlers_live) self.handlers.deinit();
@@ -9343,44 +9385,54 @@ const RealizationTranscript = struct {
         \\CREATE TEMP TRIGGER realization_commit AFTER UPDATE ON meta BEGIN INSERT INTO realization_commits(generation,parent,head) VALUES(NEW.generation,NEW.parent,NEW.head); END;
     ;
 
-    fn install(a: std.mem.Allocator, service: anytype) !void {
+    fn install(a: std.mem.Allocator, service: anytype, witness: *evaluator.Witness) !void {
         try service.namespace.store.database.exec(schema);
-        try observe(a, service);
+        try observe(a, service, witness);
     }
 
-    fn observe(a: std.mem.Allocator, service: anytype) !void {
+    fn observe(a: std.mem.Allocator, service: anytype, witness: *evaluator.Witness) !void {
         const recorder = try a.create(native.testing.root_turns.Recorder);
         recorder.* = .{ .allocator = a, .store = &service.namespace.store };
-        service.root_turn_observer = recorder.observer();
+        witness.observe(recorder.observer());
     }
 
-    fn carry(carried: ?native.testing.evaluator.Observer, to: anytype) !void {
+    fn carry(
+        carried: ?evaluator.Observer,
+        to: anytype,
+        witness: *evaluator.Witness,
+    ) !void {
         try to.namespace.store.database.exec(schema);
         const observer = carried orelse return error.UnobservedRootTurns;
         const Recorder = native.testing.root_turns.Recorder;
         const recorder: *Recorder = @ptrCast(@alignCast(observer.context));
         recorder.store = &to.namespace.store;
-        to.root_turn_observer = observer;
+        witness.observe(observer);
     }
 
-    fn collect(a: std.mem.Allocator, service: anytype) !RealizationTranscript {
+    fn collect(
+        a: std.mem.Allocator,
+        service: anytype,
+        witness: *evaluator.Witness,
+    ) !RealizationTranscript {
         const namespace = service.namespace;
         var transcript: RealizationTranscript = .{};
         try transcript.collectTasks(a, namespace);
         try transcript.collectOccurrences(a, namespace);
         try transcript.collectCommits(namespace);
-        transcript.turns = try expectDrivingFormsAgree(service);
-        try transcript.expectObserved(service);
+        transcript.turns = try expectDrivingFormsAgree(service, witness);
+        try transcript.expectObserved(witness);
         try std.testing.expect(transcript.tasks.items.len != 0 and transcript.advances != 0);
         return transcript;
     }
 
-    fn expectObserved(self: *const RealizationTranscript, service: anytype) !void {
-        const observer = service.root_turn_observer orelse return error.UnobservedRootTurns;
+    fn expectObserved(self: *const RealizationTranscript, witness: *evaluator.Witness) !void {
+        const observer = witness.observer() orelse return error.UnobservedRootTurns;
         const Recorder = native.testing.root_turns.Recorder;
         const recorder: *Recorder = @ptrCast(@alignCast(observer.context));
         for (self.tasks.items) |item| {
             const cuts = item.cuts.items;
+            if (cuts.len != 0 and cuts[0].execution_revision == 0)
+                try expectAdmitted(recorder, item.id, cuts[0]);
             if (cuts.len < 2) continue;
             for (cuts[0 .. cuts.len - 1], cuts[1..]) |before, after| {
                 if (after.execution_revision != before.execution_revision + 1) continue;
@@ -9401,10 +9453,26 @@ const RealizationTranscript = struct {
     ) bool {
         for (recorder.turns.items) |turn| {
             const derived = turn.derived;
-            if (std.mem.eql(u8, &derived.task, &id) and
+            if (std.mem.eql(u8, &derived.task, &id) and !derived.admitted and
                 derived.execution_revision == execution_revision) return true;
         }
         return false;
+    }
+
+    fn expectAdmitted(
+        recorder: *const native.testing.root_turns.Recorder,
+        id: [16]u8,
+        first: RealizationCut,
+    ) !void {
+        for (recorder.turns.items) |turn| {
+            if (!turn.derived.admitted or !std.mem.eql(u8, &turn.derived.task, &id)) continue;
+            if (std.mem.eql(u8, &turn.checkpoint, &first.checkpoint) and
+                std.mem.eql(u8, &turn.outcome, &first.outcome)) return;
+            std.debug.print("root {x} admission published another cut than it stored\n", .{id});
+            return error.UnderivedRootTurn;
+        }
+        std.debug.print("root {x} was admitted without an observed publication\n", .{id});
+        return error.UnderivedRootTurn;
     }
 
     fn task(self: *RealizationTranscript, a: std.mem.Allocator, id: [16]u8) !*RealizationTask {
@@ -9530,9 +9598,9 @@ const RealizationTranscript = struct {
     }
 };
 
-fn expectDrivingFormsAgree(service: anytype) !usize {
+fn expectDrivingFormsAgree(service: anytype, witness: *evaluator.Witness) !usize {
     const root_turns = native.testing.root_turns;
-    const observer = service.root_turn_observer orelse return error.UnobservedRootTurns;
+    const observer = witness.observer() orelse return error.UnobservedRootTurns;
     const recorder: *root_turns.Recorder = @ptrCast(@alignCast(observer.context));
     var replay = try root_turns.Replay.init(std.testing.allocator, service.assets.image);
     defer replay.deinit();
@@ -9586,14 +9654,13 @@ const generated_quanta_tasks = 6;
 const generated_quanta_steps_max = 320;
 
 fn generatedQuantaLaw() !void {
-    const selected = native.tasks.test_realization;
     var total: native.testing.root_turns.Quanta = .{};
+    var selected: kosmos.Realization = undefined;
     for (0..generated_quanta_seeds) |seed| {
-        errdefer std.debug.print("generated quanta seed {d} on {s}\n", .{
-            seed,
-            @tagName(selected),
-        });
-        total.add(try generatedQuanta(seed, selected));
+        errdefer std.debug.print("generated quanta seed {d}\n", .{seed});
+        const measured = try generatedQuanta(seed);
+        total.add(measured.quanta);
+        selected = measured.realization;
     }
     std.debug.print("generated quanta {s}: {d} turns; {d} of {d} at quantum 256 " ++
         "change at 128; {d} of {d} at quantum 0 change at 256\n", .{
@@ -9610,10 +9677,12 @@ fn generatedQuantaLaw() !void {
 
 const GeneratedTask = struct { id: [16]u8, cancel: bool, cancelled: bool = false };
 
-fn generatedQuanta(
-    seed: u64,
-    selected: kosmos.Realization,
-) !native.testing.root_turns.Quanta {
+const GeneratedQuanta = struct {
+    quanta: native.testing.root_turns.Quanta,
+    realization: kosmos.Realization,
+};
+
+fn generatedQuanta(seed: u64) !GeneratedQuanta {
     const root_turns = native.testing.root_turns;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -9621,9 +9690,9 @@ fn generatedQuanta(
     defer fixture.deinit();
     try fixture.initAssetsWith(GeneratedQuantaApplication);
     try fixture.initHandlers();
-    fixture.profile.realization = selected;
     try fixture.initOwner();
-    try RealizationTranscript.install(arena.allocator(), &fixture.service);
+    const witness = fixture.launch.witness();
+    try RealizationTranscript.install(arena.allocator(), &fixture.service, witness);
     var prng = std.Random.DefaultPrng.init(seed);
     const random = prng.random();
     var tasks: [generated_quanta_tasks]GeneratedTask = undefined;
@@ -9636,13 +9705,16 @@ fn generatedQuanta(
         item.* = .{ .id = admitted.receipt.task, .cancel = random.boolean() };
     }
     try driveGenerated(&fixture, &tasks);
-    _ = try RealizationTranscript.collect(arena.allocator(), &fixture.service);
-    const observer = fixture.service.root_turn_observer.?;
+    _ = try RealizationTranscript.collect(arena.allocator(), &fixture.service, witness);
+    const observer = witness.observer().?;
     const recorder: *root_turns.Recorder = @ptrCast(@alignCast(observer.context));
     var replay = try root_turns.Replay.init(std.testing.allocator, fixture.assets.image);
     defer replay.deinit();
-    for (recorder.turns.items) |turn| try replay.measure(turn, &fixture.namespace.store);
-    return replay.quanta;
+    for (recorder.turns.items) |turn| {
+        if (turn.derived.admitted) continue;
+        try replay.measure(turn, &fixture.namespace.store);
+    }
+    return .{ .quanta = replay.quanta, .realization = witness.realization() };
 }
 
 fn driveGenerated(fixture: *FairSchedulingFixture, tasks: []GeneratedTask) !void {
@@ -9811,9 +9883,9 @@ fn driveFaultLaw() !void {
 fn fairRealizationOwner(fixture: *FairSchedulingFixture, selected: kosmos.Realization) !void {
     try fixture.initAssets();
     try fixture.initHandlers();
-    fixture.profile.realization = selected;
+    fixture.launch.selection = selected;
     try fixture.initOwner();
-    try std.testing.expectEqual(selected, fixture.service.program.realization());
+    try std.testing.expectEqual(selected, fixture.launch.witness().realization());
 }
 
 fn fairRoundTranscript(
@@ -9823,17 +9895,18 @@ fn fairRoundTranscript(
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fairRealizationOwner(&fixture, selected);
-    try RealizationTranscript.install(a, &fixture.service);
+    const witness = fixture.launch.witness();
+    try RealizationTranscript.install(a, &fixture.service, witness);
     try fixture.initialRound();
     if (fixture.service.active) |active|
-        try std.testing.expectEqual(selected, try active.driver.realization());
+        try std.testing.expectEqual(selected, try witness.rootRealization(active.driver.root));
     try fixture.holdWorker();
     try fixture.queuePeers();
     try fixture.observePeers();
     try fixture.answerPeer();
     try fixture.finishWorker();
     try fixture.resumeRound();
-    return RealizationTranscript.collect(a, &fixture.service);
+    return RealizationTranscript.collect(a, &fixture.service, witness);
 }
 
 fn fairOccurrence(
@@ -9902,29 +9975,31 @@ fn settledCancelTranscript(
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fairRealizationOwner(&fixture, selected);
-    try RealizationTranscript.install(a, &fixture.service);
+    const witness = fixture.launch.witness();
+    try RealizationTranscript.install(a, &fixture.service, witness);
     const id = try settledFairReply(&fixture, "settled-cancel");
     const pending = try fairOccurrence(&fixture, id);
     _ = try fixture.service.requestCancel(fixture.frame, "cancel-settled", id, "stop");
     try std.testing.expectEqual(id, fixture.service.active.?.task);
     var statistics: kosmos.Statistics = .{};
-    try fixture.service.active.?.driver.setStatistics(&statistics);
+    try witness.setStatistics(fixture.service.active.?.driver.root, &statistics);
     const replied = try fixture.service.pump(fixture.frame);
-    _ = try expectDrivingFormsAgree(&fixture.service);
+    _ = try expectDrivingFormsAgree(&fixture.service, witness);
     try std.testing.expectEqual(.progressed, replied);
     try expectQuantumZeroReply(&fixture, id, pending);
-    try std.testing.expectEqual(selected, try fixture.service.active.?.driver.realization());
-    try fixture.service.active.?.driver.setStatistics(null);
+    const root = fixture.service.active.?.driver.root;
+    try std.testing.expectEqual(selected, try witness.rootRealization(root));
+    try witness.setStatistics(root, null);
     try std.testing.expectEqual(0, statistics.transitions);
     const cancelling = try fixture.service.pump(fixture.frame);
-    _ = try expectDrivingFormsAgree(&fixture.service);
+    _ = try expectDrivingFormsAgree(&fixture.service, witness);
     try std.testing.expectEqual(.progressed, cancelling);
     var cancelled = try fixture.service.task(fixture.frame, id);
     defer cancelled.deinit();
     try std.testing.expectEqual(3, cancelled.value.execution_revision);
     try std.testing.expectEqual(.cancelled, cancelled.value.outcome_kind);
     try std.testing.expect(cancelled.value.cancellation_applied);
-    return RealizationTranscript.collect(a, &fixture.service);
+    return RealizationTranscript.collect(a, &fixture.service, witness);
 }
 
 fn expectQuantumZeroReply(
@@ -10010,6 +10085,15 @@ fn terminalOwner(
 ) !RealizationTranscript {
     var namespace = try native.Namespace.open(std.testing.allocator, std.testing.io, path);
     defer expectCleanup(namespace.close());
+    var launch: Launch = .{ .selection = selected };
+    defer launch.close();
+    var profile: native.tasks.Profile = .{
+        .id = "offline",
+        .runtime_identity = @splat(44),
+        .bytes = "realization-terminal",
+        .authority = .{ .grants = &.{}, .principal = "test", .tenant = "test" },
+    };
+    try launch.roots(std.testing.allocator, assets.image, &profile);
     var service = try native.tasks.Service(RealizationTerminalTypes).init(
         std.testing.allocator,
         std.testing.io,
@@ -10017,16 +10101,10 @@ fn terminalOwner(
         assets,
         application,
         handlers,
-        .{
-            .id = "offline",
-            .runtime_identity = @splat(44),
-            .bytes = "realization-terminal",
-            .realization = selected,
-            .authority = .{ .grants = &.{}, .principal = "test", .tenant = "test" },
-        },
+        profile,
     );
     defer expectCleanup(service.close(a));
-    try RealizationTranscript.install(a, &service);
+    try RealizationTranscript.install(a, &service, launch.witness());
     const expected = [_]native.testing.state.Outcome{ .completed, .failed };
     for ([_]bool{ false, true }, expected) |failing, outcome| {
         const operation = if (failing) "realization-failed" else "realization-completed";
@@ -10036,7 +10114,7 @@ fn terminalOwner(
         defer terminal.deinit();
         try std.testing.expectEqual(outcome, terminal.value.outcome_kind);
     }
-    return RealizationTranscript.collect(a, &service);
+    return RealizationTranscript.collect(a, &service, launch.witness());
 }
 
 fn residentTranscript(
@@ -10048,9 +10126,10 @@ fn residentTranscript(
     try fixture.initImageWithLength(4096);
     try fixture.initApplication();
     try fixture.initPaths();
-    fixture.profile.realization = selected;
+    fixture.launch.selection = selected;
     try fixture.initOwner();
-    try RealizationTranscript.install(a, &fixture.service);
+    const witness = fixture.launch.witness();
+    try RealizationTranscript.install(a, &fixture.service, witness);
     const first = try fixture.service.submit(fixture.frame, "resident-first", 10);
     const peer = try fixture.service.submit(fixture.frame, "resident-peer", 20);
     try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
@@ -10072,7 +10151,7 @@ fn residentTranscript(
         try std.testing.expectEqual(.completed, finished.value.outcome_kind);
         try std.testing.expect(finished.value.execution_revision > 2);
     }
-    return RealizationTranscript.collect(a, &fixture.service);
+    return RealizationTranscript.collect(a, &fixture.service, witness);
 }
 
 fn expectResidentHandoff(
@@ -10081,10 +10160,12 @@ fn expectResidentHandoff(
     selected: kosmos.Realization,
 ) !void {
     const active = fixture.service.active.?;
-    try std.testing.expect(active.root_control == null and !active.root_cut_ready);
-    try std.testing.expectEqual(selected, try active.driver.realization());
+    const witness = fixture.launch.witness();
+    try std.testing.expect(active.root_control == null and
+        !active.driver.root.awaitingPublication());
+    try std.testing.expectEqual(selected, try witness.rootRealization(active.driver.root));
     var statistics: kosmos.Statistics = .{};
-    try active.driver.setStatistics(&statistics);
+    try witness.setStatistics(active.driver.root, &statistics);
     try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
     try std.testing.expectEqual(peer, fixture.service.active.?.task);
     try std.testing.expectEqual(0, statistics.state_projections);
@@ -10166,8 +10247,10 @@ fn faultSettledDrive(
         try std.testing.expect(!fixture.namespace.store.fenced);
         try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
         try std.testing.expectEqualDeep(pending, try fairOccurrence(fixture, id));
-        if (fixture.service.active) |active|
-            try std.testing.expectEqual(selected, try active.driver.realization());
+        if (fixture.service.active) |active| try std.testing.expectEqual(
+            selected,
+            try fixture.launch.witness().rootRealization(active.driver.root),
+        );
         unfenced += 1;
     }
     return error.UnfinishedSettledFaults;
@@ -10266,15 +10349,16 @@ fn failedEpisodeLaw() !void {
     try failRealizationBeforeConversion(&fixture, id);
     try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
     try std.testing.expectEqual(id, fixture.service.active.?.task);
-    try std.testing.expectEqual(.direct, try fixture.service.active.?.driver.realization());
-    _ = try fixture.service.active.?.driver.runtimeBinding();
+    const root = fixture.service.active.?.driver.root;
+    try std.testing.expectEqual(.direct, try fixture.launch.witness().rootRealization(root));
+    _ = try root.runtimeBinding();
     const head = fixture.namespace.store.head;
     try std.testing.expectError(
         error.UndeclaredRealizationFallback,
         fixture.service.pump(fixture.frame),
     );
     try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
-    fixture.service.strict_realization = false;
+    fixture.launch.witness().require(false);
 }
 
 test "a declared controller realization returns the root to its home realization" {
@@ -10296,14 +10380,15 @@ fn controllerRealizationLaw() !void {
         } },
         .runtime = .{ .packaged = .{} },
     });
-    const realized = fixture.service.active.?;
-    try std.testing.expect(realized.core_episode);
-    try std.testing.expectEqual(.core, try realized.driver.realization());
+    const witness = fixture.launch.witness();
+    const realized = fixture.service.active.?.driver.root;
+    try std.testing.expect(witness.coreEpisode(realized));
+    try std.testing.expectEqual(.core, try witness.rootRealization(realized));
     try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
-    try std.testing.expectEqual(0, fixture.service.realization_fallbacks);
-    const returned = fixture.service.active.?;
-    try std.testing.expect(!returned.core_episode);
-    try std.testing.expectEqual(.direct, try returned.driver.realization());
+    try std.testing.expectEqual(0, witness.fallbacks());
+    const returned = fixture.service.active.?.driver.root;
+    try std.testing.expect(!witness.coreEpisode(returned));
+    try std.testing.expectEqual(.direct, try witness.rootRealization(returned));
     var advanced = try fixture.service.task(fixture.frame, id);
     defer advanced.deinit();
     const execution = saved.value.execution_revision + 1;
@@ -10322,15 +10407,16 @@ fn rootBranchLaw() !void {
     try fixture.initImageWithLength(4096);
     try fixture.initApplication();
     try fixture.initPaths();
-    fixture.profile.realization = .direct;
+    fixture.launch.selection = .direct;
     try fixture.initOwner();
-    try std.testing.expectEqual(.direct, fixture.service.program.realization());
+    const witness = fixture.launch.witness();
+    try std.testing.expectEqual(.direct, witness.realization());
     const id = (try fixture.service.submit(fixture.frame, "core-home", 10)).receipt.task;
     try installCoreHome(&fixture, id);
     try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
     const active = fixture.service.active.?;
     try std.testing.expect(active.root_control != null);
-    try std.testing.expectEqual(.core, try active.driver.realization());
+    try std.testing.expectEqual(.core, try witness.rootRealization(active.driver.root));
     var current = try fixture.service.task(fixture.frame, id);
     defer current.deinit();
     try std.testing.expectEqual(0, current.value.execution_revision);
@@ -10376,7 +10462,9 @@ const ImportValidationProbe = struct {
     var calls: usize = 0;
     var armed: ?*TransientAllocation = null;
     var offset: usize = 0;
-    fn observe(selected: kosmos.Realization) anyerror!void {
+    var witness: ?*evaluator.Witness = null;
+    fn observe(driver: *evaluator.Driver) anyerror!void {
+        const selected = try witness.?.driverRealization(driver);
         if (selected == .core) core += 1 else other += 1;
         calls += 1;
         const transient = armed orelse return;
@@ -10398,10 +10486,12 @@ fn directYielder(fixture: *FairSchedulingFixture, operation: []const u8) ![16]u8
     const id = (try fixture.service.submit(fixture.frame, operation, 0)).receipt.task;
     try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
     const active = fixture.service.active.?;
+    const witness = fixture.launch.witness();
     try std.testing.expectEqual(id, active.task);
-    try std.testing.expectEqual(.direct, active.home);
-    try std.testing.expect(!active.core_episode and active.root_control == null);
-    try std.testing.expectEqual(.direct, try active.driver.realization());
+    try std.testing.expectEqual(.direct, witness.home(active.driver.root));
+    try std.testing.expect(!witness.coreEpisode(active.driver.root) and
+        active.root_control == null);
+    try std.testing.expectEqual(.direct, try witness.rootRealization(active.driver.root));
     return id;
 }
 
@@ -10409,30 +10499,33 @@ fn undeclaredFallback(strict: bool) !void {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fairRealizationOwner(&fixture, .direct);
-    try std.testing.expect(fixture.service.strict_realization);
-    fixture.service.strict_realization = strict;
+    const witness = fixture.launch.witness();
+    try std.testing.expect(witness.strict());
+    witness.require(strict);
     try expectHostFallbacks(&fixture, .initialize, "0");
     const id = try directYielder(&fixture, "fallback-yielder");
     const head = fixture.namespace.store.head;
-    _ = try fixture.service.active.?.driver.runtimeBinding();
-    try std.testing.expectEqual(.core, try fixture.service.active.?.driver.realization());
+    _ = try fixture.service.active.?.driver.root.runtimeBinding();
+    const converted = fixture.service.active.?.driver.root;
+    try std.testing.expectEqual(.core, try witness.rootRealization(converted));
     if (strict) {
         try std.testing.expectError(
             error.UndeclaredRealizationFallback,
             fixture.service.pump(fixture.frame),
         );
         try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
-        try std.testing.expectEqual(0, fixture.service.realization_fallbacks);
+        try std.testing.expectEqual(0, witness.fallbacks());
         try expectHostFallbacks(&fixture, .ping, "0");
-        fixture.service.strict_realization = false;
+        witness.require(false);
         return;
     }
     try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
-    try std.testing.expectEqual(1, fixture.service.realization_fallbacks);
+    try std.testing.expectEqual(1, witness.fallbacks());
     try expectHostFallbacks(&fixture, .ping, "1");
     try expectHostFallbacks(&fixture, .initialize, "1");
     try std.testing.expectEqual(id, fixture.service.active.?.task);
-    try std.testing.expectEqual(.direct, try fixture.service.active.?.driver.realization());
+    const returned = fixture.service.active.?.driver.root;
+    try std.testing.expectEqual(.direct, try witness.rootRealization(returned));
     var advanced = try fixture.service.task(fixture.frame, id);
     defer advanced.deinit();
     try std.testing.expectEqual(2, advanced.value.execution_revision);
@@ -10449,6 +10542,7 @@ fn expectHostFallbacks(
         .instance = "fallback-host",
         .artifact_identity = @splat(0),
         .client = &client,
+        .witness = fixture.launch.witness(),
     };
     var params = native.json.object();
     var versions: std.array_list.Managed(native.json.Value) = .init(fixture.frame);
@@ -10470,13 +10564,15 @@ fn crossTaskFallback(strict: bool) !void {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fairRealizationOwner(&fixture, .direct);
-    fixture.service.strict_realization = strict;
+    const witness = fixture.launch.witness();
+    witness.require(strict);
     const first = (try fixture.service.submit(fixture.frame, "fallback-first", 0)).receipt.task;
     const second = (try fixture.service.submit(fixture.frame, "fallback-second", 0)).receipt.task;
     try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
     try std.testing.expectEqual(first, fixture.service.active.?.task);
-    _ = try fixture.service.active.?.driver.runtimeBinding();
-    try std.testing.expectEqual(.core, try fixture.service.active.?.driver.realization());
+    _ = try fixture.service.active.?.driver.root.runtimeBinding();
+    const converted = fixture.service.active.?.driver.root;
+    try std.testing.expectEqual(.core, try witness.rootRealization(converted));
     const head = fixture.namespace.store.head;
     if (strict) {
         try std.testing.expectError(
@@ -10485,14 +10581,15 @@ fn crossTaskFallback(strict: bool) !void {
         );
         try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
         try std.testing.expectEqual(first, fixture.service.active.?.task);
-        fixture.service.strict_realization = false;
+        witness.require(false);
         return;
     }
     try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
-    try std.testing.expectEqual(1, fixture.service.realization_fallbacks);
+    try std.testing.expectEqual(1, witness.fallbacks());
     try expectHostFallbacks(&fixture, .ping, "1");
     try std.testing.expectEqual(second, fixture.service.active.?.task);
-    try std.testing.expectEqual(.direct, try fixture.service.active.?.driver.realization());
+    const returned = fixture.service.active.?.driver.root;
+    try std.testing.expectEqual(.direct, try witness.rootRealization(returned));
 }
 
 fn failRealizationBeforeConversion(fixture: *FairSchedulingFixture, id: [16]u8) !void {
@@ -10519,7 +10616,9 @@ fn failRealizationBeforeConversion(fixture: *FairSchedulingFixture, id: [16]u8) 
         try std.testing.expect(!fixture.namespace.store.fenced);
         try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
         const active = fixture.service.active orelse continue;
-        if (active.core_episode and try active.driver.realization() == .direct) return;
+        const witness = fixture.launch.witness();
+        if (witness.coreEpisode(active.driver.root) and
+            try witness.rootRealization(active.driver.root) == .direct) return;
     }
     return error.UnreachedEpisodeFault;
 }
@@ -10528,26 +10627,28 @@ fn installCoreHome(fixture: *ControllerMicroprogressFixture, id: [16]u8) !void {
     var saved = try fixture.service.task(fixture.frame, id);
     defer saved.deinit();
     const previous = fixture.service.active.?;
-    try std.testing.expectEqual(.direct, try previous.driver.realization());
+    const witness = fixture.launch.witness();
+    try std.testing.expectEqual(.direct, try witness.rootRealization(previous.driver.root));
     try previous.driver.retire();
     try previous.driver.destroy();
     fixture.service.active = null;
     const checkpoint =
         try fixture.namespace.store.object(fixture.frame, saved.value.checkpoint, null);
-    var runtime = try fixture.service.program.retainRuntime();
+    var runtime = try fixture.service.roots.retainRuntime();
     defer runtime.deinit();
-    const driver = try native.testing.evaluator.Driver.openSelected(
+    const root = try fixture.service.roots.startSelected(
         fixture.service.allocator,
+        id,
         fixture.image,
         .{ .state = checkpoint },
         &runtime,
     );
+    try std.testing.expectEqual(.core, witness.home(root));
     fixture.service.active = .{
         .task = id,
         .execution_revision = saved.value.execution_revision,
         .realization_revision = saved.value.realization_revision,
-        .home = .core,
-        .driver = driver,
+        .driver = .{ .root = root },
     };
 }
 
@@ -10581,6 +10682,7 @@ fn resumeParked(service: anytype, frame: std.mem.Allocator, id: [16]u8) !void {
 
 fn finishHome(
     service: anytype,
+    witness: *evaluator.Witness,
     frame: std.mem.Allocator,
     id: [16]u8,
     home: kosmos.Realization,
@@ -10589,9 +10691,9 @@ fn finishHome(
         if (try service.pump(frame) == .idle) break;
         const active = service.active orelse continue;
         if (active.root_control == null)
-            try std.testing.expectEqual(home, try active.driver.realization());
+            try std.testing.expectEqual(home, try witness.rootRealization(active.driver.root));
     } else return error.UnfinishedHomeRound;
-    try std.testing.expectEqual(0, service.realization_fallbacks);
+    try std.testing.expectEqual(0, witness.fallbacks());
     var finished = try service.task(frame, id);
     defer finished.deinit();
     try std.testing.expectEqual(.completed, finished.value.outcome_kind);
@@ -10599,6 +10701,7 @@ fn finishHome(
 
 fn finishLegacy(
     service: anytype,
+    witness: *evaluator.Witness,
     frame: std.mem.Allocator,
     id: [16]u8,
     home: kosmos.Realization,
@@ -10607,8 +10710,8 @@ fn finishLegacy(
     for (0..4096) |_| {
         try std.testing.expectEqual(.progressed, try service.pump(frame));
         const active = service.active.?;
-        try std.testing.expectEqual(.core, try active.driver.realization());
-        try std.testing.expect(active.core_episode);
+        try std.testing.expectEqual(.core, try witness.rootRealization(active.driver.root));
+        try std.testing.expect(witness.coreEpisode(active.driver.root));
         var current = try service.task(frame, id);
         defer current.deinit();
         if (current.value.execution_revision != 0) break;
@@ -10616,9 +10719,10 @@ fn finishLegacy(
     } else return error.UnfinishedLegacyOperation;
     try std.testing.expect(service.active.?.root_control == null);
     try std.testing.expectEqual(.progressed, try service.pump(frame));
-    try std.testing.expectEqual(home, try service.active.?.driver.realization());
-    if (home != .core) try std.testing.expect(!service.active.?.core_episode);
-    try finishHome(service, frame, id, home);
+    const returned = service.active.?.driver.root;
+    try std.testing.expectEqual(home, try witness.rootRealization(returned));
+    if (home != .core) try std.testing.expect(!witness.coreEpisode(returned));
+    try finishHome(service, witness, frame, id, home);
 }
 
 fn legacyOwner(fixture: *ControllerMicroprogressFixture) !void {
@@ -10626,7 +10730,7 @@ fn legacyOwner(fixture: *ControllerMicroprogressFixture) !void {
     try fixture.initApplication();
     try fixture.initPaths();
     try fixture.initOwner();
-    try std.testing.expectEqual(.core, fixture.service.program.realization());
+    try std.testing.expectEqual(.core, fixture.launch.witness().realization());
 }
 
 fn legacyPark(fixture: *ControllerMicroprogressFixture) ![16]u8 {
@@ -10649,12 +10753,12 @@ fn legacyReopenTranscript(
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     try legacyOwner(&fixture);
-    try RealizationTranscript.install(a, &fixture.service);
+    try RealizationTranscript.install(a, &fixture.service, fixture.launch.witness());
     const id = try legacyPark(&fixture);
-    const observer = fixture.service.root_turn_observer;
+    const observer = fixture.launch.witness().observer();
     try fixture.service.close(fixture.frame);
     fixture.service_live = false;
-    fixture.profile.realization = home;
+    try fixture.launch.select(fixture.a, fixture.assets.image, &fixture.profile, home);
     fixture.service = try native.tasks.Service(FairTypes).init(
         fixture.a,
         fixture.io,
@@ -10665,9 +10769,10 @@ fn legacyReopenTranscript(
         fixture.profile,
     );
     fixture.service_live = true;
-    fixture.service.root_turn_observer = observer;
-    try finishLegacy(&fixture.service, fixture.frame, id, home);
-    return RealizationTranscript.collect(a, &fixture.service);
+    const witness = fixture.launch.witness();
+    witness.observe(observer);
+    try finishLegacy(&fixture.service, witness, fixture.frame, id, home);
+    return RealizationTranscript.collect(a, &fixture.service, witness);
 }
 
 fn legacyMoveTranscript(
@@ -10677,12 +10782,13 @@ fn legacyMoveTranscript(
     var fixture: ControllerMicroprogressFixture = .{ .moving = true };
     defer fixture.deinit();
     try legacyOwner(&fixture);
-    try RealizationTranscript.install(a, &fixture.service);
+    try RealizationTranscript.install(a, &fixture.service, fixture.launch.witness());
     const id = try legacyPark(&fixture);
     try fixture.configurePlacement();
     try moveOwner(&fixture, home, true);
-    try finishLegacy(&fixture.imported, fixture.frame, id, home);
-    return RealizationTranscript.collect(a, &fixture.imported);
+    const witness = fixture.destination_launch.witness();
+    try finishLegacy(&fixture.imported, witness, fixture.frame, id, home);
+    return RealizationTranscript.collect(a, &fixture.imported, witness);
 }
 
 fn moveOwner(
@@ -10691,7 +10797,7 @@ fn moveOwner(
     outer: bool,
 ) !void {
     fixture.service.profile.placement = &fixture.source_config;
-    const observer = fixture.service.root_turn_observer;
+    const observer = fixture.launch.witness().observer();
     const cut = try fixture.service.placementCut(fixture.frame, fixture.subject);
     try std.testing.expectEqual(outer, cut.outer != null);
     _ = try fixture.service.placementFreeze(
@@ -10713,14 +10819,21 @@ fn moveOwner(
     fixture.namespace_live = false;
     fixture.failing = std.testing.FailingAllocator.init(fixture.a, .{});
     fixture.destination_profile = fixture.profile;
-    fixture.destination_profile.realization = destination;
+    try fixture.destination_launch.select(
+        fixture.a,
+        fixture.assets.image,
+        &fixture.destination_profile,
+        destination,
+    );
     fixture.destination_profile.placement = &fixture.destination_config;
     try fixture.openDestination(fixture.copy_path, fixture.destination_profile);
+    const witness = fixture.destination_launch.witness();
     if (outer)
-        try RealizationTranscript.carry(observer, &fixture.imported)
+        try RealizationTranscript.carry(observer, &fixture.imported, witness)
     else
-        try RealizationTranscript.install(fixture.frame, &fixture.imported);
+        try RealizationTranscript.install(fixture.frame, &fixture.imported, witness);
     fixture.imported.import_validation_probe = ImportValidationProbe.observe;
+    ImportValidationProbe.witness = witness;
     ImportValidationProbe.reset();
     const decision = try fixture.imported.placementAccept(
         fixture.frame,
@@ -10739,9 +10852,9 @@ fn directPlacement(destination: kosmos.Realization) !void {
     try fixture.initImageWithLength(4096);
     try fixture.initApplication();
     try fixture.initPaths();
-    fixture.profile.realization = .direct;
+    fixture.launch.selection = .direct;
     try fixture.initOwner();
-    try RealizationTranscript.install(fixture.frame, &fixture.service);
+    try RealizationTranscript.install(fixture.frame, &fixture.service, fixture.launch.witness());
     const id = try directPark(&fixture);
     try directExport(&fixture, id, destination);
     try fixture.configurePlacement();
@@ -10751,7 +10864,8 @@ fn directPlacement(destination: kosmos.Realization) !void {
     try std.testing.expectEqual(2, moved.value.execution_revision);
     try std.testing.expect(!try rootPending(&fixture.destination, fixture.frame, id));
     try resumeParked(&fixture.imported, fixture.frame, id);
-    try finishHome(&fixture.imported, fixture.frame, id, destination);
+    const witness = fixture.destination_launch.witness();
+    try finishHome(&fixture.imported, witness, fixture.frame, id, destination);
 }
 
 fn directPark(fixture: *ControllerMicroprogressFixture) ![16]u8 {
@@ -10761,14 +10875,16 @@ fn directPark(fixture: *ControllerMicroprogressFixture) ![16]u8 {
         try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
         const active = fixture.service.active.?;
         try std.testing.expect(active.root_control == null and active.outer_operation == null);
-        try std.testing.expectEqual(.direct, try active.driver.realization());
+        const realization = try fixture.launch.witness().rootRealization(active.driver.root);
+        try std.testing.expectEqual(.direct, realization);
     }
     try fixture.service.park(fixture.frame);
     var parked = try fixture.service.task(fixture.frame, id);
     defer parked.deinit();
     try std.testing.expectEqual(2, parked.value.execution_revision);
     try std.testing.expect(!try rootPending(&fixture.namespace, fixture.frame, id));
-    const transcript = try RealizationTranscript.collect(fixture.frame, &fixture.service);
+    const witness = fixture.launch.witness();
+    const transcript = try RealizationTranscript.collect(fixture.frame, &fixture.service, witness);
     try std.testing.expectEqual(0, transcript.outer_suspends);
     try std.testing.expectEqual(2, transcript.advances);
     return id;
@@ -10791,7 +10907,10 @@ fn directExport(
     try fixture.namespace.close();
     fixture.namespace_live = false;
     var profile = fixture.profile;
-    profile.realization = destination;
+    var launch: Launch = .{ .selection = destination };
+    defer launch.close();
+    try launch.roots(fixture.a, fixture.assets.image, &profile);
+    ImportValidationProbe.witness = launch.witness();
     try importDirectArchive(fixture, profile, path, source.value);
     try fixture.initOwner();
 }

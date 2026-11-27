@@ -521,7 +521,7 @@ pub const Application = struct {
         ));
         try json.put(scratch, &report, "embedded_manifest_sha256", json.string(self.manifest_id));
         try json.put(scratch, &report, "kosmos_realization", json.string(
-            @import("native_options").kosmos_realization,
+            @tagName(@import("protean_evaluator").product_realization),
         ));
         try json.put(scratch, &report, "protocol_schema_sha256", json.string(
             self.protocol_schema_sha256,

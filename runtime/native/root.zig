@@ -63,7 +63,6 @@ test {
     _ = @import("namespace.zig");
     _ = @import("transport.zig");
     _ = @import("host.zig");
-    _ = @import("driver.zig");
     _ = @import("workspace_build.zig");
     _ = @import("guest_segment_proofs.zig");
 }
@@ -73,7 +72,7 @@ pub const testing = if (@import("builtin").is_test) struct {
     pub const digest = @import("store.zig").digest;
     pub const digest_observation = @import("hash_abi.zig").observation;
     pub const archive = @import("archive.zig");
-    pub const evaluator = @import("driver.zig");
+    pub const evaluator = @import("protean_evaluator");
     pub const root_turns = @import("root_turns.zig");
     pub const Connection = @import("host.zig").Connection;
     pub const workspace_publication = @import("tasks/workspace_publication.zig");

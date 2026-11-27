@@ -2,8 +2,7 @@ const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
-const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
 const kosmos = @import("kosmos");
 const workspace = @import("../workspace_state.zig");
 const instrument = @import("../workspace_instrument.zig");
@@ -230,7 +229,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     kosmos.RuntimeCompiler.checker_identity,
                 );
             }
-            var packaged = try self.program.retainRuntime();
+            var packaged = try self.roots.retainRuntime();
             defer packaged.deinit();
             const driver = try evaluator.Driver.openSelected(
                 self.allocator,
@@ -242,7 +241,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .task = start.task_id,
                 .subject = .{ .work = id },
                 .execution_revision = 0,
-                .driver = driver,
+                .driver = .{ .work = driver },
             };
             return driver;
         }

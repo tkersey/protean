@@ -887,7 +887,7 @@ fn exerciseGuardReply(
         acquired.attempt,
         task,
     )).?;
-    var artifact = try service.program.retainRuntime();
+    var artifact = try service.roots.retainRuntime();
     defer artifact.deinit();
     const roots = [_]native.testing.state.Digest{
         kosmos.RuntimeCompiler.approvedRootIdentity(&artifact),
@@ -2850,7 +2850,7 @@ fn semanticArtifact(
             defer work.deinit();
             if (work.value.runtime) |runtime|
                 break :blk try workspaceRef(a, .runtime, runtime.digest);
-            return service.program.retainRuntime();
+            return service.roots.retainRuntime();
         },
         .controller => return error.InvalidSemanticFixture,
     };
@@ -3663,7 +3663,7 @@ fn sharedArtifactCosts(
     evidence: usize,
     proposal: u64,
 } {
-    var generic = try service.program.retainRuntime();
+    var generic = try service.roots.retainRuntime();
     defer generic.deinit();
     if (arm.runtime == null and arm.candidate == null) {
         const bytes = try generic.encode(a);
@@ -4432,7 +4432,7 @@ fn expectPackagedSemanticInspection(
     var parsed = try native.json.parse(a, response.observation_json.bytes, .{});
     defer parsed.deinit();
     try std.testing.expect(!parsed.value.object.contains("runtime"));
-    var packaged = try service.program.retainRuntime();
+    var packaged = try service.roots.retainRuntime();
     defer packaged.deinit();
     const identity = std.fmt.bytesToHex(packaged.identity, .lower);
     try std.testing.expectEqualStrings(
@@ -5389,7 +5389,7 @@ fn runtimeSelectionRejectAliasOrigin(capture: anytype) !void {
     try std.testing.expectEqual(previous_epoch + 1, namespace.store.integrity_epoch);
     const runtime = try workspaceRef(scratch, .runtime, specialized.receipt.workspace.?);
     semantic_roots.*[0] = kosmos.RuntimeCompiler.approvedRootIdentity(&previous_runtime);
-    var generic_runtime = try service.program.retainRuntime();
+    var generic_runtime = try service.roots.retainRuntime();
     defer generic_runtime.deinit();
     semantic_roots.*[1] = kosmos.RuntimeCompiler.approvedRootIdentity(&generic_runtime);
     const input = try scratch.alloc(u8, 3 * 9 + 1);
@@ -7693,7 +7693,7 @@ fn placementSelectRuntime(comptime scenario: anytype, borrow: anytype) !void {
     const state_profile_current = &borrow.services.sender.*.profile;
     const state_profile_current_current = &borrow.services.receiver.*.profile;
 
-    var packaged_runtime = try borrow.services.sender.*.program.retainRuntime();
+    var packaged_runtime = try borrow.services.sender.*.roots.retainRuntime();
     defer packaged_runtime.deinit();
     const semantic_roots = [_][32]u8{
         kosmos.RuntimeCompiler.approvedRootIdentity(&packaged_runtime),

@@ -8,7 +8,7 @@ const discovery = @import("../discovery.zig");
 const json = @import("../json.zig");
 const values = @import("../values.zig");
 const archive_api = @import("../archive.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
 const task_types = @import("types.zig");
 const Admission = task_types.Admission;
 const PlacementImport = task_types.PlacementImport;
@@ -605,7 +605,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn probeImportValidation(self: *Self, driver: *evaluator.Driver) !void {
             if (comptime @import("builtin").is_test)
-                if (self.import_validation_probe) |probe| try probe(try driver.realization());
+                if (self.import_validation_probe) |probe| try probe(driver);
         }
         fn validateImportedOutcome(
             self: *Self,

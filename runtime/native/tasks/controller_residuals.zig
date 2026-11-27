@@ -4,7 +4,7 @@ const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
 const kosmos = @import("kosmos");
 const json = @import("../json.zig");
 const values = @import("../values.zig");
@@ -148,7 +148,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const binding =
                 try controllerBinding(self, a, parent, residual.controller);
             const image = try store(self).object(a, binding.image, null);
-            var prepared = try self.program.prepare(self.allocator, image);
+            var prepared = try self.roots.prepare(self.allocator, image);
             defer prepared.deinit();
             const checkpoint = try store(self).object(a, residual.checkpoint, null);
             var candidate = try kosmos.Session.restore(self.allocator, &prepared, checkpoint);
@@ -484,10 +484,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer saved.deinit();
             if (saved.value.execution_revision != active.execution_revision)
                 return error.CorruptState;
-            const capsule = try active.driver.retainCapsule(residualProvenance(saved.value));
+            const capsule = try active.driver.work.retainCapsule(residualProvenance(saved.value));
             const dependencies = try capsuleDependencies(a, capsule);
             defer a.free(dependencies);
-            const code = try active.driver.runtimeBytes(a);
+            const code = try active.driver.work.runtimeBytes(a);
             defer a.free(code);
             try store(self).begin();
             defer store(self).rollback();
@@ -517,7 +517,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (self.active) |active| {
                 if (std.meta.eql(active.task, parent.id) and active.subject == .residual and
                     std.meta.eql(active.subject.residual, value.id) and
-                    active.execution_revision == value.execution_revision) return active.driver;
+                    active.execution_revision == value.execution_revision)
+                    return active.driver.work;
                 try retire(self, a);
             }
             const binding =
@@ -575,7 +576,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .task = parent.id,
                 .subject = .{ .residual = value.id },
                 .execution_revision = value.execution_revision,
-                .driver = driver,
+                .driver = .{ .work = driver },
                 .root_control = root_control,
                 .root_cut_ready = ready,
                 .root_quantum = if (value.outer_operation) |pending| pending.guest_quantum else 0,
@@ -843,7 +844,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.active.?.execution_revision = residual.execution_revision;
             if (terminal) {
                 subjectRemove(self, .{ .task = task_id, .residual = id });
-                std.debug.assert(self.active.?.driver == driver);
+                std.debug.assert(self.active.?.driver.work == driver);
                 try release(self, a, .close);
             }
             return .progressed;

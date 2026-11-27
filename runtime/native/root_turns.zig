@@ -1,7 +1,7 @@
 const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
-const evaluator = @import("driver.zig");
+const evaluator = @import("protean_evaluator");
 const state = @import("state.zig");
 const occurrence = @import("occurrence.zig");
 const storage = @import("store.zig");
@@ -12,7 +12,9 @@ pub const Kind = std.meta.Tag(data.invocation.Control);
 
 pub const guest_quantum: u64 = 256;
 
-pub const Request = struct { control: data.invocation.Control, quantum: u64 };
+pub const Request = evaluator.Request;
+
+pub const admission: Request = .{ .control = .none, .quantum = 0 };
 
 pub fn request(control: data.invocation.Control, cancelling: bool) Request {
     return .{ .control = control, .quantum = guestQuantum(control, cancelling) };
@@ -22,19 +24,30 @@ fn guestQuantum(kind: Kind, cancelling: bool) u64 {
     return if (kind == .reply and cancelling) 0 else guest_quantum;
 }
 
+pub const Input = union(enum) { checkpoint: state.Reference, initial: []const u8 };
+
 pub const Derived = struct {
     task: state.TaskId,
     execution_revision: u64,
-    input: state.Reference,
+    input: Input,
     kind: Kind,
     control: []const u8,
     cancelling: bool,
+    admitted: bool,
     handed: []const u8,
     handed_quantum: u64,
 
     fn deinit(self: Derived, a: std.mem.Allocator) void {
         a.free(self.control);
         a.free(self.handed);
+        switch (self.input) {
+            .initial => |bytes| a.free(bytes),
+            .checkpoint => {},
+        }
+    }
+
+    pub fn expected(self: Derived, control: data.invocation.Control) Request {
+        return if (self.admitted) admission else request(control, self.cancelling);
     }
 };
 
@@ -45,6 +58,7 @@ pub const Recorded = struct {
     outcome: state.Digest,
 
     pub fn quantum(self: Recorded) u64 {
+        if (self.derived.admitted) return admission.quantum;
         return guestQuantum(self.derived.kind, self.derived.cancelling);
     }
 
@@ -63,6 +77,7 @@ pub const Recorder = struct {
     turns: std.ArrayList(Recorded) = .empty,
     underived: std.ArrayList(Underived) = .empty,
     open: std.AutoArrayHashMapUnmanaged(state.TaskId, Derived) = .empty,
+    started: std.AutoArrayHashMapUnmanaged(state.TaskId, []u8) = .empty,
     failure: ?anyerror = null,
 
     pub fn observer(self: *Recorder) evaluator.Observer {
@@ -78,6 +93,13 @@ pub const Recorder = struct {
 
     fn observe(self: *Recorder, task: state.TaskId, event: evaluator.Handoff) !void {
         switch (event) {
+            .start => |args| {
+                try self.started.ensureUnusedCapacity(self.allocator, 1);
+                const owned = try self.allocator.dupe(u8, args);
+                const entry = self.started.getOrPutAssumeCapacity(task);
+                if (entry.found_existing) self.allocator.free(entry.value_ptr.*);
+                entry.value_ptr.* = owned;
+            },
             .advance => |handed| {
                 try self.open.ensureUnusedCapacity(self.allocator, 1);
                 const derived = try self.derive(task, handed, .two_phase) orelse return;
@@ -87,7 +109,7 @@ pub const Recorder = struct {
             },
             .publish => |published| {
                 const handed = published.handed;
-                if (handed.control == .none and handed.quantum == 0) {
+                if (published.closes) {
                     const found = self.open.fetchSwapRemove(task) orelse
                         return self.omit(task, .two_phase, .unobserved_advance);
                     return self.record(found.value, .two_phase, published);
@@ -133,6 +155,23 @@ pub const Recorder = struct {
             return null;
         }
         const a = self.allocator;
+        if (self.started.fetchSwapRemove(task)) |started| {
+            errdefer a.free(started.value);
+            const control =
+                try contracts.encodeOwned(data.invocation.Control, a, admission.control);
+            errdefer a.free(control);
+            return .{
+                .task = task,
+                .execution_revision = 0,
+                .input = .{ .initial = started.value },
+                .kind = std.meta.activeTag(admission.control),
+                .control = control,
+                .cancelling = false,
+                .admitted = true,
+                .handed = try contracts.encodeOwned(data.invocation.Control, a, handed.control),
+                .handed_quantum = handed.quantum,
+            };
+        }
         const bytes = try self.store.taskBytes(a, task);
         defer a.free(bytes);
         var saved = try contracts.decodeOwned(state.Task, a, bytes);
@@ -148,10 +187,11 @@ pub const Recorder = struct {
         return .{
             .task = task,
             .execution_revision = value.execution_revision,
-            .input = value.checkpoint,
+            .input = .{ .checkpoint = value.checkpoint },
             .kind = std.meta.activeTag(control),
             .control = encoded,
             .cancelling = value.cancellation != null and !value.cancellation_applied,
+            .admitted = false,
             .handed = try contracts.encodeOwned(data.invocation.Control, a, handed.control),
             .handed_quantum = handed.quantum,
         };
@@ -169,6 +209,8 @@ pub const Recorder = struct {
         self.underived.deinit(self.allocator);
         for (self.open.values()) |derived| derived.deinit(self.allocator);
         self.open.deinit(self.allocator);
+        for (self.started.values()) |args| self.allocator.free(args);
+        self.started.deinit(self.allocator);
     }
 };
 
@@ -224,7 +266,7 @@ pub const Quanta = struct {
 const Lane = struct { driver: ?*evaluator.Driver = null, last: state.Digest = @splat(0) };
 const Key = struct { scope: u8, task: state.TaskId };
 
-pub const turn_pumps_max: usize = 1 << 20;
+pub const turn_pumps_max = evaluator.turn_pumps_max;
 
 pub const Replay = struct {
     allocator: std.mem.Allocator,
@@ -271,7 +313,7 @@ pub const Replay = struct {
             turn.derived.control,
         );
         defer control.deinit();
-        const applied = request(control.value, turn.derived.cancelling);
+        const applied = turn.derived.expected(control.value);
         const entry = try self.lanes.getOrPut(self.allocator, .{
             .scope = scope,
             .task = turn.derived.task,
@@ -295,7 +337,7 @@ pub const Replay = struct {
             turn.derived.control,
         );
         defer control.deinit();
-        const applied = request(control.value, turn.derived.cancelling);
+        const applied = turn.derived.expected(control.value);
         const probe: Request = .{
             .control = applied.control,
             .quantum = if (applied.quantum == 0) guest_quantum else applied.quantum / 2,
@@ -323,16 +365,33 @@ pub const Replay = struct {
         store: *storage.Store,
     ) !Cut {
         const recorded = turn.derived.input;
-        if (lane.driver == null or !std.meta.eql(lane.last, recorded.digest)) {
+        const origin = switch (recorded) {
+            .checkpoint => |reference| reference.digest,
+            .initial => |args| storage.digest(args),
+        };
+        if (lane.driver == null or !std.meta.eql(lane.last, origin)) {
             stop(lane);
             self.restored += 1;
-            const input = try store.object(self.allocator, recorded, null);
-            defer self.allocator.free(input);
             const program = switch (form) {
                 .two_phase => self.core,
                 .publication => self.direct,
             };
-            lane.driver = try evaluator.Driver.start(self.allocator, program, .{ .state = input });
+            lane.driver = switch (recorded) {
+                .checkpoint => |reference| started: {
+                    const input = try store.object(self.allocator, reference, null);
+                    defer self.allocator.free(input);
+                    break :started try evaluator.Driver.start(
+                        self.allocator,
+                        program,
+                        .{ .state = input },
+                    );
+                },
+                .initial => |args| try evaluator.Driver.start(
+                    self.allocator,
+                    program,
+                    .{ .initial_args = args },
+                ),
+            };
         }
         const driver = lane.driver.?;
         lane.last = @splat(0);
