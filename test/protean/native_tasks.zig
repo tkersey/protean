@@ -9350,8 +9350,17 @@ const RealizationTranscript = struct {
 
     fn observe(a: std.mem.Allocator, service: anytype) !void {
         const recorder = try a.create(native.testing.root_turns.Recorder);
-        recorder.* = .{ .allocator = a };
+        recorder.* = .{ .allocator = a, .store = &service.namespace.store };
         service.root_turn_observer = recorder.observer();
+    }
+
+    fn carry(carried: ?native.testing.evaluator.Observer, to: anytype) !void {
+        try to.namespace.store.database.exec(schema);
+        const observer = carried orelse return error.UnobservedRootTurns;
+        const Recorder = native.testing.root_turns.Recorder;
+        const recorder: *Recorder = @ptrCast(@alignCast(observer.context));
+        recorder.store = &to.namespace.store;
+        to.root_turn_observer = observer;
     }
 
     fn collect(a: std.mem.Allocator, service: anytype) !RealizationTranscript {
@@ -9503,24 +9512,32 @@ fn expectRecordedFormsAgree(
     replay: *native.testing.root_turns.Replay,
     store: anytype,
 ) !void {
+    if (recorder.failure) |err| return err;
     for (recorder.underived.items) |turn| {
-        std.debug.print("root turn {x} revision {d} {s} published without a derived input\n", .{
+        std.debug.print("root turn {x} {s} published without a derived input: {s}\n", .{
             turn.task,
-            turn.execution_revision,
             @tagName(turn.form),
+            @tagName(turn.omission),
         });
         return error.UnderivedRootTurn;
     }
     for (recorder.turns.items) |turn| {
         const found = try replay.check(0, turn, store, .both) orelse continue;
-        std.debug.print("root turn {x} revision {d} {s} quantum {d} live {s} diverged on {s}\n", .{
-            turn.task,
-            turn.execution_revision,
-            @tagName(turn.kind),
+        const derived = turn.derived;
+        std.debug.print("root turn {x} revision {d} {s} quantum {d} live {s} ", .{
+            derived.task,
+            derived.execution_revision,
+            @tagName(derived.kind),
             turn.quantum(),
             @tagName(turn.form),
-            @tagName(found.form),
         });
+        switch (found) {
+            .handed => std.debug.print("was handed quantum {d} with {s} control\n", .{
+                derived.handed_quantum,
+                if (std.mem.eql(u8, derived.handed, derived.control)) "the derived" else "another",
+            }),
+            .replayed => |cut| std.debug.print("diverged on {s}\n", .{@tagName(cut.form)}),
+        }
         return error.DrivingFormsDiverged;
     }
     try std.testing.expectEqual(recorder.turns.items.len, replay.replayed[0]);
@@ -9572,7 +9589,10 @@ fn generatedQuanta(
     try fixture.initHandlers();
     fixture.profile.realization = selected;
     try fixture.initOwner();
-    var recorder: root_turns.Recorder = .{ .allocator = std.testing.allocator };
+    var recorder: root_turns.Recorder = .{
+        .allocator = std.testing.allocator,
+        .store = &fixture.namespace.store,
+    };
     defer recorder.deinit();
     fixture.service.root_turn_observer = recorder.observer();
     var prng = std.Random.DefaultPrng.init(seed);
@@ -10596,6 +10616,7 @@ fn legacyReopenTranscript(
     try legacyOwner(&fixture);
     try RealizationTranscript.install(a, &fixture.service);
     const id = try legacyPark(&fixture);
+    const observer = fixture.service.root_turn_observer;
     try fixture.service.close(fixture.frame);
     fixture.service_live = false;
     fixture.profile.realization = home;
@@ -10609,7 +10630,7 @@ fn legacyReopenTranscript(
         fixture.profile,
     );
     fixture.service_live = true;
-    try RealizationTranscript.observe(a, &fixture.service);
+    fixture.service.root_turn_observer = observer;
     try finishLegacy(&fixture.service, fixture.frame, id, home);
     return RealizationTranscript.collect(a, &fixture.service);
 }
@@ -10621,6 +10642,7 @@ fn legacyMoveTranscript(
     var fixture: ControllerMicroprogressFixture = .{ .moving = true };
     defer fixture.deinit();
     try legacyOwner(&fixture);
+    try RealizationTranscript.install(a, &fixture.service);
     const id = try legacyPark(&fixture);
     try fixture.configurePlacement();
     try moveOwner(&fixture, home, true);
@@ -10634,6 +10656,7 @@ fn moveOwner(
     outer: bool,
 ) !void {
     fixture.service.profile.placement = &fixture.source_config;
+    const observer = fixture.service.root_turn_observer;
     const cut = try fixture.service.placementCut(fixture.frame, fixture.subject);
     try std.testing.expectEqual(outer, cut.outer != null);
     _ = try fixture.service.placementFreeze(
@@ -10658,7 +10681,10 @@ fn moveOwner(
     fixture.destination_profile.realization = destination;
     fixture.destination_profile.placement = &fixture.destination_config;
     try fixture.openDestination(fixture.copy_path, fixture.destination_profile);
-    try RealizationTranscript.install(fixture.frame, &fixture.imported);
+    if (outer)
+        try RealizationTranscript.carry(observer, &fixture.imported)
+    else
+        try RealizationTranscript.install(fixture.frame, &fixture.imported);
     fixture.imported.import_validation_probe = ImportValidationProbe.observe;
     ImportValidationProbe.reset();
     const decision = try fixture.imported.placementAccept(

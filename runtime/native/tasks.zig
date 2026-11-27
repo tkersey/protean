@@ -84,7 +84,7 @@ pub fn Service(comptime Types: type) type {
         root_drive_probe: if (@import("builtin").is_test) ?*const fn () anyerror!void else void =
             if (@import("builtin").is_test) null else {},
         root_turn_observer: if (@import("builtin").is_test)
-            ?@import("root_turns.zig").Observer
+            ?@import("driver.zig").Observer
         else
             void = if (@import("builtin").is_test) null else {},
         import_validation_probe: if (@import("builtin").is_test)

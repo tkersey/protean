@@ -68,6 +68,20 @@ fn capsuleReference(content: Content) kosmos.RuntimeCapsule.Reference {
 
 pub const root_base_quantum: u64 = 65536;
 
+const watching = @import("builtin").is_test;
+
+pub const Handed = struct { control: data.invocation.Control, quantum: u64 };
+pub const Handoff = union(enum) {
+    advance: Handed,
+    publish: struct { handed: Handed, checkpoint: []const u8, outcome: []const u8 },
+};
+pub const Observer = struct {
+    context: *anyopaque,
+    handoff: *const fn (*anyopaque, [16]u8, Handoff) void,
+};
+const Watch = if (watching) ?struct { observer: Observer, subject: [16]u8 } else void;
+const unwatched: Watch = if (watching) null else {};
+
 const SegmentOrigin = struct {
     input: kosmos.RuntimeCapsule.Reference,
     image: kosmos.RuntimeCapsule.Reference,
@@ -85,6 +99,7 @@ const Storage = struct {
     capsule: ?*kosmos.CapsuleReceipt,
     capsule_provenance: ?kosmos.RuntimeCapsule.Provenance,
     segment_origin: ?SegmentOrigin,
+    watch: Watch = unwatched,
 };
 
 const ProgramStorage = struct {
@@ -233,6 +248,16 @@ pub const Driver = opaque {
         return @ptrCast(owner);
     }
 
+    pub fn watch(self: *Driver, observer: Observer, subject: [16]u8) void {
+        if (comptime !watching) return;
+        self.storage().watch = .{ .observer = observer, .subject = subject };
+    }
+    fn handoff(self: *Driver, event: Handoff) void {
+        if (comptime !watching) return;
+        const watched = self.storage().watch orelse return;
+        watched.observer.handoff(watched.observer.context, watched.subject, event);
+    }
+
     pub fn realization(self: *Driver) !kosmos.Realization {
         const owner = self.storage();
         if (!owner.live) return error.InvalidState;
@@ -308,6 +333,7 @@ pub const Driver = opaque {
         owner.segment_origin = null;
         try owner.resident.beginAdvance(control, guest_quantum);
         self.clearReceipt();
+        self.handoff(.{ .advance = .{ .control = control, .quantum = guest_quantum } });
     }
 
     pub fn pump(self: *Driver, base_quantum: u64) !kosmos.Session.Pump {
@@ -377,6 +403,7 @@ pub const Driver = opaque {
         owner.checkpoint = null;
         owner.capsule = null;
         owner.capsule_provenance = null;
+        owner.watch = unwatched;
         owner.segment_origin = .{
             .input = capsuleReference(.of(switch (instance) {
                 .initial_args => |args| args,
@@ -436,6 +463,11 @@ pub const Driver = opaque {
             origin.input = capsuleReference(.of(checkpoint.bytes()));
             origin.initial = false;
         }
+        self.handoff(.{ .publish = .{
+            .handed = .{ .control = control, .quantum = quantum },
+            .checkpoint = checkpoint.bytes(),
+            .outcome = published.outcome.encoded,
+        } });
         return .{
             .outcome = published.outcome.encoded,
             .checkpoint = checkpoint.bytes(),

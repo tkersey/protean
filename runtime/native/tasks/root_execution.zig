@@ -15,7 +15,6 @@ const Step = task_types.Step;
 const name = task_types.name;
 const same = task_types.same;
 const root_turns = @import("../root_turns.zig");
-const storage = @import("../store.zig");
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -95,7 +94,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.allocator.free(self.active.?.root_control.?);
             self.active.?.root_control = null;
             self.active.?.root_cut_ready = false;
-            return finishRoot(self, a, initial, driver, .two_phase, control, consumed, publication);
+            return finishRoot(self, a, initial, driver, control, consumed, publication);
         }
         pub fn driveRoot(
             self: *Self,
@@ -109,23 +108,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const control = applied.control;
             const consumed = try rootConsumed(self, a, initial, control);
             const publication = try driver.drive(a, control, applied.quantum);
-            return finishRoot(
-                self,
-                a,
-                initial,
-                driver,
-                .publication,
-                control,
-                consumed,
-                publication,
-            );
+            return finishRoot(self, a, initial, driver, control, consumed, publication);
         }
         fn finishRoot(
             self: *Self,
             a: std.mem.Allocator,
             initial: state.Task,
             driver: *evaluator.Driver,
-            form: root_turns.Form,
             control: data.invocation.Control,
             consumed: ?occurrence.Occurrence,
             publication: evaluator.Driver.Publication,
@@ -137,7 +126,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             std.debug.assert(self.active.?.root_control == null and !self.active.?.root_cut_ready);
             const encoded = publication.outcome;
             defer a.free(encoded);
-            try observeRootPublication(self, initial, form, publication);
             try probeRootDrive(self);
             var outcome = try data.invocation.decode(data.invocation.Outcome, a, encoded);
             defer outcome.deinit();
@@ -177,51 +165,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn probeRootDrive(self: *Self) !void {
             if (comptime @import("builtin").is_test) if (self.root_drive_probe) |probe| try probe();
-        }
-        pub fn observeRootBegin(
-            self: *Self,
-            initial: state.Task,
-            control: data.invocation.Control,
-            source: root_turns.Source,
-        ) !void {
-            if (comptime !@import("builtin").is_test) return;
-            const observer = self.root_turn_observer orelse return;
-            try observer.begin(observer.context, .{
-                .task = initial.id,
-                .execution_revision = initial.execution_revision,
-                .input = initial.checkpoint,
-                .control = control,
-                .source = source,
-            });
-        }
-        pub fn observeCarriedRoot(
-            self: *Self,
-            a: std.mem.Allocator,
-            initial: state.Task,
-            control: []const u8,
-            carried: u64,
-        ) !void {
-            if (comptime !@import("builtin").is_test) return;
-            if (self.root_turn_observer == null) return;
-            var decoded = try decodeOwned(data.invocation.Control, a, control);
-            defer decoded.deinit();
-            try observeRootBegin(self, initial, decoded.value, .{ .carried = carried });
-        }
-        fn observeRootPublication(
-            self: *Self,
-            initial: state.Task,
-            form: root_turns.Form,
-            publication: evaluator.Driver.Publication,
-        ) !void {
-            if (comptime !@import("builtin").is_test) return;
-            const observer = self.root_turn_observer orelse return;
-            try observer.publish(observer.context, .{
-                .task = initial.id,
-                .execution_revision = initial.execution_revision,
-                .form = form,
-                .checkpoint = storage.digest(publication.checkpoint),
-                .outcome = storage.digest(publication.outcome),
-            });
         }
         fn rootCutReady(self: *Self, driver: *evaluator.Driver) !bool {
             // Physical pumping is transactional. An allocation failure leaves

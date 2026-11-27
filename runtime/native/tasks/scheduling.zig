@@ -21,7 +21,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const driveRoot = Root.driveRoot;
         const hasLocalCustody = Lifecycle.hasLocalCustody;
         const interpretCapture = Worker.interpretCapture;
-        const observeRootBegin = Root.observeRootBegin;
         const pendingRecovery = reconciliation_ops.pendingRecovery;
         const pumpControllerResidual = Residuals.pumpControllerResidual;
         const pumpControllerSuccession = Succession.pumpControllerSuccession;
@@ -444,7 +443,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const driver = try resident(self, a, initial);
             const cancelling = initial.cancellation != null and !initial.cancellation_applied;
             const applied = root_turns.request(control, cancelling);
-            try observeRootBegin(self, initial, control, .{ .cancelling = cancelling });
             std.debug.assert(self.active.?.driver == driver);
             if (try driver.realization() != .core)
                 return driveRoot(self, a, initial, driver, applied);
