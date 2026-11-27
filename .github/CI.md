@@ -241,10 +241,14 @@ and `zig build qualify` prints the record when it starts a lane or group. They
 were measured with `zig build qualify` on a 12-core Apple silicon Mac shared with
 other builds. Cold means the lane compiled a new candidate's binaries; warm
 means they were cached. The `realization-direct` and `realization-lockstep` cold
-figures come from the full run that qualified the current candidate, at one-minute
-load averages of 4 to 8; the same lanes took 434 and 417 seconds on the previous
-candidate, `ccf17f7`, and 411 and 414 seconds on the one before it, `4c859f4`, so
-they vary by about 20 seconds between candidates. That run's `native` lane took 314 seconds, but a
+figures come from the full run that qualified `350367e`, at one-minute load
+averages of 4 to 8; the same lanes took 434 and 417 seconds on `ccf17f7` and 411
+and 414 seconds on `4c859f4`, so they vary by about 20 seconds between
+candidates. The full run of the root turn executor's candidate passed every lane
+without replacing those figures: its `native` (120 seconds) and
+`realization-direct` (217 seconds) lanes followed a run that had compiled their
+tests, `downstream` took 199 seconds, and `realization-lockstep` took 468 seconds
+while other builds raised the one-minute load to 28. The `350367e` run's `native` lane took 314 seconds, but a
 separate `check-native-laws` run had already compiled its law tests, so the
 `native` cold figure is still the one from a full run of an earlier candidate
 that differed from its measured head only by one unused constant, at load
