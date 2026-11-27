@@ -10422,6 +10422,177 @@ fn rootBranchLaw() !void {
     try std.testing.expectEqual(0, current.value.execution_revision);
 }
 
+test "executor outward values agree across core direct and lockstep" {
+    try law(executorOutwardLaw());
+}
+
+const OutwardCut = struct { checkpoint: [32]u8, outcome: [32]u8 };
+
+const ExecutorOutward = struct {
+    admitted: OutwardCut,
+    retained: kosmos.RuntimeCapsule.Envelope,
+    retained_control: protocol.Control,
+    retained_quantum: u64,
+    restored: OutwardCut,
+    runtime: [32]u8,
+    prepared: kosmos.Realization,
+    decision: kosmos.RuntimeCapsule.SwitchDecision,
+    source: kosmos.RuntimeCapsule.Envelope,
+    target: kosmos.RuntimeCapsule.Envelope,
+    realized: OutwardCut,
+    completed: OutwardCut,
+};
+
+const outward_provenance: kosmos.RuntimeCapsule.Provenance = .{
+    .execution = @splat(1),
+    .custody = @splat(2),
+    .publication = null,
+};
+
+fn executorOutwardLaw() !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const reference = try executorOutward(arena.allocator(), .core);
+    for ([_]kosmos.Realization{ .direct, .lockstep }) |selected| {
+        errdefer std.debug.print("executor outward values diverged: {s}\n", .{@tagName(selected)});
+        const candidate = try executorOutward(arena.allocator(), selected);
+        try std.testing.expectEqualDeep(reference, candidate);
+    }
+}
+
+fn executorOutward(a: std.mem.Allocator, selected: kosmos.Realization) !ExecutorOutward {
+    var image: [52]u8 = undefined;
+    _ = try std.fmt.hexToBytes(
+        &image,
+        "41424c5f4250493303000000200000000000000001000001020a00000001000001000100" ++
+            "00020000070100000000000000000000",
+    );
+    const launched = try evaluator.launch(std.testing.allocator, &image, selected);
+    defer launched.close() catch |err| {
+        std.debug.panic("outward roots close failed: {s}", .{@errorName(err)});
+    };
+    const roots = launched.roots;
+    var runtime = try roots.retainRuntime();
+    defer runtime.deinit();
+    var result: ExecutorOutward = undefined;
+    var prepared = try roots.prepare(std.testing.allocator, &image);
+    defer prepared.deinit();
+    result.prepared = prepared.realization;
+    const capsule = try retainedOutward(a, roots, &result);
+    const restored = try roots.restore(
+        std.testing.allocator,
+        @splat(1),
+        .program,
+        &image,
+        &runtime,
+        capsule,
+        .{ .context = &result, .claim = acceptOutwardCapsule },
+        .{ .control = .none, .quantum = 256, .cut_ready = false },
+    );
+    defer retireOutward(restored);
+    result.restored = try steppedOutward(a, restored);
+    const realized = try roots.start(std.testing.allocator, @splat(2), .{
+        .initial_args = &.{ 1, 42 },
+    });
+    defer retireOutward(realized);
+    _ = try completedOutward(a, realized, .{ .control = .none, .quantum = 0 });
+    result.runtime = outwardDigest(try realized.runtimeBytes(a));
+    var publication: OutwardPublication = .{};
+    result.decision = try realized.realize(&runtime, outward_provenance, .{
+        .context = &publication,
+        .publish = OutwardPublication.publish,
+    });
+    result.source = try outwardCapsule(a, publication.source);
+    result.target = try outwardCapsule(a, publication.target);
+    result.realized = try completedOutward(a, realized, .{ .control = .none, .quantum = 256 });
+    result.completed =
+        try completedOutward(a, realized, .{ .control = .resume_yield, .quantum = 256 });
+    return result;
+}
+
+fn retainedOutward(
+    a: std.mem.Allocator,
+    roots: *evaluator.Roots,
+    result: *ExecutorOutward,
+) ![]u8 {
+    const root = try roots.start(std.testing.allocator, @splat(1), .{
+        .initial_args = &.{ 1, 42 },
+    });
+    defer retireOutward(root);
+    result.admitted = try completedOutward(a, root, .{ .control = .none, .quantum = 0 });
+    try root.begin(.{ .control = .none, .quantum = 256 });
+    const suspension = try root.retainTurn(outward_provenance);
+    result.retained = try outwardCapsule(a, suspension.capsule);
+    result.retained_control = suspension.control;
+    result.retained_quantum = suspension.quantum;
+    return a.dupe(u8, suspension.capsule);
+}
+
+const OutwardPublication = struct {
+    source: []const u8 = &.{},
+    target: []const u8 = &.{},
+    buffer: [2][4096]u8 = undefined,
+
+    fn publish(
+        context: *anyopaque,
+        source: []const u8,
+        target: []const u8,
+    ) kosmos.RuntimeCapsule.SwitchDecision {
+        const self: *OutwardPublication = @ptrCast(@alignCast(context));
+        if (source.len > self.buffer[0].len or target.len > self.buffer[1].len) return .rejected;
+        @memcpy(self.buffer[0][0..source.len], source);
+        @memcpy(self.buffer[1][0..target.len], target);
+        self.source = self.buffer[0][0..source.len];
+        self.target = self.buffer[1][0..target.len];
+        return .committed;
+    }
+};
+
+fn acceptOutwardCapsule(
+    _: *anyopaque,
+    _: kosmos.RuntimeCapsule.Reference,
+    _: kosmos.RuntimeCapsule.Record,
+    _: kosmos.RuntimeCapsule.Reference,
+) anyerror!void {}
+
+fn outwardCapsule(a: std.mem.Allocator, bytes: []const u8) !kosmos.RuntimeCapsule.Envelope {
+    return (try kosmos.RuntimeCapsule.read(a, bytes)).value;
+}
+
+fn completedOutward(
+    a: std.mem.Allocator,
+    root: *evaluator.Root,
+    turn: evaluator.Request,
+) !OutwardCut {
+    const turned = try root.complete(a, turn);
+    return .{
+        .checkpoint = outwardDigest(turned.checkpoint),
+        .outcome = outwardDigest(turned.outcome),
+    };
+}
+
+fn steppedOutward(a: std.mem.Allocator, root: *evaluator.Root) !OutwardCut {
+    for (0..evaluator.turn_pumps_max) |_| {
+        const turned = try root.step(a) orelse continue;
+        return .{
+            .checkpoint = outwardDigest(turned.checkpoint),
+            .outcome = outwardDigest(turned.outcome),
+        };
+    }
+    return error.UnfinishedTurn;
+}
+
+fn retireOutward(root: *evaluator.Root) void {
+    root.retire() catch |err| std.debug.panic("outward retire failed: {s}", .{@errorName(err)});
+    root.destroy() catch |err| std.debug.panic("outward destroy failed: {s}", .{@errorName(err)});
+}
+
+fn outwardDigest(bytes: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return digest;
+}
+
 test "legacy outer operations finish on the core and their next resident returns home" {
     try law(legacyOperationsLaw());
 }
