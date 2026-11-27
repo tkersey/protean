@@ -122,8 +122,9 @@ Scheduling, admission, lifecycle, workspace and recovery code give each turn's
 `root_turns.admission` (no control, quantum 0), to `Root.begin`, which only
 records it: it calls nothing in Kosmos and frees nothing. `Root.step` hands it
 on by facts that are the same on every form: the root's origin and whether the
-turn was already handed to Kosmos. One function, `Roots.origin`, derives the
-origin from the root's image and runtime against the roots' packaged program:
+turn was already handed to Kosmos. One function, `originOf` in `driver.zig`,
+which other code reaches as `Roots.origin`, derives the origin from the root's
+image and runtime against the roots' packaged program:
 the packaged image on the packaged runtime is a program root, anything else a
 selected root. `Roots.start`, `Roots.startSelected`, `Roots.restore` and every
 committed `Root.realize` take the origin from it, and so does lifecycle's
@@ -233,16 +234,23 @@ The law `executor transcripts agree` (`test/protean/executor_transcripts.zig`)
 generates walks over one root at a time and runs each walk on core, direct and
 lockstep roots launched on the same image. Its operations: start a program root,
 or a selected root on a runtime compiled with storage hooks rather than the
-packaged one; restore the latest capsule retained earlier in the walk as
-`Origin.program` or `Origin.selected`; begin with no control, `resume_yield`, a
-reply or a cancellation at quantum 0, 1 or 256; step or complete with the output
-allocator failing from index 0, 1, 2 or 3, or a selected root's own allocator
-failing from such an index, or nothing failing; retain the turn; read the runtime
-bytes; realize the packaged or the foreign runtime with a publisher that commits
-or rejects; ask whether a cut awaits publication; and retire. A step pumps 512
-base steps, so an admission takes two steps and a turn about four, and a failure
-lands while the turn is requested, advancing or at its cut; a walk continues past
-completion and cancellation. For each walk it requires:
+packaged one; restore the latest capsule retained earlier in the walk, the
+origin of which `Roots.restore` derives; begin with no control, `resume_yield`,
+a reply or a cancellation at quantum 0, 1 or 256; step or complete with the
+output allocator failing from index 0, 1, 2 or 3, or the root's own allocator
+failing from such an index when the root is selected or its turn was handed to
+Kosmos, or nothing failing; retain the turn; read the runtime bytes; realize the
+packaged or the foreign runtime with a publisher that commits or rejects; ask
+whether a cut awaits publication; reload the root as a park and a later reopen
+do (a begun turn is retained and the root restored from that capsule, any other
+root started again with `Roots.startSelected` on its current runtime from its
+last published checkpoint, or from its arguments before its first publication);
+close the roots, which the walk then launches again; and retire. A step pumps
+512 base steps, so an admission takes two steps and a turn about four, and a
+failure lands while the turn is requested, advancing or at its cut; a walk
+continues past completion and cancellation. The law keeps its own model of a
+root's kind, independent of the executor: a root on the packaged runtime is a
+program root and any other a selected root. For each walk it requires:
 
 - every value, error and pending flag, in order, including each retained capsule
   and each realization's source and target capsules, to agree on core, direct
@@ -250,47 +258,95 @@ completion and cancellation. For each walk it requires:
 - on each form, a retry of each failed step (the step again) or completion (the
   turn begun if it was not and finished with an unbounded base-step budget) to
   reproduce the transcript of the same walk without failures;
-- on each form, with every step finishing its turn, the transcript at 512 base
-  steps per pump to equal the one at 65,536, except for the progress meter a
-  capsule carries;
-- a terminal root to answer by the mechanism of its kind, as stated above.
+- on each form, with every step finishing its turn, the cut view of the
+  transcript at 512 base steps per pump to equal the one at 65,536. The cut view
+  keeps every outcome, checkpoint, error and pending flag, every realization
+  decision and each retained turn's control, quantum and readiness, and drops the
+  bytes of every capsule, retained or a realization's source or target, so this
+  law does not see a capsule field other than the progress meter that came to
+  depend on the pace; the first law compares those bytes across forms;
+- on each form, with every step finishing its turn, the cut view of the walk to
+  be the same whether each reload evicts and reopens the root or only retains
+  its begun turn and keeps the root, apart from the reload's own entries. A live
+  root and its reloaded self therefore answer every later call alike; capsule
+  bytes are left out because a reopened root records a new initial input and
+  revision history;
+- a terminal root to answer by the mechanism of its kind, as stated above;
+- on each form, the roots never to close while a root they started, restored or
+  reopened is not destroyed. This law is checked on each form alone, since every
+  form could agree on such a close.
 
-It first runs pinned walks, the shortest failing prefixes found on 1a7f3d6 and
-by re-injection, at both base quanta; then every walk of up to three operations
-whose first starts a root, over an alphabet of 37 operations (every kind, six
-representative requests, every step fault and four completion faults), 2,814
-walks at 512 base steps; then 256 walks of up to twelve operations drawn from
+Each lane runs a fixed share of the law, sized from the lane's 600-second budget
+and the measured cost of a walk. Every lane first runs the pinned walks at both
+base quanta: the shortest failing prefixes found on 1a7f3d6, on 2b8d980 and by
+re-injection, 15 walks. The `realization-direct` lane then runs every walk of up to three
+operations whose first starts a root, over an alphabet of 38 operations (every
+kind, six representative requests, every step fault and four completion
+faults), 2,966 walks at 512 base steps. The `realization-lockstep` lane and the
+core `laws` group instead run 768 walks of up to twelve operations drawn from
 every request and fault, seeded by the lane's test realization and alternating
-between 512 and 65,536 base steps. `-Dexecutor-walks=10000` runs 10^4 seeded
-walks, the fuzz lane. A failure prints the seed, the base quantum, the law and
-the shortest failing prefix, once per kind of divergence. At `-Doptimize=safe`
-on macOS arm64 the law takes 70 to 72 seconds in each of the core, direct and
-lockstep lanes (exhaustive walks 56 to 59 seconds, seeded walks 13 to 16); the
-fuzz lane's 10^4 seeded walks take 663 seconds. On this head no pinned,
-exhaustive or seeded walk fails in any of the three lanes or in the fuzz lane.
+between 512 and 65,536 base steps. These counts hold for LLVM builds. A test
+binary built by Zig's self-hosted backend, as the hosted Linux x86-64 lanes
+build theirs, runs the exhaustive walks of up to two operations (78 walks) in
+the direct lane and 64 seeded walks in the others: no self-hosted run could be
+measured here (see below), and the counts assume the 13-fold slowdown PAREDROS
+measured for its self-hosted product on hosted runners. `-Dexecutor-walks=N`
+replaces a lane's seeded count; `-Dexecutor-walks=10000` is the 10^4 diagnostic,
+which no lane runs. The law is a test group of its own, so its time overlaps the
+other groups'. A failure prints the seed, the base quantum, the law, the
+shortest failing prefix and both transcripts of that prefix, once per kind of
+divergence, and every failing pinned walk.
 
-The walks also check the documented refusal of `Roots.restore`: a capsule whose
-runtime is not the packaged one, restored as `Origin.program`, must fail with
-`ForeignProgram`.
+The plan was sized from these measurements at `-Doptimize=safe`. On the 12-core
+Mac (LLVM), run by `zig build qualify` on this branch's candidate: the
+`realization-direct` lane ran the law in 66 seconds (pinned walks 1.4 s, the
+2,966 exhaustive walks 64.6 s, 22 ms each) and the whole lane cold in 453 s at
+one-minute loads of 3 to 6, 147 s inside its 600-second budget; the
+`realization-lockstep` lane ran it in 77 s (768 seeded walks in 75.6 s, 98 ms
+each) and the lane cold in 466 s while other builds raised the load from 6 to 23,
+134 s inside the budget; the `laws` group, which the `native` lane runs on the
+core, ran it in 122 s (768 seeded walks in 118.5 s at loads of 17 to 57 from other
+builds) and passed in 354 s with `check-realization-blind`. Each lane's test step
+took about a minute: the law's group overlaps the owner groups, whose longest
+tests (`legacy outer operations finish`, `direct root turns hand the resident`)
+take 61 to 63 s. In an Apple container running Linux aarch64 on four virtual
+CPUs (LLVM), the owner task binary compiled cold in 485 s and its 72 tests passed
+in 123 s, with the law, then still in a shared group, running the direct lane's
+walks and 256 seeded walks: pinned walks 1.5 s, exhaustive walks 24 ms each
+(70.9 s for 2,966) and seeded walks 93 ms each. There the direct lane's share is
+72 s and the lockstep lane's about 73 s, near the 68 s of its longest other group.
 
+No self-hosted build could be timed here. Zig 0.17.1's aarch64 self-hosted backend
+crashes on a trivial test, and under Rosetta in an Apple container every binary
+the x86-64 self-hosted backend emits, Zig's own build runner included, stops with
+`rosetta error: bss_size overflow`. The self-hosted counts therefore assume the
+13-fold slowdown PAREDROS measured for its self-hosted product on hosted runners:
+about 40 s for the direct lane's pinned walks and 78 exhaustive walks, and about
+100 s for the pinned walks and 64 seeded walks of the other lanes. At that factor
+the owner tests that take about a minute here would take more than 13 minutes, so
+the hosted realization lanes need their first hosted timing whatever the law
+costs.
+
+The two paragraphs and the table below were measured with the previous version
+of the law (37 operations, 2,814 exhaustive walks, no reload or close, and a
+restore check that `Roots.restore` no longer needs) and are kept as its record.
 On 1a7f3d6, a scratch copy with the law and a base-quantum setter added fails
 it: 234 walks fail among the 4 walks pinned from it (each run at both base
 quanta), the 2,814 exhaustive walks and 10^4 seeded walks. The kinds of
-divergence, each with its shortest prefix:
-a program root's step on the core returns pending where direct and lockstep
-publish (`start(program) begin(none,0) step(none)`, expected pending, got
-progressed); the core refuses a published terminal turn with no control
-(`start(program) complete(cancel,256) complete(none,0)`, the terminal law) and
-answers `InvalidState` where direct republishes the completed outcome
-(`start(program) complete(none,256) retain complete(resume_yield,1,root3)
-complete(none,256,out1)`); a failed step after a committed foreign realization
-reverts the core to the packaged runtime (`start(program) complete(none,256,out0)
-realize(foreign,committed) step(out0) awaiting`, not awaiting on the core,
-awaiting on direct and lockstep); and the core's revert makes a selected root's
-retry progress where the failure-free walk is pending (seed 5274, a retry
-law failure on the core).
+divergence, each with its shortest prefix: a program root's step on the core
+returns pending where direct and lockstep publish (`start(program) begin(none,0)
+step(none)`, expected pending, got progressed); the core refuses a published
+terminal turn with no control (`start(program) complete(cancel,256)
+complete(none,0)`, the terminal law) and answers `InvalidState` where direct
+republishes the completed outcome (`start(program) complete(none,256) retain
+complete(resume_yield,1,root3) complete(none,256,out1)`); a failed step after a
+committed foreign realization reverts the core to the packaged runtime
+(`start(program) complete(none,256,out0) realize(foreign,committed) step(out0)
+awaiting`, not awaiting on the core, awaiting on direct and lockstep); and the
+core's revert makes a selected root's retry progress where the failure-free walk
+is pending (seed 5274, a retry law failure on the core).
 
-Re-injected alone on scratch copies of this head, each change below fails the
+Re-injected alone on scratch copies of 169dde1, each change below fails the
 law; the counts are the failing walks among the 2,814 exhaustive and 10^4
 seeded (core lane seeds), the first failure is the exhaustive walk or the seed
 and base quantum that found it, and the prefix is the shortest found:
@@ -305,12 +361,41 @@ and base quantum that found it, and the prefix is the shortest found:
 | publication with quantum 256 off the core (round 5's `inpub`) | 135 | 733 | exhaustive | `start(program) complete(none,0)` |
 | admission with quantum 1 off the core (round 5's `adm`) | 135 | 516 | exhaustive | `start(program) complete(none,0)` |
 
-The foreign capsule restored as the program diverges across forms only after
-its root returns home, and no exhaustive or seeded walk reached that: it is
-caught by the restore law above, without which it failed none of the walks.
-68d4541's B1 (a failed step left advanced on the core) and B3 (the core-only
-pump bound) have no meaning here: no program turn is pumped and no bound
-remains. The shortest prefixes are the pinned walks.
+The foreign capsule restored as the program diverged across forms only after its
+root returned home, and no exhaustive or seeded walk reached that: the previous
+law's restore check caught it; `Roots.restore` now derives the origin, so the
+change can no longer be written. 68d4541's B1 (a failed step left advanced on
+the core) and B3 (the core-only pump bound) have no meaning here: no program
+turn is pumped and no bound remains. The shortest prefixes are the pinned walks.
+
+On 2b8d980, the previous head, a scratch copy with this law, whose restore passes
+the origin that head still took, fails 8 of its 28 pinned runs (four walks at
+both base quanta) and 76 of the 2,966 exhaustive walks, in three kinds. The
+roots close under a selected root they never counted (`start(selected) close`).
+On the core only, they close under a restored program root that has finished its
+turn and the next (`start(program) begin(none,0) retain restore step(none)
+step(none) complete(none,256) close`), where direct and lockstep refuse because
+the root rehomed onto their program; the law stops there, before the core's
+next `Root.retire` would read the freed storage. And a selected root realized to
+the packaged runtime stays selected and refuses a terminal turn with no control
+(`start(selected) realize(packaged,committed) complete(cancel,256)
+complete(none,0)`, and the same walk with a reload after the realization).
+
+Re-injected alone on scratch copies of this branch, each change below fails the
+law. The counts are failing runs among the 28 pinned runs, the 2,966 exhaustive
+walks and 2,000 seeded walks with the direct lane's seeds, and the prefix is
+the shortest found:
+
+| Change | Pinned | Exhaustive | Seeded | Shortest failing prefix |
+| --- | --- | --- | --- | --- |
+| `Root.realize` leaves a selected root selected when it commits the packaged runtime (round 9's live and reloaded origins) | 4 | 0 | 1 | `start(selected) realize(packaged,committed) complete(cancel,256) complete(none,0)` |
+| `Roots.close` decides from the packaged program's residents (round 9's close under a live root) | 4 | 75 | 176 | `start(selected) close` |
+| a program root rebases onto its resident's own program, as before this round | 0 | 0 | 10 | `start(selected) realize(packaged,committed) complete(reply,256) complete(none,0,root0) step(none) step(root0) complete(resume_yield,0) realize(packaged,committed)` |
+
+The third change is how this round's first version failed: once a root realized
+to the packaged runtime is a program root, a rebase onto the program its
+resident came from restarts it on the foreign runtime on the core, while direct
+has already rehomed it. Its prefix is now pinned, so every lane catches it.
 
 `check-realization-blind`, which `check-native-laws` depends on, compiles sixteen
 controls that read the realization or the form the way scheduling code could and
@@ -473,10 +558,11 @@ and `zig build qualify` prints the record when it starts a lane or group. They
 were measured with `zig build qualify` on a 12-core Apple silicon Mac shared with
 other builds. Cold means the lane compiled a new candidate's binaries; warm
 means they were cached. The `realization-direct` and `realization-lockstep` cold
-figures come from the full run that qualified `350367e`, at one-minute load
-averages of 4 to 8; the same lanes took 434 and 417 seconds on `ccf17f7` and 411
-and 414 seconds on `4c859f4`, so they vary by about 20 seconds between
-candidates. The full run of the root turn executor's candidate passed every lane
+figures come from `zig build qualify -- --lane` runs of this branch's candidate
+with the law sized per lane, at one-minute loads of 3 to 6 and of 6 rising to 23;
+the full run that qualified `350367e`, before the generated law, took 427 and 433
+seconds, `ccf17f7` 434 and 417 and `4c859f4` 411 and 414, so they vary by about
+20 seconds between candidates. The full run of the root turn executor's candidate passed every lane
 without replacing those figures: its `native` (120 seconds) and
 `realization-direct` (217 seconds) lanes followed a run that had compiled their
 tests, `downstream` took 199 seconds, and `realization-lockstep` took 468 seconds
@@ -497,10 +583,12 @@ of 4.7 to 6.2. The consumer is always built from fresh sources.
 | --- | --- | --- |
 | `native` (its `native-build-and-tests` group) | 366 s (309 s) | 98 s (72 s) |
 | `downstream` | 400 s | 206 s |
-| `realization-direct` | 427 s | 80 s |
-| `realization-lockstep` | 433 s | 87 s |
+| `realization-direct` | 453 s | 80 s |
+| `realization-lockstep` | 466 s | 87 s |
 
-Each lane fits 600 seconds cold at those loads, with at least 167 seconds to
+The warm figures of the realization lanes predate the generated law, whose
+group overlaps the owner groups of about a minute; they were not measured again.
+Each lane fits 600 seconds cold at those loads, with at least 134 seconds to
 spare. Under heavier load it does not: with load averages of 14 to 60 from other
 builds, `realization-direct` and `realization-lockstep` each exceeded their
 deadline cold, still compiling or just starting their tests, and passed warm in
@@ -510,9 +598,10 @@ seconds cold.
 
 The hosted lanes have not been timed: this branch has not run on hosted
 runners. On Linux x86-64 the owner and adaptive test binaries use Zig's
-self-hosted backend, so their compile time differs from the Mac's. Check the
-`realization-direct` and `realization-lockstep` lanes against the budget on
-their first hosted run.
+self-hosted backend, so their compile and run times differ from the Mac's, and
+no self-hosted run could be timed locally (see the executor transcript law
+above). Check the `realization-direct` and `realization-lockstep` lanes against
+the budget on their first hosted run.
 
 ## Coverage deliberately reduced
 
