@@ -130,6 +130,16 @@ pub const Program = opaque {
     fn realization(self: *Program) kosmos.Realization {
         return self.storage().prepared.realization;
     }
+    fn packages(
+        self: *Program,
+        image: []const u8,
+        runtime: ?*const kosmos.RuntimeArtifact,
+    ) bool {
+        const owner = self.storage();
+        if (!std.meta.eql(kosmos.RuntimeCapsule.reference(image), owner.image)) return false;
+        const selected = runtime orelse return true;
+        return std.mem.eql(u8, &selected.identity, &owner.prepared.runtime.identity);
+    }
     fn reference(self: *Program) *const kosmos.Prepared {
         const owner = self.storage();
         const selected = if (owner.core_reference) |*core| core else &owner.prepared;
@@ -628,6 +638,8 @@ pub const Roots = opaque {
         verifier: kosmos.RuntimeCapsule.Verifier,
         pending: Pending,
     ) !*Root {
+        if (origin == .program and !self.storage().program.packages(image, runtime))
+            return error.ForeignProgram;
         if (pending.quantum > turn_work_max) return error.UnfinishedTurn;
         const owner = try a.create(RootStorage);
         errdefer a.destroy(owner);
