@@ -164,7 +164,72 @@ const faults = blk: {
     break :blk values;
 };
 
-const pinned = [_][]const Op{};
+const pinned = [_][]const Op{
+    &.{ .{ .start = .program }, .{ .begin = req(.none, 0) }, .{ .step = .none } },
+    &.{ .{ .start = .program }, complete(.cancel, 256, .none), complete(.none, 0, .none) },
+    &.{
+        .{ .start = .program },
+        complete(.none, 256, .none),
+        .retain,
+        complete(.resume_yield, 1, .{ .root = 3 }),
+        complete(.none, 256, .{ .output = 1 }),
+    },
+    &.{
+        .{ .start = .program },
+        complete(.none, 256, .{ .output = 0 }),
+        .{ .realize = .{ .runtime = .foreign, .decision = .committed } },
+        .{ .step = .{ .output = 0 } },
+        .awaiting,
+    },
+    &.{
+        .{ .start = .selected },
+        .{ .step = .{ .root = 1 } },
+        .{ .step = .{ .output = 0 } },
+        .{ .begin = req(.none, 0) },
+        .{ .realize = .{ .runtime = .foreign, .decision = .rejected } },
+        .runtime,
+        .{ .realize = .{ .runtime = .foreign, .decision = .committed } },
+        .{ .step = .{ .output = 0 } },
+        .{ .step = .{ .output = 0 } },
+    },
+    &.{
+        .{ .start = .program },
+        .{ .realize = .{ .runtime = .foreign, .decision = .committed } },
+        complete(.none, 256, .{ .root = 1 }),
+        .runtime,
+    },
+    &.{ .{ .start = .program }, .{ .begin = req(.none, 0) } },
+    &.{ .{ .start = .program }, complete(.none, 0, .none) },
+    &.{
+        .{ .start = .selected },
+        .{ .begin = req(.cancel, 1) },
+        .{ .start = .program },
+        complete(.none, 1, .none),
+        .retain,
+        .{ .begin = req(.none, 0) },
+        .awaiting,
+        .retain,
+    },
+    &.{
+        .{ .start = .selected },
+        .{ .realize = .{ .runtime = .foreign, .decision = .committed } },
+        .{ .begin = req(.none, 256) },
+        .{ .begin = req(.reply, 256) },
+        .retain,
+        .{ .restore = .program },
+    },
+};
+
+fn complete(control: ControlKind, quantum: u64, fault: Fault) Op {
+    return .{ .complete = .{ .request = req(control, quantum), .fault = fault } };
+}
+
+fn req(control: ControlKind, quantum: u64) Request {
+    for (quanta, 0..) |value, index| {
+        if (value == quantum) return .{ .control = control, .quantum = @intCast(index) };
+    }
+    unreachable;
+}
 
 const RootHeap = struct {
     parent: std.mem.Allocator,
