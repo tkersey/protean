@@ -1078,3 +1078,90 @@ test "hook-enabled runtimes keep builtin selections on the semantic core" {
         try std.testing.expectEqual(0, owner.residents);
     }
 }
+
+const HandoffLog = struct {
+    advances: usize = 0,
+    closes: usize = 0,
+    publications: usize = 0,
+    started: usize = 0,
+    quanta: [4]u64 = @splat(0),
+
+    fn observer(self: *HandoffLog) Observer {
+        return .{ .context = self, .handoff = record };
+    }
+    fn record(context: *anyopaque, _: [16]u8, event: Handoff) void {
+        const self: *HandoffLog = @ptrCast(@alignCast(context));
+        switch (event) {
+            .start => self.started += 1,
+            .advance => |handed| {
+                self.quanta[self.advances + self.publications] = handed.quantum;
+                self.advances += 1;
+            },
+            .publish => |published| {
+                if (published.closes) {
+                    self.closes += 1;
+                } else {
+                    self.quanta[self.advances + self.publications] = published.handed.quantum;
+                    self.publications += 1;
+                }
+            },
+        }
+    }
+};
+
+test "roots launch the test selection unless the launcher chooses one" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try Roots.launch(a, &image, null);
+    defer launched.roots.close() catch |err| {
+        std.debug.panic("default roots close failed: {s}", .{@errorName(err)});
+    };
+    try std.testing.expectEqual(test_selection, launched.witness.realization());
+    for ([_]kosmos.Realization{ .core, .direct, .lockstep }) |selected| {
+        const chosen = try Roots.launch(a, &image, selected);
+        defer chosen.roots.close() catch |err| {
+            std.debug.panic("chosen roots close failed: {s}", .{@errorName(err)});
+        };
+        try std.testing.expectEqual(selected, chosen.witness.realization());
+    }
+    try std.testing.expectError(error.UnsupportedRealization, admit(.lockstep, false));
+}
+
+test "a root hands each request to the form its live realization drives" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    var cuts: [3][2][32]u8 = undefined;
+    for ([_]kosmos.Realization{ .core, .direct, .lockstep }, &cuts) |selected, *cut| {
+        const launched = try Roots.launch(a, &image, selected);
+        defer launched.roots.close() catch |err| {
+            std.debug.panic("form roots close failed: {s}", .{@errorName(err)});
+        };
+        var log: HandoffLog = .{};
+        launched.witness.observe(log.observer());
+        const root = try launched.roots.start(a, @splat(7), .{ .initial_args = &.{ 1, 42 } });
+        defer root.destroy() catch |err| {
+            std.debug.panic("form root destruction failed: {s}", .{@errorName(err)});
+        };
+        defer root.retire() catch |err| {
+            std.debug.panic("form root retirement failed: {s}", .{@errorName(err)});
+        };
+        const admitted = try root.complete(a, .{ .control = .none, .quantum = 0 });
+        a.free(admitted.outcome);
+        const turned = try root.complete(a, .{ .control = .none, .quantum = 256 });
+        defer a.free(turned.outcome);
+        cut.* = .{ digestBytes(turned.checkpoint), digestBytes(turned.outcome) };
+        try std.testing.expectEqual(1, log.started);
+        try std.testing.expectEqualSlices(u64, &.{ 0, 256 }, log.quanta[0..2]);
+        const two_phase = selected == .core;
+        try std.testing.expectEqual(@as(usize, if (two_phase) 2 else 0), log.advances);
+        try std.testing.expectEqual(@as(usize, if (two_phase) 2 else 0), log.closes);
+        try std.testing.expectEqual(@as(usize, if (two_phase) 0 else 2), log.publications);
+    }
+    for (cuts[1..]) |cut| try std.testing.expectEqualDeep(cuts[0], cut);
+}
+
+fn digestBytes(bytes: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return digest;
+}
