@@ -514,7 +514,12 @@ const RootsStorage = struct {
 
 pub const Launched = struct { roots: *Roots, witness: *Witness };
 pub const Origin = enum { program, selected };
-pub const Pending = struct { cut_ready: bool };
+pub const Pending = struct { control: data.invocation.Control, quantum: u64, cut_ready: bool };
+pub const Suspension = struct {
+    capsule: []const u8,
+    control: data.invocation.Control,
+    quantum: u64,
+};
 
 pub const Roots = opaque {
     fn storage(self: *Roots) *RootsStorage {
@@ -589,6 +594,8 @@ pub const Roots = opaque {
     ) !*Root {
         const owner = try a.create(RootStorage);
         errdefer a.destroy(owner);
+        const owned = try a.dupe(u8, payload(pending.control));
+        errdefer a.free(owned);
         const driver = try Driver.openCapsule(a, image, runtime, bytes, verifier);
         driver.storage().advancing = true;
         const home = switch (origin) {
@@ -597,7 +604,12 @@ pub const Roots = opaque {
         };
         const root = self.adopt(a, owner, driver, subject, home, null);
         owner.core_episode = true;
-        owner.turn = if (pending.cut_ready) .cut else .advancing;
+        owner.turn = .{
+            .control = withPayload(pending.control, owned),
+            .quantum = pending.quantum,
+            .owned = owned,
+            .phase = if (pending.cut_ready) .cut else .advancing,
+        };
         return root;
     }
     fn adopt(
@@ -619,10 +631,12 @@ pub const Roots = opaque {
     }
 };
 
-const Turn = union(enum) {
-    requested: struct { control: data.invocation.Control, quantum: u64, owned: []u8 },
-    advancing,
-    cut,
+const Phase = enum { requested, advancing, cut };
+const Turn = struct {
+    control: data.invocation.Control,
+    quantum: u64,
+    owned: []u8,
+    phase: Phase,
 };
 
 const RootStorage = struct {
@@ -642,30 +656,30 @@ pub const Root = opaque {
     pub fn begin(self: *Root, turn: Request) !void {
         const owner = self.storage();
         if (owner.turn != null) return error.InvalidState;
-        if (try owner.driver.realization() == .core) {
-            try owner.driver.beginAdvance(turn.control, turn.quantum);
-            owner.turn = .advancing;
-            return;
-        }
         const owned = try owner.allocator.dupe(u8, payload(turn.control));
-        owner.turn = .{ .requested = .{
+        errdefer owner.allocator.free(owned);
+        const two_phase = try owner.driver.realization() == .core;
+        if (two_phase) try owner.driver.beginAdvance(turn.control, turn.quantum);
+        owner.turn = .{
             .control = withPayload(turn.control, owned),
             .quantum = turn.quantum,
             .owned = owned,
-        } };
+            .phase = if (two_phase) .advancing else .requested,
+        };
     }
     pub fn step(self: *Root, output: std.mem.Allocator) !?Driver.Publication {
         const owner = self.storage();
-        switch (owner.turn orelse return error.InvalidState) {
-            .requested => |requested| {
+        const current = owner.turn orelse return error.InvalidState;
+        switch (current.phase) {
+            .requested => {
                 const publication =
-                    try owner.driver.drive(output, requested.control, requested.quantum);
+                    try owner.driver.drive(output, current.control, current.quantum);
                 self.endTurn();
                 return publication;
             },
             .advancing => {
                 if (!try owner.driver.pumpCut(root_base_quantum)) return null;
-                owner.turn = .cut;
+                owner.turn.?.phase = .cut;
                 return try self.publishCut(output);
             },
             .cut => return try self.publishCut(output),
@@ -681,31 +695,34 @@ pub const Root = opaque {
     fn publishCut(self: *Root, output: std.mem.Allocator) !Driver.Publication {
         const owner = self.storage();
         const publication = try owner.driver.drive(output, .none, 0);
-        owner.turn = null;
+        self.endTurn();
         return publication;
     }
     fn endTurn(self: *Root) void {
         const owner = self.storage();
         const current = owner.turn orelse return;
-        if (current == .requested) owner.allocator.free(current.requested.owned);
+        owner.allocator.free(current.owned);
         owner.turn = null;
     }
     pub fn awaitingPublication(self: *Root) bool {
         const current = self.storage().turn orelse return false;
-        return current == .cut;
+        return current.phase == .cut;
     }
     pub fn retainTurn(
         self: *Root,
         provenance: kosmos.RuntimeCapsule.Provenance,
-    ) !?[]const u8 {
+    ) !?Suspension {
         const owner = self.storage();
-        switch (owner.turn orelse return null) {
-            .requested => {
-                self.endTurn();
-                return null;
-            },
-            .advancing, .cut => return try owner.driver.retainCapsule(provenance),
+        const current = owner.turn orelse return null;
+        if (current.phase == .requested) {
+            self.endTurn();
+            return null;
         }
+        return .{
+            .capsule = try owner.driver.retainCapsule(provenance),
+            .control = current.control,
+            .quantum = current.quantum,
+        };
     }
     pub fn reusable(self: *Root) !bool {
         const owner = self.storage();
@@ -834,10 +851,10 @@ pub const Witness = opaque {
     }
     pub fn finishCut(_: *Witness, root: *Root) !void {
         const owner = root.storage();
-        if (owner.turn == null or owner.turn.? != .advancing) return error.InvalidState;
+        if (owner.turn == null or owner.turn.?.phase != .advancing) return error.InvalidState;
         for (0..turn_pumps_max) |_| {
             if (try owner.driver.pumpCut(root_base_quantum)) {
-                owner.turn = .cut;
+                owner.turn.?.phase = .cut;
                 return;
             }
         }

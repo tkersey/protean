@@ -1,4 +1,6 @@
 const std = @import("std");
+const contracts = @import("protean_contracts");
+const data = @import("horos_data");
 const state = @import("../state.zig");
 const storage = @import("../store.zig");
 const Namespace = @import("../namespace.zig").Namespace;
@@ -208,6 +210,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const cut_ready = try validateRootOperation(self, a, value, pending.?.value);
                 const bytes = try store(self).object(a, operation_value.capsule, null);
                 defer a.free(bytes);
+                var control = try contracts.decodeOwned(data.invocation.Control, a, root_control.?);
+                defer control.deinit();
                 const Owner = struct {
                     task: state.Task,
                     reference: state.Reference,
@@ -248,7 +252,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     &runtime,
                     bytes,
                     .{ .context = &owner, .claim = Owner.claim },
-                    .{ .cut_ready = cut_ready },
+                    .{
+                        .control = control.value,
+                        .quantum = operation_value.guest_quantum,
+                        .cut_ready = cut_ready,
+                    },
                 );
             } else restored: {
                 const checkpoint = try store(self).object(a, value.checkpoint, null);

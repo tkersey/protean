@@ -337,7 +337,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (saved.value.execution_revision != active.execution_revision)
                 return error.CorruptState;
             const root = active.driver.root;
-            const capsule = try root.retainTurn(rootProvenance(saved.value)) orelse return;
+            const suspension = try root.retainTurn(rootProvenance(saved.value)) orelse return;
+            const capsule = suspension.capsule;
+            const control =
+                try contracts.encodeOwned(data.invocation.Control, a, suspension.control);
+            defer a.free(control);
             const dependencies = try capsuleDependencies(a, capsule);
             defer a.free(dependencies);
             const code = try root.runtimeBytes(a);
@@ -348,8 +352,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const pending: state.OuterOperation = .{
                 .capsule = try store(self).putObject(capsule),
                 .dependencies = .{ .items = dependencies },
-                .control = try store(self).putObject(active.root_control.?),
-                .guest_quantum = active.root_quantum,
+                .control = try store(self).putObject(control),
+                .guest_quantum = suspension.quantum,
             };
             try putRootOperation(self, a, .{
                 .id = rootIdentity(active.task),
