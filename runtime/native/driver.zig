@@ -128,15 +128,13 @@ pub const Program = opaque {
     fn realization(self: *Program) kosmos.Realization {
         return self.storage().prepared.realization;
     }
-    fn packages(
-        self: *Program,
-        image: []const u8,
-        runtime: ?*const kosmos.RuntimeArtifact,
-    ) bool {
+    fn packages(self: *Program, image: kosmos.RuntimeCapsule.Reference, runtime: [32]u8) bool {
         const owner = self.storage();
-        if (!std.meta.eql(kosmos.RuntimeCapsule.reference(image), owner.image)) return false;
-        const selected = runtime orelse return true;
-        return std.mem.eql(u8, &selected.identity, &owner.prepared.runtime.identity);
+        return std.meta.eql(image, owner.image) and
+            std.mem.eql(u8, &runtime, &owner.prepared.runtime.identity);
+    }
+    fn packaged(self: *Program) [32]u8 {
+        return self.storage().prepared.runtime.identity;
     }
     fn reference(self: *Program) *const kosmos.Prepared {
         const owner = self.storage();
@@ -599,6 +597,14 @@ pub const Roots = opaque {
         try owner.program.close();
         owner.parent.destroy(owner);
     }
+    pub fn origin(
+        self: *Roots,
+        image: kosmos.RuntimeCapsule.Reference,
+        runtime: ?[32]u8,
+    ) Origin {
+        const program = self.storage().program;
+        return originOf(program, image, runtime orelse program.packaged());
+    }
     pub fn prepare(self: *Roots, a: std.mem.Allocator, image: []const u8) !kosmos.Prepared {
         return self.storage().program.prepare(a, image);
     }
@@ -622,7 +628,11 @@ pub const Roots = opaque {
         errdefer a.destroy(owner);
         const program = self.storage().program;
         const driver = try Driver.start(a, program, instance);
-        return self.adopt(a, owner, driver, subject, .program, instance);
+        return self.adopt(a, owner, driver, subject, originOf(
+            program,
+            program.storage().image,
+            program.packaged(),
+        ), instance);
     }
     pub fn startSelected(
         self: *Roots,
@@ -634,29 +644,36 @@ pub const Roots = opaque {
     ) !*Root {
         const owner = try a.create(RootStorage);
         errdefer a.destroy(owner);
-        const driver = try Driver.openSelected(a, image, instance, runtime);
-        return self.adopt(a, owner, driver, subject, .selected, instance);
+        const program = self.storage().program;
+        const derived =
+            originOf(program, kosmos.RuntimeCapsule.reference(image), runtime.identity);
+        const driver = switch (derived) {
+            .program => try Driver.start(a, program, instance),
+            .selected => try Driver.openSelected(a, image, instance, runtime),
+        };
+        return self.adopt(a, owner, driver, subject, derived, instance);
     }
     pub fn restore(
         self: *Roots,
         a: std.mem.Allocator,
         subject: [16]u8,
-        origin: Origin,
         image: []const u8,
         runtime: ?*const kosmos.RuntimeArtifact,
         bytes: []const u8,
         verifier: kosmos.RuntimeCapsule.Verifier,
         pending: Pending,
     ) !*Root {
-        if (origin == .program and !self.storage().program.packages(image, runtime))
-            return error.ForeignProgram;
+        const derived = self.origin(
+            kosmos.RuntimeCapsule.reference(image),
+            if (runtime) |selected| selected.identity else null,
+        );
         const owner = try a.create(RootStorage);
         errdefer a.destroy(owner);
         const owned = try a.dupe(u8, payload(pending.control));
         errdefer a.free(owned);
         const driver = try Driver.openCapsule(a, image, runtime, bytes, verifier);
         driver.storage().advancing = true;
-        const root = self.adopt(a, owner, driver, subject, origin, null);
+        const root = self.adopt(a, owner, driver, subject, derived, null);
         owner.core_episode = true;
         owner.turn = .{
             .control = withPayload(pending.control, owned),
@@ -672,10 +689,10 @@ pub const Roots = opaque {
         owner: *RootStorage,
         driver: *Driver,
         subject: [16]u8,
-        origin: Origin,
+        derived: Origin,
         instance: ?data.invocation.Instance,
     ) *Root {
-        owner.* = .{ .allocator = a, .roots = self.storage(), .driver = driver, .origin = origin };
+        owner.* = .{ .allocator = a, .roots = self.storage(), .driver = driver, .origin = derived };
         self.storage().rooted += 1;
         driver.watch(self.storage(), subject);
         if (instance) |started| switch (started) {
@@ -817,30 +834,19 @@ pub const Root = opaque {
             relay.owner(),
         );
         if (decision != .committed) return decision;
-        const packaged = owner.roots.program.storage().prepared.runtime.identity;
-        if (!std.mem.eql(u8, &selected.identity, &packaged)) owner.origin = .selected;
+        const image = owner.driver.storage().program.storage().image;
+        owner.origin = originOf(owner.roots.program, image, selected.identity);
         return decision;
     }
     fn rebase(self: *Root) !void {
         const owner = self.storage();
         const state = try owner.driver.snapshot(owner.allocator);
         defer owner.allocator.free(state);
-        const program = owner.driver.storage().program;
+        const program = owner.roots.program;
         const next = try Driver.startReference(owner.allocator, program, .{ .state = state });
         errdefer discard(next);
-        try self.replace(next);
-    }
-    fn replace(self: *Root, next: *Driver) !void {
-        const owner = self.storage();
-        const previous = owner.driver;
-        next.storage().watch = previous.storage().watch;
-        next.storage().own_program = previous.storage().own_program;
-        previous.storage().own_program = false;
-        errdefer {
-            previous.storage().own_program = next.storage().own_program;
-            next.storage().own_program = false;
-        }
-        try previous.abandon();
+        next.storage().watch = owner.driver.storage().watch;
+        try owner.driver.abandon();
         owner.driver = next;
     }
     fn settle(self: *Root) !void {
@@ -889,6 +895,10 @@ pub const Root = opaque {
         owner.allocator.destroy(owner);
     }
 };
+
+fn originOf(program: *Program, image: kosmos.RuntimeCapsule.Reference, runtime: [32]u8) Origin {
+    return if (program.packages(image, runtime)) .program else .selected;
+}
 
 fn homeOf(owner: *const RootStorage) kosmos.Realization {
     return switch (owner.origin) {
@@ -1309,7 +1319,9 @@ test "a root hands each request to the form its origin drives on every realizati
         defer launched.close() catch |err| {
             std.debug.panic("form roots close failed: {s}", .{@errorName(err)});
         };
-        var runtime = try launched.roots.retainRuntime();
+        var packaged = try launched.roots.retainRuntime();
+        defer packaged.deinit();
+        var runtime = try foreignRuntime(a, &packaged);
         defer runtime.deinit();
         for ([_]Origin{ .program, .selected }, 0..) |origin, kind| {
             var log: HandoffLog = .{};
@@ -1346,6 +1358,77 @@ test "a root hands each request to the form its origin drives on every realizati
     }
     for (cuts[1..]) |cut| try std.testing.expectEqualDeep(cuts[0], cut);
 }
+
+fn foreignRuntime(
+    a: std.mem.Allocator,
+    packaged: *const kosmos.RuntimeArtifact,
+) !kosmos.RuntimeArtifact {
+    const compiled = try kosmos.RuntimeCompiler.compile(a, .{
+        .horos_package = packaged.content.value.manifest.compiler.horos_package,
+        .hooks = .{ .control = false, .storage = true },
+    });
+    defer a.free(compiled);
+    const identity = kosmos.RuntimeCapsule.reference(compiled).digest;
+    return kosmos.RuntimeArtifact.init(a, compiled, identity);
+}
+
+test "a root's origin follows its image and runtime wherever it is started restored or realized" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    for ([_]kosmos.Realization{ .core, .direct, .lockstep }) |selected| {
+        const launched = try launch(a, &image, selected);
+        defer launched.close() catch |err| {
+            std.debug.panic("origin roots close failed: {s}", .{@errorName(err)});
+        };
+        var packaged = try launched.roots.retainRuntime();
+        defer packaged.deinit();
+        var foreign = try foreignRuntime(a, &packaged);
+        defer foreign.deinit();
+        const reference = kosmos.RuntimeCapsule.reference(&image);
+        try std.testing.expectEqual(.program, launched.roots.origin(reference, null));
+        try std.testing.expectEqual(.program, launched.roots.origin(reference, packaged.identity));
+        const foreign_origin = launched.roots.origin(reference, foreign.identity);
+        try std.testing.expectEqual(.selected, foreign_origin);
+        const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
+        const root = try launched.roots.startSelected(a, @splat(7), &image, instance, &foreign);
+        try std.testing.expectEqual(.selected, root.storage().origin);
+        try std.testing.expectError(error.UnfinishedSession, launched.roots.close());
+        var relay: Recorded = .{};
+        const decision = try root.realize(&packaged, .{
+            .execution = @splat(1),
+            .custody = @splat(2),
+            .publication = null,
+        }, relay.publisher());
+        try std.testing.expectEqual(.committed, decision);
+        try std.testing.expectEqual(1, relay.decisions);
+        try std.testing.expectEqual(.program, root.storage().origin);
+        try root.retire();
+        try std.testing.expectError(error.UnfinishedSession, launched.roots.close());
+        try root.destroy();
+        const started = try launched.roots.startSelected(a, @splat(8), &image, instance, &packaged);
+        try std.testing.expectEqual(.program, started.storage().origin);
+        try std.testing.expectEqual(selected, try started.storage().driver.realization());
+        try started.retire();
+        try started.destroy();
+    }
+}
+
+const Recorded = struct {
+    decisions: u32 = 0,
+
+    fn publisher(self: *Recorded) Publisher {
+        return .{ .context = self, .publish = publish };
+    }
+    fn publish(
+        context: *anyopaque,
+        _: []const u8,
+        _: []const u8,
+    ) kosmos.RuntimeCapsule.SwitchDecision {
+        const self: *Recorded = @ptrCast(@alignCast(context));
+        self.decisions += 1;
+        return .committed;
+    }
+};
 
 fn digestBytes(bytes: []const u8) [32]u8 {
     var digest: [32]u8 = undefined;

@@ -94,9 +94,11 @@ no law. The tests and the realizations they drive:
   allocation failures (`direct turns park`).
 - On direct only: the fallback detector (`undeclared core-only`, both tests),
   declared core episodes (`declared core episode`, `declared controller
-  realization`) and the live-realization branch (`root branch follows`).
-- On the core only, pinned, with the task's root started on a runtime the owner
-  selected so that its turns are pumped in base steps: microprogress,
+  realization`) and a handed program turn pumping on the core under a direct
+  home (`handed program turn pumps`).
+- On the core only, pinned, with the task's next turn begun as the scheduler
+  would begin it and handed to Kosmos as `Root.retainTurn` hands a program turn
+  before it is stepped, so that it is pumped in base steps: microprogress,
   outer-capsule mobility and the eight-turn burst (`controller microprogress`,
   `controller outer capsule`, `resident computation yields`).
 
@@ -120,16 +122,22 @@ Scheduling, admission, lifecycle, workspace and recovery code give each turn's
 `root_turns.admission` (no control, quantum 0), to `Root.begin`, which only
 records it: it calls nothing in Kosmos and frees nothing. `Root.step` hands it
 on by facts that are the same on every form: the root's origin and whether the
-turn was already handed to Kosmos. A requested turn of a program root
-(`Roots.start`, or `Roots.restore` with `Origin.program`) first returns home
+turn was already handed to Kosmos. One function, `Roots.origin`, derives the
+origin from the root's image and runtime against the roots' packaged program:
+the packaged image on the packaged runtime is a program root, anything else a
+selected root. `Roots.start`, `Roots.startSelected`, `Roots.restore` and every
+committed `Root.realize` take the origin from it, and so does lifecycle's
+`programRoot`, which decides how a task's root is reopened after a park or
+eviction, so a live root and its reloaded self always have the same origin. A
+`Roots.startSelected` given the packaged pair starts a program root on the
+packaged program, and a selected root realized to the packaged runtime becomes a
+program root at once. A requested turn of a program root first returns home
 from its current state if its resident left its home realization, then goes to
 Kosmos as one publication on whatever resident it has, the core included; a step
 runs the whole turn, bounded by the guest quantum. Every other turn, a selected
-root's (`Roots.startSelected`, `Roots.restore` with `Origin.selected`, or a root
-whose `Root.realize` committed a runtime other than the packaged one) or one
-already handed to Kosmos (restored mid-turn or retained), is handed with
-`beginAdvance`, pumped in base steps to its cut and published, on the core, on
-every form. `Root.complete` is `Root.begin` and the whole turn in one call; it
+root's or one already handed to Kosmos (restored mid-turn or retained), is
+handed with `beginAdvance`, pumped in base steps to its cut and published, on
+the core, on every form. `Root.complete` is `Root.begin` and the whole turn in one call; it
 pumps with an unbounded base-step budget. A completed turn returns only its
 outcome and checkpoint. Reuse is decided inside the executor: lifecycle reuses a
 root by task and revisions alone. The executor declares the core episodes its
@@ -153,16 +161,19 @@ this hold depend only on facts that are identical on every form:
   the same Kosmos mechanism on every form, so `awaitingPublication`,
   `Root.retainTurn` and through it `retainRootOperation` agree after a failure.
 - `Root.retainTurn` rebases a requested turn of a program root onto a fresh core
-  resident at the root's current cut and hands it there, so its capsule is the
-  same bytes in every form; a selected root's requested turn is handed where it
-  is. `Root.realize` rebases a program root the same way before it switches the
+  resident of the roots' packaged program at the root's current cut and hands it
+  there, so its capsule is the same bytes in every form, whichever resident the
+  root had; a selected root's requested turn is handed where it is.
+  `Root.realize` rebases a program root the same way before it switches the
   runtime, takes the expected binding itself and gives its publisher only the
-  source and target capsules; a committed switch to a runtime other than the
-  packaged one makes the root a selected root. `Root.runtimeBytes` returns the
-  same bytes in every form.
-- `Roots.restore` refuses `Origin.program` with `ForeignProgram`, before it
-  allocates, unless its image and runtime are the roots' packaged program;
-  `Origin.selected` restores onto the core and stays there on every form.
+  source and target capsules; a committed switch sets the origin from the target
+  runtime. `Root.runtimeBytes` returns the same bytes in every form.
+- `Roots.restore` takes no origin: a capsule of the packaged program restores as
+  a program root, any other onto the core as a selected root, on every form.
+- `Roots.close` refuses with `UnfinishedSession` while any root it started,
+  restored or realized is not yet destroyed, on every form, so no root outlives
+  the storage it points to; the roots count their roots themselves and do not
+  infer them from the residents of any program.
 - A turn's work is bounded by its quantum, which Kosmos applies on every form: no
   turn does more guest work than its quantum allows. The executor adds no
   base-step or work cap of its own.

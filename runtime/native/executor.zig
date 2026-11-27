@@ -49,6 +49,7 @@ pub const roots_outward = [_]Outward{
     .{ .name = "start", .payload = *Root },
     .{ .name = "startSelected", .payload = *Root },
     .{ .name = "restore", .payload = *Root },
+    .{ .name = "origin", .payload = Origin },
 };
 
 comptime {

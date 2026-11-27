@@ -185,14 +185,16 @@ realization: the root's origin and whether the turn was already handed to
 Kosmos. What it returns to the task service, including whether a turn remains
 pending after a step, is the same on every realization.
 
-A program root, started from the packaged program, advances by publication on
-every realization, the core included: each owner turn applies the accepted
+A program root, one whose image and runtime are the packaged program's, advances
+by publication on every realization, the core included: each owner turn applies the accepted
 control and publishes one cut of at most 256 guest transitions, with its outcome
 and checkpoint, in one Kosmos publication, so a step runs the whole turn. There
 is no base-step preemption inside a guest transition, so no unfinished operation
-outlives the turn. A selected root, whose program or runtime the owner chose
-(including a root whose runtime switch committed a runtime other than the
-packaged one), and a turn already handed to Kosmos (an outer capsule restored,
+outlives the turn. A root's origin follows its image and runtime wherever it is
+started, restored or switched, so a root whose runtime switch committed the
+packaged runtime is a program root at once, as it is after a reload. A selected
+root, whose program or runtime the owner chose otherwise, and a turn already
+handed to Kosmos (an outer capsule restored,
 or a turn retained before it was stepped) are pumped on the core on every
 realization: in base steps to the cut, then published. Base-step slicing,
 outer-capsule suspension of an unfinished operation and the eight-turn resident

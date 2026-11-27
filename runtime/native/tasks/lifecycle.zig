@@ -28,7 +28,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const recoverPlacementFiles = Transport.recoverPlacementFiles;
         const recoverWorkspace = Recovery.recoverWorkspace;
         const retainRootOperation = Controller.retainRootOperation;
-        const programRoot = Controller.programRoot;
         const rootImage = Controller.rootImage;
         const rootOperation = Controller.rootOperation;
         const rootProvenance = Controller.rootProvenance;
@@ -245,7 +244,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 break :restored try self.roots.restore(
                     self.allocator,
                     value.id,
-                    if (try programRoot(self, a, value)) .program else .selected,
                     image,
                     &runtime,
                     bytes,

@@ -8532,7 +8532,7 @@ fn residentYieldLaw() !void {
     try std.testing.expectEqual(.core, fixture.launch.witness().realization());
     const first = try fixture.service.submit(fixture.frame, "resident-first", 10);
     const peer = try fixture.service.submit(fixture.frame, "resident-peer", 20);
-    try installSelectedRoot(&fixture, first.receipt.task);
+    try handRoot(&fixture, first.receipt.task);
     var retained_turns: u32 = 0;
     for (0..8) |turn| {
         try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
@@ -8785,7 +8785,7 @@ const ControllerMicroprogressFixture = struct {
         self.submitted = try self.service.submit(self.frame, "long-controller", 10);
         self.original = try self.service.task(self.frame, self.submitted.receipt.task);
         self.original_live = true;
-        try installSelectedRoot(self, self.submitted.receipt.task);
+        try handRoot(self, self.submitted.receipt.task);
         try std.testing.expectEqual(.progressed, try self.service.pump(self.frame));
         self.partial = try self.service.task(self.frame, self.submitted.receipt.task);
         self.partial_live = true;
@@ -9045,7 +9045,7 @@ const ControllerMicroprogressFixture = struct {
 
     fn retryPublication(self: *ControllerMicroprogressFixture) !void {
         self.retry = try self.imported.submit(self.frame, "retry-cut-publication", 12);
-        try self.selectImportedRoot(self.retry.receipt.task);
+        try self.handImportedRoot(self.retry.receipt.task);
         try std.testing.expectEqual(.progressed, try self.imported.pump(self.frame));
         try std.testing.expect(self.imported.active.?.root_control != null);
         // Stop at the owner boundary immediately after physical completion. The
@@ -9114,15 +9114,8 @@ const ControllerMicroprogressFixture = struct {
         try std.testing.expect(!self.destination.store.fenced);
     }
 
-    fn selectImportedRoot(self: *ControllerMicroprogressFixture, task: [16]u8) !void {
-        try selectRoot(
-            &self.imported,
-            &self.destination,
-            self.frame,
-            self.image,
-            self.launch.witness(),
-            task,
-        );
+    fn handImportedRoot(self: *ControllerMicroprogressFixture, task: [16]u8) !void {
+        try handTurn(&self.imported, &self.destination, self.frame, task);
     }
 
     fn finishPhysicalCut(self: *ControllerMicroprogressFixture) !void {
@@ -9190,7 +9183,7 @@ const ControllerMicroprogressFixture = struct {
             if (self.imported.active) |active|
                 if (active.subject == .root and std.meta.eql(active.task, task)) {
                     if (active.root_control != null) break;
-                    try self.selectImportedRoot(task);
+                    try self.handImportedRoot(task);
                 };
             try std.testing.expectEqual(.progressed, try self.imported.pump(self.frame));
         }
@@ -10413,11 +10406,11 @@ fn controllerRealizationLaw() !void {
     try std.testing.expectEqual(realization, advanced.value.realization_revision);
 }
 
-test "the root branch follows the live resident realization, not the program selection" {
-    try law(rootBranchLaw());
+test "a handed program turn pumps on the core while its root's home is direct" {
+    try law(handedTurnLaw());
 }
 
-fn rootBranchLaw() !void {
+fn handedTurnLaw() !void {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     try fixture.initImageWithLength(4096);
@@ -10430,7 +10423,7 @@ fn rootBranchLaw() !void {
     const id = (try fixture.service.submit(fixture.frame, "core-home", 10)).receipt.task;
     const admitted = fixture.service.active.?.driver.root;
     try std.testing.expectEqual(.direct, try witness.rootRealization(admitted));
-    try installSelectedRoot(&fixture, id);
+    try handRoot(&fixture, id);
     try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
     const active = fixture.service.active.?;
     try std.testing.expect(active.root_control != null);
@@ -10500,7 +10493,6 @@ fn executorOutward(a: std.mem.Allocator, selected: kosmos.Realization) !Executor
     const restored = try roots.restore(
         std.testing.allocator,
         @splat(1),
-        .program,
         &image,
         &runtime,
         capsule,
@@ -10814,48 +10806,52 @@ fn failRealizationBeforeConversion(fixture: *FairSchedulingFixture, id: [16]u8) 
     return error.UnreachedEpisodeFault;
 }
 
-fn installSelectedRoot(fixture: *ControllerMicroprogressFixture, id: [16]u8) !void {
-    try selectRoot(
-        &fixture.service,
-        &fixture.namespace,
-        fixture.frame,
-        fixture.image,
-        fixture.launch.witness(),
-        id,
-    );
+fn handRoot(fixture: *ControllerMicroprogressFixture, id: [16]u8) !void {
+    try handTurn(&fixture.service, &fixture.namespace, fixture.frame, id);
 }
 
-fn selectRoot(
+fn handTurn(
     service: anytype,
     namespace: *native.Namespace,
     frame: std.mem.Allocator,
-    image: []const u8,
-    witness: *evaluator.Witness,
     id: [16]u8,
 ) !void {
     var saved = try service.task(frame, id);
     defer saved.deinit();
+    try std.testing.expect(saved.value.current_occurrence == null);
+    try std.testing.expect(saved.value.cancellation == null);
     if (service.active) |previous| {
         try previous.driver.retire();
         try previous.driver.destroy();
         service.active = null;
     }
     const checkpoint = try namespace.store.object(frame, saved.value.checkpoint, null);
-    var runtime = try service.roots.retainRuntime();
-    defer runtime.deinit();
-    const root = try service.roots.startSelected(
-        service.allocator,
-        id,
-        image,
-        .{ .state = checkpoint },
-        &runtime,
-    );
-    try std.testing.expectEqual(.core, witness.home(root));
+    const root = try service.roots.start(service.allocator, id, .{ .state = checkpoint });
+    const control: protocol.Control =
+        if (saved.value.outcome_kind == .yielded) .resume_yield else .none;
+    const request = native.testing.root_turns.request(control, false);
+    try root.begin(request);
+    var custody: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&id, &custody, .{});
+    _ = try root.retainTurn(.{
+        .execution = native.testing.state.controllerExecutionIdentity(id),
+        .custody = custody,
+        .publication = .{
+            .digest = saved.value.checkpoint.digest,
+            .bytes = saved.value.checkpoint.bytes,
+        },
+    });
     service.active = .{
         .task = id,
         .execution_revision = saved.value.execution_revision,
         .realization_revision = saved.value.realization_revision,
         .driver = .{ .root = root },
+        .root_control = try protean.contracts.encodeOwned(
+            protocol.Control,
+            service.allocator,
+            control,
+        ),
+        .root_quantum = request.quantum,
     };
 }
 
@@ -10943,7 +10939,7 @@ fn legacyOwner(fixture: *ControllerMicroprogressFixture) !void {
 fn legacyPark(fixture: *ControllerMicroprogressFixture) ![16]u8 {
     fixture.submitted = try fixture.service.submit(fixture.frame, "legacy-operation", 10);
     const id = fixture.submitted.receipt.task;
-    try installSelectedRoot(fixture, id);
+    try handRoot(fixture, id);
     try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
     try std.testing.expect(fixture.service.active.?.root_control != null);
     try fixture.service.park(fixture.frame);

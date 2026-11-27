@@ -10,13 +10,13 @@ const Origin = evaluator.Origin;
 
 const forms = [_]kosmos.Realization{ .core, .direct, .lockstep };
 const walk_ops_max = 12;
-const exhaustive_ops = 3;
 const finish_steps_max: usize = 1 << 16;
 const small_pace: u64 = 512;
 const large_pace: u64 = evaluator.root_base_quantum;
 const quanta = [_]u64{ 0, 1, 256 };
 const fault_indices = 4;
 const failures_reported = 16;
+const exhaustive_ops = 3;
 
 const yielding_image = blk: {
     @setEvalBranchQuota(10_000);
@@ -50,7 +50,7 @@ const Decision = enum(u8) { committed, rejected };
 
 const Op = union(enum) {
     start: Origin,
-    restore: Origin,
+    restore,
     begin: Request,
     step: Fault,
     complete: struct { request: Request, fault: Fault },
@@ -58,6 +58,8 @@ const Op = union(enum) {
     runtime,
     realize: struct { runtime: Runtime, decision: Decision },
     awaiting,
+    reload,
+    close,
     retire,
 
     fn fault(self: Op) Fault {
@@ -76,10 +78,7 @@ const Op = union(enum) {
     }
     fn print(self: Op) void {
         switch (self) {
-            .start, .restore => |origin| std.debug.print("{s}({s})", .{
-                @tagName(self),
-                @tagName(origin),
-            }),
+            .start => |origin| std.debug.print("start({s})", .{@tagName(origin)}),
             .begin => |request| printRequest("begin", request, .none),
             .step => |value| {
                 std.debug.print("step(", .{});
@@ -117,7 +116,7 @@ const alphabet = blk: {
     @setEvalBranchQuota(100_000);
     var ops: []const Op = &.{};
     for ([_]Origin{ .program, .selected }) |origin| ops = ops ++ [_]Op{.{ .start = origin }};
-    for ([_]Origin{ .program, .selected }) |origin| ops = ops ++ [_]Op{.{ .restore = origin }};
+    ops = ops ++ [_]Op{.restore};
     for (representative_requests) |request| ops = ops ++ [_]Op{.{ .begin = request }};
     for (faults) |fault| ops = ops ++ [_]Op{.{ .step = fault }};
     for (representative_requests) |request| {
@@ -130,7 +129,7 @@ const alphabet = blk: {
     for (std.enums.values(Runtime)) |runtime| for (std.enums.values(Decision)) |decision| {
         ops = ops ++ [_]Op{.{ .realize = .{ .runtime = runtime, .decision = decision } }};
     };
-    ops = ops ++ [_]Op{ .awaiting, .retire };
+    ops = ops ++ [_]Op{ .awaiting, .reload, .close, .retire };
     break :blk ops[0..ops.len].*;
 };
 
@@ -216,7 +215,31 @@ const pinned = [_][]const Op{
         .{ .begin = req(.none, 256) },
         .{ .begin = req(.reply, 256) },
         .retain,
-        .{ .restore = .program },
+        .restore,
+    },
+    &.{ .{ .start = .selected }, .close },
+    &.{
+        .{ .start = .program },
+        .{ .begin = req(.none, 0) },
+        .retain,
+        .restore,
+        .{ .step = .none },
+        .{ .step = .none },
+        complete(.none, 256, .none),
+        .close,
+    },
+    &.{
+        .{ .start = .selected },
+        .{ .realize = .{ .runtime = .packaged, .decision = .committed } },
+        complete(.cancel, 256, .none),
+        complete(.none, 0, .none),
+    },
+    &.{
+        .{ .start = .selected },
+        .{ .realize = .{ .runtime = .packaged, .decision = .committed } },
+        .reload,
+        complete(.cancel, 256, .none),
+        complete(.none, 0, .none),
     },
 };
 
@@ -344,13 +367,14 @@ const Transcript = struct {
 
 const Violation = struct { op: usize, law: []const u8 };
 
-const Mode = enum { plain, retry, stripped, finish };
+const Mode = enum { plain, retry, stripped, finish, kept };
 
 const Capsule = struct { bytes: []const u8, pending: evaluator.Pending, runtime: Runtime };
 const TurnState = union(enum) { none, some: ControlKind, unknown };
 const Terminal = struct { outcome: [32]u8, checkpoint: [32]u8 };
 
 const Lane = struct {
+    selection: kosmos.Realization,
     launched: evaluator.Launched,
     packaged: kosmos.RuntimeArtifact,
 
@@ -373,6 +397,7 @@ const Env = struct {
         var opened: usize = 0;
         errdefer for (env.lanes[0..opened]) |*lane| lane.close();
         for (forms, &env.lanes) |selected, *lane| {
+            lane.selection = selected;
             lane.launched = try evaluator.launch(a, &yielding_image, selected);
             lane.packaged = lane.launched.roots.retainRuntime() catch |err| {
                 lane.launched.close() catch {};
@@ -446,10 +471,10 @@ const Run = struct {
     transcript: *Transcript,
     heap: RootHeap,
     root: ?*evaluator.Root = null,
-    created: Origin = .program,
-    origin: Origin = .program,
     runtime: Runtime = .packaged,
     held: TurnState = .none,
+    handed: bool = false,
+    checkpoint: ?[]const u8 = null,
     terminal: ?Terminal = null,
     capsules: std.ArrayList(Capsule) = .empty,
 
@@ -458,10 +483,23 @@ const Run = struct {
         try self.dispose(ops.len);
     }
 
+    fn origin(self: *const Run) Origin {
+        return if (self.runtime == .packaged) .program else .selected;
+    }
+
+    fn finishing(self: *const Run) bool {
+        return self.mode == .finish or self.mode == .kept;
+    }
+
     fn apply(self: *Run, index: usize, op: Op) !void {
         switch (op) {
-            .start => |origin| try self.start(index, origin),
-            .restore => |origin| try self.restore(index, origin),
+            .start => |created| try self.start(index, created),
+            .restore => try self.restore(index),
+            .close => try self.close(index),
+            .reload => {
+                const root = self.root orelse return self.transcript.text(self.a, index, "no root");
+                try self.reload(index, root);
+            },
             else => {
                 const root = self.root orelse return self.transcript.text(self.a, index, "no root");
                 try self.rooted(index, op, root);
@@ -472,7 +510,7 @@ const Run = struct {
     fn rooted(self: *Run, index: usize, op: Op, root: *evaluator.Root) !void {
         const t = self.transcript;
         switch (op) {
-            .start, .restore => unreachable,
+            .start, .restore, .close, .reload => unreachable,
             .begin => |request| {
                 const begun = root.begin(request.value());
                 try self.noteDone(index, begun);
@@ -485,20 +523,12 @@ const Run = struct {
                 self.heap.watch(null);
                 const retained = root.retainTurn(provenance);
                 const suspension = retained catch |err| return t.text(self.a, index, @errorName(err));
-                const awaiting = root.awaitingPublication();
-                try self.capsules.append(self.a, .{
-                    .bytes = try self.a.dupe(u8, suspension.capsule),
-                    .pending = .{
-                        .control = try ownedControl(self.a, suspension.control),
-                        .quantum = suspension.quantum,
-                        .cut_ready = awaiting,
-                    },
-                    .runtime = self.runtime,
-                });
+                const capsule = try self.suspended(root, suspension);
+                try self.capsules.append(self.a, capsule);
                 var hash = std.crypto.hash.sha2.Sha256.init(.{});
                 hashControl(&hash, suspension.control);
                 hash.update(std.mem.asBytes(&suspension.quantum));
-                hash.update(&.{@intFromBool(awaiting)});
+                hash.update(&.{@intFromBool(capsule.pending.cut_ready)});
                 const cut = hash.finalResult();
                 var value: [64]u8 = undefined;
                 value[0..32].* = cut;
@@ -518,10 +548,7 @@ const Run = struct {
                     .publish = Publication.publish,
                 });
                 const decision = decided catch |err| return t.text(self.a, index, @errorName(err));
-                if (decision == .committed) {
-                    self.runtime = value.runtime;
-                    if (value.runtime == .foreign) self.origin = .selected;
-                }
+                if (decision == .committed) self.runtime = value.runtime;
                 var bytes: [65]u8 = undefined;
                 bytes[0] = @backingInt(decision);
                 bytes[1..33].* = publication.source;
@@ -545,10 +572,10 @@ const Run = struct {
         self.heap.watch(null);
         const applied: Fault = switch (self.mode) {
             .plain, .retry => switch (fault) {
-                .root => if (self.created == .selected) fault else .none,
+                .root => if (self.origin() == .selected or self.handed) fault else .none,
                 else => fault,
             },
-            .stripped, .finish => .none,
+            .stripped, .finish, .kept => .none,
         };
         var output = std.testing.FailingAllocator.init(self.a, .{
             .fail_index = switch (applied) {
@@ -606,13 +633,13 @@ const Run = struct {
         output: std.mem.Allocator,
         request: Request,
     ) anyerror!?evaluator.Turned {
-        if (self.mode != .finish) return try root.complete(output, request.value());
+        if (!self.finishing()) return try root.complete(output, request.value());
         try root.begin(request.value());
         return try finished(root, output);
     }
 
     fn stepped(self: *Run, root: *evaluator.Root, output: std.mem.Allocator) anyerror!?evaluator.Turned {
-        if (self.mode != .finish) return root.step(output);
+        if (!self.finishing()) return root.step(output);
         return try finished(root, output);
     }
 
@@ -649,7 +676,7 @@ const Run = struct {
         const outcome = digest(turned.outcome);
         const checkpoint = digest(turned.checkpoint);
         if (self.terminal) |terminal| if (applied == .none) {
-            if (self.origin == .selected or control != .none)
+            if (self.origin() == .selected or control != .none)
                 self.violate(index, "a terminal root published a turn its kind refuses");
             if (!std.mem.eql(u8, &terminal.outcome, &outcome) or
                 !std.mem.eql(u8, &terminal.checkpoint, &checkpoint))
@@ -665,6 +692,8 @@ const Run = struct {
             else => {},
         }
         self.held = .none;
+        self.handed = false;
+        self.checkpoint = try self.a.dupe(u8, turned.checkpoint);
         self.heap.watch(turned.checkpoint.ptr);
         var bytes: [64]u8 = undefined;
         bytes[0..32].* = outcome;
@@ -683,7 +712,7 @@ const Run = struct {
             self.violate(index, "a terminal root refused a turn with another error");
             return;
         }
-        if (self.origin == .program and control == .none)
+        if (self.origin() == .program and control == .none)
             self.violate(index, "a published terminal root refused a turn without control");
         if (root.awaitingPublication())
             self.violate(index, "a refused terminal turn left a cut awaiting publication");
@@ -693,51 +722,113 @@ const Run = struct {
         if (self.transcript.violation == null) self.transcript.violation = .{ .op = index, .law = law };
     }
 
-    fn start(self: *Run, index: usize, origin: Origin) !void {
+    fn start(self: *Run, index: usize, created: Origin) !void {
         try self.dispose(index);
         const a = self.heap.allocator();
         const roots = self.lane.launched.roots;
         const instance: protocol.Instance = .{ .initial_args = start_args };
-        const started = switch (origin) {
+        const started = switch (created) {
             .program => roots.start(a, @splat(1), instance),
             .selected => roots.startSelected(a, @splat(1), &yielding_image, instance, &self.env.foreign),
         };
         const root = started catch |err| return self.transcript.text(self.a, index, @errorName(err));
-        self.adopt(root, origin, if (origin == .program) .packaged else .foreign, .none);
+        self.adopt(root, if (created == .program) .packaged else .foreign, .none);
         try self.transcript.text(self.a, index, "started");
     }
 
-    fn restore(self: *Run, index: usize, origin: Origin) !void {
+    fn restore(self: *Run, index: usize) !void {
         if (self.capsules.items.len == 0) return self.transcript.text(self.a, index, "no capsule");
         try self.dispose(index);
         const capsule = self.capsules.items[self.capsules.items.len - 1];
-        const restored = self.lane.launched.roots.restore(
+        const root = self.restored(capsule) catch |err|
+            return self.transcript.text(self.a, index, @errorName(err));
+        self.adopt(root, capsule.runtime, .{ .some = controlKind(capsule.pending.control) });
+        self.handed = true;
+        try self.transcript.text(self.a, index, "restored");
+    }
+
+    fn restored(self: *Run, capsule: Capsule) !*evaluator.Root {
+        return self.lane.launched.roots.restore(
             self.heap.allocator(),
             @splat(2),
-            origin,
             &yielding_image,
             self.env.artifact(self.lane, capsule.runtime),
             capsule.bytes,
             .{ .context = self, .claim = acceptCapsule },
             capsule.pending,
         );
-        const foreign = origin == .program and capsule.runtime != .packaged;
-        const root = restored catch |err| {
-            if (foreign and err != error.ForeignProgram)
-                self.violate(index, "a foreign capsule restored as the program failed otherwise");
-            return self.transcript.text(self.a, index, @errorName(err));
-        };
-        if (foreign) self.violate(index, "a foreign capsule was restored as the program");
-        self.adopt(root, origin, capsule.runtime, .{ .some = controlKind(capsule.pending.control) });
-        try self.transcript.text(self.a, index, "restored");
     }
 
-    fn adopt(self: *Run, root: *evaluator.Root, origin: Origin, runtime: Runtime, held: TurnState) void {
+    fn suspended(self: *Run, root: *evaluator.Root, suspension: evaluator.Suspension) !Capsule {
+        self.handed = true;
+        return .{
+            .bytes = try self.a.dupe(u8, suspension.capsule),
+            .pending = .{
+                .control = try ownedControl(self.a, suspension.control),
+                .quantum = suspension.quantum,
+                .cut_ready = root.awaitingPublication(),
+            },
+            .runtime = self.runtime,
+        };
+    }
+
+    fn reload(self: *Run, index: usize, root: *evaluator.Root) !void {
+        const t = self.transcript;
+        self.heap.watch(null);
+        var parked: ?Capsule = null;
+        if (self.held != .none) {
+            const retained = root.retainTurn(provenance);
+            const suspension = retained catch |err| return t.text(self.a, index, @errorName(err));
+            parked = try self.suspended(root, suspension);
+            self.held = .{ .some = controlKind(suspension.control) };
+        }
+        if (self.mode == .kept) return t.text(self.a, index, "parked");
+        root.retire() catch |err| return t.text(self.a, index, @errorName(err));
+        root.destroy() catch |err| std.debug.panic("reload root destroy: {s}", .{@errorName(err)});
+        self.root = null;
+        const next = if (parked) |capsule| self.restored(capsule) else self.reopened();
+        self.root = next catch |err| {
+            self.held = .none;
+            self.handed = false;
+            return t.text(self.a, index, @errorName(err));
+        };
+        if (parked == null) self.held = .none;
+        try t.text(self.a, index, "reloaded");
+    }
+
+    fn reopened(self: *Run) !*evaluator.Root {
+        const instance: protocol.Instance = if (self.checkpoint) |bytes|
+            .{ .state = bytes }
+        else
+            .{ .initial_args = start_args };
+        return self.lane.launched.roots.startSelected(
+            self.heap.allocator(),
+            @splat(3),
+            &yielding_image,
+            instance,
+            self.env.artifact(self.lane, self.runtime),
+        );
+    }
+
+    fn close(self: *Run, index: usize) !void {
+        const t = self.transcript;
+        self.heap.watch(null);
+        self.lane.launched.close() catch |err| return t.text(self.a, index, @errorName(err));
+        if (self.root != null) {
+            self.violate(index, "roots closed under a root they started");
+            self.root = null;
+        }
+        self.lane.launched = try evaluator.launch(self.env.a, &yielding_image, self.lane.selection);
+        self.lane.launched.witness.pace(self.pace);
+        try t.text(self.a, index, "closed");
+    }
+
+    fn adopt(self: *Run, root: *evaluator.Root, runtime: Runtime, held: TurnState) void {
         self.root = root;
-        self.created = origin;
-        self.origin = origin;
         self.runtime = runtime;
         self.held = held;
+        self.handed = false;
+        self.checkpoint = null;
         self.terminal = null;
     }
 
@@ -766,6 +857,8 @@ const Run = struct {
         root.destroy() catch |err| std.debug.panic("walk root destroy: {s}", .{@errorName(err)});
         self.root = null;
         self.held = .none;
+        self.handed = false;
+        self.checkpoint = null;
         self.terminal = null;
     }
 
@@ -851,6 +944,8 @@ const Divergence = struct {
     op: usize,
     expected: Entry,
     actual: Entry,
+    left: []const Entry = &.{},
+    right: []const Entry = &.{},
 };
 
 const nothing: Entry = .{ .op = 0, .digest = @splat(0), .cut = @splat(0) };
@@ -879,6 +974,8 @@ fn compare(
             .op = if (want) |entry| entry.op else have.?.op,
             .expected = if (want) |entry| entry.* else nothing,
             .actual = if (have) |entry| entry.* else nothing,
+            .left = left,
+            .right = right,
         };
     }
     return null;
@@ -895,10 +992,7 @@ fn violated(form: usize, transcript: Transcript) ?Divergence {
     };
 }
 
-fn check(env: *Env, ops: []const Op, pace: u64) !?Divergence {
-    var arena_state = std.heap.ArenaAllocator.init(env.a);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+fn check(env: *Env, arena: std.mem.Allocator, ops: []const Op, pace: u64) !?Divergence {
     var plain: [forms.len]Transcript = undefined;
     for (0..forms.len) |form| {
         plain[form] = try transcribe(env, arena, form, ops, .plain, pace);
@@ -908,34 +1002,61 @@ fn check(env: *Env, ops: []const Op, pace: u64) !?Divergence {
         if (compare("executor transcripts agree", form, .value, plain[0], plain[form])) |found|
             return found;
     }
-    var faulted = false;
-    var stepping = false;
-    for (ops) |op| {
-        faulted = faulted or op.fault() != .none;
-        stepping = stepping or op == .step;
-    }
     var stripped_ops: [walk_ops_max]Op = undefined;
     for (ops, 0..) |op, index| stripped_ops[index] = op.stripped();
-    const stripped = stripped_ops[0..ops.len];
+    const walk: Walk = .{ .ops = ops, .stripped = stripped_ops[0..ops.len], .pace = pace };
     for (0..forms.len) |form| {
-        if (faulted) {
-            const retried = try transcribe(env, arena, form, ops, .retry, pace);
-            if (violated(form, retried)) |found| return found;
-            const clean = try transcribe(env, arena, form, stripped, .stripped, pace);
-            if (violated(form, clean)) |found| return found;
-            if (compare("a retry reproduces the failure-free transcript", form, .value, clean, retried)) |found|
-                return found;
-        }
-        if (stepping) {
-            const small = try transcribe(env, arena, form, stripped, .finish, small_pace);
-            if (violated(form, small)) |found| return found;
-            const large = try transcribe(env, arena, form, stripped, .finish, large_pace);
-            if (violated(form, large)) |found| return found;
-            if (compare("cuts do not depend on the base quantum", form, .cut, small, large)) |found|
-                return found;
-        }
+        if (try checkForm(env, arena, form, walk)) |found| return found;
     }
     return null;
+}
+
+const Walk = struct { ops: []const Op, stripped: []const Op, pace: u64 };
+
+fn checkForm(env: *Env, arena: std.mem.Allocator, form: usize, walk: Walk) !?Divergence {
+    var faulted = false;
+    var stepping = false;
+    var reloading = false;
+    for (walk.ops) |op| {
+        faulted = faulted or op.fault() != .none;
+        stepping = stepping or op == .step;
+        reloading = reloading or op == .reload;
+    }
+    if (faulted) {
+        const retried = try transcribe(env, arena, form, walk.ops, .retry, walk.pace);
+        if (violated(form, retried)) |found| return found;
+        const clean = try transcribe(env, arena, form, walk.stripped, .stripped, walk.pace);
+        if (violated(form, clean)) |found| return found;
+        const law = "a retry reproduces the failure-free transcript";
+        if (compare(law, form, .value, clean, retried)) |found| return found;
+    }
+    if (!stepping and !reloading) return null;
+    const large = try transcribe(env, arena, form, walk.stripped, .finish, large_pace);
+    if (violated(form, large)) |found| return found;
+    if (stepping) {
+        const small = try transcribe(env, arena, form, walk.stripped, .finish, small_pace);
+        if (violated(form, small)) |found| return found;
+        const law = "cuts do not depend on the base quantum";
+        if (compare(law, form, .cut, small, large)) |found| return found;
+    }
+    if (reloading) {
+        const kept = try transcribe(env, arena, form, walk.stripped, .kept, large_pace);
+        if (violated(form, kept)) |found| return found;
+        const law = "a reload leaves the finished transcript unchanged";
+        const evicted = try withoutReloads(arena, large, walk.ops);
+        const parked = try withoutReloads(arena, kept, walk.ops);
+        if (compare(law, form, .cut, evicted, parked)) |found| return found;
+    }
+    return null;
+}
+
+fn withoutReloads(arena: std.mem.Allocator, transcript: Transcript, ops: []const Op) !Transcript {
+    var kept: Transcript = .{};
+    for (transcript.entries.items) |entry| {
+        if (entry.op < ops.len and ops[entry.op] == .reload) continue;
+        try kept.entries.append(arena, entry);
+    }
+    return kept;
 }
 
 const Failure = struct {
@@ -961,12 +1082,19 @@ const Report = struct {
         pace: u64,
     ) !bool {
         self.walks += 1;
-        const first = try check(env, ops, pace) orelse return false;
+        var arena = std.heap.ArenaAllocator.init(env.a);
+        defer arena.deinit();
+        const first = try check(env, arena.allocator(), ops, pace) orelse return false;
         self.failures += 1;
+        if (std.mem.eql(u8, source, "pinned")) std.debug.print(
+            "executor walk pinned {d} pace {d} fails {s} on {s} at op {d}\n",
+            .{ seed, pace, first.law, @tagName(first.form), first.op },
+        );
         if (!self.distinct(first)) return true;
         var len: usize = 1;
         const divergence = while (len <= ops.len) : (len += 1) {
-            if (try check(env, ops[0..len], pace)) |divergence| break divergence;
+            _ = arena.reset(.retain_capacity);
+            if (try check(env, arena.allocator(), ops[0..len], pace)) |divergence| break divergence;
         } else unreachable;
         std.debug.print("executor walk {s} seed {d} pace {d} fails {s} on {s} at op {d}: expected {s}, got {s}\n  shortest failing prefix:", .{
             source,
@@ -982,6 +1110,8 @@ const Report = struct {
             std.debug.print(" ", .{});
             op.print();
         }
+        printEntries("\n  expected:", divergence.left);
+        printEntries("\n  got:", divergence.right);
         std.debug.print("\n", .{});
         return true;
     }
@@ -1000,8 +1130,13 @@ const Report = struct {
     }
 };
 
+fn printEntries(heading: []const u8, entries: []const Entry) void {
+    std.debug.print("{s}", .{heading});
+    for (entries) |entry| std.debug.print(" [{d}]{s}", .{ entry.op, entry.slice() });
+}
+
 fn randomOp(random: std.Random) Op {
-    const weights = [_]u8{ 1, 2, 3, 5, 5, 2, 2, 3, 1, 1 };
+    const weights = [_]u8{ 1, 2, 3, 5, 5, 2, 2, 3, 1, 2, 1, 1 };
     var total: u32 = 0;
     for (weights) |weight| total += weight;
     var pick = random.uintLessThan(u32, total);
@@ -1017,7 +1152,7 @@ fn randomOp(random: std.Random) Op {
     };
     return switch (kind) {
         0 => .{ .start = if (random.boolean()) .program else .selected },
-        1 => .{ .restore = if (random.boolean()) .program else .selected },
+        1 => .restore,
         2 => .{ .begin = request },
         3 => .{ .step = fault },
         4 => .{ .complete = .{ .request = request, .fault = fault } },
@@ -1028,6 +1163,8 @@ fn randomOp(random: std.Random) Op {
             .decision = if (random.boolean()) .committed else .rejected,
         } },
         8 => .awaiting,
+        9 => .reload,
+        10 => .close,
         else => .retire,
     };
 }
@@ -1041,10 +1178,10 @@ fn seededWalk(seed: u64, ops: *[walk_ops_max]Op) []const Op {
     return ops[0..len];
 }
 
-fn laneSeed() !u64 {
+fn laneRealization() !kosmos.Realization {
     const launched = try evaluator.launch(std.testing.allocator, &yielding_image, null);
     defer launched.close() catch |err| std.debug.panic("lane roots close: {s}", .{@errorName(err)});
-    return @as(u64, @backingInt(launched.witness.realization())) << 32;
+    return launched.witness.realization();
 }
 
 pub fn agree() !void {
@@ -1055,34 +1192,46 @@ pub fn agree() !void {
     defer if (heap.deinit() != 0) @panic("executor walks leaked");
     var env = try Env.init(heap.allocator());
     defer env.deinit();
+    const realization = try laneRealization();
     var report: Report = .{};
-    const started = now();
+    var clock: [4]u64 = undefined;
+    var failing: [3]usize = undefined;
+    clock[0] = now();
     for (pinned, 0..) |ops, index| for ([_]u64{ small_pace, large_pace }) |pace| {
         _ = try report.found(&env, "pinned", index, ops, pace);
     };
+    clock[1] = now();
+    failing[0] = report.failures;
     var ops: [walk_ops_max]Op = undefined;
     var enumerated: u64 = 0;
     for (1..exhaustive_ops + 1) |len| for ([_]Origin{ .program, .selected }) |origin| {
         ops[0] = .{ .start = origin };
         try exhaust(&env, &report, &ops, 1, len, &enumerated);
     };
-    const exhausted = now();
-    const base = try laneSeed();
+    clock[2] = now();
+    failing[1] = report.failures - failing[0];
+    const base = @as(u64, @backingInt(realization)) << 32;
     for (0..law_options.executor_walks) |index| {
         const seed = base + index;
         const pace = if (seed % 2 == 0) small_pace else large_pace;
         _ = try report.found(&env, "seeded", seed, seededWalk(seed, &ops), pace);
     }
-    const seeded = now();
+    clock[3] = now();
+    failing[2] = report.failures - failing[0] - failing[1];
     std.debug.print(
-        "executor transcripts: {d} pinned, {d} exhaustive in {d} ms, {d} seeded in {d} ms; {d} failing\n",
+        "executor transcripts on the {s} lane: {d} pinned in {d} ms ({d} failing), " ++
+            "{d} exhaustive in {d} ms ({d} failing), {d} seeded in {d} ms ({d} failing)\n",
         .{
+            @tagName(realization),
             pinned.len,
+            (clock[1] - clock[0]) / std.time.ns_per_ms,
+            failing[0],
             enumerated,
-            (exhausted - started) / std.time.ns_per_ms,
+            (clock[2] - clock[1]) / std.time.ns_per_ms,
+            failing[1],
             law_options.executor_walks,
-            (seeded - exhausted) / std.time.ns_per_ms,
-            report.failures,
+            (clock[3] - clock[2]) / std.time.ns_per_ms,
+            failing[2],
         },
     );
     if (report.failures != 0) return error.ExecutorTranscriptsDiverged;

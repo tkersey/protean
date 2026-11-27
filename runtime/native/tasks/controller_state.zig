@@ -201,8 +201,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return value.image;
         }
         pub fn programRoot(self: *Self, a: std.mem.Allocator, value: state.Task) !bool {
-            if (value.controller_runtime != null) return false;
-            return std.meta.eql(try rootImage(self, a, value), value.image);
+            const image = try rootImage(self, a, value);
+            const runtime = if (value.controller_runtime) |selected| selected.digest else null;
+            return self.roots.origin(
+                .{ .digest = image.digest, .bytes = image.bytes },
+                runtime,
+            ) == .program;
         }
         pub fn rootResident(
             self: *Self,
