@@ -266,7 +266,7 @@ pub const Quanta = struct {
 const Lane = struct { driver: ?*evaluator.Driver = null, last: state.Digest = @splat(0) };
 const Key = struct { scope: u8, task: state.TaskId };
 
-pub const turn_pumps_max = evaluator.turn_pumps_max;
+const replay_pumps_max: usize = 1 << 20;
 
 pub const Replay = struct {
     allocator: std.mem.Allocator,
@@ -428,7 +428,7 @@ pub fn twoPhase(
     quantum: u64,
 ) !evaluator.Driver.Publication {
     try driver.beginAdvance(control, quantum);
-    for (0..turn_pumps_max) |_| {
+    for (0..replay_pumps_max) |_| {
         if (try driver.pumpCut(evaluator.root_base_quantum)) return driver.drive(a, .none, 0);
     }
     return error.UnfinishedTurn;
