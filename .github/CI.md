@@ -195,12 +195,18 @@ its emulated compiler took 422 seconds to build the product alone.
 and `zig build qualify` prints the record when it starts a lane or group. They
 were measured with `zig build qualify` on a 12-core Apple silicon Mac shared with
 other builds. Cold means the lane compiled a new candidate's binaries; warm
-means they were cached. The `native`, `realization-direct` and
-`realization-lockstep` cold figures come from one full run of a candidate that
-differed from the measured head only by one unused constant, at load averages of
-3 to 12; the warm run had load averages of 10 to 27. In that run the `downstream`
-lane found the product the `native` lane had just built and took 192 seconds. A
-CI job does not rely on that: the `downstream` cold figure below was measured as
+means they were cached. The `realization-direct` and `realization-lockstep` cold
+figures come from the full run that qualified the current candidate, at one-minute
+load averages of 4 to 8; the same lanes took 411 and 414 seconds on the previous
+candidate and 434 and 417 seconds on the one before it, so they vary by about 20
+seconds between candidates. That run's `native` lane took 314 seconds, but a
+separate `check-native-laws` run had already compiled its law tests, so the
+`native` cold figure is still the one from a full run of an earlier candidate
+that differed from its measured head only by one unused constant, at load
+averages of 3 to 12. The warm figures come from that earlier candidate, at load
+averages of 10 to 27. In both full runs the `downstream` lane found the product
+the `native` lane had just built and took 192 and 208 seconds. A CI job does not
+rely on that: the `downstream` cold figure below was measured as
 a separate `zig build qualify -- --lane downstream` on a candidate whose product
 no lane had built, so it built the product (192 seconds) and then the consumer
 from fresh sources with the identity comparison (204 seconds), at load averages
@@ -210,10 +216,10 @@ of 4.7 to 6.2. The consumer is always built from fresh sources.
 | --- | --- | --- |
 | `native` (its `native-build-and-tests` group) | 366 s (309 s) | 98 s (72 s) |
 | `downstream` | 400 s | 206 s |
-| `realization-direct` | 411 s | 80 s |
-| `realization-lockstep` | 414 s | 87 s |
+| `realization-direct` | 427 s | 80 s |
+| `realization-lockstep` | 433 s | 87 s |
 
-Each lane fits 600 seconds cold at those loads, with at least 186 seconds to
+Each lane fits 600 seconds cold at those loads, with at least 167 seconds to
 spare. Under heavier load it does not: with load averages of 14 to 60 from other
 builds, `realization-direct` and `realization-lockstep` each exceeded their
 deadline cold, still compiling or just starting their tests, and passed warm in
