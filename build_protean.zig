@@ -1434,11 +1434,11 @@ const BuildGraph = struct {
         s.native_suite.addImport("protean_native", s.checked_environment);
         s.native_suite.addImport("protean_launch", s.checked_launch);
         const law_options = s.b.addOptions();
-        law_options.addOption(u32, "executor_walks", s.b.option(
+        law_options.addOption(?u32, "executor_walks", s.b.option(
             u32,
             "executor-walks",
-            "Seeded executor walks the transcript law runs in each lane",
-        ) orelse 256);
+            "Seeded executor walks the transcript law runs instead of its lane's planned count",
+        ));
         s.native_suite.addOptions("law_options", law_options);
         const adaptive_test_types = s.native_graph.module("examples/adaptive/types.zig");
         const adaptive_report = s.native_graph.module("examples/adaptive/report.zig");

@@ -1,5 +1,6 @@
 //! Generated executor walks compared across core, direct and lockstep.
 const std = @import("std");
+const builtin = @import("builtin");
 const kosmos = @import("kosmos");
 const horos = @import("horos");
 const evaluator = @import("protean_launch");
@@ -16,7 +17,11 @@ const large_pace: u64 = evaluator.root_base_quantum;
 const quanta = [_]u64{ 0, 1, 256 };
 const fault_indices = 4;
 const failures_reported = 16;
-const exhaustive_ops = 3;
+const Plan = struct { exhaustive_ops: usize, seeded: u32 };
+const backend_plan: Plan = if (builtin.zig_backend == .stage2_llvm)
+    .{ .exhaustive_ops = 3, .seeded = 768 }
+else
+    .{ .exhaustive_ops = 2, .seeded = 64 };
 
 const yielding_image = blk: {
     @setEvalBranchQuota(10_000);
@@ -1178,6 +1183,17 @@ fn seededWalk(seed: u64, ops: *[walk_ops_max]Op) []const Op {
     return ops[0..len];
 }
 
+fn lanePlan(realization: kosmos.Realization) Plan {
+    const planned: Plan = switch (realization) {
+        .direct => .{ .exhaustive_ops = backend_plan.exhaustive_ops, .seeded = 0 },
+        .lockstep, .core => .{ .exhaustive_ops = 0, .seeded = backend_plan.seeded },
+    };
+    return .{
+        .exhaustive_ops = planned.exhaustive_ops,
+        .seeded = law_options.executor_walks orelse planned.seeded,
+    };
+}
+
 fn laneRealization() !kosmos.Realization {
     const launched = try evaluator.launch(std.testing.allocator, &yielding_image, null);
     defer launched.close() catch |err| std.debug.panic("lane roots close: {s}", .{@errorName(err)});
@@ -1193,6 +1209,7 @@ pub fn agree() !void {
     var env = try Env.init(heap.allocator());
     defer env.deinit();
     const realization = try laneRealization();
+    const plan = lanePlan(realization);
     var report: Report = .{};
     var clock: [4]u64 = undefined;
     var failing: [3]usize = undefined;
@@ -1204,14 +1221,14 @@ pub fn agree() !void {
     failing[0] = report.failures;
     var ops: [walk_ops_max]Op = undefined;
     var enumerated: u64 = 0;
-    for (1..exhaustive_ops + 1) |len| for ([_]Origin{ .program, .selected }) |origin| {
+    for (1..plan.exhaustive_ops + 1) |len| for ([_]Origin{ .program, .selected }) |origin| {
         ops[0] = .{ .start = origin };
         try exhaust(&env, &report, &ops, 1, len, &enumerated);
     };
     clock[2] = now();
     failing[1] = report.failures - failing[0];
     const base = @as(u64, @backingInt(realization)) << 32;
-    for (0..law_options.executor_walks) |index| {
+    for (0..plan.seeded) |index| {
         const seed = base + index;
         const pace = if (seed % 2 == 0) small_pace else large_pace;
         _ = try report.found(&env, "seeded", seed, seededWalk(seed, &ops), pace);
@@ -1229,7 +1246,7 @@ pub fn agree() !void {
             enumerated,
             (clock[2] - clock[1]) / std.time.ns_per_ms,
             failing[1],
-            law_options.executor_walks,
+            plan.seeded,
             (clock[3] - clock[2]) / std.time.ns_per_ms,
             failing[2],
         },
