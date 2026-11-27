@@ -9909,12 +9909,16 @@ fn settledCancelTranscript(
     try std.testing.expectEqual(id, fixture.service.active.?.task);
     var statistics: kosmos.Statistics = .{};
     try fixture.service.active.?.driver.setStatistics(&statistics);
-    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    const replied = try fixture.service.pump(fixture.frame);
+    _ = try expectDrivingFormsAgree(&fixture.service);
+    try std.testing.expectEqual(.progressed, replied);
     try expectQuantumZeroReply(&fixture, id, pending);
     try std.testing.expectEqual(selected, try fixture.service.active.?.driver.realization());
     try fixture.service.active.?.driver.setStatistics(null);
     try std.testing.expectEqual(0, statistics.transitions);
-    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    const cancelling = try fixture.service.pump(fixture.frame);
+    _ = try expectDrivingFormsAgree(&fixture.service);
+    try std.testing.expectEqual(.progressed, cancelling);
     var cancelled = try fixture.service.task(fixture.frame, id);
     defer cancelled.deinit();
     try std.testing.expectEqual(3, cancelled.value.execution_revision);
