@@ -173,7 +173,13 @@ or `null` when the launch has no state directory. The selection is not durable
 task identity: relaunching the same executable with another realization keeps
 saved tasks compatible. Programs that run any other interpreter artifact, including a
 rewritten one, always use the semantic core. Only test builds accept `lockstep`,
-through `-Dtest-realization` or an explicit test profile.
+through `-Dtest-realization` or an explicit test launch. The selection belongs to
+the launch, not the profile: `evaluator.Roots.launch` takes it, resolves the
+build's default, and returns the roots the task service drives with a witness
+that the launcher keeps to report the realization and fallbacks. Every root turn,
+including admission's first publication, goes through a root handle that chooses
+publication or two-phase driving from its live realization; the task service
+never sees which.
 
 A root whose resident runs on a realization other than the core advances by
 publication: each owner turn applies the accepted control and publishes one cut

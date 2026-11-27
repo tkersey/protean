@@ -98,27 +98,55 @@ no law. The tests and the realizations they drive:
   eight-turn burst (`controller microprogress`, `controller outer capsule`,
   `resident computation yields`).
 
+Only the evaluator module chooses how a root turn reaches Kosmos. A launch
+passes its selection, or none for the build's default, to `Roots.launch` and
+receives the roots the task service drives and a witness the launch keeps. The
+service holds only the roots. Scheduling, admission, lifecycle and recovery
+start, restore and reuse `Root` handles and give each turn's
+`root_turns.request`, or for admission's first publication `root_turns.admission`
+(no control, quantum 0), to `Root.begin`; `Root.step` then hands it to Kosmos as
+one publication when the root's live realization is not the core, and on the
+core as an advance it pumps to the cut and publishes. The realization defaults
+are options of the evaluator module, not of the native module; the profile has
+no realization; `Roots`, `Root` and `Active` expose none; and the driver's and
+program's realization accessors are private to the evaluator. Host status, the
+tests and PAREDROS read the realization, the fallback count and the observer
+through the witness their launch returned. `check-realization-blind`, which
+`check-native-laws` depends on, compiles ten controls that read the realization
+the way scheduling code could and requires each to fail with its stated error:
+through the service's roots, the active root, a program field, the profile, a
+witness field, `native.tasks`, `native_options`, a driver, the product default
+in a test build and the evaluator's test selection. A native-module file that
+imports `driver.zig` by path does not build, because that file already belongs
+to the evaluator module. Scheduling can still observe that a turn remains
+pending after a step, which happens only in two-phase driving of a turn longer
+than one pump, and it could launch a second evaluator and run it; neither reads
+the service's realization.
+
 Every transcript those tests collect also checks each root turn against an
 oracle that takes nothing from the code that chooses the driving form. In test
-builds the Kosmos driver reports what it hands a watched root resident: the
-control and quantum of `beginAdvance`, and the control, quantum, checkpoint and
-outcome of each publication. `resident()` watches every driver it returns for a
-root turn. When a turn starts (a `beginAdvance`, or a publication that is not the
-`none`, quantum 0 close of a started two-phase turn), the test observer reads the
-task's committed record, its current occurrence and any settled reply from the
-store, and derives the turn's input from them alone: the input checkpoint, the
-control (the settled reply; the cancellation reason when a cancellation is
-pending and the occurrence is ready, awaiting or unsent, or there is none;
-`resume_yield` after a yield; otherwise `none`) and whether a cancellation is
-pending. For every turn the law requires that Kosmos was handed exactly the
-control and quantum `root_turns.request` gives for that input, and that core
-two-phase driving (`beginAdvance`, base-step pumps to the cut, then
-publication) and one direct publication, each replayed in isolation from the
-derived input, reach the live checkpoint and outcome (`DrivingFormsDiverged`).
-A turn handed while a store transaction is open, one whose records call for no
-turn, a two-phase close without an observed start, and a committed step of a
-task's execution revision without a recorded turn fail the law
-(`UnderivedRootTurn`).
+builds the evaluator reports to the launch's observer what it hands every root it
+starts or restores: the arguments a root starts from, the control and quantum of
+`beginAdvance`, and the control, quantum, checkpoint and outcome of each
+publication, with whether it closes an advance. When a turn starts (an advance,
+or a publication that closes none), the test observer derives its input. A
+root's first turn after it started from arguments is its admission: the rule
+gives no control and quantum 0, and the input is those arguments. Otherwise the
+observer reads the task's committed record, its current occurrence and any
+settled reply from the store, and derives the turn's input from them alone: the
+input checkpoint, the control (the settled reply; the cancellation reason when a
+cancellation is pending and the occurrence is ready, awaiting or unsent, or there
+is none; `resume_yield` after a yield; otherwise `none`) and whether a
+cancellation is pending. For every turn the law requires that Kosmos was handed
+exactly the control and quantum the admission rule or `root_turns.request`
+gives for that input, and that core two-phase driving (`beginAdvance`, base-step
+pumps to the cut, then publication) and one direct publication, each replayed in
+isolation from the derived input, reach the live checkpoint and outcome
+(`DrivingFormsDiverged`). A turn handed while a store transaction is open, one
+whose records call for no turn, a two-phase close without an observed start, a
+committed step of a task's execution revision without a recorded turn, and a
+task whose first stored cut is not the one its observed admission published fail
+the law (`UnderivedRootTurn`).
 
 So a control or quantum applied in one form fails the law wherever the code
 applies it, before or after the branch or inside a helper, as long as a test
@@ -133,21 +161,37 @@ underived; the tests that reopen or move a pending outer operation carry the
 observer to the new owner. The settled-cancellation scenario checks the law as
 each turn publishes, before its own expectations about that turn.
 
-Re-injected on a scratch copy, these each fail the law with
-`DrivingFormsDiverged` and no other error: on the publication form, a rewritten
-cancellation reason or a dropped pending cancellation chosen before the branch,
-quantum 256 handed after it, and a cancellation reason halved inside a helper the
-publication path calls; in two-phase driving, a quantum of at most 128 or a
-rewritten control. With `-Dtest-realization=direct` or `lockstep` every
-publication-form change fails `generated root workloads` and `root publications
-agree`; with the core selected, the two-phase changes fail two to four law tests
-and the publication-form changes fail `root publications agree`. A pending
-cancellation dropped for only the tasks whose identifier starts with an even byte
-fails on direct and lockstep, and on the core only when the scenario's one
-cancelled task on direct or lockstep has such an identifier. The round 4 observer
-let the rewritten reason, the dropped cancellation and the half-dropped
-cancellation through: they failed as an unexpected step result or
-`QuantumInsensitiveWorkload`, or not at all.
+Re-injected on scratch copies, the changes the earlier rounds placed in
+scheduling and admission no longer compile there, and each with the error of the
+route it reads: the round five changes, admission handing quantum 1 off the core,
+and a cancellation reason committed off the core before the turn and then handed
+all stop at `no field or member function named 'realization' in 'driver.Root'`,
+and the same condition read through the roots, a program field, the active root's
+home, the profile, `task_types`, `native_options`, the evaluator's selection or a
+path import of `driver.zig` stops at the matching error that
+`check-realization-blind` pins. The executor has no store, so it cannot commit
+the cancellation; importing `store.zig` there fails as a file in two modules. On
+the previous head the admission quantum and the committed cancellation failed only
+the transcript comparison of `root publications agree` (`TestExpectedEqual`),
+not a root turn law. Inside the executor, where the form is chosen, each of these
+fails the law with `DrivingFormsDiverged` and no other error, in the given number
+of law tests on direct, core and lockstep: admission handing quantum 1 (4, 3, 4),
+a rewritten cancellation reason (2, 1, 2), a pending cancellation's quantum 0
+reply handed at 256 (2, 1, 2), quantum 256 for every publication (4, 3, 4) and a
+reason halved inside a helper (2, 1, 2), all on the publication form; and in
+two-phase driving a quantum of at most 128 (3, 4, 3) or a rewritten
+control (1, 2, 1). On direct and lockstep the publication-form changes
+fail `generated root workloads` and, except the partial drop below, `root
+publications agree`; on the core they fail `root publications agree`, which also
+drives direct and lockstep. A quantum 0 reply handed at 256 only for roots
+whose input checkpoint digest starts with an even byte fails only `generated root
+workloads`, on direct and lockstep, and only because some of its five quantum-0
+turns have such an input: a workload whose k such turns all have odd inputs would
+let it through, with probability about 2^-k; `root publications agree` has one
+such turn and misses it when that input is odd. Before the root kept the request
+it handed, a two-phase quantum changed inside the executor failed five tests as
+`InvalidArchive`, since the scheduler persisted the outer operation with its own
+quantum; the suspension now persists the handed request.
 
 `generated root workloads` drives, on the realization `-Dtest-realization`
 selects, two seeded sets of six tasks; each spins 0 to 320 iterations, asks for
@@ -155,8 +199,9 @@ one reply, and spins 0 to 320 more, and about half are cancelled while their
 reply is settled but unconsumed. After the law it replays every turn once more
 at another quantum (128 for a turn at 256, 256 for a turn at 0) and fails with
 `QuantumInsensitiveWorkload` unless some turn at each quantum changes its cut.
-On each of core, direct and lockstep it publishes 87 turns: 65 of the 82 at
-quantum 256 change their cut at 128, and all 5 at quantum 0 change theirs at
+On each of core, direct and lockstep it publishes 87 turns after its 12
+admissions, which the law replays but the quantum count leaves out: 65 of the 82
+at quantum 256 change their cut at 128, and all 5 at quantum 0 change theirs at
 256. The `laws` group runs it on the core; the direct and lockstep owner
 groups run it on theirs.
 
@@ -197,9 +242,9 @@ were measured with `zig build qualify` on a 12-core Apple silicon Mac shared wit
 other builds. Cold means the lane compiled a new candidate's binaries; warm
 means they were cached. The `realization-direct` and `realization-lockstep` cold
 figures come from the full run that qualified the current candidate, at one-minute
-load averages of 4 to 8; the same lanes took 411 and 414 seconds on the previous
-candidate and 434 and 417 seconds on the one before it, so they vary by about 20
-seconds between candidates. That run's `native` lane took 314 seconds, but a
+load averages of 4 to 8; the same lanes took 434 and 417 seconds on the previous
+candidate, `ccf17f7`, and 411 and 414 seconds on the one before it, `4c859f4`, so
+they vary by about 20 seconds between candidates. That run's `native` lane took 314 seconds, but a
 separate `check-native-laws` run had already compiled its law tests, so the
 `native` cold figure is still the one from a full run of an earlier candidate
 that differed from its measured head only by one unused constant, at load
