@@ -144,7 +144,8 @@ fn schedulerCase(
         "held work release",
         service.notSent(frame, held),
     );
-    try measureScheduler(a, io, &service, &namespace, held, count);
+    const realization = launched.witness.realization();
+    try measureScheduler(a, io, &service, &namespace, held, count, realization);
 }
 
 fn measureScheduler(
@@ -154,6 +155,7 @@ fn measureScheduler(
     namespace: *native.Namespace,
     held: anytype,
     count: usize,
+    realization: @import("protean_launch").Realization,
 ) !void {
     const ids = try a.alloc([16]u8, count);
     defer a.free(ids);
@@ -175,7 +177,7 @@ fn measureScheduler(
     }
     std.debug.print("scheduler_admission tasks={d} realization={s} pumps={d} pump_ns_max={d}\n", .{
         count,
-        @tagName(launched.witness.realization()),
+        @tagName(realization),
         pumps,
         pump_ns_max,
     });

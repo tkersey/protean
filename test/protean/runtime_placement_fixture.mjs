@@ -30,7 +30,7 @@ export async function runtimePlacementFixture(app, configuration, trust, sourceS
   const flags = site => ['--state-dir', site.state, '--placement-config', site.config, '--config', configuration, '--authorize-inference', '--test-provider', '--trust-root', trust];
   // Compatibility names the semantic service, independently of the profile's
   // resources. Obtain it from the actual binary without any model request.
-  const probe = new ProteanClient(app.command, ['--offline', '--state-dir', join(directory, 'probe'), '--placement-config', sites[0].config], {cwd: app.data, env: {PATH: '/nonexistent'}});
+  const probe = new ProteanClient(app.command, ['--offline', '--state-dir', join(directory, 'probe'), '--placement-config', sites[0].config], {cwd: app.data, env: {PATH: '/nonexistent', HOME: app.data}});
   let compatibility, probeTask;
   try {
     await probe.initialize();
@@ -41,10 +41,10 @@ export async function runtimePlacementFixture(app, configuration, trust, sourceS
     probeTask = task.task_id;
   } finally { assert.deepEqual(await probe.close(), {code: 0, signal: null}); }
   const probeArchive = join(directory, 'probe.par');
-  await promisify(execFile)(app.command, ['export-checkpoint', '--offline', '--state-dir', join(directory, 'probe'), '--task-id', probeTask, '--output', probeArchive], {cwd: app.data, env: {PATH: '/nonexistent'}});
+  await promisify(execFile)(app.command, ['export-checkpoint', '--offline', '--state-dir', join(directory, 'probe'), '--task-id', probeTask, '--output', probeArchive], {cwd: app.data, env: {PATH: '/nonexistent', HOME: app.data}});
   const controlSchema = readArchive(await readFile(probeArchive)).schemas.get('placement_control');
   for (const site of sites) {
-    const client = new ProteanClient(app.command, flags(site), {cwd: app.data, env: {PATH: '/nonexistent'}});
+    const client = new ProteanClient(app.command, flags(site), {cwd: app.data, env: {PATH: '/nonexistent', HOME: app.data}});
     client.child.stderr.on('data', bytes => process.stderr.write(bytes));
     try {
       await client.initialize();
