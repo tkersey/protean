@@ -3,18 +3,18 @@ import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {availableParallelism, totalmem} from 'node:os';
-import {basename, dirname, join, resolve} from 'node:path';
+import {basename, dirname, isAbsolute, join, resolve} from 'node:path';
 import {runQualificationCommand} from './qualification_process.mjs';
 import {acquireWorkspace, gitEnvironment} from './qualification_workspace.mjs';
 
 const started = performance.now();
 const budget = 600_000;
-const [cacheArg, globalArg, network, ...options] = process.argv.slice(2);
+const [cacheArg, globalArg, systemPackages, ...options] = process.argv.slice(2);
 const zig = process.env.PROTEAN_ZIG_EXE;
 const mac = process.platform === 'darwin' && process.arch === 'arm64';
 const linux = process.platform === 'linux' && process.arch === 'x64';
 assert(mac || linux, 'qualification requires an arm64 macOS or x86-64 Linux host');
-assert(zig && cacheArg && globalArg && ['online', 'offline'].includes(network), 'invoke zig build qualify');
+assert(zig && cacheArg && globalArg && (systemPackages === '' || isAbsolute(systemPackages)), 'invoke zig build qualify');
 const localCache = resolve(cacheArg), globalCache = resolve(globalArg);
 const env = gitEnvironment({...process.env, ZIG_GLOBAL_CACHE_DIR: globalCache});
 delete env.ZIG_PROGRESS;
@@ -125,7 +125,7 @@ function packQualifiedProduct(work, prefix, archive) {
 function inventory(work, prefix) {
   const directPrefix = join(prefix, 'direct');
   const direct = ['-Dtarget=x86_64-linux-musl', '-Dnative-direct=true'];
-  const offline = network === 'offline' ? ['--system', join(work, 'zig-pkg')] : [];
+  const offline = systemPackages ? ['--system', systemPackages] : [];
   const jobs = Math.max(1, Math.min(availableParallelism(), Math.floor(totalmem() / 3 / 2 ** 30)));
   const buildIn = (dest, ...targets) => [zig, 'build', ...targets, '-Doptimize=safe', '-j' + jobs, '--prefix',
     dest, '--cache-dir', localCache, '--summary', 'all', ...offline];
@@ -139,8 +139,8 @@ function inventory(work, prefix) {
     ...(selection?.includes('tigerstyle-integration') ? [] : ['--if-changed', localCache])]);
   add('setup', [zig, 'run', 'tools/native/dependencies.zig', '--cache-dir', localCache, '--', 'setup',
     'conformance/protean/dependencies.lock.json', 'conformance/protean/native-dependencies.lock.json',
-    inputs, zig, ...(network === 'offline' ? ['--offline'] : [])]);
-  add('authoring-https', build('check-protean', 'check-native-hash', 'check-native-https'), ['setup']);
+    inputs, zig, ...(systemPackages ? ['--offline'] : [])]);
+  add('authoring-https', build('check-protean', 'check-native-https'), ['setup']);
   add('product', build('protean'), ['setup']);
   add('laws', build('check-native-laws'), ['setup']);
   if (mac) add('native-build-and-tests', build('protean', 'check-protean', 'check-native-https', 'check-native-laws'),

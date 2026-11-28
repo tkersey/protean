@@ -336,6 +336,9 @@ pub const Store = struct {
         binding: @import("registry.zig").ProjectionBinding,
         operation: anytype,
     ) anyerror!Result {
+        const Refusals = @import("kosmos_refusal.zig").Scope;
+        const caller = Refusals.exchange(null);
+        defer _ = Refusals.exchange(caller);
         if (!self.transaction and self.sealed_generation == self.head.generation and
             (self.retention_epoch != self.integrity_epoch or self.retention_image == null or
                 !std.meta.eql(self.retention_image.?, binding.application)))

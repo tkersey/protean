@@ -20,9 +20,6 @@ pub const Suspension = launch.Suspension;
 pub const Publisher = launch.Publisher;
 pub const Status = launch.Status;
 pub const referenceOf = launch.referenceOf;
-pub const Custody = launch.Custody;
-pub const retireResident = launch.retireResident;
-pub const discardResident = launch.discardResident;
 
 pub const Outward = struct {
     name: []const u8,

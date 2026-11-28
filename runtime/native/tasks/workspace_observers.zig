@@ -413,7 +413,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(operation_id);
             _ = workspaceObserve(self, a, operation_id, work.task, selection) catch |err| {
                 const diagnostic: @FieldType(workspace.Observer.Incomplete, "diagnostic") =
-                    switch (err) {
+                    switch (@import("../kosmos_refusal.zig").Scope.code(err)) {
                         error.InvalidDisclosure => .invalid_disclosure,
                         error.OuterCutUnavailable => .outer_cut_unavailable,
                         else => return err,
@@ -618,7 +618,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .nodes = observer.selection.source.nodes,
                 .disclosure = observer.selection.source.disclosure,
                 .runtime_code = incomplete.runtime_code,
-            }) catch |err| switch (err) {
+            }) catch |err| switch (@import("../kosmos_refusal.zig").Scope.code(err)) {
                 error.InvalidDisclosure => return,
                 else => return err,
             };

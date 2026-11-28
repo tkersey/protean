@@ -265,7 +265,7 @@ fn guardReplyCandidate(
         arena.allocator(),
         bytes,
         native.evaluator.referenceOf(bytes).digest,
-    )).lowering;
+    )).source.lowering;
     const proposal = try native.source_records.encodeRecord(
         native.program_construction.CandidateDocument,
         a,
@@ -407,10 +407,7 @@ fn assertWrongReplyState(
         std.debug.panic("reference preparation release failed: {s}", .{@errorName(err)});
     };
     const reference = try host.restore(prepared, service.allocator, checkpoint);
-    defer {
-        const retained = support.expectCleanupValue(host.takeCheckpoint(reference, a));
-        a.free(retained);
-    }
+    defer support.expectCleanup(host.discardResident(reference));
     const publication = try host.publish(
         reference,
         .{ .encoded = a },
@@ -3155,6 +3152,7 @@ fn runtimeSelectionStartTrace(capture: anytype) !void {
         try std.testing.expect(traced.value.runtime_trace.?.output.trace.control != null);
         try std.testing.expect(traced.value.runtime_trace.?.output.trace.storage.?.node_slots > 0);
         try std.testing.expectEqualDeep(before.value.checkpoint, traced.value.checkpoint);
+        try expectTerminalTraceAdmission(service, request_arena.allocator(), traced.value);
     }
     try runtimeSelectionFalseTrace(.{ .fixture = &fixture, .traced_id = &traced_id.* });
 
@@ -4095,6 +4093,55 @@ fn runtimeSelectionRetentionQueryWorkspaceWork(capture: anytype) !void {
             current.value.control_revision,
             .advance,
         );
+    }
+}
+
+fn expectTerminalTraceAdmission(
+    service: anytype,
+    a: std.mem.Allocator,
+    work: native.workspace.Work,
+) !void {
+    var program = try service.workspaceProgram(a, work.task, work.program);
+    defer program.deinit();
+    const store = &service.namespace.store;
+    const image = try store.object(a, program.value.description.image, null);
+    const code = try store.object(a, work.runtime.?, null);
+    const host = service.roots.host();
+    const owner = service.allocator;
+    const runtime = try host.admitRuntime(owner, code, work.runtime.?.digest);
+    defer support.expectCleanup(host.releaseRuntime(runtime));
+    const prepared = try host.prepareWithRuntime(owner, image, runtime);
+    defer support.expectCleanup(host.releasePrepared(prepared));
+    const candidate = try host.restore(prepared, owner, try store.object(a, work.checkpoint, null));
+    defer support.expectCleanup(host.discardResident(candidate));
+    const cut = try host.publish(candidate, .{ .encoded = a }, .{
+        .cancel = .{ .text = "stop" },
+    }, .{ .quantum = 256 });
+    const receipt = try host.publishCapsule(candidate, a, .outer_execution, .{
+        .execution = work.id,
+        .custody = native.testing.digest(&work.task),
+        .publication = null,
+    });
+    var record = (try kosmos.Capsule.read(a, receipt.capsule)).record;
+    try std.testing.expectEqual(.cancelled, record.last_cut.?.status);
+    var claimed = cut.trace.?;
+    var snapshot = work;
+    const checkpoint = try host.checkpoint(candidate, a);
+    snapshot.checkpoint = .{ .digest = native.testing.digest(checkpoint), .bytes = checkpoint.len };
+    const Snapshots = native.testing.workspace_snapshots.Operations(OwnerTypes, @TypeOf(service.*));
+    try Snapshots.validateCapsuleCheckpoint(host, a, snapshot, candidate, runtime, record, claimed);
+    claimed.trace.storage.?.node_slots += 1;
+    record.last_cut.?.trace = claimed.trace;
+    for ([_]kosmos.Instrumentation.Output{ cut.trace.?, claimed }) |reported| {
+        try std.testing.expectError(error.InvalidArchive, Snapshots.validateCapsuleCheckpoint(
+            host,
+            a,
+            snapshot,
+            candidate,
+            runtime,
+            record,
+            reported,
+        ));
     }
 }
 

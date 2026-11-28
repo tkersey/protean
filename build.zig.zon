@@ -2,6 +2,11 @@
     .name = .protean,
     .version = "9.2.0",
     .dependencies = .{
+        .kosmos = .{
+            .lazy = true,
+            .url = "git+https://github.com/tkersey/kosmos#bc78cc85871171db5cfe930f6c948fe93899239d",
+            .hash = "kosmos-9.3.0-vcJNBzaUMgD7swj-xbEMmmIlm4Dp1zIBTlk6siX0-F9T",
+        },
         .horos = .{
             .lazy = true,
             .url = "git+https://github.com/tkersey/horos#c4a5650bfd4cc829c6c6127ad3c8f541ddb21d86",

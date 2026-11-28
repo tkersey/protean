@@ -669,18 +669,23 @@ fn setup(c: Context, args: []const []const u8) !void {
     const lock = try lockAt(c, args[0]);
     try equal(std.mem.trim(u8, try command(c, &.{ args[3], "version" }, 1024), "\r\n "), "0.17.1");
     try Dir.cwd().createDirPath(c.io, args[2]);
-    const horos = try sourceAt(c, args[2], "horos", try field(lock, "boundary"), offline);
+    try seedPackage(c, args, "horos", try field(lock, "boundary"), offline);
     if (!authoring_only) {
-        _ = try sourceAt(c, args[2], "kosmos", try field(lock, "world"), offline);
+        try seedPackage(c, args, "kosmos", try field(lock, "world"), offline);
         try sqliteAt(c, args[2], args[1], offline);
     }
-    // Seed Zig's normal package cache from an already authenticated source.
-    // The public downstream module graph can then use its ordinary pinned package.
-    const package_hash = try command(c, &.{ args[3], "fetch", horos }, 65536);
-    try equal(
-        std.mem.trim(u8, package_hash, "\r\n "),
-        try text(try field(try field(lock, "boundary"), "package"), "zigHash"),
-    );
+}
+
+fn seedPackage(
+    c: Context,
+    args: []const []const u8,
+    name: []const u8,
+    item: Value,
+    offline: bool,
+) !void {
+    const root = try sourceAt(c, args[2], name, item, offline);
+    const package = try command(c, &.{ args[3], "fetch", root }, 65536);
+    try equal(std.mem.trim(u8, package, "\r\n "), try text(try field(item, "package"), "zigHash"));
 }
 
 fn checkCEnvironment(environ: *const std.process.Environ.Map) !void {
@@ -755,7 +760,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, operation, "verify-native")) {
         if (args.items.len != 4) return error.ExpectedVerificationArguments;
         const lock = try lockAt(c, args.items[0]);
-        try verifySource(c, args.items[1], try field(lock, "world"), false);
+        try verifySource(c, args.items[1], try field(lock, "world"), true);
         _ = try verifySqlite(c, args.items[2], args.items[3]);
         return;
     }

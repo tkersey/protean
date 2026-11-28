@@ -66,6 +66,8 @@ pub const Product = struct {
 pub fn addNativeSystem(b: *std.Build, dependency: *std.Build.Dependency, options: Options) Product {
     const product = addWithModules(b, .{
         .root = dependency.path("."),
+        .horos_license = dependency.namedLazyPath("horos-license"),
+        .kosmos_license = dependency.namedLazyPath("kosmos-license"),
         .protean = dependency.module("protean_host_authoring"),
         .horos = dependency.module("horos_host_authoring"),
         .data = dependency.module("horos_data_host"),
@@ -88,6 +90,8 @@ pub fn addNativeSystem(b: *std.Build, dependency: *std.Build.Dependency, options
 // select the identical builder. Module identities come from one admitted graph.
 pub const Modules = struct {
     root: std.Build.LazyPath,
+    horos_license: std.Build.LazyPath,
+    kosmos_license: std.Build.LazyPath,
     protean: *std.Build.Module,
     horos: *std.Build.Module,
     data: *std.Build.Module,
@@ -187,15 +191,8 @@ pub fn createManifest(
     manifest.addFileArg2(inputs.addCopyFile(locks.path(b, "dependencies.lock.json"), "lock"), .{});
     const protean_license = inputs.addCopyFile(modules.root.path(b, "LICENSE"), "protean-license");
     manifest.addFileArg2(protean_license, .{});
-    const kosmos = modules.native.import_table.get(
-        "kosmos",
-    ) orelse @panic(
-        "missing admitted Kosmos module",
-    );
-    const kosmos_root = kosmos.root_source_file.?.dirname().dirname();
-    const horos_root = modules.native_data.root_source_file.?.dirname().dirname().dirname();
-    manifest.addFileArg2(inputs.addCopyFile(kosmos_root.path(b, "LICENSE"), "kosmos-license"), .{});
-    manifest.addFileArg2(inputs.addCopyFile(horos_root.path(b, "LICENSE"), "horos-license"), .{});
+    manifest.addFileArg2(inputs.addCopyFile(modules.kosmos_license, "kosmos-license"), .{});
+    manifest.addFileArg2(inputs.addCopyFile(modules.horos_license, "horos-license"), .{});
     manifest.addDirectoryArg2(modules.sqlite_source, .{ .make_absolute = true });
     manifest.addArg("system");
     manifest.addArg(std.json.Stringify.valueAlloc(b.allocator, sqliteFlags(optimize), .{}) catch

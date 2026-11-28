@@ -599,6 +599,10 @@ fn restoreExecution(
     const checkpoint = try host.takeCheckpoint(resident.*, allocator);
     defer allocator.free(checkpoint);
     resident.* = try host.restore(prepared, allocator, checkpoint);
+    try std.testing.expectEqualStrings(
+        @tagName(@import("fixture_lane").realization),
+        @tagName(try kosmos.Diagnostics.realization(host, resident.*)),
+    );
     const observed = try publishExecution(
         kosmos,
         host,
@@ -714,7 +718,7 @@ pub fn nativeExecution(comptime kosmos: type) !void {
         defer host.destroy() catch |err| {
             std.debug.panic("recursive host destruction failed: {s}", .{@errorName(err)});
         };
-        const prepared = try host.prepare(allocator, image, kosmos.default_realization);
+        const prepared = try @import("invocation.zig").prepare(host, allocator, image);
         const uninterrupted = try runExecution(kosmos, allocator, host, prepared, repeated, false);
         try std.testing.expectEqual(@as(u64, if (repeated) 59 else 33), uninterrupted);
         try std.testing.expectEqual(

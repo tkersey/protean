@@ -65,7 +65,7 @@ fn exportCapsule(a: std.mem.Allocator, output: *std.Io.Writer) !void {
     const host = try kosmos.Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 1 });
     defer host.destroy() catch |err|
         std.debug.panic("export host destroy: {s}", .{@errorName(err)});
-    const prepared = try host.prepare(a, image, kosmos.default_realization);
+    const prepared = try kosmos_invocation.prepare(host, a, image);
     const original = try host.start(prepared, a, &.{});
     const runtime_bytes = try host.encodeRuntime(try host.retainRuntime(prepared), a);
     var runtime = try mobility.Runtime.init(a, runtime_bytes);

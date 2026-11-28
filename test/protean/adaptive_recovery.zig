@@ -315,6 +315,7 @@ fn checkForbiddenCatalog(a: std.mem.Allocator, catalog: wire.Catalog) !void {
 }
 
 fn checkExecutionFailures(
+    runner: *engine.Runner,
     a: std.mem.Allocator,
     encoded_catalog: []const u8,
     product: wire.Program,
@@ -331,6 +332,7 @@ fn checkExecutionFailures(
     try std.testing.expectError(
         error.InvalidDerivation,
         engine.execute(
+            runner,
             a,
             a,
             null,
@@ -344,6 +346,7 @@ fn checkExecutionFailures(
     try std.testing.expectError(
         error.IncompatibleInterface,
         engine.run(
+            runner,
             a,
             a,
             null,
@@ -355,6 +358,7 @@ fn checkExecutionFailures(
     try std.testing.expectError(
         error.OutOfMemory,
         engine.run(
+            runner,
             a,
             std.testing.failing_allocator,
             null,
@@ -366,11 +370,12 @@ fn checkExecutionFailures(
     var cancelled: std.atomic.Value(bool) = .init(true);
     try std.testing.expectError(
         error.Canceled,
-        engine.run(a, a, &cancelled, tool, schema, admitted_input.value.bytes),
+        engine.run(runner, a, a, &cancelled, tool, schema, admitted_input.value.bytes),
     );
 }
 
 fn checkReverseCatalog(
+    runner: *engine.Runner,
     a: std.mem.Allocator,
     scratch: std.mem.Allocator,
     catalog: wire.Catalog,
@@ -393,6 +398,7 @@ fn checkReverseCatalog(
         t.tool_types.Table,
         a,
         try engine.run(
+            runner,
             a,
             a,
             null,
@@ -409,44 +415,122 @@ fn checkReverseCatalog(
     try std.testing.expectEqual(1, grouped.value.rows.items[1].value);
 }
 
+const ReusedTool = struct {
+    catalog: []const u8,
+    program: wire.Program,
+    input: wire.Input,
+
+    fn invoke(ctx: native.Context, fail_output: bool) !u64 {
+        const self: *const ReusedTool = @ptrCast(@alignCast(ctx.environment.?));
+        const bytes = try engine.execute(
+            ctx.tools orelse return error.MissingWorkerTools,
+            if (fail_output) std.testing.failing_allocator else ctx.allocator,
+            ctx.allocator,
+            ctx.cancellation,
+            catalog_task,
+            ctx.profile,
+            self.catalog,
+            self.program,
+            self.input,
+        );
+        var result = try protean.contracts.decodeOwned(t.tool_types.Table, ctx.allocator, bytes);
+        defer result.deinit();
+        try std.testing.expectEqual(1, result.value.rows.items.len);
+        try std.testing.expectEqual(1, result.value.rows.items[0].status);
+        return result.value.rows.items[0].id;
+    }
+};
+
 fn checkCatalogReuse(
     a: std.mem.Allocator,
     encoded_catalog: []const u8,
     product: wire.Program,
     schema: []const u8,
 ) !void {
-    const task = catalog_task;
-    const next: t.tool_types.Table = .{
+    const value = try protean.contracts.encodeOwned(t.tool_types.Table, a, .{
         .rows = .{ .items = &.{auditRow(80, 20, 201, 9)} },
         .relation = catalog_input.relation,
         .selected = .{ .items = &.{20} },
+    });
+    var tool: ReusedTool = .{
+        .catalog = encoded_catalog,
+        .program = product,
+        .input = .{ .schema = .{ .bytes = schema }, .value = .{ .bytes = value } },
     };
-    var reused = try protean.contracts.decodeOwned(
-        t.tool_types.Table,
-        a,
-        try engine.execute(
-            a,
-            a,
-            null,
-            task,
-            "frozen-policy",
-            encoded_catalog,
-            product,
-            .{
-                .schema = .{ .bytes = schema },
-                .value = .{
-                    .bytes = try protean.contracts.encodeOwned(t.tool_types.Table, a, next),
-                },
-            },
-        ),
+    const declaration = native.leaf(
+        bool,
+        u64,
+        .{ .identity = "test.tool.run", .resource_role = "catalog" },
+        ReusedTool.invoke,
     );
-    defer reused.deinit();
-    try std.testing.expectEqual(1, reused.value.rows.items.len);
-    try std.testing.expectEqual(80, reused.value.rows.items[0].id);
-    try std.testing.expectEqual(1, reused.value.rows.items[0].status);
+    var registry = try native.Registry.init(a, &.{declaration});
+    defer registry.deinit();
+    var memory: AllocationBudget = .{
+        .parent = std.testing.allocator,
+        .limit = std.math.maxInt(usize),
+    };
+    {
+        const worker = try native.testing.Worker.init(memory.allocator(), std.testing.io);
+        defer expectCleanup("tool worker deinit", worker.deinit(memory.allocator()));
+        try std.testing.expect(worker.tools.host == null);
+        var held: ?*kosmos.Host = null;
+        for ([_]bool{ false, true, false }, 1..) |fail_output, serial| {
+            try checkToolOccurrence(a, worker, registry.entries[0], &tool, fail_output, serial);
+            const host = worker.tools.host orelse return error.MissingWorkerHost;
+            if (held) |previous| try std.testing.expect(previous == host);
+            held = host;
+            const census = try kosmos.Diagnostics.census(host);
+            try std.testing.expectEqual(0, census.resident);
+            try std.testing.expectEqual(0, census.prepared);
+        }
+    }
+    try std.testing.expectEqual(0, memory.live);
+}
+
+fn checkToolOccurrence(
+    a: std.mem.Allocator,
+    worker: *native.testing.Worker,
+    entry: native.registry.Entry,
+    tool: *ReusedTool,
+    fail_output: bool,
+    serial: usize,
+) !void {
+    const request = try protocol.request(.{
+        .program_identity = @splat(1),
+        .pending_state_digest = @splat(@intCast(serial)),
+        .effect = 0,
+        .semantic_identity = entry.declaration.identity,
+        .payload_schema = entry.payload_schema,
+        .resume_schema = entry.resume_schema,
+        .payload = try protean.contracts.encodeOwned(bool, a, fail_output),
+    });
+    try worker.start(.{
+        .owner_epoch = @splat(3),
+        .task = catalog_task,
+        .occurrence = request.request_identity,
+        .attempt = @splat(@intCast(serial)),
+        .request = try protocol.encodeOwned(protocol.Request, a, request),
+        .profile = "frozen-policy",
+        .entry = entry,
+        .cleanup = false,
+    }, .{ .principal = "test", .tenant = "test", .grants = &.{} }, tool);
+    while (!worker.finished()) try worker.io.sleep(.fromMilliseconds(1), .awake);
+    try worker.join();
+    defer expectCleanup("tool worker release", worker.release());
+    if (fail_output) {
+        try std.testing.expectEqual(error.OutOfMemory, worker.failure.?);
+        try std.testing.expect(worker.result.? == .unknown);
+    } else {
+        try std.testing.expectEqualSlices(
+            u8,
+            try protean.contracts.encodeOwned(u64, a, 80),
+            worker.result.?.acquired,
+        );
+    }
 }
 
 fn checkCatalogExecution(
+    runner: *engine.Runner,
     a: std.mem.Allocator,
     encoded_catalog: []const u8,
     product: wire.Program,
@@ -458,6 +542,7 @@ fn checkCatalogExecution(
     try std.testing.expectError(
         error.UnauthorizedProgram,
         engine.execute(
+            runner,
             a,
             a,
             null,
@@ -471,6 +556,7 @@ fn checkCatalogExecution(
     try std.testing.expectError(
         error.UnauthorizedProgram,
         engine.execute(
+            runner,
             a,
             a,
             null,
@@ -482,6 +568,7 @@ fn checkCatalogExecution(
         ),
     );
     const first = try engine.execute(
+        runner,
         a,
         a,
         null,
@@ -502,7 +589,7 @@ fn checkCatalogExecution(
         .selected = catalog_input.selected,
     };
     const large_bytes = try protean.contracts.encodeOwned(t.tool_types.Table, a, large);
-    const unchanged = try engine.run(a, a, null, many_instances, schema, large_bytes);
+    const unchanged = try engine.run(runner, a, a, null, many_instances, schema, large_bytes);
     try std.testing.expectEqualSlices(u8, large_bytes, unchanged);
     for (result.value.rows.items, [_]u64{ 1, 2, 3, 4 }, 1..) |row, status, id| {
         try std.testing.expectEqual(id, row.id);
@@ -551,7 +638,11 @@ test "compiled catalog composes coverage and orphan grouping and reuses exact BP
             .bytes = try protean.contracts.encodeOwned(t.tool_types.Table, a, catalog_input),
         },
     };
+    var tools: engine.WorkerTools = .{ .allocator = std.testing.allocator };
+    defer expectCleanup("tool host deinit", tools.deinit());
+    const runner = tools.runner();
     try checkCatalogExecution(
+        runner,
         a,
         encoded_catalog,
         recovered.value,
@@ -560,10 +651,11 @@ test "compiled catalog composes coverage and orphan grouping and reuses exact BP
         schema,
     );
     try checkCatalogReuse(a, encoded_catalog, recovered.value, schema);
-    try checkReverseCatalog(a, scratch.allocator(), catalog.value, product.built, schema);
+    try checkReverseCatalog(runner, a, scratch.allocator(), catalog.value, product.built, schema);
     try checkCatalogRejections(a, scratch.allocator(), catalog.value);
     try checkForbiddenCatalog(a, catalog.value);
     try checkExecutionFailures(
+        runner,
         a,
         encoded_catalog,
         recovered.value,

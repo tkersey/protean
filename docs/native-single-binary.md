@@ -16,34 +16,29 @@ zig run tools/native/dependencies.zig -- setup \
   conformance/protean/native-dependencies.lock.json \
   .protean-native/inputs "$(command -v zig)"
 zig build protean -Doptimize=safe \
-  -Dhoros-source=.protean-native/inputs/horos \
-  -Dkosmos-source=.protean-native/inputs/kosmos \
   -Dsqlite-source=.protean-native/inputs/sqlite
 ```
 
-The stable source tuple is [Horos 8.1.0](https://github.com/tkersey/horos/releases/tag/v8.1.0),
-[Kosmos 9.4.0](https://github.com/tkersey/kosmos/releases/tag/v9.4.0), and SQLite 3.53.4.
+The build uses the Horos and Kosmos releases selected in the source lock, and SQLite 3.53.4.
 The [source lock](../conformance/protean/dependencies.lock.json) records the
-exact immutable commits, authenticated GitHub archives, and complete
+exact commits, authenticated archives, and complete
 source/package inventories under `agent-native-source-lock/v2`. Kosmos owns
 its separate optional JS/WASM release descriptor.
 
-The release tags identify the exact source commits authenticated by this lock.
-Setup downloads the pinned archives and authenticates their
-transport bytes and source contents. Extracted source overrides supplied through
-`-Dhoros-source` and `-Dkosmos-source` must match the complete locked inventory.
+Setup accepts the pinned archives and authenticates their
+transport bytes and source contents. Protean checks the selected Kosmos package
+against the lock and imports its Kosmos, Horos and Horos data modules.
 
 Setup performs bounded HTTPS acquisition, authenticates before invoking `tar`
 or `unzip`, rejects links/special source entries, verifies complete source
 inventories, checks SQLite's SHA-256/SHA3 identities and license, and seeds Zig's
-normal package cache from verified Horos source. Append `--offline` to use
+normal package cache from verified Horos and Kosmos sources. Append `--offline` to use
 cached transport bytes only. A mismatched existing input rejects; choose a new
 output directory rather than overwriting a previous pinned build's inputs.
 
-The default native inputs are `.protean-native/inputs/kosmos` and
-`.protean-native/inputs/sqlite`. Explicit `-Dkosmos-source`, `-Dsqlite-source`, and
-`-Dhoros-source` overrides receive the same admission checks. Pure authoring
-consumers can select `-Dnative=false`; they still authenticate Horos.
+The default SQLite input is `.protean-native/inputs/sqlite`. An explicit
+`-Dsqlite-source` receives the same admission checks. Pure authoring consumers
+can select `-Dnative=false` and supply an authenticated `-Dhoros-source`.
 
 For an x86-64 Linux musl product, a downstream dependency can set
 `.@"native-direct" = true` to select Zig’s direct x86-64 backend. The embedding
@@ -74,6 +69,11 @@ serialized owner that admits client operations. A second session is refused;
 the session must finish collecting its worker before `park` or `deinit`, and
 must be released before closing the service. Transport threads may queue inputs
 but must not call owner operations concurrently.
+
+Worker callbacks borrow `Context.tools` for serial use during the callback.
+The first tool run creates the worker's Kosmos Host. Each run releases its preparation
+and resident before returning, including on cancellation or failure. Later runs
+reuse the Host's admitted builtin core until the session releases the worker.
 
 The service's `dispatch_gate` defaults to unrestricted for existing hosts. A
 host with application control policy installs `held` or a `selected` callback
@@ -152,7 +152,6 @@ See `test/consumers/adaptive/build.zig` for a complete downstream recipe:
 protean_root="$PWD"
 cd test/consumers/adaptive
 zig build -Doptimize=safe \
-  -Dkosmos-source="$protean_root/.protean-native/inputs/kosmos" \
   -Dsqlite-source="$protean_root/.protean-native/inputs/sqlite"
 ```
 

@@ -601,7 +601,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             if (!std.meta.eql(acquired.attempt, attempt.id) or
                 !std.meta.eql(acquired.reply, projection.reply.digest)) return error.InvalidArchive;
-            var output = try contracts.decodeOwned(build_job.Output, a, response);
+            var output = try build_job.decodeOutput(a, response);
             defer output.deinit();
             const bound_bytes = try store(self).object(a, projection.reply, null);
             var bound = try data.invocation.decode(data.invocation.Result, a, bound_bytes);

@@ -2,6 +2,11 @@ const std = @import("std");
 const kosmos = @import("kosmos");
 const data = @import("horos_data");
 
+pub fn prepare(host: *kosmos.Host, a: std.mem.Allocator, image: []const u8) !kosmos.Prepared {
+    const lane = @tagName(@import("fixture_lane").realization);
+    return kosmos.Diagnostics.prepare(host, a, image, @field(kosmos.Diagnostics.Realization, lane));
+}
+
 pub const Outcome = struct {
     arena: std.heap.ArenaAllocator,
     record: data.invocation.Outcome,
@@ -43,7 +48,7 @@ pub const Program = struct {
         errdefer destroy(host);
         return .{
             .host = host,
-            .prepared = try host.prepare(a, image, kosmos.default_realization),
+            .prepared = try prepare(host, a, image),
         };
     }
     pub fn deinit(self: *Program) void {

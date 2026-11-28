@@ -3817,7 +3817,7 @@ fn expectDeriveCaptureOwnerBound(
     try std.testing.expect(input.value == .derive and input.value.derive.basis == .controller);
     const response = try store.object(a, captured.value.response.?, null);
     defer a.free(response);
-    var output = try contracts.decodeOwned(native.testing.workspace_build.Output, a, response);
+    var output = try native.testing.workspace_build.decodeOutput(a, response);
     defer output.deinit();
     try std.testing.expect(output.value == .rejected);
     const attempt_bytes = (try store.recordBytes(a, "attempt", attempt, task)).?;
@@ -4285,7 +4285,7 @@ fn captureSemanticSuccess(
         try std.testing.expectEqual(.complete, captured.value.disposition);
         const response = try store.object(a, captured.value.response.?, null);
         defer a.free(response);
-        var output = try contracts.decodeOwned(native.testing.workspace_build.Output, a, response);
+        var output = try native.testing.workspace_build.decodeOutput(a, response);
         defer output.deinit();
         if (output.value == .rejected)
             std.debug.print("semantic capture rejected: {s}\n", .{
@@ -5170,7 +5170,7 @@ fn snapshotContextReadRuntime(fixture: anytype) !void {
         read_arena.allocator(),
         read_bytes,
         native.evaluator.referenceOf(read_bytes).digest,
-    )).lowering;
+    )).source.lowering;
     const read_controller: contracts.workspace.SemanticTarget = .{ .controller = .{
         .cut = .{ .epoch = 0, .execution_revision = 1 },
     } };

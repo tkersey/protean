@@ -132,14 +132,13 @@ async function verify() {
     if (existsSync(join(seed, name))) copyFileSync(join(seed, name), join(inputs, name));
   run(zig, ['run', join(source, 'tools/native/dependencies.zig'), '--', 'setup', sourceLock, nativeLock, inputs, zig]);
   const prefixDir = join(scratch, 'installed');
-  const buildArgs = ['build', '--fork', packageAlias, '-Doptimize=safe', `-Dkosmos-source=${join(inputs, 'kosmos')}`, `-Dsqlite-source=${join(inputs, 'sqlite')}`, '--prefix', prefixDir, '--prefix-exe-dir', 'executables', '--summary', 'all'];
+  const buildArgs = ['build', '--fork', packageAlias, '-Doptimize=safe', `-Dsqlite-source=${join(inputs, 'sqlite')}`, '--prefix', prefixDir, '--prefix-exe-dir', 'executables', '--summary', 'all'];
   run(zig, buildArgs, consumer, {timeout: 480_000});
-  // The actual exported module graph must stop on either a changed package or
-  // a changed native source override, before compiling/claiming new assets.
-  for (const path of [join(consumer, 'zig-pkg', lock.boundary.package.zigHash, 'src/root.zig'), join(inputs, 'kosmos/src/root.zig')]) {
+  for (const path of [join(consumer, 'zig-pkg', lock.boundary.package.zigHash, 'src/root.zig'),
+    join(consumer, 'zig-pkg', lock.world.package.zigHash, 'build.zig')]) {
     const original = readFileSync(path);
     try {
-      writeFileSync(path, Buffer.concat([original, Buffer.from('\n// changed after admission\n')]));
+      writeFileSync(path, Buffer.concat([original, Buffer.from('\n')]));
       run(zig, buildArgs, consumer, {failure: true, diagnostic: 'IdentityMismatch'});
     } finally { writeFileSync(path, original); }
   }

@@ -32,8 +32,8 @@ zig build protean -Doptimize=safe
 ./zig-out/bin/protean demo --offline --state-dir ./adaptive-demo
 ```
 
-Setup authenticates complete source inventories, seeds Zig's pinned Horos
-package, and retains only native Kosmos source and SQLite inputs. Append
+Setup authenticates complete source inventories, seeds Zig’s pinned Horos and
+Kosmos packages, and prepares SQLite for the native build. Append
 `--offline` to setup to require previously cached archives. Existing dependency
 directories are rechecked and never silently replaced.
 

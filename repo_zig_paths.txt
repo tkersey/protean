@@ -37,6 +37,7 @@ runtime/native/https.zig
 runtime/native/identity.zig
 runtime/native/inbox.zig
 runtime/native/json.zig
+runtime/native/kosmos_refusal.zig
 runtime/native/namespace.zig
 runtime/native/namespace_audit.zig
 runtime/native/occurrence.zig

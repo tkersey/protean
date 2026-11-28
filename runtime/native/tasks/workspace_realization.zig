@@ -5,7 +5,6 @@ const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
 const kosmos = @import("kosmos");
-const evaluator = @import("protean_evaluator");
 const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
@@ -263,10 +262,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     capsule,
                     .{ .context = &context, .claim = Check.claim },
                 );
-                const checkpoint = host.takeCheckpoint(candidate, a) catch |err| {
-                    evaluator.discardResident(host, candidate, a, .{});
-                    return err;
-                };
+                defer host.discardResident(candidate) catch @panic("invalid validation candidate");
+                const checkpoint = try host.checkpoint(candidate, a);
                 defer a.free(checkpoint);
                 if (!std.meta.eql(storage.digest(checkpoint), selected.checkpoint.digest) or
                     checkpoint.len != selected.checkpoint.bytes) return error.InvalidArchive;
@@ -532,10 +529,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 rootProvenance(parent),
                 .{ .context = &publisher, .publish = ControllerRealizationPublisher.publish },
             );
-            if (publisher.failure) |err| return err;
-            if (decision != .committed) return error.PublicationUncertain;
-            self.active.?.realization_revision = cut.realization_revision + 1;
-            return publisher.result orelse return error.CorruptState;
+            return finishRealization(self, decision, &publisher, cut.realization_revision);
         }
         fn requireControllerRealizationOccurrence(
             self: *Self,
@@ -752,9 +746,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 runtimeProvenance(work),
                 .{ .context = &publisher, .publish = WorkRealizationPublisher.publish },
             );
+            return finishRealization(self, decision, &publisher, realization_revision);
+        }
+        fn finishRealization(
+            self: *Self,
+            decision: kosmos.Capsule.SwitchDecision,
+            publisher: anytype,
+            revision: u64,
+        ) !Admission {
+            if (decision == .uncertain) {
+                std.debug.assert(store(self).fenced);
+                try Lifecycle.destroyActive(self);
+            }
             if (publisher.failure) |err| return err;
             if (decision != .committed) return error.PublicationUncertain;
-            self.active.?.realization_revision = realization_revision + 1;
+            self.active.?.realization_revision = revision + 1;
             return publisher.result orelse return error.CorruptState;
         }
         const WorkRealizationPublisher = workRealizationPublisherType();
@@ -934,8 +940,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 bytes,
                 .{ .context = &context, .claim = CheckOnly.inspect },
             );
-            if (pending_operation != null)
-                return host.releaseResident(candidate);
+            defer host.discardResident(candidate) catch @panic("invalid validation candidate");
+            if (pending_operation != null) return;
             try validateCapsuleCheckpoint(
                 host,
                 a,

@@ -33,7 +33,7 @@ capabilities, cells and resumptions cannot cross this export boundary.
 Program admission does not certify that an algorithm answers the user's question.
 
 `workspace_build.zig` runs compilation on the existing worker using immutable
-inputs. The worker owns neither Store nor Resident. The Service validates the
+inputs. The Service owns the Store and task residents. It validates the
 capture and publishes the program, schema/source/image closure and operation
 receipt in one transaction. Same-image recompilation establishes exact image
 identity; behavioral comparison never substitutes foreign request digests.
@@ -739,8 +739,8 @@ is claimed.
 
 Application 9.0.0 uses `protean-workspace/6`, context v8, output v5 and native
 state format 22. Older namespaces require their compatible executable. The
-[dependency lock](../conformance/protean/dependencies.lock.json) binds the published
-Horos 8.1.0 and Kosmos 9.4.0 source archives and their exact commits. The
+[dependency lock](../conformance/protean/dependencies.lock.json) binds the selected Horos and Kosmos packages
+to their exact source archives. The
 [implementation report](semantic-construction-report.md) records the original
 construction qualification, including remote archive transport. `describe-build` records
 the exact compiler, image, package and executable hashes for each platform.

@@ -174,6 +174,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .retire => try active.driver.retire(),
                 .close => try active.driver.close(),
             }
+            try destroyActive(self);
+        }
+        pub fn destroyActive(self: *Self) !void {
+            const active = self.active.?;
             try active.driver.destroy();
             if (active.root_control) |bytes| self.allocator.free(bytes);
             self.active = null;

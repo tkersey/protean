@@ -213,9 +213,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             ctx.self.allocator,
                             try store(ctx.self).object(ctx.a, ctx.work.input, null),
                         );
-                    var retired = false;
-                    defer if (!retired)
-                        evaluator.discardResident(host, execution, ctx.self.allocator, .{});
+                    defer host.discardResident(execution) catch
+                        @panic("invalid validation candidate");
                     const finished = try host.publish(
                         execution,
                         .{ .encoded = ctx.a },
@@ -224,8 +223,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     );
                     const receipt = finished.checkpoint.?;
                     defer ctx.self.allocator.free(receipt.state);
-                    try host.transferCheckpoint(execution, receipt);
-                    retired = true;
                     if (finished.guest_work != ctx.item.guest_work) return error.InvalidArchive;
                     const outcome = finished.outcome.encoded;
                     const expected_checkpoint = ctx.item.checkpoint orelse

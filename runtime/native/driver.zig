@@ -229,15 +229,15 @@ fn releaseRuntime(host: *kosmos.Host, runtime: kosmos.RuntimeArtifact) void {
     };
 }
 
-pub const Custody = struct {
+const Custody = struct {
     capsule: ?kosmos.CapsuleReceipt = null,
     checkpoint: ?kosmos.Checkpoint = null,
     provenance: ?kosmos.Capsule.Provenance = null,
 };
 
-pub const Ending = enum { transferred, released, projected };
+const Ending = enum { transferred, released, projected };
 
-pub fn retireResident(
+fn retireResident(
     host: *kosmos.Host,
     resident: kosmos.Resident,
     a: std.mem.Allocator,
@@ -274,17 +274,6 @@ fn projectResident(
     };
     a.free(state);
     return .projected;
-}
-
-pub fn discardResident(
-    host: *kosmos.Host,
-    resident: kosmos.Resident,
-    a: std.mem.Allocator,
-    custody: Custody,
-) void {
-    _ = retireResident(host, resident, a, custody) catch |err| {
-        std.debug.panic("resident retirement failed: {s}", .{@errorName(err)});
-    };
 }
 
 pub const Driver = opaque {
@@ -432,7 +421,11 @@ pub const Driver = opaque {
         owner.segment_origin = null;
         const decision =
             try owner.host().realize(owner.resident, expected, selected, provenance, publisher);
-        if (decision == .committed) self.clearReceipt();
+        switch (decision) {
+            .committed => self.clearReceipt(),
+            .rejected => {},
+            .uncertain => try self.discard(),
+        }
         return decision;
     }
     fn clearReceipt(self: *Driver) void {
@@ -612,6 +605,13 @@ pub const Driver = opaque {
         const before = self.retiring();
         try owner.host().close(owner.resident);
         self.keepStatistics(before, .released);
+        try self.finish();
+    }
+    pub fn discard(self: *Driver) !void {
+        const owner = self.storage();
+        if (!owner.live) return error.InvalidState;
+        try owner.host().discardResident(owner.resident);
+        self.keepStatistics(unretired, .released);
         try self.finish();
     }
     fn finish(self: *Driver) !void {
@@ -982,7 +982,7 @@ pub const Root = opaque {
         defer owner.allocator.free(state);
         const program = owner.roots.program;
         const next = try Driver.startReference(owner.allocator, program, .{ .state = state });
-        errdefer discard(next);
+        errdefer discardUnadopted(next);
         next.storage().watch = owner.driver.storage().watch;
         try owner.driver.abandon();
         owner.driver = next;
@@ -1001,7 +1001,7 @@ pub const Root = opaque {
         const state = try owner.driver.snapshot(owner.allocator);
         defer owner.allocator.free(state);
         const next = try Driver.start(owner.allocator, owner.roots.program, .{ .state = state });
-        errdefer discard(next);
+        errdefer discardUnadopted(next);
         next.storage().watch = owner.driver.storage().watch;
         try owner.driver.retire();
         try owner.driver.destroy();
@@ -1049,8 +1049,8 @@ fn paceOf(roots: *const RootsStorage) u64 {
     return if (comptime watching) roots.pace else root_base_quantum;
 }
 
-fn discard(driver: *Driver) void {
-    driver.retire() catch |err| {
+fn discardUnadopted(driver: *Driver) void {
+    driver.discard() catch |err| {
         std.debug.panic("unhomed driver retirement failed: {s}", .{@errorName(err)});
     };
     driver.destroy() catch |err| {
@@ -1444,9 +1444,7 @@ test "a root hands each request to the form its origin drives on every realizati
             std.debug.panic("form roots close failed: {s}", .{@errorName(err)});
         };
         const host = launched.roots.host();
-        const packaged = try launched.roots.retainRuntime();
-        defer releaseRuntime(host, packaged);
-        const runtime = try foreignRuntime(a, host, packaged);
+        const runtime = try foreignRuntime(a, host);
         defer releaseRuntime(host, runtime);
         for ([_]Origin{ .program, .selected }, 0..) |origin, kind| {
             var log: HandoffLog = .{};
@@ -1485,15 +1483,8 @@ test "a root hands each request to the form its origin drives on every realizati
     for (cuts[1..]) |cut| try std.testing.expectEqualDeep(cuts[0], cut);
 }
 
-fn foreignRuntime(
-    a: std.mem.Allocator,
-    host: *kosmos.Host,
-    packaged: kosmos.RuntimeArtifact,
-) !kosmos.RuntimeArtifact {
-    const manifest = try host.runtimeManifest(packaged, a);
-    defer a.free(manifest.text);
+fn foreignRuntime(a: std.mem.Allocator, host: *kosmos.Host) !kosmos.RuntimeArtifact {
     const compiled = try kosmos.Compiler.compile(a, null, .{
-        .horos_package = manifest.horos_package,
         .hooks = .{ .control = false, .storage = true },
     });
     defer a.free(compiled);
@@ -1511,7 +1502,7 @@ test "a root's origin follows its image and runtime wherever it is started resto
         const host = launched.roots.host();
         const packaged = try launched.roots.retainRuntime();
         defer releaseRuntime(host, packaged);
-        const foreign = try foreignRuntime(a, host, packaged);
+        const foreign = try foreignRuntime(a, host);
         defer releaseRuntime(host, foreign);
         const packaged_identity = try host.artifactIdentity(packaged);
         const reference = referenceOf(&image);

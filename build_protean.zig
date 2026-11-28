@@ -119,6 +119,12 @@ pub fn build(b: *std.Build) void {
     }
     var graph: BuildGraph = .{ .b = b };
     graph.configure();
+    if (graph.native_enabled) {
+        graph.host_kosmos = b.dependency("kosmos", .{
+            .target = b.graph.host,
+            .optimize = graph.optimize,
+        });
+    }
     graph.hostModules();
     graph.hostTool();
     graph.admitSource();
@@ -147,14 +153,13 @@ const BuildGraph = struct {
     clang_inputs: std.Build.LazyPath = undefined,
     default_musl: bool = undefined,
     realizations: Realizations = undefined,
-    kosmos_source: std.Build.LazyPath = undefined,
+    host_kosmos: *std.Build.Dependency = undefined,
     sqlite_source: std.Build.LazyPath = undefined,
     adaptive_image: std.Build.LazyPath = undefined,
     adaptive_application: std.Build.LazyPath = undefined,
     study_image: std.Build.LazyPath = undefined,
     study_application: std.Build.LazyPath = undefined,
     study_manifest: std.Build.LazyPath = undefined,
-    runtime_source: std.Build.LazyPath = undefined,
     data: *std.Build.Module = undefined,
     horos: *std.Build.Module = undefined,
     contracts: *std.Build.Module = undefined,
@@ -165,7 +170,6 @@ const BuildGraph = struct {
     public_contracts: *std.Build.Module = undefined,
     public_protean: *std.Build.Module = undefined,
     kosmos: *std.Build.Module = undefined,
-    kosmos_selection: *std.Build.Step.Options = undefined,
     native_admission: *std.Build.Module = undefined,
     host_environment: NativeEnvironment = undefined,
     native_data: *std.Build.Module = undefined,
@@ -178,6 +182,7 @@ const BuildGraph = struct {
     checked_environment: *std.Build.Module = undefined,
     checked_evaluator: *std.Build.Module = undefined,
     checked_launch: *std.Build.Module = undefined,
+    fixture_lane: *std.Build.Module = undefined,
     public_launch: *std.Build.Module = undefined,
     checked_options: *std.Build.Step.Options = undefined,
     native_suite: *std.Build.Module = undefined,
@@ -281,11 +286,6 @@ const BuildGraph = struct {
             "native",
             "Enable native Kosmos host modules",
         ) orelse true;
-        s.kosmos_source = s.b.option(
-            std.Build.LazyPath,
-            "kosmos-source",
-            "Immutable Kosmos source for native agreement",
-        ) orelse s.b.path(".protean-native/inputs/kosmos");
         s.sqlite_source = s.b.option(
             std.Build.LazyPath,
             "sqlite-source",
@@ -293,28 +293,36 @@ const BuildGraph = struct {
         ) orelse s.b.path(".protean-native/inputs/sqlite");
     }
 
-    fn hostModules(s: *BuildGraph) void {
-        s.data = if (s.source) |root| s.b.createModule(.{
+    fn horosModules(s: *BuildGraph, target: std.Build.ResolvedTarget) struct {
+        compiler: *std.Build.Module,
+        data: *std.Build.Module,
+    } {
+        const options = .{ .target = target, .optimize = s.optimize };
+        if (s.native_enabled or s.source == null) {
+            const dep = if (s.native_enabled)
+                s.b.dependency("kosmos", options)
+            else
+                s.b.dependency("horos", options);
+            return .{ .compiler = dep.module("horos"), .data = dep.module("horos_data") };
+        }
+        const root = s.source.?;
+        const data = s.b.createModule(.{
             .root_source_file = root.path(s.b, "src/data/root.zig"),
-            .target = s.b.graph.host,
+            .target = target,
             .optimize = s.optimize,
-        }) else s.b.dependency("horos", .{
-            .target = s.b.graph.host,
-            .optimize = s.optimize,
-        }).module(
-            "horos_data",
-        );
-        s.horos = if (s.source) |root| s.b.createModule(.{
+        });
+        return .{ .compiler = s.b.createModule(.{
             .root_source_file = root.path(s.b, "src/root.zig"),
-            .target = s.b.graph.host,
+            .target = target,
             .optimize = s.optimize,
-            .imports = &.{.{ .name = "horos_data", .module = s.data }},
-        }) else s.b.dependency("horos", .{
-            .target = s.b.graph.host,
-            .optimize = s.optimize,
-        }).module(
-            "horos",
-        );
+            .imports = &.{.{ .name = "horos_data", .module = data }},
+        }), .data = data };
+    }
+
+    fn hostModules(s: *BuildGraph) void {
+        const modules = s.horosModules(s.b.graph.host);
+        s.data = modules.data;
+        s.horos = modules.compiler;
         s.contracts = s.b.createModule(.{
             .root_source_file = s.b.path("src/contracts.zig"),
             .target = s.b.graph.host,
@@ -366,6 +374,13 @@ const BuildGraph = struct {
         s.host_tool.root_module.linkLibrary(build_hash);
     }
 
+    fn horosRoot(s: *BuildGraph) std.Build.LazyPath {
+        return s.source orelse s.b.dependency("horos", .{
+            .target = s.b.graph.host,
+            .optimize = s.optimize,
+        }).path("");
+    }
+
     fn admitSource(s: *BuildGraph) void {
         s.source_guard = s.b.addRunArtifact(s.host_tool);
         if (s.bootstrap_horos) {
@@ -386,18 +401,8 @@ const BuildGraph = struct {
         }
         s.source_guard.addArg("verify-horos");
         s.source_guard.addFileArg2(s.b.path("conformance/protean/dependencies.lock.json"), .{});
-        if (s.source) |path| {
-            s.source_guard.addDirectoryArg2(path, .{ .make_absolute = true });
-            s.source_guard.addArg("source");
-        } else {
-            s.source_guard.addDirectoryArg2(s.b.dependency("horos", .{
-                .target = s.b.graph.host,
-                .optimize = s.optimize,
-            }).path(
-                ".",
-            ), .{ .make_absolute = true });
-            s.source_guard.addArg("package");
-        }
+        s.source_guard.addDirectoryArg2(s.horosRoot(), .{ .make_absolute = true });
+        s.source_guard.addArg(if (s.source != null) "source" else "package");
         s.source_guard.has_side_effects = true;
         s.source_guard.expectExitCode(0);
         // Module consumers do not select this package's artifact steps. Carry the
@@ -409,7 +414,7 @@ const BuildGraph = struct {
         });
         s.protean.addImport("_protean_dependency_admission", s.admission);
         s.contracts.addImport("_protean_dependency_admission", s.admission);
-        if (s.source != null) {
+        if (s.source != null and !s.native_enabled) {
             // These override modules are constructed by Protean, not upstream modules.
             s.horos.addImport("_protean_dependency_admission", s.admission);
             s.data.addImport("_protean_dependency_admission", s.admission);
@@ -420,31 +425,14 @@ const BuildGraph = struct {
         const host_target = s.target.query.isNative();
         // Emitters and native checks use the host graph above. Exported modules
         // independently honor a consumer's requested target.
-        s.public_data = if (host_target) s.data else if (s.source) |root| s.b.createModule(
-            .{
-                .root_source_file = root.path(s.b, "src/data/root.zig"),
-                .target = s.target,
-                .optimize = s.optimize,
-            },
-        ) else s.b.dependency(
-            "horos",
-            .{ .target = s.target, .optimize = s.optimize },
-        ).module(
-            "horos_data",
-        );
-        s.public_horos = if (host_target) s.horos else if (s.source) |root| s.b.createModule(
-            .{
-                .root_source_file = root.path(s.b, "src/root.zig"),
-                .target = s.target,
-                .optimize = s.optimize,
-                .imports = &.{.{ .name = "horos_data", .module = s.public_data }},
-            },
-        ) else s.b.dependency(
-            "horos",
-            .{ .target = s.target, .optimize = s.optimize },
-        ).module(
-            "horos",
-        );
+        if (host_target) {
+            s.public_data = s.data;
+            s.public_horos = s.horos;
+        } else {
+            const modules = s.horosModules(s.target);
+            s.public_data = modules.data;
+            s.public_horos = modules.compiler;
+        }
         s.public_contracts = if (host_target) s.contracts else s.b.createModule(.{
             .root_source_file = s.b.path("src/contracts.zig"),
             .target = s.target,
@@ -464,7 +452,7 @@ const BuildGraph = struct {
         if (!host_target) {
             s.public_protean.addImport("_protean_dependency_admission", s.admission);
             s.public_contracts.addImport("_protean_dependency_admission", s.admission);
-            if (s.source != null) {
+            if (s.source != null and !s.native_enabled) {
                 s.public_horos.addImport("_protean_dependency_admission", s.admission);
                 s.public_data.addImport("_protean_dependency_admission", s.admission);
             }
@@ -762,19 +750,11 @@ const BuildGraph = struct {
     }
 
     fn nativeSetup(s: *BuildGraph) void {
-        s.kosmos = s.b.createModule(.{
-            .root_source_file = s.kosmos_source.path(s.b, "src/root.zig"),
-            .target = s.b.graph.host,
-            .optimize = s.optimize,
-            .imports = &.{.{ .name = "horos_data", .module = s.data }},
-        });
-        s.kosmos_selection = s.b.addOptions();
-        s.kosmos_selection.addOption(bool, "checked", false);
-        s.kosmos.addOptions("kosmos_selection", s.kosmos_selection);
+        s.kosmos = s.host_kosmos.module("kosmos");
         s.native_guard = s.b.addRunArtifact(s.host_tool);
         s.native_guard.addArg("verify-native");
         s.native_guard.addFileArg2(s.b.path("conformance/protean/dependencies.lock.json"), .{});
-        s.native_guard.addDirectoryArg2(s.kosmos_source, .{ .make_absolute = true });
+        s.native_guard.addDirectoryArg2(s.host_kosmos.path(""), .{ .make_absolute = true });
         s.native_guard.addDirectoryArg2(s.sqlite_source, .{ .make_absolute = true });
         s.native_guard.addFileArg2(
             s.b.path("conformance/protean/native-dependencies.lock.json"),
@@ -783,41 +763,6 @@ const BuildGraph = struct {
         s.native_guard.has_side_effects = true;
         s.native_guard.expectExitCode(0);
         s.native_guard.step.dependOn(&s.source_guard.step);
-        // Kosmos checks these ordinary bytes against an independent source
-        // rebuild. Verify their exact source/compiler/content bindings here;
-        // downstream builds need not compile that same host generator again.
-        const runtime_options = s.b.addOptions();
-        runtime_options.addOption(
-            []const u8,
-            "horos_package",
-            @import("build.zig.zon").dependencies.horos.hash,
-        );
-        const runtime_emitter = s.b.addExecutable(
-            .{ .name = "protean-runtime-artifact", .root_module = s.b.createModule(.{
-                .root_source_file = s.kosmos_source.path(s.b, "src/semantic_packaged.zig"),
-                .target = s.b.graph.host,
-                .optimize = s.optimize,
-            }) },
-        );
-        if (s.native_direct and linuxX86(s.b.graph.host)) runtime_emitter.use_llvm = false;
-        runtime_emitter.root_module.addOptions("artifact_options", runtime_options);
-        runtime_emitter.step.dependOn(&s.native_guard.step);
-        const emit_runtime = s.b.addRunArtifact(runtime_emitter);
-        const runtime_files = s.b.addWriteFiles();
-        _ = runtime_files.addCopyFile(emit_runtime.captureStdOut(.{}), "semantic-core.kar");
-        s.runtime_source = runtime_files.add(
-            "runtime.zig",
-            "pub const bytes = @embedFile(\"semantic-core.kar\");\n",
-        );
-        s.kosmos.addImport("horos", s.horos);
-        s.kosmos.addImport(
-            "packaged_runtime",
-            s.b.createModule(.{
-                .root_source_file = s.runtime_source,
-                .target = s.b.graph.host,
-                .optimize = s.optimize,
-            }),
-        );
         s.native_graph = s.g;
         s.native_graph.gate = &s.native_guard.step;
         const native_admission_files = s.b.addWriteFiles();
@@ -854,22 +799,15 @@ const BuildGraph = struct {
             .os_tag = .linux,
             .abi = .musl,
         }) else s.target;
-        s.native_data = if (!s.default_musl) s.public_data else s.b.createModule(.{
-            .root_source_file = s.public_data.root_source_file,
-            .target = s.native_target,
-            .optimize = s.optimize,
-        });
+        const dep = if (!s.default_musl and s.target.query.isNative())
+            s.host_kosmos
+        else
+            s.b.dependency("kosmos", .{ .target = s.native_target, .optimize = s.optimize });
+        s.native_kosmos = dep.module("kosmos");
+        s.native_data = dep.module("horos_data");
+        s.native_horos = dep.module("horos");
         s.native_contracts = if (!s.default_musl) s.public_contracts else s.b.createModule(.{
             .root_source_file = s.b.path("src/contracts.zig"),
-            .target = s.native_target,
-            .optimize = s.optimize,
-            .imports = &.{.{ .name = "horos_data", .module = s.native_data }},
-        });
-        // Application type files can derive the existing model contract at
-        // comptime. Only used runtime functions are linked; the deployed path
-        // never invokes the authoring compiler or imports a language loader.
-        s.native_horos = if (!s.default_musl) s.public_horos else s.b.createModule(.{
-            .root_source_file = s.public_horos.root_source_file,
             .target = s.native_target,
             .optimize = s.optimize,
             .imports = &.{.{ .name = "horos_data", .module = s.native_data }},
@@ -888,26 +826,6 @@ const BuildGraph = struct {
 
     fn nativeEnvironmentSetup(s: *BuildGraph) void {
         const host_target = !s.default_musl and s.target.query.isNative();
-        s.native_kosmos = if (host_target) s.kosmos else s.b.createModule(
-            .{
-                .root_source_file = s.kosmos_source.path(s.b, "src/root.zig"),
-                .target = s.native_target,
-                .optimize = s.optimize,
-                .imports = &.{.{ .name = "horos_data", .module = s.native_data }},
-            },
-        );
-        if (s.native_kosmos != s.kosmos) {
-            s.native_kosmos.addOptions("kosmos_selection", s.kosmos_selection);
-            s.native_kosmos.addImport("horos", s.native_horos);
-            s.native_kosmos.addImport(
-                "packaged_runtime",
-                s.b.createModule(.{
-                    .root_source_file = s.runtime_source,
-                    .target = s.native_target,
-                    .optimize = s.optimize,
-                }),
-            );
-        }
         const public = if (host_target) s.host_environment else nativeEnvironment(
             s.host_tool,
             s.native_target,
@@ -945,6 +863,9 @@ const BuildGraph = struct {
         s.checked_evaluator = checked.evaluator;
         s.checked_launch = checked.launch;
         s.checked_options = checked.options;
+        const lane = s.b.addOptions();
+        lane.addOption(TestRealization, "realization", s.realizations.tests);
+        s.fixture_lane = lane.createModule();
     }
 
     fn workspaceGeneral(s: *BuildGraph) void {
@@ -954,6 +875,7 @@ const BuildGraph = struct {
         workspace_programs.strip = s.optimize != .debug;
         workspace_programs.addImport("kosmos", s.checked_kosmos);
         workspace_programs.addImport("protean_native", s.checked_environment);
+        workspace_programs.addImport("fixture_lane", s.fixture_lane);
         s.workspace_checks = s.b.step(
             "check-workspace-programs",
             "Execute general source-record programs through native Kosmos",
@@ -1006,6 +928,7 @@ const BuildGraph = struct {
         workspace_runtime_module.strip = s.optimize != .debug;
         workspace_runtime_module.addImport("kosmos", s.checked_kosmos);
         workspace_runtime_module.addImport("protean_native", s.checked_environment);
+        workspace_runtime_module.addImport("fixture_lane", s.fixture_lane);
         const workspace_runtime_checks = s.b.step(
             "check-workspace-runtime",
             "Qualify runtime selection and bilateral workspace custody",
@@ -1049,6 +972,7 @@ const BuildGraph = struct {
         workspace_semantics_module.strip = s.optimize != .debug;
         workspace_semantics_module.addImport("kosmos", s.checked_kosmos);
         workspace_semantics_module.addImport("protean_native", s.checked_environment);
+        workspace_semantics_module.addImport("fixture_lane", s.fixture_lane);
         s.workspace_peer = s.native_graph.emitter(
             "workspace-semantics",
             workspace_semantics_module,
@@ -1082,19 +1006,12 @@ const BuildGraph = struct {
         workspace_semantics_run.addArg("node");
         workspace_semantics_run.addFileArg2(s.b.path("test/protean/workspace_semantics.mjs"), .{});
         workspace_semantics_run.addArtifactArg(s.workspace_peer);
-        workspace_semantics_run.addFileArg2((s.source orelse s.b.dependency("horos", .{
-            .target = s.b.graph.host,
-            .optimize = s.optimize,
-        }).path(
-            "",
-        )).path(
-            s.b,
-            "test/v2/source_oracle.mjs",
-        ), .{ .make_absolute = true });
-        workspace_semantics_run.addFileArg2(s.kosmos_source.path(
-            s.b,
-            "src/embedding/index.mjs",
-        ), .{ .make_absolute = true });
+        workspace_semantics_run.addFileArg2(s.horosRoot().path(s.b, "test/v2/source_oracle.mjs"), .{
+            .make_absolute = true,
+        });
+        workspace_semantics_run.addFileArg2(s.host_kosmos.path("package.json"), .{
+            .make_absolute = true,
+        });
         if (s.b.option(
             std.Build.LazyPath,
             "workspace-wasm",
@@ -1110,6 +1027,8 @@ const BuildGraph = struct {
     }
 
     fn publishNative(s: *BuildGraph) void {
+        s.b.addNamedLazyPath("horos-license", s.horosRoot().path(s.b, "LICENSE"));
+        s.b.addNamedLazyPath("kosmos-license", s.host_kosmos.path("LICENSE"));
         s.b.addNamedLazyPath("native-sqlite-source", s.sqlite_source);
         s.b.addNamedLazyPath("native-clang-inputs", s.clang_inputs);
         if (s.native_direct) s.b.addNamedLazyPath("native-direct", s.clang_inputs);
@@ -1144,6 +1063,8 @@ const BuildGraph = struct {
     fn productBuild(s: *BuildGraph) void {
         const native_modules: @import("build_native.zig").Modules = .{
             .root = s.b.path("."),
+            .horos_license = s.horosRoot().path(s.b, "LICENSE"),
+            .kosmos_license = s.host_kosmos.path("LICENSE"),
             .protean = s.protean,
             .horos = s.horos,
             .data = s.data,
@@ -1425,6 +1346,7 @@ const BuildGraph = struct {
         s.native_suite.addImport("kosmos", s.checked_kosmos);
         s.native_suite.addImport("protean_native", s.checked_environment);
         s.native_suite.addImport("protean_launch", s.checked_launch);
+        s.native_suite.addImport("fixture_lane", s.fixture_lane);
         const law_options = s.b.addOptions();
         law_options.addOption(?u32, "executor_walks", s.b.option(
             u32,
@@ -1778,7 +1700,15 @@ const BuildGraph = struct {
         qualify.setCwd(s.b.path("."));
         qualify.addDirectoryArg2(s.b.graph.path(.local_cache, ""), .{ .make_absolute = true });
         qualify.addDirectoryArg2(s.b.graph.path(.global_cache, ""), .{ .make_absolute = true });
-        qualify.addArg(if (s.b.graph.system_package_mode) "offline" else "online");
+        if (s.b.graph.system_package_mode) {
+            const hash = @import("build.zig.zon").dependencies.horos.hash;
+            const package = std.Build.package_map.get(hash);
+            const store: std.Build.LazyPath = if (package != null and package.?.available)
+                .{ .cwd_relative = std.fs.path.dirname(package.?.build_root) orelse "." }
+            else
+                s.b.path("zig-pkg");
+            qualify.addDirectoryArg2(store, .{ .make_absolute = true });
+        } else qualify.addArg("");
         qualify.addPassthruArgs();
         qualify.has_side_effects = true;
         s.b.step("qualify", "Run the complete local host qualification").dependOn(&qualify.step);
@@ -1901,11 +1831,6 @@ fn nativeEnvironment(
 
 fn nativeOptions(b: *std.Build) *std.Build.Step.Options {
     const options = b.addOptions();
-    options.addOption(
-        []const u8,
-        "horos_identity",
-        @import("build.zig.zon").dependencies.horos.hash,
-    );
     options.addOption(u32, "state_format", @import("build_native.zig").state_format);
     options.addOption([]const u8, "host_version", @import("build.zig.zon").version);
     return options;

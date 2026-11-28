@@ -104,7 +104,7 @@ evaluator or host-side program-control language interprets these records.
 Only the Service commits Programs, Work, ports, values, views, routes, and
 operation receipts. It freezes compiler inputs before dispatching the existing
 worker and publishes code only after capture and checked interpretation. The
-worker has no Store or Resident. Lost compiler work is definitely not sent;
+Service holds the Store and all task residents. Lost compiler work is definitely not sent;
 ambiguous environmental work remains unknown. Root completion parks unused
 automatic work, and pending cleanup or delivery remains discoverable.
 

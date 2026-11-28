@@ -19,6 +19,34 @@ pub const Built = wire.Built;
 pub const Program = wire.Program;
 pub const Input = wire.Input;
 
+pub const WorkerTools = struct {
+    allocator: std.mem.Allocator,
+    host: ?*kosmos.Host = null,
+
+    pub fn runner(self: *WorkerTools) *Runner {
+        return @ptrCast(self);
+    }
+
+    pub fn deinit(self: *WorkerTools) !void {
+        if (self.host) |host| try host.destroy();
+        self.host = null;
+    }
+};
+
+pub const Runner = opaque {
+    fn host(self: *Runner) !*kosmos.Host {
+        const owner: *WorkerTools = @ptrCast(@alignCast(self));
+        if (owner.host) |held| return held;
+        const issued = try kosmos.Host.create(owner.allocator, .{
+            .prepared = 1,
+            .resident = 1,
+            .runtime = 0,
+        });
+        owner.host = issued;
+        return issued;
+    }
+};
+
 fn same(left: []const u8, right: []const u8) bool {
     return std.mem.eql(u8, left, right);
 }
@@ -54,6 +82,7 @@ pub fn construct(
 /// Re-admit the derivation and compare it to the exact retained program. Linking
 /// is validation here: execution still receives the originally referenced bytes.
 pub fn execute(
+    runner: *Runner,
     output: std.mem.Allocator,
     scratch: std.mem.Allocator,
     cancellation: ?*const std.atomic.Value(bool),
@@ -82,7 +111,15 @@ pub fn execute(
             derived.interface.failure.bytes,
             program.built.interface.failure.bytes,
         )) return error.InvalidDerivation;
-    return run(output, scratch, cancellation, program.built, input.schema.bytes, input.value.bytes);
+    return run(
+        runner,
+        output,
+        scratch,
+        cancellation,
+        program.built,
+        input.schema.bytes,
+        input.value.bytes,
+    );
 }
 
 /// The caller supplies an already task-admitted catalog, never model bytes.
@@ -241,19 +278,16 @@ pub fn build(
     } };
 }
 
-/// A fresh pure resident lives in a Host owned by this occurrence. Destroying
-/// the Host releases interrupted work; no resident or checkpoint escapes.
-/// Quanta bound cancellation latency, not the lifetime of a valid computation.
 pub fn run(
+    runner: *Runner,
     output: std.mem.Allocator,
-    parent: std.mem.Allocator,
+    a: std.mem.Allocator,
     cancellation: ?*const std.atomic.Value(bool),
     built: Built,
     input_schema: []const u8,
     input: []const u8,
 ) ![]u8 {
     if (cancellation) |flag| if (flag.load(.acquire)) return error.Canceled;
-    const a = parent;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const guest = try data.program_image.Admitted.decode(arena.allocator(), built.image.bytes);
@@ -266,12 +300,15 @@ pub fn run(
             actual.failure.bytes,
             built.interface.failure.bytes,
         )) return error.IncompatibleInterface;
-    const host = try kosmos.Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 0 });
-    defer host.destroy() catch |err| {
-        std.debug.panic("tool host destruction failed: {s}", .{@errorName(err)});
-    };
+    const host = try runner.host();
     const prepared = try host.prepare(a, built.image.bytes, kosmos.default_realization);
+    defer host.releasePrepared(prepared) catch |err| {
+        std.debug.panic("tool preparation release failed: {s}", .{@errorName(err)});
+    };
     const resident = try host.start(prepared, a, input);
+    defer host.discardResident(resident) catch |err| {
+        std.debug.panic("tool resident discard failed: {s}", .{@errorName(err)});
+    };
     var control: data.invocation.Control = .none;
     while (true) { // tiger: event-loop
         if (cancellation) |flag| if (flag.load(.acquire)) return error.Canceled;

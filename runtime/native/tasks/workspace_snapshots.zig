@@ -5,7 +5,6 @@ const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
 const kosmos = @import("kosmos");
-const evaluator = @import("protean_evaluator");
 const workspace = @import("../workspace_state.zig");
 const instrument = @import("../workspace_instrument.zig");
 const wp = @import("../workspace_projection.zig");
@@ -547,8 +546,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             record_value: kosmos.Capsule.Record,
             expected: kosmos.Instrumentation.Output,
         ) !void {
-            // Re-run only the source observer on a private candidate. A
-            // zero-quantum advance does not perform a guest transition.
+            const recorded = record_value.last_cut orelse return error.InvalidArchive;
+            if (!std.meta.eql(recorded.trace, @as(?kosmos.Instrumentation.Trace, expected.trace)))
+                return error.InvalidArchive;
             const guest = record_value.guest.identity;
             const manifest = try host.runtimeManifest(selected, a);
             defer a.free(manifest.text);
@@ -558,20 +558,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !std.meta.eql(expected.guest, guest) or
                 expected.guest_revision != binding.guest_revision)
                 return error.InvalidArchive;
-            const last = record_value.last_cut orelse return error.InvalidArchive;
-            if (last.status == .completed or last.status == .failed or last.status == .cancelled)
-                return if (std.meta.eql(
-                    last.trace,
-                    @as(?kosmos.Instrumentation.Trace, expected.trace),
-                )) {} else error.InvalidArchive;
             try host.beginAdvance(candidate, .none, 0);
             const observation = try host.pump(candidate, std.math.maxInt(u64));
             if (observation != .cut or
                 observation.cut.guest_work != 0 or
-                !std.meta.eql(
-                    observation.cut.trace,
-                    @as(?kosmos.Instrumentation.Trace, expected.trace),
-                )) return error.InvalidArchive;
+                !std.meta.eql(observation.cut.trace, recorded.trace)) return error.InvalidArchive;
         }
         fn validateDelegationSelection(
             a: std.mem.Allocator,
@@ -1100,9 +1091,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const checkpoint = try store(self).object(a, value.checkpoint, null);
             defer a.free(checkpoint);
             const candidate = try host.restore(prepared, self.allocator, checkpoint);
-            var retired = false;
-            var custody: evaluator.Custody = .{};
-            defer if (!retired) evaluator.discardResident(host, candidate, self.allocator, custody);
+            defer host.discardResident(candidate) catch @panic("invalid validation candidate");
             const finished = try host.publish(
                 candidate,
                 .{ .encoded = a },
@@ -1111,12 +1100,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             defer a.free(finished.outcome.encoded);
             const receipt = finished.checkpoint.?;
-            custody.checkpoint = receipt;
             defer self.allocator.free(receipt.state);
             const observed_view = try host.runtimeObservation(candidate, a);
             defer a.free(observed_view.observation);
-            try host.transferCheckpoint(candidate, receipt);
-            retired = true;
             try validateGuardAgreement(self, a, value, observed_view.observation);
             const publication = .{
                 .outcome = finished.outcome.encoded,
@@ -1282,32 +1268,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             record_value: kosmos.Capsule.Record,
             trace: ?kosmos.Instrumentation.Output,
         ) !void {
-            const expected = trace orelse {
-                const checkpoint = host.takeCheckpoint(candidate, a) catch |err| {
-                    evaluator.discardResident(host, candidate, a, .{});
-                    return err;
-                };
-                defer a.free(checkpoint);
-                return expectWorkCheckpoint(work, checkpoint);
-            };
-            const observed =
-                observeCapsuleCandidate(host, a, work, candidate, selected, record_value, expected);
-            const custody: evaluator.Custody = .{ .provenance = record_value.provenance };
-            _ = try evaluator.retireResident(host, candidate, a, custody);
-            return observed;
-        }
-        fn observeCapsuleCandidate(
-            host: *kosmos.Host,
-            a: std.mem.Allocator,
-            work: workspace.Work,
-            candidate: kosmos.Resident,
-            selected: kosmos.RuntimeArtifact,
-            record_value: kosmos.Capsule.Record,
-            expected: kosmos.Instrumentation.Output,
-        ) !void {
             const checkpoint = try host.checkpoint(candidate, a);
             defer a.free(checkpoint);
             try expectWorkCheckpoint(work, checkpoint);
+            const expected = trace orelse return;
             try validateCapsuleObservation(host, a, candidate, selected, record_value, expected);
         }
         fn expectWorkCheckpoint(work: workspace.Work, checkpoint: []const u8) !void {

@@ -1,5 +1,5 @@
 //! Sole native task/occurrence mutation owner. Front ends submit ordinary typed
-//! inputs; workers return acquired bytes. Neither can drive a Kosmos resident.
+//! inputs; workers return acquired bytes.
 const std = @import("std");
 const contracts = @import("protean_contracts");
 const state = @import("state.zig");

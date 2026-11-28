@@ -4,10 +4,12 @@ const std = @import("std");
 const data = @import("horos_data");
 const tasks = @import("tasks.zig");
 const registry = @import("registry.zig");
+const tools = @import("tool_construction.zig");
 
 pub const Worker = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
+    tools: tools.WorkerTools,
     arena: std.heap.ArenaAllocator = undefined,
     work: tasks.Work = undefined,
     authority: registry.Authority = undefined,
@@ -26,11 +28,12 @@ pub const Worker = struct {
     pub fn init(a: std.mem.Allocator, io: std.Io) !*Worker {
         const self = try a.create(Worker);
         errdefer a.destroy(self);
-        self.* = .{ .io = io, .allocator = a };
+        self.* = .{ .io = io, .allocator = a, .tools = .{ .allocator = a } };
         return self;
     }
     pub fn deinit(self: *Worker, a: std.mem.Allocator) !void {
         if (self.future != null) return error.Busy;
+        try self.tools.deinit();
         a.destroy(self);
     }
     pub fn start(
@@ -142,6 +145,7 @@ pub const Worker = struct {
             .task_id = &id,
             .profile = self.work.profile,
             .environment = self.environment,
+            .tools = self.tools.runner(),
             .cancellation = &self.cancellation,
         };
         try ctx.checkCancellation();

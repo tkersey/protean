@@ -594,10 +594,25 @@ pub const ReplyEvidence = union(enum) {
     read: ReadObservation,
     admitted: struct { replayed: bool },
     placement: state.Reference,
-    rejected: struct {
+    rejected: Rejection,
+    kosmos_rejected: struct { rejection: Rejection, reason: contracts.Utf8 },
+
+    pub const Rejection = struct {
         stage: enum { authorization, preparation, operation },
         code: state.Name,
-    },
+    };
+
+    pub fn reject(
+        stage: @FieldType(Rejection, "stage"),
+        code: state.Name,
+        reason: ?[]const u8,
+    ) ReplyEvidence {
+        const rejection: Rejection = .{ .stage = stage, .code = code };
+        return if (reason) |text|
+            .{ .kosmos_rejected = .{ .rejection = rejection, .reason = .{ .bytes = text } } }
+        else
+            .{ .rejected = rejection };
+    }
 };
 pub const ReplyObservation = struct {
     id: state.Digest,

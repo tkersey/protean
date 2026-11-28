@@ -153,8 +153,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer task_types.releasePrepared(host, prepared);
             const checkpoint = try store(self).object(a, residual.checkpoint, null);
             const candidate = try host.restore(prepared, self.allocator, checkpoint);
-            var retired = false;
-            defer if (!retired) evaluator.discardResident(host, candidate, self.allocator, .{});
+            defer host.discardResident(candidate) catch @panic("invalid validation candidate");
             const published = try host.publish(
                 candidate,
                 .{ .encoded = a },
@@ -164,8 +163,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(published.outcome.encoded);
             const receipt = published.checkpoint.?;
             defer self.allocator.free(receipt.state);
-            try host.transferCheckpoint(candidate, receipt);
-            retired = true;
             var outcome =
                 try data.invocation.decode(data.invocation.Outcome, a, published.outcome.encoded);
             defer outcome.deinit();

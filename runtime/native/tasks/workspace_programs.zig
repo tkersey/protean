@@ -1,4 +1,5 @@
 const std = @import("std");
+const tracked = @import("../kosmos_refusal.zig").Scope.track;
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
@@ -68,8 +69,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             fact: CompilerFact,
         ) !void {
             const host = self.roots.host();
-            const identity = try host.artifactIdentity(admitted);
-            const retained = try host.copyRuntime(admitted);
+            const identity = try tracked(host.artifactIdentity(admitted));
+            const retained = try tracked(host.copyRuntime(admitted));
             errdefer releaseRuntime(host, retained);
             try self.checked_workspace_runtimes.put(
                 self.allocator,
@@ -105,12 +106,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (cached.compiled and cached.epoch == store(self).integrity_epoch and
                     cached.guest != null and std.meta.eql(cached.guest.?, guest) and
                     std.meta.eql(cached.hooks, instrumentation))
-                    return self.roots.host().encodeRuntime(cached.artifact, self.allocator);
+                    return tracked(self.roots.host().encodeRuntime(
+                        cached.artifact,
+                        self.allocator,
+                    ));
             }
-            return kosmos.Compiler.compile(self.allocator, image, .{
-                .horos_package = @import("native_options").horos_identity,
+            return tracked(kosmos.Compiler.compile(self.allocator, image, .{
                 .hooks = instrumentation,
-            });
+            }));
         }
         pub fn runtimeCompilerFact(
             a: std.mem.Allocator,
@@ -146,12 +149,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const bytes = try source.object(a, declared.ancestor, null);
                 defer a.free(bytes);
                 const ancestor =
-                    try host.admitRuntime(self.allocator, bytes, declared.ancestor.digest);
+                    try tracked(host.admitRuntime(self.allocator, bytes, declared.ancestor.digest));
                 defer releaseRuntime(host, ancestor);
-                try host.validateRuntimeAgainst(admitted, ancestor, a);
+                try tracked(host.validateRuntimeAgainst(admitted, ancestor, a));
             } else {
                 if (validation != null) return error.InvalidRuntime;
-                try host.validateRuntime(admitted, a);
+                try tracked(host.validateRuntime(admitted, a));
             }
             try retainCompilerFact(self, fact);
         }
@@ -188,19 +191,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (self.runtime_cache) |cached| {
                     if (cached.epoch == store(self).integrity_epoch and
                         std.meta.eql(cached.identity, digest))
-                        break :cached try host.copyRuntime(cached.artifact);
+                        break :cached try tracked(host.copyRuntime(cached.artifact));
                 }
                 const bytes = try store(self).object(a, saved.value.artifact, null);
                 defer a.free(bytes);
-                break :cached try host.admitRuntime(self.allocator, bytes, digest);
+                break :cached try tracked(host.admitRuntime(self.allocator, bytes, digest));
             };
             errdefer releaseRuntime(host, admitted);
-            const manifest = try host.runtimeManifest(admitted, a);
+            const manifest = try tracked(host.runtimeManifest(admitted, a));
             defer a.free(manifest.text);
             const bound = manifest.guest orelse return error.InvalidRuntime;
             if (!std.mem.eql(u8, &bound, &guest.identity()) or !same(
                 manifest.horos_package,
-                @import("native_options").horos_identity,
+                kosmos.Compiler.horos_package,
             )) return error.InvalidRuntime;
             const fact = try runtimeCompilerFact(a, saved.value.artifact, saved.value.validation);
             if (manifest.lineage != null) {
@@ -242,7 +245,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !std.meta.eql(d.ancestor, fact.ancestor) or !std.meta.eql(d.root, fact.root) or
                 !std.meta.eql(d.guest, fact.guest) or !same(d.checker.bytes, fact.checker.bytes))
                 return error.InvalidRuntime;
-            const identity = try self.roots.host().artifactIdentity(admitted);
+            const identity = try tracked(self.roots.host().artifactIdentity(admitted));
             if (!std.meta.eql(identity, value.artifact.digest)) return error.InvalidRuntime;
         }
         pub fn workspaceRuntimeObservation(
@@ -255,7 +258,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer selected.deinit();
             if (!data.record.equal(workspace.Runtime, saved, selected.record.value))
                 return error.InvalidRuntime;
-            const manifest = try selected.host.runtimeManifest(selected.admitted, a);
+            const manifest = try tracked(selected.host.runtimeManifest(selected.admitted, a));
             defer a.free(manifest.text);
             var result = json.object();
             try json.put(
@@ -393,7 +396,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn retainCompiledRuntime(self: *Self, a: std.mem.Allocator, bytes: []const u8) !void {
             const host = self.roots.host();
-            const admitted = try host.admitRuntime(self.allocator, bytes, storage.digest(bytes));
+            const admitted =
+                try tracked(host.admitRuntime(self.allocator, bytes, storage.digest(bytes)));
             defer releaseRuntime(host, admitted);
             try validateRuntimeCompiler(
                 self,
@@ -404,7 +408,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 false,
                 store(self),
             );
-            const manifest = try host.runtimeManifest(admitted, a);
+            const manifest = try tracked(host.runtimeManifest(admitted, a));
             defer a.free(manifest.text);
             try retainValidatedRuntime(
                 self,
@@ -839,8 +843,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .instrument_model, .instrument_snapshot => instrument.identity,
                     },
                 ),
-                .authoring_identity = storage.digest(@import("native_options").horos_identity),
-                .image = try store(self).putContent(built.image),
+                .authoring_identity = storage.digest(kosmos.Compiler.horos_package),
+                .image = try store(self).putObject(built.image.bytes),
                 .input_schema = try store(self).putObject(built.interface.input.bytes),
                 .result_schema = try store(self).putObject(built.interface.output.bytes),
                 .failure_schema = try store(self).putObject(built.interface.failure.bytes),
@@ -873,7 +877,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (artifact.version != 2 or !same(artifact.construction_contract.bytes, contract) or
                 !std.meta.eql(
                     artifact.authoring_identity,
-                    storage.digest(@import("native_options").horos_identity),
+                    storage.digest(kosmos.Compiler.horos_package),
                 )) return error.IncompatibleProfile;
             if (artifact.controller) |descriptor| {
                 const schemas =

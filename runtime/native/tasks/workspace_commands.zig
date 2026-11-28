@@ -1,4 +1,5 @@
 const std = @import("std");
+const RefusalScope = @import("../kosmos_refusal.zig").Scope;
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
@@ -152,9 +153,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (store(self).fenced or err == error.OutOfMemory or
                     err == error.StorageUnavailable)
                     return err;
-                return workspaceRejection(a, err);
+                return workspaceRejection(a, @errorName(err), null);
             };
-            const executed = workspaceExecute(
+            var refusal: RefusalScope = .{};
+            const executed = refusal.run(workspaceExecute, .{
                 self,
                 a,
                 operation_id,
@@ -162,11 +164,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 admitted,
                 basis,
                 observers,
-            ) catch |err| {
+            }) catch |err| {
                 if (store(self).fenced or err == error.OutOfMemory or
                     err == error.StorageUnavailable)
                     return err;
-                return workspaceRejection(a, err);
+                return workspaceRejection(a, @errorName(err), refusal.reason);
             };
             // Admission is durable. Projection failures must never rewrite it
             // as a rejected operation; callers can retry its retained receipt.
@@ -217,9 +219,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .evidence = evidence,
             };
         }
-        pub fn workspaceRejection(a: std.mem.Allocator, err: anyerror) !wc.Reply {
+        pub fn workspaceRejection(
+            a: std.mem.Allocator,
+            code: []const u8,
+            reason: ?[]const u8,
+        ) !wc.Reply {
             var failure = json.object();
-            try json.put(a, &failure, "error", json.string(@errorName(err)));
+            try json.put(a, &failure, "error", json.string(code));
+            if (reason) |detail| try json.put(a, &failure, "reason", json.string(detail));
             return .{ .disposition = .rejected, .observation_json = .{
                 .bytes = try json.canonical(a, failure),
             } };

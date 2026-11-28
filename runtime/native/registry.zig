@@ -365,8 +365,8 @@ pub const Context = struct {
     authority: *const Authority,
     task_id: []const u8,
     profile: []const u8,
-    /// Application/environment handles only; no evaluator handle is supplied.
     environment: ?*anyopaque,
+    tools: ?*@import("tool_construction.zig").Runner = null,
     cancellation: ?*const std.atomic.Value(bool) = null,
     pub fn checkCancellation(self: Context) error{Canceled}!void {
         if (self.cancellation) |flag| if (flag.load(.acquire)) return error.Canceled;

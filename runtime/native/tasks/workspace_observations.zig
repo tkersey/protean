@@ -1,4 +1,5 @@
 const std = @import("std");
+const tracked = @import("../kosmos_refusal.zig").Scope.track;
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
@@ -69,7 +70,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     std.meta.eql(cached.identity, ref.digest))
                     return requireSemanticPolicy(
                         self,
-                        try host.approvedRootIdentity(cached.artifact),
+                        try tracked(host.approvedRootIdentity(cached.artifact)),
                         kosmos.Compiler.checker_identity,
                     );
             }
@@ -77,7 +78,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer selected.deinit();
             try requireSemanticPolicy(
                 self,
-                try host.approvedRootIdentity(selected.admitted),
+                try tracked(host.approvedRootIdentity(selected.admitted)),
                 kosmos.Compiler.checker_identity,
             );
         }
@@ -182,9 +183,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(code);
             const host = self.roots.host();
             const admitted =
-                try host.admitRuntime(self.allocator, code, value.description.code.digest);
+                try tracked(host.admitRuntime(self.allocator, code, value.description.code.digest));
             defer releaseRuntime(host, admitted);
-            const manifest = try host.runtimeManifest(admitted, a);
+            const manifest = try tracked(host.runtimeManifest(admitted, a));
             defer a.free(manifest.text);
             const lineage = manifest.lineage orelse return error.InvalidCandidate;
             if (!std.meta.eql(lineage.parent, value.description.ancestor.digest))
@@ -237,7 +238,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(ancestor_bytes);
             const host = self.roots.host();
             const ancestor =
-                try host.admitRuntime(self.allocator, ancestor_bytes, d.ancestor.digest);
+                try tracked(host.admitRuntime(self.allocator, ancestor_bytes, d.ancestor.digest));
             defer releaseRuntime(host, ancestor);
             const guest_bytes = try source.object(a, d.guest, null);
             defer a.free(guest_bytes);
@@ -250,13 +251,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             defer document.deinit();
             if (document.value.version != 1) return error.InvalidCandidate;
-            const code = try host.deriveRecord(
+            const code = try tracked(host.deriveRecord(
                 ancestor,
                 a,
                 guest_bytes,
                 document.value.proposal,
-                .{ .horos_package = @import("native_options").horos_identity },
-            );
+            ));
             defer a.free(code);
             if (!std.meta.eql(d.code, state.Reference{
                 .digest = storage.digest(code),
@@ -306,7 +306,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !json.Value {
             var resolved = try semanticRuntime(self, a, task_id, selection.subject, basis);
             defer resolved.deinit();
-            const runtime = try resolved.host.encodeRuntime(resolved.admitted, a);
+            const runtime = try tracked(resolved.host.encodeRuntime(resolved.admitted, a));
             defer a.free(runtime);
             var result = try renderSemanticSource(
                 self,
@@ -407,7 +407,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return .{
                 .host = self.roots.host(),
-                .admitted = try self.roots.retainRuntime(),
+                .admitted = try tracked(self.roots.retainRuntime()),
                 .guest = program.value.description.image,
             };
         }

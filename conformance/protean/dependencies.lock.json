@@ -143,7 +143,23 @@
       "bytes": 870173,
       "origin": "GitHub commit archive authenticated against the complete Git tree."
     },
-    "authentication": "Complete public archive paths, Git blob identities and executable modes authenticated against the recorded Git tree."
+    "authentication": "Complete public archive paths, Git blob identities and executable modes authenticated against the recorded Git tree.",
+    "package": {
+      "zigHash": "kosmos-9.3.0-vcJNBzaUMgD7swj-xbEMmmIlm4Dp1zIBTlk6siX0-F9T",
+      "defaultProfile": "zig-managed",
+      "profiles": {
+        "zig-managed": {
+          "inventorySha256": "c4e855207065e7a8791800b97d831bb763cfb973bedadf1084b36e3ed5408455",
+          "entries": 226,
+          "bytes": 3314742
+        },
+        "archive-extracted": {
+          "inventorySha256": "416bdad31f0c09d0bd5bf3ee849b02da7f9da3846b513cd9943aef02a4373447",
+          "entries": 226,
+          "bytes": 3314742
+        }
+      }
+    }
   },
   "toolchain": {
     "zig": {

@@ -463,17 +463,7 @@ const Env = struct {
         self.a.free(self.foreign);
     }
     fn foreignRuntime(a: std.mem.Allocator) ![]u8 {
-        const launched = try evaluator.launch(a, &yielding_image, null);
-        defer launched.close() catch |err| {
-            std.debug.panic("foreign roots close failed: {s}", .{@errorName(err)});
-        };
-        const host = launched.roots.host();
-        const packaged = try launched.roots.retainRuntime();
-        defer Lane.release(host, packaged);
-        const manifest = try host.runtimeManifest(packaged, a);
-        defer a.free(manifest.text);
         return kosmos.Compiler.compile(a, null, .{
-            .horos_package = manifest.horos_package,
             .hooks = .{ .control = false, .storage = true },
         });
     }

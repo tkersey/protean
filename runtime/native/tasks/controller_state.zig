@@ -449,7 +449,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 bytes,
                 .{ .context = &context, .claim = Inspect.claim },
             );
-            try host.releaseResident(candidate);
+            defer host.discardResident(candidate) catch @panic("invalid validation candidate");
             return record_value.operation == null;
         }
         fn controllerOperationTask(

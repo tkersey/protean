@@ -1,5 +1,6 @@
 //! One checked source build owner. It never executes the authored algorithm.
 const std = @import("std");
+const tracked = @import("kosmos_refusal.zig").Scope.track;
 const horos = @import("horos");
 const data = @import("horos_data");
 const protean = @import("protean");
@@ -180,10 +181,11 @@ pub fn semanticSource(
 ) !@import("json.zig").Value {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const bundle = try exportSource(arena.allocator(), runtime);
+    const exported = try exportSource(arena.allocator(), runtime);
+    const bundle = exported.source.lowering;
     return switch (section) {
         .summary => blk: {
-            const text = try semanticSummary(a, bundle, guest);
+            const text = try semanticSummary(a, bundle, exported.approved_root, guest);
             defer a.free(text);
             break :blk @import("workspace_projection.zig").page(a, text, page);
         },
@@ -212,12 +214,11 @@ pub fn semanticSource(
     };
 }
 
-fn exportSource(arena: std.mem.Allocator, runtime: []const u8) !kosmos.Compiler.Lowering {
+fn exportSource(arena: std.mem.Allocator, runtime: []const u8) !kosmos.Compiler.ExportedSource {
     const identity = @import("store.zig").digest(runtime);
-    return switch (try kosmos.Compiler.exportSource(arena, runtime, identity)) {
-        .lowering => |lowering| lowering,
-        .transport => error.InvalidRuntime,
-    };
+    const exported = try tracked(kosmos.Compiler.exportSource(arena, runtime, identity));
+    if (exported.source != .lowering) return error.InvalidRuntime;
+    return exported;
 }
 
 fn semanticModulePage(
@@ -231,15 +232,15 @@ fn semanticModulePage(
 fn semanticSummary(
     a: std.mem.Allocator,
     bundle: kosmos.Compiler.Lowering,
+    approved_root: kosmos.Digest,
     guest: @import("state.zig").Reference,
 ) ![]u8 {
     const json = @import("json.zig");
     const values = @import("values.zig");
     var result = json.object();
     try json.put(a, &result, "contract", json.string("protean-semantic-source/1"));
-    const root = if (bundle.lineage) |lineage| lineage.root else bundle.realization;
     try json.put(a, &result, "root_identity", json.string(
-        try a.dupe(u8, &std.fmt.bytesToHex(root, .lower)),
+        try a.dupe(u8, &std.fmt.bytesToHex(approved_root, .lower)),
     ));
     try json.put(a, &result, "runtime_identity", json.string(
         try a.dupe(u8, &std.fmt.bytesToHex(bundle.realization, .lower)),
@@ -316,7 +317,7 @@ pub fn semanticModuleValue(
 ) !SemanticValue {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const exported = try exportSource(arena.allocator(), runtime);
+    const exported = (try exportSource(arena.allocator(), runtime)).source.lowering;
     var extracted: ?horos.source.slice.Output = null;
     defer if (extracted) |*owned| owned.deinit();
     const module = switch (selection) {
@@ -335,13 +336,13 @@ pub fn semanticModuleValue(
         },
     };
     if (references) {
-        const indexed = try kosmos.Programs.sourceReferences(arena.allocator(), module);
+        const indexed = try tracked(kosmos.Compiler.sourceReferences(arena.allocator(), module));
         const schema = try @import("values.zig").schemaBytes(records.IndexedDocument, a);
         errdefer a.free(schema);
         const value = try contracts.encodeOwned(records.IndexedDocument, a, .{
             .version = 1,
             .module = module,
-            .references = .{ .source = indexed.source, .users = indexed.users },
+            .references = indexed,
         });
         return .{ .schema = schema, .value = value };
     }

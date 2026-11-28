@@ -1,4 +1,6 @@
 const std = @import("std");
+const RefusalScope = @import("../kosmos_refusal.zig").Scope;
+const tracked = RefusalScope.track;
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
@@ -97,7 +99,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 entry,
                 payload,
             ) catch |err| {
-                return rejectWorkspace(self, a, initial, pending, .authorization, err);
+                return rejectWorkspace(self, a, initial, pending, .authorization, err, null);
             };
             defer a.free(authorized);
             var command = try contracts.decodeOwned(workspace.Authorized, a, authorized);
@@ -124,9 +126,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             command: workspace.Authorized,
         ) !Step {
             if (self.work != null) return .idle;
-            const prepared = workspacePrepareBuild(self, a, initial, command) catch |err| {
-                return rejectWorkspace(self, a, initial, pending, .preparation, err);
-            };
+            var refusal: RefusalScope = .{};
+            const prepared = refusal.run(workspacePrepareBuild, .{
+                self, a, initial, command,
+            }) catch |err| return rejectWorkspace(
+                self,
+                a,
+                initial,
+                pending,
+                .preparation,
+                err,
+                refusal.reason,
+            );
             defer a.free(prepared);
             const request_bytes = try store(self).object(a, pending.request_object, null);
             defer a.free(request_bytes);
@@ -153,7 +164,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             selection: @FieldType(wc.Work, "wait"),
         ) !?Step {
             const ready = workspaceWaitReady(self, a, initial, selection) catch |err|
-                return try rejectWorkspace(self, a, initial, pending, .operation, err);
+                return try rejectWorkspace(self, a, initial, pending, .operation, err, null);
             if (!ready) {
                 var parked = false;
                 if (pending.residual) |id| {
@@ -237,7 +248,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     command.command,
                     command,
                 ) catch |err|
-                    return rejectWorkspace(self, a, initial, pending, .operation, err);
+                    return rejectWorkspace(self, a, initial, pending, .operation, err, null);
                 defer a.free(bytes);
                 basis = try contracts.decodeOwned(workspace.ReadObservation, a, bytes);
             }
@@ -260,11 +271,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const evidence: workspace.ReplyEvidence = if (placement_evidence) |reference| .{
                 .placement = reference,
             } else if (observation.disposition == .rejected)
-                .{ .rejected = .{
-                    .stage = .operation,
-                    .code = try name(try json.text(parsed.value.object.get("error") orelse
-                        return error.CorruptState)),
-                } }
+                .reject(.operation, try name(try json.text(parsed.value.object.get("error") orelse
+                    return error.CorruptState)), if (parsed.value.object.get("reason")) |r|
+                    try json.text(r)
+                else
+                    null)
             else if (basis) |frozen| .{ .read = frozen.value } else .{ .admitted = .{
                 .replayed = (parsed.value.object.get("replayed") orelse
                     return error.CorruptState).bool,
@@ -410,7 +421,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer basis.deinit();
             var ancestor = try semanticRuntime(self, a, parent.id, selected.ancestor, basis.value);
             defer ancestor.deinit();
-            const root = try ancestor.host.approvedRootIdentity(ancestor.admitted);
+            const root = try tracked(ancestor.host.approvedRootIdentity(ancestor.admitted));
             const checker = kosmos.Compiler.checker_identity;
             try requireSemanticPolicy(self, root, checker);
             return freezeSemanticDerive(
@@ -439,7 +450,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer program.deinit();
             const image = try store(self).object(a, program.value.description.image, null);
             defer a.free(image);
-            const root_bytes = try self.roots.host().encodeRuntime(ancestor, a);
+            const root_bytes = try tracked(self.roots.host().encodeRuntime(ancestor, a));
             defer a.free(root_bytes);
             const proposal = try workspaceProposal(self, a, task_id, selected.proposal);
             defer a.free(proposal);
@@ -592,7 +603,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             phase = "compiler output";
             try validateCompilerOutput(self, parent.id, input_bytes, output_bytes);
             phase = "retained observation";
-            var output = try contracts.decodeOwned(build_job.Output, a, output_bytes);
+            var output = try build_job.decodeOutput(a, output_bytes);
             defer output.deinit();
             const observed = try retainedSemanticObservation(
                 self,
@@ -629,7 +640,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const a = self.allocator;
             var frozen = try contracts.decodeOwned(build_job.Input, a, input);
             defer frozen.deinit();
-            var actual = try contracts.decodeOwned(build_job.Output, a, output);
+            var actual = try build_job.decodeOutput(a, output);
             defer actual.deinit();
             if (actual.value == .validation) switch (actual.value.validation.outcome) {
                 .resource_exhausted, .interrupted, .unavailable_dependency => {
@@ -650,7 +661,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .environment = null,
             }, input);
             defer a.free(expected_bytes);
-            var expected = try contracts.decodeOwned(build_job.Output, a, expected_bytes);
+            var expected = try build_job.decodeOutput(a, expected_bytes);
             defer expected.deinit();
             switch (expected.value) {
                 inline else => |*value| value.compiler_nanoseconds = 0,
@@ -731,7 +742,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(output_bytes);
             var input = try contracts.decodeOwned(build_job.Input, a, input_bytes);
             defer input.deinit();
-            var output = try contracts.decodeOwned(build_job.Output, a, output_bytes);
+            var output = try build_job.decodeOutput(a, output_bytes);
             defer output.deinit();
             try store(self).begin();
             defer store(self).rollback();
@@ -811,9 +822,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             code: []const u8,
         ) !state.Reference {
             const host = self.roots.host();
-            const admitted = try host.admitRuntime(self.allocator, code, storage.digest(code));
+            const admitted =
+                try tracked(host.admitRuntime(self.allocator, code, storage.digest(code)));
             defer task_types.releaseRuntime(host, admitted);
-            const manifest = try host.runtimeManifest(admitted, a);
+            const manifest = try tracked(host.runtimeManifest(admitted, a));
             defer a.free(manifest.text);
             const lineage = manifest.lineage orelse return error.InvalidCandidate;
             if (!std.meta.eql(lineage.parent, storage.digest(input.ancestor.bytes)) or
@@ -986,7 +998,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !json.Value {
             const output_bytes = try store(self).object(a, observed.output, null);
             defer a.free(output_bytes);
-            var decoded = try contracts.decodeOwned(build_job.Output, a, output_bytes);
+            var decoded = try build_job.decodeOutput(a, output_bytes);
             defer decoded.deinit();
             const output = decoded.value;
             var result = json.object();
@@ -1026,6 +1038,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try wp.reference(a, .runtime, ref.digest),
                 ));
                 try json.put(a, &result, "runtime_authority", .{ .bool = true });
+            }
+            if (decoded.reason) |reason| {
+                try json.put(a, &result, "reason", json.string(try a.dupe(u8, reason.bytes)));
             }
             const compiler_nanoseconds = switch (output) {
                 inline else => |value| value.compiler_nanoseconds,
@@ -1108,7 +1123,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer input.deinit();
             const response = try store(self).object(a, raw.response.?, null);
             defer a.free(response);
-            var output = try contracts.decodeOwned(build_job.Output, a, response);
+            var output = try build_job.decodeOutput(a, response);
             defer output.deinit();
             if (input.value != .program) return interpretWorkspaceSemantic(
                 self,

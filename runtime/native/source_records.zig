@@ -21,10 +21,7 @@ pub const IndexedDocument = struct {
     module: horos.source.Module,
     references: SourceReferences,
 };
-pub const SourceReferences = struct {
-    source: [32]u8,
-    users: []const []const []const horos.source.relation.Relocation.Reference,
-};
+pub const SourceReferences = @import("kosmos").Compiler.SourceReferences;
 const Error = values.Error;
 
 pub const Owned = struct {

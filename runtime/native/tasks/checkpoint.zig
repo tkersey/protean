@@ -562,6 +562,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer if (saved_operation) |*saved| saved.deinit();
             if (saved_operation) |saved| _ =
                 try validateRootOperation(self, a, value, saved.value);
+            var decoded = try observeImportedState(self, a, value);
+            defer decoded.deinit();
+            try validateImportedOutcome(self, a, value, pending, decoded.value);
+        }
+        fn observeImportedState(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: state.Task,
+        ) !data.invocation.Owned(data.invocation.Outcome) {
             const driver = restored: {
                 // Restore owns its admitted input. Release the serialized copy
                 // before reconstruction, even when the caller uses an arena.
@@ -575,11 +584,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .{ .state = guest_checkpoint },
                 );
             };
-            var driver_live = true;
-            defer if (driver_live) {
-                driver.retire() catch store(self).fence();
-                driver.destroy() catch store(self).fence();
-            };
+            defer driver.destroy() catch store(self).fence();
+            defer driver.discard() catch store(self).fence();
             try probeImportValidation(self, driver);
             const publication = try driver.drive(a, .none, 0);
             const observed = publication.outcome;
@@ -591,17 +597,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!same(&storage.digest(checkpoint), &value.checkpoint.digest) or
                 checkpoint.len != value.checkpoint.bytes) return error.InvalidArchive;
             var decoded = try data.invocation.decode(data.invocation.Outcome, a, observed);
-            defer decoded.deinit();
+            errdefer decoded.deinit();
             if (!same(@tagName(decoded.value), @tagName(value.outcome_kind)))
                 return error.InvalidArchive;
             try validateCancellation(a, value, decoded.value, checkpoint);
             try probeImportValidation(self, driver);
-            // All guest/cut checks are complete. Result mapping consumes the
-            // separately owned outcome, so it need not overlap the evaluator.
-            try driver.retire();
-            try driver.destroy();
-            driver_live = false;
-            try validateImportedOutcome(self, a, value, pending, decoded.value);
+            return decoded;
         }
         fn probeImportValidation(self: *Self, driver: *evaluator.Driver) !void {
             if (comptime @import("builtin").is_test)

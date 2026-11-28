@@ -703,6 +703,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
             stage: @FieldType(@FieldType(workspace.ReplyEvidence, "rejected"), "stage"),
             err: anyerror,
+            reason: ?[]const u8,
         ) !Step {
             if (store(self).fenced or err == error.OutOfMemory or err == error.StorageUnavailable)
                 return err;
@@ -711,8 +712,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 parent,
                 pending,
-                try workspaceRejection(a, err),
-                .{ .rejected = .{ .stage = stage, .code = try name(@errorName(err)) } },
+                try workspaceRejection(a, @errorName(err), reason),
+                .reject(stage, try name(@errorName(err)), reason),
             );
         }
         pub fn validateHistoricalOccurrence(
@@ -1131,10 +1132,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     records,
                     checked,
                 ),
-                .rejected => |failure| try workspaceReplyRejected(
+                .rejected, .kosmos_rejected => try workspaceReplyRejected(
                     self,
                     a,
-                    failure,
+                    saved.evidence,
                     command,
                     &operation_id,
                 ),
@@ -1151,8 +1152,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (saved.evidence != .rejected or saved.evidence.rejected.stage != .authorization or
                 !same(saved.evidence.rejected.code.bytes, @errorName(err)))
                 return error.InvalidArchive;
-            const expected =
-                try contracts.encodeOwned(wc.Reply, a, try workspaceRejection(a, err));
+            const rejected = try workspaceRejection(a, @errorName(err), null);
+            const expected = try contracts.encodeOwned(wc.Reply, a, rejected);
             if (!same(reply, expected)) return error.InvalidArchive;
         }
         fn validateWorkspaceReplyIdentity(
@@ -1322,11 +1323,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn workspaceReplyRejected(
             self: *Self,
             a: std.mem.Allocator,
-            failure: @FieldType(workspace.ReplyEvidence, "rejected"),
+            evidence: workspace.ReplyEvidence,
             command: wc.Command,
             operation_id: []const u8,
         ) !wc.Reply {
+            const failure = switch (evidence) {
+                .rejected => |r| r,
+                .kosmos_rejected => |r| r.rejection,
+                else => return error.InvalidArchive,
+            };
+            const reason = if (evidence == .kosmos_rejected)
+                evidence.kosmos_rejected.reason.bytes
+            else
+                null;
             if (failure.stage == .authorization or failure.code.bytes.len == 0)
+                return error.InvalidArchive;
+            if (reason != null and
+                !@import("../kosmos_refusal.zig").Scope.stableCode(failure.code.bytes))
                 return error.InvalidArchive;
             if (failure.stage == .preparation) {
                 if (!workspaceCompiles(command)) return error.InvalidArchive;
@@ -1338,11 +1351,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             // A captured operation failure is a diagnostic event. It
             // can carry no result, selected view, program or evidence.
-            var observation = json.object();
-            try json.put(a, &observation, "error", json.string(failure.code.bytes));
-            return .{ .disposition = .rejected, .observation_json = .{
-                .bytes = try json.canonical(a, observation),
-            } };
+            return workspaceRejection(a, failure.code.bytes, reason);
         }
     };
 }

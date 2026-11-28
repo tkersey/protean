@@ -10405,6 +10405,37 @@ fn controllerRealizationLaw() !void {
     try std.testing.expectEqual(realization, advanced.value.realization_revision);
 }
 
+test "a declared controller realization with a fenced publication releases its resident" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fairRealizationOwner(&fixture, .direct);
+    const id = try directYielder(&fixture, "fenced-yielder");
+    var saved = try fixture.service.task(fixture.frame, id);
+    defer saved.deinit();
+    try fixture.temporary.dir.createDir(fixture.io, "state/seal.next", .default_dir);
+    try std.testing.expectError(error.UnsafeStatePath, fixture.service.workspaceRealizeController(
+        fixture.frame,
+        "fenced-realization",
+        id,
+        .{
+            .expected = .{ .cut = .{
+                .epoch = saved.value.controller_epoch,
+                .execution_revision = saved.value.execution_revision,
+                .realization_revision = saved.value.realization_revision,
+            } },
+            .runtime = .{ .packaged = .{} },
+        },
+    ));
+    try std.testing.expect(fixture.namespace.store.fenced);
+    try std.testing.expect(fixture.service.active == null);
+    const census = try kosmos.Diagnostics.census(fixture.service.roots.host());
+    try std.testing.expectEqual(0, census.resident);
+    try fixture.service.close(fixture.frame);
+    fixture.service_live = false;
+    try fixture.launch.launched.?.close();
+    fixture.launch.launched = null;
+}
+
 test "a handed program turn pumps on the core while its root's home is direct" {
     try law(handedTurnLaw());
 }

@@ -5,9 +5,10 @@ import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {performance} from 'node:perf_hooks';
 
-const [peer, oraclePath, embeddingPath, wasmPath] = process.argv.slice(2);
+const [peer, oraclePath, packagePath, wasmPath] = process.argv.slice(2);
 const {execute} = await import(pathToFileURL(oraclePath));
-const {Kernel, encodeInput, decodeRequest, encodeResult, decodeOutcome} = await import(pathToFileURL(embeddingPath));
+const kosmosPackage = JSON.parse(await readFile(packagePath, 'utf8'));
+const {Kernel, encodeInput, decodeRequest, encodeResult, decodeOutcome} = await import(new URL(kosmosPackage.exports['.'], pathToFileURL(packagePath)));
 const kernel = wasmPath ? new Uint8Array(await readFile(wasmPath)) : null;
 const wasm = kernel ? await Kernel.create({bytes: kernel, expectedSha256: createHash('sha256').update(kernel).digest('hex')}) : null;
 if (wasm) wasm.setLimits({input: 8 << 20, working: 64 << 20, output: 8 << 20});
