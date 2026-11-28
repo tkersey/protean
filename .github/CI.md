@@ -301,15 +301,21 @@ other groups'. A failure prints the seed, the base quantum, the law, the
 shortest failing prefix and both transcripts of that prefix, once per kind of
 divergence, and every failing pinned walk.
 
-The plan was sized from these measurements at `-Doptimize=safe`. On the 12-core
-Mac (LLVM), run by `zig build qualify` on this branch's candidate at one-minute
-loads of 4 to 7: the `realization-direct` lane ran the law in 66 seconds (15
-pinned walks 1.9 s, the 2,966 exhaustive walks 64.2 s, 22 ms each) and the whole
-lane cold in 455 s, 145 s inside its 600-second budget; the
-`realization-lockstep` lane ran it in 65 s (768 seeded walks in 62.8 s, 82 ms
-each) and the lane cold in 443 s, 157 s inside the budget; the `laws` group, which
-the `native` lane runs on the core, ran it in 67 s (768 seeded walks in 64.7 s)
-and passed in 253 s with `check-realization-blind`. Load moves these figures: on
+The plan was sized from measurements at `-Doptimize=safe` on the 12-core Mac
+(LLVM). A full `zig build qualify` of candidate 9e0be58, an earlier revision of
+the Kosmos 9.4.0 port built against Kosmos 225b8b3, started with an empty local
+cache so that every lane compiled all of its binaries, measured: the
+`realization-direct` lane ran the law in 66 seconds (15 pinned walks 1.9 s, the
+2,966 exhaustive walks 63.9 s, 22 ms each) and the whole lane in 430 s, 170 s
+inside its 600-second budget, at one-minute loads of 3.7 to 5.7; the
+`realization-lockstep` lane ran it in 68 s (768 seeded walks in 66.1 s, 86 ms
+each) and the lane in 443 s, 157 s inside the budget, at loads of 3.5 to 7.4;
+the `native` lane, whose `native-build-and-tests` group includes the core `laws`
+group, ran it in 74 s (768 seeded walks in 71.3 s) and the lane in 433 s, 167 s
+inside the budget, at loads of 2.0 to 15.7 while another build ran. On the
+candidate before the port, the lane figures of 455 and 443 s were taken with
+the adaptive and recovery-crash binaries already cached; its fully cold runs
+took 453 s (direct) and 466 s (lockstep). Load moves these figures: on
 the previous candidate, while other builds raised the load to 23 and to 57, the
 lockstep lane took 466 s with its law at 77 s and the `laws` group 354 s with its
 law at 122 s. Each lane's test step
@@ -565,51 +571,39 @@ its emulated compiler took 422 seconds to build the product alone.
 and `zig build qualify` prints the record when it starts a lane or group. They
 were measured with `zig build qualify` on a 12-core Apple silicon Mac shared with
 other builds. Cold means the lane compiled a new candidate's binaries; warm
-means they were cached. The `realization-direct` and `realization-lockstep` cold
-figures come from `zig build qualify -- --lane` runs of this branch's candidate
-with the law sized per lane, at one-minute loads of 4 to 6;
-the full run that qualified `350367e`, before the generated law, took 427 and 433
-seconds, `ccf17f7` 434 and 417 and `4c859f4` 411 and 414, so they vary by about
-20 seconds between candidates. The full run of the root turn executor's candidate passed every lane
-without replacing those figures: its `native` (120 seconds) and
-`realization-direct` (217 seconds) lanes followed a run that had compiled their
-tests, `downstream` took 199 seconds, and `realization-lockstep` took 468 seconds
-while other builds raised the one-minute load to 28. The `350367e` run's `native` lane took 314 seconds, but a
-separate `check-native-laws` run had already compiled its law tests, so the
-`native` cold figure is still the one from a full run of an earlier candidate
-that differed from its measured head only by one unused constant, at load
-averages of 3 to 12. The warm figures come from that earlier candidate, at load
-averages of 10 to 27. In both full runs the `downstream` lane found the product
-the `native` lane had just built and took 192 and 208 seconds. A CI job does not
-rely on that: the `downstream` cold figure below was measured as
-a separate `zig build qualify -- --lane downstream` on a candidate whose product
-no lane had built, so it built the product (192 seconds) and then the consumer
-from fresh sources with the identity comparison (204 seconds), at load averages
-of 4.7 to 6.2. The consumer is always built from fresh sources.
+means they were cached. The cold figures of `native`, `realization-direct` and
+`realization-lockstep` come from one full run of candidate 9e0be58 with an
+empty local cache, at the loads given above; it took 1,512 seconds. In that run
+the `downstream` lane found the product the `native` lane had just built and
+took 207 seconds. A CI job does not rely on that: the `downstream` cold figure
+below was measured on an earlier candidate as a separate `zig build qualify --
+--lane downstream` on a candidate whose product no lane had built, so it built
+the product (192 seconds) and then the consumer from fresh sources with the
+identity comparison (204 seconds), at load averages of 4.7 to 6.2. The consumer
+is always built from fresh sources. The warm figures come from earlier
+candidates, at load averages of 10 to 27, and were not measured again.
 
 | Lane | Cold | Warm |
 | --- | --- | --- |
-| `native` (its `native-build-and-tests` group) | 366 s (309 s) | 98 s (72 s) |
+| `native` (its `native-build-and-tests` group) | 433 s (367 s) | 98 s (72 s) |
 | `downstream` | 400 s | 206 s |
-| `realization-direct` | 455 s | 80 s |
+| `realization-direct` | 430 s | 80 s |
 | `realization-lockstep` | 443 s | 87 s |
 
-The warm figures of the realization lanes predate the generated law, whose
-group overlaps the owner groups of about a minute; they were not measured again.
-Each lane fits 600 seconds cold at those loads, with at least 145 seconds to
+Each lane fits 600 seconds cold at those loads, with at least 157 seconds to
 spare. Under heavier load it does not: with load averages of 14 to 60 from other
 builds, `realization-direct` and `realization-lockstep` each exceeded their
-deadline cold, still compiling or just starting their tests, and passed warm in
-the same conditions. A single job for all four lanes would need about 1,380
-seconds cold; before the lanes, full macOS qualification already exceeded 600
-seconds cold.
+deadline cold on an earlier candidate, still compiling or just starting their
+tests, and passed warm in the same conditions. A single job for all four lanes
+needs about 1,510 seconds cold; before the lanes, full macOS qualification
+already exceeded 600 seconds cold.
 
-The hosted lanes have not been timed: this branch has not run on hosted
-runners. On Linux x86-64 the owner and adaptive test binaries use Zig's
+The hosted lanes, the `laws` lane among them, have not been timed: this branch
+has not run on hosted runners, and their first timing waits for its first push. On Linux x86-64 the owner and adaptive test binaries use Zig's
 self-hosted backend, so their compile and run times differ from the Mac's, and
 no self-hosted run could be timed locally (see the executor transcript law
-above). Check the `realization-direct` and `realization-lockstep` lanes against
-the budget on their first hosted run.
+above). Check the `laws`, `realization-direct` and `realization-lockstep` lanes
+against the budget on their first hosted run.
 
 ## Coverage deliberately reduced
 
