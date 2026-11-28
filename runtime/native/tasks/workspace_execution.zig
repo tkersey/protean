@@ -84,19 +84,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             value: workspace.Work,
-            trace: kosmos.RuntimeInstrumentation.Output,
+            trace: kosmos.Instrumentation.Output,
         ) !workspace.RuntimeTrace {
             const driver = self.active.?.driver.work;
-            const capsule =
+            const receipt =
                 try driver.publishCapsule(a, .outer_execution, runtimeProvenance(value));
-            defer capsule.deinit();
+            defer a.free(receipt.capsule);
             const code = try driver.runtimeBytes(a);
             defer a.free(code);
             _ = try store(self).putObject(code);
             return .{
                 .output = trace,
-                .capsule = try store(self).putObject(capsule.bytes()),
-                .dependencies = .{ .items = try capsuleDependencies(a, capsule.bytes()) },
+                .capsule = try store(self).putObject(receipt.capsule),
+                .dependencies = .{ .items = try capsuleDependencies(a, receipt.capsule) },
             };
         }
         fn workspacePublishRequestedPort(
@@ -256,8 +256,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             value: workspace.Work,
             pending: anytype,
-            image: storage.Content,
-            runtime: anytype,
+            image: []const u8,
+            runtime: kosmos.RuntimeArtifact,
         ) !*evaluator.Driver {
             try validatePublishedCapsuleTrace(
                 self,
@@ -275,17 +275,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 reference: state.Reference,
                 fn claim(
                     context: *anyopaque,
-                    ref: kosmos.RuntimeCapsule.Reference,
-                    record_value: kosmos.RuntimeCapsule.Record,
-                    _: kosmos.RuntimeCapsule.Reference,
-                ) !void {
+                    ref: kosmos.Capsule.Reference,
+                    record_value: kosmos.Capsule.Record,
+                    _: kosmos.Capsule.Reference,
+                ) kosmos.Capsule.ClaimError!void {
                     const owner: *@This() = @ptrCast(@alignCast(context));
                     if (!std.meta.eql(ref.digest, owner.reference.digest) or
                         ref.bytes != owner.reference.bytes or
                         !std.meta.eql(
                             record_value.provenance,
                             runtimeProvenance(owner.work),
-                        )) return error.InvalidArchive;
+                        )) return error.UnauthorizedCapsule;
                 }
             };
             // The task's immutable publication and current exclusive native
@@ -293,6 +293,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var owner: Owner = .{ .work = value, .reference = pending.capsule };
             return evaluator.Driver.openCapsule(
                 self.allocator,
+                self.roots.host(),
                 image,
                 runtime,
                 bytes,
@@ -338,8 +339,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer if (selected) |*item| item.deinit();
             if (selected) |item| if (!std.meta.eql(value.runtime.?, item.record.value.artifact))
                 return error.InvalidRuntime;
-            var packaged = try self.roots.retainRuntime();
-            defer packaged.deinit();
+            const host = self.roots.host();
+            const packaged = try self.roots.retainRuntime();
+            defer task_types.releaseRuntime(host, packaged);
+            const runtime = if (selected) |item| item.admitted else packaged;
             const driver = if (value.outer_operation) |pending| restored: {
                 break :restored try workspaceRestoreCapsule(
                     self,
@@ -347,13 +350,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     value,
                     pending,
                     image,
-                    if (selected) |*item| &item.admitted else &packaged,
+                    runtime,
                 );
             } else try evaluator.Driver.openSelected(
                 self.allocator,
+                host,
                 image,
                 .{ .state = checkpoint },
-                if (selected) |*item| &item.admitted else &packaged,
+                runtime,
             );
             self.active = .{
                 .task = value.task,
@@ -1165,18 +1169,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_value: GuardOperation,
         ) !Admission {
             errdefer store(self).fence();
-            var progress = try driver.pump(base_quantum);
-            defer progress.deinit();
+            const progress = try driver.pump(base_quantum);
             const elapsed = std.math.cast(
                 u64,
                 @max(0, std.Io.Clock.awake.now(self.io).nanoseconds - native_started.nanoseconds),
             ) orelse std.math.maxInt(u64);
-            if (progress == .event and progress.event.value == .cut) {
+            if (progress == .cut) {
                 // The operation already applied its control. Publish the cut
                 // with a read-only zero-quantum observation, never another reply.
                 var publication = try driver.drive(a, .none, 0);
                 defer a.free(publication.outcome);
-                publication.guest_work = progress.event.value.cut.guest_work;
+                publication.guest_work = progress.cut.guest_work;
                 return workspaceFinish(
                     self,
                     a,

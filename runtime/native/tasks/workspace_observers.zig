@@ -440,9 +440,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             revision: u64,
             diagnostic: @FieldType(workspace.Observer.Incomplete, "diagnostic"),
         ) !Step {
-            var prepared = try inspectionRuntime(self, a, source);
-            defer prepared.deinit();
-            const code = try prepared.runtime.encode(a);
+            const code = try Inspection.inspectionCode(self, a, source);
             defer a.free(code);
             var pending: ?contracts.Decoded(occurrence.Occurrence) = null;
             defer if (pending) |*value| value.deinit();
@@ -593,11 +591,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             source: workspace.WorkObservation,
         ) !void {
             const incomplete = observer.incomplete.?;
-            var prepared = try inspectionRuntime(self, a, source.work);
-            defer prepared.deinit();
+            const host = self.roots.host();
+            const prepared = try inspectionRuntime(self, a, source.work);
+            defer task_types.releasePrepared(host, prepared);
             const code = try store(self).object(a, incomplete.runtime_code, null);
             defer a.free(code);
-            if (!std.meta.eql(prepared.runtime.identity, incomplete.runtime_code.digest))
+            const identity = try task_types.preparedIdentity(host, prepared);
+            if (!std.meta.eql(identity, incomplete.runtime_code.digest))
                 return error.InvalidArchive;
             if (incomplete.diagnostic == .outer_cut_unavailable) {
                 if (observer.selection.source.level != .outer_execution or
@@ -606,7 +606,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (source.work.runtime_capsule) |ref| {
                     const bytes = try store(self).object(a, ref, null);
                     defer a.free(bytes);
-                    var capsule = try kosmos.RuntimeCapsule.read(a, bytes);
+                    var capsule = try task_types.readCapsule(a, bytes);
                     defer capsule.deinit();
                     if (capsule.value.record.kind != .guest_cut) return error.InvalidArchive;
                 }

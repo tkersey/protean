@@ -2,6 +2,7 @@ const std = @import("std");
 const horos = @import("horos");
 const protean = @import("protean");
 const kosmos = @import("kosmos");
+const kosmos_invocation = @import("invocation.zig");
 const contracts = protean.contracts;
 const model = protean.model_invocation;
 const source = horos.source;
@@ -284,7 +285,7 @@ fn expectNormalized(expected: P.Result, actual: P.Result) !void {
     try std.testing.expectEqualSlices(u8, expected_bytes, actual_bytes);
 }
 
-fn start(program: data.activation.Program, value: Input) !kosmos.invocation.Outcome {
+fn start(program: data.activation.Program, value: Input) !kosmos_invocation.Outcome {
     const bytes = try contracts.encodeOwned(Input, allocator, value);
     defer allocator.free(bytes);
     const invocation_image_0 = try allocator.alloc(
@@ -293,13 +294,13 @@ fn start(program: data.activation.Program, value: Input) !kosmos.invocation.Outc
     );
     defer allocator.free(invocation_image_0);
     _ = try horos.data.program_image.encode(allocator, program, invocation_image_0);
-    return kosmos.invocation.invoke(allocator, .{
+    return kosmos_invocation.invoke(allocator, .{
         .image = invocation_image_0,
         .instance = .{ .initial_args = bytes },
     });
 }
 
-fn expectRequest(outcome: kosmos.invocation.Outcome, value: Input) !void {
+fn expectRequest(outcome: kosmos_invocation.Outcome, value: Input) !void {
     try std.testing.expect(outcome.record == .requested);
     var request_owner_0 = try data.invocation.decode(
         data.invocation.Request,
@@ -350,9 +351,9 @@ fn result(items: []const P.OutputItem) P.Result {
 fn resumeResult(
     comptime Result: type,
     program: data.activation.Program,
-    parked: kosmos.invocation.Outcome,
+    parked: kosmos_invocation.Outcome,
     reply: Result,
-) !kosmos.invocation.Outcome {
+) !kosmos_invocation.Outcome {
     try std.testing.expect(parked.record == .requested);
     var request_owner_1 = try data.invocation.decode(
         data.invocation.Request,
@@ -383,7 +384,7 @@ fn resumeResult(
     );
     defer allocator.free(invocation_image_1);
     _ = try horos.data.program_image.encode(allocator, program, invocation_image_1);
-    return kosmos.invocation.invoke(allocator, .{
+    return kosmos_invocation.invoke(allocator, .{
         .image = invocation_image_1,
         .instance = .{ .state = parked.record.requested.state.? },
         .control = .{ .reply = bytes },
@@ -393,7 +394,7 @@ fn resumeResult(
 fn finish(
     comptime T: type,
     program: data.activation.Program,
-    parked: kosmos.invocation.Outcome,
+    parked: kosmos_invocation.Outcome,
     reply: P.Result,
 ) !contracts.Decoded(T) {
     var outcome = try resumeResult(P.Result, program, parked, reply);
@@ -424,7 +425,7 @@ test "model responder derives held offers and preserves the complete semantic re
         );
         defer allocator.free(invocation_image_2);
         _ = try horos.data.program_image.encode(allocator, compiled.program, invocation_image_2);
-        var parked = try kosmos.invocation.invoke(allocator, .{
+        var parked = try kosmos_invocation.invoke(allocator, .{
             .image = invocation_image_2,
             .instance = .{ .initial_args = bytes },
         });
@@ -578,7 +579,7 @@ test "two scoped model calls retain separate offered sets and post answer contin
     );
     defer allocator.free(invocation_image_3);
     _ = try horos.data.program_image.encode(allocator, compiled.program, invocation_image_3);
-    var first = try kosmos.invocation.invoke(allocator, .{
+    var first = try kosmos_invocation.invoke(allocator, .{
         .image = invocation_image_3,
         .instance = .{ .initial_args = bytes },
     });
@@ -683,7 +684,7 @@ test "model responder executes indexes 31 32 and 63 while an unoffered declarati
     );
     defer allocator.free(invocation_image_4);
     _ = try horos.data.program_image.encode(allocator, compiled.program, invocation_image_4);
-    var parked = try kosmos.invocation.invoke(allocator, .{
+    var parked = try kosmos_invocation.invoke(allocator, .{
         .image = invocation_image_4,
         .instance = .{ .initial_args = bytes },
     });
@@ -827,7 +828,7 @@ fn checkIndependentLimits(program: data.activation.Program) !void {
     }
 }
 
-fn expectManyRequest(comptime Q: type, parked: kosmos.invocation.Outcome) !void {
+fn expectManyRequest(comptime Q: type, parked: kosmos_invocation.Outcome) !void {
     var request_owner_2 = try data.invocation.decode(
         data.invocation.Request,
         allocator,
@@ -877,7 +878,7 @@ fn adaptiveAuthorityInput() Input {
     };
 }
 
-fn expectAdaptivePayload(input: Input, parked: kosmos.invocation.Outcome) !void {
+fn expectAdaptivePayload(input: Input, parked: kosmos_invocation.Outcome) !void {
     var request = try data.invocation.decode(
         data.invocation.Request,
         allocator,
@@ -904,7 +905,7 @@ fn expectAdaptivePayload(input: Input, parked: kosmos.invocation.Outcome) !void 
 
 fn expectAdaptiveAnswers(
     program: data.activation.Program,
-    parked: kosmos.invocation.Outcome,
+    parked: kosmos_invocation.Outcome,
 ) !void {
     inline for (.{ .choose, .other }) |answer| {
         const reply: P.AdaptiveResult = .{
@@ -933,7 +934,7 @@ fn expectAdaptiveAnswers(
 
 fn expectAdaptiveReplay(
     program: data.activation.Program,
-    parked: kosmos.invocation.Outcome,
+    parked: kosmos_invocation.Outcome,
 ) !void {
     const reference: model.AdaptiveContextReference = .{
         .object = .{ .digest = @splat(1), .bytes = 1234 },

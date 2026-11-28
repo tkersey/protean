@@ -59,8 +59,8 @@ Input may be JSON text, a stored source, or a retained value with the exact
 derivation-document schema. Equal-looking JSON with another typed schema rejects.
 
 For example, inspect the bound call in `source.examples.consumerComposition`,
-run Kosmos's authored `RuntimeTransformation.consumer` on that source and site,
-then place its candidate and record steps in the derivation document. Submit it
+compose it with Horos's `source.consumer.compose` on that source and site, then
+place its candidate and record steps in the derivation document. Submit it
 through `program.build`, inspect any rejection, and run the admitted program on
 the desired inputs. A well-typed result-changing candidate rejects at the
 relation phase. A known continuation mismatch can additionally report
@@ -668,6 +668,9 @@ with explicit bindings and completeness. Results distinguish partial absence,
 observed finite agreement and incomparable controls. Preserve the view references
 in `context.materialize.sources` when constructing a query input, then start the
 query from that value reference so its result retains the inspection ancestry.
+These sections and `hypothetical_reply` are informative: Kosmos generates them
+outside its stable contract, so their records may change with any Kosmos release.
+Build from the records a describe call returns, never from remembered bytes.
 
 These are bounded discriminators, not a proof of arbitrary algorithm correctness.
 The acceptance IDs identify the requested relationships. Owner/source inspection
@@ -737,7 +740,7 @@ is claimed.
 Application 9.0.0 uses `protean-workspace/6`, context v8, output v5 and native
 state format 22. Older namespaces require their compatible executable. The
 [dependency lock](../conformance/protean/dependencies.lock.json) binds the published
-Horos 8.1.0 and Kosmos 9.3.0 source archives and their exact commits. The
+Horos 8.1.0 and Kosmos 9.4.0 source archives and their exact commits. The
 [implementation report](semantic-construction-report.md) records the original
 construction qualification, including remote archive transport. `describe-build` records
 the exact compiler, image, package and executable hashes for each platform.

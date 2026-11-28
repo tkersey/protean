@@ -177,7 +177,7 @@ pub const SemanticObservation = struct {
 
 /// One source-derived cut observation and the exact machine that produced it.
 pub const RuntimeTrace = struct {
-    output: @import("kosmos").RuntimeInstrumentation.Output,
+    output: @import("kosmos").Instrumentation.Output,
     capsule: state.Reference,
     dependencies: contracts.Vector(state.Reference, null),
 };

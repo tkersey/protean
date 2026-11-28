@@ -225,17 +225,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return error.InvalidRuntime;
                 try requireSemanticPolicy(
                     self,
-                    kosmos.RuntimeCompiler.approvedRootIdentity(&value.admitted),
-                    kosmos.RuntimeCompiler.checker_identity,
+                    try value.host.approvedRootIdentity(value.admitted),
+                    kosmos.Compiler.checker_identity,
                 );
             }
-            var packaged = try self.roots.retainRuntime();
-            defer packaged.deinit();
+            const host = self.roots.host();
+            const packaged = try self.roots.retainRuntime();
+            defer task_types.releaseRuntime(host, packaged);
             const driver = try evaluator.Driver.openSelected(
                 self.allocator,
+                host,
                 image,
                 .{ .initial_args = start.input },
-                if (selected) |*value| &value.admitted else &packaged,
+                if (selected) |value| value.admitted else packaged,
             );
             self.active = .{
                 .task = start.task_id,

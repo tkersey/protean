@@ -203,34 +203,38 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             };
                 }
 
-                fn replay(ctx: *@This(), prepared: *kosmos.Prepared, fact_key: state.Digest) !void {
-                    var execution = if (ctx.initial_checkpoint) |checkpoint|
-                        try kosmos.Session.restore(ctx.self.allocator, prepared, checkpoint)
+                fn replay(ctx: *@This(), prepared: kosmos.Prepared, fact_key: state.Digest) !void {
+                    const host = ctx.self.roots.host();
+                    const execution = if (ctx.initial_checkpoint) |checkpoint|
+                        try host.restore(prepared, ctx.self.allocator, checkpoint)
                     else
-                        try kosmos.Session.start(
-                            ctx.self.allocator,
+                        try host.start(
                             prepared,
+                            ctx.self.allocator,
                             try store(ctx.self).object(ctx.a, ctx.work.input, null),
                         );
-                    defer execution.deinit();
-                    _ = try kosmos.invocation.advance(&execution, ctx.control, ctx.quantum);
-                    if (execution.transitions != ctx.item.guest_work) return error.InvalidArchive;
-                    var finished =
-                        try kosmos.invocation.finishPublication(ctx.a, &execution, .receipt, null);
-                    defer finished.outcome.deinit();
-                    defer ctx.self.allocator.free(finished.checkpoint.?);
-                    const outcome = try data.invocation.encodeOwned(
-                        data.invocation.Outcome,
-                        ctx.a,
-                        finished.outcome.record,
+                    var retired = false;
+                    defer if (!retired)
+                        evaluator.discardResident(host, execution, ctx.self.allocator, .{});
+                    const finished = try host.publish(
+                        execution,
+                        .{ .encoded = ctx.a },
+                        ctx.control,
+                        .{ .quantum = ctx.quantum, .checkpoint = .receipt },
                     );
+                    const receipt = finished.checkpoint.?;
+                    defer ctx.self.allocator.free(receipt.state);
+                    try host.transferCheckpoint(execution, receipt);
+                    retired = true;
+                    if (finished.guest_work != ctx.item.guest_work) return error.InvalidArchive;
+                    const outcome = finished.outcome.encoded;
                     const expected_checkpoint = ctx.item.checkpoint orelse
                         return error.InvalidArchive;
                     if (!std.meta.eql(
-                        storage.digest(finished.checkpoint.?),
+                        storage.digest(receipt.state),
                         expected_checkpoint.digest,
                     ) or
-                        finished.checkpoint.?.len != expected_checkpoint.bytes or
+                        receipt.state.len != expected_checkpoint.bytes or
                         !std.meta.eql(storage.digest(outcome), ctx.work.outcome.digest) or
                         outcome.len != ctx.work.outcome.bytes)
                         return error.InvalidArchive;
@@ -241,8 +245,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     var program =
                         try workspaceProgram(ctx.self, ctx.a, ctx.task_id, ctx.work.program);
                     defer program.deinit();
-                    var packaged = try ctx.self.roots.retainRuntime();
-                    defer packaged.deinit();
                     const input_reference = if (ctx.prior) |before|
                         before.checkpoint.?
                     else
@@ -259,22 +261,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .runtime = if (ctx.work.runtime) |runtime|
                             runtime.digest
                         else
-                            packaged.identity,
+                            try task_types.packagedIdentity(ctx.self.roots),
                         .initial = ctx.prior == null,
                         .control = storage.digest(encoded_control),
                         .quantum = ctx.quantum,
                     }, ctx.work);
-                    var prepared =
+                    const host = ctx.self.roots.host();
+                    const prepared =
                         try inspectionRuntime(ctx.self, ctx.self.allocator, ctx.work);
-                    defer prepared.deinit();
-                    const fact_key = guestSegmentKey(segment_fact);
+                    defer task_types.releasePrepared(host, prepared);
+                    const fact_key = try guestSegmentKey(segment_fact);
                     if (try validatedGuestSegment(
                         ctx.self,
                         fact_key,
                         segment_fact,
                         ctx.work.outcome,
                     )) return;
-                    try ctx.replay(&prepared, fact_key);
+                    try ctx.replay(prepared, fact_key);
                 }
             };
         }

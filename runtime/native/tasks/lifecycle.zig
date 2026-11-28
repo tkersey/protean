@@ -214,10 +214,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     reference: state.Reference,
                     fn claim(
                         context: *anyopaque,
-                        ref: kosmos.RuntimeCapsule.Reference,
-                        record_value: kosmos.RuntimeCapsule.Record,
-                        _: kosmos.RuntimeCapsule.Reference,
-                    ) !void {
+                        ref: kosmos.Capsule.Reference,
+                        record_value: kosmos.Capsule.Record,
+                        _: kosmos.Capsule.Reference,
+                    ) kosmos.Capsule.ClaimError!void {
                         const owner: *@This() = @ptrCast(@alignCast(context));
                         if (!std.meta.eql(
                             ref.digest,
@@ -226,18 +226,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             !std.meta.eql(
                                 record_value.provenance,
                                 rootProvenance(owner.task),
-                            )) return error.InvalidArchive;
+                            )) return error.UnauthorizedCapsule;
                     }
                 };
                 var owner: Owner = .{ .task = value, .reference = operation_value.capsule };
-                var runtime = try controllerRuntime(
+                const runtime = try controllerRuntime(
                     self,
                     a,
                     value.id,
                     try rootImage(self, a, value),
                     value.controller_runtime,
                 );
-                defer runtime.deinit();
+                defer @import("types.zig").releaseRuntime(self.roots.host(), runtime);
                 const image =
                     try store(self).object(a, try rootImage(self, a, value), null);
                 defer a.free(image);
@@ -245,7 +245,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     self.allocator,
                     value.id,
                     image,
-                    &runtime,
+                    runtime,
                     bytes,
                     .{ .context = &owner, .claim = Owner.claim },
                     .{
@@ -279,13 +279,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.placement_job = null;
             }
             try retire(self, a);
+            if (self.runtime_cache) |cached| {
+                @import("types.zig").releaseRuntime(self.roots.host(), cached.artifact);
+                self.runtime_cache = null;
+            }
             if (self.owns_roots) try self.roots.close();
             self.runnable.deinit(self.allocator);
             self.placement_pending.deinit(self.allocator);
             self.owned.deinit(self.allocator);
             self.checked_workspace_programs.deinit(self.allocator);
             self.checked_workspace_runtimes.deinit(self.allocator);
-            if (self.runtime_cache) |*cached| cached.artifact.deinit();
             self.* = undefined;
         }
         pub fn park(self: *Self, a: std.mem.Allocator) !void {

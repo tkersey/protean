@@ -22,7 +22,7 @@ zig build protean -Doptimize=safe \
 ```
 
 The stable source tuple is [Horos 8.1.0](https://github.com/tkersey/horos/releases/tag/v8.1.0),
-[Kosmos 9.3.0](https://github.com/tkersey/kosmos/releases/tag/v9.3.0), and SQLite 3.53.4.
+[Kosmos 9.4.0](https://github.com/tkersey/kosmos/releases/tag/v9.4.0), and SQLite 3.53.4.
 The [source lock](../conformance/protean/dependencies.lock.json) records the
 exact immutable commits, authenticated GitHub archives, and complete
 source/package inventories under `agent-native-source-lock/v2`. Kosmos owns
@@ -207,10 +207,10 @@ Allocation failure there remains `OutOfMemory`. Every root resident is checked
 when it retires, whether it is replaced by another task, parked, closed or
 finished, and when a reused root first steps or retains its next turn away from
 home. The root declares the core episodes its own core-only calls open
-(retaining an unpublished turn, reading its runtime bytes, switching its
-runtime); a root that has left its realization for the core outside such an
-episode fails test builds with `UndeclaredRealizationFallback`, and product
-services count it in `realization_fallbacks`. Either way the root returns home
+(retaining an unpublished turn, switching its runtime); a root that has left
+its realization for the core outside such an episode fails test builds with
+`UndeclaredRealizationFallback`, and product services count it in
+`realization_fallbacks`. Either way the root returns home
 from its current state at the first step of its next requested turn. The count
 is product-observable: `initialize` reports it when the connection starts and
 `ping` reports its current value, both as a decimal string, or `null` when the

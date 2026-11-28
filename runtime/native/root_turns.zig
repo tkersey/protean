@@ -2,6 +2,7 @@ const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const evaluator = @import("protean_evaluator");
+const kosmos = @import("kosmos");
 const state = @import("state.zig");
 const occurrence = @import("occurrence.zig");
 const storage = @import("store.zig");
@@ -270,6 +271,7 @@ const replay_pumps_max: usize = 1 << 20;
 
 pub const Replay = struct {
     allocator: std.mem.Allocator,
+    host: *kosmos.Host,
     image: []const u8,
     core: *evaluator.Program,
     direct: *evaluator.Program,
@@ -281,13 +283,16 @@ pub const Replay = struct {
     pub fn init(a: std.mem.Allocator, image: []const u8) !Replay {
         const owned = try a.dupe(u8, image);
         errdefer a.free(owned);
-        const core = try evaluator.Program.open(a, owned, .core);
+        const host = try kosmos.Host.create(a, evaluator.host_capacities);
+        errdefer destroyHost(host);
+        const core = try evaluator.Program.open(a, host, owned, .core);
         errdefer closeProgram(core);
         return .{
             .allocator = a,
+            .host = host,
             .image = owned,
             .core = core,
-            .direct = try evaluator.Program.open(a, owned, .direct),
+            .direct = try evaluator.Program.open(a, host, owned, .direct),
         };
     }
 
@@ -296,6 +301,7 @@ pub const Replay = struct {
         self.lanes.deinit(self.allocator);
         closeProgram(self.core);
         closeProgram(self.direct);
+        destroyHost(self.host);
         self.allocator.free(self.image);
     }
 
@@ -376,21 +382,10 @@ pub const Replay = struct {
                 .two_phase => self.core,
                 .publication => self.direct,
             };
-            lane.driver = switch (recorded) {
-                .checkpoint => |reference| started: {
-                    const input = try store.object(self.allocator, reference, null);
-                    defer self.allocator.free(input);
-                    break :started try evaluator.Driver.start(
-                        self.allocator,
-                        program,
-                        .{ .state = input },
-                    );
-                },
-                .initial => |args| try evaluator.Driver.start(
-                    self.allocator,
-                    program,
-                    .{ .initial_args = args },
-                ),
+            lane.driver = self.open(program, recorded, store) catch |err| full: {
+                if (err != error.RegistryFull) return err;
+                for (self.lanes.values()) |*lanes| for (lanes) |*other| stop(other);
+                break :full try self.open(program, recorded, store);
             };
         }
         const driver = lane.driver.?;
@@ -402,6 +397,23 @@ pub const Replay = struct {
         defer self.allocator.free(publication.outcome);
         lane.last = storage.digest(publication.checkpoint);
         return .{ .checkpoint = lane.last, .outcome = storage.digest(publication.outcome) };
+    }
+    fn open(
+        self: *Replay,
+        program: *evaluator.Program,
+        recorded: Input,
+        store: *storage.Store,
+    ) !*evaluator.Driver {
+        const input = switch (recorded) {
+            .checkpoint => |reference| try store.object(self.allocator, reference, null),
+            .initial => |args| return evaluator.Driver.start(
+                self.allocator,
+                program,
+                .{ .initial_args = args },
+            ),
+        };
+        defer self.allocator.free(input);
+        return evaluator.Driver.start(self.allocator, program, .{ .state = input });
     }
 };
 
@@ -432,6 +444,10 @@ pub fn twoPhase(
         if (try driver.pumpCut(evaluator.root_base_quantum)) return driver.drive(a, .none, 0);
     }
     return error.UnfinishedTurn;
+}
+
+fn destroyHost(host: *kosmos.Host) void {
+    host.destroy() catch |err| std.debug.panic("replay host destroy: {s}", .{@errorName(err)});
 }
 
 fn closeProgram(program: *evaluator.Program) void {

@@ -410,8 +410,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer basis.deinit();
             var ancestor = try semanticRuntime(self, a, parent.id, selected.ancestor, basis.value);
             defer ancestor.deinit();
-            const root = kosmos.RuntimeCompiler.approvedRootIdentity(&ancestor.admitted);
-            const checker = kosmos.RuntimeCompiler.checker_identity;
+            const root = try ancestor.host.approvedRootIdentity(ancestor.admitted);
+            const checker = kosmos.Compiler.checker_identity;
             try requireSemanticPolicy(self, root, checker);
             return freezeSemanticDerive(
                 self,
@@ -439,7 +439,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer program.deinit();
             const image = try store(self).object(a, program.value.description.image, null);
             defer a.free(image);
-            const root_bytes = try ancestor.encode(a);
+            const root_bytes = try self.roots.host().encodeRuntime(ancestor, a);
             defer a.free(root_bytes);
             const proposal = try workspaceProposal(self, a, task_id, selected.proposal);
             defer a.free(proposal);
@@ -810,9 +810,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             input: build_job.DeriveInput,
             code: []const u8,
         ) !state.Reference {
-            var admitted = try kosmos.RuntimeArtifact.init(a, code, storage.digest(code));
-            defer admitted.deinit();
-            const lineage = admitted.content.value.lineage orelse return error.InvalidCandidate;
+            const host = self.roots.host();
+            const admitted = try host.admitRuntime(self.allocator, code, storage.digest(code));
+            defer task_types.releaseRuntime(host, admitted);
+            const manifest = try host.runtimeManifest(admitted, a);
+            defer a.free(manifest.text);
+            const lineage = manifest.lineage orelse return error.InvalidCandidate;
             if (!std.meta.eql(lineage.parent, storage.digest(input.ancestor.bytes)) or
                 !std.meta.eql(lineage.root, input.root) or
                 !same(lineage.checker, input.checker.bytes))

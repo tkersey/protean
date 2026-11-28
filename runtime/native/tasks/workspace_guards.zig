@@ -18,6 +18,17 @@ const name = task_types.name;
 const operation = task_types.operation;
 const same = task_types.same;
 
+fn releaseExperiment(host: *kosmos.Host, experiment: kosmos.Experiment) void {
+    host.releaseExperiment(experiment) catch |err| {
+        std.debug.panic("guard experiment release failed: {s}", .{@errorName(err)});
+    };
+}
+
+fn freeSegment(a: std.mem.Allocator, segment: kosmos.ExperimentSegment) void {
+    a.free(segment.checkpoint);
+    a.free(segment.observation);
+}
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const capsuleDependencies = Realization.capsuleDependencies;
@@ -152,7 +163,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn initialGuard(candidate: state.Reference, code: state.Reference) workspace.Guard {
             return .{ .candidate = candidate, .code = code, .revision = 0 };
         }
-        pub fn runtimeProvenance(work: workspace.Work) kosmos.RuntimeCapsule.Provenance {
+        pub fn runtimeProvenance(work: workspace.Work) kosmos.Capsule.Provenance {
             return .{ .execution = work.id, .custody = storage.digest(&work.task), .publication = .{
                 .digest = work.checkpoint.digest,
                 .bytes = work.checkpoint.bytes,
@@ -296,9 +307,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (guard.initialized and guard.continuation == null) return error.InvalidArchive;
             if (guard.continuation != null and guard.disposition != .agreed) {
                 phase = "candidate continuation";
-                var candidate_execution = try workspaceGuardExperiment(self, a, work);
-                defer candidate_execution.deinit();
-                if (guard.initialized != (candidate_execution.stage == .advanced))
+                const host = self.roots.host();
+                const candidate_execution = try workspaceGuardExperiment(self, a, work);
+                defer releaseExperiment(host, candidate_execution);
+                const status = try host.experimentStatus(candidate_execution);
+                if (guard.initialized != (status.stage == .advanced))
                     return error.InvalidArchive;
             }
             phase = "reference";
@@ -319,24 +332,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             work: workspace.Work,
-            reference: *kosmos.Session,
+            expected: []const u8,
         ) !void {
             const guard = work.guard orelse return;
             if (guard.disposition != .agreed) return;
             if (!guard.initialized or guard.continuation == null) return error.InvalidArchive;
-            var candidate = try workspaceGuardExperiment(self, a, work);
-            defer candidate.deinit();
-            if (candidate.stage != .advanced or candidate.phase != .ready)
+            const host = self.roots.host();
+            const candidate = try workspaceGuardExperiment(self, a, work);
+            defer releaseExperiment(host, candidate);
+            const status = try host.experimentStatus(candidate);
+            if (status.stage != .advanced or status.phase != .ready)
                 return error.InvalidArchive;
-            var completed = try candidate.completedSegment(a);
-            defer completed.deinit();
-            const observation =
-                if (reference.view) |view|
-                    view.event.value.observation
-                else
-                    .progressed;
-            const expected = try contracts.encodeOwned(@TypeOf(observation), a, observation);
-            defer a.free(expected);
+            const completed = try host.experimentSegment(candidate, a);
+            defer freeSegment(a, completed);
             if (!std.meta.eql(storage.digest(completed.checkpoint), work.checkpoint.digest) or
                 completed.checkpoint.len != work.checkpoint.bytes or
                 completed.guest_work != work.guest_work or !same(completed.observation, expected))
@@ -350,16 +358,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     guard.continuation == null or
                     (guard.disposition != .incomplete and guard.disposition != .diverged))
                     return error.InvalidArchive;
-                var candidate = try workspaceGuardExperiment(self, a, work);
-                defer candidate.deinit();
-                if (candidate.phase != .ready or candidate.stage != .advanced or
-                    candidate.guest_work != segment.guest_work) return error.InvalidArchive;
+                const host = self.roots.host();
+                const candidate = try workspaceGuardExperiment(self, a, work);
+                defer releaseExperiment(host, candidate);
+                const status = try host.experimentStatus(candidate);
+                if (status.phase != .ready or status.stage != .advanced or
+                    status.guest_work != segment.guest_work) return error.InvalidArchive;
                 const checkpoint = try store(self).object(a, segment.checkpoint, null);
                 defer a.free(checkpoint);
                 const observation = try store(self).object(a, segment.observation, null);
                 defer a.free(observation);
-                var completed = try candidate.completedSegment(a);
-                defer completed.deinit();
+                const completed = try host.experimentSegment(candidate, a);
+                defer freeSegment(a, completed);
                 if (!same(checkpoint, completed.checkpoint) or
                     !same(observation, completed.observation) or
                     segment.guest_work != completed.guest_work) return error.InvalidArchive;
@@ -421,7 +431,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             work: workspace.Work,
-        ) !kosmos.RuntimeExperiment.Experiment {
+        ) !kosmos.Experiment {
             var phase: []const u8 = "program";
             errdefer std.debug.print("guard experiment: {s}\n", .{phase});
             const guard = work.guard orelse return error.GuardUnavailable;
@@ -433,17 +443,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const code = try store(self).object(a, guard.code, null);
             defer a.free(code);
             phase = "candidate artifact admission";
-            var candidate = try kosmos.RuntimeArtifact.init(a, code, guard.code.digest);
-            defer candidate.deinit();
+            const host = self.roots.host();
+            const candidate = try host.admitRuntime(self.allocator, code, guard.code.digest);
+            defer task_types.releaseRuntime(host, candidate);
             phase = "continuation bytes";
             const ref = guard.continuation orelse work.checkpoint;
             const bytes = try store(self).object(a, ref, null);
             defer a.free(bytes);
             phase = "continuation restore";
             if (guard.continuation != null)
-                return kosmos.RuntimeExperiment.Experiment.restore(a, image, &candidate, bytes);
+                return host.restoreExperiment(candidate, self.allocator, image, bytes);
             phase = "initial experiment";
-            return kosmos.RuntimeExperiment.Experiment.init(a, image, &candidate, bytes);
+            return host.startExperiment(candidate, self.allocator, image, bytes);
         }
         fn workspaceGuardCandidateAdvance(
             self: *Self,
@@ -457,15 +468,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Admission {
             var work = initial;
             const guard = &work.guard.?;
-            var candidate = workspaceGuardExperiment(self, a, work) catch |err|
+            const host = self.roots.host();
+            const candidate = workspaceGuardExperiment(self, a, work) catch |err|
                 return workspaceGuardFailure(self, a, parent, work, bytes, err, operation_value);
-            defer candidate.deinit();
-            if (guard.initialized and candidate.phase == .ready)
-                try beginGuardCandidate(a, &candidate, control, guard.guest_quantum);
+            defer releaseExperiment(host, candidate);
+            if (guard.initialized and (try host.experimentStatus(candidate)).phase == .ready)
+                try beginGuardCandidate(a, host, candidate, control, guard.guest_quantum);
             const started = std.Io.Clock.awake.now(self.io);
-            var progress = candidate.pump(base_quantum) catch |err|
+            const progress = host.pumpExperiment(candidate, base_quantum) catch |err|
                 return workspaceGuardFailure(self, a, parent, work, bytes, err, operation_value);
-            defer if (progress == .complete) progress.complete.deinit();
+            defer if (progress == .complete) freeSegment(self.allocator, progress.complete);
             guard.candidate_nanoseconds +|= std.math.cast(u64, @max(
                 0,
                 std.Io.Clock.awake.now(self.io).nanoseconds - started.nanoseconds,
@@ -479,13 +491,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         parent,
                         work,
                         bytes,
-                        &candidate,
+                        candidate,
                         operation_value,
                     );
                 guard.initialized = true;
-                try beginGuardCandidate(a, &candidate, control, guard.guest_quantum);
+                try beginGuardCandidate(a, host, candidate, control, guard.guest_quantum);
             } else if (progress == .complete) {
-                const capsule = try candidate.checkpointOuter(a);
+                const capsule = try host.checkpointExperiment(candidate, a);
                 defer a.free(capsule);
                 guard.disposition = .incomplete;
                 return workspaceGuardRetain(self, a, parent, work, bytes, .{
@@ -493,7 +505,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .segment = progress.complete,
                 }, operation_value);
             }
-            const capsule = try candidate.checkpointOuter(a);
+            const capsule = try host.checkpointExperiment(candidate, a);
             defer a.free(capsule);
             guard.disposition = .incomplete;
             return workspaceGuardRetain(
@@ -560,7 +572,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             work: workspace.Work,
-            segment: kosmos.RuntimeExperiment.Segment,
+            segment: kosmos.ExperimentSegment,
         ) !bool {
             const checkpoint = try store(self).object(a, work.checkpoint, null);
             defer a.free(checkpoint);
@@ -568,16 +580,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn beginGuardCandidate(
             a: std.mem.Allocator,
-            candidate: *kosmos.RuntimeExperiment.Experiment,
+            host: *kosmos.Host,
+            candidate: kosmos.Experiment,
             control: data.invocation.Control,
             quantum: u64,
         ) !void {
             if (control == .reply) {
                 var reply = try data.invocation.decode(data.invocation.Result, a, control.reply);
                 defer reply.deinit();
-                return candidate.begin(.{ .answer = reply.value.value }, quantum);
+                return host.beginExperiment(candidate, .{ .answer = reply.value.value }, quantum);
             }
-            return candidate.begin(switch (control) {
+            return host.beginExperiment(candidate, switch (control) {
                 .none => .none,
                 .resume_yield => .resume_yield,
                 .cancel => |reason| .{ .cancel = reason },
@@ -604,12 +617,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             work: workspace.Work,
             control: []const u8,
-            candidate: *kosmos.RuntimeExperiment.Experiment,
+            candidate: kosmos.Experiment,
             operation_value: GuardOperation,
         ) !Admission {
             var next = work;
             next.guard.?.disposition = .diverged;
-            const capsule = try candidate.checkpointOuter(a);
+            const capsule = try self.roots.host().checkpointExperiment(candidate, a);
             defer a.free(capsule);
             return workspaceGuardRetain(
                 self,
@@ -688,14 +701,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const started = std.Io.Clock.awake.now(self.io);
             if (guard.reference_operation == null)
                 try driver.beginAdvance(control, guard.guest_quantum);
-            var progress = try driver.pump(base_quantum);
-            defer progress.deinit();
+            const progress = try driver.pump(base_quantum);
             const elapsed = std.math.cast(u64, @max(
                 0,
                 std.Io.Clock.awake.now(self.io).nanoseconds - started.nanoseconds,
             )) orelse std.math.maxInt(u64);
             guard.reference_nanoseconds +|= elapsed;
-            if (progress == .event and progress.event.value == .cut)
+            if (progress == .cut)
                 return workspaceGuardCompare(
                     self,
                     a,
@@ -740,8 +752,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var work = initial;
             const guard = &work.guard.?;
             const started = std.Io.Clock.awake.now(self.io);
-            var observed = try driver.runtimeObservation(a);
-            defer observed.deinit();
+            const observed = try driver.runtimeObservation(a);
+            defer a.free(observed.observation);
             const segment = guard.candidate_segment.?;
             var publication = try driver.drive(a, .none, 0);
             publication.guest_work = observed.guest_work;

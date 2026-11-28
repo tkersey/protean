@@ -334,13 +334,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Step {
             const id = operation_value.id;
             try retire(self, a);
-            var runtime = try self.roots.retainRuntime();
-            defer runtime.deinit();
+            const host = self.roots.host();
+            const runtime = try self.roots.retainRuntime();
+            defer @import("types.zig").releaseRuntime(host, runtime);
             const driver = evaluator.Driver.openSelected(
                 self.allocator,
+                host,
                 image,
                 .{ .initial_args = input },
-                &runtime,
+                runtime,
             ) catch |err| return controllerPreparationFailure(
                 self,
                 a,

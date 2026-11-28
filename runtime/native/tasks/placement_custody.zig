@@ -86,20 +86,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         program.value.description.image,
                     )) return error.InvalidRuntime;
             }
-            var packaged = try self.roots.retainRuntime();
-            defer packaged.deinit();
-            const manifest =
-                if (selected) |runtime|
-                    runtime.admitted.content.value.manifest
-                else
-                    packaged.content.value.manifest;
+            const host = self.roots.host();
+            const packaged = try self.roots.retainRuntime();
+            defer task_types.releaseRuntime(host, packaged);
+            const manifest = try host.runtimeManifest(
+                if (selected) |runtime| runtime.admitted else packaged,
+                a,
+            );
+            defer a.free(manifest.text);
             const validation = if (selected) |runtime| runtime.record.value.validation else null;
             return .{
                 .base = storage.digest(manifest.requirements.base),
                 .admission = storage.digest(manifest.requirements.admission),
                 .bridge = storage.digest(manifest.requirements.bridge),
                 .semantics = manifest.source,
-                .private_state = storage.digest(kosmos.RuntimeCapsule.identity),
+                .private_state = storage.digest(kosmos.Capsule.identity),
                 .semantic_root = if (validation) |fact| fact.root else null,
                 .semantic_checker = if (validation) |fact|
                     storage.digest(fact.checker.bytes)

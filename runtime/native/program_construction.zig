@@ -6,11 +6,12 @@ const protean = @import("protean");
 const records = @import("source_records.zig");
 const preflight = @import("source_preflight.zig");
 const contracts = @import("protean_contracts");
+const kosmos = @import("kosmos");
 pub const driver = @import("workspace_driver.zig");
 pub const controller = @import("controller_construction.zig");
 pub const CandidateDocument = struct {
     version: u32,
-    proposal: @import("kosmos").RuntimeCompiler.RecordProposal,
+    proposal: kosmos.Compiler.RecordProposal,
 };
 
 pub const PortInterface = struct {
@@ -155,31 +156,31 @@ pub fn projectionExample(a: std.mem.Allocator) ![]u8 {
 }
 
 pub fn runtimeQuery(a: std.mem.Allocator, retention: bool) ![]u8 {
-    var builder = horos.source.Builder.init(a);
-    defer builder.deinit();
-    const queries = @import("kosmos").RuntimeViews.queries;
-    return records.encode(
-        a,
-        if (retention) try queries.retention(&builder) else try queries.divergence(&builder),
-    );
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const module = if (retention)
+        try kosmos.Programs.retentionQuery(arena.allocator())
+    else
+        try kosmos.Programs.divergenceQuery(arena.allocator());
+    return records.encode(a, module);
 }
 
-pub fn hypotheticalReply(a: std.mem.Allocator) ![]u8 {
-    var builder = horos.source.Builder.init(a);
-    defer builder.deinit();
-    return records.encode(a, try @import("kosmos").RuntimeAnalysis.example(&builder));
+pub fn exampleGuestAnalysis(a: std.mem.Allocator) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    return records.encode(a, try kosmos.Programs.exampleGuestAnalysis(arena.allocator()));
 }
 
 pub fn semanticSource(
     a: std.mem.Allocator,
-    runtime: *const @import("kosmos").RuntimeArtifact,
+    runtime: []const u8,
     guest: @import("state.zig").Reference,
     section: contracts.workspace.SemanticSection,
     page: contracts.workspace.Page,
 ) !@import("json.zig").Value {
-    var exported = try @import("kosmos").RuntimeCompiler.exportSource(a, runtime);
-    defer exported.deinit();
-    const bundle = exported.value;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const bundle = try exportSource(arena.allocator(), runtime);
     return switch (section) {
         .summary => blk: {
             const text = try semanticSummary(a, bundle, guest);
@@ -211,6 +212,14 @@ pub fn semanticSource(
     };
 }
 
+fn exportSource(arena: std.mem.Allocator, runtime: []const u8) !kosmos.Compiler.Lowering {
+    const identity = @import("store.zig").digest(runtime);
+    return switch (try kosmos.Compiler.exportSource(arena, runtime, identity)) {
+        .lowering => |lowering| lowering,
+        .transport => error.InvalidRuntime,
+    };
+}
+
 fn semanticModulePage(
     a: std.mem.Allocator,
     module: horos.source.Module,
@@ -221,7 +230,7 @@ fn semanticModulePage(
 
 fn semanticSummary(
     a: std.mem.Allocator,
-    bundle: @import("kosmos").RuntimeCompiler.SourceBundle,
+    bundle: kosmos.Compiler.Lowering,
     guest: @import("state.zig").Reference,
 ) ![]u8 {
     const json = @import("json.zig");
@@ -284,7 +293,7 @@ fn semanticSummary(
 
 fn semanticModuleSummary(
     a: std.mem.Allocator,
-    value: @import("kosmos").RuntimeCompiler.SourceModule,
+    value: kosmos.Compiler.SourceModule,
 ) !@import("json.zig").Value {
     const json = @import("json.zig");
     var result = json.object();
@@ -301,23 +310,24 @@ pub const SemanticValue = struct { schema: []u8, value: []u8 };
 
 pub fn semanticModuleValue(
     a: std.mem.Allocator,
-    runtime: *const @import("kosmos").RuntimeArtifact,
+    runtime: []const u8,
     selection: contracts.workspace.SemanticModule,
     references: bool,
 ) !SemanticValue {
-    var exported = try @import("kosmos").RuntimeCompiler.exportSource(a, runtime);
-    defer exported.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const exported = try exportSource(arena.allocator(), runtime);
     var extracted: ?horos.source.slice.Output = null;
     defer if (extracted) |*owned| owned.deinit();
     const module = switch (selection) {
-        .generic => exported.value.generic.module,
-        .selected => exported.value.selected.module,
+        .generic => exported.generic.module,
+        .selected => exported.selected.module,
         .helper => |index| blk: {
-            if (index >= exported.value.helpers.len) return error.InvalidReference;
-            break :blk exported.value.helpers[index].source.module;
+            if (index >= exported.helpers.len) return error.InvalidReference;
+            break :blk exported.helpers[index].source.module;
         },
         .slice => |selected| blk: {
-            extracted = try horos.source.slice.extract(a, exported.value.generic.module, .{
+            extracted = try horos.source.slice.extract(a, exported.generic.module, .{
                 .entry = selected.function,
                 .require_pure = true,
             });
@@ -325,14 +335,13 @@ pub fn semanticModuleValue(
         },
     };
     if (references) {
-        var indexed = try @import("kosmos").RuntimeCompiler.sourceReferences(a, module);
-        defer indexed.deinit();
+        const indexed = try kosmos.Programs.sourceReferences(arena.allocator(), module);
         const schema = try @import("values.zig").schemaBytes(records.IndexedDocument, a);
         errdefer a.free(schema);
         const value = try contracts.encodeOwned(records.IndexedDocument, a, .{
             .version = 1,
             .module = module,
-            .references = indexed.value,
+            .references = .{ .source = indexed.source, .users = indexed.users },
         });
         return .{ .schema = schema, .value = value };
     }

@@ -210,19 +210,28 @@ fn runDerive(ctx: registry.Context, input: DeriveInput) ![]u8 {
     } });
 }
 
+fn workerHost(a: std.mem.Allocator) !*kosmos.Host {
+    return kosmos.Host.create(a, .{ .prepared = 0, .resident = 0, .runtime = 2 });
+}
+
+fn destroyWorkerHost(host: *kosmos.Host) void {
+    host.destroy() catch |err| {
+        std.debug.panic("worker host destruction failed: {s}", .{@errorName(err)});
+    };
+}
+
+fn admit(host: *kosmos.Host, a: std.mem.Allocator, bytes: []const u8) !kosmos.RuntimeArtifact {
+    return host.admitRuntime(a, bytes, @import("store.zig").digest(bytes));
+}
+
 fn derive(ctx: registry.Context, input: DeriveInput) ![]u8 {
     const a = ctx.allocator;
     try ctx.checkCancellation();
-    var ancestor = try kosmos.RuntimeArtifact.init(
-        a,
-        input.ancestor.bytes,
-        @import("store.zig").digest(input.ancestor.bytes),
-    );
-    defer ancestor.deinit();
-    if (!std.meta.eql(kosmos.RuntimeCompiler.approvedRootIdentity(&ancestor), input.root))
+    const host = try workerHost(a);
+    defer destroyWorkerHost(host);
+    const ancestor = try admit(host, a, input.ancestor.bytes);
+    if (!std.meta.eql(try host.approvedRootIdentity(ancestor), input.root))
         return error.InvalidRuntime;
-    const guest = try data.program_image.Admitted.decode(a, input.guest.bytes);
-    defer guest.deinit();
     var proposal = try @import("source_records.zig").decodeRecord(
         construction.CandidateDocument,
         a,
@@ -230,10 +239,10 @@ fn derive(ctx: registry.Context, input: DeriveInput) ![]u8 {
     );
     defer proposal.deinit();
     if (proposal.value.version != 1) return error.UnsupportedVersion;
-    const bytes = try kosmos.RuntimeCompiler.deriveRecord(
+    const bytes = try host.deriveRecord(
+        ancestor,
         a,
-        &ancestor,
-        guest,
+        input.guest.bytes,
         proposal.value.proposal,
         .{ .horos_package = @import("native_options").horos_identity },
     );
@@ -266,24 +275,18 @@ fn runValidate(ctx: registry.Context, input: ValidateInput) ![]u8 {
 fn validate(ctx: registry.Context, input: ValidateInput) !void {
     const a = ctx.allocator;
     try ctx.checkCancellation();
-    var ancestor = try kosmos.RuntimeArtifact.init(
-        a,
-        input.ancestor.bytes,
-        @import("store.zig").digest(input.ancestor.bytes),
-    );
-    defer ancestor.deinit();
-    var candidate = try kosmos.RuntimeArtifact.init(
-        a,
-        input.candidate.bytes,
-        @import("store.zig").digest(input.candidate.bytes),
-    );
-    defer candidate.deinit();
-    if (!std.meta.eql(kosmos.RuntimeCompiler.approvedRootIdentity(&ancestor), input.root) or
-        !std.mem.eql(u8, candidate.content.value.manifest.compiler.policy, input.checker.bytes))
+    const host = try workerHost(a);
+    defer destroyWorkerHost(host);
+    const ancestor = try admit(host, a, input.ancestor.bytes);
+    const candidate = try admit(host, a, input.candidate.bytes);
+    const manifest = try host.runtimeManifest(candidate, a);
+    defer a.free(manifest.text);
+    if (!std.meta.eql(try host.approvedRootIdentity(ancestor), input.root) or
+        !std.mem.eql(u8, manifest.policy, input.checker.bytes))
     {
         return error.InvalidRuntime;
     }
-    try kosmos.RuntimeCompiler.validateAgainst(a, &candidate, &ancestor);
+    try host.validateRuntimeAgainst(candidate, ancestor, a);
     try ctx.checkCancellation();
 }
 

@@ -19,7 +19,11 @@ pub const DerivationDocument = struct {
 pub const IndexedDocument = struct {
     version: u32,
     module: horos.source.Module,
-    references: @import("kosmos").RuntimeCompiler.SourceReferences,
+    references: SourceReferences,
+};
+pub const SourceReferences = struct {
+    source: [32]u8,
+    users: []const []const []const horos.source.relation.Relocation.Reference,
 };
 const Error = values.Error;
 

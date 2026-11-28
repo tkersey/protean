@@ -17,6 +17,20 @@ pub fn expectCleanupValue(result: anytype) @typeInfo(@TypeOf(result)).error_unio
         std.debug.panic("test fixture restoration failed: {s}", .{@errorName(err)});
 }
 
+pub fn packagedRoot(roots: *native.evaluator.Roots) ![32]u8 {
+    const host = roots.host();
+    const runtime = try roots.retainRuntime();
+    defer expectCleanup(host.releaseRuntime(runtime));
+    return host.approvedRootIdentity(runtime);
+}
+
+pub fn packagedRuntime(roots: *native.evaluator.Roots, a: std.mem.Allocator) ![]u8 {
+    const host = roots.host();
+    const runtime = try roots.retainRuntime();
+    defer expectCleanup(host.releaseRuntime(runtime));
+    return host.encodeRuntime(runtime, a);
+}
+
 pub fn workspaceRef(
     a: std.mem.Allocator,
     kind: @FieldType(contracts.workspace.Ref, "kind"),

@@ -165,6 +165,7 @@ const BuildGraph = struct {
     public_contracts: *std.Build.Module = undefined,
     public_protean: *std.Build.Module = undefined,
     kosmos: *std.Build.Module = undefined,
+    kosmos_selection: *std.Build.Step.Options = undefined,
     native_admission: *std.Build.Module = undefined,
     host_environment: NativeEnvironment = undefined,
     native_data: *std.Build.Module = undefined,
@@ -767,6 +768,9 @@ const BuildGraph = struct {
             .optimize = s.optimize,
             .imports = &.{.{ .name = "horos_data", .module = s.data }},
         });
+        s.kosmos_selection = s.b.addOptions();
+        s.kosmos_selection.addOption(bool, "checked", false);
+        s.kosmos.addOptions("kosmos_selection", s.kosmos_selection);
         s.native_guard = s.b.addRunArtifact(s.host_tool);
         s.native_guard.addArg("verify-native");
         s.native_guard.addFileArg2(s.b.path("conformance/protean/dependencies.lock.json"), .{});
@@ -893,6 +897,7 @@ const BuildGraph = struct {
             },
         );
         if (s.native_kosmos != s.kosmos) {
+            s.native_kosmos.addOptions("kosmos_selection", s.kosmos_selection);
             s.native_kosmos.addImport("horos", s.native_horos);
             s.native_kosmos.addImport(
                 "packaged_runtime",
@@ -920,8 +925,6 @@ const BuildGraph = struct {
         );
         s.public_environment = public.module;
         s.public_launch = public.launch;
-        const public_evaluator = public.evaluator;
-        const public_options = public.options;
         s.clang_inputs = public.clang_inputs;
         // Executed native checks use the delivered ABI when it runs on this
         // host. This also shares its C library instead of compiling a GNU-only
@@ -937,22 +940,11 @@ const BuildGraph = struct {
             s.native_graph.contracts = s.native_contracts;
         }
         s.checked_kosmos = if (native_on_host) s.native_kosmos else s.kosmos;
-        s.checked_environment = if (native_on_host)
-            s.public_environment
-        else
-            s.host_environment.module;
-        s.checked_evaluator = if (native_on_host)
-            public_evaluator
-        else
-            s.host_environment.evaluator;
-        s.checked_launch = if (native_on_host)
-            public.launch
-        else
-            s.host_environment.launch;
-        s.checked_options = if (native_on_host)
-            public_options
-        else
-            s.host_environment.options;
+        const checked = if (native_on_host) public else s.host_environment;
+        s.checked_environment = checked.module;
+        s.checked_evaluator = checked.evaluator;
+        s.checked_launch = checked.launch;
+        s.checked_options = checked.options;
     }
 
     fn workspaceGeneral(s: *BuildGraph) void {
@@ -1590,6 +1582,10 @@ const BuildGraph = struct {
             rejected.step.dependOn(s.native_graph.gate);
             blind.dependOn(&rejected.step);
         }
+        s.launchModuleControl(blind);
+    }
+
+    fn launchModuleControl(s: *BuildGraph, blind: *std.Build.Step) void {
         const native_scope = s.b.allocator.create(std.Build.Module) catch @panic("out of memory");
         native_scope.init(s.b, .{ .existing = s.checked_environment });
         native_scope.root_source_file = s.b.path("test/compile_fail/realization_launch_module.zig");
@@ -1850,14 +1846,7 @@ fn nativeEnvironment(
     realizations: Realizations,
 ) NativeEnvironment {
     const b = host_tool.step.owner;
-    const options = b.addOptions();
-    options.addOption(
-        []const u8,
-        "horos_identity",
-        @import("build.zig.zon").dependencies.horos.hash,
-    );
-    options.addOption(u32, "state_format", @import("build_native.zig").state_format);
-    options.addOption([]const u8, "host_version", @import("build.zig.zon").version);
+    const options = nativeOptions(b);
     const launch = launchModule(b, target, optimize, kosmos, data, contracts, realizations);
     const evaluator = b.createModule(.{
         .root_source_file = b.path("runtime/native/executor.zig"),
@@ -1908,6 +1897,18 @@ fn nativeEnvironment(
         .options = options,
         .clang_inputs = library.clang_inputs,
     };
+}
+
+fn nativeOptions(b: *std.Build) *std.Build.Step.Options {
+    const options = b.addOptions();
+    options.addOption(
+        []const u8,
+        "horos_identity",
+        @import("build.zig.zon").dependencies.horos.hash,
+    );
+    options.addOption(u32, "state_format", @import("build_native.zig").state_format);
+    options.addOption([]const u8, "host_version", @import("build.zig.zon").version);
+    return options;
 }
 
 fn launchModule(

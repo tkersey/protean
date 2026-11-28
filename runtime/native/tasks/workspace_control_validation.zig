@@ -156,7 +156,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 null,
                             );
                             defer selected.deinit();
-                            required = selected.admitted.content.value.hooks.enabled();
+                            required = selected.hooks.enabled();
                         }
                         if (ctx.item.runtime_trace != required) return error.InvalidArchive;
                     } else if (ctx.command != null and ctx.command.? == .realize) {
@@ -179,10 +179,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                         try store(ctx.self).object(ctx.a, current_capsule, null);
                                     defer ctx.a.free(after_bytes);
                                     var previous =
-                                        try kosmos.RuntimeCapsule.read(ctx.a, before_bytes);
+                                        try task_types.readCapsule(ctx.a, before_bytes);
                                     defer previous.deinit();
                                     var current =
-                                        try kosmos.RuntimeCapsule.read(ctx.a, after_bytes);
+                                        try task_types.readCapsule(ctx.a, after_bytes);
                                     defer current.deinit();
                                     if (current.value.record.outer_revision <=
                                         previous.value.record.outer_revision or
@@ -347,7 +347,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const capsule_bytes =
                         try store(ctx.self).object(ctx.a, ctx.item.runtime_capsule.?, null);
                     defer ctx.a.free(capsule_bytes);
-                    var capsule = try kosmos.RuntimeCapsule.read(ctx.a, capsule_bytes);
+                    var capsule = try task_types.readCapsule(ctx.a, capsule_bytes);
                     defer capsule.deinit();
                     if (!same(@tagName(capsule.value.record.kind), @tagName(selection.level)))
                         return error.InvalidArchive;

@@ -5,6 +5,7 @@ const protean = @import("protean");
 const native = @import("protean_native");
 const horos = @import("horos");
 const kosmos = @import("kosmos");
+const AllocationBudget = @import("allocation_budget.zig").Budget;
 const t = @import("adaptive_types");
 const environment = @import("adaptive_environment");
 const protocol = horos.data.invocation;
@@ -522,7 +523,7 @@ test "compiled catalog composes coverage and orphan grouping and reuses exact BP
         .{ .component = "map", .operation = "join" },
         .{ .component = "map", .operation = "classify" },
     });
-    var scratch: kosmos.AllocationBudget = .{ .parent = a, .limit = 16 * 1024 * 1024 };
+    var scratch: AllocationBudget = .{ .parent = a, .limit = 16 * 1024 * 1024 };
     const product = try engine.construct(
         a,
         scratch.allocator(),
@@ -1125,7 +1126,7 @@ fn installInvalidOutput(
 }
 
 fn adaptiveRecovery(comptime correction: bool, comptime recovery_probe: RecoveryProbe) !void {
-    var budget: kosmos.AllocationBudget = .{
+    var budget: AllocationBudget = .{
         .parent = std.testing.allocator,
         .limit = 64 * 1024 * 1024,
     };
@@ -1191,9 +1192,8 @@ fn adaptiveRecovery(comptime correction: bool, comptime recovery_probe: Recovery
 
 const long_task: [2048]u8 = @splat('T');
 const long_followup: [2048]u8 = @splat('F');
-const RecoveryProbe = enum { none, imported, snapshot, provider, malformed };
+const RecoveryProbe = enum { snapshot, provider, malformed };
 const RecoveryProgress = enum { next, completed, handled };
-const CaptureRestart = struct { attempt: [32]u8, capture: []const u8, archive: ?[]const u8 };
 const AdaptiveProgress = struct {
     model_calls: usize = 0,
     last_model_capture: ?[32]u8 = null,
@@ -1304,15 +1304,12 @@ fn checkAdaptiveRestart(
 
 fn adaptiveReply(
     comptime correction: bool,
-    comptime recovery_probe: RecoveryProbe,
     fixture: anytype,
     state: *AdaptiveProgress,
-    scratch: *kosmos.AllocationBudget,
     frame: std.mem.Allocator,
     task: [16]u8,
     work: anytype,
     request: anytype,
-    saved: anytype,
 ) ![]const u8 {
     const context: native.Context = .{
         .allocator = frame,
@@ -1324,18 +1321,6 @@ fn adaptiveReply(
     };
     return if (work.entry.declaration.capture) |adapter| blk: {
         state.maximum_prepared = @max(state.maximum_prepared, work.prepared.?.len);
-        if (recovery_probe == .imported and state.restarted and work.entry.declaration.inference)
-            try checkImportedPreparation(
-                fixture,
-                state,
-                scratch,
-                frame,
-                task,
-                work,
-                request,
-                saved,
-                adapter,
-            );
         if (work.entry.declaration.inference and state.model_calls == 8)
             try checkLongRecoveryInput(frame, work);
         if (correction and work.entry.declaration.inference and state.model_calls >= 13)
@@ -1427,9 +1412,8 @@ fn reconcileCapture(
 fn restartAdaptiveCapture(
     fixture: anytype,
     state: *AdaptiveProgress,
-    scratch: *kosmos.AllocationBudget,
+    scratch: *AllocationBudget,
     task: [16]u8,
-    pending: CaptureRestart,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(scratch.allocator());
     defer arena.deinit();
@@ -1438,32 +1422,6 @@ fn restartAdaptiveCapture(
     (fixture.service_live.*) = false;
     try fixture.namespace.close();
     (fixture.namespace_live.*) = false;
-    if (pending.archive) |archive_path| {
-        var capture = try protean.contracts.decodeOwned(CaptureRecord, frame, pending.capture);
-        defer capture.deinit();
-        const copied_path = try std.fmt.allocPrint(
-            fixture.permanent,
-            "{s}/imported",
-            .{fixture.directory},
-        );
-        var copied_namespace = try native.Namespace.open(fixture.a, fixture.io, copied_path);
-        defer expectCleanup("copied_namespace.close", copied_namespace.close());
-        var copied = try recoveryService(fixture, &copied_namespace);
-        defer expectCleanup("copied.close", copied.close(frame));
-        _ = try copied.importCheckpoint(frame, "adaptive-capture-import", archive_path);
-        var copied_capture = try protean.contracts.decodeOwned(
-            CaptureRecord,
-            frame,
-            (try copied_namespace.store.recordBytes(frame, "capture", pending.attempt, task)).?,
-        );
-        defer copied_capture.deinit();
-        try std.testing.expectEqualDeep(capture.value, copied_capture.value);
-        try std.testing.expectError(
-            error.CustodyNotLocal,
-            copied.resumeTask(frame, "copy-capture-resume", task, 1),
-        );
-        try std.testing.expectEqual(.idle, try copied.pump(frame));
-    }
     (fixture.namespace.*) = try native.Namespace.open(fixture.a, fixture.io, fixture.path);
     (fixture.namespace_live.*) = true;
     (fixture.service.*) = try recoveryService(fixture, fixture.namespace);
@@ -1550,9 +1508,9 @@ fn adaptiveRecoveryFrame(
     comptime recovery_probe: RecoveryProbe,
     fixture: anytype,
     state: *AdaptiveProgress,
-    scratch: *kosmos.AllocationBudget,
+    scratch: *AllocationBudget,
     task: [16]u8,
-    restart: *?CaptureRestart,
+    restart: *bool,
 ) !RecoveryProgress {
     var arena = std.heap.ArenaAllocator.init(scratch.allocator());
     defer arena.deinit();
@@ -1572,7 +1530,6 @@ fn adaptiveRecoveryFrame(
             recovery_probe,
             fixture,
             state,
-            scratch,
             frame,
             task,
             restart,
@@ -1621,8 +1578,8 @@ fn adaptiveRecoveryLoop(
     );
     // Preserve the complete recovery trace across evaluator micro-suspensions.
     for (0..4096) |_| {
-        var restart: ?CaptureRestart = null;
-        var scratch: kosmos.AllocationBudget = .{ .parent = fixture.a, .limit = 64 * 1024 * 1024 };
+        var restart = false;
+        var scratch: AllocationBudget = .{ .parent = fixture.a, .limit = 64 * 1024 * 1024 };
         defer state.maximum_scratch = @max(state.maximum_scratch, scratch.peak);
         switch (try adaptiveRecoveryFrame(
             correction,
@@ -1637,7 +1594,7 @@ fn adaptiveRecoveryLoop(
             .completed => break,
             .handled => return,
         }
-        if (restart) |pending| try restartAdaptiveCapture(fixture, state, &scratch, task, pending);
+        if (restart) try restartAdaptiveCapture(fixture, state, &scratch, task);
     }
     try finishAdaptiveRecovery(correction, fixture, state, task);
 }
@@ -2439,77 +2396,6 @@ fn submitRecoveryTask(service: *native.tasks.Service(t), permanent: std.mem.Allo
     );
 
     return task;
-}
-
-fn checkImportedPreparation(
-    fixture: anytype,
-    state: *AdaptiveProgress,
-    scratch: *kosmos.AllocationBudget,
-    frame: std.mem.Allocator,
-    task: [16]u8,
-    work: anytype,
-    request: anytype,
-    saved: anytype,
-    adapter: native.registry.CaptureAdapter,
-) !void {
-    errdefer expectCleanup("fixture.service.unknown", fixture.service.unknown(frame, work));
-    var probe_arena = std.heap.ArenaAllocator.init(scratch.allocator());
-    defer probe_arena.deinit();
-    const probe = probe_arena.allocator();
-    const projection = struct {
-        adapter: native.registry.CaptureAdapter,
-        payload: []const u8,
-        pub fn run(this: @This(), ctx: native.registry.ProjectionContext) ![]u8 {
-            return this.adapter.prepare(ctx, this.payload);
-        }
-    }{ .adapter = adapter, .payload = try work.entry.payload(
-        probe,
-        request.value.binding.payload,
-    ) };
-    const binding: native.registry.ProjectionBinding = .{
-        .task = task,
-        .tenant = fixture.profile.authority.tenant,
-        .profile = fixture.profile.bytes,
-        .application = fixture.application.image_identity,
-        .resources = saved.value.resources.items,
-        .controller = work.controller_projection,
-    };
-    _ = try fixture.namespace.store.project(
-        []u8,
-        probe,
-        fixture.handlers,
-        binding,
-        projection,
-    );
-    const cache = &fixture.namespace.store.context_cache;
-    cache.hits = 0;
-    cache.misses = 0;
-    cache.ancestry_bytes = 0;
-    cache.object_reads = 0;
-    cache.object_bytes = 0;
-    const repeated = try fixture.namespace.store.project(
-        []u8,
-        probe,
-        fixture.handlers,
-        binding,
-        projection,
-    );
-    try std.testing.expectEqualSlices(u8, work.prepared.?, repeated);
-    std.debug.print(
-        "same-service import model_calls={d} hits={d} misses={d} ancestry_" ++
-            "bytes={d} reads={d} bytes={d}\n",
-        .{
-            state.model_calls,
-            cache.hits,
-            cache.misses,
-            cache.ancestry_bytes,
-            cache.object_reads,
-            cache.object_bytes,
-        },
-    );
-    try std.testing.expectEqual(@as(u64, 1), cache.hits);
-    try std.testing.expectEqual(@as(u64, 0), cache.misses);
-    try std.testing.expectEqual(@as(u64, 0), cache.ancestry_bytes);
 }
 
 fn checkLongRecoveryInput(frame: std.mem.Allocator, work: anytype) !void {
@@ -3448,12 +3334,11 @@ fn checkUnknownRecovery(
 }
 
 fn retainCaptureRestart(
-    comptime recovery_probe: RecoveryProbe,
     fixture: anytype,
     frame: std.mem.Allocator,
     task: [16]u8,
     work: anytype,
-    restart: *?CaptureRestart,
+    restart: *bool,
 ) !void {
     // No interpretation, receipt publication or Kosmos successor has
     // run after the raw control response became durable.
@@ -3466,19 +3351,7 @@ fn retainCaptureRestart(
     var capture = try protean.contracts.decodeOwned(CaptureRecord, frame, raw);
     defer capture.deinit();
     try std.testing.expect(capture.value.projection == null);
-    const imported_archive: ?[]const u8 = if (recovery_probe == .imported) try std.fmt.allocPrint(
-        fixture.permanent,
-        "{s}/captured.agnx",
-        .{fixture.directory},
-    ) else null;
-    if (imported_archive) |archive_path| {
-        _ = try fixture.service.exportCheckpoint(frame, task, archive_path);
-    }
-    restart.* = .{
-        .attempt = work.attempt,
-        .capture = try fixture.permanent.dupe(u8, raw),
-        .archive = imported_archive,
-    };
+    restart.* = true;
 }
 
 fn checkImportedRecoveryAdmission(
@@ -3732,27 +3605,15 @@ fn acquireRecoveryWork(
     comptime recovery_probe: RecoveryProbe,
     fixture: anytype,
     state: *AdaptiveProgress,
-    scratch: *kosmos.AllocationBudget,
     frame: std.mem.Allocator,
     task: [16]u8,
-    restart: *?CaptureRestart,
+    restart: *bool,
     work: anytype,
     saved: anytype,
 ) !RecoveryProgress {
     var request = try protocol.decode(protocol.Request, frame, work.request);
     defer request.deinit();
-    const reply = try adaptiveReply(
-        correction,
-        recovery_probe,
-        fixture,
-        state,
-        scratch,
-        frame,
-        task,
-        work,
-        request,
-        saved,
-    );
+    const reply = try adaptiveReply(correction, fixture, state, frame, task, work, request);
     const inference = work.entry.declaration.inference;
     if (recovery_probe == .malformed and inference) {
         try malformedCapture(fixture, frame, task, work);
@@ -3777,7 +3638,7 @@ fn acquireRecoveryWork(
     try fixture.service.acquire(frame, work, reply);
     if (inference) state.last_model_capture = work.attempt;
     if (inference and state.model_calls == 8 and !state.restarted)
-        try retainCaptureRestart(recovery_probe, fixture, frame, task, work, restart);
+        try retainCaptureRestart(fixture, frame, task, work, restart);
 
     return .next;
 }

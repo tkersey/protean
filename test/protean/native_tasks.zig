@@ -4,6 +4,7 @@ const protean = @import("protean");
 const horos = @import("horos");
 const native = @import("protean_native");
 const kosmos = @import("kosmos");
+const AllocationBudget = @import("allocation_budget.zig").Budget;
 const expectCleanup = @import("workspace_test_support.zig").expectCleanup;
 
 test "recursive participant native execution restores repeated typed demand" {
@@ -14,7 +15,7 @@ const protocol = horos.data.invocation;
 const evaluator = @import("protean_launch");
 
 const Launch = struct {
-    selection: ?kosmos.Realization = null,
+    selection: ?evaluator.Realization = null,
     launched: ?evaluator.Launched = null,
 
     fn roots(
@@ -33,7 +34,7 @@ const Launch = struct {
         a: std.mem.Allocator,
         image: []const u8,
         profile: *native.tasks.Profile,
-        selection: ?kosmos.Realization,
+        selection: ?evaluator.Realization,
     ) !void {
         self.close();
         self.selection = selection;
@@ -2296,7 +2297,7 @@ fn checkLargeArtifactBudget(
 ) !void {
     // Test-local allocation pressure proves bounded chunk reads. These bytes
     // are not a production SQLite, worker, or host heap policy.
-    var budget: kosmos.AllocationBudget = .{ .parent = a, .limit = 64 * 1024 * 1024 };
+    var budget: AllocationBudget = .{ .parent = a, .limit = 64 * 1024 * 1024 };
     const bounded = budget.allocator();
     const reservation = try bounded.alloc(u8, 32 * 1024 * 1024);
     defer bounded.free(reservation);
@@ -2537,7 +2538,7 @@ const LargeResultEnvironment = struct {
     profile: native.tasks.Profile,
     path: []const u8,
     directory: []const u8,
-    budget: *kosmos.AllocationBudget,
+    budget: *AllocationBudget,
 };
 
 const LargeResults = struct { ids: [2][16]u8, artifacts: [2][32]u8 };
@@ -2553,7 +2554,7 @@ fn largeResultRuntime(
 ) !void {
     // Authoring/image bytes above model build-time work and embedded read-only
     // assets. All runtime owners below share the real 64MiB allocation budget.
-    var budget: kosmos.AllocationBudget = .{ .parent = harness, .limit = 64 * 1024 * 1024 };
+    var budget: AllocationBudget = .{ .parent = harness, .limit = 64 * 1024 * 1024 };
     errdefer std.debug.print("large-result memory: live={d} peak={d} required={d} limit={d}\n", .{
         budget.live,
         budget.peak,
@@ -2719,7 +2720,7 @@ fn largeResultResponses(
     comptime Types: type,
     a: std.mem.Allocator,
     service: *native.tasks.Service(Types),
-    budget: *kosmos.AllocationBudget,
+    budget: *AllocationBudget,
     results: LargeResults,
     encoded: []const u8,
     expected_digest: [32]u8,
@@ -4144,7 +4145,7 @@ fn inspectLargeUtf8Result(
         native.json.string(try a.dupe(u8, &std.fmt.bytesToHex(task_id, .lower))),
     );
     // The response view must fit independently of the multi-megabyte wire value.
-    var response_budget: kosmos.AllocationBudget = .{ .parent = parent, .limit = 256 * 1024 };
+    var response_budget: AllocationBudget = .{ .parent = parent, .limit = 256 * 1024 };
     var response_arena = std.heap.ArenaAllocator.init(response_budget.allocator());
     defer response_arena.deinit();
     const result = try client.call(response_arena.allocator(), .@"task.result", params);
@@ -4294,7 +4295,7 @@ fn launchRealizationLaw() !void {
     const yielder = try fixture.service.submit(fixture.frame, "relaunched-yielder", 0);
     try std.testing.expect(try fixture.service.pump(fixture.frame) == .progressed);
     var execution: u64 = 1;
-    for ([_]kosmos.Realization{ .direct, .lockstep, .core }) |selected| {
+    for ([_]evaluator.Realization{ .direct, .lockstep, .core }) |selected| {
         execution = try relaunchYielder(&fixture, yielder.receipt.task, selected, execution);
     }
     try std.testing.expectEqual(4, execution);
@@ -4305,7 +4306,7 @@ fn launchRealizationLaw() !void {
 fn relaunchYielder(
     fixture: *FairSchedulingFixture,
     id: [16]u8,
-    selected: kosmos.Realization,
+    selected: evaluator.Realization,
     execution: u64,
 ) !u64 {
     try fixture.service.close(fixture.a);
@@ -9179,14 +9180,14 @@ const ControllerMicroprogressFixture = struct {
     }
 
     fn deferPhysicalPublication(self: *ControllerMicroprogressFixture, task: [16]u8) !void {
-        while (true) {
+        for (0..1024) |_| {
             if (self.imported.active) |active|
                 if (active.subject == .root and std.meta.eql(active.task, task)) {
                     if (active.root_control != null) break;
                     try self.handImportedRoot(task);
                 };
             try std.testing.expectEqual(.progressed, try self.imported.pump(self.frame));
-        }
+        } else return error.TestUnexpectedResult;
         try self.finishPhysicalCut();
         self.failing.fail_index = self.failing.alloc_index;
         self.failing.resize_fail_index = self.failing.resize_index;
@@ -9664,7 +9665,7 @@ const generated_quanta_steps_max = 320;
 
 fn generatedQuantaLaw() !void {
     var total: native.testing.root_turns.Quanta = .{};
-    var selected: kosmos.Realization = undefined;
+    var selected: evaluator.Realization = undefined;
     for (0..generated_quanta_seeds) |seed| {
         errdefer std.debug.print("generated quanta seed {d}\n", .{seed});
         const measured = try generatedQuanta(seed);
@@ -9688,7 +9689,7 @@ const GeneratedTask = struct { id: [16]u8, cancel: bool, cancelled: bool = false
 
 const GeneratedQuanta = struct {
     quanta: native.testing.root_turns.Quanta,
-    realization: kosmos.Realization,
+    realization: evaluator.Realization,
 };
 
 fn generatedQuanta(seed: u64) !GeneratedQuanta {
@@ -9841,13 +9842,13 @@ fn law(outcome: anyerror!void) anyerror!void {
 }
 
 fn expectRealizationTranscripts(
-    comptime scenario: fn (std.mem.Allocator, kosmos.Realization) anyerror!RealizationTranscript,
+    comptime scenario: fn (std.mem.Allocator, evaluator.Realization) anyerror!RealizationTranscript,
 ) !usize {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const reference = try scenario(a, .core);
-    for ([_]kosmos.Realization{ .direct, .lockstep }) |selected| {
+    for ([_]evaluator.Realization{ .direct, .lockstep }) |selected| {
         errdefer std.debug.print("realization transcript diverged: {s}\n", .{@tagName(selected)});
         const candidate = try scenario(a, selected);
         try RealizationTranscript.expectEqual(reference, candidate);
@@ -9880,7 +9881,7 @@ test "root drive faults retry without a fence and post-drive storage faults fenc
 
 fn driveFaultLaw() !void {
     var reference: ?[4]SettledCut = null;
-    for ([_]kosmos.Realization{ .core, .direct, .lockstep }) |selected| {
+    for ([_]evaluator.Realization{ .core, .direct, .lockstep }) |selected| {
         errdefer std.debug.print("settled drive faults diverged: {s}\n", .{@tagName(selected)});
         const cuts = try settledFaults(selected);
         for (cuts[1..]) |cut| try std.testing.expectEqualDeep(cuts[0], cut);
@@ -9889,7 +9890,7 @@ fn driveFaultLaw() !void {
     }
 }
 
-fn fairRealizationOwner(fixture: *FairSchedulingFixture, selected: kosmos.Realization) !void {
+fn fairRealizationOwner(fixture: *FairSchedulingFixture, selected: evaluator.Realization) !void {
     try fixture.initAssets();
     try fixture.initHandlers();
     fixture.launch.selection = selected;
@@ -9899,7 +9900,7 @@ fn fairRealizationOwner(fixture: *FairSchedulingFixture, selected: kosmos.Realiz
 
 fn fairRoundTranscript(
     a: std.mem.Allocator,
-    selected: kosmos.Realization,
+    selected: evaluator.Realization,
 ) anyerror!RealizationTranscript {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
@@ -9979,7 +9980,7 @@ fn expectConsumedReply(
 
 fn settledCancelTranscript(
     a: std.mem.Allocator,
-    selected: kosmos.Realization,
+    selected: evaluator.Realization,
 ) anyerror!RealizationTranscript {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
@@ -9990,16 +9991,14 @@ fn settledCancelTranscript(
     const pending = try fairOccurrence(&fixture, id);
     _ = try fixture.service.requestCancel(fixture.frame, "cancel-settled", id, "stop");
     try std.testing.expectEqual(id, fixture.service.active.?.task);
-    var statistics: kosmos.Statistics = .{};
-    try witness.setStatistics(fixture.service.active.?.driver.root, &statistics);
+    try witness.observeStatistics(fixture.service.active.?.driver.root);
     const replied = try fixture.service.pump(fixture.frame);
     _ = try expectDrivingFormsAgree(&fixture.service, witness);
     try std.testing.expectEqual(.progressed, replied);
     try expectQuantumZeroReply(&fixture, id, pending);
     const root = fixture.service.active.?.driver.root;
     try std.testing.expectEqual(selected, try witness.rootRealization(root));
-    try witness.setStatistics(root, null);
-    try std.testing.expectEqual(0, statistics.transitions);
+    try std.testing.expectEqual(0, (try witness.statistics(root)).transitions);
     const cancelling = try fixture.service.pump(fixture.frame);
     _ = try expectDrivingFormsAgree(&fixture.service, witness);
     try std.testing.expectEqual(.progressed, cancelling);
@@ -10040,7 +10039,7 @@ const RealizationTerminalTypes = struct {
 
 fn terminalTranscript(
     a: std.mem.Allocator,
-    selected: kosmos.Realization,
+    selected: evaluator.Realization,
 ) anyerror!RealizationTranscript {
     const Types = RealizationTerminalTypes;
     const harness = std.testing.allocator;
@@ -10090,7 +10089,7 @@ fn terminalOwner(
     assets: native.discovery.Assets,
     application: *native.discovery.Application,
     handlers: native.Registry,
-    selected: kosmos.Realization,
+    selected: evaluator.Realization,
 ) !RealizationTranscript {
     var namespace = try native.Namespace.open(std.testing.allocator, std.testing.io, path);
     defer expectCleanup(namespace.close());
@@ -10128,7 +10127,7 @@ fn terminalOwner(
 
 fn residentTranscript(
     a: std.mem.Allocator,
-    selected: kosmos.Realization,
+    selected: evaluator.Realization,
 ) anyerror!RealizationTranscript {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
@@ -10166,18 +10165,18 @@ fn residentTranscript(
 fn expectResidentHandoff(
     fixture: *ControllerMicroprogressFixture,
     peer: [16]u8,
-    selected: kosmos.Realization,
+    selected: evaluator.Realization,
 ) !void {
     const active = fixture.service.active.?;
     const witness = fixture.launch.witness();
     try std.testing.expect(active.root_control == null and
         !active.driver.root.awaitingPublication());
     try std.testing.expectEqual(selected, try witness.rootRealization(active.driver.root));
-    var statistics: kosmos.Statistics = .{};
-    try witness.setStatistics(active.driver.root, &statistics);
+    try witness.observeStatistics(active.driver.root);
     try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
     try std.testing.expectEqual(peer, fixture.service.active.?.task);
-    try std.testing.expectEqual(0, statistics.state_projections);
+    const retired = witness.retiredStatistics() orelse return error.ProjectedRetirement;
+    try std.testing.expectEqual(0, retired.state_projections);
 }
 
 const SettledCut = struct {
@@ -10197,7 +10196,7 @@ const RootDriveProbe = struct {
 
 const SettledFault = enum { frame, service };
 
-fn settledFaults(selected: kosmos.Realization) ![4]SettledCut {
+fn settledFaults(selected: evaluator.Realization) ![4]SettledCut {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fairRealizationOwner(&fixture, selected);
@@ -10227,7 +10226,7 @@ fn faultSettledDrive(
     fixture: *FairSchedulingFixture,
     fault: SettledFault,
     id: [16]u8,
-    selected: kosmos.Realization,
+    selected: evaluator.Realization,
 ) !bool {
     var frame = std.testing.FailingAllocator.init(fixture.frame, .{});
     const head = fixture.namespace.store.head;
@@ -10437,24 +10436,49 @@ test "executor outward values agree across core direct and lockstep" {
     try law(executorOutwardLaw());
 }
 
+test "executor origin follows the image and the runtime" {
+    const image = try outwardImage();
+    var other = image;
+    other[other.len - 1] +%= 1;
+    for ([_]evaluator.Realization{ .core, .direct, .lockstep }) |selected| {
+        const launched = try evaluator.launch(std.testing.allocator, &image, selected);
+        defer launched.close() catch |err| {
+            std.debug.panic("origin roots close failed: {s}", .{@errorName(err)});
+        };
+        const roots = launched.roots;
+        const host = roots.host();
+        const runtime = try roots.retainRuntime();
+        defer host.releaseRuntime(runtime) catch |err| {
+            std.debug.panic("origin runtime release failed: {s}", .{@errorName(err)});
+        };
+        const packaged = try host.artifactIdentity(runtime);
+        const own = evaluator.referenceOf(&image);
+        const foreign = evaluator.referenceOf(&other);
+        try std.testing.expectEqual(.program, roots.origin(own, null));
+        try std.testing.expectEqual(.program, roots.origin(own, packaged));
+        try std.testing.expectEqual(.selected, roots.origin(foreign, null));
+        try std.testing.expectEqual(.selected, roots.origin(foreign, packaged));
+    }
+}
+
 const OutwardCut = struct { checkpoint: [32]u8, outcome: [32]u8 };
 
 const ExecutorOutward = struct {
     admitted: OutwardCut,
-    retained: kosmos.RuntimeCapsule.Envelope,
+    retained: kosmos.Capsule.Envelope,
     retained_control: protocol.Control,
     retained_quantum: u64,
     restored: OutwardCut,
     runtime: [32]u8,
-    prepared: kosmos.Realization,
-    decision: kosmos.RuntimeCapsule.SwitchDecision,
-    source: kosmos.RuntimeCapsule.Envelope,
-    target: kosmos.RuntimeCapsule.Envelope,
+    prepared: evaluator.Realization,
+    decision: kosmos.Capsule.SwitchDecision,
+    source: kosmos.Capsule.Envelope,
+    target: kosmos.Capsule.Envelope,
     realized: OutwardCut,
     completed: OutwardCut,
 };
 
-const outward_provenance: kosmos.RuntimeCapsule.Provenance = .{
+const outward_provenance: kosmos.Capsule.Provenance = .{
     .execution = @splat(1),
     .custody = @splat(2),
     .publication = null,
@@ -10464,37 +10488,47 @@ fn executorOutwardLaw() !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const reference = try executorOutward(arena.allocator(), .core);
-    for ([_]kosmos.Realization{ .direct, .lockstep }) |selected| {
+    for ([_]evaluator.Realization{ .direct, .lockstep }) |selected| {
         errdefer std.debug.print("executor outward values diverged: {s}\n", .{@tagName(selected)});
         const candidate = try executorOutward(arena.allocator(), selected);
         try std.testing.expectEqualDeep(reference, candidate);
     }
 }
 
-fn executorOutward(a: std.mem.Allocator, selected: kosmos.Realization) !ExecutorOutward {
+fn outwardImage() ![52]u8 {
     var image: [52]u8 = undefined;
     _ = try std.fmt.hexToBytes(
         &image,
         "41424c5f4250493303000000200000000000000001000001020a00000001000001000100" ++
             "00020000070100000000000000000000",
     );
+    return image;
+}
+
+fn executorOutward(a: std.mem.Allocator, selected: evaluator.Realization) !ExecutorOutward {
+    const image = try outwardImage();
     const launched = try evaluator.launch(std.testing.allocator, &image, selected);
     defer launched.close() catch |err| {
         std.debug.panic("outward roots close failed: {s}", .{@errorName(err)});
     };
     const roots = launched.roots;
-    var runtime = try roots.retainRuntime();
-    defer runtime.deinit();
+    const host = roots.host();
+    const runtime = try roots.retainRuntime();
+    defer host.releaseRuntime(runtime) catch |err| {
+        std.debug.panic("outward runtime release failed: {s}", .{@errorName(err)});
+    };
     var result: ExecutorOutward = undefined;
-    var prepared = try roots.prepare(std.testing.allocator, &image);
-    defer prepared.deinit();
-    result.prepared = prepared.realization;
+    const prepared = try roots.prepare(std.testing.allocator, &image);
+    const probe = try host.start(prepared, std.testing.allocator, &.{ 1, 42 });
+    result.prepared = try kosmos.Diagnostics.realization(host, probe);
+    try host.releaseResident(probe);
+    try host.releasePrepared(prepared);
     const capsule = try retainedOutward(a, roots, &result);
     const restored = try roots.restore(
         std.testing.allocator,
         @splat(1),
         &image,
-        &runtime,
+        runtime,
         capsule,
         .{ .context = &result, .claim = acceptOutwardCapsule },
         .{ .control = .none, .quantum = 256, .cut_ready = false },
@@ -10508,7 +10542,7 @@ fn executorOutward(a: std.mem.Allocator, selected: kosmos.Realization) !Executor
     _ = try completedOutward(a, realized, .{ .control = .none, .quantum = 0 });
     result.runtime = outwardDigest(try realized.runtimeBytes(a));
     var publication: OutwardPublication = .{};
-    result.decision = try realized.realize(&runtime, outward_provenance, .{
+    result.decision = try realized.realize(runtime, outward_provenance, .{
         .context = &publication,
         .publish = OutwardPublication.publish,
     });
@@ -10547,7 +10581,7 @@ const OutwardPublication = struct {
         context: *anyopaque,
         source: []const u8,
         target: []const u8,
-    ) kosmos.RuntimeCapsule.SwitchDecision {
+    ) kosmos.Capsule.SwitchDecision {
         const self: *OutwardPublication = @ptrCast(@alignCast(context));
         if (source.len > self.buffer[0].len or target.len > self.buffer[1].len) return .rejected;
         @memcpy(self.buffer[0][0..source.len], source);
@@ -10560,13 +10594,13 @@ const OutwardPublication = struct {
 
 fn acceptOutwardCapsule(
     _: *anyopaque,
-    _: kosmos.RuntimeCapsule.Reference,
-    _: kosmos.RuntimeCapsule.Record,
-    _: kosmos.RuntimeCapsule.Reference,
-) anyerror!void {}
+    _: kosmos.Capsule.Reference,
+    _: kosmos.Capsule.Record,
+    _: kosmos.Capsule.Reference,
+) kosmos.Capsule.ClaimError!void {}
 
-fn outwardCapsule(a: std.mem.Allocator, bytes: []const u8) !kosmos.RuntimeCapsule.Envelope {
-    return (try kosmos.RuntimeCapsule.read(a, bytes)).value;
+fn outwardCapsule(a: std.mem.Allocator, bytes: []const u8) !kosmos.Capsule.Envelope {
+    return kosmos.Capsule.read(a, bytes);
 }
 
 fn completedOutward(
@@ -10619,7 +10653,7 @@ fn legacyOperationsLaw() !void {
     }) |scenario| {
         const reference = try scenario[0](a, .core);
         try std.testing.expectEqual(scenario[1], reference.outer_suspends != 0);
-        for ([_]kosmos.Realization{ .direct, .lockstep }) |home| {
+        for ([_]evaluator.Realization{ .direct, .lockstep }) |home| {
             errdefer std.debug.print("legacy operation diverged: {s}\n", .{@tagName(home)});
             const candidate = try scenario[0](a, home);
             try RealizationTranscript.expectEqual(reference, candidate);
@@ -10633,7 +10667,7 @@ test "direct turns park export and move without an outer operation and import on
 }
 
 fn directPlacementLaw() !void {
-    for ([_]kosmos.Realization{ .core, .direct }) |destination| {
+    for ([_]evaluator.Realization{ .core, .direct }) |destination| {
         errdefer std.debug.print("direct placement failed: {s}\n", .{@tagName(destination)});
         try directPlacement(destination);
     }
@@ -10888,7 +10922,7 @@ fn finishHome(
     witness: *evaluator.Witness,
     frame: std.mem.Allocator,
     id: [16]u8,
-    home: kosmos.Realization,
+    home: evaluator.Realization,
 ) !void {
     for (0..4096) |_| {
         if (try service.pump(frame) == .idle) break;
@@ -10907,7 +10941,7 @@ fn finishLegacy(
     witness: *evaluator.Witness,
     frame: std.mem.Allocator,
     id: [16]u8,
-    home: kosmos.Realization,
+    home: evaluator.Realization,
 ) !void {
     try resumeParked(service, frame, id);
     for (0..4096) |_| {
@@ -10952,7 +10986,7 @@ fn legacyPark(fixture: *ControllerMicroprogressFixture) ![16]u8 {
 
 fn legacyReopenTranscript(
     a: std.mem.Allocator,
-    home: kosmos.Realization,
+    home: evaluator.Realization,
 ) anyerror!RealizationTranscript {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
@@ -10981,7 +11015,7 @@ fn legacyReopenTranscript(
 
 fn legacyMoveTranscript(
     a: std.mem.Allocator,
-    home: kosmos.Realization,
+    home: evaluator.Realization,
 ) anyerror!RealizationTranscript {
     var fixture: ControllerMicroprogressFixture = .{ .moving = true };
     defer fixture.deinit();
@@ -10997,7 +11031,7 @@ fn legacyMoveTranscript(
 
 fn moveOwner(
     fixture: *ControllerMicroprogressFixture,
-    destination: kosmos.Realization,
+    destination: evaluator.Realization,
     outer: bool,
 ) !void {
     fixture.service.profile.placement = &fixture.source_config;
@@ -11050,7 +11084,7 @@ fn moveOwner(
     try ImportValidationProbe.expectCore();
 }
 
-fn directPlacement(destination: kosmos.Realization) !void {
+fn directPlacement(destination: evaluator.Realization) !void {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     try fixture.initImageWithLength(4096);
@@ -11097,7 +11131,7 @@ fn directPark(fixture: *ControllerMicroprogressFixture) ![16]u8 {
 fn directExport(
     fixture: *ControllerMicroprogressFixture,
     id: [16]u8,
-    destination: kosmos.Realization,
+    destination: evaluator.Realization,
 ) !void {
     const path = try std.fmt.allocPrint(fixture.frame, "{s}/direct-export.bundle", .{
         fixture.path_buffer[0..fixture.length],
@@ -11110,12 +11144,7 @@ fn directExport(
     fixture.service_live = false;
     try fixture.namespace.close();
     fixture.namespace_live = false;
-    var profile = fixture.profile;
-    var launch: Launch = .{ .selection = destination };
-    defer launch.close();
-    try launch.roots(fixture.a, fixture.assets.image, &profile);
-    ImportValidationProbe.witness = launch.witness();
-    try importDirectArchive(fixture, profile, path, source.value);
+    try importDirectArchive(fixture, destination, path, source.value);
     try fixture.initOwner();
 }
 
@@ -11123,7 +11152,7 @@ const ImportFault = enum { service, validation };
 
 fn importDirectArchive(
     fixture: *ControllerMicroprogressFixture,
-    profile: native.tasks.Profile,
+    selection: evaluator.Realization,
     path: []const u8,
     source: native.testing.state.Task,
 ) !void {
@@ -11132,13 +11161,13 @@ fn importDirectArchive(
             fixture.path_buffer[0..fixture.length],
             @tagName(fault),
         });
-        try importArchiveUnderFaults(fixture, profile, destination, path, source, fault);
+        try importArchiveUnderFaults(fixture, selection, destination, path, source, fault);
     }
 }
 
 fn importArchiveUnderFaults(
     fixture: *ControllerMicroprogressFixture,
-    profile: native.tasks.Profile,
+    selection: evaluator.Realization,
     destination: []const u8,
     path: []const u8,
     source: native.testing.state.Task,
@@ -11148,6 +11177,11 @@ fn importArchiveUnderFaults(
     defer expectCleanup(namespace.close());
     var failing: TransientAllocation = .{ .parent = fixture.a };
     var frame: TransientAllocation = .{ .parent = fixture.frame };
+    var profile = fixture.profile;
+    var launch: Launch = .{ .selection = selection };
+    defer launch.close();
+    try launch.roots(fixture.a, fixture.assets.image, &profile);
+    ImportValidationProbe.witness = launch.witness();
     var service = try native.tasks.Service(FairTypes).init(
         failing.allocator(),
         fixture.io,

@@ -373,7 +373,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .projection => try describeProjection(a),
                 .retention_query => try construction.runtimeQuery(a, true),
                 .divergence_query => try construction.runtimeQuery(a, false),
-                .hypothetical_reply => try construction.hypotheticalReply(a),
+                .hypothetical_reply => try construction.exampleGuestAnalysis(a),
                 .controller_contract => try describeControllerContract(self, a),
                 .current_controller => try describeCurrentController(self, a, task_id, basis),
                 .components => try describeComponents(self, a, task_id, authorized),

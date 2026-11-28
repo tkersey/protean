@@ -490,15 +490,8 @@ fn runApplication(
     defer if (service) |*owner| owner.close(a) catch |err| {
         _ = reportFailure(err);
     };
-    if (namespace) |*owner| service = try tasks.Service(Types).init(
-        a,
-        init.io,
-        owner,
-        assets,
-        &application,
-        handlers,
-        profile,
-    );
+    if (namespace) |*owner| service =
+        try tasks.Service(Types).init(a, init.io, owner, assets, &application, handlers, profile);
     var launch: Launch(Types, Environment) = .{
         .init = init,
         .assets = assets,
@@ -1900,7 +1893,7 @@ fn printManifest(
     comptime Environment: type,
     init: std.process.Init,
     assets: discovery.Assets,
-    realization: kosmos.Realization,
+    realization: evaluator.Realization,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(init.gpa);
     defer arena.deinit();
@@ -1932,7 +1925,7 @@ const LaunchOptions = struct {
     profile_task: ?[]const u8 = null,
     task_text: ?[]const u8 = null,
     authorize_inference: bool = false,
-    realization: ?kosmos.Realization = null,
+    realization: ?evaluator.Realization = null,
     human_options: HumanOptions = .{},
     fn parse(comptime Environment: type, command: []const u8, args: anytype) !LaunchOptions {
         var result: LaunchOptions = .{
@@ -1986,10 +1979,8 @@ const LaunchOptions = struct {
         } else if (std.mem.eql(u8, arg, "--authorize-inference") and !self.authorize_inference) {
             self.authorize_inference = true;
         } else if (std.mem.eql(u8, arg, "--kosmos-realization") and self.realization == null) {
-            self.realization = try launchRealization(
-                args.next() orelse return error.InvalidArguments,
-                @import("builtin").is_test,
-            );
+            self.realization =
+                try launchRealization(args.next() orelse return error.InvalidArguments);
         } else try self.consumeAuthentication(arg, args);
     }
     fn consumeAuthentication(self: *LaunchOptions, arg: []const u8, args: anytype) !void {
@@ -2161,21 +2152,17 @@ const LaunchOptions = struct {
     }
 };
 
-fn launchRealization(text: []const u8, test_build: bool) !kosmos.Realization {
-    const selected = std.meta.stringToEnum(kosmos.Realization, text) orelse
-        return error.InvalidArguments;
-    return evaluator.admit(selected, test_build);
+fn launchRealization(text: []const u8) !evaluator.Realization {
+    if (std.meta.stringToEnum(evaluator.Realization, text)) |selected| return selected;
+    if (std.mem.eql(u8, text, "lockstep")) return error.UnsupportedRealization;
+    return error.InvalidArguments;
 }
 
-test "launch realization selects core or direct and refuses product lockstep" {
-    try std.testing.expectEqual(.core, try launchRealization("core", false));
-    try std.testing.expectEqual(.direct, try launchRealization("direct", false));
-    try std.testing.expectEqual(.lockstep, try launchRealization("lockstep", true));
-    try std.testing.expectError(
-        error.UnsupportedRealization,
-        launchRealization("lockstep", false),
-    );
-    try std.testing.expectError(error.InvalidArguments, launchRealization("Direct", false));
+test "launch realization selects core or direct and lockstep only in test builds" {
+    try std.testing.expectEqual(.core, try launchRealization("core"));
+    try std.testing.expectEqual(.direct, try launchRealization("direct"));
+    try std.testing.expectEqual(.lockstep, try launchRealization("lockstep"));
+    try std.testing.expectError(error.InvalidArguments, launchRealization("Direct"));
     const Arguments = struct {
         items: []const []const u8,
         index: usize = 0,

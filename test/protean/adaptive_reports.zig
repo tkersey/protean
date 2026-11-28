@@ -2,6 +2,7 @@ const std = @import("std");
 const horos = @import("horos");
 const protean = @import("protean");
 const kosmos = @import("kosmos");
+const kosmos_invocation = @import("invocation.zig");
 const report = @import("adaptive_report");
 const t = @import("adaptive_types");
 const contracts = protean.contracts;
@@ -37,7 +38,7 @@ test "authored report validation preserves multi-citation support and exact reje
         }
         const args = try contracts.encodeOwned(report.Input, a, input);
         defer a.free(args);
-        var output = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+        var output = try kosmos_invocation.invoke(a, .{ .image = image, .instance = .{
             .initial_args = args,
         } });
         defer output.deinit();

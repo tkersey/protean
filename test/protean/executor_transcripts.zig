@@ -9,7 +9,7 @@ const law_options = @import("law_options");
 const protocol = horos.data.invocation;
 const Origin = evaluator.Origin;
 
-const forms = [_]kosmos.Realization{ .core, .direct, .lockstep };
+const forms = [_]evaluator.Realization{ .core, .direct, .lockstep };
 const walk_ops_max = 12;
 const finish_steps_max: usize = 1 << 16;
 const small_pace: u64 = 512;
@@ -30,7 +30,7 @@ const yielding_image = blk: {
         &image,
         "41424c5f4250493303000000200000000000000001000001020a00000001000001000100" ++
             "00020000070100000000000000000000",
-    ) catch unreachable;
+    ) catch |err| @compileError(@errorName(err));
     break :blk image;
 };
 const start_args: []const u8 = &.{ 1, 42 };
@@ -128,7 +128,8 @@ const alphabet = blk: {
         ops = ops ++ [_]Op{.{ .complete = .{ .request = request, .fault = .none } }};
     }
     for ([_]Fault{ .{ .output = 0 }, .{ .output = 1 }, .{ .root = 0 }, .{ .root = 1 } }) |fault| {
-        ops = ops ++ [_]Op{.{ .complete = .{ .request = representative_requests[2], .fault = fault } }};
+        const request = representative_requests[2];
+        ops = ops ++ [_]Op{.{ .complete = .{ .request = request, .fault = fault } }};
     }
     ops = ops ++ [_]Op{ .retain, .runtime };
     for (std.enums.values(Runtime)) |runtime| for (std.enums.values(Decision)) |decision| {
@@ -358,7 +359,13 @@ const Transcript = struct {
     entries: std.ArrayList(Entry) = .empty,
     violation: ?Violation = null,
 
-    fn note(self: *Transcript, a: std.mem.Allocator, op: usize, label: []const u8, value: []const u8) !void {
+    fn note(
+        self: *Transcript,
+        a: std.mem.Allocator,
+        op: usize,
+        label: []const u8,
+        value: []const u8,
+    ) !void {
         try self.noteCut(a, op, label, value, value);
     }
     fn noteCut(
@@ -389,14 +396,45 @@ const TurnState = union(enum) { none, some: ControlKind, unknown };
 const Terminal = struct { outcome: [32]u8, checkpoint: [32]u8 };
 
 const Lane = struct {
-    selection: kosmos.Realization,
+    selection: evaluator.Realization,
     launched: evaluator.Launched,
     packaged: kosmos.RuntimeArtifact,
+    foreign: kosmos.RuntimeArtifact,
+    heap: RootHeap,
 
+    fn open(
+        self: *Lane,
+        a: std.mem.Allocator,
+        selected: evaluator.Realization,
+        foreign: []const u8,
+    ) !void {
+        self.selection = selected;
+        self.launched = try evaluator.launch(a, &yielding_image, selected);
+        errdefer self.launched.close() catch |err| {
+            std.debug.panic("walk roots close failed: {s}", .{@errorName(err)});
+        };
+        try self.retain(a, foreign);
+    }
+    fn retain(self: *Lane, a: std.mem.Allocator, foreign: []const u8) !void {
+        const host = self.launched.roots.host();
+        self.packaged = try self.launched.roots.retainRuntime();
+        errdefer release(host, self.packaged);
+        self.foreign = try host.admitRuntime(a, foreign, evaluator.referenceOf(foreign).digest);
+    }
+    fn drop(self: *Lane) void {
+        const host = self.launched.roots.host();
+        release(host, self.foreign);
+        release(host, self.packaged);
+    }
     fn close(self: *Lane) void {
-        self.packaged.deinit();
+        self.drop();
         self.launched.close() catch |err| {
             std.debug.panic("walk roots close failed: {s}", .{@errorName(err)});
+        };
+    }
+    fn release(host: *kosmos.Host, runtime: kosmos.RuntimeArtifact) void {
+        host.releaseRuntime(runtime) catch |err| {
+            std.debug.panic("walk runtime release failed: {s}", .{@errorName(err)});
         };
     }
 };
@@ -404,47 +442,50 @@ const Lane = struct {
 const Env = struct {
     a: std.mem.Allocator,
     lanes: [forms.len]Lane,
-    foreign: kosmos.RuntimeArtifact,
+    foreign: []u8,
 
     fn init(a: std.mem.Allocator) !Env {
         var env: Env = undefined;
         env.a = a;
+        env.foreign = try foreignRuntime(a);
+        errdefer a.free(env.foreign);
         var opened: usize = 0;
         errdefer for (env.lanes[0..opened]) |*lane| lane.close();
         for (forms, &env.lanes) |selected, *lane| {
-            lane.selection = selected;
-            lane.launched = try evaluator.launch(a, &yielding_image, selected);
-            lane.packaged = lane.launched.roots.retainRuntime() catch |err| {
-                lane.launched.close() catch {};
-                return err;
-            };
+            lane.heap = .{ .parent = a };
+            try lane.open(a, selected, env.foreign);
             opened += 1;
         }
-        const compiled = try kosmos.RuntimeCompiler.compile(a, .{
-            .horos_package = env.lanes[0].packaged.content.value.manifest.compiler.horos_package,
-            .hooks = .{ .control = false, .storage = true },
-        });
-        defer a.free(compiled);
-        env.foreign = try kosmos.RuntimeArtifact.init(
-            a,
-            compiled,
-            kosmos.RuntimeCapsule.reference(compiled).digest,
-        );
         return env;
     }
     fn deinit(self: *Env) void {
-        self.foreign.deinit();
         for (&self.lanes) |*lane| lane.close();
+        self.a.free(self.foreign);
     }
-    fn artifact(self: *Env, lane: *Lane, runtime: Runtime) *const kosmos.RuntimeArtifact {
+    fn foreignRuntime(a: std.mem.Allocator) ![]u8 {
+        const launched = try evaluator.launch(a, &yielding_image, null);
+        defer launched.close() catch |err| {
+            std.debug.panic("foreign roots close failed: {s}", .{@errorName(err)});
+        };
+        const host = launched.roots.host();
+        const packaged = try launched.roots.retainRuntime();
+        defer Lane.release(host, packaged);
+        const manifest = try host.runtimeManifest(packaged, a);
+        defer a.free(manifest.text);
+        return kosmos.Compiler.compile(a, null, .{
+            .horos_package = manifest.horos_package,
+            .hooks = .{ .control = false, .storage = true },
+        });
+    }
+    fn artifact(_: *Env, lane: *Lane, runtime: Runtime) kosmos.RuntimeArtifact {
         return switch (runtime) {
-            .packaged => &lane.packaged,
-            .foreign => &self.foreign,
+            .packaged => lane.packaged,
+            .foreign => lane.foreign,
         };
     }
 };
 
-const provenance: kosmos.RuntimeCapsule.Provenance = .{
+const provenance: kosmos.Capsule.Provenance = .{
     .execution = @splat(1),
     .custody = @splat(2),
     .publication = null,
@@ -459,7 +500,7 @@ const Publication = struct {
         context: *anyopaque,
         source: []const u8,
         target: []const u8,
-    ) kosmos.RuntimeCapsule.SwitchDecision {
+    ) kosmos.Capsule.SwitchDecision {
         const self: *Publication = @ptrCast(@alignCast(context));
         self.source = digest(source);
         self.target = digest(target);
@@ -472,10 +513,10 @@ const Publication = struct {
 
 fn acceptCapsule(
     _: *anyopaque,
-    _: kosmos.RuntimeCapsule.Reference,
-    _: kosmos.RuntimeCapsule.Record,
-    _: kosmos.RuntimeCapsule.Reference,
-) anyerror!void {}
+    _: kosmos.Capsule.Reference,
+    _: kosmos.Capsule.Record,
+    _: kosmos.Capsule.Reference,
+) kosmos.Capsule.ClaimError!void {}
 
 const Run = struct {
     env: *Env,
@@ -484,7 +525,7 @@ const Run = struct {
     mode: Mode,
     pace: u64,
     transcript: *Transcript,
-    heap: RootHeap,
+    heap: *RootHeap,
     root: ?*evaluator.Root = null,
     runtime: Runtime = .packaged,
     held: TurnState = .none,
@@ -494,6 +535,9 @@ const Run = struct {
     capsules: std.ArrayList(Capsule) = .empty,
 
     fn walk(self: *Run, ops: []const Op) !void {
+        errdefer self.dispose(ops.len) catch |err| {
+            std.debug.panic("walk root disposal failed: {s}", .{@errorName(err)});
+        };
         for (ops, 0..) |op, index| try self.apply(index, op);
         try self.dispose(ops.len);
     }
@@ -530,14 +574,16 @@ const Run = struct {
                 const begun = root.begin(request.value());
                 try self.noteDone(index, begun);
                 if (begun) |_| self.held = .{ .some = request.control } else |_| {}
-                try t.text(self.a, index, if (self.heap.freed) "turned released" else "turned kept");
+                const kept = if (self.heap.freed) "turned released" else "turned kept";
+                try t.text(self.a, index, kept);
             },
             .step => |fault| try self.turn(index, root, null, fault),
             .complete => |value| try self.turn(index, root, value.request, value.fault),
             .retain => {
                 self.heap.watch(null);
                 const retained = root.retainTurn(provenance);
-                const suspension = retained catch |err| return t.text(self.a, index, @errorName(err));
+                const suspension = retained catch |err|
+                    return t.text(self.a, index, @errorName(err));
                 const capsule = try self.suspended(root, suspension);
                 try self.capsules.append(self.a, capsule);
                 var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -558,11 +604,13 @@ const Run = struct {
             .realize => |value| {
                 self.heap.watch(null);
                 var publication: Publication = .{ .decision = value.decision };
-                const decided = root.realize(self.env.artifact(self.lane, value.runtime), provenance, .{
+                const runtime = self.env.artifact(self.lane, value.runtime);
+                const decided = root.realize(runtime, provenance, .{
                     .context = &publication,
                     .publish = Publication.publish,
                 });
-                const decision = decided catch |err| return t.text(self.a, index, @errorName(err));
+                const decision = decided catch |err|
+                    return t.text(self.a, index, @errorName(err));
                 if (decision == .committed) self.runtime = value.runtime;
                 var bytes: [65]u8 = undefined;
                 bytes[0] = @backingInt(decision);
@@ -582,7 +630,13 @@ const Run = struct {
         }
     }
 
-    fn turn(self: *Run, index: usize, root: *evaluator.Root, request: ?Request, fault: Fault) !void {
+    fn turn(
+        self: *Run,
+        index: usize,
+        root: *evaluator.Root,
+        request: ?Request,
+        fault: Fault,
+    ) !void {
         const t = self.transcript;
         self.heap.watch(null);
         const applied: Fault = switch (self.mode) {
@@ -627,7 +681,8 @@ const Run = struct {
                 };
                 if (refused) |control| self.terminalRefusal(index, root, control, err);
             }
-            if (err == error.InvalidState and request == null and before == .none) self.held = .none;
+            if (err == error.InvalidState and request == null and before == .none)
+                self.held = .none;
             return t.text(self.a, index, @errorName(err));
         };
         const turned = value orelse {
@@ -653,7 +708,11 @@ const Run = struct {
         return try finished(root, output);
     }
 
-    fn stepped(self: *Run, root: *evaluator.Root, output: std.mem.Allocator) anyerror!?evaluator.Turned {
+    fn stepped(
+        self: *Run,
+        root: *evaluator.Root,
+        output: std.mem.Allocator,
+    ) anyerror!?evaluator.Turned {
         if (!self.finishing()) return root.step(output);
         return try finished(root, output);
     }
@@ -672,7 +731,8 @@ const Run = struct {
                 return t.text(self.a, index, @errorName(err));
             return self.published(index, value.control, turned, .none);
         }
-        const stepped_once = root.step(self.a) catch |err| return t.text(self.a, index, @errorName(err));
+        const stepped_once = root.step(self.a) catch |err|
+            return t.text(self.a, index, @errorName(err));
         const turned = stepped_once orelse return t.text(self.a, index, "pending");
         const control: ?ControlKind = switch (self.held) {
             .some => |control| control,
@@ -734,7 +794,8 @@ const Run = struct {
     }
 
     fn violate(self: *Run, index: usize, law: []const u8) void {
-        if (self.transcript.violation == null) self.transcript.violation = .{ .op = index, .law = law };
+        if (self.transcript.violation == null)
+            self.transcript.violation = .{ .op = index, .law = law };
     }
 
     fn start(self: *Run, index: usize, created: Origin) !void {
@@ -744,9 +805,16 @@ const Run = struct {
         const instance: protocol.Instance = .{ .initial_args = start_args };
         const started = switch (created) {
             .program => roots.start(a, @splat(1), instance),
-            .selected => roots.startSelected(a, @splat(1), &yielding_image, instance, &self.env.foreign),
+            .selected => roots.startSelected(
+                a,
+                @splat(1),
+                &yielding_image,
+                instance,
+                self.lane.foreign,
+            ),
         };
-        const root = started catch |err| return self.transcript.text(self.a, index, @errorName(err));
+        const root = started catch |err|
+            return self.transcript.text(self.a, index, @errorName(err));
         self.adopt(root, if (created == .program) .packaged else .foreign, .none);
         try self.transcript.text(self.a, index, "started");
     }
@@ -828,12 +896,21 @@ const Run = struct {
     fn close(self: *Run, index: usize) !void {
         const t = self.transcript;
         self.heap.watch(null);
-        self.lane.launched.close() catch |err| return t.text(self.a, index, @errorName(err));
+        self.lane.launched.close() catch |err| {
+            if (err != error.HandlesOutstanding) return t.text(self.a, index, @errorName(err));
+            self.lane.drop();
+            self.lane.launched.close() catch |again| {
+                try self.lane.retain(self.env.a, self.env.foreign);
+                return t.text(self.a, index, @errorName(again));
+            };
+        };
         if (self.root != null) {
             self.violate(index, "roots closed under a root they started");
             self.root = null;
         }
-        self.lane.launched = try evaluator.launch(self.env.a, &yielding_image, self.lane.selection);
+        self.lane.open(self.env.a, self.lane.selection, self.env.foreign) catch |err| {
+            std.debug.panic("walk roots reopen failed: {s}", .{@errorName(err)});
+        };
         self.lane.launched.witness.pace(self.pace);
         try t.text(self.a, index, "closed");
     }
@@ -939,6 +1016,7 @@ fn transcribe(
 ) !Transcript {
     const lane = &env.lanes[form];
     lane.launched.witness.pace(pace);
+    lane.heap = .{ .parent = env.a };
     var transcript: Transcript = .{};
     var run: Run = .{
         .env = env,
@@ -947,7 +1025,7 @@ fn transcribe(
         .mode = mode,
         .pace = pace,
         .transcript = &transcript,
-        .heap = .{ .parent = env.a },
+        .heap = &lane.heap,
     };
     try run.walk(ops);
     return transcript;
@@ -955,7 +1033,7 @@ fn transcribe(
 
 const Divergence = struct {
     law: []const u8,
-    form: kosmos.Realization,
+    form: evaluator.Realization,
     op: usize,
     expected: Entry,
     actual: Entry,
@@ -1074,14 +1152,6 @@ fn withoutReloads(arena: std.mem.Allocator, transcript: Transcript, ops: []const
     return kept;
 }
 
-const Failure = struct {
-    source: []const u8,
-    seed: u64,
-    ops: [walk_ops_max]Op,
-    len: usize,
-    divergence: Divergence,
-};
-
 const Report = struct {
     failures: usize = 0,
     walks: usize = 0,
@@ -1111,7 +1181,8 @@ const Report = struct {
             _ = arena.reset(.retain_capacity);
             if (try check(env, arena.allocator(), ops[0..len], pace)) |divergence| break divergence;
         } else unreachable;
-        std.debug.print("executor walk {s} seed {d} pace {d} fails {s} on {s} at op {d}: expected {s}, got {s}\n  shortest failing prefix:", .{
+        std.debug.print("executor walk {s} seed {d} pace {d} fails {s} on {s} at op {d}: " ++
+            "expected {s}, got {s}\n  shortest failing prefix:", .{
             source,
             seed,
             pace,
@@ -1193,7 +1264,7 @@ fn seededWalk(seed: u64, ops: *[walk_ops_max]Op) []const Op {
     return ops[0..len];
 }
 
-fn lanePlan(realization: kosmos.Realization) Plan {
+fn lanePlan(realization: evaluator.Realization) Plan {
     const planned: Plan = switch (realization) {
         .direct => .{ .exhaustive_ops = backend_plan.exhaustive_ops, .seeded = 0 },
         .lockstep, .core => .{ .exhaustive_ops = 0, .seeded = backend_plan.seeded },
@@ -1204,7 +1275,7 @@ fn lanePlan(realization: kosmos.Realization) Plan {
     };
 }
 
-fn laneRealization() !kosmos.Realization {
+fn laneRealization() !evaluator.Realization {
     const launched = try evaluator.launch(std.testing.allocator, &yielding_image, null);
     defer launched.close() catch |err| std.debug.panic("lane roots close: {s}", .{@errorName(err)});
     return launched.witness.realization();
@@ -1233,7 +1304,7 @@ pub fn agree() !void {
     var enumerated: u64 = 0;
     for (1..plan.exhaustive_ops + 1) |len| for ([_]Origin{ .program, .selected }) |origin| {
         ops[0] = .{ .start = origin };
-        try exhaust(&env, &report, &ops, 1, len, &enumerated);
+        try exhaust(&env, &report, &ops, len, &enumerated);
     };
     clock[2] = now();
     failing[1] = report.failures - failing[0];
@@ -1268,18 +1339,21 @@ fn exhaust(
     env: *Env,
     report: *Report,
     ops: *[walk_ops_max]Op,
-    filled: usize,
     len: usize,
     enumerated: *u64,
 ) !void {
-    if (filled == len) {
+    var total: usize = 1;
+    for (1..len) |_| total *= alphabet.len;
+    for (0..total) |walk| {
+        var rest = walk;
+        var position = len;
+        while (position > 1) {
+            position -= 1;
+            ops[position] = alphabet[rest % alphabet.len];
+            rest /= alphabet.len;
+        }
         _ = try report.found(env, "exhaustive", enumerated.*, ops[0..len], small_pace);
         enumerated.* += 1;
-        return;
-    }
-    for (alphabet) |op| {
-        ops[filled] = op;
-        try exhaust(env, report, ops, filled + 1, len, enumerated);
     }
 }
 

@@ -8,8 +8,8 @@ pub const Handed = launch.Handed;
 pub const Handoff = launch.Handoff;
 pub const Observer = launch.Observer;
 pub const root_base_quantum = launch.root_base_quantum;
-pub const admit = launch.admit;
 pub const Program = launch.Program;
+pub const host_capacities = launch.host_capacities;
 pub const Driver = launch.Driver;
 pub const Roots = launch.Roots;
 pub const Root = launch.Root;
@@ -19,6 +19,10 @@ pub const Turned = launch.Turned;
 pub const Suspension = launch.Suspension;
 pub const Publisher = launch.Publisher;
 pub const Status = launch.Status;
+pub const referenceOf = launch.referenceOf;
+pub const Custody = launch.Custody;
+pub const retireResident = launch.retireResident;
+pub const discardResident = launch.discardResident;
 
 pub const Outward = struct {
     name: []const u8,
@@ -34,7 +38,7 @@ pub const root_outward = [_]Outward{
     .{ .name = "awaitingPublication", .payload = bool, .pending = true },
     .{ .name = "retainTurn", .payload = Suspension },
     .{ .name = "runtimeBytes", .payload = []u8 },
-    .{ .name = "realize", .payload = kosmos.RuntimeCapsule.SwitchDecision },
+    .{ .name = "realize", .payload = kosmos.Capsule.SwitchDecision },
     .{ .name = "retire", .payload = void },
     .{ .name = "close", .payload = void },
     .{ .name = "destroy", .payload = void },
@@ -43,6 +47,7 @@ pub const root_outward = [_]Outward{
 pub const roots_outward = [_]Outward{
     .{ .name = "openDefault", .payload = *Roots },
     .{ .name = "close", .payload = void },
+    .{ .name = "host", .payload = *kosmos.Host },
     .{ .name = "prepare", .payload = kosmos.Prepared, .core_only = true },
     .{ .name = "retainRuntime", .payload = kosmos.RuntimeArtifact },
     .{ .name = "reference", .payload = *Driver },
@@ -102,10 +107,9 @@ const form_dependent = [_]type{
     Realization,
     Driver.Segment,
     Driver.Publication,
-    kosmos.RuntimeCapsule.Binding,
+    kosmos.Capsule.Binding,
     kosmos.CapsuleReceipt,
-    kosmos.Statistics,
-};
+} ++ if (@import("builtin").is_test) [_]type{kosmos.Diagnostics.Statistics} else [_]type{};
 
 fn mentionsForm(comptime Result: type) bool {
     comptime var pending: []const type = &.{Result};

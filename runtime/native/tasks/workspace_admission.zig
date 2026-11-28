@@ -659,7 +659,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         selection.program,
                     );
                     defer selected.deinit();
-                    const hooks = selected.admitted.content.value.hooks;
+                    const hooks = selected.hooks;
                     if (hooks.control != selection.hooks.control or
                         hooks.storage != selection.hooks.storage)
                         return error.InvalidArchive;

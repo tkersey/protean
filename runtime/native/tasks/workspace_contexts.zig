@@ -298,9 +298,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // The controller can disclose graph metadata of its own
             // work. Node selection narrows that grant; it never
             // exposes payload, source text or another task's work.
-            var prepared = try inspectionRuntime(self, a, observed.work);
-            defer prepared.deinit();
-            const code = try prepared.runtime.encode(a);
+            const code = try inspection_ops.inspectionCode(self, a, observed.work);
             defer a.free(code);
             const origin: workspace.Inspection = .{
                 .level = selection.level,
@@ -439,8 +437,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             false,
                         );
                         try inspectionSelection(observed.work, selection);
-                        var prepared = try inspectionRuntime(self, a, observed.work);
-                        prepared.deinit();
+                        task_types.releasePrepared(
+                            self.roots.host(),
+                            try inspectionRuntime(self, a, observed.work),
+                        );
                     },
                     .snapshot, .authorized_input, .semantic_source => {},
                 },
@@ -465,14 +465,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(basis_bytes);
             var basis = try contracts.decodeOwned(workspace.ReadObservation, a, basis_bytes);
             errdefer basis.deinit();
-            const resolved =
+            var resolved =
                 try semanticRuntime(self, a, parent.id, selection.subject, basis.value);
-            var admitted = resolved.admitted;
-            defer admitted.deinit();
-            const runtime = try admitted.encode(a);
+            defer resolved.deinit();
+            const runtime = try resolved.host.encodeRuntime(resolved.admitted, a);
             errdefer a.free(runtime);
             const derived =
-                try renderSemanticValue(self, a, &admitted, selection.module, selection.references);
+                try renderSemanticValue(self, a, runtime, selection.module, selection.references);
             return .{
                 .schema = derived.schema,
                 .value = derived.value,
@@ -495,19 +494,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var resolved =
                 try semanticRuntime(self, a, task_id, origin.selection.subject, origin.basis);
             defer resolved.deinit();
-            if (!std.meta.eql(origin.guest, resolved.guest) or
-                !std.meta.eql(origin.runtime.digest, resolved.admitted.identity))
-            {
+            if (!std.meta.eql(origin.guest, resolved.guest) or !std.meta.eql(
+                origin.runtime.digest,
+                try resolved.host.artifactIdentity(resolved.admitted),
+            )) {
                 return error.InvalidArchive;
             }
             const bytes = try store(self).object(a, origin.runtime, null);
             defer a.free(bytes);
-            var retained = try kosmos.RuntimeArtifact.init(a, bytes, origin.runtime.digest);
-            defer retained.deinit();
             return renderSemanticValue(
                 self,
                 a,
-                &retained,
+                bytes,
                 origin.selection.module,
                 origin.selection.references,
             );

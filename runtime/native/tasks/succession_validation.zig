@@ -276,13 +276,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const initial = try std.mem.concat(a, u8, &.{ anchor, converted });
                 const image =
                     try store(self).object(a, successor.description.image, null);
-                var runtime = try self.roots.retainRuntime();
-                defer runtime.deinit();
+                const host = self.roots.host();
+                const runtime = try self.roots.retainRuntime();
+                defer @import("types.zig").releaseRuntime(host, runtime);
                 const driver = try evaluator.Driver.openSelected(
                     self.allocator,
+                    host,
                     image,
                     .{ .initial_args = initial },
-                    &runtime,
+                    runtime,
                 );
                 defer {
                     driver.retire() catch store(self).fence();

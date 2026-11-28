@@ -5,6 +5,8 @@ const std = @import("std");
 const horos = @import("horos");
 const data = @import("horos_data");
 const kosmos = @import("kosmos");
+const kosmos_invocation = @import("invocation.zig");
+const AllocationBudget = @import("allocation_budget.zig").Budget;
 const native = @import("protean_native");
 const contracts = @import("protean_contracts");
 const source = horos.source;
@@ -126,21 +128,17 @@ test "BUILD-S02 pure slices execute captured raw computation through native cons
     var built = try native.program_construction.build(a, text, null, &diagnostic);
     defer built.deinit();
     try std.testing.expectEqual(.complete, diagnostic.phase);
-    var prepared = try kosmos.Prepared.init(a, built.image);
-    defer prepared.deinit();
+    var program = try kosmos_invocation.Program.init(a, built.image);
+    defer program.deinit();
     const input = try contracts.encodeOwned(void, a, {});
     defer a.free(input);
-    var session = try kosmos.Session.start(a, &prepared, input);
+    var session = try kosmos_invocation.Execution.start(&program, a, input);
     defer session.deinit();
     while (true) switch (try session.run(8)) { // tiger: event-loop
         .progressed => {},
-        .yielded => try session.resumeYield(),
+        .yielded => session.resumeYield(),
         .completed => |value| {
-            var result = try contracts.decodeOwned(
-                struct { u64, u64 },
-                a,
-                try session.bytes(&value),
-            );
+            var result = try contracts.decodeOwned(struct { u64, u64 }, a, value);
             defer result.deinit();
             try std.testing.expectEqual(@as(u64, 11), result.value[0]);
             try std.testing.expectEqual(@as(u64, 29), result.value[1]);
@@ -214,7 +212,7 @@ test "BUILD-S03 exposures preserve raw constructor captures and reject wrapper r
 }
 
 fn expectExposedRawPair(a: std.mem.Allocator, image: []const u8) !void {
-    var suspended = try kosmos.invocation.invoke(
+    var suspended = try kosmos_invocation.invoke(
         a,
         .{ .image = image, .instance = .{ .initial_args = &.{} } },
     );
@@ -236,7 +234,7 @@ fn expectExposedRawPair(a: std.mem.Allocator, image: []const u8) !void {
         .{ .request_identity = request.value.request_identity, .value = &.{} },
     );
     defer a.free(reply);
-    var completed = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+    var completed = try kosmos_invocation.invoke(a, .{ .image = image, .instance = .{
         .state = suspended.record.requested.state.?,
     }, .control = .{ .reply = reply } });
     defer completed.deinit();
@@ -423,34 +421,13 @@ fn consumerSite(a: std.mem.Allocator, module: source.Module) !source.consumer.Si
     return error.MissingConsumerBoundary;
 }
 
-fn generatedConsumer(
+fn recordSteps(
     a: std.mem.Allocator,
-    module: source.Module,
-    site: source.consumer.Site,
-) !contracts.Decoded(kosmos.RuntimeCompiler.RecordProposal) {
-    var b = source.Builder.init(a);
-    defer b.deinit();
-    var built = try compile(a, &b, try kosmos.RuntimeTransformation.consumer(&b));
-    defer built.deinit();
-    var prepared = try kosmos.Prepared.init(a, built.image);
-    defer prepared.deinit();
-    const input = try contracts.encodeOwned(kosmos.RuntimeTransformation.ConsumerInput, a, .{
-        .module = module,
-        .site = site,
-    });
-    defer a.free(input);
-    var session = try kosmos.Session.start(a, &prepared, input);
-    defer session.deinit();
-    for (0..64) |_| switch (try session.run(1024)) {
-        .progressed => {},
-        .completed => |value| return contracts.decodeOwned(
-            kosmos.RuntimeCompiler.RecordProposal,
-            a,
-            try session.bytes(&value),
-        ),
-        else => return error.UnexpectedConsumerConstruction,
-    };
-    return error.ConsumerConstructionLimit;
+    steps: []const source.relation.Step,
+) ![]source.relation.RecordStep {
+    const records = try a.alloc(source.relation.RecordStep, steps.len);
+    for (steps, records) |step, *record| record.* = try source.relation.encodeRecordStep(a, step);
+    return records;
 }
 
 fn consumerBuild(text: []const u8, derived: bool) contracts.workspace.Command {
@@ -833,15 +810,15 @@ fn exerciseConsumerPrograms(
     );
     try std.testing.expectEqual(.observed, original.disposition);
     try inspectConsumerProgram(a, service, task, original.program.?, module, "consumer-inspect");
-    var generated = try generatedConsumer(a, module, try consumerSite(a, module));
+    var generated = try source.consumer.compose(a, module, try consumerSite(a, module), .{});
     defer generated.deinit();
-    try std.testing.expectEqual(@as(usize, 2), generated.value.steps.len);
+    try std.testing.expectEqual(@as(usize, 2), generated.steps.len);
     const document: native.source_records.DerivationDocument = .{
         .version = 1,
         .predecessor = try source.relation.identity(module),
         .original = module,
-        .candidate = generated.value.selected,
-        .steps = generated.value.steps,
+        .candidate = generated.module,
+        .steps = try recordSteps(generated.arena.allocator(), generated.steps),
     };
     const text = try native.source_records.encodeRecord(@TypeOf(document), a, document);
     defer a.free(text);
@@ -949,20 +926,20 @@ test "BUILD-CONSUMER generated finite composition publishes a new program and re
 
 fn execute(
     a: std.mem.Allocator,
-    prepared: *kosmos.Prepared,
+    program: *const kosmos_invocation.Program,
     input: []const u8,
     expected: u64,
 ) !u64 {
-    var session = try kosmos.Session.start(a, prepared, input);
+    var session = try kosmos_invocation.Execution.start(program, a, input);
     defer session.deinit();
     var quanta: u64 = 0;
     while (true) { // tiger: event-loop
         quanta += 1;
         switch (try session.run(8)) {
             .progressed => {},
-            .yielded => try session.resumeYield(),
+            .yielded => session.resumeYield(),
             .completed => |value| {
-                var result = try contracts.decodeOwned(u64, a, try session.bytes(&value));
+                var result = try contracts.decodeOwned(u64, a, value);
                 defer result.deinit();
                 try std.testing.expectEqual(expected, result.value);
                 return quanta;
@@ -978,7 +955,7 @@ test "BUILD-01 concrete native execution reuses novel GCD source on independent 
     defer builder.deinit();
     var built = try compile(a, &builder, try gcd(&builder));
     defer built.deinit();
-    var prepared = try kosmos.Prepared.init(a, built.image);
+    var prepared = try kosmos_invocation.Program.init(a, built.image);
     defer prepared.deinit();
     for ([_]struct { x: u64, y: u64, expected: u64 }{
         .{ .x = 1071, .y = 462, .expected = 21 },
@@ -998,7 +975,7 @@ test "BUILD-02 concrete native execution traverses recursive structured input ov
     defer builder.deinit();
     var built = try compile(a, &builder, try listLength(&builder));
     defer built.deinit();
-    var prepared = try kosmos.Prepared.init(a, built.image);
+    var prepared = try kosmos_invocation.Program.init(a, built.image);
     defer prepared.deinit();
     for ([_]usize{ 0, 3, 32 }) |length| {
         const input = try a.alloc(u8, length * 9 + 1);
@@ -5186,10 +5163,14 @@ fn snapshotContextMutationRejection(
 }
 
 fn snapshotContextReadRuntime(fixture: anytype) !void {
-    var read_runtime = try fixture.service.*.roots.retainRuntime();
-    defer read_runtime.deinit();
-    var read_source = try kosmos.RuntimeCompiler.exportSource(fixture.a, &read_runtime);
-    defer read_source.deinit();
+    var read_arena = std.heap.ArenaAllocator.init(fixture.a);
+    defer read_arena.deinit();
+    const read_bytes = try support.packagedRuntime(fixture.service.*.roots, read_arena.allocator());
+    const read_source = (try kosmos.Compiler.exportSource(
+        read_arena.allocator(),
+        read_bytes,
+        native.evaluator.referenceOf(read_bytes).digest,
+    )).lowering;
     const read_controller: contracts.workspace.SemanticTarget = .{ .controller = .{
         .cut = .{ .epoch = 0, .execution_revision = 1 },
     } };
@@ -5203,7 +5184,7 @@ fn snapshotContextReadRuntime(fixture: anytype) !void {
         } } },
         .{ .program = .{ .inspect = .{
             .target = .{ .semantic_source = .{ .subject = read_controller, .section = .{ .slice = .{
-                .function = read_source.value.generic_pure_entries[0].function,
+                .function = read_source.generic_pure_entries[0].function,
             } } } },
             .page = .{ .maximum = 128 },
         } } },
@@ -5723,13 +5704,12 @@ fn snapshotContextDerive(fixture: anytype) !void {
         document,
         &diagnostic,
     );
-    var packaged_runtime = try fixture.service.*.roots.retainRuntime();
-    defer packaged_runtime.deinit();
-    const roots = [_][32]u8{kosmos.RuntimeCompiler.approvedRootIdentity(&packaged_runtime)};
+    const root = try support.packagedRoot(fixture.service.*.roots);
+    const roots = [_][32]u8{root};
     const previous_policy = fixture.service.*.profile.semantic_construction;
     defer fixture.service.*.profile.semantic_construction = previous_policy;
     fixture.service.*.profile.semantic_construction = .{ .roots = &roots, .checkers = &.{
-        kosmos.RuntimeCompiler.checker_identity,
+        kosmos.Compiler.checker_identity,
     } };
     const derive_parent = try fixture.service.*.submit(
         fixture.scratch,
@@ -5844,7 +5824,7 @@ fn snapshotContextDeriveSuccess(fixture: anytype) !void {
         native.program_construction.CandidateDocument,
         fixture.scratch,
         .{ .version = 1, .proposal = .{
-            .selected = fixture.read_source.*.value.selected.module,
+            .selected = fixture.read_source.*.selected.module,
             .steps = &.{},
         } },
     );
@@ -5977,7 +5957,7 @@ fn snapshotContextRetainedAcquisition(
     revoked.semantic_construction = if (validation)
         .{ .roots = &fixture.roots, .checkers = &.{} }
     else
-        .{ .roots = &.{}, .checkers = &.{kosmos.RuntimeCompiler.checker_identity} };
+        .{ .roots = &.{}, .checkers = &.{kosmos.Compiler.checker_identity} };
     phase.* = "reopen captured";
     try fixture.service.*.close(fixture.a);
     fixture.service.* = try native.tasks.Service(ContextTypes).init(
@@ -7479,24 +7459,19 @@ fn forgeAlternativeInstrumentCheckpoint(
         try store.object(a, try store.objectReference(child.program, null), null),
     );
     defer program.deinit();
-    var prepared = try kosmos.Prepared.initRealization(
-        a,
-        try store.object(a, program.value.image, null),
-        .core,
-    );
-    defer prepared.deinit();
-    var resident = try kosmos.Resident.start(
-        a,
-        &prepared,
-        try store.object(a, child.input, null),
-    );
-    defer support.expectCleanup(resident.close());
-    var requested = try resident.publish(
+    const host = try kosmos.Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 0 });
+    defer support.expectCleanup(host.destroy());
+    const prepared =
+        try host.prepare(a, try store.object(a, program.value.image, null), .core);
+    const resident = try host.start(prepared, a, try store.object(a, child.input, null));
+    defer support.expectCleanup(host.close(resident));
+    const requested = try host.publish(
+        resident,
         .{ .encoded = a },
         .none,
         .{ .quantum = 256, .checkpoint = .receipt },
     );
-    defer requested.takeCheckpoint().?.deinit();
+    defer a.free(requested.checkpoint.?.state);
     var initial = try data.invocation.decode(
         data.invocation.Outcome,
         a,
@@ -7512,7 +7487,8 @@ fn forgeAlternativeInstrumentCheckpoint(
     try publishAlternativeInstrumentCheckpoint(
         store,
         a,
-        &resident,
+        host,
+        resident,
         request.value.request_identity,
         forged,
     );
@@ -10709,7 +10685,7 @@ fn buildCompactExposure(
 }
 
 test "collected history rejects rehashed result substitution and false absence" {
-    var meter: kosmos.AllocationBudget = .{
+    var meter: AllocationBudget = .{
         .parent = std.testing.allocator,
         .limit = std.math.maxInt(usize),
     };
@@ -12148,7 +12124,7 @@ fn forgeCollectedReceipt(
 }
 
 const CollectedHistoryFixture = struct {
-    meter: *kosmos.AllocationBudget,
+    meter: *AllocationBudget,
     namespace: *native.Namespace,
     service: *native.tasks.Service(DelegateTypes),
     scratch: std.mem.Allocator,
@@ -12661,7 +12637,7 @@ fn observerHistoricalReadScaling(
     task: [16]u8,
     source_work: native.workspace.Work,
     accumulator: contracts.workspace.Ref,
-    meter: *kosmos.AllocationBudget,
+    meter: *AllocationBudget,
 ) !void {
     const observer = try archiveReadObserver(service, a, source_work, accumulator);
     const source_ref = try workspaceRef(a, .work, source_work.id);
@@ -12715,7 +12691,7 @@ fn archiveHistoryReads(
     service: anytype,
     a: std.mem.Allocator,
     task: [16]u8,
-    meter: *kosmos.AllocationBudget,
+    meter: *AllocationBudget,
 ) !ControllerOverlayTrace {
     var parent = try service.task(a, task);
     defer parent.deinit();
@@ -14963,7 +14939,7 @@ fn expectControllerInvocation(
         error.ControllerTrialRequired,
         service.workspaceStart(scratch, "not-a-trial", task, program_id, input, .{}),
     );
-    var boot = try kosmos.invocation.invoke(a, .{ .image = built.image, .instance = .{
+    var boot = try kosmos_invocation.invoke(a, .{ .image = built.image, .instance = .{
         .initial_args = input,
     } });
     defer boot.deinit();
@@ -15073,7 +15049,7 @@ fn expectControllerOffer(
     handlers: native.Registry,
     unit_bytes: []const u8,
 ) !void {
-    var offered = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+    var offered = try kosmos_invocation.invoke(a, .{ .image = image, .instance = .{
         .state = state,
     }, .control = .{ .reply = ready } });
     defer offered.deinit();
@@ -15113,7 +15089,7 @@ fn expectControllerInteraction(
 ) !void {
     const construction = native.program_construction;
     const controller = construction.controller;
-    var interaction = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+    var interaction = try kosmos_invocation.invoke(a, .{ .image = image, .instance = .{
         .state = state,
     }, .control = .{ .reply = offer_reply } });
     defer interaction.deinit();
@@ -15196,7 +15172,7 @@ fn expectControllerHandoff(
     payload: []const u8,
     response: []const u8,
 ) !void {
-    var handoff = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+    var handoff = try kosmos_invocation.invoke(a, .{ .image = image, .instance = .{
         .state = state,
     }, .control = .{ .reply = reply } });
     defer handoff.deinit();
@@ -15223,7 +15199,7 @@ fn expectControllerHandoff(
         .value = response_with_control,
     });
     defer a.free(handoff_reply);
-    var completed = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+    var completed = try kosmos_invocation.invoke(a, .{ .image = image, .instance = .{
         .state = handoff.record.requested.state.?,
     }, .control = .{ .reply = handoff_reply } });
     defer completed.deinit();
@@ -15541,7 +15517,7 @@ fn sparsifyAlternativeRegions(builder: *source.Builder) !void {
 fn runAlternativeImage(a: std.mem.Allocator, image: []const u8) !void {
     const input = try contracts.encodeOwned(u64, a, 100);
     defer a.free(input);
-    var outcome = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+    var outcome = try kosmos_invocation.invoke(a, .{ .image = image, .instance = .{
         .initial_args = input,
     } });
     defer outcome.deinit();
@@ -15582,7 +15558,7 @@ fn continueAlternative(
         .value = value,
     });
     defer a.free(reply);
-    const next = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+    const next = try kosmos_invocation.invoke(a, .{ .image = image, .instance = .{
         .state = outcome.record.requested.state.?,
     }, .control = .{ .reply = reply } });
     outcome.deinit();
@@ -15944,7 +15920,7 @@ fn runHandlerExposure(
     image: []const u8,
     shape: HandlerExposureShape,
 ) !void {
-    var suspended = try kosmos.invocation.invoke(
+    var suspended = try kosmos_invocation.invoke(
         a,
         .{ .image = image, .instance = .{ .initial_args = &.{} } },
     );
@@ -15966,7 +15942,7 @@ fn runHandlerExposure(
         .value = value,
     });
     defer a.free(reply);
-    var completed = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+    var completed = try kosmos_invocation.invoke(a, .{ .image = image, .instance = .{
         .state = suspended.record.requested.state.?,
     }, .control = .{ .reply = reply } });
     defer completed.deinit();
@@ -15998,7 +15974,7 @@ fn completeSecondExposure(
         .value = value,
     });
     defer a.free(next_reply);
-    const next = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+    const next = try kosmos_invocation.invoke(a, .{ .image = image, .instance = .{
         .state = completed.record.requested.state.?,
     }, .control = .{ .reply = next_reply } });
     completed.deinit();
@@ -16525,7 +16501,8 @@ fn expectBoundedModelBody(
 fn publishAlternativeInstrumentCheckpoint(
     store: anytype,
     a: std.mem.Allocator,
-    resident: *kosmos.Resident,
+    host: *kosmos.Host,
+    resident: kosmos.Resident,
     request_identity: [32]u8,
     forged: *native.workspace.Work,
 ) !void {
@@ -16538,13 +16515,14 @@ fn publishAlternativeInstrumentCheckpoint(
         .request_identity = request_identity,
         .value = output,
     });
-    var published = try resident.publish(
+    const published = try host.publish(
+        resident,
         .{ .encoded = a },
         .{ .reply = reply },
         .{ .quantum = 256, .checkpoint = .receipt },
     );
-    const checkpoint = published.takeCheckpoint().?;
-    defer checkpoint.deinit();
+    const checkpoint = published.checkpoint.?;
+    defer a.free(checkpoint.state);
     var completed = try data.invocation.decode(
         data.invocation.Outcome,
         a,
@@ -16552,7 +16530,7 @@ fn publishAlternativeInstrumentCheckpoint(
     );
     defer completed.deinit();
     try std.testing.expectEqual(.completed, std.meta.activeTag(completed.value));
-    forged.checkpoint = try store.putObject(checkpoint.bytes());
+    forged.checkpoint = try store.putObject(checkpoint.state);
     forged.outcome = try store.putObject(published.outcome.encoded);
     forged.result = try store.putObject(completed.value.completed);
     forged.guest_work = published.guest_work;

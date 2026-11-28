@@ -5,6 +5,7 @@ const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
 const kosmos = @import("kosmos");
+const evaluator = @import("protean_evaluator");
 const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
@@ -16,6 +17,8 @@ const Work = task_types.Work;
 const WorkspaceAdmission = task_types.WorkspaceAdmission;
 const operation = task_types.operation;
 const same = task_types.same;
+const releaseRuntime = task_types.releaseRuntime;
+const releasePrepared = task_types.releasePrepared;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -86,12 +89,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .guest_cut => .guest_cut,
                 .outer_execution => .outer_execution,
             }, runtimeProvenance(work.value));
-            defer capsule_receipt.deinit();
+            defer a.free(capsule_receipt.capsule);
             if (parent.value.observers_present) {
                 var published = work.value;
                 published.runtime_capsule = .{
-                    .digest = storage.digest(capsule_receipt.bytes()),
-                    .bytes = capsule_receipt.bytes().len,
+                    .digest = storage.digest(capsule_receipt.capsule),
+                    .bytes = capsule_receipt.capsule.len,
                 };
                 if (try observerSourceRevision(self, a, published, .outer_execution) !=
                     try observerSourceRevision(self, a, work.value, .outer_execution))
@@ -103,9 +106,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer store(self).rollback();
             _ = try store(self).putObject(code);
             work.value.runtime_capsule =
-                try store(self).putObject(capsule_receipt.bytes());
+                try store(self).putObject(capsule_receipt.capsule);
             work.value.runtime_dependencies = .{
-                .items = try capsuleDependencies(a, capsule_receipt.bytes()),
+                .items = try capsuleDependencies(a, capsule_receipt.capsule),
             };
             defer a.free(work.value.runtime_dependencies.items);
             work.value.control_revision = try std.math.add(u64, work.value.control_revision, 1);
@@ -226,15 +229,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(bytes);
             const refs = [_]?state.Reference{ prior.runtime, selected.runtime };
             const capsules = [_]state.Reference{ selected.source, selected.target };
+            const host = self.roots.host();
             for (refs, capsules, selected.dependencies.items[0..2]) |ref, capsule_ref, code_ref| {
-                var runtime = try controllerRuntime(self, a, parent.id, guest, ref);
-                defer runtime.deinit();
-                if (!std.meta.eql(runtime.identity, code_ref.digest)) return error.InvalidArchive;
-                var prepared = try kosmos.Prepared.initWithRuntime(a, bytes, &runtime);
-                defer prepared.deinit();
+                const runtime = try controllerRuntime(self, a, parent.id, guest, ref);
+                defer releaseRuntime(host, runtime);
+                if (!std.meta.eql(try host.artifactIdentity(runtime), code_ref.digest))
+                    return error.InvalidArchive;
+                const prepared = try host.prepareWithRuntime(self.allocator, bytes, runtime);
+                defer releasePrepared(host, prepared);
                 const capsule = try store(self).object(a, capsule_ref, null);
                 defer a.free(capsule);
-                var envelope = try kosmos.RuntimeCapsule.read(a, capsule);
+                var envelope = try task_types.readCapsule(a, capsule);
                 defer envelope.deinit();
                 const record_value = envelope.value.record;
                 try validateControllerRealizationProvenance(
@@ -246,21 +251,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const Check = struct {
                     fn claim(
                         _: *anyopaque,
-                        _: kosmos.RuntimeCapsule.Reference,
-                        _: kosmos.RuntimeCapsule.Record,
-                        _: kosmos.RuntimeCapsule.Reference,
-                    ) !void {}
+                        _: kosmos.Capsule.Reference,
+                        _: kosmos.Capsule.Record,
+                        _: kosmos.Capsule.Reference,
+                    ) kosmos.Capsule.ClaimError!void {}
                 };
                 var context: u8 = 0;
-                var candidate = try kosmos.RuntimeCapsule.restore(
-                    a,
-                    &prepared.guest,
-                    &runtime,
+                const candidate = try host.restoreCapsule(
+                    prepared,
+                    self.allocator,
                     capsule,
                     .{ .context = &context, .claim = Check.claim },
                 );
-                defer candidate.deinit();
-                const checkpoint = try candidate.checkpoint(a);
+                const checkpoint = host.takeCheckpoint(candidate, a) catch |err| {
+                    evaluator.discardResident(host, candidate, a, .{});
+                    return err;
+                };
                 defer a.free(checkpoint);
                 if (!std.meta.eql(storage.digest(checkpoint), selected.checkpoint.digest) or
                     checkpoint.len != selected.checkpoint.bytes) return error.InvalidArchive;
@@ -269,7 +275,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn validateControllerRealizationProvenance(
             parent: state.Task,
             selected: workspace.ControllerRealization,
-            record_value: kosmos.RuntimeCapsule.Record,
+            record_value: kosmos.Capsule.Record,
             code_ref: state.Reference,
         ) !void {
             if (record_value.operation != null or
@@ -473,12 +479,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 null;
             defer if (selected) |*value| value.deinit();
             const target = if (selected) |value| value.record.value.artifact else null;
-            var runtime = try controllerRuntime(self, a, task_id, image, target);
-            defer runtime.deinit();
+            const host = self.roots.host();
+            const runtime = try controllerRuntime(self, a, task_id, image, target);
+            defer releaseRuntime(host, runtime);
             if (target != null) try requireSemanticPolicy(
                 self,
-                kosmos.RuntimeCompiler.approvedRootIdentity(&runtime),
-                kosmos.RuntimeCompiler.checker_identity,
+                try host.approvedRootIdentity(runtime),
+                kosmos.Compiler.checker_identity,
             );
             return publishControllerRealization(
                 self,
@@ -489,7 +496,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_id,
                 request,
                 target,
-                &runtime,
+                runtime,
             );
         }
         fn publishControllerRealization(
@@ -501,12 +508,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_id: []const u8,
             request: state.Digest,
             target: ?state.Reference,
-            runtime: *kosmos.RuntimeArtifact,
+            runtime: kosmos.RuntimeArtifact,
         ) !Admission {
             const driver = try resident(self, a, parent);
             const source_code = try driver.runtimeBytes(a);
             defer a.free(source_code);
-            const target_code = try runtime.encode(a);
+            const target_code = try self.roots.host().encodeRuntime(runtime, a);
             defer a.free(target_code);
             var publisher: ControllerRealizationPublisher = .{
                 .host = self,
@@ -579,7 +586,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     context: *anyopaque,
                     source_capsule: []const u8,
                     target_capsule: []const u8,
-                ) kosmos.RuntimeCapsule.SwitchDecision {
+                ) kosmos.Capsule.SwitchDecision {
                     const publication: *@This() = @ptrCast(@alignCast(context));
                     publication.result = publication.commit(
                         source_capsule,
@@ -670,10 +677,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .runtime = target,
             });
             if (try replay(self, a, operation_id, request)) |prior| return prior;
-            if (selected) |*item| try requireSemanticPolicy(
+            if (selected) |item| try requireSemanticPolicy(
                 self,
-                kosmos.RuntimeCompiler.approvedRootIdentity(&item.admitted),
-                kosmos.RuntimeCompiler.checker_identity,
+                try item.host.approvedRootIdentity(item.admitted),
+                kosmos.Compiler.checker_identity,
             );
             var parent = try self.task(a, task_id);
             defer parent.deinit();
@@ -699,7 +706,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 parent.value,
                 work.value,
-                program.value,
                 &selected,
                 target,
                 operation_id,
@@ -712,23 +718,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             parent: state.Task,
             work: workspace.Work,
-            program: workspace.Program,
             selected: *?SelectedRuntime,
             target: ?state.Reference,
             operation_id: []const u8,
             request: state.Digest,
             realization_revision: u64,
         ) !Admission {
-            const image = try store(self).object(a, program.description.image, null);
-            defer a.free(image);
-            var generic: ?kosmos.Prepared =
-                if (selected.* == null) try self.roots.prepare(self.allocator, image) else null;
-            defer if (generic) |*item| item.deinit();
-            const target_artifact = if (selected.*) |*item| &item.admitted else &generic.?.runtime;
+            const host = self.roots.host();
+            const target_artifact = if (selected.*) |item|
+                try host.copyRuntime(item.admitted)
+            else
+                try self.roots.retainRuntime();
+            defer releaseRuntime(host, target_artifact);
             const driver = try workspaceResident(self, a, work);
             const source_code = try driver.runtimeBytes(a);
             defer a.free(source_code);
-            const target_code = try target_artifact.encode(a);
+            const target_code = try host.encodeRuntime(target_artifact, a);
             defer a.free(target_code);
             var publisher: WorkRealizationPublisher = .{
                 .host = self,
@@ -768,10 +773,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 failure: ?anyerror = null,
                 fn publish(
                     context: *anyopaque,
-                    _: kosmos.RuntimeCapsule.Binding,
+                    _: kosmos.Capsule.Binding,
                     source_capsule: []const u8,
                     target_capsule: []const u8,
-                ) kosmos.RuntimeCapsule.SwitchDecision {
+                ) kosmos.Capsule.SwitchDecision {
                     const publication: *@This() = @ptrCast(@alignCast(context));
                     publication.result = publication.commit(
                         source_capsule,
@@ -846,7 +851,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
         }
         pub fn capsuleDependencies(a: std.mem.Allocator, bytes: []const u8) ![]state.Reference {
-            var decoded = try kosmos.RuntimeCapsule.read(a, bytes);
+            var decoded = try task_types.readCapsule(a, bytes);
             defer decoded.deinit();
             if (decoded.value.record.dependencies.len != 2) return error.InvalidRuntime;
             const refs = try a.alloc(state.Reference, 2);
@@ -871,12 +876,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             work: workspace.Work,
             ref: state.Reference,
             expected_runtime: ?state.Reference,
-            trace: ?kosmos.RuntimeInstrumentation.Output,
+            trace: ?kosmos.Instrumentation.Output,
             pending_operation: ?workspace.OuterOperation,
         ) !void {
             const bytes = try store(self).object(a, ref, null);
             defer a.free(bytes);
-            var envelope = try kosmos.RuntimeCapsule.read(a, bytes);
+            var envelope = try task_types.readCapsule(a, bytes);
             defer envelope.deinit();
             const record_value = envelope.value.record;
             try validateCapsuleProvenance(work, record_value);
@@ -897,20 +902,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             const code = try store(self).object(a, runtime_ref, null);
             defer a.free(code);
-            var selected =
-                try selectCapsuleRuntime(self, a, work, runtime_ref, expected_runtime, image);
-            defer selected.deinit();
-            var prepared = try kosmos.Prepared.initWithRuntime(a, image, &selected);
-            defer prepared.deinit();
+            const host = self.roots.host();
+            const selected = try selectCapsuleRuntime(self, a, work, runtime_ref, expected_runtime);
+            defer releaseRuntime(host, selected);
+            const prepared = try host.prepareWithRuntime(self.allocator, image, selected);
+            defer releasePrepared(host, prepared);
             const CheckOnly = struct {
                 // Private archive candidate, never installed in Service.active
                 // and never given an environmental adapter or execution turn.
                 fn inspect(
                     _: *anyopaque,
-                    _: kosmos.RuntimeCapsule.Reference,
-                    _: kosmos.RuntimeCapsule.Record,
-                    _: kosmos.RuntimeCapsule.Reference,
-                ) !void {}
+                    _: kosmos.Capsule.Reference,
+                    _: kosmos.Capsule.Record,
+                    _: kosmos.Capsule.Reference,
+                ) kosmos.Capsule.ClaimError!void {}
             };
             try validateCapsuleOperation(
                 self,
@@ -923,16 +928,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 envelope.value.command,
             );
             var context: u8 = 0;
-            var candidate = try kosmos.RuntimeCapsule.restore(
-                a,
-                &prepared.guest,
-                &selected,
+            const candidate = try host.restoreCapsule(
+                prepared,
+                self.allocator,
                 bytes,
                 .{ .context = &context, .claim = CheckOnly.inspect },
             );
-            defer candidate.deinit();
-            if (pending_operation != null) return;
-            try validateCapsuleCheckpoint(a, work, &candidate, &selected, trace);
+            if (pending_operation != null)
+                return host.releaseResident(candidate);
+            try validateCapsuleCheckpoint(
+                host,
+                a,
+                work,
+                candidate,
+                selected,
+                record_value,
+                trace,
+            );
         }
         pub fn validateOuterControl(
             self: *Self,
@@ -945,7 +957,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(bytes);
             var accepted = try contracts.decodeOwned(data.invocation.Control, a, bytes);
             defer accepted.deinit();
-            var issued = try kosmos.RuntimeCapsule.readCommand(a, encoded);
+            var issued = try task_types.readCapsuleCommand(a, encoded);
             defer issued.deinit();
             if (issued.value != .advance or issued.value.advance.quantum != pending.guest_quantum or
                 (pending.guest_quantum == 0 and accepted.value != .reply))
@@ -1008,9 +1020,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(before_bytes);
             const after_bytes = try store(self).object(a, command.target, null);
             defer a.free(after_bytes);
-            var before = try kosmos.RuntimeCapsule.read(a, before_bytes);
+            var before = try task_types.readCapsule(a, before_bytes);
             defer before.deinit();
-            var after = try kosmos.RuntimeCapsule.read(a, after_bytes);
+            var after = try task_types.readCapsule(a, after_bytes);
             defer after.deinit();
             const source_record = before.value.record;
             const target_record = after.value.record;

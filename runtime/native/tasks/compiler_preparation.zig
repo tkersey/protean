@@ -16,6 +16,7 @@ const CompilerFact = task_types.CompilerFact;
 const SemanticReadSubject = task_types.SemanticReadSubject;
 const SemanticRendering = task_types.SemanticRendering;
 const operation = task_types.operation;
+const releaseRuntime = task_types.releaseRuntime;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -54,14 +55,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn semanticRenderingKey(
             a: std.mem.Allocator,
-            runtime: *const kosmos.RuntimeArtifact,
+            runtime: []const u8,
             selection: SemanticRendering,
         ) !state.Digest {
-            const runtime_bytes = try runtime.encode(a);
-            defer a.free(runtime_bytes);
             const Key = struct { runtime: state.Reference, selection: SemanticRendering };
             const bytes = try contracts.encodeOwned(Key, a, .{
-                .runtime = compilerReference(runtime_bytes),
+                .runtime = compilerReference(runtime),
                 .selection = selection,
             });
             defer a.free(bytes);
@@ -70,7 +69,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn renderSemanticSource(
             self: *Self,
             a: std.mem.Allocator,
-            runtime: *const kosmos.RuntimeArtifact,
+            runtime: []const u8,
             guest: state.Reference,
             section: wc.SemanticSection,
             page: wc.Page,
@@ -136,7 +135,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn renderSemanticValue(
             self: *Self,
             a: std.mem.Allocator,
-            runtime: *const kosmos.RuntimeArtifact,
+            runtime: []const u8,
             module: wc.SemanticModule,
             references: bool,
         ) !construction.SemanticValue {
@@ -196,19 +195,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .work => try semanticWorkSubject(a, manifest, source, parent, basis),
                 .controller => try semanticControllerSubject(a, manifest, source, parent, basis),
             };
-            var admitted = if (subject.runtime) |ref|
-                try kosmos.RuntimeArtifact.init(a, try source.object(a, ref, null), ref.digest)
+            const runtime = if (subject.runtime) |ref|
+                try source.object(a, ref, null)
             else
-                try self.roots.retainRuntime();
-            defer admitted.deinit();
+                try packagedRuntime(self, a);
+            defer a.free(runtime);
             _ = try renderSemanticSource(
                 self,
                 a,
-                &admitted,
+                runtime,
                 subject.guest,
                 selection.section,
                 page,
             );
+        }
+        pub fn packagedRuntime(self: *Self, a: std.mem.Allocator) ![]u8 {
+            const host = self.roots.host();
+            const runtime = try self.roots.retainRuntime();
+            defer releaseRuntime(host, runtime);
+            return host.encodeRuntime(runtime, a);
         }
         fn semanticRuntimeSubject(
             a: std.mem.Allocator,
@@ -322,16 +327,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var saved = try contracts.decodeOwned(workspace.Value, a, bytes);
             defer saved.deinit();
             const origin = saved.value.derivation.semantic_source orelse return;
-            var admitted = try kosmos.RuntimeArtifact.init(
-                a,
-                try source.object(a, origin.runtime, null),
-                origin.runtime.digest,
-            );
-            defer admitted.deinit();
+            const runtime = try source.object(a, origin.runtime, null);
+            defer a.free(runtime);
             const rendered = try renderSemanticValue(
                 self,
                 a,
-                &admitted,
+                runtime,
                 origin.selection.module,
                 origin.selection.references,
             );
@@ -567,15 +568,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             ) == store(self).integrity_epoch) continue;
                         }
                         const code = try source.object(a, saved.value.artifact, null);
-                        var admitted =
-                            try kosmos.RuntimeArtifact.init(a, code, saved.value.artifact.digest);
-                        defer admitted.deinit();
+                        const host = self.roots.host();
+                        const digest = saved.value.artifact.digest;
+                        const admitted = try host.admitRuntime(self.allocator, code, digest);
+                        defer releaseRuntime(host, admitted);
+                        const declared = try host.runtimeManifest(admitted, a);
+                        defer a.free(declared.text);
                         try validateRuntimeCompiler(
                             self,
                             a,
                             saved.value.artifact,
                             saved.value.validation,
-                            &admitted,
+                            admitted,
+                            declared.lineage != null,
                             source,
                         );
                     },

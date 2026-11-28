@@ -148,14 +148,31 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const binding =
                 try controllerBinding(self, a, parent, residual.controller);
             const image = try store(self).object(a, binding.image, null);
-            var prepared = try self.roots.prepare(self.allocator, image);
-            defer prepared.deinit();
+            const host = self.roots.host();
+            const prepared = try self.roots.prepare(self.allocator, image);
+            defer task_types.releasePrepared(host, prepared);
             const checkpoint = try store(self).object(a, residual.checkpoint, null);
-            var candidate = try kosmos.Session.restore(self.allocator, &prepared, checkpoint);
-            defer candidate.deinit();
-            var actual = try kosmos.invocation.finishPublication(a, &candidate, .receipt, null);
-            defer actual.outcome.deinit();
-            defer self.allocator.free(actual.checkpoint.?);
+            const candidate = try host.restore(prepared, self.allocator, checkpoint);
+            var retired = false;
+            defer if (!retired) evaluator.discardResident(host, candidate, self.allocator, .{});
+            const published = try host.publish(
+                candidate,
+                .{ .encoded = a },
+                .none,
+                .{ .quantum = 0, .checkpoint = .receipt },
+            );
+            defer a.free(published.outcome.encoded);
+            const receipt = published.checkpoint.?;
+            defer self.allocator.free(receipt.state);
+            try host.transferCheckpoint(candidate, receipt);
+            retired = true;
+            var outcome =
+                try data.invocation.decode(data.invocation.Outcome, a, published.outcome.encoded);
+            defer outcome.deinit();
+            const actual = .{
+                .outcome = .{ .record = outcome.value },
+                .checkpoint = @as(?[]const u8, receipt.state),
+            };
             try validateResidualOutcome(
                 self,
                 a,
@@ -465,7 +482,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn residualProvenance(
             value: state.ControllerResidual,
-        ) kosmos.RuntimeCapsule.Provenance {
+        ) kosmos.Capsule.Provenance {
             return .{ .execution = value.id, .custody = value.controller, .publication = .{
                 .digest = value.checkpoint.digest,
                 .bytes = value.checkpoint.bytes,
@@ -523,10 +540,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             const binding =
                 try controllerBinding(self, a, parent, value.controller);
-            const image = try store(self).objectContent(a, binding.image, null);
-            defer a.free(image.bytes);
-            var runtime = try controllerRuntime(self, a, parent.id, binding.image, value.runtime);
-            defer runtime.deinit();
+            const image = try store(self).object(a, binding.image, null);
+            defer a.free(image);
+            const host = self.roots.host();
+            const runtime = try controllerRuntime(self, a, parent.id, binding.image, value.runtime);
+            defer task_types.releaseRuntime(host, runtime);
             var root_control: ?[]u8 = null;
             errdefer if (root_control) |bytes| self.allocator.free(bytes);
             var ready = false;
@@ -540,10 +558,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     value: state.ControllerResidual,
                     fn claim(
                         context: *anyopaque,
-                        ref: kosmos.RuntimeCapsule.Reference,
-                        record_value: kosmos.RuntimeCapsule.Record,
-                        _: kosmos.RuntimeCapsule.Reference,
-                    ) !void {
+                        ref: kosmos.Capsule.Reference,
+                        record_value: kosmos.Capsule.Record,
+                        _: kosmos.Capsule.Reference,
+                    ) kosmos.Capsule.ClaimError!void {
                         const owner: *@This() = @ptrCast(@alignCast(context));
                         if (!std.meta.eql(
                             ref.digest,
@@ -551,14 +569,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ) or !std.meta.eql(
                             record_value.provenance,
                             residualProvenance(owner.value),
-                        )) return error.InvalidArchive;
+                        )) return error.UnauthorizedCapsule;
                     }
                 };
                 var owner: Owner = .{ .value = value };
                 break :blk try evaluator.Driver.openCapsule(
                     self.allocator,
+                    host,
                     image,
-                    &runtime,
+                    runtime,
                     capsule,
                     .{ .context = &owner, .claim = Owner.claim },
                 );
@@ -567,9 +586,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer a.free(checkpoint);
                 break :blk try evaluator.Driver.openSelected(
                     self.allocator,
+                    host,
                     image,
                     .{ .state = checkpoint },
-                    &runtime,
+                    runtime,
                 );
             };
             self.active = .{
@@ -859,11 +879,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             consumed: ?occurrence.Occurrence,
         ) !Step {
             if (!self.active.?.root_cut_ready) {
-                var progress = try driver.pump(65536);
-                defer progress.deinit();
+                const progress = try driver.pump(65536);
                 if (progress == .suspended) return .progressed;
-                if (progress != .event or progress.event.value != .cut)
-                    return error.InvalidRuntimeProgress;
+                if (progress != .cut) return error.InvalidRuntimeProgress;
                 self.active.?.root_cut_ready = true;
             }
             const publication = try driver.drive(a, .none, 0);

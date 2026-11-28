@@ -241,8 +241,8 @@ pub fn build(
     } };
 }
 
-/// A fresh pure Session is entirely owned by this occurrence. Its public
-/// deinitializer releases interrupted work; no resident or checkpoint escapes.
+/// A fresh pure resident lives in a Host owned by this occurrence. Destroying
+/// the Host releases interrupted work; no resident or checkpoint escapes.
 /// Quanta bound cancellation latency, not the lifetime of a valid computation.
 pub fn run(
     output: std.mem.Allocator,
@@ -254,13 +254,11 @@ pub fn run(
 ) ![]u8 {
     if (cancellation) |flag| if (flag.load(.acquire)) return error.Canceled;
     const a = parent;
-    var prepared = try kosmos.Prepared.init(a, built.image.bytes);
-    defer prepared.deinit();
-    var session = try kosmos.Session.start(a, &prepared, input);
-    defer session.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const actual = try interfaceOf(arena.allocator(), session.program);
+    const guest = try data.program_image.Admitted.decode(arena.allocator(), built.image.bytes);
+    defer guest.deinit();
+    const actual = try interfaceOf(arena.allocator(), guest.program());
     if (!same(actual.input.bytes, input_schema) or
         !same(actual.input.bytes, built.interface.input.bytes) or
         !same(actual.output.bytes, built.interface.output.bytes) or
@@ -268,20 +266,37 @@ pub fn run(
             actual.failure.bytes,
             built.interface.failure.bytes,
         )) return error.IncompatibleInterface;
+    const host = try kosmos.Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 0 });
+    defer host.destroy() catch |err| {
+        std.debug.panic("tool host destruction failed: {s}", .{@errorName(err)});
+    };
+    const prepared = try host.prepare(a, built.image.bytes, kosmos.default_realization);
+    const resident = try host.start(prepared, a, input);
+    var control: data.invocation.Control = .none;
     while (true) { // tiger: event-loop
         if (cancellation) |flag| if (flag.load(.acquire)) return error.Canceled;
-        const progress = try session.run(256);
+        var step = std.heap.ArenaAllocator.init(a);
+        defer step.deinit();
+        const published = try host.publish(
+            resident,
+            .{ .encoded = step.allocator() },
+            control,
+            .{ .quantum = 256 },
+        );
         if (cancellation) |flag| if (flag.load(.acquire)) return error.Canceled;
-        switch (progress) {
-            .progressed => {},
-            .yielded => try session.resumeYield(),
+        const outcome = try data.invocation.decode(
+            data.invocation.Outcome,
+            step.allocator(),
+            published.outcome.encoded,
+        );
+        switch (outcome.value) {
+            .progressed => control = .none,
+            .yielded => control = .resume_yield,
             .requested => return error.ForbiddenEffect,
             .failed => return error.ProgramFailed,
             .cancelled => return error.Canceled,
-            .completed => |value| {
-                const bytes = try session.bytes(&value);
-                return output.dupe(u8, bytes);
-            },
+            .needs_capacity => return error.CapacityExceeded,
+            .completed => |value| return output.dupe(u8, value),
         }
     }
 }

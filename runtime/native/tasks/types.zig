@@ -424,14 +424,47 @@ pub const PlacementImport = struct {
 pub const WorkspaceExecution = union(enum) { observation: json.Value, admitted: Admission };
 
 pub const SemanticRuntime = struct {
+    host: *kosmos.Host,
     admitted: kosmos.RuntimeArtifact,
     guest: state.Reference,
     reference: ?state.Digest = null,
 
     pub fn deinit(value: *SemanticRuntime) void {
-        value.admitted.deinit();
+        releaseRuntime(value.host, value.admitted);
     }
 };
+
+pub fn releaseRuntime(host: *kosmos.Host, runtime: kosmos.RuntimeArtifact) void {
+    host.releaseRuntime(runtime) catch |err| {
+        std.debug.panic("runtime release failed: {s}", .{@errorName(err)});
+    };
+}
+
+pub fn releasePrepared(host: *kosmos.Host, prepared: kosmos.Prepared) void {
+    host.releasePrepared(prepared) catch |err| {
+        std.debug.panic("preparation release failed: {s}", .{@errorName(err)});
+    };
+}
+
+pub fn readCapsule(
+    a: std.mem.Allocator,
+    bytes: []const u8,
+) !contracts.Decoded(kosmos.Capsule.Envelope) {
+    var arena = std.heap.ArenaAllocator.init(a);
+    errdefer arena.deinit();
+    const value = try kosmos.Capsule.read(arena.allocator(), bytes);
+    return .{ .arena = arena, .value = value };
+}
+
+pub fn readCapsuleCommand(
+    a: std.mem.Allocator,
+    bytes: []const u8,
+) !contracts.Decoded(kosmos.Capsule.Command) {
+    var arena = std.heap.ArenaAllocator.init(a);
+    errdefer arena.deinit();
+    const value = try kosmos.Capsule.readCommand(arena.allocator(), bytes);
+    return .{ .arena = arena, .value = value };
+}
 
 pub const InteractionInput = struct { bytes: []u8, origin: ?state.Reference = null };
 
@@ -499,9 +532,11 @@ pub const CompilerReadPosition = struct {
 
 pub const SelectedRuntime = struct {
     record: contracts.Decoded(workspace.Runtime),
+    host: *kosmos.Host,
     admitted: kosmos.RuntimeArtifact,
+    hooks: kosmos.Instrumentation.Hooks,
     pub fn deinit(self: *SelectedRuntime) void {
-        self.admitted.deinit();
+        releaseRuntime(self.host, self.admitted);
         self.record.deinit();
     }
 };
@@ -527,7 +562,7 @@ pub const GuardOperation = struct {
 
 pub const GuardRetention = struct {
     candidate: ?[]const u8 = null,
-    segment: ?kosmos.RuntimeExperiment.Segment = null,
+    segment: ?kosmos.ExperimentSegment = null,
     reference: ?[]const u8 = null,
     code: ?[]const u8 = null,
 };
@@ -548,5 +583,21 @@ pub const PlacementJob = struct {
 pub const RuntimeCache = struct {
     epoch: u64,
     artifact: kosmos.RuntimeArtifact,
+    identity: kosmos.Digest,
+    guest: ?kosmos.Digest,
+    hooks: kosmos.Instrumentation.Hooks,
     compiled: bool = false,
 };
+
+pub fn packagedIdentity(roots: *evaluator.Roots) !kosmos.Digest {
+    const host = roots.host();
+    const runtime = try roots.retainRuntime();
+    defer releaseRuntime(host, runtime);
+    return host.artifactIdentity(runtime);
+}
+
+pub fn preparedIdentity(host: *kosmos.Host, prepared: kosmos.Prepared) !kosmos.Digest {
+    const runtime = try host.retainRuntime(prepared);
+    defer releaseRuntime(host, runtime);
+    return host.artifactIdentity(runtime);
+}

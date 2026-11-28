@@ -21,6 +21,7 @@ const Work = task_types.Work;
 const name = task_types.name;
 const operation = task_types.operation;
 const same = task_types.same;
+const releaseRuntime = task_types.releaseRuntime;
 
 pub const StoredBuild = struct {
     image: storage.Content,
@@ -62,11 +63,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Publication = @import("workspace_publication.zig").Operations(Types, Self);
         fn retainValidatedRuntime(
             self: *Self,
-            admitted: *const kosmos.RuntimeArtifact,
+            admitted: kosmos.RuntimeArtifact,
+            manifest: kosmos.Manifest,
             fact: CompilerFact,
         ) !void {
-            var retained = try admitted.clone();
-            errdefer retained.deinit();
+            const host = self.roots.host();
+            const identity = try host.artifactIdentity(admitted);
+            const retained = try host.copyRuntime(admitted);
+            errdefer releaseRuntime(host, retained);
             try self.checked_workspace_runtimes.put(
                 self.allocator,
                 fact,
@@ -74,34 +78,36 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             const compiled = if (self.runtime_cache) |cached|
                 cached.compiled and cached.epoch == store(self).integrity_epoch and
-                    std.meta.eql(cached.artifact.identity, admitted.identity)
+                    std.meta.eql(cached.identity, identity)
             else
                 false;
-            if (self.runtime_cache) |*cached| cached.artifact.deinit();
+            if (self.runtime_cache) |cached| releaseRuntime(host, cached.artifact);
             self.runtime_cache = .{
                 .epoch = store(self).integrity_epoch,
                 .artifact = retained,
+                .identity = identity,
+                .guest = manifest.guest,
+                .hooks = manifest.hooks,
                 .compiled = compiled,
             };
         }
         fn compileWorkspaceRuntime(
             self: *Self,
-            guest: *const data.program_image.Admitted,
+            image: []const u8,
+            guest: state.Digest,
             hooks: wc.RuntimeHooks,
         ) ![]u8 {
-            const instrumentation: kosmos.RuntimeInstrumentation.Hooks = .{
+            const instrumentation: kosmos.Instrumentation.Hooks = .{
                 .control = hooks.control,
                 .storage = hooks.storage,
             };
-            if (self.runtime_cache) |*cached| {
-                const bundle = cached.artifact.content.value;
+            if (self.runtime_cache) |cached| {
                 if (cached.compiled and cached.epoch == store(self).integrity_epoch and
-                    bundle.guest != null and std.meta.eql(bundle.guest.?, guest.identity()) and
-                    std.meta.eql(bundle.hooks, instrumentation))
-                    return cached.artifact.encode(self.allocator);
+                    cached.guest != null and std.meta.eql(cached.guest.?, guest) and
+                    std.meta.eql(cached.hooks, instrumentation))
+                    return self.roots.host().encodeRuntime(cached.artifact, self.allocator);
             }
-            return kosmos.RuntimeCompiler.compile(self.allocator, .{
-                .guest = guest,
+            return kosmos.Compiler.compile(self.allocator, image, .{
                 .horos_package = @import("native_options").horos_identity,
                 .hooks = instrumentation,
             });
@@ -128,21 +134,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             reference: state.Reference,
             validation: ?workspace.ValidationFact,
-            admitted: *const kosmos.RuntimeArtifact,
+            admitted: kosmos.RuntimeArtifact,
+            derived: bool,
             source: anytype,
         ) !void {
             const fact = try runtimeCompilerFact(a, reference, validation);
             if (try compilerFact(self, fact)) return;
-            if (admitted.content.value.lineage != null) {
+            const host = self.roots.host();
+            if (derived) {
                 const declared = validation orelse return error.InvalidRuntime;
                 const bytes = try source.object(a, declared.ancestor, null);
                 defer a.free(bytes);
-                var ancestor = try kosmos.RuntimeArtifact.init(a, bytes, declared.ancestor.digest);
-                defer ancestor.deinit();
-                try kosmos.RuntimeCompiler.validateAgainst(a, admitted, &ancestor);
+                const ancestor =
+                    try host.admitRuntime(self.allocator, bytes, declared.ancestor.digest);
+                defer releaseRuntime(host, ancestor);
+                try host.validateRuntimeAgainst(admitted, ancestor, a);
             } else {
                 if (validation != null) return error.InvalidRuntime;
-                try kosmos.RuntimeCompiler.validate(a, admitted);
+                try host.validateRuntime(admitted, a);
             }
             try retainCompilerFact(self, fact);
         }
@@ -174,26 +183,28 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(image);
             const guest = try data.program_image.Admitted.decode(a, image);
             defer guest.deinit();
-            var admitted = cached: {
-                if (self.runtime_cache) |*cached| {
-                    if (cached.epoch == store(self).integrity_epoch and std.meta.eql(
-                        cached.artifact.identity,
-                        digest,
-                    )) break :cached try cached.artifact.clone();
+            const host = self.roots.host();
+            const admitted = cached: {
+                if (self.runtime_cache) |cached| {
+                    if (cached.epoch == store(self).integrity_epoch and
+                        std.meta.eql(cached.identity, digest))
+                        break :cached try host.copyRuntime(cached.artifact);
                 }
                 const bytes = try store(self).object(a, saved.value.artifact, null);
                 defer a.free(bytes);
-                break :cached try kosmos.RuntimeArtifact.init(self.allocator, bytes, digest);
+                break :cached try host.admitRuntime(self.allocator, bytes, digest);
             };
-            errdefer admitted.deinit();
-            const bound = admitted.content.value.guest orelse return error.InvalidRuntime;
+            errdefer releaseRuntime(host, admitted);
+            const manifest = try host.runtimeManifest(admitted, a);
+            defer a.free(manifest.text);
+            const bound = manifest.guest orelse return error.InvalidRuntime;
             if (!std.mem.eql(u8, &bound, &guest.identity()) or !same(
-                admitted.content.value.manifest.compiler.horos_package,
+                manifest.horos_package,
                 @import("native_options").horos_identity,
             )) return error.InvalidRuntime;
             const fact = try runtimeCompilerFact(a, saved.value.artifact, saved.value.validation);
-            if (admitted.content.value.lineage != null) {
-                try validateDerivedRuntime(self, a, saved.value, &admitted);
+            if (manifest.lineage != null) {
+                try validateDerivedRuntime(self, a, saved.value, admitted);
             } else if (saved.value.validation != null) return error.InvalidRuntime;
             if (self.checked_workspace_runtimes.get(fact) != store(self).integrity_epoch) {
                 try validateRuntimeCompiler(
@@ -201,18 +212,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     self.allocator,
                     saved.value.artifact,
                     saved.value.validation,
-                    &admitted,
+                    admitted,
+                    manifest.lineage != null,
                     store(self),
                 );
             }
-            try retainValidatedRuntime(self, &admitted, fact);
-            return .{ .record = saved, .admitted = admitted };
+            try retainValidatedRuntime(self, admitted, manifest, fact);
+            return .{
+                .record = saved,
+                .host = host,
+                .admitted = admitted,
+                .hooks = manifest.hooks,
+            };
         }
         fn validateDerivedRuntime(
             self: *Self,
             a: std.mem.Allocator,
             value: workspace.Runtime,
-            admitted: *const kosmos.RuntimeArtifact,
+            admitted: kosmos.RuntimeArtifact,
         ) !void {
             const fact = value.validation orelse return error.InvalidRuntime;
             if (fact.version != 1) return error.InvalidRuntime;
@@ -225,8 +242,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !std.meta.eql(d.ancestor, fact.ancestor) or !std.meta.eql(d.root, fact.root) or
                 !std.meta.eql(d.guest, fact.guest) or !same(d.checker.bytes, fact.checker.bytes))
                 return error.InvalidRuntime;
-            if (!std.meta.eql(admitted.identity, value.artifact.digest))
-                return error.InvalidRuntime;
+            const identity = try self.roots.host().artifactIdentity(admitted);
+            if (!std.meta.eql(identity, value.artifact.digest)) return error.InvalidRuntime;
         }
         pub fn workspaceRuntimeObservation(
             self: *Self,
@@ -238,7 +255,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer selected.deinit();
             if (!data.record.equal(workspace.Runtime, saved, selected.record.value))
                 return error.InvalidRuntime;
-            const bundle = selected.admitted.content.value;
+            const manifest = try selected.host.runtimeManifest(selected.admitted, a);
+            defer a.free(manifest.text);
             var result = json.object();
             try json.put(
                 a,
@@ -252,47 +270,47 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 "origin_program",
                 try values.toJson(wc.Ref, a, try wp.reference(a, .program, saved.program)),
             );
-            try workspaceRuntimeDetails(a, &result, saved, bundle);
+            try workspaceRuntimeDetails(a, &result, saved, manifest);
             return result;
         }
         fn workspaceRuntimeDetails(
             a: std.mem.Allocator,
             result: *json.Value,
             saved: workspace.Runtime,
-            bundle: @FieldType(@FieldType(kosmos.RuntimeArtifact, "content"), "value"),
+            manifest: kosmos.Manifest,
         ) !void {
             try json.put(
                 a,
                 result,
                 "guest",
-                json.string(try a.dupe(u8, &std.fmt.bytesToHex(bundle.guest.?, .lower))),
+                json.string(try a.dupe(u8, &std.fmt.bytesToHex(manifest.guest.?, .lower))),
             );
             try json.put(
                 a,
                 result,
                 "source",
-                json.string(try a.dupe(u8, &std.fmt.bytesToHex(bundle.manifest.source, .lower))),
+                json.string(try a.dupe(u8, &std.fmt.bytesToHex(manifest.source, .lower))),
             );
             try json.put(
                 a,
                 result,
                 "base",
-                json.string(try a.dupe(u8, bundle.manifest.requirements.base)),
+                json.string(try a.dupe(u8, manifest.requirements.base)),
             );
             try json.put(
                 a,
                 result,
                 "admission",
-                json.string(try a.dupe(u8, bundle.manifest.requirements.admission)),
+                json.string(try a.dupe(u8, manifest.requirements.admission)),
             );
             try json.put(
                 a,
                 result,
                 "bridge",
-                json.string(try a.dupe(u8, bundle.manifest.requirements.bridge)),
+                json.string(try a.dupe(u8, manifest.requirements.bridge)),
             );
             try json.put(a, result, "artifact_bytes", try json.number(a, saved.artifact.bytes));
-            try json.put(a, result, "code_bytes", try json.number(a, bundle.image.len));
+            try json.put(a, result, "code_bytes", try json.number(a, manifest.code_bytes));
             try json.put(
                 a,
                 result,
@@ -304,7 +322,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 result,
                 "hooks",
-                try values.toJson(kosmos.RuntimeInstrumentation.Hooks, a, bundle.hooks),
+                try values.toJson(kosmos.Instrumentation.Hooks, a, manifest.hooks),
             );
             try json.put(
                 a,
@@ -351,25 +369,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // in the caller's response arena retains completed work, including
             // independently decoded proofs, until that entire request ends.
             if (store(self).transaction) return error.CompilerPreparationRequired;
-            const bytes = try compileWorkspaceRuntime(self, guest, hooks);
+            const bytes = try compileWorkspaceRuntime(self, image, guest.identity(), hooks);
             defer self.allocator.free(bytes);
-            var admitted =
-                try kosmos.RuntimeArtifact.init(self.allocator, bytes, storage.digest(bytes));
-            defer admitted.deinit();
-            try validateRuntimeCompiler(
-                self,
-                self.allocator,
-                compilerReference(bytes),
-                null,
-                &admitted,
-                store(self),
-            );
-            try retainValidatedRuntime(
-                self,
-                &admitted,
-                try runtimeCompilerFact(a, compilerReference(bytes), null),
-            );
-            self.runtime_cache.?.compiled = true;
+            try retainCompiledRuntime(self, a, bytes);
             try store(self).begin();
             defer store(self).rollback();
             const artifact = try store(self).putObject(bytes);
@@ -388,6 +390,29 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 observation,
                 .{ .specialize = .{ .program = program_id, .hooks = hooks } },
             );
+        }
+        fn retainCompiledRuntime(self: *Self, a: std.mem.Allocator, bytes: []const u8) !void {
+            const host = self.roots.host();
+            const admitted = try host.admitRuntime(self.allocator, bytes, storage.digest(bytes));
+            defer releaseRuntime(host, admitted);
+            try validateRuntimeCompiler(
+                self,
+                self.allocator,
+                compilerReference(bytes),
+                null,
+                admitted,
+                false,
+                store(self),
+            );
+            const manifest = try host.runtimeManifest(admitted, a);
+            defer a.free(manifest.text);
+            try retainValidatedRuntime(
+                self,
+                admitted,
+                manifest,
+                try runtimeCompilerFact(a, compilerReference(bytes), null),
+            );
+            self.runtime_cache.?.compiled = true;
         }
         fn storeSpecializedRuntime(
             self: *Self,

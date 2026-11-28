@@ -2,6 +2,7 @@ const std = @import("std");
 const horos = @import("horos");
 const protean = @import("protean");
 const kosmos = @import("kosmos");
+const kosmos_invocation = @import("invocation.zig");
 const controls = protean.adaptive_controls;
 const contracts = protean.contracts;
 const model = protean.model_invocation;
@@ -33,7 +34,7 @@ test "inference controls preserve skill authority across effort and model change
         selectInferenceScenario(&input, &profiles, profile, other, scenario);
         const args = try contracts.encodeOwned(controls.InferenceInput, allocator, input);
         defer allocator.free(args);
-        var output = try kosmos.invocation.invoke(allocator, .{
+        var output = try kosmos_invocation.invoke(allocator, .{
             .image = image,
             .instance = .{ .initial_args = args },
         });
@@ -260,7 +261,7 @@ test "skill controls preserve rejected state and fence actual eviction" {
         const input = skillInput(state, &catalog, &loaded, scenario);
         const args = try contracts.encodeOwned(Input, allocator, input);
         defer allocator.free(args);
-        var output = try kosmos.invocation.invoke(allocator, .{
+        var output = try kosmos_invocation.invoke(allocator, .{
             .image = image,
             .instance = .{ .initial_args = args },
         });
