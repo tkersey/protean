@@ -4,7 +4,7 @@ The required workflow must complete in **one attempt within 600 seconds of its
 trigger**. The budget includes runner queueing, setup, acquisition, compilation,
 every selected test, TigerStyle, and the terminal gate. The terminal `native`
 gate measures from the run's `created_at`, rejects `run_attempt != 1`, and
-requires TigerStyle and all six qualification lanes to succeed.
+requires TigerStyle and all seven qualification lanes to succeed.
 
 Pull requests and main pushes run on GitHub-hosted Linux x86-64 runners with
 exact Zig 0.17.1 and safe optimization.
@@ -23,6 +23,7 @@ groups as local qualification, against a private checkout of the commit.
 | --- | --- | --- |
 | `authoring` | `authoring-https` | Source inventory, `check-protean` and `check-native-https`: authoring, model/value contracts, construction, compile-time rejection, helper integrity, adaptive asset emission, formatting, the bundled-Clang header and failure witness, wire checks and the independent HTTPS endpoint. |
 | `native` | `native-smoke`, `native-placement`, `realization-placement` | Build the adaptive product with LLVM; verify its manifest and protocol/state rejection through the isolated native deployment; execute the same binary through authenticated transfer, reopen, refusal and duplicate-acceptance checks, once on its default realization and once launched with `--kosmos-realization direct`. |
+| `laws` | `laws` | `check-native-laws`: the root-execution laws, the core share of the executor transcript law and `check-realization-blind`, described below. |
 | `direct` | `direct-smoke` | Build the product with direct Zig x86-64 code generation and Zig’s bundled Clang for SQLite and the POSIX shim, run the split SHA-256 vectors against the direct fallback, and run the same deployment smoke. |
 | `realization-direct` | `realization-direct` | Build and run the native owner task suite, the adaptive owner suite and the kill/reopen recovery fixture with `-Dtest-realization=direct`. Tests that pin the core keep running on it. |
 | `realization-lockstep` | `realization-lockstep` | The same suites with `-Dtest-realization=lockstep`, so every unpinned root turn is a core-versus-direct differential. |
@@ -67,14 +68,15 @@ whole run applies only to the hosted workflow. The lanes are recorded under
 | `realization-lockstep` | `realization-lockstep` | The same suites with `-Dtest-realization=lockstep`, as in the hosted lane. |
 
 So the fallback runs the owner, adaptive, recovery-crash and placement groups on
-direct and lockstep, the same groups as the hosted `native`,
+direct and lockstep, the same groups as the hosted `native`, `laws`,
 `realization-direct` and `realization-lockstep` lanes. Full local qualification
 on macOS runs the same four lanes in this order, each against its own 600-second
 deadline; the first lane's deadline counts from `zig build` start.
 
 The laws are the `laws` group: `check-native-laws` compiles only the
 root-execution law tests of the owner task suite, in the same build as the
-product, and runs them as four processes. A failing law prints `law failed with
+product, and runs them in five groups, each its own process; macOS
+qualification runs at most four groups at once, so one waits. A failing law prints `law failed with
 error.NAME` before the runner's `Failed Zig test NAME` line, so a law failure is
 distinguishable from a compile, runner or environmental failure, which reports
 no law. The tests and the realizations they drive:
@@ -86,7 +88,9 @@ no law. The tests and the realizations they drive:
   outer capsules, parked from a root on a runtime the owner selected, finishing
   on the core under a core, direct or lockstep home (`legacy outer operations
   finish`); the launch selection (`launch realization selects the service`);
-  generated executor walks over all three forms (`executor transcripts agree`).
+  generated executor walks over all three forms (`executor transcripts agree`);
+  a root's origin decided by its image as well as its runtime (`executor origin
+  follows`).
 - On the realization `-Dtest-realization` selects: seeded workloads whose cuts
   depend on the quantum (`generated root workloads`).
 - On a direct source with core and direct destinations: park, export and
@@ -316,7 +320,8 @@ CPUs (LLVM), the owner task binary compiled cold in 485 s and its 72 tests passe
 in 123 s, with the law, then still in a shared group, running the direct lane's
 walks and 256 seeded walks: pinned walks 1.5 s, exhaustive walks 24 ms each
 (70.9 s for 2,966) and seeded walks 93 ms each. There the direct lane's share is
-72 s and the lockstep lane's about 73 s, near the 68 s of its longest other group.
+72 s and the lockstep lane's about 73 s, computed from the per-walk cost rather
+than measured, near the 68 s of its longest other group.
 
 No self-hosted build could be timed here. Zig 0.17.1's aarch64 self-hosted backend
 crashes on a trivial test, and under Rosetta in an Apple container every binary
@@ -384,7 +389,8 @@ the packaged runtime stays selected and refuses a terminal turn with no control
 complete(none,0)`, and the same walk with a reload after the realization).
 
 Re-injected alone on scratch copies of this branch, each change below fails the
-law. The counts are failing runs among the 28 pinned runs, the 2,966 exhaustive
+law. The counts are failing runs among the 28 pinned runs of the 14 walks pinned
+before the third change's prefix was, the 2,966 exhaustive
 walks and 2,000 seeded walks with the direct lane's seeds, and the prefix is
 the shortest found:
 

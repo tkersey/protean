@@ -46,6 +46,8 @@ jobs:
             groups: native-smoke,native-placement,realization-placement
             identity: PROTEAN_PRODUCT_IDENTITY
             archive: PROTEAN_PRODUCT_ARCHIVE
+          - lane: laws
+            groups: laws
           - lane: direct
             groups: direct-smoke
           - lane: realization-direct
