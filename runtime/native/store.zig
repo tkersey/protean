@@ -281,6 +281,7 @@ pub const Store = struct {
             \\CREATE TABLE events(task BLOB NOT NULL REFERENCES tasks(id), seq INTEGER NOT NULL, revision INTEGER NOT NULL, body BLOB NOT NULL REFERENCES objects(digest), PRIMARY KEY(task,seq)) WITHOUT ROWID;
             \\CREATE TABLE placement_decisions(transfer BLOB PRIMARY KEY CHECK(length(transfer)=32), body BLOB NOT NULL) WITHOUT ROWID;
             \\CREATE TABLE local_admissions(task BLOB PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE) WITHOUT ROWID;
+            \\CREATE TABLE certification(kind INTEGER NOT NULL, id BLOB NOT NULL, body BLOB NOT NULL, PRIMARY KEY(kind,id)) WITHOUT ROWID;
         );
         try database.run("INSERT INTO meta VALUES(1,?, ?,0,?,?)", &.{ .{
             .integer = format,
@@ -1560,6 +1561,40 @@ pub const Store = struct {
         defer query.deinit();
         if (try query.step() != .row) return null;
         return try self.recordObject(a, try query.bytes(0));
+    }
+    pub fn certification(self: *Store, a: std.mem.Allocator, kind: u8, id: []const u8) !?[]u8 {
+        var query = try self.database.prepare(
+            "SELECT body FROM certification WHERE kind=? AND id=?",
+            &.{ .{ .integer = kind }, .{ .blob = id } },
+        );
+        defer query.deinit();
+        if (try query.step() != .row) return null;
+        return try a.dupe(u8, try query.bytes(0));
+    }
+    pub fn putCertification(self: *Store, kind: u8, id: []const u8, body: []const u8) !void {
+        try self.writing();
+        try self.database.run(
+            "INSERT OR REPLACE INTO certification VALUES(?,?,?)",
+            &.{ .{ .integer = kind }, .{ .blob = id }, .{ .blob = body } },
+        );
+    }
+    pub fn certifications(self: *Store, a: std.mem.Allocator, kind: u8) ![]const []u8 {
+        var query = try self.database.prepare(
+            "SELECT body FROM certification WHERE kind=? ORDER BY id",
+            &.{.{ .integer = kind }},
+        );
+        defer query.deinit();
+        var rows: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (rows.items) |row| a.free(row);
+            rows.deinit(a);
+        }
+        while (try query.step() == .row) {
+            const body = try a.dupe(u8, try query.bytes(0));
+            errdefer a.free(body);
+            try rows.append(a, body);
+        }
+        return rows.toOwnedSlice(a);
     }
     pub fn taskIds(self: *Store, a: std.mem.Allocator, nonterminal: bool) ![]state.TaskId {
         var query = try self.database.prepare(

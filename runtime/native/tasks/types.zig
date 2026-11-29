@@ -63,6 +63,7 @@ pub const Profile = struct {
     placement: ?*const @import("../placement.zig").Configuration = null,
     semantic_construction: ?SemanticPolicy = null,
     roots: ?*evaluator.Roots = null,
+    certification_hold: bool = false,
 
     pub fn validate(self: Profile) !void {
         _ = try name(self.id);

@@ -9,6 +9,7 @@ const kosmos = @import("kosmos");
 const registry = @import("../registry.zig");
 const discovery = @import("../discovery.zig");
 const task_types = @import("types.zig");
+const certification = @import("../certification.zig");
 const Profile = task_types.Profile;
 const same = task_types.same;
 
@@ -70,6 +71,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer if (self.owns_roots) self.roots.close() catch |err| {
                 std.log.err("unpublished program cleanup failed: {s}", .{@errorName(err)});
             };
+            const certifier = try a.create(certification.Owner);
+            errdefer a.destroy(certifier);
+            certifier.* = try .init(
+                a,
+                namespace,
+                kosmos.recordingHost(roots.host()),
+                io,
+                profile.certification_hold,
+            );
+            errdefer certifier.deinit();
+            self.certifier = certifier;
             try io.randomSecure(&self.owner_epoch);
             _ = try store(&self).auditRetention(handlers, application.image_identity);
             try recover(&self, a, null);
@@ -256,6 +268,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const image =
                     try store(self).objectContent(a, try rootImage(self, a, value), null);
                 defer a.free(image.bytes);
+                const attempt = try openAttempt(self, a, operation_value.attempt);
+                defer if (attempt) |held| a.free(held.record);
                 break :restored try self.roots.restore(
                     self.allocator,
                     value.id,
@@ -267,6 +281,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .control = control.value,
                         .quantum = operation_value.guest_quantum,
                         .cut_ready = cut_ready,
+                        .attempt = attempt,
                     },
                 );
             } else restored: {
@@ -274,6 +289,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer a.free(checkpoint);
                 break :restored try rootResident(self, a, value, .{ .state = checkpoint });
             };
+            if (self.certifier) |owner| root.certify(owner.certifier(), .{ .task = value.id });
             self.active = .{
                 .task = value.id,
                 .execution_revision = value.execution_revision,
@@ -287,6 +303,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             return root;
         }
+        fn openAttempt(
+            self: *Self,
+            a: std.mem.Allocator,
+            saved: ?state.OpenAttempt,
+        ) !?evaluator.Attempt {
+            const open = saved orelse return null;
+            if (self.certifier == null) return null;
+            return .{
+                .key = .{ .issuer = open.issuer, .sequence = open.sequence },
+                .pair = .{
+                    .artifact = open.artifact,
+                    .compiler = open.compiler,
+                    .code = open.code,
+                },
+                .record = try store(self).object(a, open.record, null),
+            };
+        }
         pub fn close(self: *Self, a: std.mem.Allocator) !void {
             if (self.work != null or self.session_attached) return error.Busy;
             if (!store(self).fenced) try self.namespace.barrier();
@@ -298,6 +331,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (self.runtime_cache) |cached| {
                 @import("types.zig").releaseRuntime(self.recordingHost(), cached.artifact);
                 self.runtime_cache = null;
+            }
+            if (self.certifier) |owner| {
+                owner.deinit();
+                self.allocator.destroy(owner);
+                self.certifier = null;
             }
             if (self.owns_roots) try self.roots.close();
             self.runnable.deinit(self.allocator);

@@ -120,6 +120,7 @@ pub const ExperimentSegment = raw.ExperimentSegment;
 pub const Instrumentation = raw.Instrumentation;
 pub const Manifest = raw.Manifest;
 pub const Prepared = raw.Prepared;
+pub const Publication = raw.Publication;
 pub const Publish = raw.Publish;
 pub const Pump = raw.Pump;
 pub const Realization = raw.Realization;

@@ -155,11 +155,20 @@ pub const Blocker = enum {
 
 /// Physical controller progress is independent of the last published guest cut.
 /// This row is replaced on suspension and cleared atomically with the next cut.
+pub const OpenAttempt = struct {
+    issuer: u64,
+    sequence: u64,
+    artifact: Digest,
+    compiler: Digest,
+    code: Digest,
+    record: Reference,
+};
 pub const OuterOperation = struct {
     capsule: Reference,
     dependencies: contracts.Vector(Reference, null),
     control: Reference,
     guest_quantum: u64,
+    attempt: ?OpenAttempt = null,
 };
 pub const RootOperation = struct {
     id: Digest,

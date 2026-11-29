@@ -15,6 +15,7 @@ const workspace = @import("workspace_state.zig");
 const wc = contracts.workspace;
 const construction = @import("program_construction.zig");
 const archive_api = @import("archive.zig");
+const certification = @import("certification.zig");
 
 const task_types = @import("tasks/types.zig");
 
@@ -57,6 +58,7 @@ pub fn Service(comptime Types: type) type {
         profile_objects: task_types.ProfileObjects,
         roots: *evaluator.Roots,
         owns_roots: bool,
+        certifier: ?*certification.Owner = null,
         active: ?Active = null,
         /// Only this process's explicit admissions/resumes are runnable. Merely
         /// opening a namespace never resumes a persisted task.

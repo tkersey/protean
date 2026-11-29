@@ -390,6 +390,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.CorruptState;
             const root = active.driver.root;
             const suspension = try root.retainTurn(rootProvenance(saved.value));
+            defer if (suspension.attempt) |attempt| self.allocator.free(attempt.record);
             const capsule = suspension.capsule;
             const control =
                 try contracts.encodeOwned(data.invocation.Control, a, suspension.control);
@@ -406,6 +407,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .dependencies = .{ .items = dependencies },
                 .control = try store(self).putObject(control),
                 .guest_quantum = suspension.quantum,
+                .attempt = if (suspension.attempt) |attempt| .{
+                    .issuer = attempt.key.issuer,
+                    .sequence = attempt.key.sequence,
+                    .artifact = attempt.pair.artifact,
+                    .compiler = attempt.pair.compiler,
+                    .code = attempt.pair.code,
+                    .record = try store(self).putObject(attempt.record),
+                } else null,
             };
             try putRootOperation(self, a, .{
                 .id = rootIdentity(active.task),
@@ -413,6 +422,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = active.execution_revision,
                 .pending = pending,
             });
+            if (pending.attempt != null) try self.certifier.?.persist();
             try self.namespace.commit("controller.outer-suspend");
             self.active.?.outer_operation = pending.capsule;
         }

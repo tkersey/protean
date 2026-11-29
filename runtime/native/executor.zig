@@ -20,6 +20,11 @@ pub const Suspension = launch.Suspension;
 pub const Publisher = launch.Publisher;
 pub const Status = launch.Status;
 pub const recordDigest = launch.recordDigest;
+pub const Subject = launch.Subject;
+pub const Attempt = launch.Attempt;
+pub const Certifier = launch.Certifier;
+pub const Certified = launch.Certified;
+pub const Meter = launch.Meter;
 pub const referenceOf = launch.referenceOf;
 
 pub const Outward = struct {
@@ -35,6 +40,8 @@ pub const root_outward = [_]Outward{
     .{ .name = "complete", .payload = Turned },
     .{ .name = "awaitingPublication", .payload = bool, .pending = true },
     .{ .name = "retainTurn", .payload = Suspension },
+    .{ .name = "certify", .payload = void },
+    .{ .name = "preparation", .payload = kosmos.Prepared },
     .{ .name = "runtimeBytes", .payload = []u8 },
     .{ .name = "realize", .payload = kosmos.Capsule.SwitchDecision },
     .{ .name = "retire", .payload = void },

@@ -6,4 +6,5 @@ test {
     _ = @import("native_attempt_views.zig");
     _ = @import("native_responses.zig");
     _ = @import("model_custody.zig");
+    _ = @import("native_certification.zig");
 }

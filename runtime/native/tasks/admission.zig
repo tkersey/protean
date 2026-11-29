@@ -98,6 +98,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const publication = try root.complete(a, root_turns.admission);
             // Retain the new receipt if durable admission fails after publish.
             errdefer self.namespace.fence();
+            if (self.certifier) |owner| root.certify(owner.certifier(), .{ .task = task_id });
             const outcome = publication.outcome;
             defer a.free(outcome);
             const checkpoint = publication.checkpoint;

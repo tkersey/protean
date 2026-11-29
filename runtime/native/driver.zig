@@ -153,6 +153,29 @@ pub const Meter = struct {
     }
 };
 
+pub const Certification = kosmos.Diagnostics.Certification;
+pub const Subject = struct { task: [16]u8, work: ?[32]u8 = null };
+pub const Attempt = struct {
+    key: Certification.Key,
+    pair: Certification.Pair,
+    record: []u8,
+};
+pub const Certifier = struct {
+    context: *anyopaque,
+    select: *const fn (*anyopaque, Subject, Certification.Pair) anyerror!?Certification.Key,
+    refuse: *const fn (*anyopaque, Subject, Attempt, kosmos.Prepared) void,
+};
+pub const Certified = struct { pair: Certification.Pair, attempt: ?Attempt };
+
+fn physical(err: anyerror) bool {
+    return switch (kosmos.Scope.code(err)) {
+        error.Capacity, error.OutOfMemory => true,
+        else => false,
+    };
+}
+const Owned = struct { certifier: Certifier, subject: Subject };
+const Armed = struct { key: Certification.Key, pair: Certification.Pair };
+
 const SegmentOrigin = struct {
     input: kosmos.Capsule.Reference,
     image: kosmos.Capsule.Reference,
@@ -172,6 +195,9 @@ const Storage = struct {
     segment_origin: ?SegmentOrigin,
     advancing: bool = false,
     meter: Meter = .{},
+    owned: ?Owned = null,
+    armed: ?Armed = null,
+    evidence: ?[]u8 = null,
     watch: Watch = unwatched,
     counted: Counted = uncounted,
 
@@ -558,6 +584,8 @@ pub const Driver = opaque {
     }
     fn clearReceipt(self: *Driver) void {
         const owner = self.storage();
+        if (owner.evidence) |record| owner.parent.free(record);
+        owner.evidence = null;
         if (owner.checkpoint) |previous| owner.parent.free(previous.state);
         owner.checkpoint = null;
         if (owner.capsule) |previous| owner.parent.free(previous.capsule);
@@ -573,12 +601,14 @@ pub const Driver = opaque {
         const owner = self.storage();
         if (!owner.live) return error.InvalidState;
         owner.segment_origin = null;
-        try owner.meter.charge(owner.host().beginAdvance(
-            owner.resident,
-            control,
-            guest_quantum,
-            owner.meter.remaining,
-        ));
+        try self.arm();
+        self.advanceMetered(control, guest_quantum) catch |err| {
+            if (!self.overflowed(err)) {
+                self.refuse(err);
+                return err;
+            }
+            try self.advanceMetered(control, guest_quantum);
+        };
         self.clearReceipt();
         owner.advancing = true;
         self.handoff(.{ .advance = .{ .control = control, .quantum = guest_quantum } });
@@ -589,7 +619,11 @@ pub const Driver = opaque {
         if (!owner.live) return error.InvalidState;
         owner.segment_origin = null;
         const quantum = owner.meter.pumpQuantum(base_quantum);
-        const result = try owner.meter.chargePump(owner.host().pump(owner.resident, quantum));
+        const pumped = owner.host().pump(owner.resident, quantum);
+        const result = owner.meter.chargePump(pumped) catch |err| {
+            self.refuse(err);
+            return err;
+        };
         self.clearReceipt();
         return result;
     }
@@ -693,6 +727,7 @@ pub const Driver = opaque {
         trace: ?kosmos.Instrumentation.Output = null,
         guest_work: u64 = 0,
         segment: ?Segment = null,
+        certified: ?Certified = null,
     };
 
     pub fn drive(
@@ -711,16 +746,14 @@ pub const Driver = opaque {
             .control = recordDigest(data.invocation.Control, control),
             .quantum = quantum,
         } else null;
-        const published = try owner.meter.charge(owner.host().publish(
-            owner.resident,
-            .{ .encoded = output },
-            control,
-            .{
-                .quantum = quantum,
-                .checkpoint = .receipt,
-                .base_transitions = owner.meter.remaining,
-            },
-        ));
+        try self.arm();
+        const published = self.publishMetered(output, control, quantum) catch |err| retried: {
+            if (!self.overflowed(err)) {
+                self.refuse(err);
+                return err;
+            }
+            break :retried try self.publishMetered(output, control, quantum);
+        };
         const checkpoint = published.checkpoint.?;
         kosmos.ownProducer(published.producer) catch |err| {
             output.free(published.outcome.encoded);
@@ -747,10 +780,119 @@ pub const Driver = opaque {
             .trace = published.trace,
             .guest_work = published.guest_work,
             .segment = segment,
+            .certified = try self.certified(),
         };
+    }
+
+    fn publishMetered(
+        self: *Driver,
+        output: std.mem.Allocator,
+        control: data.invocation.Control,
+        quantum: u64,
+    ) kosmos.Failure!kosmos.Publication {
+        const owner = self.storage();
+        return owner.meter.charge(owner.host().publish(
+            owner.resident,
+            .{ .encoded = output },
+            control,
+            .{
+                .quantum = quantum,
+                .checkpoint = .receipt,
+                .base_transitions = owner.meter.remaining,
+            },
+        ));
+    }
+    fn advanceMetered(
+        self: *Driver,
+        control: data.invocation.Control,
+        guest_quantum: u64,
+    ) kosmos.Failure!void {
+        const owner = self.storage();
+        return owner.meter.charge(owner.host().beginAdvance(
+            owner.resident,
+            control,
+            guest_quantum,
+            owner.meter.remaining,
+        ));
+    }
+    fn overflowed(self: *Driver, err: anyerror) bool {
+        if (self.storage().armed == null or !physical(err)) return false;
+        const discarded = self.evidence(std.heap.page_allocator) catch return false;
+        if (discarded) |attempt| std.heap.page_allocator.free(attempt.record);
+        return true;
+    }
+    pub fn certify(self: *Driver, certifier: Certifier, subject: Subject) void {
+        self.storage().owned = .{ .certifier = certifier, .subject = subject };
+    }
+    pub fn preparation(self: *Driver) kosmos.Prepared {
+        return self.storage().program.storage().prepared;
     }
     pub fn allowance(self: *Driver) *Meter {
         return &self.storage().meter;
+    }
+    fn pairOf(self: *Driver) !?Certification.Pair {
+        const owner = self.storage();
+        const host = owner.host();
+        if (try formOf(host, owner.resident) != .core) return null;
+        const described = try Certification.describeResident(host, owner.resident);
+        if (described.executor == .direct) return null;
+        if (described.pair) |pair| return pair;
+        return Certification.planned(host, owner.program.storage().prepared);
+    }
+    fn arm(self: *Driver) !void {
+        const owner = self.storage();
+        if (owner.armed != null) return;
+        const owned = owner.owned orelse return;
+        const host = owner.host();
+        if (!Certification.attached(host)) return;
+        const pair = (try self.pairOf()) orelse return;
+        if (try Certification.fenced(host, pair)) return;
+        const certifier = owned.certifier;
+        const key = (try certifier.select(certifier.context, owned.subject, pair)) orelse return;
+        try Certification.arm(host, owner.resident, key);
+        owner.armed = .{ .key = key, .pair = pair };
+    }
+    fn evidence(self: *Driver, output: std.mem.Allocator) !?Attempt {
+        const owner = self.storage();
+        const armed = owner.armed orelse return null;
+        owner.armed = null;
+        const host = owner.host();
+        const record = (try Certification.evidence(host, owner.resident, output, armed.key)) orelse
+            return null;
+        return .{ .key = armed.key, .pair = armed.pair, .record = record };
+    }
+    fn certified(self: *Driver) !?Certified {
+        const owner = self.storage();
+        if (owner.owned == null) return null;
+        std.debug.assert(owner.evidence == null);
+        const attempt = try self.evidence(owner.parent);
+        if (attempt) |value| owner.evidence = value.record;
+        if (attempt == null and try formOf(owner.host(), owner.resident) != .core) return null;
+        const executing = try Certification.executing(owner.host(), owner.resident);
+        const pair = if (attempt) |value| value.pair else executing orelse return null;
+        return .{ .pair = pair, .attempt = attempt };
+    }
+    fn refuse(self: *Driver, err: anyerror) void {
+        const owner = self.storage();
+        const owned = owner.owned orelse return;
+        if (owner.armed == null) return;
+        const attempt = (self.evidence(owner.parent) catch null) orelse return;
+        if (physical(err)) return owner.parent.free(attempt.record);
+        owned.certifier.refuse(
+            owned.certifier.context,
+            owned.subject,
+            attempt,
+            owner.program.storage().prepared,
+        );
+    }
+    pub fn openAttempt(self: *Driver, output: std.mem.Allocator) !?Attempt {
+        return self.evidence(output);
+    }
+    pub fn adopt(self: *Driver, attempt: Attempt) !void {
+        const owner = self.storage();
+        if (owner.armed != null) return error.InvalidState;
+        try Certification.adopt(owner.host(), owner.resident, attempt.record);
+        owner.armed = .{ .key = attempt.key, .pair = attempt.pair };
     }
     pub fn close(self: *Driver) !void {
         const owner = self.storage();
@@ -840,12 +982,18 @@ pub fn launch(
 }
 
 pub const Origin = enum { program, selected };
-pub const Pending = struct { control: data.invocation.Control, quantum: u64, cut_ready: bool };
-pub const Turned = struct { outcome: []u8, checkpoint: []const u8 };
+pub const Pending = struct {
+    control: data.invocation.Control,
+    quantum: u64,
+    cut_ready: bool,
+    attempt: ?Attempt = null,
+};
+pub const Turned = struct { outcome: []u8, checkpoint: []const u8, certified: ?Certified = null };
 pub const Suspension = struct {
     capsule: []const u8,
     control: data.invocation.Control,
     quantum: u64,
+    attempt: ?Attempt = null,
 };
 pub const Publisher = struct {
     context: *anyopaque,
@@ -968,6 +1116,8 @@ pub const Roots = opaque {
         const owned = try a.dupe(u8, payload(pending.control));
         errdefer a.free(owned);
         const driver = try Driver.openCapsule(a, self.host(), image, runtime, bytes, verifier);
+        errdefer discardUnadopted(driver);
+        if (pending.attempt) |attempt| try driver.adopt(attempt);
         driver.storage().advancing = true;
         const root = self.adopt(a, owner, driver, subject, derived, null);
         owner.core_episode = true;
@@ -1014,6 +1164,7 @@ const RootStorage = struct {
     origin: Origin,
     core_episode: bool = false,
     turn: ?Turn = null,
+    owned: ?Owned = null,
 };
 
 pub const Root = opaque {
@@ -1078,7 +1229,24 @@ pub const Root = opaque {
         return turned(publication);
     }
     fn turned(publication: Driver.Publication) Turned {
-        return .{ .outcome = publication.outcome, .checkpoint = publication.checkpoint };
+        return .{
+            .outcome = publication.outcome,
+            .checkpoint = publication.checkpoint,
+            .certified = publication.certified,
+        };
+    }
+    pub fn certify(self: *Root, certifier: Certifier, subject: Subject) void {
+        const owner = self.storage();
+        owner.owned = .{ .certifier = certifier, .subject = subject };
+        owner.driver.certify(certifier, subject);
+    }
+    pub fn preparation(self: *Root) kosmos.Prepared {
+        return self.storage().driver.preparation();
+    }
+    fn inherit(self: *Root, next: *Driver) void {
+        const owner = self.storage();
+        next.storage().watch = owner.driver.storage().watch;
+        if (owner.owned) |owned| next.certify(owned.certifier, owned.subject);
     }
     fn endTurn(self: *Root) void {
         const owner = self.storage();
@@ -1102,10 +1270,12 @@ pub const Root = opaque {
             if (owner.origin == .program) try self.rebase();
             try self.hand();
         }
+        const capsule = try owner.driver.retainCapsule(provenance);
         return .{
-            .capsule = try owner.driver.retainCapsule(provenance),
+            .capsule = capsule,
             .control = current.control,
             .quantum = current.quantum,
+            .attempt = try owner.driver.openAttempt(owner.allocator),
         };
     }
     pub fn runtimeBytes(self: *Root, a: std.mem.Allocator) ![]u8 {
@@ -1140,7 +1310,7 @@ pub const Root = opaque {
         const program = owner.roots.program;
         const next = try Driver.startReference(owner.allocator, program, .{ .state = state });
         errdefer discardUnadopted(next);
-        next.storage().watch = owner.driver.storage().watch;
+        self.inherit(next);
         try owner.driver.abandon();
         owner.driver = next;
     }
@@ -1159,7 +1329,7 @@ pub const Root = opaque {
         defer owner.allocator.free(state);
         const next = try Driver.start(owner.allocator, owner.roots.program, .{ .state = state });
         errdefer discardUnadopted(next);
-        next.storage().watch = owner.driver.storage().watch;
+        self.inherit(next);
         try owner.driver.retire();
         try owner.driver.destroy();
         owner.driver = next;
