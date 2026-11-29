@@ -147,9 +147,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             const binding =
                 try controllerBinding(self, a, parent, residual.controller);
-            const image = try store(self).object(a, binding.image, null);
             const host = self.recordingHost();
-            const prepared = try self.roots.prepare(self.allocator, image);
+            const prepared = try self.prepareStoredProgram(a, binding.image);
             defer task_types.releasePrepared(host, prepared);
             const checkpoint = try store(self).object(a, residual.checkpoint, null);
             const candidate = try host.restore(prepared, self.allocator, checkpoint);

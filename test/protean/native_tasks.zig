@@ -11586,6 +11586,65 @@ test "image identity admission releases every acquisition when allocation fails"
     try std.testing.checkAllAllocationFailures(a, admitImageIdentity, .{&owner});
 }
 
+test "a service derives its stored guest from the matching launch" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const frame = arena.allocator();
+    var owner: ImageIdentityOwner = undefined;
+    try owner.init(a, frame, FairApplication);
+    defer owner.deinit();
+    const other = try outwardImage();
+    const foreign = try evaluator.launch(a, .of(&other), null);
+    defer expectCleanup(foreign.close());
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var namespace =
+        try native.Namespace.open(a, io, try imageIdentityState(frame, io, temporary.dir));
+    defer expectCleanup(namespace.close());
+    owner.profile.roots = foreign.roots;
+    const generation = namespace.store.head.generation;
+    try std.testing.expectError(error.InvalidAssets, owner.open(a, io, &namespace));
+    try std.testing.expectEqual(generation, namespace.store.head.generation);
+
+    const launched = try evaluator.launch(a, owner.application.image, null);
+    defer expectCleanup(launched.close());
+    owner.profile.roots = launched.roots;
+    const host = launched.roots.host();
+    var blocked = std.testing.FailingAllocator.init(a, .{});
+    const prepared = retained: {
+        var service = try owner.open(blocked.allocator(), io, &namespace);
+        defer expectCleanup(service.close(frame));
+        try std.testing.expectError(
+            error.MissingArtifact,
+            service.prepareStoredProgram(frame, owner.application.image.reference),
+        );
+        try namespace.store.begin();
+        errdefer namespace.store.rollback();
+        const ref = try namespace.store.putContent(owner.application.image);
+        const other_ref = try namespace.store.putObject(&other);
+        try namespace.commit("test.programs");
+        const alternate = try service.prepareStoredProgram(frame, other_ref);
+        defer expectCleanup(host.releasePrepared(alternate));
+        const resident = try host.start(alternate, a, &.{ 1, 42 });
+        try host.releaseResident(resident);
+        blocked.fail_index = blocked.alloc_index;
+        defer blocked.fail_index = std.math.maxInt(usize);
+        const first = try service.prepareStoredProgram(blocked.allocator(), ref);
+        defer expectCleanup(host.releasePrepared(first));
+        const second = try service.prepareStoredProgram(blocked.allocator(), ref);
+        errdefer expectCleanup(host.releasePrepared(second));
+        try std.testing.expect(first != second);
+        try std.testing.expect(!blocked.has_induced_failure);
+        break :retained second;
+    };
+    defer expectCleanup(host.releasePrepared(prepared));
+    const input = try protean.contracts.encodeOwned(FairTypes.Input, frame, 0);
+    const resident = try host.start(prepared, a, input);
+    try host.releaseResident(resident);
+}
+
 fn admitImageIdentity(a: std.mem.Allocator, owner: *ImageIdentityOwner) !void {
     var frame = std.heap.ArenaAllocator.init(a);
     defer frame.deinit();

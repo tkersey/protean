@@ -42,10 +42,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !kosmos.Prepared {
             var program = try self.workspaceProgram(a, work.task, work.program);
             defer program.deinit();
-            const image =
-                try store(self).object(a, program.value.description.image, null);
-            defer a.free(image);
             if (work.runtime) |ref| {
+                const image = try store(self).object(a, program.value.description.image, null);
+                defer a.free(image);
                 var selected =
                     try workspaceRuntime(self, a, work.task, ref.digest, work.program);
                 defer selected.deinit();
@@ -55,7 +54,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     selected.admitted,
                 );
             }
-            return self.roots.prepare(self.allocator, image);
+            return self.prepareStoredProgram(a, program.value.description.image);
         }
         pub fn inspectionCode(self: *Self, a: std.mem.Allocator, work: workspace.Work) ![]u8 {
             const host = self.recordingHost();

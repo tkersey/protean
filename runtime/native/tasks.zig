@@ -123,6 +123,21 @@ pub fn Service(comptime Types: type) type {
         pub fn recordingHost(self: *Self) *kosmos.Host {
             return kosmos.recordingHost(self.roots.host());
         }
+        pub fn prepareStoredProgram(
+            self: *Self,
+            scratch: std.mem.Allocator,
+            ref: state.Reference,
+        ) !kosmos.Prepared {
+            const store = &self.namespace.store;
+            const origin = self.roots.origin(.{ .digest = ref.digest, .bytes = ref.bytes }, null);
+            if (origin == .program) {
+                try store.objectRange(ref, 0, &.{});
+                return self.roots.deriveProgram();
+            }
+            const image = try store.object(scratch, ref, null);
+            defer scratch.free(image);
+            return self.roots.prepare(self.allocator, image);
+        }
         pub fn schemaArtifact(self: *Self, id: state.Digest) !discovery.Artifact {
             const domain = @import("tasks/task_queries.zig").Operations(Types, Self);
             return domain.schemaArtifact(self, id);

@@ -75,6 +75,16 @@ The first tool run creates the worker's Kosmos Host. Each run releases its prepa
 and resident before returning, including on cancellation or failure. Later runs
 reuse the Host's admitted builtin core until the session releases the worker.
 
+Discovery checks the guest's Horos identity and controller imports. Launch then
+prepares the same image on its Kosmos Host. A service can borrow those roots
+while the launch is live. When controller residual validation or workspace
+inspection requests the launch image under the packaged runtime, the service
+verifies the stored bytes and derives an independent core preparation on that
+Host. Other images and explicitly selected runtimes receive fresh preparations.
+
+`zig build bench-native-startup -Doptimize=safe` measures discovery and service
+construction on a fresh namespace with the adaptive application.
+
 The service's `dispatch_gate` defaults to unrestricted for existing hosts. A
 host with application control policy installs `held` or a `selected` callback
 before driving restored tasks. The callback receives the task and effect

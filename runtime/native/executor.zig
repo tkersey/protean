@@ -47,6 +47,7 @@ pub const roots_outward = [_]Outward{
     .{ .name = "close", .payload = void },
     .{ .name = "host", .payload = *kosmos.PackageHost },
     .{ .name = "prepare", .payload = kosmos.Prepared, .core_only = true },
+    .{ .name = "deriveProgram", .payload = kosmos.Prepared, .core_only = true },
     .{ .name = "retainRuntime", .payload = kosmos.RuntimeArtifact },
     .{ .name = "reference", .payload = *Driver },
     .{ .name = "start", .payload = *Root },

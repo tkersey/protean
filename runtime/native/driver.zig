@@ -816,6 +816,10 @@ pub const Roots = opaque {
     pub fn prepare(self: *Roots, a: std.mem.Allocator, image: []const u8) !kosmos.Prepared {
         return self.storage().program.prepare(a, image);
     }
+    pub fn deriveProgram(self: *Roots) !kosmos.Prepared {
+        const owner = self.storage();
+        return owner.host.derive(owner.program.reference(), .core);
+    }
     pub fn retainRuntime(self: *Roots) !kosmos.RuntimeArtifact {
         return self.storage().program.retainRuntime();
     }
