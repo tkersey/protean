@@ -74,6 +74,14 @@ pub fn Connection(comptime Types: type) type {
         status: ?evaluator.Status = null,
         launch_profile: ?discovery.LaunchProfile = null,
         pub fn call(self: *@This(), a: std.mem.Allocator, request: protocol.Call) !json.Value {
+            const admits = self.initialized and self.shutdown == null and
+                client_api.acknowledgesAdmission(request.method);
+            if (!admits) if (self.client) |client| {
+                client.service.namespace.barrier() catch |err| {
+                    const kind = failureKind(err);
+                    return protocol.failure(a, request.id, kind, failureRecovery(kind));
+                };
+            };
             if (request.method == .initialize) return self.initialize(a, request);
             if (!self.initialized) return protocol.failure(
                 a,
@@ -144,6 +152,9 @@ pub fn Connection(comptime Types: type) type {
         fn ping(self: *@This(), a: std.mem.Allocator, request: protocol.Call) !json.Value {
             var result = json.object();
             try json.put(a, &result, "server_instance_id", json.string(self.instance));
+            if (self.client) |client| try json.put(a, &result, "degraded_durability", .{
+                .bool = client.service.namespace.degraded_durability,
+            });
             try json.put(a, &result, "realization_fallbacks", try self.realizationFallbacks(a));
             return protocol.response(a, request.id, result);
         }
@@ -1148,7 +1159,7 @@ fn driveHuman(
                     service.runnable.items.len != 0,
                     service.placementActive(),
                 )) {
-                    if (step == .idle) _ = c.poll(null, 0, 20);
+                    if (step == .idle) try slot.idleWait(.fromMilliseconds(20));
                     continue;
                 }
                 try service.park(frame);
@@ -1576,6 +1587,9 @@ fn HostLoop(comptime Types: type) type {
             const mode = self.connection.shutdown orelse .park;
             try self.progress(frame, time, mode);
             if (try self.shutdown(frame, time, mode)) |code| return code;
+            if (!self.progressed) if (self.worker) |slot| {
+                if (!slot.service.namespace.store.fenced) try slot.barrier();
+            };
             self.transport.wait(
                 !self.parked and !self.connection.closing and self.transport.canAdmit(),
                 if (self.progressed) 0 else 20,

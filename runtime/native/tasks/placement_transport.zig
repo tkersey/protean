@@ -450,6 +450,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const permitted = placementDispatchPermitted(self, a, subject, id, .move) catch |err|
                 return .{ .gate_error = err };
             if (!permitted) return .held;
+            try self.namespace.barrier();
             if (saved.value.withdraw_requested)
                 return .{ .started = try placementWithdrawJob(
                     self,
@@ -505,6 +506,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .control,
             ) catch |err| return .{ .gate_error = err };
             if (!permitted) return .held;
+            try self.namespace.barrier();
             const lineage =
                 try @import("../placement_journal.zig").controllerLineage(store(self), a, task_id);
             defer a.free(lineage);

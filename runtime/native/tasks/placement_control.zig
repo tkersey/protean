@@ -398,6 +398,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value: @import("../placement.zig").Control,
         ) !@import("../placement.zig").WorkState {
             const p = @import("../placement.zig");
+            try self.namespace.barrier();
             var observed_work =
                 try self.workspaceWork(a, value.subject.task, value.subject.work.?);
             defer observed_work.deinit();
@@ -406,7 +407,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var outcome = try data.invocation.decode(data.invocation.Outcome, a, outcome_bytes);
             defer outcome.deinit();
             const observed: p.WorkState = .{
-                .observed_at = store(self).head.generation,
+                .observed_at = store(self).sealed_generation orelse return error.InvalidState,
                 .execution_revision = observed_work.value.execution_revision,
                 .control_revision = observed_work.value.control_revision,
                 .outcome = observed_work.value.outcome_kind,

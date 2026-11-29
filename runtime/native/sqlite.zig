@@ -54,8 +54,48 @@ pub const Database = opaque {
         ) else 0));
     }
 
-    pub fn openReadOnly(a: std.mem.Allocator, path: []const u8) Error!*Database {
-        return openFlags(a, path, c.SQLITE_OPEN_READONLY);
+    pub fn openCheckpointed(a: std.mem.Allocator, path: []const u8) Error!*Database {
+        const hex = "0123456789abcdef";
+        var uri: std.ArrayList(u8) = .empty;
+        defer uri.deinit(a);
+        try uri.appendSlice(a, "file:");
+        for (path) |byte| {
+            if (byte == 0) return error.StorageUnavailable;
+            if (byte == '/') {
+                try uri.append(a, '/');
+            } else try uri.appendSlice(a, &.{ '%', hex[byte >> 4], hex[byte & 15] });
+        }
+        try uri.appendSlice(a, "?immutable=1");
+        return openFlags(a, uri.items, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_URI);
+    }
+
+    pub fn configureNamespace(self: *Database, audit: bool) Error!void {
+        if (@import("builtin").os.tag == .macos) {
+            try self.exec("PRAGMA fullfsync=ON; PRAGMA checkpoint_fullfsync=ON;");
+        }
+        try self.expectMode("PRAGMA locking_mode=EXCLUSIVE", "exclusive");
+        var enabled: c_int = 0;
+        try result(c.sqlite3_db_config(
+            try self.handle(),
+            c.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            @as(c_int, 1),
+            &enabled,
+        ));
+        if (enabled != 1) return error.StorageUnavailable;
+        if (audit) try self.exec("PRAGMA query_only=ON;");
+        try self.exec("PRAGMA synchronous=FULL;");
+    }
+
+    pub fn expectMode(
+        self: *Database,
+        comptime pragma: [:0]const u8,
+        mode: []const u8,
+    ) Error!void {
+        var result_row = try self.prepare(pragma, &.{});
+        defer result_row.deinit();
+        if (try result_row.step() != .row or
+            !std.mem.eql(u8, mode, try result_row.bytes(0)) or
+            try result_row.step() != .done) return error.StorageUnavailable;
     }
 
     fn openFlags(a: std.mem.Allocator, path: []const u8, mode: c_int) Error!*Database {
@@ -111,6 +151,11 @@ pub const Database = opaque {
     }
     pub fn changes(self: *Database) Error!u64 {
         return @intCast(c.sqlite3_changes64(try self.handle()));
+    }
+
+    pub fn inTransaction(self: *Database) bool {
+        const db = self.owner().handle orelse return false;
+        return c.sqlite3_get_autocommit(db) == 0;
     }
 
     pub fn openBlob(

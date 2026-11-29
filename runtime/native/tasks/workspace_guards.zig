@@ -775,7 +775,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var provisional = work;
             provisional.outer_operation = guard.reference_operation;
             const driver = try workspaceResident(self, a, provisional);
-            errdefer kosmos.Scope.unrecorded(retire, .{ self, a }) catch store(self).fence();
+            errdefer kosmos.Scope.unrecorded(retire, .{ self, a }) catch self.namespace.fence();
             const started = std.Io.Clock.awake.now(self.io);
             if (guard.reference_operation == null)
                 try driver.beginAdvance(control, guard.guest_quantum);
@@ -858,7 +858,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             guard.disposition = .agreed;
             guard.revision = try std.math.add(u64, guard.revision, 1);
             guard.agreed_segments = try std.math.add(u64, guard.agreed_segments, 1);
-            errdefer store(self).fence();
+            errdefer self.namespace.fence();
             return workspaceFinish(
                 self,
                 a,

@@ -554,7 +554,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try self.checked_workspace_programs.put(
                 self.allocator,
                 program.digest,
-                store(self).integrity_epoch,
+                store(self).validation_epoch,
             );
             return program;
         }

@@ -118,7 +118,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Admission {
             // The receipt now survives retries. If applying its cancellation
             // fails, only restart recovery may resume this owner's work.
-            errdefer store(self).fence();
+            errdefer self.namespace.fence();
             // Cancellation intent survives a different launch configuration,
             // but it grants no authority to run the root or retained cleanup.
             if (needs_cancellation and !executable) {

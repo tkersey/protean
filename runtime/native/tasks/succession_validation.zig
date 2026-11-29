@@ -293,8 +293,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .{ .initial_args = initial },
                     runtime,
                 );
-                defer driver.destroy() catch store(self).fence();
-                defer driver.discard() catch store(self).fence();
+                defer driver.destroy() catch self.namespace.fence();
+                defer driver.discard() catch self.namespace.fence();
                 const actual = try driver.drive(a, .none, 256);
                 if (!std.meta.eql(boot.checkpoint, state.Reference{
                     .digest = storage.digest(actual.checkpoint),

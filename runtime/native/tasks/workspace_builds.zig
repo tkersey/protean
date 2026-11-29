@@ -1253,7 +1253,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (program) |saved| try self.checked_workspace_programs.put(
                 self.allocator,
                 saved.digest,
-                db.integrity_epoch,
+                db.validation_epoch,
             );
             return .progressed;
         }

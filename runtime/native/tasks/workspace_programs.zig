@@ -70,7 +70,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try self.checked_workspace_runtimes.put(
                 self.allocator,
                 fact,
-                store(self).integrity_epoch,
+                store(self).validation_epoch,
             );
             try retainExecutionRuntime(self, admitted, manifest);
         }
@@ -82,7 +82,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (code.len != reference.bytes) return error.InvalidRuntime;
             const host = self.recordingHost();
             if (self.runtime_cache) |cached| {
-                if (cached.epoch == store(self).integrity_epoch and
+                if (cached.epoch == store(self).validation_epoch and
                     std.meta.eql(cached.identity, reference.digest))
                     return host.copyRuntime(cached.artifact);
             }
@@ -98,13 +98,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const host = self.recordingHost();
             const identity = try host.artifactIdentity(admitted);
             if (self.runtime_cache) |cached| {
-                if (cached.epoch == store(self).integrity_epoch and
+                if (cached.epoch == store(self).validation_epoch and
                     std.meta.eql(cached.identity, identity)) return;
             }
             const retained = try host.copyRuntime(admitted);
             if (self.runtime_cache) |cached| releaseRuntime(host, cached.artifact);
             self.runtime_cache = .{
-                .epoch = store(self).integrity_epoch,
+                .epoch = store(self).validation_epoch,
                 .artifact = retained,
                 .identity = identity,
                 .guest = manifest.guest,
@@ -135,7 +135,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .storage = hooks.storage,
             };
             if (self.runtime_cache) |cached| {
-                if (cached.compiled and cached.epoch == store(self).integrity_epoch and
+                if (cached.compiled and cached.epoch == store(self).validation_epoch and
                     cached.guest != null and std.meta.eql(cached.guest.?, guest) and
                     std.meta.eql(cached.hooks, instrumentation))
                     return self.recordingHost().encodeRuntime(
@@ -292,7 +292,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const guest = try runtimeGuest(self, a, row, requested);
             try workspace.validateRuntimeBinding(a, row, guest);
             const cached = if (self.runtime_cache) |entry| found: {
-                if (entry.epoch == store(self).integrity_epoch and
+                if (entry.epoch == store(self).validation_epoch and
                     std.meta.eql(entry.identity, row.artifact.digest)) break :found entry.artifact;
                 break :found null;
             } else null;
@@ -316,7 +316,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (manifest.lineage != null) {
                 try validateDerivedRuntime(self, a, row);
             } else if (row.validation != null) return error.InvalidRuntime;
-            if (self.checked_workspace_runtimes.get(fact) != store(self).integrity_epoch)
+            if (self.checked_workspace_runtimes.get(fact) != store(self).validation_epoch)
                 try validateRuntimeCompiler(
                     self,
                     self.allocator,
@@ -795,12 +795,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             if (self.checked_workspace_programs.get(
                 saved.artifact.digest,
-            )) |epoch| if (epoch == store(self).integrity_epoch) return;
+            )) |epoch| if (epoch == store(self).validation_epoch) return;
             try validateProgramCompiler(self, a, saved, store(self));
             try self.checked_workspace_programs.put(
                 self.allocator,
                 saved.artifact.digest,
-                store(self).integrity_epoch,
+                store(self).validation_epoch,
             );
         }
         pub fn validateProgramCompiler(
@@ -1075,7 +1075,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try self.checked_workspace_programs.put(
                 self.allocator,
                 saved.digest,
-                store(self).integrity_epoch,
+                store(self).validation_epoch,
             );
             return admitted;
         }

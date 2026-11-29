@@ -65,8 +65,15 @@ The default entry and its protocol remain available when `.entry` is omitted.
 A custom host creates `native.Session(Types)` over a stable `tasks.Service(Types)`
 address. The session owns the ordinary worker and publishes its captured result
 through that same service. Call `collect` and `advance`, or `tick`, from the
-serialized owner that admits client operations. A second session is refused;
-the session must finish collecting its worker before `park` or `deinit`, and
+serialized owner that admits client operations. After a completed `collect`,
+call `advance` or `idleWait(duration)` before blocking. A non-progress result
+from `advance` or `tick` seals staged transitions. `idleWait` seals them before
+waiting for worker completion or the supplied awake-clock timeout. Custom hosts
+call `session.barrier()` before reading state for a reply, notification,
+publication or export. In-process scheduling views can read the staged state.
+Discard derived views when the owning Store fences or its `validation_epoch`
+changes on rollback. One session may attach at a time. It must finish
+collecting its worker before `park` or `deinit`, and
 must be released before closing the service. Transport threads may queue inputs
 but must not call owner operations concurrently.
 
@@ -90,7 +97,9 @@ host with application control policy installs `held` or a `selected` callback
 before driving restored tasks. The callback receives the task and effect
 identity immediately before external acquisition, recovery lookup or placement
 dispatch. It derives current permission from admitted facts under the owner;
-it must not mutate the service or recursively drive it. Refusal preserves
+its inputs, including a staged occurrence identity, are private until dispatch
+commits. The callback must not publish these inputs, mutate the service or
+recursively drive it. Refusal preserves
 pending work. Capture interpretation and pure recovery rederivation do not
 require a new external-dispatch grant. Work dispatched before a restrictive
 admission may still complete and retains its outcome.
@@ -126,8 +135,10 @@ The caller owns and deinitializes each page or value. Missing capture or usage
 remains missing evidence: request bytes are not input tokens, and an admitted
 inference attempt does not prove a billed call.
 
-`Namespace.audit` opens the original namespace read-only under exclusive
-ownership. It validates native retention and optionally calls historical
+`Namespace.audit` holds the owner lock and reads the WAL through an exclusive
+SQLite connection with query-only mode and checkpoint-on-close disabled. With a
+fully checkpointed database and no WAL, it opens an immutable snapshot under
+the same owner lock. It validates native retention and optionally calls historical
 application decoders on immutable input/result views. It creates no files,
 performs no startup recovery and does not repair a seal gap or hot journal;
 those require recovery by a compatible ordinary owner. Application readability
@@ -255,10 +266,18 @@ application schemas, capabilities, limits, and current profile. Schema and
 artifact reads are bounded. The small client in `test/support/stdio-client.mts`
 is an external verification caller; it is not installed with the product.
 
-A state directory admits one native owner. SQLite commits, sealed generation,
-frozen resources, task revisions, occurrences, and acquisitions remain durable. A response acquired before restart is interpreted from its
-original bytes rather than dispatched again. Unknown external delivery cannot
-be automatically retried or declared cancelled. Cleanup failure and incomplete
+A state directory admits one native owner. One durable SQLite commit advances
+the generation by one. The head is the SHA-256 of the domain
+`agent.native.store.batch.v1` followed by a zero byte, the parent head digest,
+the new generation, and the ordered transition labels. The generation and each
+label's byte length are little-endian u64s. Each length precedes its label.
+Placement reports identify the sealed generation at which work was observed.
+Task revisions and event sequences still advance with their logical transitions.
+A sealed capture is interpreted from its original bytes after restart.
+Task status and owner-backed ping expose `degraded_durability` if a macOS
+full sync was refused at open or while syncing Protean's seal. SQLite silently
+falls back on an individual full-sync refusal after a successful probe. Unknown
+external delivery cannot be automatically retried or declared cancelled. Cleanup failure and incomplete
 shutdown remain distinct from application failure.
 
 SQLite uses its system allocator and filesystem capacity; Protean imposes no

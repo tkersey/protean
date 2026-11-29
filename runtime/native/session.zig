@@ -26,6 +26,7 @@ pub fn Session(comptime Types: type) type {
 
         pub fn deinit(self: *Self) !void {
             if (self.busy()) return error.Busy;
+            if (!self.service.namespace.store.fenced) try self.barrier();
             try self.slot.deinit(self.service.allocator);
             self.service.session_attached = false;
             self.* = undefined;
@@ -33,6 +34,23 @@ pub fn Session(comptime Types: type) type {
 
         pub fn busy(self: *const Self) bool {
             return self.slot.future != null or self.publication != .none;
+        }
+
+        pub fn barrier(self: *Self) !void {
+            try self.service.namespace.barrier();
+        }
+
+        pub fn idleWait(self: *Self, duration: std.Io.Duration) !void {
+            try self.barrier();
+            if (self.publication != .none) return;
+            const io = self.service.io;
+            if (self.slot.future == null) return io.sleep(duration, .awake);
+            self.slot.completion().waitTimeout(io, .{
+                .duration = .{ .raw = duration, .clock = .awake },
+            }) catch |err| switch (err) {
+                error.Timeout => {},
+                else => return err,
+            };
         }
 
         pub fn collect(self: *Self, frame: std.mem.Allocator, cancel: bool) !Completion {
@@ -58,6 +76,15 @@ pub fn Session(comptime Types: type) type {
         }
 
         pub fn advance(self: *Self, frame: std.mem.Allocator) !Progress {
+            const progress = self.advanceRunnable(frame) catch |err| {
+                if (!self.service.namespace.store.fenced) try self.barrier();
+                return err;
+            };
+            if (progress != .progressed) try self.barrier();
+            return progress;
+        }
+
+        fn advanceRunnable(self: *Self, frame: std.mem.Allocator) !Progress {
             if (self.publication != .none) return error.Busy;
             return switch (try self.service.pump(frame)) {
                 .idle => .idle,
@@ -78,7 +105,10 @@ pub fn Session(comptime Types: type) type {
         }
 
         pub fn tick(self: *Self, frame: std.mem.Allocator) !Progress {
-            const completion = try self.collect(frame, false);
+            const completion = self.collect(frame, false) catch |err| {
+                if (!self.service.namespace.store.fenced) try self.barrier();
+                return err;
+            };
             const progress = try self.advance(frame);
             return if (completion != .none and progress == .idle) .progressed else progress;
         }

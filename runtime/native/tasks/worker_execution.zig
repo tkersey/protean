@@ -472,7 +472,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 value,
                 initial.revision,
-                "effect.preparation-rejected",
+                .{ .durable = "effect.preparation-rejected" },
                 acquired,
                 true,
             );
@@ -1111,7 +1111,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn capture(self: *Self, a: std.mem.Allocator, work: Work, raw: []const u8) !void {
             defer releaseWork(self);
-            errdefer store(self).fence();
+            errdefer self.namespace.fence();
             // Publication failure fences this owner. The durable dispatched
             // occurrence then recovers as unknown, never as permission to retry.
             if (work.prepared == null) return error.InvalidPreparedRequest;
@@ -1153,7 +1153,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 next,
             );
             try effectSchedule(self, a, &value, saved.value, .queued, null);
-            try persistOccurrence(self, a, value, previous, "effect.capture", saved.value, true);
+            try persistOccurrence(self, a, value, previous, .capture, saved.value, true);
         }
         pub fn interpretCapture(
             self: *Self,
@@ -1364,7 +1364,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 value,
                 initial.revision,
-                "effect.interpret",
+                .interpretation,
                 pending,
                 true,
             );
@@ -1447,7 +1447,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .failure => |err| {
                     try currentWork(self, work);
                     releaseWork(self);
-                    store(self).fence();
+                    self.namespace.fence();
                     return err;
                 },
             }
@@ -1460,7 +1460,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             try currentWork(self, work);
             defer releaseWork(self);
-            errdefer store(self).fence();
+            errdefer self.namespace.fence();
             var value = try task(self, a, work.task);
             defer value.deinit();
             var pending = try record(
@@ -1509,7 +1509,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (work.operation == .workspace_build or work.entry.declaration.capture != null)
                 return capture(self, a, work, reply);
             defer releaseWork(self);
-            errdefer store(self).fence();
+            errdefer self.namespace.fence();
             var schema = try data.schema.decode(a, work.entry.resume_schema);
             defer schema.deinit();
             try data.schema.validateValue(a, schema.descriptor, reply);
@@ -1547,14 +1547,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 acquired,
             );
             try effectSchedule(self, a, &value, saved.value, .queued, null);
-            try persistOccurrence(self, a, value, previous, "effect.acquire", saved.value, true);
+            try persistOccurrence(
+                self,
+                a,
+                value,
+                previous,
+                .{ .durable = "effect.acquire" },
+                saved.value,
+                true,
+            );
         }
         pub fn unknown(self: *Self, a: std.mem.Allocator, work: Work) !void {
             try currentWork(self, work);
             try requireCustody(self, a, work.task, work.subject_work);
             if (work.recovery != null) return completeRecoveryWork(self, a, work, null);
             defer releaseWork(self);
-            errdefer store(self).fence();
+            errdefer self.namespace.fence();
             var decoded = try task(self, a, work.task);
             defer decoded.deinit();
             var value = decoded.value;
@@ -1628,7 +1636,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try requireCustody(self, a, work.task, work.subject_work);
             if (work.recovery != null) return completeRecoveryWork(self, a, work, null);
             defer releaseWork(self);
-            errdefer store(self).fence();
+            errdefer self.namespace.fence();
             var decoded = try task(self, a, work.task);
             defer decoded.deinit();
             var value = decoded.value;
@@ -1673,7 +1681,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 value,
                 previous,
-                "effect.not-sent",
+                .{ .durable = "effect.not-sent" },
                 saved.value,
                 cancelling,
             );

@@ -4392,6 +4392,125 @@ test "public session owns worker lifetime and publishes acquired results" {
     return error.SessionDidNotComplete;
 }
 
+fn stageBoundaryFixture(fixture: *FairSchedulingFixture) !u64 {
+    const namespace = &fixture.namespace;
+    const generation = namespace.store.head.generation;
+    try namespace.store.begin();
+    defer namespace.store.rollback();
+    try namespace.stage("boundary.fixture");
+    try std.testing.expect(namespace.store.sealed_generation == null);
+    return generation + 1;
+}
+
+test "public session seals outward reads before notification cursors and keeps views private" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    var session = try native.Session(FairTypes).init(&fixture.service);
+    defer expectCleanup(session.deinit());
+    const admitted = try fixture.service.submit(fixture.frame, "boundary-reads", 4);
+    const id = admitted.receipt.task;
+    const namespace = &fixture.namespace;
+    const a = fixture.frame;
+    var client: native.client.Client(FairTypes) = .{ .service = &fixture.service };
+    const first = try stageBoundaryFixture(&fixture);
+    var page = try fixture.service.taskPage(a, null, 1);
+    defer page.deinit();
+    try std.testing.expectEqual(1, page.tasks.len);
+    try std.testing.expect(try client.notification(a) == null);
+    try std.testing.expect(namespace.store.sealed_generation == null);
+    var params = native.json.object();
+    try native.json.put(a, &params, "task_id", native.json.string(
+        try a.dupe(u8, &std.fmt.bytesToHex(id, .lower)),
+    ));
+    const status = try client.call(a, .@"task.status", params);
+    try std.testing.expectEqual(
+        namespace.degraded_durability,
+        status.object.get("degraded_durability").?.bool,
+    );
+    try std.testing.expectEqual(first, namespace.store.sealed_generation.?);
+    const second = try stageBoundaryFixture(&fixture);
+    client.subscriptions[0] = .{ .id = @splat(9), .task = id, .after = 0 };
+    try std.testing.expect(try client.notification(a) != null);
+    try std.testing.expect(client.subscriptions[0].?.after > 0);
+    try std.testing.expectEqual(second, namespace.store.sealed_generation.?);
+    const third = try stageBoundaryFixture(&fixture);
+    _ = try client.admission(a, admitted);
+    try std.testing.expectEqual(third, namespace.store.sealed_generation.?);
+    const fourth = try stageBoundaryFixture(&fixture);
+    const path = try std.fmt.allocPrint(a, "{s}/export.par", .{
+        fixture.path_buffer[0..fixture.length],
+    });
+    _ = try fixture.service.exportCheckpoint(a, id, path);
+    try std.testing.expectEqual(fourth, namespace.store.sealed_generation.?);
+    const fifth = try stageBoundaryFixture(&fixture);
+    try session.idleWait(.fromMilliseconds(0));
+    try std.testing.expectEqual(fifth, namespace.store.sealed_generation.?);
+    const sixth = try stageBoundaryFixture(&fixture);
+    try native.json.put(a, &params, "client_operation_id", native.json.string("boundary-cancel"));
+    _ = try client.call(a, .@"task.cancel", params);
+    try std.testing.expectEqual(sixth, namespace.store.sealed_generation.?);
+}
+
+test "public session seals a waiting turn while another subject remains runnable" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    var session = try native.Session(FairTypes).init(&fixture.service);
+    defer expectCleanup(session.deinit());
+    const question = try fixture.service.submit(fixture.frame, "waiting-subject", 2);
+    for (0..32) |_| {
+        if (try session.advance(fixture.frame) == .waiting) break;
+    } else return error.QuestionNotReached;
+    _ = try fixture.service.submit(fixture.frame, "other-subject", 4);
+    try fixture.service.runnable.append(fixture.service.allocator, .{
+        .task = question.receipt.task,
+    });
+    fixture.service.runnable_cursor = fixture.service.runnable.items.len - 1;
+    const expected = try stageBoundaryFixture(&fixture);
+    try std.testing.expectEqual(.waiting, try session.advance(fixture.frame));
+    try std.testing.expect(fixture.service.runnable.items.len > 0);
+    try std.testing.expectEqual(expected, fixture.namespace.store.sealed_generation.?);
+}
+
+test "public session batches pure quantum cuts up to the dispatch boundary" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssetsWith(GeneratedQuantaApplication);
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    var session = try native.Session(FairTypes).init(&fixture.service);
+    defer expectCleanup(session.deinit());
+    const admitted = try fixture.service.submit(fixture.frame, "quantum-batch", 320);
+    const base = fixture.namespace.store.head.generation;
+    var first: ?u64 = null;
+    for (0..1024) |_| {
+        try std.testing.expectEqual(.progressed, try session.advance(fixture.frame));
+        if (session.busy()) break;
+        var saved = try fixture.service.task(fixture.frame, admitted.receipt.task);
+        defer saved.deinit();
+        if (saved.value.outcome_kind == .progressed) {
+            if (first == null) first = saved.value.execution_revision;
+            try std.testing.expectEqual(base, fixture.namespace.store.head.generation);
+        }
+    } else return error.DispatchNotReached;
+    try session.idleWait(.fromMilliseconds(5000));
+    try std.testing.expect(session.slot.finished());
+    const store = &fixture.namespace.store;
+    try std.testing.expectEqual(base + 1, store.sealed_generation.?);
+    var saved = try fixture.service.task(fixture.frame, admitted.receipt.task);
+    defer saved.deinit();
+    try std.testing.expect(saved.value.execution_revision > (first orelse return error.MissingCut));
+    try std.testing.expectEqual(.completed, try session.collect(fixture.frame, false));
+    try std.testing.expect(store.sealed_generation == null);
+    try session.idleWait(.fromMilliseconds(0));
+    try std.testing.expectEqual(base + 2, store.sealed_generation.?);
+}
+
 test "public session owns worker lifetime across retryable publication failure" {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
@@ -4824,7 +4943,9 @@ fn namespaceAuditBytes(fixture: *FairSchedulingFixture) ![32]u8 {
         "state.sqlite",
         "state.sqlite-journal",
         "seal",
+        "state.sqlite-wal",
         "seal.next",
+        "creating",
     }) |name| {
         hash.update(name);
         const path = try std.fmt.allocPrint(fixture.frame, "{s}/{s}", .{ fixture.path, name });
@@ -4860,12 +4981,8 @@ fn sessionPublicationReady(
         _ = try session.advance(fixture.frame);
         if (session.slot.future != null) break;
     } else return error.SessionDidNotStart;
-    const deadline = std.Io.Clock.awake.now(fixture.io).toMilliseconds() + 5000;
-    while (!session.slot.finished()) {
-        if (std.Io.Clock.awake.now(fixture.io).toMilliseconds() >= deadline)
-            return error.SessionDidNotFinish;
-        try fixture.io.sleep(.fromMilliseconds(1), .awake);
-    }
+    try session.idleWait(.fromMilliseconds(5000));
+    if (!session.slot.finished()) return error.SessionDidNotFinish;
     try std.testing.expectEqual(1, FairCapture.acquisitions);
     return accepted.receipt.task;
 }
@@ -9387,6 +9504,7 @@ const RealizationTranscript = struct {
     const schema =
         \\CREATE TEMP TABLE realization_tasks(seq INTEGER PRIMARY KEY, body BLOB NOT NULL);
         \\CREATE TEMP TABLE realization_occurrences(seq INTEGER PRIMARY KEY, body BLOB NOT NULL);
+        \\CREATE TEMP TABLE realization_labels(seq INTEGER PRIMARY KEY, generation INTEGER NOT NULL, label BLOB NOT NULL);
         \\CREATE TEMP TABLE realization_commits(seq INTEGER PRIMARY KEY, generation INTEGER NOT NULL, parent BLOB NOT NULL, head BLOB NOT NULL);
         \\CREATE TEMP TRIGGER realization_task_insert AFTER INSERT ON tasks BEGIN INSERT INTO realization_tasks(body) VALUES(NEW.body); END;
         \\CREATE TEMP TRIGGER realization_task_update AFTER UPDATE ON tasks BEGIN INSERT INTO realization_tasks(body) VALUES(NEW.body); END;
@@ -9396,7 +9514,7 @@ const RealizationTranscript = struct {
     ;
 
     fn install(a: std.mem.Allocator, service: anytype, witness: *evaluator.Witness) !void {
-        try service.namespace.store.database.exec(schema);
+        try installTrace(service.namespace);
         try observe(a, service, witness);
     }
 
@@ -9411,7 +9529,7 @@ const RealizationTranscript = struct {
         to: anytype,
         witness: *evaluator.Witness,
     ) !void {
-        try to.namespace.store.database.exec(schema);
+        try installTrace(to.namespace);
         const observer = carried orelse return error.UnobservedRootTurns;
         const Recorder = native.testing.root_turns.Recorder;
         const recorder: *Recorder = @ptrCast(@alignCast(observer.context));
@@ -9425,6 +9543,7 @@ const RealizationTranscript = struct {
         witness: *evaluator.Witness,
     ) !RealizationTranscript {
         const namespace = service.namespace;
+        try namespace.barrier();
         var transcript: RealizationTranscript = .{};
         try transcript.collectTasks(a, namespace);
         try transcript.collectOccurrences(a, namespace);
@@ -9564,6 +9683,21 @@ const RealizationTranscript = struct {
         }
     }
 
+    fn installTrace(namespace: *native.Namespace) !void {
+        try namespace.barrier();
+        try namespace.store.database.exec(schema);
+        namespace.store.observe_transition = recordTransition;
+    }
+
+    const Store = @FieldType(native.Namespace, "store");
+
+    fn recordTransition(store: *Store, transition: []const u8) !void {
+        try store.database.run("INSERT INTO realization_labels(generation,label) VALUES(?,?)", &.{
+            .{ .integer = @intCast(store.head.generation + 1) },
+            .{ .blob = transition },
+        });
+    }
+
     fn collectCommits(self: *RealizationTranscript, namespace: *native.Namespace) !void {
         var query = try namespace.store.database.prepare(
             "SELECT generation, parent, head FROM realization_commits ORDER BY seq",
@@ -9572,28 +9706,30 @@ const RealizationTranscript = struct {
         defer query.deinit();
         while (try query.step() == .row) {
             const generation: u64 = @intCast(try query.integer(0));
-            const parent = try query.bytes(1);
-            const head = try query.bytes(2);
-            if (committed(generation, parent, head, "world.advance")) self.advances += 1;
-            if (committed(generation, parent, head, "controller.outer-suspend"))
-                self.outer_suspends += 1;
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            hash.update("agent.native.store.batch.v1\x00");
+            hash.update(try query.bytes(1));
+            var encoded: [8]u8 = undefined;
+            std.mem.writeInt(u64, &encoded, generation, .little);
+            hash.update(&encoded);
+            var labels = try namespace.store.database.prepare(
+                "SELECT label FROM realization_labels WHERE generation=? ORDER BY seq",
+                &.{.{ .integer = @intCast(generation) }},
+            );
+            defer labels.deinit();
+            var count: usize = 0;
+            while (try labels.step() == .row) {
+                const label = try labels.bytes(0);
+                std.mem.writeInt(u64, &encoded, label.len, .little);
+                hash.update(&encoded);
+                hash.update(label);
+                if (std.mem.eql(u8, label, "world.advance")) self.advances += 1;
+                if (std.mem.eql(u8, label, "controller.outer-suspend")) self.outer_suspends += 1;
+                count += 1;
+            }
+            try std.testing.expect(count > 0);
+            try std.testing.expectEqualSlices(u8, &hash.finalResult(), try query.bytes(2));
         }
-    }
-
-    fn committed(
-        generation: u64,
-        parent: []const u8,
-        head: []const u8,
-        transition: []const u8,
-    ) bool {
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update("agent.native.store.v1\x00");
-        hash.update(parent);
-        var encoded: [8]u8 = undefined;
-        std.mem.writeInt(u64, &encoded, generation, .little);
-        hash.update(&encoded);
-        hash.update(transition);
-        return std.mem.eql(u8, &hash.finalResult(), head);
     }
 
     fn expectEqual(expected: RealizationTranscript, actual: RealizationTranscript) !void {

@@ -1170,7 +1170,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             native_started: anytype,
             operation_value: GuardOperation,
         ) !Admission {
-            errdefer store(self).fence();
+            errdefer self.namespace.fence();
             const progress = try driver.pump(base_quantum);
             const elapsed = std.math.cast(
                 u64,
@@ -1355,7 +1355,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ),
             );
             defer a.free(publication.outcome);
-            errdefer store(self).fence();
+            errdefer self.namespace.fence();
             const elapsed = std.math.cast(
                 u64,
                 @max(0, std.Io.Clock.awake.now(self.io).nanoseconds - native_started.nanoseconds),

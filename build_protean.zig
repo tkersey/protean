@@ -1675,6 +1675,17 @@ const BuildGraph = struct {
         const crash_check = nativeCheckCommand(s.b);
         crash_check.addArgs(&.{ "node", "test/protean/native_recovery_crash.mjs" });
         crash_check.addFileArg2(crash_probe.getEmittedBin(), .{ .make_absolute = true });
+        if (s.b.graph.host.result.os.tag == .macos and
+            s.b.graph.host.result.cpu.arch == .aarch64)
+        {
+            const power = nativeCheckCommand(s.b);
+            power.addArgs(&.{ "uv", "run", "--no-project", "python" });
+            power.addFileArg2(s.b.path("test/protean/storage/power_loss.py"), .{});
+            power.addFileArg2(crash_probe.getEmittedBin(), .{ .make_absolute = true });
+            power.addPassthruArgs();
+            s.b.step("check-storage-power", "Reopen native storage at simulated power cuts")
+                .dependOn(&power.step);
+        }
         s.b.step(
             "check-native-recovery-crash",
             "Kill and reopen native occurrence/recovery owners at durable boundaries",

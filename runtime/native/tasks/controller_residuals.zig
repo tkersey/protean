@@ -882,7 +882,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             const publication = try driver.drive(a, .none, 0);
             defer a.free(publication.outcome);
-            errdefer store(self).fence();
+            errdefer self.namespace.fence();
             self.allocator.free(self.active.?.root_control.?);
             self.active.?.root_control = null;
             self.active.?.root_cut_ready = false;

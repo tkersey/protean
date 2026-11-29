@@ -169,7 +169,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 parent,
                 fresh.value.revision,
-                "workspace.reply",
+                .{ .durable = "workspace.reply" },
                 pending,
                 true,
             );

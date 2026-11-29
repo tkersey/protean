@@ -2728,7 +2728,7 @@ fn runtimeSelectionSpecializeProgram(capture: anytype) !void {
     };
     try std.testing.expect(facts.entries.contains(runtime_fact));
     try std.testing.expectEqual(
-        namespace.store.integrity_epoch,
+        namespace.store.validation_epoch,
         service.checked_workspace_runtimes.get(runtime_fact).?,
     );
     try runtimeSelectionSpecializeAlias(.{
@@ -2773,7 +2773,7 @@ fn runtimeSelectionSpecializeAlias(capture: anytype) !void {
     const admissions = service.execution_runtime_admissions;
     const retained = service.runtime_cache.?.artifact;
     try std.testing.expectEqual(
-        fixture.namespace.*.store.integrity_epoch,
+        fixture.namespace.*.store.validation_epoch,
         service.runtime_cache.?.epoch,
     );
     const duplicate = try service.workspaceSpecializeWithHooks(
@@ -3106,10 +3106,10 @@ fn runtimeSelectionPublishSelection(capture: anytype) !void {
         try std.testing.expectEqual(@as(usize, 0), commit_guard.rejected);
     }
     try std.testing.expectEqual(
-        namespace.store.integrity_epoch,
+        namespace.store.validation_epoch,
         service.checked_workspace_runtimes.get(programs.runtime_fact.*).?,
     );
-    try std.testing.expectEqual(namespace.store.integrity_epoch, service.runtime_cache.?.epoch);
+    try std.testing.expectEqual(namespace.store.validation_epoch, service.runtime_cache.?.epoch);
     try std.testing.expect(programs.previous_artifact.* != service.runtime_cache.?.artifact);
     const replay = try service.workspaceRealize(scratch, "select", parent.receipt.task, selection);
     try std.testing.expect(replay.replayed);

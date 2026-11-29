@@ -73,6 +73,20 @@ fn repairHint(blocker: ?state.Blocker) ?[]const u8 {
     };
 }
 
+pub fn acknowledgesAdmission(method: protocol.Method) bool {
+    return switch (method) {
+        .@"task.submit",
+        .@"task.cancel",
+        .@"task.message",
+        .@"task.respond",
+        .@"task.resume",
+        .@"task.adopt",
+        .@"task.reconcile",
+        => true,
+        else => false,
+    };
+}
+
 pub fn Client(comptime Types: type) type {
     return struct {
         const Self = @This();
@@ -107,6 +121,9 @@ pub fn Client(comptime Types: type) type {
             task: state.Task,
         ) !json.Value {
             var result = json.object();
+            try json.put(a, &result, "degraded_durability", .{
+                .bool = self.service.namespace.degraded_durability,
+            });
             try json.put(a, &result, "task_id", try hexadecimal(a, id));
             try json.put(
                 a,
@@ -307,6 +324,7 @@ pub fn Client(comptime Types: type) type {
         }
 
         pub fn admission(self: *Self, a: std.mem.Allocator, admitted: tasks.Admission) !json.Value {
+            try self.service.namespace.barrier();
             var result = try self.snapshot(a, admitted.receipt.task);
             try json.put(a, &result, "receipt_id", try hexadecimal(a, admitted.receipt.id));
             try json.put(a, &result, "receipt_revision", try counter(a, admitted.receipt.revision));
@@ -371,6 +389,7 @@ pub fn Client(comptime Types: type) type {
             after: u64,
             limit: u32,
         ) !json.Value {
+            try self.service.namespace.barrier();
             var decoded = try self.service.task(a, id);
             defer decoded.deinit();
             const task = decoded.value;
@@ -545,6 +564,7 @@ pub fn Client(comptime Types: type) type {
             first: u64,
             last: u64,
         } {
+            try self.service.namespace.barrier();
             var task = try self.service.task(a, try identifier(16, try field(params, "task_id")));
             defer task.deinit();
             return .{ .first = task.value.event_floor, .last = task.value.event_high };
@@ -705,12 +725,17 @@ pub fn Client(comptime Types: type) type {
             method: protocol.Method,
             params: json.Value,
         ) !json.Value {
+            if (!acknowledgesAdmission(method)) try self.service.namespace.barrier();
             // A batch retains responses, not full object/decoder scratch from
             // earlier members. The service owns the reclaimable host budget;
             // backing this arena with the response arena would retain it again.
             var scratch = std.heap.ArenaAllocator.init(self.service.allocator);
             defer scratch.deinit();
-            return json.copy(a, try self.dispatch(scratch.allocator(), method, params));
+            const result = self.dispatch(scratch.allocator(), method, params) catch |err| {
+                if (!self.service.namespace.store.fenced) try self.service.namespace.barrier();
+                return err;
+            };
+            return json.copy(a, result);
         }
 
         fn dispatchPlacement(self: *Self, a: std.mem.Allocator, params: json.Value) !json.Value {

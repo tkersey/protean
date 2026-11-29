@@ -147,10 +147,17 @@ pub const Store = struct {
     database: *sqlite.Database,
     head: Head,
     transaction: bool = false,
+    read_only: bool = false,
+    batch: ?Sha256 = null,
+    observe_transition: if (@import("builtin").is_test)
+        ?*const fn (*Store, []const u8) anyerror!void
+    else
+        void = if (@import("builtin").is_test) null else {},
     fenced: bool = false,
     /// Independent of append generations: unrelated owner commits preserve
     /// validation facts, while a loss of custody invalidates all of them.
     integrity_epoch: u64 = 1,
+    validation_epoch: u64 = 1,
     data_version: u64 = 0,
     sealed_generation: ?u64 = null,
     projecting: bool = false,
@@ -168,11 +175,22 @@ pub const Store = struct {
     ) !Store {
         try database.exec(
             "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA sy" ++
-                "nchronous=FULL; PRAGMA journal_mode=DELETE;",
+                "nchronous=FULL;",
         );
         try database.exec("PRAGMA page_size=4096;");
         if (create) try createDatabase(database, namespace);
         return initReadOnly(a, database, namespace);
+    }
+
+    pub fn initNamespace(
+        a: std.mem.Allocator,
+        database: *sqlite.Database,
+        create: bool,
+        namespace: Digest,
+    ) !Store {
+        if (!create) _ = try initReadOnly(a, database, namespace);
+        try database.expectMode("PRAGMA journal_mode=WAL", "wal");
+        return init(a, database, create, namespace);
     }
 
     pub fn initReadOnly(
@@ -246,6 +264,7 @@ pub const Store = struct {
     /// Supported replacement/corruption hooks must call this before mutation.
     /// Invalidating custody never grants validation authority for the new epoch.
     pub fn invalidateIntegrity(self: *Store) void {
+        self.invalidateTransition();
         self.context_cache.deinit(self.allocator);
         self.retention_epoch = null;
         self.retention_image = null;
@@ -258,6 +277,12 @@ pub const Store = struct {
     pub fn fence(self: *Store) void {
         if (!self.fenced) self.invalidateIntegrity();
         self.fenced = true;
+    }
+    fn invalidateTransition(self: *Store) void {
+        self.validation_epoch = std.math.add(u64, self.validation_epoch, 1) catch {
+            self.fenced = true;
+            return;
+        };
     }
     fn corrupt(self: *Store) error{CorruptState} {
         self.fence();
@@ -272,7 +297,8 @@ pub const Store = struct {
     /// SQL commit alone cannot make a new head available for validation reuse.
     pub fn confirmSealed(self: *Store, head: Head) !void {
         try self.checkIntegrity();
-        if (self.transaction or !std.meta.eql(head, self.head)) return error.InvalidState;
+        if (self.transaction or self.batch != null or !std.meta.eql(head, self.head))
+            return error.InvalidState;
         self.sealed_generation = head.generation;
     }
     /// Publication custody only; callers must separately validate the complete
@@ -292,7 +318,7 @@ pub const Store = struct {
         image: Digest,
     ) !@import("retention.zig").Statistics {
         const opened = !self.transaction;
-        if (opened) try self.begin();
+        if (opened) try self.beginReadOnly();
         defer if (opened) self.rollback();
         const statistics = @import("retention.zig").verify(self, handlers) catch |err| {
             const failure = @import("kosmos").Scope.code(err);
@@ -663,7 +689,7 @@ pub const Store = struct {
         fn open(self: *Store, binding: @import("registry.zig").ProjectionBinding) !ProjectionScope {
             if (self.projecting) return error.Busy;
             try self.checkIntegrity();
-            const opened = !self.transaction;
+            const opened = !self.transaction and self.batch == null;
             if (opened) try self.database.exec("BEGIN;");
             errdefer if (opened) self.database.exec("ROLLBACK;") catch self.fence();
             // BEGIN alone is deferred. Reading the head establishes the actual
@@ -815,7 +841,16 @@ pub const Store = struct {
     pub fn begin(self: *Store) !void {
         if (self.fenced) return error.StorageUnavailable;
         if (self.transaction or self.projecting) return error.Busy;
-        try self.database.exec("BEGIN IMMEDIATE;");
+        if (self.batch != null) {
+            if (!self.database.inTransaction()) {
+                self.fence();
+                return error.StorageUnavailable;
+            }
+            self.database.exec("SAVEPOINT transition;") catch |err| {
+                if (!self.database.inTransaction()) self.fence();
+                return err;
+            };
+        } else try self.database.exec("BEGIN IMMEDIATE;");
         self.transaction = true;
         errdefer self.rollback();
         // Acquire the writer lock before checking. Another connection cannot
@@ -825,7 +860,13 @@ pub const Store = struct {
     pub fn beginReadOnly(self: *Store) !void {
         if (self.fenced) return error.StorageUnavailable;
         if (self.transaction or self.projecting) return error.Busy;
+        if (self.batch != null) {
+            try self.begin();
+            self.read_only = true;
+            return;
+        }
         try self.database.exec("BEGIN;");
+        self.read_only = true;
         self.transaction = true;
         errdefer self.rollback();
         try self.checkIntegrity();
@@ -835,28 +876,65 @@ pub const Store = struct {
         // A borrowed import snapshot must not silently disappear beneath a
         // projection. Ordinary rollback after project returns preserves custody.
         if (self.projecting) self.fence();
-        self.database.exec("ROLLBACK;") catch {
-            self.fence();
-        };
+        if (self.batch != null and !self.fenced) {
+            self.database.exec("ROLLBACK TO transition; RELEASE transition;") catch self.fence();
+        } else self.database.exec("ROLLBACK;") catch self.fence();
+        if (!self.read_only and !self.fenced) self.invalidateTransition();
+        self.transaction = false;
+        self.read_only = false;
+    }
+
+    pub fn discardBatch(self: *Store) void {
+        if (self.batch == null) return;
+        std.debug.assert(self.fenced);
+        if (self.database.inTransaction()) self.database.exec("ROLLBACK;") catch self.fence();
+        self.batch = null;
         self.transaction = false;
     }
     fn writing(self: *Store) !void {
         if (self.projecting) return error.Busy;
-        if (self.fenced or !self.transaction) return error.InvalidState;
+        if (self.fenced or self.read_only or !self.transaction) return error.InvalidState;
     }
 
     /// The namespace must publish this returned head to its independently
     /// checked seal before acknowledging anything or dispatching an effect.
     pub fn commit(self: *Store, transition: []const u8) !Head {
+        try self.stage(transition);
+        return self.flush();
+    }
+
+    pub fn stage(self: *Store, transition: []const u8) !void {
         try self.writing();
         if (self.head.generation == std.math.maxInt(i64)) return error.Capacity;
-        var hash: Sha256 = .init(.{});
-        hash.update("agent.native.store.v1\x00");
-        hash.update(&self.head.digest);
-        var generation: [8]u8 = undefined;
-        std.mem.writeInt(u64, &generation, self.head.generation + 1, .little);
-        hash.update(&generation);
+        var hash = self.batch orelse start: {
+            var initial: Sha256 = .init(.{});
+            initial.update("agent.native.store.batch.v1\x00");
+            initial.update(&self.head.digest);
+            var generation: [8]u8 = undefined;
+            std.mem.writeInt(u64, &generation, self.head.generation + 1, .little);
+            initial.update(&generation);
+            break :start initial;
+        };
+        var length: [8]u8 = undefined;
+        std.mem.writeInt(u64, &length, transition.len, .little);
+        hash.update(&length);
         hash.update(transition);
+        if (comptime @import("builtin").is_test) {
+            if (self.observe_transition) |observe| try observe(self, transition);
+        }
+        if (self.batch != null) try self.database.exec("RELEASE transition;");
+        self.batch = hash;
+        self.transaction = false;
+        self.sealed_generation = null;
+    }
+
+    pub fn flush(self: *Store) !Head {
+        if (self.fenced) return error.StorageUnavailable;
+        if (self.transaction or self.projecting) return error.Busy;
+        var hash = self.batch orelse return error.InvalidState;
+        errdefer self.fence();
+        if (!self.database.inTransaction()) return error.StorageUnavailable;
+        try self.checkIntegrity();
         var next: Head = .{
             .generation = self.head.generation + 1,
             .parent = self.head.digest,
@@ -874,15 +952,9 @@ pub const Store = struct {
                 .{ .blob = &self.head.digest },
             },
         );
-        if (try self.database.changes() != 1) {
-            self.fence();
-            return error.CorruptState;
-        }
-        self.database.exec("COMMIT;") catch |err| {
-            self.fence();
-            return err;
-        };
-        self.transaction = false;
+        if (try self.database.changes() != 1) return error.CorruptState;
+        try self.database.exec("COMMIT;");
+        self.batch = null;
         self.head = next;
         self.sealed_generation = null;
         return next;
@@ -2633,4 +2705,36 @@ test "record digests match the Horos record encoding hashed by std, including de
         try std.testing.expectEqual(expected, named.digest);
         try std.testing.expectEqual(bytes.len, named.bytes);
     }
+}
+
+fn testBatchHead(labels: []const []const u8) !Head {
+    const a = std.testing.allocator;
+    const db = try sqlite.Database.open(a, ":memory:", true);
+    defer closeTestDatabase(db);
+    var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
+    defer store.deinit();
+    try store.confirmSealed(store.head);
+    for (labels) |label| {
+        try store.begin();
+        try store.stage(label);
+        try std.testing.expectEqual(0, store.head.generation);
+        try std.testing.expectError(error.InvalidState, store.confirmSealed(store.head));
+        try std.testing.expectError(error.InvalidState, store.publicationEpoch());
+    }
+    const head = try store.flush();
+    try std.testing.expectEqual(1, head.generation);
+    try store.confirmSealed(head);
+    return head;
+}
+
+test "each durable generation binds the order and boundaries of its transitions" {
+    const head = try testBatchHead(&.{ "ab", "c" });
+    const regrouped = try testBatchHead(&.{ "a", "bc" });
+    const reordered = try testBatchHead(&.{ "c", "ab" });
+    try std.testing.expectEqual(head, try testBatchHead(&.{ "ab", "c" }));
+    try std.testing.expectEqual(head.parent, regrouped.parent);
+    try std.testing.expectEqual(head.parent, reordered.parent);
+    try std.testing.expect(!std.meta.eql(head.digest, regrouped.digest));
+    try std.testing.expect(!std.meta.eql(head.digest, reordered.digest));
 }

@@ -460,6 +460,7 @@ fn snapshotSchema(ctx: SchemaContext) !json.Value {
         .{ "profile_id", try text(a, 1, 128) },
         .{ "profile_digest", digest },
         .{ "status", try enumSchema(state.Status, a) },
+        .{ "degraded_durability", boolean },
         .{ "revision", count },
         .{ "inference_observation", try shape(a, &.{
             .{ "admitted_attempts", count },
@@ -762,7 +763,8 @@ fn addControlResults(
         try shape(a, &.{
             .{ "server_instance_id", id },
             .{ "realization_fallbacks", try nullable(a, ctx.count) },
-        }, &.{}),
+            .{ "degraded_durability", ctx.boolean },
+        }, &.{"degraded_durability"}),
     );
     try json.put(
         a,

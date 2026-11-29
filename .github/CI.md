@@ -631,6 +631,41 @@ extended diagnostics still include them.
 
 ## Local feedback
 
+### Native storage recovery
+
+On macOS arm64, `zig build check-storage-power -Dnative=true` exercises effect
+dispatch and capture, fresh namespace creation, interrupted sealing, and a
+second power cut while SQLite replays a hot rollback journal. It requires
+`uv`, the system C compiler and the native dependencies used by owner tests.
+To include one W1 check, one W4 ask and the W1d daemon kill matrix, supply the
+scale executable built with the candidate Protean sources.
+
+```sh
+zig build check-storage-power -Dnative=true -- --scale /absolute/path/to/paredros-scale
+uv run --no-project python -B test/protean/storage/test_power_loss.py
+```
+
+The test shim records the bundled SQLite Unix VFS and namespace system calls.
+The controller replays each sync boundary with omitted writes, torn prefixes
+and suffixes, non-prefix subsets, and directory changes including pending
+unlinks. It tracks file data and dirty directory entries separately. Full sync
+persists the selected file and operations already flushed to the device. The
+simulated device confines a torn write to the bytes issued by that write.
+Each distinct image reopens through a new Protean process. The oracle checks
+the logical SQLite contents against the uninterrupted commit, the head and
+seal relation, and every acknowledgement and dispatched attempt observed in
+the trace. The replay samples pending-write combinations when more than three
+operations remain.
+
+The scale matrix seeds 100 tasks per namespace, sends three SIGKILLs at
+seeded times for each of ten seeds, and allows 20 seconds for each reopen.
+The command exits unsuccessfully if a requested kill was missed, a storage
+error or failure was reported, or the reopened daemon never attached. The
+matrix records completed checks separately because an unknown effect may
+block progress. `check-native-recovery-crash` also checks paused owners at
+specific effect, capture, controller and submission boundaries and verifies
+the recovered records in two new processes.
+
 Local verification uses a **600-second wall-clock deadline per lane**,
 including setup and compilation, the per-lane budget the owner chose on
 2026-11-26. On Linux full qualification is one lane; on macOS it is the four

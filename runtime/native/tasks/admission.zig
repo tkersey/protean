@@ -92,12 +92,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             errdefer if (!store(self).fenced) {
                 retire(self, a) catch {
-                    store(self).fence();
+                    self.namespace.fence();
                 };
             };
             const publication = try root.complete(a, root_turns.admission);
             // Retain the new receipt if durable admission fails after publish.
-            errdefer store(self).fence();
+            errdefer self.namespace.fence();
             const outcome = publication.outcome;
             defer a.free(outcome);
             const checkpoint = publication.checkpoint;
@@ -265,7 +265,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try self.checked_workspace_programs.put(
                 self.allocator,
                 artifact.digest,
-                store(self).integrity_epoch,
+                store(self).validation_epoch,
             );
         }
         fn persistSubmittedTask(

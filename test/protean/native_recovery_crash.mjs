@@ -10,6 +10,7 @@ import {once} from 'node:events';
 
 const executable = process.argv[2];
 const phases = [
+  'control-submitted', 'original-unpublished',
   ...['ready', 'dispatched', 'invoked', 'acquired', 'captured', 'interpreted', 'settled', 'driven', 'completed'].map(cut => `original-${cut}`),
   ...['admitted', 'dispatched', 'invoked', 'acquired', 'captured', 'interpreted', 'settled', 'driven', 'completed'].map(cut => `lookup-${cut}`),
   ...['ready', 'commit', 'seal', 'activated'].map(cut => `controller-${cut}`),
@@ -38,7 +39,7 @@ try {
       const [code, signal] = await exited;
       assert(witness, `${phase}: no cut reached: ${code}/${signal}\n${stderr}`);
       assert.equal(signal, 'SIGKILL');
-      const beforeInvocation = /-(ready|admitted|dispatched)$/.test(phase);
+      const beforeInvocation = phase === 'control-submitted' || /-(ready|admitted|dispatched)$/.test(phase);
       assert.deepEqual(invocations, beforeInvocation || phase.startsWith('controller-') ? [] : [phase.split('-')[0]]);
       // Reopening twice also detects duplicate charges or recovery execution.
       for (let reopen = 0; reopen < 2; reopen++) {

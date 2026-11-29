@@ -388,7 +388,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 value,
                 expected,
-                "task.reconcile",
+                .{ .durable = "task.reconcile" },
                 pending,
                 asynchronous,
             );
@@ -532,6 +532,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.allocator.free(request);
                 return .idle;
             }
+            if (item.selection != .rederive) try self.namespace.barrier();
             const prepared = if (item.prepared) |ref| try store(self).object(
                 self.allocator,
                 ref,
@@ -699,7 +700,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 value,
                 initial.revision,
-                "recovery.complete",
+                .{ .durable = "recovery.complete" },
                 pending,
                 if (pending.residual != null) advancing else value.schedule == .queued,
             );

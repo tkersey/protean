@@ -176,7 +176,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (self.active != null) try release(self, a, .retire);
         }
         pub fn release(self: *Self, a: std.mem.Allocator, ending: task_types.Release) !void {
-            if (ending == .retire) try retainRootOperation(self, a);
+            if (ending == .retire and !store(self).fenced) try retainRootOperation(self, a);
             const active = self.active.?;
             switch (ending) {
                 .retire => try active.driver.retire(),
@@ -286,6 +286,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn close(self: *Self, a: std.mem.Allocator) !void {
             if (self.work != null or self.session_attached) return error.Busy;
+            if (!store(self).fenced) try self.namespace.barrier();
             if (self.placement_job) |job| {
                 job.job.deinit();
                 self.placement_job = null;
@@ -304,6 +305,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.* = undefined;
         }
         pub fn park(self: *Self, a: std.mem.Allocator) !void {
+            try self.namespace.barrier();
             if (self.work != null) return error.Busy;
             if (self.placement_job) |job| {
                 job.job.deinit();

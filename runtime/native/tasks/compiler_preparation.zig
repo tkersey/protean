@@ -580,7 +580,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (comptime @TypeOf(source) == *storage.Store) {
                             if (self.checked_workspace_programs.get(
                                 saved.value.artifact.digest,
-                            ) == store(self).integrity_epoch) continue;
+                            ) == store(self).validation_epoch) continue;
                         }
                         try validateProgramCompiler(self, a, saved.value, source);
                     },
@@ -599,7 +599,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                     saved.value.artifact,
                                     saved.value.validation,
                                 ),
-                            ) == store(self).integrity_epoch) continue;
+                            ) == store(self).validation_epoch) continue;
                         }
                         const code = try source.object(a, saved.value.artifact, null);
                         const host = try build_job.inspectionHost(a);

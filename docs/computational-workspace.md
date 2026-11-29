@@ -110,9 +110,12 @@ Applied-cancellation markers on both root and child checkpoints must agree with
 the kernel's actual reason, including the outermost exit of unfinished cleanup.
 Admission reads the public checkpoint graph without advancing cleanup.
 Parent-wait eligibility and queue capacity are prepared before
-the transaction commits. A failure while notifying a child after capture publication
-fences the owner; the durable capture remains available after reopening and cannot
-be dispatched again. Completed
+the transaction commits. Capture and interpretation can remain staged through
+pure computation until dispatch, publication, idle wait or close. A failure
+while notifying a child rolls back the failing transition and seals earlier
+transitions before fencing. If the process dies or SQLite has already rolled
+the whole transaction back before sealing, the original physical attempt
+recovers as unknown. Completed
 delegated answers remain eligible for delivery after explicit task resumption.
 Host shutdown preserves admitted child scheduling intent; reopening alone does
 not resume execution, and explicit controller parks remain parked. Task

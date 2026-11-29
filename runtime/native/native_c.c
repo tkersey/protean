@@ -59,3 +59,12 @@ void protean_native_signals_end(void) {
     sigaction(SIGPIPE, &prior_pipe, 0);
     signals_active = 0;
 }
+
+int protean_native_sync(int fd) {
+#ifdef __APPLE__
+    if (fcntl(fd, F_FULLFSYNC) == 0) return 0;
+    return fsync(fd) == 0 ? 1 : -2;
+#else
+    return fsync(fd);
+#endif
+}

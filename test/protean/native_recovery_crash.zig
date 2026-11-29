@@ -23,6 +23,7 @@ var witness: Witness = undefined;
 var phase: []const u8 = undefined;
 var process_io: std.Io = undefined;
 var verifying = false;
+var tracing = false;
 var original_calls: usize = 0;
 var lookup_calls: usize = 0;
 
@@ -108,6 +109,12 @@ test "process-crash-controller-only" {
     defer arena.deinit();
     const a = arena.allocator();
     const path = try configureCrash(a);
+    if (std.mem.eql(u8, phase, "storage-open")) {
+        var owner = try native.Namespace.open(std.testing.allocator, io, path);
+        try emit(.{ .head = owner.store.head });
+        try owner.close();
+        return;
+    }
     if (std.mem.startsWith(u8, phase, "controller-")) return controllerCrash(path);
     const prepared = try crashAssets(a);
     var application: native.discovery.Application = .{
@@ -141,7 +148,11 @@ test "process-crash-controller-only" {
     );
     defer @import("native_test_support.zig").cleanup("service close", service.close(a));
     if (verifying) {
-        try verify(a, &service, &namespace);
+        if (std.mem.eql(u8, phase, "control-submitted")) {
+            const replay = try service.submit(a, "original", 1);
+            try std.testing.expect(replay.replayed);
+            try std.testing.expectEqual(witness.task, replay.receipt.task);
+        } else try verify(a, &service, &namespace);
         _ = try namespace.store.auditRetention(handlers, application.image_identity);
         try emit(.{ .verified = phase });
         return;
@@ -152,6 +163,7 @@ test "process-crash-controller-only" {
 
 fn configureCrash(a: std.mem.Allocator) ![]const u8 {
     const env = std.testing.environ;
+    tracing = env.getPosix("PROTEAN_POWER_TRACE") != null;
     const mode = env.getPosix("PROTEAN_CRASH_MODE") orelse return error.InvalidArguments;
     verifying = std.mem.eql(u8, mode, "verify");
     if (!verifying and !std.mem.eql(u8, mode, "crash")) return error.InvalidArguments;
@@ -262,6 +274,9 @@ fn crashProfile(
 
 fn dispatchCrash(a: std.mem.Allocator, service: *Service) !native.tasks.Work {
     const submitted = try service.submit(a, "original", 1);
+    witness = .{ .task = submitted.receipt.task, .occurrence = @splat(0) };
+    if (tracing) try emit(.{ .ack = service.namespace.store.head });
+    try stopAt("control-submitted");
     for (0..20) |_| {
         _ = try service.pump(a);
         var task = try service.task(a, submitted.receipt.task);
@@ -271,9 +286,11 @@ fn dispatchCrash(a: std.mem.Allocator, service: *Service) !native.tasks.Work {
             break;
         }
     } else return error.MissingOccurrence;
+    if (std.mem.eql(u8, phase, "original-ready")) try service.namespace.barrier();
     try stopAt("original-ready");
     var work = (try service.pump(a)).work;
     witness.attempt = work.attempt;
+    if (tracing) try emit(.{ .dispatch = service.namespace.store.head, .attempt = work.attempt });
     var before = try service.task(a, witness.task);
     defer before.deinit();
     witness.request_bytes = before.value.inference_request_bytes;
@@ -318,12 +335,21 @@ fn executeCrash(
     try service.completeWork(a, work, worker.result orelse return error.MissingReply);
     try worker.release();
     try worker.deinit(a);
+    try stopAt("original-unpublished");
+    if (std.mem.endsWith(u8, phase, "-captured") or std.mem.endsWith(u8, phase, "-interpreted"))
+        try service.namespace.barrier();
     try stopAt(if (witness.recovery == null) "original-captured" else "lookup-captured");
     _ = try service.pump(a);
+    if (std.mem.endsWith(u8, phase, "-settled") or std.mem.endsWith(u8, phase, "-driven"))
+        try service.namespace.barrier();
     try stopAt(if (witness.recovery == null) "original-settled" else "lookup-settled");
     service.root_drive_probe = stopDriven;
     _ = try service.pump(a);
     try stopAt(if (witness.recovery == null) "original-completed" else "lookup-completed");
+    if (tracing and std.mem.eql(u8, phase, "storage-effect")) {
+        try service.namespace.barrier();
+        return emit(.{ .ack = service.namespace.store.head });
+    }
     return error.UnknownCut;
 }
 

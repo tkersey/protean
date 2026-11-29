@@ -42,7 +42,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const hasLocalCustody = Lifecycle.hasLocalCustody;
         const messageEvent = Records.messageEvent;
         const persist = Records.persist;
-        const persistScheduled = Records.persistScheduled;
         const publicationEvent = Records.publicationEvent;
         const putRootOperation = Controller.putRootOperation;
         const record = Records.record;
@@ -57,6 +56,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const rootRouteImage = Controller.rootRouteImage;
         const runnableRemove = Scheduling.runnableRemove;
         const store = Lifecycle.store;
+        const persistTransition = Records.persistTransition;
         const subjectPublicationEvent = Records.subjectPublicationEvent;
         const subjectRemove = Scheduling.subjectRemove;
         const task = Tasks.task;
@@ -103,7 +103,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) anyerror!Step {
             // Kosmos may now be ahead of storage. Any failure below fences all
             // further effects; restart uses the old checkpoint and saved reply.
-            errdefer store(self).fence();
+            errdefer self.namespace.fence();
             std.debug.assert(self.active.?.driver.root == root);
             std.debug.assert(self.active.?.root_control == null);
             const encoded = publication.outcome;
@@ -371,7 +371,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = value.execution_revision,
                 .pending = null,
             });
-            try persist(self, a, value, initial.revision, "world.advance", .preserve);
+            const transition: @import("records.zig").Transition = switch (outcome) {
+                .requested, .progressed => .root_cut,
+                else => .{ .durable = "world.advance" },
+            };
+            try persistTransition(self, a, value, initial.revision, transition, .preserve, &.{});
             if (self.active) |*active| {
                 active.outer_operation = null;
                 active.execution_revision = value.execution_revision;
@@ -746,7 +750,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             parent: state.Task,
             previous: u64,
-            transition: []const u8,
+            transition: @import("records.zig").Transition,
             pending: occurrence.Occurrence,
             wake: bool,
         ) !void {
@@ -772,7 +776,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             } else {
                 subject = .{ .task = parent.id };
             };
-            try persistScheduled(
+            try Records.persistTransition(
                 self,
                 a,
                 parent,

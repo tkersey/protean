@@ -59,6 +59,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             path: []const u8,
         ) !archive_api.Exported {
             try archiveAccess(self);
+            try self.namespace.barrier();
             try retire(self, a);
             var compiler_facts: Compiler.CompilerFacts = .{ .allocator = self.allocator };
             defer compiler_facts.deinit();
@@ -584,8 +585,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .{ .state = guest_checkpoint },
                 );
             };
-            defer driver.destroy() catch store(self).fence();
-            defer driver.discard() catch store(self).fence();
+            defer driver.destroy() catch self.namespace.fence();
+            defer driver.discard() catch self.namespace.fence();
             try probeImportValidation(self, driver);
             const publication = try driver.drive(a, .none, 0);
             const observed = publication.outcome;

@@ -16,8 +16,8 @@ pub const Worker = struct {
     environment: ?*anyopaque = null,
     future: ?std.Io.Future(void) = null,
     cancel_future: ?std.Io.Future(void) = null,
-    done: std.atomic.Value(bool) = .init(false),
-    joined: std.atomic.Value(bool) = .init(false),
+    done: std.Io.Event = .unset,
+    joined: std.Io.Event = .unset,
     cancellation: std.atomic.Value(bool) = .init(false),
     invoked: bool = false,
     result: ?tasks.WorkResult = null,
@@ -50,8 +50,8 @@ pub const Worker = struct {
         self.result = null;
         self.failure = null;
         self.invoked = false;
-        self.done.store(false, .release);
-        self.joined.store(false, .release);
+        self.done.reset();
+        self.joined.reset();
         self.cancellation.store(false, .release);
         self.cancel_future = null;
         self.future = self.io.concurrent(execute, .{self}) catch |err| {
@@ -183,7 +183,7 @@ pub const Worker = struct {
         };
     }
     fn execute(self: *Worker) void {
-        defer self.done.store(true, .release);
+        defer self.done.set(self.io);
         self.result = self.invoke() catch |err| blk: {
             self.failure = err;
             // Failure decoding retained recovery inputs is operational, not
@@ -200,7 +200,7 @@ pub const Worker = struct {
     }
     fn cancelJoin(self: *Worker) void {
         self.future.?.cancel(self.io);
-        self.joined.store(true, .release);
+        self.joined.set(self.io);
     }
     /// Cancellation itself may wait for an I/O cancellation point, so joining
     /// runs outside the control-plane loop. The host retains its hard deadline.
@@ -211,9 +211,10 @@ pub const Worker = struct {
     }
     pub fn finished(self: *Worker) bool {
         if (self.future == null) return false;
-        return if (self.cancel_future != null) self.joined.load(
-            .acquire,
-        ) else self.done.load(.acquire);
+        return self.completion().isSet();
+    }
+    pub fn completion(self: *Worker) *std.Io.Event {
+        return if (self.cancel_future != null) &self.joined else &self.done;
     }
     pub fn join(self: *Worker) !void {
         if (!self.finished()) return error.Busy;

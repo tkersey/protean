@@ -569,7 +569,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 @max(0, std.Io.Clock.awake.now(self.io).nanoseconds - native_started.nanoseconds),
             ) orelse std.math.maxInt(u64);
             defer a.free(publication.outcome);
-            errdefer store(self).fence();
+            errdefer self.namespace.fence();
             return workspaceCreateStartedWork(
                 self,
                 a,
@@ -640,7 +640,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer if (heads) |items| a.free(items);
             const driver = try workspaceStartDriver(self, a, start, id, image);
             errdefer if (!store(self).fenced) kosmos.Scope.unrecorded(retire, .{ self, a }) catch
-                store(self).fence();
+                self.namespace.fence();
             return workspacePublishStartedDriver(
                 self,
                 a,
