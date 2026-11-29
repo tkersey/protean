@@ -10,6 +10,7 @@ pub const QueryWork = struct {
     extern "c" fn sqlite3_db_handle(?*anyopaque) ?*anyopaque;
     extern "c" fn sqlite3_sql(?*anyopaque) ?[*:0]const u8;
     extern "c" fn sqlite3_stmt_status(?*anyopaque, c_int, c_int) c_int;
+    extern "c" fn sqlite3_next_stmt(?*anyopaque, ?*anyopaque) ?*anyopaque;
     extern "c" fn sqlite3_trace_v2(
         ?*anyopaque,
         c_uint,
@@ -22,6 +23,9 @@ pub const QueryWork = struct {
         defer query.deinit();
         self.database = sqlite3_db_handle(query.handle);
         try std.testing.expect(self.database != null);
+        var cached = sqlite3_next_stmt(self.database, null);
+        while (cached) |statement| : (cached = sqlite3_next_stmt(self.database, statement))
+            _ = sqlite3_stmt_status(statement, 4, 1);
         try std.testing.expectEqual(0, sqlite3_trace_v2(self.database, 2, observe, self));
     }
 
@@ -45,7 +49,7 @@ pub const QueryWork = struct {
         const sql = std.mem.span(sqlite3_sql(statement) orelse return 0);
         if (!std.mem.startsWith(u8, sql, self.prefix)) return 0;
         self.queries += 1;
-        self.steps += @intCast(sqlite3_stmt_status(statement, 4, 0));
+        self.steps += @intCast(sqlite3_stmt_status(statement, 4, 1));
         return 0;
     }
 };
