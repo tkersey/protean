@@ -114,10 +114,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }, a, .{
                     .site = try placementSite(self),
                     .native_build = self.profile.runtime_identity,
-                    .resource_binding = try self.profile.resourceIdentity(
-                        a,
-                        self.application.image_identity,
-                    ),
+                    .resource_binding = try self.resourceIdentity(a),
                 }),
                 .challenge => |nonce| return values.toJson(
                     p.Signed(p.Hello),
@@ -830,10 +827,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         try placementCompatibility(placement.service, placement.a, subject),
                     ) and std.meta.eql(
                         peer.resource_binding,
-                        try placement.service.profile.resourceIdentity(
-                            placement.a,
-                            placement.service.application.image_identity,
-                        ),
+                        try placement.service.resourceIdentity(placement.a),
                     );
                     try json.put(
                         placement.a,

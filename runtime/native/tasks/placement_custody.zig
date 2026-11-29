@@ -303,7 +303,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !@import("../placement.zig").Intent {
             const p = @import("../placement.zig");
             const compatibility = try placementCompatibility(self, a, subject);
-            const resources = try self.profile.resourceIdentity(a, self.application.image_identity);
+            const resources = try self.resourceIdentity(a);
             if (!std.meta.eql(compatibility, peer.compatibility) or
                 !std.meta.eql(resources, peer.resource_binding)) return error.IncompatibleProfile;
             const intent: p.Intent = .{
@@ -551,7 +551,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !std.meta.eql(intent.resources, peer.resource_binding) or
                 !std.meta.eql(
                     intent.resources,
-                    try self.profile.resourceIdentity(a, self.application.image_identity),
+                    try self.resourceIdentity(a),
                 ) or
                 !std.meta.eql(intent.disclosure, peer.disclosure_policy))
                 return error.IncompatibleProfile;

@@ -497,6 +497,7 @@ fn runConsumerProgram(
         const operation = try std.fmt.allocPrint(a, "{s}-{any}", .{ label, first });
         defer a.free(operation);
         const observation = native.testing.digest_observation;
+        if (observed != null) service.namespace.store.object_cache.clear();
         observation.watch(if (observed) |image| &.{image} else &.{});
         defer observation.watch(&.{});
         const started = try service.workspaceStart(a, operation, task, try nativeIdentity(

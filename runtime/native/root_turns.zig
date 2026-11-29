@@ -173,9 +173,7 @@ pub const Recorder = struct {
                 .handed_quantum = handed.quantum,
             };
         }
-        const bytes = try self.store.taskBytes(a, task);
-        defer a.free(bytes);
-        var saved = try contracts.decodeOwned(state.Task, a, bytes);
+        var saved = try self.store.decodedTask(a, task);
         defer saved.deinit();
         const value = saved.value;
         const control = try dueControl(a, self.store, value) orelse {

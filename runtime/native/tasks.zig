@@ -54,6 +54,7 @@ pub fn Service(comptime Types: type) type {
         application: *const discovery.Application,
         handlers: registry.Registry,
         profile: Profile,
+        profile_objects: task_types.ProfileObjects,
         roots: *evaluator.Roots,
         owns_roots: bool,
         active: ?Active = null,
@@ -102,6 +103,14 @@ pub fn Service(comptime Types: type) type {
             Types,
             Self,
         ).SnapshotValidation;
+        pub fn resourceIdentity(self: *const Self, a: std.mem.Allocator) !state.Digest {
+            return self.profile.boundResources(
+                a,
+                self.application.image_identity,
+                self.profile_objects,
+            );
+        }
+
         pub fn init(
             a: std.mem.Allocator,
             io: std.Io,

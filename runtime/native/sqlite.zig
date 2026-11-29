@@ -35,6 +35,17 @@ const Storage = struct {
     allocator: std.mem.Allocator,
     handle: ?*c.sqlite3,
     released: bool = false,
+    statements: std.StringHashMapUnmanaged(?*c.sqlite3_stmt) = .empty,
+    leases: usize = 0,
+
+    fn clearStatements(self: *Storage) void {
+        var values = self.statements.valueIterator();
+        while (values.next()) |value| if (value.*) |stmt| {
+            _ = c.sqlite3_finalize(stmt);
+        };
+        self.statements.deinit(self.allocator);
+        self.statements = .empty;
+    }
 };
 
 pub const Database = opaque {
@@ -133,6 +144,13 @@ pub const Database = opaque {
     pub fn close(self: *Database) Error!void {
         const storage = self.owner();
         const db = try self.handle();
+        {
+            const mutex = c.sqlite3_db_mutex(db);
+            c.sqlite3_mutex_enter(mutex);
+            defer c.sqlite3_mutex_leave(mutex);
+            if (storage.leases != 0) return error.Busy;
+            storage.clearStatements();
+        }
         // Reject live statements instead of deferring destruction past ownership.
         try result(c.sqlite3_close(db));
         storage.handle = null;
@@ -182,6 +200,13 @@ pub const Database = opaque {
 
     /// Only static owner SQL enters sqlite3_exec. Values use bound parameters.
     pub fn exec(self: *Database, comptime sql: [:0]const u8) Error!void {
+        if (comptime std.mem.indexOfScalar(u8, std.mem.trimEnd(u8, sql, "; \t\r\n"), ';') == null) {
+            if (sql.len == 0) return;
+            var statement = try self.prepare(sql, &.{});
+            defer statement.deinit();
+            while (try statement.step() == .row) {}
+            return;
+        }
         try result(c.sqlite3_exec(try self.handle(), sql.ptr, null, null, null));
     }
     pub fn prepare(
@@ -189,55 +214,78 @@ pub const Database = opaque {
         comptime sql: [:0]const u8,
         params: []const Param,
     ) Error!Statement {
+        var statement = try self.lease(sql);
+        errdefer statement.deinit();
+        try bindParams(statement.handle, params);
+        return statement;
+    }
+
+    fn lease(self: *Database, comptime sql: [:0]const u8) Error!Statement {
+        const db = try self.handle();
+        const mutex = c.sqlite3_db_mutex(db);
+        c.sqlite3_mutex_enter(mutex);
+        defer c.sqlite3_mutex_leave(mutex);
+        const owner_storage = self.owner();
+        const slot = try owner_storage.statements.getOrPut(owner_storage.allocator, sql);
+        if (!slot.found_existing) slot.value_ptr.* = null;
+        const stmt = slot.value_ptr.* orelse try compile(db, sql);
+        slot.value_ptr.* = null;
+        owner_storage.leases += 1;
+        return .{ .handle = stmt, .owner = owner_storage, .sql = sql };
+    }
+
+    fn compile(db: *c.sqlite3, comptime sql: [:0]const u8) Error!*c.sqlite3_stmt {
         var statement: ?*c.sqlite3_stmt = null;
         try result(
             c.sqlite3_prepare_v3(
-                try self.handle(),
+                db,
                 sql.ptr,
                 @intCast(sql.len),
-                0,
+                c.SQLITE_PREPARE_PERSISTENT,
                 &statement,
                 null,
             ),
         );
-        const stmt = statement orelse return error.StorageUnavailable;
-        errdefer _ = c.sqlite3_finalize(stmt);
-        if (c.sqlite3_bind_parameter_count(stmt) != @as(c_int, @intCast(params.len)))
-            return error.StorageUnavailable;
-        for (params, 1..) |param, i| {
-            const index: c_int = @intCast(i);
-            try result(switch (param) {
-                .text => |bytes| c.sqlite3_bind_text64(
-                    stmt,
-                    index,
-                    if (bytes.len == 0) "" else bytes.ptr,
-                    bytes.len,
-                    c.SQLITE_STATIC,
-                    c.SQLITE_UTF8,
-                ),
-                .blob => |bytes| if (bytes.len == 0) c.sqlite3_bind_zeroblob64(
-                    stmt,
-                    index,
-                    0,
-                ) else c.sqlite3_bind_blob64(
-                    stmt,
-                    index,
-                    bytes.ptr,
-                    bytes.len,
-                    c.SQLITE_STATIC,
-                ),
-                .integer => |value| c.sqlite3_bind_int64(stmt, index, value),
-                .null => c.sqlite3_bind_null(stmt, index),
-            });
-        }
-        return .{ .handle = stmt };
+        return statement orelse error.StorageUnavailable;
     }
+
     pub fn run(self: *Database, comptime sql: [:0]const u8, params: []const Param) Error!void {
         var statement = try self.prepare(sql, params);
         defer statement.deinit();
         if (try statement.step() != .done) return error.StorageUnavailable;
     }
 };
+
+fn bindParams(stmt: *c.sqlite3_stmt, params: []const Param) Error!void {
+    if (c.sqlite3_bind_parameter_count(stmt) != @as(c_int, @intCast(params.len)))
+        return error.StorageUnavailable;
+    for (params, 1..) |param, i| {
+        const index: c_int = @intCast(i);
+        try result(switch (param) {
+            .text => |bytes| c.sqlite3_bind_text64(
+                stmt,
+                index,
+                if (bytes.len == 0) "" else bytes.ptr,
+                bytes.len,
+                c.SQLITE_STATIC,
+                c.SQLITE_UTF8,
+            ),
+            .blob => |bytes| if (bytes.len == 0) c.sqlite3_bind_zeroblob64(
+                stmt,
+                index,
+                0,
+            ) else c.sqlite3_bind_blob64(
+                stmt,
+                index,
+                bytes.ptr,
+                bytes.len,
+                c.SQLITE_STATIC,
+            ),
+            .integer => |value| c.sqlite3_bind_int64(stmt, index, value),
+            .null => c.sqlite3_bind_null(stmt, index),
+        });
+    }
+}
 
 /// Incremental I/O avoids materializing a second complete payload in SQLite.
 pub const Blob = struct {
@@ -269,8 +317,22 @@ pub const Blob = struct {
 /// next step. The Store consumes/copies them synchronously under its owner.
 pub const Statement = struct {
     handle: *c.sqlite3_stmt,
+    owner: *Storage,
+    sql: []const u8,
+
     pub fn deinit(self: *Statement) void {
-        _ = c.sqlite3_finalize(self.handle);
+        const mutex = c.sqlite3_db_mutex(c.sqlite3_db_handle(self.handle));
+        c.sqlite3_mutex_enter(mutex);
+        defer c.sqlite3_mutex_leave(mutex);
+        const slot = self.owner.statements.getPtr(self.sql).?;
+        if (slot.* == null) {
+            _ = c.sqlite3_reset(self.handle);
+            _ = c.sqlite3_clear_bindings(self.handle);
+            slot.* = self.handle;
+        } else {
+            _ = c.sqlite3_finalize(self.handle);
+        }
+        self.owner.leases -= 1;
         self.* = undefined;
     }
     pub fn step(self: *Statement) Error!enum { row, done } {
@@ -304,3 +366,29 @@ pub const Statement = struct {
         return c.sqlite3_column_type(self.handle, index) == c.SQLITE_NULL;
     }
 };
+
+test "cached statements have independent leases and preserve busy close" {
+    const db = try Database.open(std.testing.allocator, ":memory:", true);
+    defer db.destroy() catch @panic("test database still open");
+    defer db.close() catch @panic("test statements still live");
+    const query = "SELECT ?";
+    const retained = blk: {
+        var first = try db.prepare(query, &.{.{ .text = "first" }});
+        defer first.deinit();
+        try std.testing.expectError(error.Busy, db.close());
+        var second = try db.prepare(query, &.{.{ .text = "second" }});
+        defer second.deinit();
+        try std.testing.expect(first.handle != second.handle);
+        try std.testing.expectEqual(.row, try second.step());
+        try std.testing.expectEqual(.row, try first.step());
+        try std.testing.expectEqualStrings("first", try first.bytes(0));
+        try std.testing.expectEqualStrings("second", try second.bytes(0));
+        break :blk second.handle;
+    };
+    try std.testing.expectError(error.StorageUnavailable, db.prepare(query, &.{}));
+    var reused = try db.prepare(query, &.{.null});
+    defer reused.deinit();
+    try std.testing.expectEqual(retained, reused.handle);
+    try std.testing.expectEqual(.row, try reused.step());
+    try std.testing.expect(reused.isNull(0));
+}

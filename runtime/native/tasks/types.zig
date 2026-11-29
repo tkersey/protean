@@ -22,6 +22,32 @@ pub fn cleanupComplete(outcome: data.invocation.Outcome) bool {
     };
 }
 
+pub const ProfileObjects = struct {
+    policy: storage.Content,
+    resources: []storage.Content,
+
+    pub fn init(a: std.mem.Allocator, profile: Profile) !ProfileObjects {
+        const resources = try a.alloc(storage.Content, profile.resources.len);
+        for (resources, profile.resources) |*content, bytes| content.* = .of(bytes);
+        return .{ .policy = .of(profile.bytes), .resources = resources };
+    }
+
+    fn current(content: storage.Content, bytes: []const u8) storage.Content {
+        if (bytes.ptr == content.bytes.ptr and bytes.len == content.bytes.len) return content;
+        return .of(bytes);
+    }
+
+    pub fn policyFor(self: ProfileObjects, profile: Profile) storage.Content {
+        return current(self.policy, profile.bytes);
+    }
+
+    pub fn resourceFor(self: ProfileObjects, profile: Profile, index: usize) storage.Content {
+        const bytes = profile.resources[index];
+        if (index >= self.resources.len) return .of(bytes);
+        return current(self.resources[index], bytes);
+    }
+};
+
 pub const Profile = struct {
     id: []const u8,
     runtime_identity: state.Digest,
@@ -49,13 +75,25 @@ pub const Profile = struct {
         a: std.mem.Allocator,
         image: state.Digest,
     ) !state.Digest {
+        return self.boundResources(a, image, null);
+    }
+
+    pub fn boundResources(
+        self: Profile,
+        a: std.mem.Allocator,
+        image: state.Digest,
+        objects: ?ProfileObjects,
+    ) !state.Digest {
         const refs = try a.alloc(state.Reference, self.resources.len);
         defer a.free(refs);
-        for (self.resources, refs) |bytes, *ref| ref.* = .{
-            .digest = storage.digest(bytes),
-            .bytes = bytes.len,
-        };
-        return registry.resourceIdentity(image, storage.digest(self.bytes), refs);
+        for (self.resources, refs, 0..) |bytes, *ref, i| {
+            ref.* = if (objects) |held|
+                held.resourceFor(self, i).reference
+            else
+                storage.Content.of(bytes).reference;
+        }
+        const policy = if (objects) |held| held.policyFor(self) else storage.Content.of(self.bytes);
+        return registry.resourceIdentity(image, policy.reference.digest, refs);
     }
 };
 pub const SemanticPolicy = @import("../configuration.zig").SemanticPolicy;

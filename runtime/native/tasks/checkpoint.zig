@@ -136,7 +136,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !std.meta.eql(intent.resources, peer.resource_binding) or
                 !std.meta.eql(
                     intent.resources,
-                    try self.profile.resourceIdentity(a, self.application.image_identity),
+                    try self.resourceIdentity(a),
                 ) or
                 !std.meta.eql(intent.disclosure, peer.disclosure_policy))
                 return error.IncompatibleProfile;

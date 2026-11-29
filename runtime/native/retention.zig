@@ -778,7 +778,9 @@ const Audit = struct {
 /// Caller holds the Store transaction for a stable database view. No projection
 /// interpretation, provider acquisition, grants, or artifact disclosure occurs.
 pub fn verify(store: *storage.Store, handlers: registry.Registry) !Statistics {
-    if (!store.transaction) return error.InvalidState;
+    if (!store.transaction or store.auditing_objects) return error.InvalidState;
+    store.auditing_objects = true;
+    defer store.auditing_objects = false;
     var arena = std.heap.ArenaAllocator.init(store.allocator);
     defer arena.deinit();
     var audit: Audit = .{ .a = arena.allocator(), .store = store, .handlers = handlers };

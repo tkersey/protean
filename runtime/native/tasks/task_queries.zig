@@ -45,15 +45,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             id: state.TaskId,
         ) !contracts.Decoded(state.Task) {
             try allowed(self);
-            const bytes = try store(self).taskBytes(a, id);
-            defer a.free(bytes);
-            var decoded = try contracts.decodeOwned(state.Task, a, bytes);
+            var decoded = try store(self).decodedTask(a, id);
             errdefer decoded.deinit();
             if (!same(decoded.value.principal.bytes, self.profile.authority.principal) or !same(
                 decoded.value.tenant.bytes,
                 self.profile.authority.tenant,
             )) return error.Denied;
-            if (!same(&decoded.value.id, &id)) return error.CorruptState;
             return decoded;
         }
         pub fn schemaArtifact(self: *Self, id: state.Digest) !discovery.Artifact {

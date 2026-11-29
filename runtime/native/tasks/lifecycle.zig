@@ -46,6 +46,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try profile.validate();
             if (!application.borrows(assets)) return error.InvalidAssets;
             const image = application.image;
+            const profile_objects = try task_types.ProfileObjects.init(a, profile);
+            errdefer a.free(profile_objects.resources);
             const roots = if (profile.roots) |supplied| roots: {
                 if (supplied.origin(.{
                     .digest = image.reference.digest,
@@ -61,6 +63,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .application = application,
                 .handlers = handlers,
                 .profile = profile,
+                .profile_objects = profile_objects,
                 .roots = roots,
                 .owns_roots = profile.roots == null,
             };
@@ -302,6 +305,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.owned.deinit(self.allocator);
             self.checked_workspace_programs.deinit(self.allocator);
             self.checked_workspace_runtimes.deinit(self.allocator);
+            self.allocator.free(self.profile_objects.resources);
             self.* = undefined;
         }
         pub fn park(self: *Self, a: std.mem.Allocator) !void {

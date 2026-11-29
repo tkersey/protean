@@ -35,16 +35,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn compatible(self: *Self, value: state.Task) !void {
             try compatibleApplication(self, value);
-            if (!same(&value.profile.digest, &storage.digest(self.profile.bytes)) or
+            const policy = self.profile_objects.policyFor(self.profile);
+            if (!same(&value.profile.digest, &policy.reference.digest) or
                 !same(&value.runtime_identity, &self.profile.runtime_identity))
                 return error.IncompatibleProfile;
             if (value.resources.items.len != self.profile.resources.len)
                 return error.IncompatibleProfile;
-            for (value.resources.items, self.profile.resources) |reference, bytes| {
-                if (reference.bytes != bytes.len or !same(
-                    &reference.digest,
-                    &storage.digest(bytes),
-                )) return error.IncompatibleProfile;
+            for (value.resources.items, 0..) |reference, i| {
+                const content = self.profile_objects.resourceFor(self.profile, i);
+                if (!std.meta.eql(reference, content.reference)) return error.IncompatibleProfile;
             }
         }
         pub fn controllerBinding(

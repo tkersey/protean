@@ -95,6 +95,36 @@ test "watching a repeated subject starts each of its counts at zero" {
 }
 
 pub const Head = struct { generation: u64, parent: Digest, digest: Digest };
+const ObjectCache = struct {
+    const item_limit = 1024 * 1024;
+    const byte_limit = 64 * item_limit;
+
+    allocator: ?std.mem.Allocator = null,
+    entries: std.AutoHashMapUnmanaged(Digest, []u8) = .empty,
+    occupied: usize = 0,
+
+    fn remember(self: *ObjectCache, a: std.mem.Allocator, id: Digest, bytes: []const u8) void {
+        if (bytes.len > item_limit) return;
+        const charge = bytes.len + 4 * (@sizeOf(Digest) + @sizeOf([]u8) + 1);
+        if (charge > byte_limit - self.occupied) self.clear();
+        const owner = self.allocator orelse a;
+        self.allocator = owner;
+        const saved = owner.dupe(u8, bytes) catch return;
+        self.entries.putNoClobber(owner, id, saved) catch {
+            owner.free(saved);
+            return;
+        };
+        self.occupied += charge;
+    }
+
+    pub fn clear(self: *ObjectCache) void {
+        const a = self.allocator orelse return;
+        var values = self.entries.valueIterator();
+        while (values.next()) |entry| a.free(entry.*);
+        self.entries.deinit(a);
+        self.* = .{};
+    }
+};
 /// Native retention includes every portable kind and source-local snapshots.
 /// Deriving the inclusion keeps new portable kinds in the native audit too.
 pub const RecordKind = blk: {
@@ -161,6 +191,8 @@ pub const Store = struct {
     data_version: u64 = 0,
     sealed_generation: ?u64 = null,
     projecting: bool = false,
+    object_cache: ObjectCache = .{},
+    auditing_objects: bool = false,
     context_cache: @import("adaptive_context.zig").Cache = .{},
     retention_epoch: ?u64 = null,
     retention_image: ?Digest = null,
@@ -279,6 +311,7 @@ pub const Store = struct {
         self.fenced = true;
     }
     fn invalidateTransition(self: *Store) void {
+        self.object_cache.clear();
         self.validation_epoch = std.math.add(u64, self.validation_epoch, 1) catch {
             self.fenced = true;
             return;
@@ -333,6 +366,7 @@ pub const Store = struct {
     }
 
     pub fn deinit(self: *Store) void {
+        self.object_cache.clear();
         self.context_cache.deinit(self.allocator);
     }
 
@@ -522,9 +556,7 @@ pub const Store = struct {
             !std.meta.eql(observed.policy.digest, digest(scope.binding.profile)))
             return error.InvalidConsumer;
         const cut = scope.binding.consumer_cut orelse return;
-        const task_bytes = try scope.store.taskBytes(a, saved.task);
-        defer a.free(task_bytes);
-        var parent = try contracts.decodeOwned(state.Task, a, task_bytes);
+        var parent = try scope.store.decodedTask(a, saved.task);
         defer parent.deinit();
         if (cut.event_watermark > parent.value.event_high) return error.StaleConsumer;
         parent.value.controller = cut.controller;
@@ -969,10 +1001,14 @@ pub const Store = struct {
     }
 
     pub fn putObject(self: *Store, bytes: []const u8) !state.Reference {
-        return self.putContent(.of(bytes));
+        return self.putBytes(.of(bytes), .fresh_digest);
     }
 
     pub fn putContent(self: *Store, content: Content) !state.Reference {
+        return self.putBytes(content, .supplied_digest);
+    }
+
+    fn putBytes(self: *Store, content: Content, comptime proof: Proof) !state.Reference {
         try self.writing();
         errdefer self.rollback();
         if (content.bytes.len != content.reference.bytes) return error.InvalidObject;
@@ -983,8 +1019,8 @@ pub const Store = struct {
                 this.bytes = this.bytes[target.len..];
             }
         }{ .bytes = content.bytes };
-        self.storeObject(content.reference, &source, .compared) catch |err| {
-            if (err == error.CorruptState and
+        self.storeObject(content.reference, &source, proof) catch |err| {
+            if (proof == .supplied_digest and err == error.CorruptState and
                 !std.mem.eql(u8, &digest(content.bytes), &content.reference.digest))
                 return error.InvalidObject;
             return err;
@@ -998,16 +1034,16 @@ pub const Store = struct {
     /// reference fails with InvalidObject. A failed acquisition rolls back the
     /// entire transaction.
     pub fn acquireObject(self: *Store, ref: state.Reference, source: anytype) !void {
-        return self.storeObject(ref, source, .hashed);
+        return self.storeObject(ref, source, .unverified_stream);
     }
 
-    const Duplicate = enum { compared, hashed };
+    const Proof = enum { fresh_digest, supplied_digest, unverified_stream };
 
     fn storeObject(
         self: *Store,
         ref: state.Reference,
         source: anytype,
-        comptime duplicate: Duplicate,
+        comptime proof: Proof,
     ) !void {
         try self.writing();
         errdefer self.rollback();
@@ -1025,7 +1061,7 @@ pub const Store = struct {
             std.log.err("object blob cleanup failed: {s}", .{@errorName(err)});
         };
         if (blob.length() != ref.bytes) return error.CorruptState;
-        const hashed = inserted or duplicate == .hashed;
+        const hashed = proof == .unverified_stream or (proof == .supplied_digest and inserted);
         var hash: Sha256 = .init(.{});
         var buffer: [64 * 1024]u8 = undefined;
         var prior: [64 * 1024]u8 = undefined;
@@ -1113,13 +1149,15 @@ pub const Store = struct {
     /// Private occurrence lookup. Public artifact reads require a separate
     /// task/audience-bound artifact record, never a bare content digest.
     pub fn acquiredObject(self: *Store, a: std.mem.Allocator, id: Digest, limit: ?usize) ![]u8 {
-        const location = try self.objectLocation(
-            id,
-            if (limit) |maximum| @min(
-                maximum,
-                try self.database.blobLimit(),
-            ) else try self.database.blobLimit(),
-        );
+        const cacheable = !self.auditing_objects and !self.fenced;
+        const maximum = @min(limit orelse std.math.maxInt(usize), try self.database.blobLimit());
+        if (cacheable) {
+            if (self.object_cache.entries.get(id)) |saved| {
+                if (saved.len > maximum) return error.Capacity;
+                return a.dupe(u8, saved);
+            }
+        }
+        const location = try self.objectLocation(id, maximum);
         const bytes = try a.alloc(u8, location.bytes);
         errdefer a.free(bytes);
         var blob = try self.database.openBlob("objects", "body", location.row, false);
@@ -1138,6 +1176,7 @@ pub const Store = struct {
         closed = true;
         try blob.close();
         if (!std.mem.eql(u8, &digest(bytes), &id)) return self.corrupt();
+        if (cacheable) self.object_cache.remember(self.allocator, id, bytes);
         return bytes;
     }
     fn objectLocation(self: *Store, id: Digest, limit: ?usize) !struct { row: i64, bytes: usize } {
@@ -1363,6 +1402,18 @@ pub const Store = struct {
         return try query.step() == .row;
     }
     pub fn taskBytes(self: *Store, a: std.mem.Allocator, id: state.TaskId) ![]u8 {
+        return self.readTask([]u8, a, id);
+    }
+
+    pub fn decodedTask(
+        self: *Store,
+        a: std.mem.Allocator,
+        id: state.TaskId,
+    ) !contracts.Decoded(state.Task) {
+        return self.readTask(contracts.Decoded(state.Task), a, id);
+    }
+
+    fn readTask(self: *Store, comptime T: type, a: std.mem.Allocator, id: state.TaskId) !T {
         var query = try self.database.prepare(
             "SELECT body,revision,terminal FROM tasks WHERE id=?",
             &.{.{ .blob = &id }},
@@ -1372,7 +1423,7 @@ pub const Store = struct {
         const bytes = try self.recordObject(a, try query.bytes(0));
         errdefer a.free(bytes);
         var decoded = try contracts.decodeOwned(state.Task, a, bytes);
-        defer decoded.deinit();
+        errdefer decoded.deinit();
         if (!std.mem.eql(
             u8,
             &decoded.value.id,
@@ -1381,7 +1432,12 @@ pub const Store = struct {
             decoded.value.revision != try query.integer(1) or
             @intFromBool(decoded.value.terminal()) != try query.integer(2))
             return error.CorruptState;
-        return bytes;
+        if (T == []u8) {
+            decoded.deinit();
+            return bytes;
+        }
+        a.free(bytes);
+        return decoded;
     }
     pub fn putRecord(
         self: *Store,
@@ -1809,6 +1865,7 @@ test "objects and immutable admission receipts commit together or disappear toge
     defer closeTestDatabase(db);
     try std.testing.expectError(error.AlreadyOpen, sqlite.Database.open(a, ":memory:", true));
     var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
     const receipt_bytes = try contracts.encodeOwned(state.Receipt, a, .{
         .id = @splat(1),
         .client_operation_id = .{ .bytes = "request-1" },
@@ -1860,8 +1917,7 @@ test "objects and immutable admission receipts commit together or disappear toge
             .blob = "changed receipt",
         }, .{ .blob = &digest(receipt_bytes) } }),
     );
-    // Deliberate corruption bypasses SQL update triggers via the low-level
-    // blob API, after explicitly invalidating custody above.
+    store.invalidateIntegrity();
     const receipt_location = try store.objectLocation(digest(receipt_bytes), null);
     var corrupted = try db.openBlob("objects", "body", receipt_location.row, true);
     try corrupted.write(&.{receipt_bytes[0] ^ 1}, 0);
@@ -1902,6 +1958,7 @@ test "actual SQLite storage exhaustion rolls back unpublished objects" {
     const db = try sqlite.Database.open(a, ":memory:", true);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
     // Lower SQLite's actual page limit only for this fault-injection fixture.
     try db.exec("PRAGMA max_page_count=32;");
     const bytes = try a.alloc(u8, 256 * 1024);
@@ -1927,6 +1984,7 @@ test "putContent reports a misnamed reference as InvalidObject and a corrupt row
     const db = try sqlite.Database.open(a, ":memory:", true);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
     const bytes = "content named by its own digest";
     const resident = "resident object of equal length";
     try std.testing.expectEqual(bytes.len, resident.len);
@@ -1976,6 +2034,7 @@ test "integrity epochs survive owner appends but require each committed head to 
     const db = try sqlite.Database.open(a, ":memory:", true);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
     try std.testing.expectError(error.InvalidState, store.publicationEpoch());
     try store.confirmSealed(store.head);
     const epoch = try store.publicationEpoch();
@@ -2022,6 +2081,7 @@ test "projection snapshots exclude writes and release on success rejection and a
     const db = try sqlite.Database.open(a, path, true);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
     try store.begin();
     const ref = try store.putObject("retained");
     _ = try store.commit("fixture");
@@ -2057,6 +2117,7 @@ test "projection invalidation prevents returning a usable result" {
     const db = try sqlite.Database.open(a, ":memory:", true);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
     const binding: @import("registry.zig").ProjectionBinding = .{
         .task = @splat(9),
         .tenant = "tenant",
@@ -2105,6 +2166,7 @@ test "external SQLite commits fence both validation reuse and the next write tra
         const db = try sqlite.Database.open(a, path, true);
         defer closeTestDatabase(db);
         var store = try Store.init(a, db, true, @splat(7));
+        defer store.deinit();
         try store.confirmSealed(store.head);
         const epoch = try store.publicationEpoch();
         // A second raw connection deliberately violates namespace ownership.
@@ -2168,6 +2230,7 @@ test "typed host roots retain exact dependencies including uninterpreted capture
     const db = try sqlite.Database.open(a, ":memory:", true);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
     try store.begin();
     const input = try store.putObject("opaque fixture input");
     const raw = try store.putObject("\xff\x00not an interpretable provider response");
@@ -2235,6 +2298,7 @@ test "occurrence codec retains its digest-only acquired reply" {
     const db = try sqlite.Database.open(a, ":memory:", true);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
     try store.begin();
     const input = try store.putObject("request");
     const reply = try store.putObject("reply");
@@ -2260,6 +2324,7 @@ test "registered projection codecs retain nominal references and roll back incom
     const db = try sqlite.Database.open(a, ":memory:", true);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
     try store.begin();
     const child = try store.putObject("retained context history");
     const nominal: Codec.Ref = .{ .digest = child.digest, .bytes = child.bytes };
@@ -2331,6 +2396,7 @@ test "cold retention audit rejects missing dependencies and corrupt bodies" {
         const db = try sqlite.Database.open(a, ":memory:", true);
         defer closeTestDatabase(db);
         var store = try Store.init(a, db, true, @splat(9));
+        defer store.deinit();
         try store.begin();
         const input = try store.putObject("shared immutable input");
         const task = retentionFixtureTask(input);
@@ -2370,6 +2436,58 @@ test "cold retention audit rejects missing dependencies and corrupt bodies" {
     }
 }
 
+test "a warm retention audit reads the stored body even for a cached task" {
+    const a = std.testing.allocator;
+    var handlers = try @import("registry.zig").Registry.init(a, &.{});
+    defer handlers.deinit();
+    const db = try sqlite.Database.open(a, ":memory:", true);
+    defer closeTestDatabase(db);
+    var store = try Store.init(a, db, true, @splat(9));
+    defer store.deinit();
+    try store.begin();
+    const task = retentionFixtureTask(try store.putObject("shared immutable input"));
+    try store.putTask(task, null);
+    try store.confirmSealed(try store.commit("cache fixture"));
+    const first = try store.taskBytes(a, task.id);
+    defer a.free(first);
+    try db.exec("DROP TRIGGER retained_object_immutable");
+    try db.exec(
+        "UPDATE objects SET body=zeroblob(length(body)) WHERE digest IN (SELECT body FROM tasks)",
+    );
+    const cached = try store.taskBytes(a, task.id);
+    defer a.free(cached);
+    try std.testing.expectEqualSlices(u8, first, cached);
+    try std.testing.expectError(error.CorruptState, store.auditRetention(handlers, @splat(0)));
+    try std.testing.expect(store.fenced);
+    try std.testing.expectEqual(0, store.object_cache.entries.count());
+}
+
+test "fresh and duplicate byte slices each hash once and a rolled back read is evicted" {
+    const a = std.testing.allocator;
+    const db = try sqlite.Database.open(a, ":memory:", true);
+    defer closeTestDatabase(db);
+    var store = try Store.init(a, db, true, @splat(9));
+    defer store.deinit();
+    const body = "counted object bytes";
+    const observation = @import("protean_content").observation;
+    observation.watch(&.{body});
+    defer observation.watch(&.{});
+    try store.begin();
+    const reference = try store.putObject(body);
+    try std.testing.expectEqual(1, observation.observed(0));
+    try std.testing.expectEqual(reference, try store.putObject(body));
+    try std.testing.expectEqual(2, observation.observed(0));
+    for (0..2) |_| {
+        const bytes = try store.object(a, reference, null);
+        defer a.free(bytes);
+        try std.testing.expectEqualStrings(body, bytes);
+    }
+    try std.testing.expectEqual(3, observation.observed(0));
+    try std.testing.expectError(error.Capacity, store.acquiredObject(a, reference.digest, 1));
+    store.rollback();
+    try std.testing.expectError(error.MissingArtifact, store.object(a, reference, null));
+}
+
 fn closeTestDatabase(db: *sqlite.Database) void {
     db.close() catch |err| {
         std.log.err("test database close failed: {s}", .{@errorName(err)});
@@ -2390,6 +2508,7 @@ fn writeLargeObjects(
     const db = try sqlite.Database.open(a, path, true);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
     try std.testing.expect(try db.blobLimit() > fixture_bytes);
     try std.testing.expect(
         try store.scalar("PRAGMA max_page_count") > 256 * 1024 * 1024 / 4096,
@@ -2436,6 +2555,7 @@ fn readLargeObjects(
     const db = try sqlite.Database.open(a, path, false);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, false, @splat(7));
+    defer store.deinit();
     for (sizes, references) |size, reference| {
         const actual = try store.object(a, reference, fixture_bytes);
         defer a.free(actual);
@@ -2466,6 +2586,7 @@ fn readLargeObjects(
     try std.testing.expectError(error.StorageUnavailable, store.begin());
     // Reopening does not make corrupt bytes valid: duplicate admission
     // still checks the entire stored object before trusting it.
+    store.deinit();
     store = try Store.init(a, db, false, @splat(7));
     try store.begin();
     try std.testing.expectError(error.CorruptState, store.putObject(bytes[0..fixture_bytes]));
