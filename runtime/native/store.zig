@@ -2247,14 +2247,14 @@ test "old state formats require a fresh namespace without rewriting old records"
     );
     const namespace: Digest = @splat(7);
     try db.run(
-        "INSERT INTO meta VALUES(1,11,?,0,?,?)",
+        "INSERT INTO meta VALUES(1,22,?,0,?,?)",
         &.{ .{ .blob = &namespace }, .{ .blob = &namespace }, .{ .blob = &namespace } },
     );
     try std.testing.expectError(error.UnsupportedStateFormat, Store.init(a, db, false, namespace));
     var query = try db.prepare("SELECT format FROM meta WHERE singleton=1", &.{});
     defer query.deinit();
     try std.testing.expectEqual(.row, try query.step());
-    try std.testing.expectEqual(@as(i64, 11), try query.integer(0));
+    try std.testing.expectEqual(@as(i64, 22), try query.integer(0));
     var tables = try db.prepare("SELECT count(*) FROM sqlite_schema WHERE type='table'", &.{});
     defer tables.deinit();
     try std.testing.expectEqual(.row, try tables.step());

@@ -108,8 +108,8 @@ or projected reply actually linked to a selected attempt's retained capture.
 These reads do not require an executable continuation or reinterpret a capture.
 Task pages seek directly from their cursor. Attempt pages use a task-local,
 derived SQLite index, installed during successful writable Service initialization
-after retention validation and recovery. Index installation preserves state format
-22, authoritative rows, task revisions, namespace identity and the sealed logical
+after retention validation and recovery. Index installation preserves the state format,
+authoritative rows, task revisions, namespace identity and the sealed logical
 head. Read-only namespace audits do not install it. Its initial construction reads
 retained records; subsequent page queries avoid traversing unrelated tasks' attempts.
 The caller owns and deinitializes each page or value. Missing capture or usage
@@ -136,8 +136,8 @@ input has destination, key and payload fields and its matching result carries
 the typed reply. The checked branch performs one registered notification write;
 other input variants delegate to the ordinary authored function. Installed
 native handlers still own resource binding checks and provider semantics.
-These additions keep persisted format 22: non-transmission evidence uses the
-existing Capture representation, and the session and gate are process-local.
+Non-transmission evidence uses the existing Capture representation, and the
+session and gate are process-local.
 
 `tools/native/emit.zig` runs on the build host and emits the image and ordinary
 contracts together. The shared metadata helper checks their correspondence and
@@ -473,7 +473,7 @@ during archive admission and cold retention audit.
 
 ## Saved state and portability
 
-Application 9.0.0 starts in a new namespace with state format 22, adaptive invocation
+Application 9.0.0 starts in a new namespace with state format 23, adaptive invocation
 v13, context v8, and output v5. Existing tasks keep their original namespace,
 image, and exact executable. They are continued by that executable; this feature
 does not migrate or transplant their continuations. Do not delete old state as
