@@ -423,14 +423,11 @@ fn live(turn: Recorded) Cut {
 
 fn stop(lane: *Lane) void {
     const driver = lane.driver orelse return;
-    lane.driver = null;
-    driver.retire() catch |retired| {
-        driver.close() catch |closed| std.debug.panic(
-            "replay driver retire: {s}, close: {s}",
-            .{ @errorName(retired), @errorName(closed) },
-        );
+    driver.discard() catch |err| {
+        std.debug.panic("replay driver discard: {s}", .{@errorName(err)});
     };
     driver.destroy() catch |err| std.debug.panic("replay driver: {s}", .{@errorName(err)});
+    lane.driver = null;
 }
 
 pub fn twoPhase(

@@ -10536,6 +10536,28 @@ fn outwardImage() ![52]u8 {
     return image;
 }
 
+test "replay teardown discards an active lane without allocating" {
+    var memory: AllocationBudget = .{
+        .parent = std.testing.allocator,
+        .limit = std.math.maxInt(usize),
+    };
+    const a = memory.allocator();
+    const image = try outwardImage();
+    {
+        var replay = try native.testing.root_turns.Replay.init(a, &image);
+        defer replay.deinit();
+        const entry = try replay.lanes.getOrPut(a, .{ .scope = 0, .task = @splat(1) });
+        entry.value_ptr.* = .{ .{}, .{} };
+        const lane = &entry.value_ptr[0];
+        const driver = try evaluator.Driver.start(a, replay.core, .{ .initial_args = &.{ 1, 42 } });
+        lane.driver = driver;
+        try driver.beginAdvance(.none, 256);
+        memory.limit = 0;
+    }
+    try std.testing.expect(!memory.failed);
+    try std.testing.expectEqual(0, memory.live);
+}
+
 fn executorOutward(a: std.mem.Allocator, selected: evaluator.Realization) !ExecutorOutward {
     const image = try outwardImage();
     const launched = try evaluator.launch(std.testing.allocator, &image, selected);
