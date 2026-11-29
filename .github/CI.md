@@ -637,8 +637,10 @@ On macOS arm64, `zig build check-storage-power -Dnative=true` exercises effect
 dispatch and capture, fresh namespace creation, interrupted sealing, and a
 second power cut while SQLite replays a hot rollback journal. It requires
 `uv`, the system C compiler and the native dependencies used by owner tests.
-To include one W1 check, one W4 ask and the W1d daemon kill matrix, supply the
-scale executable built with the candidate Protean sources.
+To include one W1 check, one W4 ask and the W1d daemon kill matrix, supply a
+PAREDROS scale executable built with the candidate Protean sources. The check
+and ask workloads need its `bench` mode, which only the measurement fixture
+provides; the kill matrix needs only its `empty` mode.
 
 ```sh
 zig build check-storage-power -Dnative=true -- --scale /absolute/path/to/paredros-scale
