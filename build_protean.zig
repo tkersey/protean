@@ -119,12 +119,7 @@ pub fn build(b: *std.Build) void {
     }
     var graph: BuildGraph = .{ .b = b };
     graph.configure();
-    if (graph.native_enabled) {
-        graph.host_kosmos = b.dependency("kosmos", .{
-            .target = b.graph.host,
-            .optimize = graph.optimize,
-        });
-    }
+    if (graph.native_enabled) graph.host_kosmos = graph.kosmosDependency(b.graph.host);
     graph.hostModules();
     graph.hostTool();
     graph.admitSource();
@@ -257,14 +252,24 @@ const BuildGraph = struct {
         ) catch @panic("invalid qualification test groups");
         s.optimize = s.b.standardOptimizeOption(.{});
         s.target = s.b.standardTargetOptions(.{});
+        s.native_enabled = s.b.option(
+            bool,
+            "native",
+            "Enable native Kosmos host modules",
+        ) orelse true;
         s.source = s.b.option(
             std.Build.LazyPath,
             "horos-source",
             "Authenticated immutable Horos source copy",
         );
-        if (s.source == null and s.b.pkg_hash.len == 0) {
-            const hash = @import("build.zig.zon").dependencies.horos.hash;
-            const entry = std.Build.package_map.get(hash);
+        if (s.source) |root| {
+            if (root == .cwd_relative and !std.fs.path.isAbsolute(root.cwd_relative)) {
+                const cwd = std.process.currentPathAlloc(s.b.graph.io, s.b.allocator) catch |err|
+                    std.debug.panic("Horos source directory: {t}", .{err});
+                s.source = .{ .cwd_relative = s.b.pathResolve(&.{ cwd, root.cwd_relative }) };
+            }
+        } else if (!s.native_enabled and s.b.pkg_hash.len == 0) {
+            const entry = std.Build.package_map.get(s.horosPackage());
             if (entry == null or !entry.?.available) {
                 s.source = s.b.path(".protean-native/inputs/horos");
                 s.bootstrap_horos = true;
@@ -281,11 +286,6 @@ const BuildGraph = struct {
             if (!linuxX86(s.target) or !musl)
                 @panic("native-direct requires the x86_64-linux-musl product target");
         }
-        s.native_enabled = s.b.option(
-            bool,
-            "native",
-            "Enable native Kosmos host modules",
-        ) orelse true;
         s.sqlite_source = s.b.option(
             std.Build.LazyPath,
             "sqlite-source",
@@ -293,16 +293,23 @@ const BuildGraph = struct {
         ) orelse s.b.path(".protean-native/inputs/sqlite");
     }
 
+    fn kosmosDependency(s: *BuildGraph, target: std.Build.ResolvedTarget) *std.Build.Dependency {
+        return s.b.dependency("kosmos", .{
+            .target = target,
+            .optimize = s.optimize,
+            .@"horos-source" = s.source,
+        });
+    }
+
     fn horosModules(s: *BuildGraph, target: std.Build.ResolvedTarget) struct {
         compiler: *std.Build.Module,
         data: *std.Build.Module,
     } {
-        const options = .{ .target = target, .optimize = s.optimize };
         if (s.native_enabled or s.source == null) {
             const dep = if (s.native_enabled)
-                s.b.dependency("kosmos", options)
+                s.kosmosDependency(target)
             else
-                s.b.dependency("horos", options);
+                s.b.dependency("horos", .{ .target = target, .optimize = s.optimize });
             return .{ .compiler = dep.module("horos"), .data = dep.module("horos_data") };
         }
         const root = s.source.?;
@@ -374,11 +381,16 @@ const BuildGraph = struct {
         s.host_tool.root_module.linkLibrary(build_hash);
     }
 
+    fn horosPackage(s: *BuildGraph) []const u8 {
+        const owner = if (s.native_enabled) s.host_kosmos.builder else s.b;
+        for (owner.available_deps) |dep| {
+            if (std.mem.eql(u8, dep[0], "horos")) return dep[1];
+        }
+        @panic("missing Horos dependency");
+    }
+
     fn horosRoot(s: *BuildGraph) std.Build.LazyPath {
-        return s.source orelse s.b.dependency("horos", .{
-            .target = s.b.graph.host,
-            .optimize = s.optimize,
-        }).path("");
+        return s.horos.root_source_file.?.dirname().dirname();
     }
 
     fn admitSource(s: *BuildGraph) void {
@@ -401,8 +413,13 @@ const BuildGraph = struct {
         }
         s.source_guard.addArg("verify-horos");
         s.source_guard.addFileArg2(s.b.path("conformance/protean/dependencies.lock.json"), .{});
-        s.source_guard.addDirectoryArg2(s.horosRoot(), .{ .make_absolute = true });
+        const hash = s.horosPackage();
+        const root = s.source orelse s.b.graph.cwdRelativePath(
+            std.Build.package_map.get(hash).?.build_root,
+        );
+        s.source_guard.addDirectoryArg2(root, .{ .make_absolute = true });
         s.source_guard.addArg(if (s.source != null) "source" else "package");
+        s.source_guard.addArg(hash);
         s.source_guard.has_side_effects = true;
         s.source_guard.expectExitCode(0);
         // Module consumers do not select this package's artifact steps. Carry the
@@ -802,7 +819,7 @@ const BuildGraph = struct {
         const dep = if (!s.default_musl and s.target.query.isNative())
             s.host_kosmos
         else
-            s.b.dependency("kosmos", .{ .target = s.native_target, .optimize = s.optimize });
+            s.kosmosDependency(s.native_target);
         s.native_kosmos = dep.module("kosmos");
         s.native_data = dep.module("horos_data");
         s.native_horos = dep.module("horos");
@@ -1701,8 +1718,7 @@ const BuildGraph = struct {
         qualify.addDirectoryArg2(s.b.graph.path(.local_cache, ""), .{ .make_absolute = true });
         qualify.addDirectoryArg2(s.b.graph.path(.global_cache, ""), .{ .make_absolute = true });
         if (s.b.graph.system_package_mode) {
-            const hash = @import("build.zig.zon").dependencies.horos.hash;
-            const package = std.Build.package_map.get(hash);
+            const package = std.Build.package_map.get(s.horosPackage());
             const store: std.Build.LazyPath = if (package != null and package.?.available)
                 .{ .cwd_relative = std.fs.path.dirname(package.?.build_root) orelse "." }
             else

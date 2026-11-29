@@ -751,11 +751,13 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, operation, "setup")) return setup(c, args.items);
     if (std.mem.eql(u8, operation, "manifest")) return manifest(c, args.items);
     if (std.mem.eql(u8, operation, "verify-horos")) {
-        if (args.items.len != 3) return error.ExpectedVerificationArguments;
+        if (args.items.len != 4) return error.ExpectedVerificationArguments;
         const lock = try lockAt(c, args.items[0]);
+        const boundary = try field(lock, "boundary");
+        try equal(args.items[3], try text(try field(boundary, "package"), "zigHash"));
         const package = std.mem.eql(u8, args.items[2], "package");
         if (!package) try equal(args.items[2], "source");
-        return verifySource(c, args.items[1], try field(lock, "boundary"), package);
+        return verifySource(c, args.items[1], boundary, package);
     }
     if (std.mem.eql(u8, operation, "verify-native")) {
         if (args.items.len != 4) return error.ExpectedVerificationArguments;

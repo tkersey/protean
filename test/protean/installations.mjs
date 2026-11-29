@@ -142,6 +142,13 @@ async function verify() {
       run(zig, buildArgs, consumer, {failure: true, diagnostic: 'IdentityMismatch'});
     } finally { writeFileSync(path, original); }
   }
+  const originalLock = readFileSync(sourceLock);
+  try {
+    const changed = structuredClone(lock);
+    changed.boundary.package.zigHash = lock.boundary.package.zigHash.replace(/.$/, c => c === 'A' ? 'E' : 'A');
+    writeFileSync(sourceLock, JSON.stringify(changed));
+    run(zig, buildArgs, consumer, {failure: true, diagnostic: 'IdentityMismatch'});
+  } finally { writeFileSync(sourceLock, originalLock); }
   const executable = join(prefixDir, 'executables/protean');
   const manifest = JSON.parse(run(executable, ['describe-build']));
   assert.equal(manifest.application_id, 'adaptive-agent');
