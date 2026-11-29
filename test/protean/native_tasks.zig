@@ -8434,7 +8434,12 @@ const ReceiptLookupHarness = struct {
                 expected_error,
                 h.service.acquire(h.frame, work.selected.?, work.acquired.?),
             ),
-            .settlement => try std.testing.expectError(expected_error, h.service.pump(h.frame)),
+            .settlement => if (fault == .write) {
+                try std.testing.expectError(expected_error, h.service.pump(h.frame));
+            } else {
+                try std.testing.expectEqual(.progressed, try h.service.pump(h.frame));
+                try std.testing.expectError(expected_error, h.namespace.barrier());
+            },
         }
         try std.testing.expect(h.service.work == null);
     }
