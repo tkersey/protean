@@ -1250,10 +1250,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // The retained capture/reply owns the program observation. A
             // second journal projection has no independent publication fact.
             try persist(self, a, parent, initial.revision, "workspace.build", .preserve);
-            if (program) |saved| try self.checked_workspace_programs.put(
+            if (program) |saved| try db.rememberValidation(
                 self.allocator,
+                &self.checked_workspace_programs,
                 saved.digest,
-                db.validation_epoch,
             );
             return .progressed;
         }

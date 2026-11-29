@@ -10968,17 +10968,21 @@ fn placementExportCopiedCustody(comptime scenario: anytype, borrow: anytype) !vo
         context.setup.a.*,
     );
     defer archive_arena.deinit();
-    _ = context.services.sender.*.exportCheckpoint(
+    const sender = context.services.sender;
+    try std.testing.expectError(error.Busy, sender.exportCheckpoint(
         archive_arena.allocator(),
         context.sites.subject.*.task,
         borrow.attacked_archive.*,
-    ) catch |err| {
-        std.debug.print("untrusted archive export {d}: {s}\n", .{
-            borrow.borrow.*.attack.*,
-            @errorName(err),
-        });
-        return err;
-    };
+    ));
+    _ = try native.testing.archive.write(
+        archive_arena.allocator(),
+        sender.io,
+        &sender.namespace.store,
+        context.sites.subject.*.task,
+        sender.assets.manifest,
+        borrow.attacked_archive.*,
+        sender.namespace.directory,
+    );
 }
 
 fn placementImportCopiedCustody(comptime scenario: anytype, borrow: anytype) !bool {

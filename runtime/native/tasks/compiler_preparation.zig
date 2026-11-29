@@ -577,11 +577,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .workspace_program => {
                         var saved = try contracts.decodeOwned(workspace.Program, a, bytes);
                         defer saved.deinit();
-                        if (comptime @TypeOf(source) == *storage.Store) {
-                            if (self.checked_workspace_programs.get(
-                                saved.value.artifact.digest,
-                            ) == store(self).validation_epoch) continue;
-                        }
                         try validateProgramCompiler(self, a, saved.value, source);
                     },
                     .workspace_candidate => {
@@ -593,13 +588,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         var saved = try contracts.decodeOwned(workspace.Runtime, a, bytes);
                         defer saved.deinit();
                         if (comptime @TypeOf(source) == *storage.Store) {
-                            if (self.checked_workspace_runtimes.get(
-                                try runtimeCompilerFact(
-                                    a,
-                                    saved.value.artifact,
-                                    saved.value.validation,
-                                ),
-                            ) == store(self).validation_epoch) continue;
+                            const fact = try runtimeCompilerFact(
+                                a,
+                                saved.value.artifact,
+                                saved.value.validation,
+                            );
+                            const stamp = self.checked_workspace_runtimes.get(fact);
+                            if (store(self).acceptsValidation(stamp)) {
+                                try retainCompilerFact(self, fact);
+                                continue;
+                            }
                         }
                         const code = try source.object(a, saved.value.artifact, null);
                         const host = try build_job.inspectionHost(a);

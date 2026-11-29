@@ -551,10 +551,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 program,
                 null,
             );
-            try self.checked_workspace_programs.put(
+            try store(self).rememberValidation(
                 self.allocator,
+                &self.checked_workspace_programs,
                 program.digest,
-                store(self).validation_epoch,
             );
             return program;
         }

@@ -67,10 +67,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             manifest: kosmos.Manifest,
             fact: CompilerFact,
         ) !void {
-            try self.checked_workspace_runtimes.put(
+            try store(self).rememberValidation(
                 self.allocator,
+                &self.checked_workspace_runtimes,
                 fact,
-                store(self).validation_epoch,
             );
             try retainExecutionRuntime(self, admitted, manifest);
         }
@@ -82,7 +82,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (code.len != reference.bytes) return error.InvalidRuntime;
             const host = self.recordingHost();
             if (self.runtime_cache) |cached| {
-                if (cached.epoch == store(self).validation_epoch and
+                if (store(self).acceptsValidation(cached.epoch) and
                     std.meta.eql(cached.identity, reference.digest))
                     return host.copyRuntime(cached.artifact);
             }
@@ -98,13 +98,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const host = self.recordingHost();
             const identity = try host.artifactIdentity(admitted);
             if (self.runtime_cache) |cached| {
-                if (cached.epoch == store(self).validation_epoch and
+                if (store(self).acceptsValidation(cached.epoch) and
                     std.meta.eql(cached.identity, identity)) return;
             }
             const retained = try host.copyRuntime(admitted);
             if (self.runtime_cache) |cached| releaseRuntime(host, cached.artifact);
             self.runtime_cache = .{
-                .epoch = store(self).validation_epoch,
+                .epoch = store(self).validationStamp(),
                 .artifact = retained,
                 .identity = identity,
                 .guest = manifest.guest,
@@ -135,7 +135,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .storage = hooks.storage,
             };
             if (self.runtime_cache) |cached| {
-                if (cached.compiled and cached.epoch == store(self).validation_epoch and
+                if (cached.compiled and store(self).acceptsValidation(cached.epoch) and
                     cached.guest != null and std.meta.eql(cached.guest.?, guest) and
                     std.meta.eql(cached.hooks, instrumentation))
                     return self.recordingHost().encodeRuntime(
@@ -292,7 +292,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const guest = try runtimeGuest(self, a, row, requested);
             try workspace.validateRuntimeBinding(a, row, guest);
             const cached = if (self.runtime_cache) |entry| found: {
-                if (entry.epoch == store(self).validation_epoch and
+                if (store(self).acceptsValidation(entry.epoch) and
                     std.meta.eql(entry.identity, row.artifact.digest)) break :found entry.artifact;
                 break :found null;
             } else null;
@@ -316,7 +316,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (manifest.lineage != null) {
                 try validateDerivedRuntime(self, a, row);
             } else if (row.validation != null) return error.InvalidRuntime;
-            if (self.checked_workspace_runtimes.get(fact) != store(self).validation_epoch)
+            if (!store(self).acceptsValidation(self.checked_workspace_runtimes.get(fact)))
                 try validateRuntimeCompiler(
                     self,
                     self.allocator,
@@ -329,6 +329,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 );
             if (!metadata) {
                 try retainValidatedRuntime(self, admitted, manifest, fact);
+                self.runtime_cache.?.epoch = store(self).validationStamp();
                 self.runtime_cache.?.selection = .{
                     .task = task,
                     .reference = try workspace.runtimeSelection(a, row),
@@ -575,6 +576,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 manifest,
                 try runtimeCompilerFact(a, reference, null),
             );
+            self.runtime_cache.?.epoch = store(self).validationStamp();
             self.runtime_cache.?.compiled = true;
         }
         fn existingBoundRuntime(
@@ -795,12 +797,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             if (self.checked_workspace_programs.get(
                 saved.artifact.digest,
-            )) |epoch| if (epoch == store(self).validation_epoch) return;
+            )) |epoch| if (store(self).acceptsValidation(epoch)) return;
             try validateProgramCompiler(self, a, saved, store(self));
-            try self.checked_workspace_programs.put(
+            try store(self).rememberValidation(
                 self.allocator,
+                &self.checked_workspace_programs,
                 saved.artifact.digest,
-                store(self).validation_epoch,
             );
         }
         pub fn validateProgramCompiler(
@@ -831,6 +833,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .output = artifact.image,
                 .context = context,
             };
+            if (comptime @TypeOf(objects) == *storage.Store) {
+                const stamp = self.checked_workspace_programs.get(saved.artifact.digest);
+                if (objects == store(self) and store(self).acceptsValidation(stamp))
+                    return retainCompilerFact(self, fact);
+            }
             if (try compilerFact(self, fact)) return;
             const source = try objects.object(a, artifact.source, null);
             defer a.free(source);
@@ -1072,10 +1079,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 saved,
                 .build,
             );
-            try self.checked_workspace_programs.put(
+            try store(self).rememberValidation(
                 self.allocator,
+                &self.checked_workspace_programs,
                 saved.digest,
-                store(self).validation_epoch,
             );
             return admitted;
         }

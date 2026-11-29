@@ -64,7 +64,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             const ref = reference orelse return;
             if (self.runtime_cache) |cached| if (cached.selection) |binding| {
-                if (cached.epoch == store(self).validation_epoch and
+                if (store(self).acceptsValidation(cached.epoch) and
                     std.meta.eql(binding.task, task_id) and std.meta.eql(binding.reference, ref))
                     return requireSemanticPolicy(
                         self,
@@ -230,7 +230,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const code = try store(self).object(a, reference, null);
             defer a.free(code);
             if (self.runtime_cache) |cached| {
-                if (cached.epoch == store(self).validation_epoch and
+                if (store(self).acceptsValidation(cached.epoch) and
                     std.meta.eql(cached.identity, reference.digest))
                     return self.recordingHost().runtimeManifest(cached.artifact, a);
             }

@@ -188,6 +188,7 @@ pub const Store = struct {
     /// validation facts, while a loss of custody invalidates all of them.
     integrity_epoch: u64 = 1,
     validation_epoch: u64 = 1,
+    transition_epoch: u64 = 2,
     data_version: u64 = 0,
     sealed_generation: ?u64 = null,
     projecting: bool = false,
@@ -297,6 +298,7 @@ pub const Store = struct {
     /// Invalidating custody never grants validation authority for the new epoch.
     pub fn invalidateIntegrity(self: *Store) void {
         self.invalidateTransition();
+        self.validation_epoch = self.nextValidationEpoch();
         self.context_cache.deinit(self.allocator);
         self.retention_epoch = null;
         self.retention_image = null;
@@ -312,10 +314,34 @@ pub const Store = struct {
     }
     fn invalidateTransition(self: *Store) void {
         self.object_cache.clear();
-        self.validation_epoch = std.math.add(u64, self.validation_epoch, 1) catch {
+        self.transition_epoch = self.nextValidationEpoch();
+    }
+
+    fn nextValidationEpoch(self: *Store) u64 {
+        return std.math.add(u64, @max(self.transition_epoch, self.validation_epoch), 1) catch {
             self.fenced = true;
-            return;
+            return 0;
         };
+    }
+
+    pub fn validationStamp(self: *const Store) u64 {
+        if ((self.transaction and !self.read_only) or self.batch != null)
+            return self.transition_epoch;
+        return self.validation_epoch;
+    }
+
+    pub fn acceptsValidation(self: *const Store, stamp: ?u64) bool {
+        return !self.fenced and (stamp == self.validation_epoch or stamp == self.transition_epoch);
+    }
+
+    pub fn rememberValidation(
+        self: *Store,
+        a: std.mem.Allocator,
+        map: anytype,
+        key: anytype,
+    ) !void {
+        if (map.get(key) == self.validation_epoch) return;
+        try map.put(a, key, self.validationStamp());
     }
     fn corrupt(self: *Store) error{CorruptState} {
         self.fence();
@@ -2038,6 +2064,9 @@ test "integrity epochs survive owner appends but require each committed head to 
     try std.testing.expectError(error.InvalidState, store.publicationEpoch());
     try store.confirmSealed(store.head);
     const epoch = try store.publicationEpoch();
+    var facts: std.AutoHashMapUnmanaged(u8, u64) = .empty;
+    defer facts.deinit(a);
+    try store.rememberValidation(a, &facts, 1);
     for (0..3) |_| {
         try store.begin();
         try std.testing.expectError(error.InvalidState, store.publicationEpoch());
@@ -2053,9 +2082,15 @@ test "integrity epochs survive owner appends but require each committed head to 
     }
     try store.begin();
     _ = try store.putObject("unpublished descendant");
+    try store.rememberValidation(a, &facts, 1);
+    try store.rememberValidation(a, &facts, 2);
+    try std.testing.expect(store.acceptsValidation(facts.get(2)));
     store.rollback();
+    try std.testing.expect(store.acceptsValidation(facts.get(1)));
+    try std.testing.expect(!store.acceptsValidation(facts.get(2)));
     try std.testing.expectEqual(epoch, try store.publicationEpoch());
     store.invalidateIntegrity();
+    try std.testing.expect(!store.acceptsValidation(facts.get(1)));
     try std.testing.expectEqual(epoch + 1, store.integrity_epoch);
     try std.testing.expectError(error.InvalidState, store.publicationEpoch());
     store.fence();
@@ -2833,7 +2868,6 @@ fn testBatchHead(labels: []const []const u8) !Head {
     const db = try sqlite.Database.open(a, ":memory:", true);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, true, @splat(7));
-    defer store.deinit();
     defer store.deinit();
     try store.confirmSealed(store.head);
     for (labels) |label| {

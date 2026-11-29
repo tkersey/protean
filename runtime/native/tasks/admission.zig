@@ -214,7 +214,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             controller_id: state.Digest,
             image_ref: state.Reference,
             seed: discovery.SeedController,
-        ) !void {
+        ) !state.Digest {
             var seed_arena = std.heap.ArenaAllocator.init(self.allocator);
             defer seed_arena.deinit();
             const seed_allocator = seed_arena.allocator();
@@ -262,11 +262,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .predecessor = null,
                 },
             );
-            try self.checked_workspace_programs.put(
-                self.allocator,
-                artifact.digest,
-                store(self).validation_epoch,
-            );
+            try self.checked_workspace_programs.ensureUnusedCapacity(self.allocator, 1);
+            return artifact.digest;
         }
         fn persistSubmittedTask(
             self: *Self,
@@ -295,9 +292,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             // Establish the referenced task before its foreign-keyed events.
             try store(self).putTask(value, null);
-            if (self.application.controller) |seed| {
-                try seedSubmittedController(self, a, task_id, controller_id.?, value.image, seed);
-            }
+            const program = if (self.application.controller) |seed|
+                try seedSubmittedController(self, a, task_id, controller_id.?, value.image, seed)
+            else
+                null;
             try createCustody(self, a, task_id, null);
             try store(self).putEvent(.{
                 .task = task_id,
@@ -309,6 +307,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const admitted =
                 try receipt(self, a, .submit, id, request, value, .accepted, null, null);
             try self.namespace.commit("task.submit");
+            if (program) |key|
+                self.checked_workspace_programs.putAssumeCapacity(
+                    key,
+                    store(self).validationStamp(),
+                );
             runnableAppendAssumeCapacity(self, task_id);
             claim(self, task_id);
             return admitted;

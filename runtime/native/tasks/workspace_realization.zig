@@ -165,7 +165,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !same(manifest.policy, "kosmos.source-lower/3"))
                 return error.IncompatibleRuntime;
             const fact = try Programs.runtimeCompilerFact(a, ref, null);
-            if (self.checked_workspace_runtimes.get(fact) != store(self).validation_epoch)
+            if (!store(self).acceptsValidation(self.checked_workspace_runtimes.get(fact)))
                 try Programs.validateRuntimeCompiler(
                     self,
                     self.allocator,
