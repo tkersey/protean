@@ -2,6 +2,7 @@ const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
+const storage = @import("../store.zig");
 const evaluator = @import("protean_evaluator");
 const kosmos = @import("kosmos");
 const workspace = @import("../workspace_state.zig");

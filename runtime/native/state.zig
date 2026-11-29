@@ -4,12 +4,12 @@ const contracts = @import("protean_contracts");
 const std = @import("std");
 const json = @import("json.zig");
 const occurrence = @import("occurrence.zig");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 pub const Digest = occurrence.Digest;
 pub const TaskId = occurrence.TaskId;
 pub const Name = contracts.Text(128);
 pub const Reason = contracts.Text(256);
-pub const Reference = struct { digest: Digest, bytes: u64 };
+pub const Reference = @import("protean_content").Reference;
 /// Declared host references are the shared source for archive closure and
 /// Store retention. Opaque payloads need their registered application codec;
 /// byte arrays and JSON never acquire reference meaning from their shape.

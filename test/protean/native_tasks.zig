@@ -21,7 +21,7 @@ const Launch = struct {
     fn roots(
         self: *Launch,
         a: std.mem.Allocator,
-        image: []const u8,
+        image: @FieldType(native.discovery.Application, "image"),
         profile: *native.tasks.Profile,
     ) !void {
         if (self.launched == null)
@@ -32,7 +32,7 @@ const Launch = struct {
     fn select(
         self: *Launch,
         a: std.mem.Allocator,
-        image: []const u8,
+        image: @FieldType(native.discovery.Application, "image"),
         profile: *native.tasks.Profile,
         selection: ?evaluator.Realization,
     ) !void {
@@ -4311,7 +4311,7 @@ fn relaunchYielder(
 ) !u64 {
     try fixture.service.close(fixture.a);
     fixture.service_live = false;
-    try fixture.launch.select(fixture.a, fixture.assets.image, &fixture.profile, selected);
+    try fixture.launch.select(fixture.a, fixture.application.image, &fixture.profile, selected);
     fixture.service = try native.tasks.Service(FairTypes).init(
         fixture.failing.allocator(),
         fixture.io,
@@ -5275,7 +5275,7 @@ const FairSchedulingFixture = struct {
         self.namespace = try native.Namespace.open(self.a, self.io, self.path);
         self.namespace_live = true;
         self.failing = std.testing.FailingAllocator.init(self.a, .{});
-        try self.launch.roots(self.a, self.assets.image, &self.profile);
+        try self.launch.roots(self.a, self.application.image, &self.profile);
         self.service = try native.tasks.Service(FairTypes).init(
             self.failing.allocator(),
             self.io,
@@ -8769,7 +8769,7 @@ const ControllerMicroprogressFixture = struct {
     fn initOwner(self: *ControllerMicroprogressFixture) !void {
         self.namespace = try native.Namespace.open(self.a, self.io, self.path);
         self.namespace_live = true;
-        try self.launch.roots(self.a, self.assets.image, &self.profile);
+        try self.launch.roots(self.a, self.application.image, &self.profile);
         self.service = try native.tasks.Service(FairTypes).init(
             self.a,
             self.io,
@@ -9612,7 +9612,7 @@ fn expectDrivingFormsAgree(service: anytype, witness: *evaluator.Witness) !usize
     const root_turns = native.testing.root_turns;
     const observer = witness.observer() orelse return error.UnobservedRootTurns;
     const recorder: *root_turns.Recorder = @ptrCast(@alignCast(observer.context));
-    var replay = try root_turns.Replay.init(std.testing.allocator, service.assets.image);
+    var replay = try root_turns.Replay.init(std.testing.allocator, service.application.image);
     defer replay.deinit();
     try expectRecordedFormsAgree(recorder, &replay, &service.namespace.store);
     return recorder.turns.items.len;
@@ -9718,7 +9718,7 @@ fn generatedQuanta(seed: u64) !GeneratedQuanta {
     _ = try RealizationTranscript.collect(arena.allocator(), &fixture.service, witness);
     const observer = witness.observer().?;
     const recorder: *root_turns.Recorder = @ptrCast(@alignCast(observer.context));
-    var replay = try root_turns.Replay.init(std.testing.allocator, fixture.assets.image);
+    var replay = try root_turns.Replay.init(std.testing.allocator, fixture.application.image);
     defer replay.deinit();
     for (recorder.turns.items) |turn| {
         if (turn.derived.admitted) continue;
@@ -10060,6 +10060,7 @@ fn terminalTranscript(
         .metadata = .null,
         .manifest = .null,
         .manifest_id = "unit",
+        .image = .of(image),
         .image_identity = admitted.identity(),
     };
     defer application.deinit();
@@ -10101,7 +10102,7 @@ fn terminalOwner(
         .bytes = "realization-terminal",
         .authority = .{ .grants = &.{}, .principal = "test", .tenant = "test" },
     };
-    try launch.roots(std.testing.allocator, assets.image, &profile);
+    try launch.roots(std.testing.allocator, application.image, &profile);
     var service = try native.tasks.Service(RealizationTerminalTypes).init(
         std.testing.allocator,
         std.testing.io,
@@ -10472,7 +10473,7 @@ test "executor origin follows the image and the runtime" {
     var other = image;
     other[other.len - 1] +%= 1;
     for ([_]evaluator.Realization{ .core, .direct, .lockstep }) |selected| {
-        const launched = try evaluator.launch(std.testing.allocator, &image, selected);
+        const launched = try evaluator.launch(std.testing.allocator, .of(&image), selected);
         defer launched.close() catch |err| {
             std.debug.panic("origin roots close failed: {s}", .{@errorName(err)});
         };
@@ -10544,7 +10545,7 @@ test "replay teardown discards an active lane without allocating" {
     const a = memory.allocator();
     const image = try outwardImage();
     {
-        var replay = try native.testing.root_turns.Replay.init(a, &image);
+        var replay = try native.testing.root_turns.Replay.init(a, .of(&image));
         defer replay.deinit();
         const entry = try replay.lanes.getOrPut(a, .{ .scope = 0, .task = @splat(1) });
         entry.value_ptr.* = .{ .{}, .{} };
@@ -10560,7 +10561,7 @@ test "replay teardown discards an active lane without allocating" {
 
 fn executorOutward(a: std.mem.Allocator, selected: evaluator.Realization) !ExecutorOutward {
     const image = try outwardImage();
-    const launched = try evaluator.launch(std.testing.allocator, &image, selected);
+    const launched = try evaluator.launch(std.testing.allocator, .of(&image), selected);
     defer launched.close() catch |err| {
         std.debug.panic("outward roots close failed: {s}", .{@errorName(err)});
     };
@@ -10580,7 +10581,7 @@ fn executorOutward(a: std.mem.Allocator, selected: evaluator.Realization) !Execu
     const restored = try roots.restore(
         std.testing.allocator,
         @splat(1),
-        &image,
+        .of(&image),
         runtime,
         capsule,
         .{ .context = &result, .claim = acceptOutwardCapsule },
@@ -11049,7 +11050,7 @@ fn legacyReopenTranscript(
     const observer = fixture.launch.witness().observer();
     try fixture.service.close(fixture.frame);
     fixture.service_live = false;
-    try fixture.launch.select(fixture.a, fixture.assets.image, &fixture.profile, home);
+    try fixture.launch.select(fixture.a, fixture.application.image, &fixture.profile, home);
     fixture.service = try native.tasks.Service(FairTypes).init(
         fixture.a,
         fixture.io,
@@ -11112,7 +11113,7 @@ fn moveOwner(
     fixture.destination_profile = fixture.profile;
     try fixture.destination_launch.select(
         fixture.a,
-        fixture.assets.image,
+        fixture.application.image,
         &fixture.destination_profile,
         destination,
     );
@@ -11233,7 +11234,7 @@ fn importArchiveUnderFaults(
     var profile = fixture.profile;
     var launch: Launch = .{ .selection = selection };
     defer launch.close();
-    try launch.roots(fixture.a, fixture.assets.image, &profile);
+    try launch.roots(fixture.a, fixture.application.image, &profile);
     ImportValidationProbe.witness = launch.witness();
     var service = try native.tasks.Service(FairTypes).init(
         failing.allocator(),
@@ -11333,3 +11334,261 @@ const TransientAllocation = struct {
         self.parent.rawFree(memory, alignment, ra);
     }
 };
+
+const ImageIdentityOwner = struct {
+    image: []u8,
+    identity: [32]u8,
+    manifest: []u8,
+    application: native.discovery.Application,
+    handlers: native.Registry,
+    grants: [3]native.registry.Grant,
+    profile: native.tasks.Profile,
+
+    fn init(
+        self: *ImageIdentityOwner,
+        a: std.mem.Allocator,
+        frame: std.mem.Allocator,
+        comptime Program: type,
+    ) !void {
+        try self.compile(a, frame, Program);
+        try self.admit(a, frame);
+    }
+
+    fn compile(
+        self: *ImageIdentityOwner,
+        a: std.mem.Allocator,
+        frame: std.mem.Allocator,
+        comptime Program: type,
+    ) !void {
+        var compiled = try protean.compile(a, protean.system(.{
+            .InitialArgs = u32,
+            .Result = u32,
+            .Failure = void,
+            .application = Program,
+        }));
+        defer compiled.deinit();
+        const length = try horos.data.program_image.encodedLength(compiled.program);
+        self.image = try frame.alloc(u8, length);
+        _ = try compiled.encode(a, self.image);
+        var admitted = try horos.data.program_image.Admitted.decode(a, self.image);
+        defer admitted.deinit();
+        self.identity = admitted.identity();
+        self.manifest = try ownerManifest(frame, self.image, self.identity, "image-identity");
+    }
+
+    fn admit(self: *ImageIdentityOwner, a: std.mem.Allocator, frame: std.mem.Allocator) !void {
+        self.application = .{
+            .arena = .init(a),
+            .metadata = .null,
+            .manifest = .null,
+            .manifest_id = "unit",
+            .image = .of(self.image),
+            .image_identity = self.identity,
+        };
+        errdefer self.application.deinit();
+        const parsed = try native.json.parse(
+            self.application.arena.allocator(),
+            self.manifest,
+            .{},
+        );
+        self.application.manifest = parsed.value;
+        var leaf = native.leaf(u32, u32, .{
+            .identity = "fair.leaf.v1",
+            .resource_role = "local",
+        }, increment);
+        leaf.background = true;
+        self.handlers = try native.Registry.init(a, &.{
+            leaf,
+            native.question(u32, u32, .{
+                .identity = "fair.question.v1",
+                .resource_role = "user",
+                .answer_schema_id = "fair.answer.v1",
+            }, presentImageIdentityQuestion),
+            native.inbox.declaration(u32),
+        });
+        errdefer self.handlers.deinit();
+        self.profile = .{
+            .id = "offline",
+            .runtime_identity = @splat(42),
+            .bytes = "image-identity",
+            .resources = &.{"image-identity-resource"},
+            .authority = .{ .grants = &self.grants, .principal = "test", .tenant = "test" },
+        };
+        const resource = try self.profile.resourceIdentity(frame, self.identity);
+        for (&self.grants, self.handlers.entries) |*grant, entry| grant.* = .{
+            .identity = entry.declaration.identity,
+            .resource_role = entry.declaration.resource_role,
+            .resource_identity = resource,
+        };
+    }
+
+    fn deinit(self: *ImageIdentityOwner) void {
+        self.handlers.deinit();
+        self.application.deinit();
+    }
+
+    fn open(
+        self: *ImageIdentityOwner,
+        a: std.mem.Allocator,
+        io: std.Io,
+        namespace: *native.Namespace,
+    ) !native.tasks.Service(FairTypes) {
+        return .init(a, io, namespace, .{
+            .image = self.image,
+            .application = "image-identity",
+            .manifest = self.manifest,
+        }, &self.application, self.handlers, self.profile);
+    }
+};
+
+const ImageIdentitySuccessor = struct {
+    pub fn emit(c: protean.Context) !horos.source.Module {
+        const b = c.builder;
+        const number = try b.scalar(u32);
+        const entry = try b.declare(&.{number}, number, &.{}, &.{});
+        try b.define(entry, try b.pure(try b.reference(b.parameter(entry, 0))));
+        return b.module(entry, try b.scalar(void));
+    }
+};
+
+fn presentImageIdentityQuestion(ctx: native.Context, value: u32) !native.json.Value {
+    return native.json.number(ctx.allocator, value);
+}
+
+fn imageIdentityState(frame: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![]u8 {
+    var buffer: [4096]u8 = undefined;
+    const length = try dir.realPath(io, &buffer);
+    return std.fmt.allocPrint(frame, "{s}/state", .{buffer[0..length]});
+}
+
+test "a loaded image is hashed once, verified once when stored, and residency checks reuse it" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const frame = arena.allocator();
+    var owner: ImageIdentityOwner = undefined;
+    try owner.compile(a, frame, FairApplication);
+    const observation = native.testing.digest_observation;
+    observation.watch(&.{owner.image});
+    defer observation.watch(&.{});
+    try owner.admit(a, frame);
+    defer owner.deinit();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var namespace =
+        try native.Namespace.open(a, io, try imageIdentityState(frame, io, temporary.dir));
+    defer expectCleanup(namespace.close());
+    var service = try owner.open(a, io, &namespace);
+    defer expectCleanup(service.close(frame));
+    const loaded = observation.observed(0);
+    const admitted = try service.submit(frame, "image-identity-yielder", 0);
+    const stored = observation.observed(0);
+    for (0..4) |_| try std.testing.expect(try service.pump(frame) == .progressed);
+    _ = try service.message(frame, "image-identity-message", admitted.receipt.task, 7);
+    _ = try service.submit(frame, "image-identity-resident", 0);
+    try std.testing.expectEqual(stored, observation.observed(0));
+    try std.testing.expectEqual(1, loaded);
+    try std.testing.expectEqual(2, stored);
+    var task = try service.task(frame, admitted.receipt.task);
+    defer task.deinit();
+    var expected: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(owner.image, &expected, .{});
+    try std.testing.expectEqual(expected, task.value.image.digest);
+    try std.testing.expectEqual(owner.image.len, task.value.image.bytes);
+}
+
+test "a residency check rejects a task admitted under a different image" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const frame = arena.allocator();
+    var original: ImageIdentityOwner = undefined;
+    try original.init(a, frame, FairApplication);
+    defer original.deinit();
+    var successor: ImageIdentityOwner = undefined;
+    try successor.compile(a, frame, ImageIdentitySuccessor);
+    try std.testing.expect(!std.mem.eql(u8, original.image, successor.image));
+    const observation = native.testing.digest_observation;
+    observation.watch(&.{successor.image});
+    defer observation.watch(&.{});
+    try successor.admit(a, frame);
+    defer successor.deinit();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var namespace =
+        try native.Namespace.open(a, io, try imageIdentityState(frame, io, temporary.dir));
+    defer expectCleanup(namespace.close());
+    const task_id = admitted: {
+        var service = try original.open(a, io, &namespace);
+        defer expectCleanup(service.close(frame));
+        break :admitted (try service.submit(frame, "image-identity-waiting", 3)).receipt.task;
+    };
+    {
+        var service = try successor.open(a, io, &namespace);
+        defer expectCleanup(service.close(frame));
+        try std.testing.expectEqual(1, observation.observed(0));
+        const generation = namespace.store.head.generation;
+        try std.testing.expectError(
+            error.IncompatibleProfile,
+            service.message(frame, "image-identity-foreign", task_id, 7),
+        );
+        try std.testing.expectEqual(generation, namespace.store.head.generation);
+        try std.testing.expectEqual(1, observation.observed(0));
+    }
+    var service = try original.open(a, io, &namespace);
+    defer expectCleanup(service.close(frame));
+    _ = try service.message(frame, "image-identity-accepted", task_id, 7);
+}
+
+test "a service refuses image bytes other than the ones its application admitted" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const frame = arena.allocator();
+    var owner: ImageIdentityOwner = undefined;
+    try owner.init(a, frame, FairApplication);
+    defer owner.deinit();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var namespace =
+        try native.Namespace.open(a, io, try imageIdentityState(frame, io, temporary.dir));
+    defer expectCleanup(namespace.close());
+    const copied = try frame.dupe(u8, owner.image);
+    const altered = try frame.dupe(u8, owner.image);
+    altered[altered.len - 1] ^= 1;
+    for ([_][]const u8{ copied, altered, owner.image[0 .. owner.image.len - 1] }) |image| {
+        const generation = namespace.store.head.generation;
+        try std.testing.expectError(error.InvalidAssets, native.tasks.Service(FairTypes).init(
+            a,
+            io,
+            &namespace,
+            .{ .image = image, .application = "image-identity", .manifest = owner.manifest },
+            &owner.application,
+            owner.handlers,
+            owner.profile,
+        ));
+        try std.testing.expectEqual(generation, namespace.store.head.generation);
+    }
+    var service = try owner.open(a, io, &namespace);
+    defer expectCleanup(service.close(frame));
+    _ = try service.submit(frame, "image-identity-admitted", 3);
+}
+
+test "image identity admission releases every acquisition when allocation fails" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var owner: ImageIdentityOwner = undefined;
+    try owner.compile(a, arena.allocator(), FairApplication);
+    try std.testing.checkAllAllocationFailures(a, admitImageIdentity, .{&owner});
+}
+
+fn admitImageIdentity(a: std.mem.Allocator, owner: *ImageIdentityOwner) !void {
+    var frame = std.heap.ArenaAllocator.init(a);
+    defer frame.deinit();
+    try owner.admit(a, frame.allocator());
+    owner.deinit();
+}

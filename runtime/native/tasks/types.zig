@@ -9,7 +9,7 @@ const kosmos = @import("kosmos");
 const registry = @import("../registry.zig");
 const json = @import("../json.zig");
 const workspace = @import("../workspace_state.zig");
-const Sha256 = @import("../hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 const wc = contracts.workspace;
 
 /// Terminal execution and settled cleanup are distinct Kosmos observations.

@@ -6,7 +6,7 @@ const values = @import("values.zig");
 const protocol = @import("protocol.zig");
 const registry = @import("registry.zig");
 const contracts = @import("protean_contracts");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 const Content = @import("store.zig").Content;
 
 pub const Assets = struct { image: []const u8, application: []const u8, manifest: []const u8 };
@@ -498,6 +498,11 @@ pub const Application = struct {
     pub fn deinit(self: *Application) void {
         self.arena.deinit();
         self.* = undefined;
+    }
+
+    pub fn borrows(self: *const Application, assets: Assets) bool {
+        return self.image.bytes.ptr == assets.image.ptr and
+            self.image.bytes.len == assets.image.len;
     }
 
     pub fn describeBuild(

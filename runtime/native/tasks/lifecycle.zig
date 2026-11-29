@@ -44,7 +44,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             profile: Profile,
         ) !Self {
             try profile.validate();
-            const roots = profile.roots orelse try evaluator.Roots.openDefault(a, assets.image);
+            if (!application.borrows(assets)) return error.InvalidAssets;
+            const image = application.image;
+            const roots = if (profile.roots) |supplied| roots: {
+                if (supplied.origin(.{
+                    .digest = image.reference.digest,
+                    .bytes = image.reference.bytes,
+                }, null) != .program) return error.InvalidAssets;
+                break :roots supplied;
+            } else try evaluator.Roots.openDefault(a, image);
             var self: Self = .{
                 .allocator = a,
                 .io = io,
@@ -243,8 +251,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 );
                 defer @import("types.zig").releaseRuntime(self.recordingHost(), runtime);
                 const image =
-                    try store(self).object(a, try rootImage(self, a, value), null);
-                defer a.free(image);
+                    try store(self).objectContent(a, try rootImage(self, a, value), null);
+                defer a.free(image.bytes);
                 break :restored try self.roots.restore(
                     self.allocator,
                     value.id,

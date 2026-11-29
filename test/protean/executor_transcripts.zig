@@ -409,7 +409,7 @@ const Lane = struct {
         foreign: []const u8,
     ) !void {
         self.selection = selected;
-        self.launched = try evaluator.launch(a, &yielding_image, selected);
+        self.launched = try evaluator.launch(a, .of(&yielding_image), selected);
         errdefer self.launched.close() catch |err| {
             std.debug.panic("walk roots close failed: {s}", .{@errorName(err)});
         };
@@ -798,7 +798,7 @@ const Run = struct {
             .selected => roots.startSelected(
                 a,
                 @splat(1),
-                &yielding_image,
+                .of(&yielding_image),
                 instance,
                 self.lane.foreign,
             ),
@@ -824,7 +824,7 @@ const Run = struct {
         return self.lane.launched.roots.restore(
             self.heap.allocator(),
             @splat(2),
-            &yielding_image,
+            .of(&yielding_image),
             self.env.artifact(self.lane, capsule.runtime),
             capsule.bytes,
             .{ .context = self, .claim = acceptCapsule },
@@ -877,7 +877,7 @@ const Run = struct {
         return self.lane.launched.roots.startSelected(
             self.heap.allocator(),
             @splat(3),
-            &yielding_image,
+            .of(&yielding_image),
             instance,
             self.env.artifact(self.lane, self.runtime),
         );
@@ -1266,7 +1266,7 @@ fn lanePlan(realization: evaluator.Realization) Plan {
 }
 
 fn laneRealization() !evaluator.Realization {
-    const launched = try evaluator.launch(std.testing.allocator, &yielding_image, null);
+    const launched = try evaluator.launch(std.testing.allocator, .of(&yielding_image), null);
     defer launched.close() catch |err| std.debug.panic("lane roots close: {s}", .{@errorName(err)});
     return launched.witness.realization();
 }

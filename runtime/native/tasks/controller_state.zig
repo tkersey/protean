@@ -217,8 +217,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (try programRoot(self, a, value))
                 return self.roots.start(self.allocator, value.id, instance);
             const reference = try rootImage(self, a, value);
-            const image = try store(self).object(a, reference, null);
-            defer a.free(image);
+            const image = try store(self).objectContent(a, reference, null);
+            defer a.free(image.bytes);
             const runtime =
                 try controllerRuntime(self, a, value.id, reference, value.controller_runtime);
             defer task_types.releaseRuntime(self.recordingHost(), runtime);
@@ -233,8 +233,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (try programRoot(self, a, value))
                 return self.roots.reference(self.allocator, instance);
             const reference = try rootImage(self, a, value);
-            const image = try store(self).object(a, reference, null);
-            defer a.free(image);
+            const image = try store(self).objectContent(a, reference, null);
+            defer a.free(image.bytes);
             const host = self.recordingHost();
             const runtime =
                 try controllerRuntime(self, a, value.id, reference, value.controller_runtime);

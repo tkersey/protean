@@ -4,7 +4,7 @@ const std = @import("std");
 const json = @import("json.zig");
 const protocol = @import("protocol.zig");
 const state = @import("state.zig");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 
 const Property = struct { []const u8, json.Value };
 fn literal(a: std.mem.Allocator, bytes: []const u8) !json.Value {

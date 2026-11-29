@@ -280,9 +280,12 @@ pub const Replay = struct {
     restored: u64 = 0,
     quanta: Quanta = .{},
 
-    pub fn init(a: std.mem.Allocator, image: []const u8) !Replay {
-        const owned = try a.dupe(u8, image);
-        errdefer a.free(owned);
+    pub fn init(a: std.mem.Allocator, image: storage.Content) !Replay {
+        const owned: storage.Content = .{
+            .bytes = try a.dupe(u8, image.bytes),
+            .reference = image.reference,
+        };
+        errdefer a.free(owned.bytes);
         const host = try kosmos.Host.create(a, evaluator.host_capacities);
         errdefer destroyHost(host);
         const core = try evaluator.Program.open(a, host.package(), owned, .core);
@@ -290,7 +293,7 @@ pub const Replay = struct {
         return .{
             .allocator = a,
             .host = host,
-            .image = owned,
+            .image = owned.bytes,
             .core = core,
             .direct = try evaluator.Program.open(a, host.package(), owned, .direct),
         };

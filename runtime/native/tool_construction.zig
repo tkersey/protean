@@ -6,7 +6,7 @@ const kosmos = @import("kosmos");
 const contracts = @import("protean_contracts");
 const json = @import("json.zig");
 const values = @import("values.zig");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 
 const wire = contracts.tool_construction;
 pub const Name = wire.Name;

@@ -6,7 +6,7 @@ const registry = @import("registry.zig");
 const json = @import("json.zig");
 const responses = @import("responses.zig");
 const storage = @import("store.zig");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 
 /// Process-local semantic facts, owned and retired by Store. Only the pure
 /// validator below inserts entries; portable records never encode this cache.

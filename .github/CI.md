@@ -21,10 +21,10 @@ groups as local qualification, against a private checkout of the commit.
 
 | Lane | Groups | Checks |
 | --- | --- | --- |
-| `authoring` | `authoring-https` | Source inventory, `check-protean` and `check-native-https`: authoring, model/value contracts, construction, compile-time rejection, helper integrity, adaptive asset emission, formatting, the bundled-Clang header and failure witness, wire checks and the independent HTTPS endpoint. |
+| `authoring` | `authoring-https` | Source inventory, `check-protean`, `check-native-hash` and `check-native-https`: authoring, model/value contracts, construction, compile-time rejection, helper integrity, adaptive asset emission, formatting, the single SHA-256 entry point, the bundled-Clang header and failure witness, runtime SHA-256 dispatch for the baseline x86-64 CPU against the software oracle, wire checks and the independent HTTPS endpoint. |
 | `native` | `native-smoke`, `native-placement`, `realization-placement` | Build the adaptive product with LLVM; verify its manifest and protocol/state rejection through the isolated native deployment; execute the same binary through authenticated transfer, reopen, refusal and duplicate-acceptance checks, once on its default realization and once launched with `--kosmos-realization direct`. |
 | `laws` | `laws` | `check-native-laws`: the root-execution laws, the core share of the executor transcript law and `check-realization-blind`, described below. |
-| `direct` | `direct-smoke` | Build the product with direct Zig x86-64 code generation and Zig’s bundled Clang for SQLite and the POSIX shim, run the split SHA-256 vectors against the direct fallback, and run the same deployment smoke. |
+| `direct` | `direct-smoke` | Build the product with direct Zig x86-64 code generation and Zig’s bundled Clang for SQLite and the POSIX shim, check direct SHA-256 dispatch against the software oracle, and run the same deployment smoke. |
 | `realization-direct` | `realization-direct` | Build and run the native owner task suite, the adaptive owner suite and the kill/reopen recovery fixture with `-Dtest-realization=direct`. Tests that pin the core keep running on it. |
 | `realization-lockstep` | `realization-lockstep` | The same suites with `-Dtest-realization=lockstep`, so every unpinned root turn is a core-versus-direct differential. |
 | `downstream` | `downstream` | Independently acquire, authenticate, package, build, install and execute the public `addNativeSystem` consumer; reject altered Horos and Kosmos inputs. |
@@ -62,7 +62,7 @@ whole run applies only to the hosted workflow. The lanes are recorded under
 
 | Lane | Groups | Checks |
 | --- | --- | --- |
-| `native` | `tigerstyle`, `tigerstyle-integration`, `native-build-and-tests`, `native-smoke`, `native-placement`, `realization-placement` | TigerStyle and its launcher fixtures; one build of the LLVM product, authoring, the bundled-Clang witness, the HTTPS endpoint and the realization laws; the product smoke; placement on the default realization and launched with `--kosmos-realization direct`. |
+| `native` | `tigerstyle`, `tigerstyle-integration`, `native-build-and-tests`, `native-smoke`, `native-placement`, `realization-placement` | TigerStyle and its launcher fixtures; one build of the LLVM product, authoring, the bundled-Clang witness, baseline-CPU SHA-256, the HTTPS endpoint and the realization laws; the product smoke; placement on the default realization and launched with `--kosmos-realization direct`. |
 | `downstream` | `downstream-identity` | The downstream consumer built from fresh sources and its identity comparison with the product. |
 | `realization-direct` | `realization-direct` | The native task owner suite, the adaptive owner suite and the kill/reopen recovery fixture with `-Dtest-realization=direct`, as in the hosted lane. |
 | `realization-lockstep` | `realization-lockstep` | The same suites with `-Dtest-realization=lockstep`, as in the hosted lane. |

@@ -4,6 +4,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const kosmos = @import("kosmos");
 const data = @import("horos_data");
+const Content = @import("protean_content").Content;
+const Sha256 = @import("protean_content").Sha256;
 const selections = @import("evaluator_options");
 
 pub const Realization = if (watching) kosmos.Diagnostics.Realization else kosmos.Realization;
@@ -25,9 +27,67 @@ else
     product_selection;
 
 pub fn referenceOf(bytes: []const u8) kosmos.Capsule.Reference {
-    var digest: kosmos.Digest = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-    return .{ .digest = digest, .bytes = bytes.len };
+    return capsuleReference(.of(bytes));
+}
+
+pub fn recordDigest(comptime T: type, value: T) [32]u8 {
+    var digest: Sha256 = .init(.{});
+    Record(T).hash(&digest, value);
+    return digest.finalResult();
+}
+
+fn Record(comptime T: type) type {
+    return struct {
+        fn hash(digest: *Sha256, value: T) void {
+            switch (@typeInfo(T)) {
+                .void => {},
+                .bool => digest.update(&.{@intFromBool(value)}),
+                .int => |info| {
+                    if (info.signedness != .unsigned or info.bits > 64)
+                        @compileError("not a natural record field: " ++ @typeName(T));
+                    natural(digest, value);
+                },
+                .@"enum" => |info| Record(info.tag_type).hash(digest, @backingInt(value)),
+                .pointer => |info| {
+                    if (info.size != .slice or info.child != u8)
+                        @compileError("not a byte record field: " ++ @typeName(T));
+                    natural(digest, value.len);
+                    digest.update(value);
+                },
+                .array => |info| {
+                    if (info.child != u8)
+                        @compileError("not a byte record field: " ++ @typeName(T));
+                    digest.update(&value);
+                },
+                .@"struct" => |info| inline for (info.field_names, info.field_types) |field, Field|
+                    Record(Field).hash(digest, @field(value, field)),
+                .@"union" => {
+                    const tag = std.meta.activeTag(value);
+                    Record(@TypeOf(tag)).hash(digest, tag);
+                    switch (value) {
+                        inline else => |field| Record(@TypeOf(field)).hash(digest, field),
+                    }
+                },
+                else => @compileError("not a digested record: " ++ @typeName(T)),
+            }
+        }
+    };
+}
+
+fn natural(digest: *Sha256, value: u64) void {
+    var encoded: [10]u8 = undefined;
+    const length = data.wire.naturalLength(value);
+    var remaining = value;
+    for (encoded[0..length], 1..) |*byte, position| {
+        const continued: u8 = if (position < length) 0x80 else 0;
+        byte.* = @as(u8, @as(u7, @truncate(remaining))) | continued;
+        remaining >>= 7;
+    }
+    digest.update(encoded[0..length]);
+}
+
+fn capsuleReference(content: Content) kosmos.Capsule.Reference {
+    return .{ .digest = content.reference.digest, .bytes = content.reference.bytes };
 }
 
 fn prepareOn(
@@ -126,7 +186,7 @@ pub const Program = opaque {
     pub fn open(
         a: std.mem.Allocator,
         host: *kosmos.PackageHost,
-        image: []const u8,
+        image: Content,
         selected: Realization,
     ) !*Program {
         return openSelected(a, host, image, null, selected);
@@ -135,7 +195,7 @@ pub const Program = opaque {
     pub fn openSelected(
         a: std.mem.Allocator,
         package: *kosmos.PackageHost,
-        image: []const u8,
+        image: Content,
         runtime: ?kosmos.RuntimeArtifact,
         selected: Realization,
     ) !*Program {
@@ -144,9 +204,9 @@ pub const Program = opaque {
         const owner = try a.create(ProgramStorage);
         errdefer a.destroy(owner);
         const prepared = if (runtime) |artifact|
-            try host.prepareWithRuntime(a, image, artifact)
+            try host.prepareWithRuntime(a, image.bytes, artifact)
         else
-            try prepareOn(host, a, image, selected);
+            try prepareOn(host, a, image.bytes, selected);
         errdefer release(host, prepared);
         const artifact = try host.retainRuntime(prepared);
         errdefer releaseRuntime(host, artifact);
@@ -154,7 +214,7 @@ pub const Program = opaque {
             .parent = a,
             .host = host,
             .prepared = prepared,
-            .image = referenceOf(image),
+            .image = capsuleReference(image),
             .realization = selected,
             .artifact = artifact,
             .runtime = try host.artifactIdentity(artifact),
@@ -285,7 +345,7 @@ pub const Driver = opaque {
     pub fn open(
         a: std.mem.Allocator,
         host: *kosmos.PackageHost,
-        image: []const u8,
+        image: Content,
         instance: data.invocation.Instance,
     ) !*Driver {
         return openSelected(a, host, image, instance, null);
@@ -293,7 +353,7 @@ pub const Driver = opaque {
     pub fn openSelected(
         a: std.mem.Allocator,
         host: *kosmos.PackageHost,
-        image: []const u8,
+        image: Content,
         instance: data.invocation.Instance,
         runtime: ?kosmos.RuntimeArtifact,
     ) !*Driver {
@@ -309,7 +369,7 @@ pub const Driver = opaque {
     pub fn openCapsule(
         a: std.mem.Allocator,
         host: *kosmos.PackageHost,
-        image: []const u8,
+        image: Content,
         runtime: ?kosmos.RuntimeArtifact,
         bytes: []const u8,
         verifier: kosmos.Capsule.Verifier,
@@ -683,7 +743,7 @@ pub const Launched = struct {
 
 pub fn launch(
     a: std.mem.Allocator,
-    image: []const u8,
+    image: Content,
     selection: ?Realization,
 ) !Launched {
     const roots = try Roots.open(a, image, selection orelse default_selection);
@@ -714,7 +774,7 @@ pub const Roots = opaque {
         return @ptrCast(@alignCast(self));
     }
 
-    fn open(a: std.mem.Allocator, image: []const u8, selected: Realization) !*Roots {
+    fn open(a: std.mem.Allocator, image: Content, selected: Realization) !*Roots {
         const owner = try a.create(RootsStorage);
         errdefer a.destroy(owner);
         const issued = try kosmos.Host.create(a, host_capacities);
@@ -728,7 +788,7 @@ pub const Roots = opaque {
         };
         return @ptrCast(owner);
     }
-    pub fn openDefault(a: std.mem.Allocator, image: []const u8) !*Roots {
+    pub fn openDefault(a: std.mem.Allocator, image: Content) !*Roots {
         return open(a, image, default_selection);
     }
     pub fn close(self: *Roots) !void {
@@ -786,7 +846,7 @@ pub const Roots = opaque {
         self: *Roots,
         a: std.mem.Allocator,
         subject: [16]u8,
-        image: []const u8,
+        image: Content,
         instance: data.invocation.Instance,
         runtime: kosmos.RuntimeArtifact,
     ) !*Root {
@@ -794,7 +854,7 @@ pub const Roots = opaque {
         errdefer a.destroy(owner);
         const program = self.storage().program;
         const identity = try self.storage().host.artifactIdentity(runtime);
-        const derived = originOf(program, referenceOf(image), identity);
+        const derived = originOf(program, capsuleReference(image), identity);
         const driver = switch (derived) {
             .program => try Driver.start(a, program, instance),
             .selected => try Driver.openSelected(a, self.host(), image, instance, runtime),
@@ -805,14 +865,14 @@ pub const Roots = opaque {
         self: *Roots,
         a: std.mem.Allocator,
         subject: [16]u8,
-        image: []const u8,
+        image: Content,
         runtime: ?kosmos.RuntimeArtifact,
         bytes: []const u8,
         verifier: kosmos.Capsule.Verifier,
         pending: Pending,
     ) !*Root {
         const derived = self.origin(
-            referenceOf(image),
+            capsuleReference(image),
             if (runtime) |selected| try self.storage().host.artifactIdentity(selected) else null,
         );
         const owner = try a.create(RootStorage);
@@ -1191,21 +1251,43 @@ fn destroyHost(host: *kosmos.Host) void {
     };
 }
 
+test "a drive's segment digests allocate nothing from the driver" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const host = try testHost(a);
+    defer destroyHost(host);
+    const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
+    const driver = try Driver.open(a, host.package(), .of(&image), instance);
+    defer driver.destroy() catch |err| {
+        std.debug.panic("test driver destruction failed: {s}", .{@errorName(err)});
+    };
+    defer driver.close() catch |err| {
+        std.debug.panic("test driver close failed: {s}", .{@errorName(err)});
+    };
+    var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const parent = driver.storage().parent;
+    driver.storage().parent = exhausted.allocator();
+    defer driver.storage().parent = parent;
+    for ([_]data.invocation.Control{ .none, .resume_yield }) |control| {
+        const published = try driver.drive(a, control, 256);
+        defer a.free(published.outcome);
+        const segment = published.segment orelse return error.MissingSegment;
+        const expected = recordDigest(data.invocation.Control, control);
+        try std.testing.expectEqual(expected, segment.control);
+    }
+    try std.testing.expect(!exhausted.has_induced_failure);
+}
+
 test "driver retains publication across failed drive and transfers without allocation" {
     const a = std.testing.allocator;
     // Historical yielding bytes identity, also exercised by Kosmos's public
     // large-state restoration tests. The original image is not recompiled.
-    var image: [52]u8 = undefined;
-    _ = try std.fmt.hexToBytes(
-        &image,
-        "41424c5f4250493303000000200000000000000001000001020a00000001000001000100" ++
-            "00020000070100000000000000000000",
-    );
+    const image = try yieldingImage();
     const host = try testHost(a);
     defer destroyHost(host);
     var failing = std.testing.FailingAllocator.init(a, .{});
     const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
-    const driver = try Driver.open(failing.allocator(), host.package(), &image, instance);
+    const driver = try Driver.open(failing.allocator(), host.package(), .of(&image), instance);
     defer driver.destroy() catch |err| {
         std.debug.panic("retired test driver destruction failed: {s}", .{@errorName(err)});
     };
@@ -1284,7 +1366,7 @@ fn expectRestoredPublication(
     image: []const u8,
     checkpoint: []const u8,
 ) !void {
-    const restored = try Driver.open(a, host.package(), image, .{ .state = checkpoint });
+    const restored = try Driver.open(a, host.package(), .of(image), .{ .state = checkpoint });
     defer restored.destroy() catch |err| {
         std.debug.panic("closed test driver destruction failed: {s}", .{@errorName(err)});
     };
@@ -1342,7 +1424,7 @@ test "builtin program residents start on the selected realization" {
     const host = try testHost(a);
     defer destroyHost(host);
     for ([_]Realization{ .core, .direct, .lockstep }) |selected| {
-        const program = try Program.open(a, host.package(), &image, selected);
+        const program = try Program.open(a, host.package(), .of(&image), selected);
         defer program.close() catch |err| {
             std.debug.panic("realization test program close failed: {s}", .{@errorName(err)});
         };
@@ -1356,7 +1438,7 @@ test "a full runtime table refuses with RegistryFull and admits again after a re
     const image = try yieldingImage();
     const host = try testHost(a);
     defer destroyHost(host);
-    const program = try Program.open(a, host.package(), &image, .core);
+    const program = try Program.open(a, host.package(), .of(&image), .core);
     defer program.close() catch |err| {
         std.debug.panic("capacity test program close failed: {s}", .{@errorName(err)});
     };
@@ -1373,20 +1455,20 @@ test "runtime-selected programs and drivers stay on the semantic core" {
     const image = try yieldingImage();
     const host = try testHost(a);
     defer destroyHost(host);
-    const packaged = try Program.open(a, host.package(), &image, .direct);
+    const packaged = try Program.open(a, host.package(), .of(&image), .direct);
     defer packaged.close() catch |err| {
         std.debug.panic("builtin test program close failed: {s}", .{@errorName(err)});
     };
     const runtime = try packaged.retainRuntime();
     defer releaseRuntime(host, runtime);
-    const selected = try Program.openSelected(a, host.package(), &image, runtime, .core);
+    const selected = try Program.openSelected(a, host.package(), .of(&image), runtime, .core);
     defer selected.close() catch |err| {
         std.debug.panic("selected test program close failed: {s}", .{@errorName(err)});
     };
     try std.testing.expectEqual(.core, selected.realization());
     try expectStartedRealization(a, selected, .core);
     const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
-    const driver = try Driver.openSelected(a, host.package(), &image, instance, runtime);
+    const driver = try Driver.openSelected(a, host.package(), .of(&image), instance, runtime);
     defer driver.destroy() catch |err| {
         std.debug.panic("selected test driver destruction failed: {s}", .{@errorName(err)});
     };
@@ -1429,13 +1511,13 @@ const HandoffLog = struct {
 test "roots launch the test selection unless the launcher chooses one" {
     const a = std.testing.allocator;
     const image = try yieldingImage();
-    const launched = try launch(a, &image, null);
+    const launched = try launch(a, .of(&image), null);
     defer launched.close() catch |err| {
         std.debug.panic("default roots close failed: {s}", .{@errorName(err)});
     };
     try std.testing.expectEqual(test_selection, launched.witness.realization());
     for ([_]Realization{ .core, .direct, .lockstep }) |selected| {
-        const chosen = try launch(a, &image, selected);
+        const chosen = try launch(a, .of(&image), selected);
         defer chosen.close() catch |err| {
             std.debug.panic("chosen roots close failed: {s}", .{@errorName(err)});
         };
@@ -1448,7 +1530,7 @@ test "a root hands each request to the form its origin drives on every realizati
     const image = try yieldingImage();
     var cuts: [6][2][32]u8 = undefined;
     for ([_]Realization{ .core, .direct, .lockstep }, 0..) |selected, form| {
-        const launched = try launch(a, &image, selected);
+        const launched = try launch(a, .of(&image), selected);
         defer launched.close() catch |err| {
             std.debug.panic("form roots close failed: {s}", .{@errorName(err)});
         };
@@ -1464,7 +1546,7 @@ test "a root hands each request to the form its origin drives on every realizati
                 .selected => try launched.roots.startSelected(
                     a,
                     @splat(7),
-                    &image,
+                    .of(&image),
                     instance,
                     runtime,
                 ),
@@ -1479,8 +1561,9 @@ test "a root hands each request to the form its origin drives on every realizati
             a.free(admitted.outcome);
             const turned = try root.complete(a, .{ .control = .none, .quantum = 256 });
             defer a.free(turned.outcome);
-            cuts[form * 2 + kind] =
-                .{ digestBytes(turned.checkpoint), digestBytes(turned.outcome) };
+            const cut = &cuts[form * 2 + kind];
+            std.crypto.hash.sha2.Sha256.hash(turned.checkpoint, &cut[0], .{});
+            std.crypto.hash.sha2.Sha256.hash(turned.outcome, &cut[1], .{});
             try std.testing.expectEqual(1, log.started);
             try std.testing.expectEqualSlices(u64, &.{ 0, 256 }, log.quanta[0..2]);
             const pumped: usize = @intFromBool(origin == .selected);
@@ -1504,7 +1587,7 @@ test "a root's origin follows its image and runtime wherever it is started resto
     const a = std.testing.allocator;
     const image = try yieldingImage();
     for ([_]Realization{ .core, .direct, .lockstep }) |selected| {
-        const launched = try launch(a, &image, selected);
+        const launched = try launch(a, .of(&image), selected);
         defer launched.close() catch |err| {
             std.debug.panic("origin roots close failed: {s}", .{@errorName(err)});
         };
@@ -1520,7 +1603,7 @@ test "a root's origin follows its image and runtime wherever it is started resto
         const foreign_origin = launched.roots.origin(reference, try host.artifactIdentity(foreign));
         try std.testing.expectEqual(.selected, foreign_origin);
         const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
-        const root = try launched.roots.startSelected(a, @splat(7), &image, instance, foreign);
+        const root = try launched.roots.startSelected(a, @splat(7), .of(&image), instance, foreign);
         try std.testing.expectEqual(.selected, root.storage().origin);
         try std.testing.expectError(error.UnfinishedSession, launched.roots.close());
         var relay: Recorded = .{};
@@ -1535,7 +1618,13 @@ test "a root's origin follows its image and runtime wherever it is started resto
         try root.retire();
         try std.testing.expectError(error.UnfinishedSession, launched.roots.close());
         try root.destroy();
-        const started = try launched.roots.startSelected(a, @splat(8), &image, instance, packaged);
+        const started = try launched.roots.startSelected(
+            a,
+            @splat(8),
+            .of(&image),
+            instance,
+            packaged,
+        );
         try std.testing.expectEqual(.program, started.storage().origin);
         try std.testing.expectEqual(selected, try started.storage().driver.realization());
         try started.retire();
@@ -1559,9 +1648,3 @@ const Recorded = struct {
         return .committed;
     }
 };
-
-fn digestBytes(bytes: []const u8) [32]u8 {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-    return digest;
-}

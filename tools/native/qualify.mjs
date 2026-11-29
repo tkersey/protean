@@ -140,10 +140,10 @@ function inventory(work, prefix) {
   add('setup', [zig, 'run', 'tools/native/dependencies.zig', '--cache-dir', localCache, '--', 'setup',
     'conformance/protean/dependencies.lock.json', 'conformance/protean/native-dependencies.lock.json',
     inputs, zig, ...(systemPackages ? ['--offline'] : [])]);
-  add('authoring-https', build('check-protean', 'check-native-https'), ['setup']);
+  add('authoring-https', build('check-protean', 'check-native-hash', 'check-native-https'), ['setup']);
   add('product', build('protean'), ['setup']);
   add('laws', build('check-native-laws'), ['setup']);
-  if (mac) add('native-build-and-tests', build('protean', 'check-protean', 'check-native-https', 'check-native-laws'),
+  if (mac) add('native-build-and-tests', build('protean', 'check-protean', 'check-native-hash', 'check-native-https', 'check-native-laws'),
     ['setup']);
   if (linux) {
     add('direct-product', buildIn(directPrefix, 'protean', 'check-native-direct-hash', ...direct), ['setup']);

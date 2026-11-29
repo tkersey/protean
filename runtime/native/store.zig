@@ -5,24 +5,12 @@ const contracts = @import("protean_contracts");
 const sqlite = @import("sqlite.zig");
 const state = @import("state.zig");
 const occurrence = @import("occurrence.zig");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 const Digest = state.Digest;
 pub const format: u32 = @import("native_options").state_format;
 
-pub fn digest(bytes: []const u8) Digest {
-    var result: Digest = undefined;
-    Sha256.hash(bytes, &result, .{});
-    return result;
-}
-
-pub const Content = struct {
-    bytes: []const u8,
-    reference: state.Reference,
-
-    pub fn of(bytes: []const u8) Content {
-        return .{ .bytes = bytes, .reference = .{ .digest = digest(bytes), .bytes = bytes.len } };
-    }
-};
+pub const digest = @import("protean_content").digest;
+pub const Content = @import("protean_content").Content;
 
 test "object digests retain SHA-256 across padding and large input boundaries" {
     try std.testing.expectEqualStrings(
@@ -55,7 +43,7 @@ test "digest observation counts every entry-point digest of each subject by cont
 }
 
 fn expectObservedDigests(io: std.Io, concurrent_expected: usize) !void {
-    const observation = @import("hash_abi.zig").observation;
+    const observation = @import("protean_content").observation;
     const subject = try std.testing.allocator.dupe(u8, "observed subject bytes");
     observation.watch(&.{ subject, "other observed subject" });
     defer observation.watch(&.{});
@@ -96,7 +84,7 @@ fn expectObservedDigests(io: std.Io, concurrent_expected: usize) !void {
 }
 
 test "watching a repeated subject starts each of its counts at zero" {
-    const observation = @import("hash_abi.zig").observation;
+    const observation = @import("protean_content").observation;
     observation.watch(&.{ "repeated subject", "repeated subject" });
     defer observation.watch(&.{});
     try std.testing.expectEqual(0, observation.observed(0));
@@ -2578,5 +2566,71 @@ fn checkProjectionFailures(
                 );
             }
         }
+    }
+}
+
+test "record digests match the Horos record encoding hashed by std, including declared tag values" {
+    const data = @import("horos_data");
+    const evaluator = @import("protean_evaluator");
+    const Driver = evaluator.Driver;
+    const Oracle = struct {
+        fn expect(comptime T: type, value: T) !void {
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            var writer: data.wire.Writer = .{ .hasher = &hash };
+            try data.record.writeAlloc(T, std.testing.allocator, value, &writer);
+            try std.testing.expectEqual(hash.finalResult(), evaluator.recordDigest(T, value));
+        }
+    };
+    const Control = data.invocation.Control;
+    const repeated: [1031]u8 = @splat(0x5a);
+    for ([_][]const u8{ "", "reply bytes", repeated[0..200], &repeated }) |bytes| {
+        try Oracle.expect(Control, .{ .reply = bytes });
+        try Oracle.expect(Control, .{ .cancel = .{ .text = bytes } });
+        try Oracle.expect(Control, .{ .cancel = .{ .bytes = bytes } });
+    }
+    try Oracle.expect(Control, .none);
+    try Oracle.expect(Control, .resume_yield);
+    const Wide = enum(u64) { a = 127, b = 128, c = 16383, d = 16384, e = std.math.maxInt(u64) };
+    inline for (comptime std.enums.values(Wide)) |tag| try Oracle.expect(Wide, tag);
+    const Open = enum(u8) { first = 255, second = 1, _ };
+    for ([_]Open{ .first, .second, @fromBackingInt(128) }) |tag| try Oracle.expect(Open, tag);
+    const Tag = enum(u16) { later = 300, earlier = 2 };
+    const Tagged = union(Tag) { later: []const u8, earlier: u64 };
+    try Oracle.expect(Tagged, .{ .later = "payload" });
+    try Oracle.expect(Tagged, .{ .earlier = 1 << 40 });
+    const Fact = @import("tasks/types.zig").CompilerFact;
+    const Reference = state.Reference;
+    const Context = struct { execution: Driver.Segment, guest_work: u64, outcome: Reference };
+    const naturals = [_]u64{ 0, 1, 127, 128, 16383, 16384, 1 << 40, std.math.maxInt(u64) };
+    for (naturals, 0..) |count, index| {
+        const segment: Driver.Segment = .{
+            .input = .{ .digest = @splat(1), .bytes = count },
+            .image = .{ .digest = @splat(2), .bytes = naturals[naturals.len - 1 - index] },
+            .runtime = @splat(3),
+            .initial = index % 2 == 0,
+            .control = @splat(4),
+            .quantum = count,
+        };
+        try Oracle.expect(Driver.Segment, segment);
+        try Oracle.expect(Context, .{
+            .execution = segment,
+            .guest_work = count,
+            .outcome = .{ .digest = @splat(5), .bytes = count },
+        });
+        inline for (comptime std.enums.values(@FieldType(Fact, "kind"))) |kind| {
+            try Oracle.expect(Fact, .{
+                .kind = kind,
+                .input = .{ .digest = @splat(6), .bytes = count },
+                .output = .{ .digest = @splat(7), .bytes = count },
+                .context = @splat(@truncate(index)),
+            });
+        }
+    }
+    for ([_][]const u8{ "", "abc", &repeated }) |bytes| {
+        const named = evaluator.referenceOf(bytes);
+        var expected: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &expected, .{});
+        try std.testing.expectEqual(expected, named.digest);
+        try std.testing.expectEqual(bytes.len, named.bytes);
     }
 }

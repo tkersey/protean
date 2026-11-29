@@ -479,7 +479,7 @@ fn runApplication(
         if (profile.environment) |owner| Environment.release(owner);
     };
     const launched = if (namespace != null)
-        try Launcher.launch(a, assets.image, options.realization)
+        try Launcher.launch(a, application.image, options.realization)
     else
         null;
     defer if (launched) |owned| owned.close() catch |err| {

@@ -2,7 +2,7 @@
 const contracts = @import("protean_contracts");
 const state = @import("state.zig");
 const std = @import("std");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 
 pub fn custodyId(a: std.mem.Allocator, task: state.TaskId, content: state.Digest) !state.Digest {
     const Key = struct { task: state.TaskId, program: state.Digest };

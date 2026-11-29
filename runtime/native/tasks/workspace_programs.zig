@@ -843,7 +843,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     },
                 ),
                 .authoring_identity = storage.digest(kosmos.Compiler.horos_package),
-                .image = try store(self).putObject(built.image.bytes),
+                .image = try store(self).putContent(built.image),
                 .input_schema = try store(self).putObject(built.interface.input.bytes),
                 .result_schema = try store(self).putObject(built.interface.output.bytes),
                 .failure_schema = try store(self).putObject(built.interface.failure.bytes),

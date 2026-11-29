@@ -1,6 +1,6 @@
 const std = @import("std");
 const json = @import("json.zig");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 const secureZero = @import("crypto.zig").secureZero;
 const Allocator = std.mem.Allocator;
 pub const issuer = "https://auth.openai.com";

@@ -256,7 +256,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             value: workspace.Work,
             pending: anytype,
-            image: []const u8,
+            image: storage.Content,
             runtime: kosmos.RuntimeArtifact,
         ) !*evaluator.Driver {
             try validatePublishedCapsuleTrace(

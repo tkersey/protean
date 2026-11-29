@@ -6,7 +6,7 @@ const contracts = @import("protean_contracts");
 const values = @import("values.zig");
 const json = @import("json.zig");
 const state = @import("state.zig");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 pub const ObjectReference = state.Reference;
 
 /// Read-only projection interface. Generic readers cannot establish retention

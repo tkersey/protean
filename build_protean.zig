@@ -1803,7 +1803,13 @@ fn nativeEnvironment(
     const b = host_tool.step.owner;
     const options = nativeOptions(b);
     const kosmos = nativeKosmos(b, package);
+    const content = b.createModule(.{
+        .root_source_file = b.path("runtime/native/content.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const launch = launchModule(b, target, optimize, kosmos, data, contracts, realizations);
+    launch.addImport("protean_content", content);
     const evaluator = b.createModule(.{
         .root_source_file = b.path("runtime/native/executor.zig"),
         .target = target,
@@ -1814,18 +1820,7 @@ fn nativeEnvironment(
             .{ .name = "protean_launch", .module = launch },
         },
     });
-    // The exact admitted 0.17 compiler still supplies build-time translate-c.
-    // Keep translation bound to that target/compiler tuple; @cImport is gone.
-    const translated = b.addTranslateC(.{
-        .root_source_file = b.path("runtime/native/native_c.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    translated.addIncludePath(sqlite_source);
-    translated.step.dependOn(gate);
-    // C has a stable ABI here. Compile the large SQLite translation unit once
-    // for this target, rather than again inside every executable and test root.
-    const translated_module = translated.createModule();
+    const translated_module = nativeCModule(b, target, optimize, sqlite_source, gate);
     const module = b.createModule(.{
         .root_source_file = b.path("runtime/native/root.zig"),
         .target = target,
@@ -1841,11 +1836,12 @@ fn nativeEnvironment(
             .{ .name = "_native_dependency_admission", .module = admission },
             .{ .name = "native_c", .module = translated_module },
             .{ .name = "protean_evaluator", .module = evaluator },
+            .{ .name = "protean_content", .module = content },
         },
     });
     module.addOptions("native_options", options);
     const library = nativeLibrary(host_tool, target, optimize, sqlite_source, gate, direct);
-    module.linkLibrary(library.library);
+    content.linkLibrary(library.library);
     return .{
         .module = module,
         .evaluator = evaluator,
@@ -1853,6 +1849,27 @@ fn nativeEnvironment(
         .options = options,
         .clang_inputs = library.clang_inputs,
     };
+}
+
+fn nativeCModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    sqlite_source: std.Build.LazyPath,
+    gate: *std.Build.Step,
+) *std.Build.Module {
+    // The exact admitted 0.17 compiler still supplies build-time translate-c.
+    // Keep translation bound to that target/compiler tuple; @cImport is gone.
+    const translated = b.addTranslateC(.{
+        .root_source_file = b.path("runtime/native/native_c.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    translated.addIncludePath(sqlite_source);
+    translated.step.dependOn(gate);
+    // C has a stable ABI here. Compile the large SQLite translation unit once
+    // for this target, rather than again inside every executable and test root.
+    return translated.createModule();
 }
 
 fn nativeOptions(b: *std.Build) *std.Build.Step.Options {

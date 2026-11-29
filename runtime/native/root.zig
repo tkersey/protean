@@ -71,7 +71,7 @@ test {
 // Private history internals are exposed only to the repository's test graph.
 pub const testing = if (@import("builtin").is_test) struct {
     pub const digest = @import("store.zig").digest;
-    pub const digest_observation = @import("hash_abi.zig").observation;
+    pub const digest_observation = @import("protean_content").observation;
     pub const archive = @import("archive.zig");
     pub const evaluator = @import("protean_evaluator");
     pub const root_turns = @import("root_turns.zig");

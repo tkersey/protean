@@ -267,7 +267,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const prepared =
                         try inspectionRuntime(ctx.self, ctx.self.allocator, ctx.work);
                     defer task_types.releasePrepared(host, prepared);
-                    const fact_key = try guestSegmentKey(segment_fact);
+                    const fact_key = guestSegmentKey(segment_fact);
                     if (try validatedGuestSegment(
                         ctx.self,
                         fact_key,

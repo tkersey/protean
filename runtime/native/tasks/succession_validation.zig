@@ -275,7 +275,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 });
                 const initial = try std.mem.concat(a, u8, &.{ anchor, converted });
                 const image =
-                    try store(self).object(a, successor.description.image, null);
+                    try store(self).objectContent(a, successor.description.image, null);
                 const host = self.recordingHost();
                 const runtime = try self.roots.retainRuntime();
                 defer @import("types.zig").releaseRuntime(host, runtime);

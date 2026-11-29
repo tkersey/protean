@@ -9,7 +9,7 @@ const values = @import("values.zig");
 const json = @import("json.zig");
 const namespace = @import("namespace.zig");
 const c = @import("native_c");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 
 const magic = "AGNX0001";
 const temporary_prefix = ".protean-archive-";

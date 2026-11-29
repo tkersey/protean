@@ -19,6 +19,7 @@ pub const Turned = launch.Turned;
 pub const Suspension = launch.Suspension;
 pub const Publisher = launch.Publisher;
 pub const Status = launch.Status;
+pub const recordDigest = launch.recordDigest;
 pub const referenceOf = launch.referenceOf;
 
 pub const Outward = struct {
