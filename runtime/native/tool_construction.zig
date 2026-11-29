@@ -264,9 +264,9 @@ pub fn build(
     }, .{});
     defer linked.deinit();
     const interface = try interfaceOf(a, linked.program);
-    const length = try data.program_image.encodedLength(linked.program);
+    const length = try data.program_image.encodedLength(linked.image());
     const bytes = try a.alloc(u8, length);
-    _ = try linked.encode(a, bytes);
+    _ = try data.program_image.encode(a, linked.image(), bytes);
     const image_copy = try output.dupe(u8, bytes);
     errdefer output.free(image_copy);
     const input_copy = try output.dupe(u8, interface.input.bytes);
@@ -310,7 +310,7 @@ pub fn run(
     defer host.releasePrepared(prepared) catch |err| {
         std.debug.panic("tool preparation release failed: {s}", .{@errorName(err)});
     };
-    const resident = try host.start(prepared, retained, input);
+    const resident = try host.start(prepared, retained, input, null).result;
     defer host.discardResident(resident) catch |err| {
         std.debug.panic("tool resident discard failed: {s}", .{@errorName(err)});
     };
@@ -324,7 +324,7 @@ pub fn run(
             .{ .encoded = step.allocator() },
             control,
             .{ .quantum = 256 },
-        );
+        ).result;
         if (cancellation) |flag| if (flag.load(.acquire)) return error.Canceled;
         const outcome = try data.invocation.decode(
             data.invocation.Outcome,

@@ -72,7 +72,7 @@ fn emitSpecializedPolicy(
     defer compiler_allocator.free(bytes);
     const identity = native.evaluator.referenceOf(bytes).digest;
     const selected = try host.admitRuntime(compiler_allocator, bytes, identity);
-    try host.validateRuntime(selected, compiler_allocator);
+    try host.validateRuntime(selected, compiler_allocator, .{});
     const root = try host.approvedRootIdentity(selected);
     try output.print("{{\"roots\":[\"{s}\"],\"checkers\":[\"{s}\"],\"guard\":false}}", .{
         std.fmt.bytesToHex(root, .lower),
@@ -193,7 +193,7 @@ pub const Runtime = struct {
         const host = try peerHost(a);
         defer destroyHost(host);
         const image = try host.runtimeImage(try host.admitRuntime(a, bytes, identity), a);
-        const source = (try kosmos.Compiler.exportSource(a, bytes, identity)).source.lowering;
+        const source = (try kosmos.Compiler.exportSource(a, bytes, identity, .{})).source.lowering;
         return .{
             .program = try horos.data.program_image.Admitted.decode(a, image),
             .anchors = source.anchors,

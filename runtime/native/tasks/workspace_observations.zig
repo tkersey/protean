@@ -297,6 +297,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 guest_bytes,
                 document.value.proposal,
+                .{},
             );
             defer a.free(code);
             if (!std.meta.eql(d.code, state.Reference{

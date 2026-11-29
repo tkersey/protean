@@ -406,7 +406,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer releaseRuntime(host, runtime);
                 if (!std.meta.eql(try host.artifactIdentity(runtime), code_ref.digest))
                     return error.InvalidArchive;
-                const prepared = try host.prepareWithRuntime(self.allocator, bytes, runtime);
+                const prepared = try host.prepareWithRuntime(self.allocator, bytes, runtime, .{});
                 defer releasePrepared(host, prepared);
                 const capsule = try store(self).object(a, capsule_ref, null);
                 defer a.free(capsule);
@@ -426,9 +426,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     self.allocator,
                     capsule,
                     .{ .context = &context, .claim = inspectCapsule },
-                );
+                    null,
+                    .{},
+                    null,
+                ).result;
                 defer host.discardResident(candidate) catch @panic("invalid validation candidate");
-                const checkpoint = try host.checkpoint(candidate, a);
+                const checkpoint = (try host.checkpoint(candidate, a, null).result).state;
                 defer a.free(checkpoint);
                 if (!std.meta.eql(storage.digest(checkpoint), selected.checkpoint.digest) or
                     checkpoint.len != selected.checkpoint.bytes) return error.InvalidArchive;
@@ -1092,7 +1095,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const selected = try selectCapsuleRuntime(self, a, work, runtime_ref, expected_runtime);
             defer releaseRuntime(host, selected);
             try validateProducer(self, a, selected, record_value);
-            const prepared = try host.prepareWithRuntime(self.allocator, image, selected);
+            const prepared = try host.prepareWithRuntime(self.allocator, image, selected, .{});
             defer releasePrepared(host, prepared);
             try validateCapsuleOperation(
                 self,
@@ -1110,7 +1113,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.allocator,
                 bytes,
                 .{ .context = &context, .claim = inspectCapsule },
-            );
+                null,
+                .{},
+                null,
+            ).result;
             defer host.discardResident(candidate) catch @panic("invalid validation candidate");
             if (pending_operation != null) return;
             try validateCapsuleCheckpoint(

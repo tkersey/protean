@@ -194,9 +194,9 @@ test "compiled local tool links owned object bytes through normal Protean compil
         "fixture/compiled-read",
         compiled.program.effects[0].identity,
     );
-    const encoded = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    const encoded = try a.alloc(u8, try data.program_image.encodedLength(compiled.image()));
     defer a.free(encoded);
-    _ = try compiled.encode(a, encoded);
+    _ = try data.program_image.encode(a, compiled.image(), encoded);
     var admitted = try data.program_image.decode(a, encoded);
     defer admitted.deinit();
     try std.testing.expectEqual(2, admitted.program.functions.len);
@@ -242,9 +242,9 @@ test "an external compiled requirement cannot bind an internal declaration" {
 fn allocationFailure(allocator: std.mem.Allocator) !void {
     var compiled = try protean.compile(allocator, System);
     defer compiled.deinit();
-    const bytes = try allocator.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    const bytes = try allocator.alloc(u8, try data.program_image.encodedLength(compiled.image()));
     defer allocator.free(bytes);
-    _ = try compiled.encode(allocator, bytes);
+    _ = try data.program_image.encode(allocator, compiled.image(), bytes);
 }
 test "compiled tool construction releases all partial object and link owners" {
     Tool.bytes = try object(false);
@@ -278,8 +278,8 @@ test "compiled tool final link forwards semantic contract and deterministic limi
     try std.testing.expectEqual(data.closed_compilation.Outcome.work_limit, stats.outcome);
     try std.testing.expect(coalescing.outcome != .not_run);
     try std.testing.expectEqual(
-        try data.program_image.identity(a, structural.program),
-        try data.program_image.identity(a, limited.program),
+        try data.program_image.identity(a, structural.image()),
+        try data.program_image.identity(a, limited.image()),
     );
     var semantic = try protean.compileObserved(a, System, .{ .horos_options = .{
         .contract = .semantic,
@@ -326,7 +326,7 @@ test "compiled tool final link preserves valid profiles and rejects stale identi
         .work_limit = 0,
     } } });
     defer original.deinit();
-    var collector = try data.optimization_profile.Collector.init(a, original.program);
+    var collector = try data.optimization_profile.Collector.init(a, original.image());
     defer collector.deinit();
     var profile = try collector.snapshot(a);
     defer profile.deinit();
@@ -343,8 +343,8 @@ test "compiled tool final link preserves valid profiles and rejects stale identi
     } });
     defer ordinary.deinit();
     try std.testing.expectEqual(
-        try data.program_image.identity(a, ordinary.program),
-        try data.program_image.identity(a, compiled.program),
+        try data.program_image.identity(a, ordinary.image()),
+        try data.program_image.identity(a, compiled.image()),
     );
     profile.record.image_identity[0] ^= 1;
     try std.testing.expectError(

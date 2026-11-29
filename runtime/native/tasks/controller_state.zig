@@ -464,7 +464,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (residual) |retired| retired.runtime else value.controller_runtime,
             );
             defer task_types.releaseRuntime(host, runtime);
-            const prepared = try host.prepareWithRuntime(self.allocator, image, runtime);
+            const prepared = try host.prepareWithRuntime(self.allocator, image, runtime, .{});
             defer task_types.releasePrepared(host, prepared);
             const stored = try store(self).objectReference(record_value.artifact.digest, null);
             if (!std.meta.eql(record_value.artifact.digest, try host.artifactIdentity(runtime)) or
@@ -496,7 +496,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.allocator,
                 bytes,
                 .{ .context = &context, .claim = Inspect.claim },
-            );
+                null,
+                .{},
+                null,
+            ).result;
             defer host.discardResident(candidate) catch @panic("invalid validation candidate");
             return record_value.operation == null;
         }

@@ -4591,9 +4591,9 @@ test "CTX-01 snapshot materialization retains omitted source for a broader evide
         }),
     );
     defer compiled.deinit();
-    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.image()));
     defer a.free(image);
-    _ = try compiled.encode(a, image);
+    _ = try data.program_image.encode(a, compiled.image(), image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
     var application: native.discovery.Application = .{
@@ -5268,6 +5268,7 @@ fn snapshotContextReadRuntime(fixture: anytype) !void {
         read_arena.allocator(),
         read_bytes,
         native.evaluator.referenceOf(read_bytes).digest,
+        .{},
     )).source.lowering;
     const read_controller: contracts.workspace.SemanticTarget = .{ .controller = .{
         .cut = .{ .epoch = 0, .execution_revision = 1 },
@@ -6368,9 +6369,9 @@ const AuthoredWaitFixture = struct {
     document_live: bool = false,
     input_live: bool = false,
     fn initImage(self: *AuthoredWaitFixture, compiled: anytype) !void {
-        self.image = try self.a.alloc(u8, try data.program_image.encodedLength(compiled.program));
+        self.image = try self.a.alloc(u8, try data.program_image.encodedLength(compiled.image()));
         self.image_live = true;
-        _ = try compiled.encode(self.a, self.image);
+        _ = try data.program_image.encode(self.a, compiled.image(), self.image);
         self.admitted = try data.program_image.Admitted.decode(self.a, self.image);
         self.admitted_live = true;
         self.application = .{
@@ -7580,14 +7581,15 @@ fn forgeAlternativeInstrumentCheckpoint(
     defer support.expectCleanup(host.destroy());
     const prepared =
         try host.prepare(a, try store.object(a, program.value.image, null), .core);
-    const resident = try host.start(prepared, a, try store.object(a, child.input, null));
+    const input = try store.object(a, child.input, null);
+    const resident = try host.start(prepared, a, input, null).result;
     defer support.expectCleanup(host.close(resident));
     const requested = try host.publish(
         resident,
         .{ .encoded = a },
         .none,
         .{ .quantum = 256, .checkpoint = .receipt },
-    );
+    ).result;
     defer a.free(requested.checkpoint.?.state);
     var initial = try data.invocation.decode(
         data.invocation.Outcome,
@@ -7958,9 +7960,9 @@ test "OWN-02 OWN-05 OWN-10 typed answers preserve occurrence and root message in
         }),
     );
     defer compiled.deinit();
-    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.image()));
     defer a.free(image);
-    _ = try compiled.encode(a, image);
+    _ = try data.program_image.encode(a, compiled.image(), image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
     var application: native.discovery.Application = .{
@@ -10932,9 +10934,9 @@ fn collectionService(
 }
 
 fn collectionImage(a: anytype, io: anytype, meter: anytype, compiled: anytype) !void {
-    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.image()));
     defer a.free(image);
-    _ = try compiled.encode(a, image);
+    _ = try data.program_image.encode(a, compiled.image(), image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
     var application: native.discovery.Application = .{
@@ -12436,9 +12438,9 @@ test "WORK-14 workspace reads settle inside root cancellation cleanup" {
         }),
     );
     defer compiled.deinit();
-    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.image()));
     defer a.free(image);
-    _ = try compiled.encode(a, image);
+    _ = try data.program_image.encode(a, compiled.image(), image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
     var application: native.discovery.Application = .{
@@ -16637,7 +16639,7 @@ fn publishAlternativeInstrumentCheckpoint(
         .{ .encoded = a },
         .{ .reply = reply },
         .{ .quantum = 256, .checkpoint = .receipt },
-    );
+    ).result;
     const checkpoint = published.checkpoint.?;
     defer a.free(checkpoint.state);
     var completed = try data.invocation.decode(

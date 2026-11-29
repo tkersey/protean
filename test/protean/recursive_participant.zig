@@ -578,7 +578,7 @@ fn publishExecution(
     control: data.invocation.Control,
     options: kosmos.Publish,
 ) !data.invocation.Outcome {
-    const published = try host.publish(resident, .{ .encoded = arena }, control, options);
+    const published = try host.publish(resident, .{ .encoded = arena }, control, options).result;
     const outcome = try data.invocation.decode(
         data.invocation.Outcome,
         arena,
@@ -596,9 +596,15 @@ fn restoreExecution(
     resident: *kosmos.Resident,
     original: data.invocation.Request,
 ) ![32]u8 {
-    const checkpoint = try host.takeCheckpoint(resident.*, allocator);
+    const checkpoint = (try host.takeCheckpoint(resident.*, allocator, null).result).state;
     defer allocator.free(checkpoint);
-    resident.* = try host.restore(prepared, allocator, checkpoint);
+    resident.* = try host.restore(
+        prepared,
+        allocator,
+        checkpoint,
+        kosmos.packaged_root,
+        null,
+    ).result;
     try std.testing.expectEqualStrings(
         @tagName(@import("fixture_lane").realization),
         @tagName(try kosmos.Diagnostics.realization(host, resident.*)),
@@ -632,7 +638,7 @@ fn runExecution(
 ) !u64 {
     const arguments = try protean.contracts.encodeOwned(Input, allocator, executionInput());
     defer allocator.free(arguments);
-    var resident = try host.start(prepared, allocator, arguments);
+    var resident = try host.start(prepared, allocator, arguments, null).result;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const requests: []const ExecutionRequest = if (repeated)
@@ -706,10 +712,10 @@ pub fn nativeExecution(comptime kosmos: type) !void {
         defer compiled.deinit();
         const image = try allocator.alloc(
             u8,
-            try data.program_image.encodedLength(compiled.program),
+            try data.program_image.encodedLength(compiled.image()),
         );
         defer allocator.free(image);
-        _ = try compiled.encode(allocator, image);
+        _ = try data.program_image.encode(allocator, compiled.image(), image);
         const host = try kosmos.Host.create(allocator, .{
             .prepared = 1,
             .resident = 2,

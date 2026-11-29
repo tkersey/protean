@@ -285,6 +285,7 @@ fn derive(ctx: registry.Context, input: DeriveInput) ![]u8 {
         a,
         input.guest.bytes,
         proposal.value.proposal,
+        .{},
     );
     errdefer a.free(bytes);
     try ctx.checkCancellation();
@@ -328,7 +329,7 @@ fn validate(ctx: registry.Context, input: ValidateInput) !void {
     {
         return error.InvalidRuntime;
     }
-    try host.validateRuntimeAgainst(candidate, ancestor, a);
+    try host.validateRuntimeAgainst(candidate, ancestor, a, .{});
     try ctx.checkCancellation();
 }
 

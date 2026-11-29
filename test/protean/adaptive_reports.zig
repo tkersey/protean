@@ -150,9 +150,9 @@ fn reportImage(a: std.mem.Allocator) ![]u8 {
     try protean.admission.verify(a, module, &registry);
     var compiled = try horos.program.compile(a, module);
     defer compiled.deinit();
-    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.program));
+    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.image()));
     errdefer a.free(image);
-    _ = try compiled.encode(a, image);
+    _ = try horos.data.program_image.encode(a, compiled.image(), image);
     return image;
 }
 

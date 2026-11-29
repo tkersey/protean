@@ -151,14 +151,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const prepared = try self.prepareStoredProgram(a, binding.image);
             defer task_types.releasePrepared(host, prepared);
             const checkpoint = try store(self).object(a, residual.checkpoint, null);
-            const candidate = try host.restore(prepared, self.allocator, checkpoint);
+            const candidate = try host.restore(
+                prepared,
+                self.allocator,
+                checkpoint,
+                kosmos.stored_producer,
+                null,
+            ).result;
             defer host.discardResident(candidate) catch @panic("invalid validation candidate");
             const published = try host.publish(
                 candidate,
                 .{ .encoded = a },
                 .none,
                 .{ .quantum = 0, .checkpoint = .receipt },
-            );
+            ).result;
             defer a.free(published.outcome.encoded);
             const receipt = published.checkpoint.?;
             defer self.allocator.free(receipt.state);

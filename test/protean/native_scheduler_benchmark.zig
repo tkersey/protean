@@ -27,9 +27,9 @@ test "native scheduler backlog benchmark" {
         }),
     );
     defer compiled.deinit();
-    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.program));
+    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.image()));
     defer a.free(image);
-    _ = try compiled.encode(a, image);
+    _ = try horos.data.program_image.encode(a, compiled.image(), image);
     var admitted = try horos.data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
     const manifest = try fixtures.ownerManifest(

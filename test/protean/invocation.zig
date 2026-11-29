@@ -23,8 +23,14 @@ pub fn invoke(allocator: std.mem.Allocator, input: data.invocation.Input) !Outco
     defer program.deinit();
     const host = program.host;
     const resident = switch (input.instance) {
-        .initial_args => |args| try host.start(program.prepared, allocator, args),
-        .state => |state| try host.restore(program.prepared, allocator, state),
+        .initial_args => |args| try host.start(program.prepared, allocator, args, null).result,
+        .state => |state| try host.restore(
+            program.prepared,
+            allocator,
+            state,
+            kosmos.packaged_root,
+            null,
+        ).result,
     };
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
@@ -33,7 +39,7 @@ pub fn invoke(allocator: std.mem.Allocator, input: data.invocation.Input) !Outco
         .{ .encoded = arena.allocator() },
         input.control,
         .{ .quantum = input.quantum, .checkpoint = .inline_state },
-    );
+    ).result;
     const bytes = published.outcome.encoded;
     const outcome = try data.invocation.decode(data.invocation.Outcome, arena.allocator(), bytes);
     return .{ .arena = arena, .record = outcome.value, .encoded = bytes };
@@ -72,16 +78,17 @@ pub const Execution = struct {
     pub fn start(program: *const Program, a: std.mem.Allocator, input: []const u8) !Execution {
         return .{
             .program = program,
-            .resident = try program.host.start(program.prepared, a, input),
+            .resident = try program.host.start(program.prepared, a, input, null).result,
             .arena = std.heap.ArenaAllocator.init(a),
             .allocator = a,
         };
     }
     pub fn deinit(self: *Execution) void {
-        const state = self.program.host.takeCheckpoint(self.resident, self.allocator) catch |err| {
+        const host = self.program.host;
+        const state = host.takeCheckpoint(self.resident, self.allocator, null).result catch |err| {
             std.debug.panic("test execution retirement failed: {s}", .{@errorName(err)});
         };
-        self.allocator.free(state);
+        self.allocator.free(state.state);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -91,7 +98,7 @@ pub const Execution = struct {
             .{ .encoded = self.arena.allocator() },
             self.control,
             .{ .quantum = quantum },
-        );
+        ).result;
         self.control = .none;
         const outcome = try data.invocation.decode(
             data.invocation.Outcome,

@@ -215,7 +215,7 @@ pub fn semanticSource(
 
 fn exportSource(arena: std.mem.Allocator, runtime: []const u8) !kosmos.Compiler.ExportedSource {
     const identity = @import("store.zig").digest(runtime);
-    const exported = try kosmos.Compiler.exportSource(arena, runtime, identity);
+    const exported = try kosmos.Compiler.exportSource(arena, runtime, identity, .{});
     if (exported.source != .lowering) return error.InvalidRuntime;
     return exported;
 }
@@ -611,8 +611,8 @@ fn retainBuilt(
     diagnostic.phase = .interface;
     const interface = try interfaceOf(output, compiled.program);
     const ports = try buildPorts(output, module, compiled.program, generated);
-    const image = try output.alloc(u8, try data.program_image.encodedLength(compiled.program));
-    _ = try compiled.encode(a, image);
+    const image = try output.alloc(u8, try data.program_image.encodedLength(compiled.image()));
+    _ = try data.program_image.encode(a, compiled.image(), image);
     try canceled(cancellation);
     diagnostic.phase = .complete;
     const descriptor = if (controller_generated) |g| try g.describe(

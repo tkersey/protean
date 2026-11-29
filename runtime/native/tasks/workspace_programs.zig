@@ -191,7 +191,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 } else try validateAgainst(host, a, admitted, bytes, declared.ancestor.digest);
             } else {
                 if (validation != null) return error.InvalidRuntime;
-                try host.validateRuntime(admitted, a);
+                try host.validateRuntime(admitted, a, .{});
             }
             try retainCompilerFact(self, fact);
         }
@@ -204,7 +204,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             const ancestor = try host.admitRuntime(a, bytes, expected);
             defer releaseRuntime(host, ancestor);
-            try host.validateRuntimeAgainst(candidate, ancestor, a);
+            try host.validateRuntimeAgainst(candidate, ancestor, a, .{});
         }
         pub fn workspaceRuntime(
             self: *Self,
@@ -698,7 +698,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 manifest.lineage != null or
                 !same(manifest.horos_package, kosmos.Compiler.horos_package))
                 return error.InvalidRuntime;
-            try host.validateRuntime(admitted, a);
+            try host.validateRuntime(admitted, a, .{});
             const artifact: state.Reference = .{ .digest = expected, .bytes = bytes.len };
             try retainValidatedRuntime(self, admitted, manifest, try runtimeCompilerFact(
                 a,

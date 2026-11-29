@@ -290,10 +290,10 @@ fn start(program: data.activation.Program, value: Input) !kosmos_invocation.Outc
     defer allocator.free(bytes);
     const invocation_image_0 = try allocator.alloc(
         u8,
-        try horos.data.program_image.encodedLength(program),
+        try horos.data.program_image.encodedLength(.unhinted(program)),
     );
     defer allocator.free(invocation_image_0);
-    _ = try horos.data.program_image.encode(allocator, program, invocation_image_0);
+    _ = try horos.data.program_image.encode(allocator, .unhinted(program), invocation_image_0);
     return kosmos_invocation.invoke(allocator, .{
         .image = invocation_image_0,
         .instance = .{ .initial_args = bytes },
@@ -380,10 +380,10 @@ fn resumeResult(
     _ = try data.invocation.encode(data.invocation.Result, allocator, bound, bytes);
     const invocation_image_1 = try allocator.alloc(
         u8,
-        try horos.data.program_image.encodedLength(program),
+        try horos.data.program_image.encodedLength(.unhinted(program)),
     );
     defer allocator.free(invocation_image_1);
-    _ = try horos.data.program_image.encode(allocator, program, invocation_image_1);
+    _ = try horos.data.program_image.encode(allocator, .unhinted(program), invocation_image_1);
     return kosmos_invocation.invoke(allocator, .{
         .image = invocation_image_1,
         .instance = .{ .state = parked.record.requested.state.? },
@@ -421,10 +421,10 @@ test "model responder derives held offers and preserves the complete semantic re
         defer allocator.free(bytes);
         const invocation_image_2 = try allocator.alloc(
             u8,
-            try horos.data.program_image.encodedLength(compiled.program),
+            try horos.data.program_image.encodedLength(compiled.image()),
         );
         defer allocator.free(invocation_image_2);
-        _ = try horos.data.program_image.encode(allocator, compiled.program, invocation_image_2);
+        _ = try horos.data.program_image.encode(allocator, compiled.image(), invocation_image_2);
         var parked = try kosmos_invocation.invoke(allocator, .{
             .image = invocation_image_2,
             .instance = .{ .initial_args = bytes },
@@ -575,10 +575,10 @@ test "two scoped model calls retain separate offered sets and post answer contin
     defer allocator.free(bytes);
     const invocation_image_3 = try allocator.alloc(
         u8,
-        try horos.data.program_image.encodedLength(compiled.program),
+        try horos.data.program_image.encodedLength(compiled.image()),
     );
     defer allocator.free(invocation_image_3);
-    _ = try horos.data.program_image.encode(allocator, compiled.program, invocation_image_3);
+    _ = try horos.data.program_image.encode(allocator, compiled.image(), invocation_image_3);
     var first = try kosmos_invocation.invoke(allocator, .{
         .image = invocation_image_3,
         .instance = .{ .initial_args = bytes },
@@ -680,10 +680,10 @@ test "model responder executes indexes 31 32 and 63 while an unoffered declarati
     defer allocator.free(bytes);
     const invocation_image_4 = try allocator.alloc(
         u8,
-        try horos.data.program_image.encodedLength(compiled.program),
+        try horos.data.program_image.encodedLength(compiled.image()),
     );
     defer allocator.free(invocation_image_4);
-    _ = try horos.data.program_image.encode(allocator, compiled.program, invocation_image_4);
+    _ = try horos.data.program_image.encode(allocator, compiled.image(), invocation_image_4);
     var parked = try kosmos_invocation.invoke(allocator, .{
         .image = invocation_image_4,
         .instance = .{ .initial_args = bytes },

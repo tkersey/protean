@@ -206,13 +206,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 fn replay(ctx: *@This(), prepared: kosmos.Prepared, fact_key: state.Digest) !void {
                     const host = ctx.self.recordingHost();
                     const execution = if (ctx.initial_checkpoint) |checkpoint|
-                        try host.restore(prepared, ctx.self.allocator, checkpoint)
+                        try host.restore(
+                            prepared,
+                            ctx.self.allocator,
+                            checkpoint,
+                            kosmos.stored_producer,
+                            null,
+                        ).result
                     else
                         try host.start(
                             prepared,
                             ctx.self.allocator,
                             try store(ctx.self).object(ctx.a, ctx.work.input, null),
-                        );
+                            null,
+                        ).result;
                     defer host.discardResident(execution) catch
                         @panic("invalid validation candidate");
                     const finished = try host.publish(
@@ -220,7 +227,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .{ .encoded = ctx.a },
                         ctx.control,
                         .{ .quantum = ctx.quantum, .checkpoint = .receipt },
-                    );
+                    ).result;
                     const receipt = finished.checkpoint.?;
                     defer ctx.self.allocator.free(receipt.state);
                     if (finished.guest_work != ctx.item.guest_work) return error.InvalidArchive;

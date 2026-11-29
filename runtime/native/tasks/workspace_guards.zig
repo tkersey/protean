@@ -523,7 +523,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (guard.continuation != null)
                 return host.restoreExperiment(candidate, self.allocator, image, bytes);
             phase = "initial experiment";
-            return host.startExperiment(candidate, self.allocator, image, bytes);
+            return host.startExperiment(
+                candidate,
+                self.allocator,
+                image,
+                bytes,
+                kosmos.stored_producer,
+            );
+        }
+        fn pumpGuardCandidate(
+            host: *kosmos.Host,
+            candidate: kosmos.Experiment,
+            base_quantum: u64,
+        ) kosmos.Failure!kosmos.ExperimentPump {
+            return host.pumpExperiment(candidate, base_quantum).result;
         }
         fn workspaceGuardCandidateAdvance(
             self: *Self,
@@ -547,7 +560,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (guard.initialized and (try host.experimentStatus(candidate)).phase == .ready)
                 try beginGuardCandidate(a, host, candidate, control, guard.guest_quantum);
             const started = std.Io.Clock.awake.now(self.io);
-            const progress = scope.run(kosmos.Host.pumpExperiment, .{
+            const progress = scope.run(pumpGuardCandidate, .{
                 host, candidate, base_quantum,
             }) catch |err| {
                 const report = scope.caught(err);
@@ -665,14 +678,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (control == .reply) {
                 var reply = try data.invocation.decode(data.invocation.Result, a, control.reply);
                 defer reply.deinit();
-                return host.beginExperiment(candidate, .{ .answer = reply.value.value }, quantum);
+                return host.beginExperiment(
+                    candidate,
+                    .{ .answer = reply.value.value },
+                    quantum,
+                    null,
+                ).result;
             }
             return host.beginExperiment(candidate, switch (control) {
                 .none => .none,
                 .resume_yield => .resume_yield,
                 .cancel => |reason| .{ .cancel = reason },
                 .reply => unreachable,
-            }, quantum);
+            }, quantum, null).result;
         }
         fn workspaceGuardFailure(
             self: *Self,

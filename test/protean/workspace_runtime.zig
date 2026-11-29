@@ -265,6 +265,7 @@ fn guardReplyCandidate(
         arena.allocator(),
         bytes,
         native.evaluator.referenceOf(bytes).digest,
+        .{},
     )).source.lowering;
     const proposal = try native.source_records.encodeRecord(
         native.program_construction.CandidateDocument,
@@ -406,17 +407,23 @@ fn assertWrongReplyState(
     defer host.releasePrepared(prepared) catch |err| {
         std.debug.panic("reference preparation release failed: {s}", .{@errorName(err)});
     };
-    const reference = try host.restore(prepared, service.allocator, checkpoint);
+    const reference = try host.restore(
+        prepared,
+        service.allocator,
+        checkpoint,
+        kosmos.packaged_root,
+        null,
+    ).result;
     defer support.expectCleanup(host.discardResident(reference));
     const publication = try host.publish(
         reference,
         .{ .encoded = a },
         .{ .reply = acquired },
         .{ .quantum = 256, .checkpoint = .receipt },
-    );
+    ).result;
     defer a.free(publication.outcome.encoded);
     defer service.allocator.free(publication.checkpoint.?.state);
-    const observation = try host.runtimeObservation(reference, a);
+    const observation = try host.runtimeObservation(reference, a, null).result;
     defer a.free(observation.observation);
     try std.testing.expectEqualSlices(u8, candidate_observation, observation.observation);
     try std.testing.expectEqual(publication.guest_work, segment.guest_work);
@@ -4505,23 +4512,24 @@ fn expectTerminalTraceAdmission(
     const owner = service.allocator;
     const runtime = try host.admitRuntime(owner, code, artifact.digest);
     defer support.expectCleanup(host.releaseRuntime(runtime));
-    const prepared = try host.prepareWithRuntime(owner, image, runtime);
+    const prepared = try host.prepareWithRuntime(owner, image, runtime, .{});
     defer support.expectCleanup(host.releasePrepared(prepared));
-    const candidate = try host.restore(prepared, owner, try store.object(a, work.checkpoint, null));
+    const saved = try store.object(a, work.checkpoint, null);
+    const candidate = try host.restore(prepared, owner, saved, kosmos.packaged_root, null).result;
     defer support.expectCleanup(host.discardResident(candidate));
     const cut = try host.publish(candidate, .{ .encoded = a }, .{
         .cancel = .{ .text = "stop" },
-    }, .{ .quantum = 256 });
+    }, .{ .quantum = 256 }).result;
     const receipt = try host.publishCapsule(candidate, a, .outer_execution, .{
         .execution = work.id,
         .custody = native.testing.digest(&work.task),
         .publication = null,
-    });
+    }, null).result;
     var record = (try kosmos.Capsule.read(a, receipt.capsule)).record;
     try std.testing.expectEqual(.cancelled, record.last_cut.?.status);
     var claimed = cut.trace.?;
     var snapshot = work;
-    const checkpoint = try host.checkpoint(candidate, a);
+    const checkpoint = (try host.checkpoint(candidate, a, null).result).state;
     snapshot.checkpoint = .{ .digest = native.testing.digest(checkpoint), .bytes = checkpoint.len };
     const Snapshots = native.testing.workspace_snapshots.Operations(OwnerTypes, @TypeOf(service.*));
     try Snapshots.validateCapsuleCheckpoint(host, a, snapshot, candidate, runtime, record, claimed);

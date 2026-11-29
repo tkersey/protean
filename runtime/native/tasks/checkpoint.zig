@@ -527,20 +527,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .failed => |failure| failure.cancellation,
                 .completed => null,
                 else => blk: {
-                    // The matching program has already admitted this checkpoint.
-                    // Read its public graph without advancing authored cleanup.
                     graph = try data.state_image.decodeGraph(a, checkpoint);
-                    var cursor = graph.?.state.roots.exit orelse break :blk null;
-                    const nodes = graph.?.state.nodes;
-                    for (0..nodes.len) |_| {
-                        if (cursor.id >= nodes.len) return error.InvalidArchive;
-                        const node = nodes[@intCast(cursor.id)].record;
-                        if (node != .exit) return error.InvalidArchive;
-                        if (node.exit.outer) |outer| {
-                            cursor = outer;
-                        } else break :blk node.exit.cancellation;
+                    var found: ?data.invocation.Reason = null;
+                    for (graph.?.state.nodes) |item| {
+                        if (item.record != .exit) continue;
+                        const reason = item.record.exit.cancellation orelse continue;
+                        if (reason != .text) return error.InvalidArchive;
+                        if (found) |prior| if (!same(prior.text, reason.text))
+                            return error.InvalidArchive;
+                        found = reason;
                     }
-                    return error.InvalidArchive;
+                    break :blk found;
                 },
             };
             if (value.cancellation_applied != (actual != null)) return error.InvalidArchive;

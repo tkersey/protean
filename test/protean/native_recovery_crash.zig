@@ -202,8 +202,8 @@ fn crashAssets(a: std.mem.Allocator) !struct {
         }),
     );
     defer compiled.deinit();
-    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.program));
-    _ = try compiled.encode(std.testing.allocator, image);
+    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.image()));
+    _ = try horos.data.program_image.encode(std.testing.allocator, compiled.image(), image);
     const admitted = try horos.data.program_image.Admitted.decode(std.testing.allocator, image);
     defer admitted.deinit();
     const manifest = try fixtures.ownerManifest(a, image, admitted.identity(), "crash-owner");

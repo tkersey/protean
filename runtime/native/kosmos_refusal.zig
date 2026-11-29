@@ -96,8 +96,23 @@ pub const Scope = struct {
     }
 };
 
+pub const Failure = raw.Error || error{CapturedWorkspaceRefusal};
+
+pub fn Metered(comptime T: type) type {
+    return struct { result: Failure!T, remaining: ?u64, work: u64 };
+}
+
 pub const CapsuleReceipt = raw.CapsuleReceipt;
 pub const Checkpoint = raw.Checkpoint;
+pub const ProducingRoot = raw.ProducingRoot;
+pub const RootedCheckpoint = raw.RootedCheckpoint;
+pub const packaged_root = raw.packaged_root;
+pub const ExperimentPump = raw.ExperimentPump;
+pub const stored_producer: ProducingRoot = packaged_root;
+
+pub fn ownProducer(producer: ProducingRoot) error{UnsupportedProducer}!void {
+    if (!std.meta.eql(producer, stored_producer)) return error.UnsupportedProducer;
+}
 pub const Digest = raw.Digest;
 pub const Error = raw.Error;
 pub const Experiment = raw.Experiment;
@@ -136,6 +151,7 @@ pub const Compiler = struct {
     pub const ExportedSource = raw.Compiler.ExportedSource;
     pub const Lowering = raw.Compiler.Lowering;
     pub const RecordProposal = raw.Compiler.RecordProposal;
+    pub const ValidationPolicy = raw.Compiler.ValidationPolicy;
     pub const SourceModule = raw.Compiler.SourceModule;
     pub const SourceReferences = raw.Compiler.SourceReferences;
     pub const checker_identity = raw.Compiler.checker_identity;
@@ -147,15 +163,44 @@ pub const Compiler = struct {
 
 pub const Diagnostics = struct {
     pub const Census = raw.Diagnostics.Census;
+    pub const Physical = raw.Diagnostics.Physical;
     pub const Realization = raw.Diagnostics.Realization;
     pub const Statistics = raw.Diagnostics.Statistics;
     pub const refusal = raw.Diagnostics.refusal;
     pub const census = adapted(raw.Diagnostics.census);
     pub const derive = adapted(raw.Diagnostics.derive);
+    pub const deriveBase = adapted(raw.Diagnostics.deriveBase);
     pub const observeStatistics = adapted(raw.Diagnostics.observeStatistics);
+    pub const physical = adapted(raw.Diagnostics.physical);
     pub const prepare = adapted(raw.Diagnostics.prepare);
     pub const realization = adapted(raw.Diagnostics.realization);
     pub const statistics = adapted(raw.Diagnostics.statistics);
+
+    pub const Certification = struct {
+        const Raw = raw.Diagnostics.Certification;
+        pub const Key = Raw.Key;
+        pub const Pair = Raw.Pair;
+        pub const Verdict = Raw.Verdict;
+        pub const Replayed = Raw.Replayed;
+        pub const Description = Raw.Description;
+        pub const attach = adapted(Raw.attach);
+        pub const detach = adapted(Raw.detach);
+        pub const arm = adapted(Raw.arm);
+        pub const evidence = adapted(Raw.evidence);
+        pub const adopt = adapted(Raw.adopt);
+        pub const executing = adapted(Raw.executing);
+        pub const planned = adapted(Raw.planned);
+        pub const replay = adapted(Raw.replay);
+        pub const describePrepared = adapted(Raw.describePrepared);
+        pub const describeResident = adapted(Raw.describeResident);
+        pub const fence = adapted(Raw.fence);
+        pub const importFence = adapted(Raw.importFence);
+        pub const fenced = adapted(Raw.fenced);
+
+        pub fn attached(host: *Host) bool {
+            return Raw.attached(host.package());
+        }
+    };
 };
 
 pub const Views = struct {
@@ -262,9 +307,12 @@ fn adapted(comptime operation: anytype) @TypeOf(Adapter(operation).function) {
 
 fn Adapter(comptime operation: anytype) type {
     const signature = @typeInfo(@TypeOf(operation)).@"fn";
-    const Payload = @typeInfo(signature.return_type.?).error_union.payload;
-    const Errors = @typeInfo(Scope.Tracked(signature.return_type.?)).error_union.error_set;
-    const Result = Errors!native(Payload);
+    const Returned = signature.return_type.?;
+    const metered = @typeInfo(Returned) == .@"struct";
+    const Outcome = if (metered) @FieldType(Returned, "result") else Returned;
+    const Payload = @typeInfo(Outcome).error_union.payload;
+    const Errors = @typeInfo(Scope.Tracked(Outcome)).error_union.error_set;
+    const Result = if (metered) Metered(Payload) else Errors!native(Payload);
     return struct {
         fn Arg(comptime i: usize) type {
             return native(signature.param_types[i].?);
@@ -274,6 +322,14 @@ fn Adapter(comptime operation: anytype) type {
             var inputs: std.meta.ArgsTuple(@TypeOf(operation)) = undefined;
             inline for (args, 0..) |value, i| {
                 inputs[i] = if (@TypeOf(value) == *Host) @ptrCast(value) else value;
+            }
+            if (comptime metered) {
+                const value = @call(.auto, operation, inputs);
+                return .{
+                    .result = Scope.track(value.result),
+                    .remaining = value.remaining,
+                    .work = value.work,
+                };
             }
             const value = try Scope.track(@call(.auto, operation, inputs));
             return if (Payload == *raw.Host) @ptrCast(value) else value;
@@ -286,6 +342,8 @@ fn Adapter(comptime operation: anytype) type {
             4 => four,
             5 => five,
             6 => six,
+            7 => seven,
+            8 => eight,
             else => @compileError("unsupported Kosmos call arity"),
         };
         fn one(a: Arg(0)) Result {
@@ -305,6 +363,29 @@ fn Adapter(comptime operation: anytype) type {
         }
         fn six(a: Arg(0), b: Arg(1), c: Arg(2), d: Arg(3), e: Arg(4), f: Arg(5)) Result {
             return invoke(.{ a, b, c, d, e, f });
+        }
+        fn seven(
+            a: Arg(0),
+            b: Arg(1),
+            c: Arg(2),
+            d: Arg(3),
+            e: Arg(4),
+            f: Arg(5),
+            g: Arg(6),
+        ) Result {
+            return invoke(.{ a, b, c, d, e, f, g });
+        }
+        fn eight(
+            a: Arg(0),
+            b: Arg(1),
+            c: Arg(2),
+            d: Arg(3),
+            e: Arg(4),
+            f: Arg(5),
+            g: Arg(6),
+            h: Arg(7),
+        ) Result {
+            return invoke(.{ a, b, c, d, e, f, g, h });
         }
     };
 }

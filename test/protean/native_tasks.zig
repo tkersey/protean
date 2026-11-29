@@ -224,9 +224,9 @@ test "durable owner replays work, binds answers, and consumes queued input once"
         }),
     );
     defer compiled.deinit();
-    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.program));
+    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.image()));
     defer a.free(image);
-    _ = try compiled.encode(a, image);
+    _ = try horos.data.program_image.encode(a, compiled.image(), image);
     ownerRecovery(false, image) catch |err| {
         std.debug.print("direct owner recovery: {s}\n", .{@errorName(err)});
         return err;
@@ -2473,10 +2473,10 @@ fn largeResultWitness(comptime Types: type) !void {
     defer compiled.deinit();
     const image = try harness.alloc(
         u8,
-        try horos.data.program_image.encodedLength(compiled.program),
+        try horos.data.program_image.encodedLength(compiled.image()),
     );
     defer harness.free(image);
-    _ = try compiled.encode(harness, image);
+    _ = try horos.data.program_image.encode(harness, compiled.image(), image);
     const admitted_image = try horos.data.program_image.Admitted.decode(harness, image);
     defer admitted_image.deinit();
     const manifest = try ownerManifest(
@@ -3045,8 +3045,8 @@ test "applied cancellation awaits cleanup input without recreating runnable work
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const frame = arena.allocator();
-    const image = try frame.alloc(u8, try horos.data.program_image.encodedLength(compiled.program));
-    _ = try compiled.encode(a, image);
+    const image = try frame.alloc(u8, try horos.data.program_image.encodedLength(compiled.image()));
+    _ = try horos.data.program_image.encode(a, compiled.image(), image);
     const admitted = try horos.data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
     const manifest = try ownerManifest(frame, image, admitted.identity(), "cleanup-question");
@@ -3548,9 +3548,9 @@ test "terminal cleanup failures retain shutdown ownership without runnable work"
         }),
     );
     defer compiled.deinit();
-    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.program));
+    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.image()));
     defer a.free(image);
-    _ = try compiled.encode(a, image);
+    _ = try horos.data.program_image.encode(a, compiled.image(), image);
     const admitted_image = try horos.data.program_image.Admitted.decode(a, image);
     defer admitted_image.deinit();
     const manifest = try ownerManifest(a, image, admitted_image.identity(), "cleanup-test");
@@ -4006,8 +4006,8 @@ test "completed result beyond the former wire-read ceiling remains publicly retr
     const a = arena.allocator();
     var compiled = try protean.compile(a, LargeUtf8System);
     defer compiled.deinit();
-    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.program));
-    _ = try compiled.encode(a, image);
+    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.image()));
+    _ = try horos.data.program_image.encode(a, compiled.image(), image);
     const admitted_image = try horos.data.program_image.Admitted.decode(a, image);
     defer admitted_image.deinit();
     const manifest = try ownerManifest(a, image, admitted_image.identity(), "large-result-test");
@@ -5295,10 +5295,10 @@ const FairSchedulingFixture = struct {
         self.compiled_ready = true;
         self.image = try self.a.alloc(
             u8,
-            try horos.data.program_image.encodedLength(self.compiled.program),
+            try horos.data.program_image.encodedLength(self.compiled.image()),
         );
         self.image_ready = true;
-        _ = try self.compiled.encode(self.a, self.image);
+        _ = try horos.data.program_image.encode(self.a, self.compiled.image(), self.image);
         self.admitted = try horos.data.program_image.Admitted.decode(self.a, self.image);
         self.admitted_ready = true;
         self.manifest = try ownerManifest(
@@ -5955,14 +5955,14 @@ test "retained captures and recovery remain readable under a different current i
     defer successor.deinit();
     const old_image = try frame.alloc(
         u8,
-        try horos.data.program_image.encodedLength(compiled.program),
+        try horos.data.program_image.encodedLength(compiled.image()),
     );
-    _ = try compiled.encode(a, old_image);
+    _ = try horos.data.program_image.encode(a, compiled.image(), old_image);
     const new_image = try frame.alloc(
         u8,
-        try horos.data.program_image.encodedLength(successor.program),
+        try horos.data.program_image.encodedLength(successor.image()),
     );
-    _ = try successor.encode(a, new_image);
+    _ = try horos.data.program_image.encode(a, successor.image(), new_image);
     for ([_]RetainedCaptureCase{ .captured, .pure_reply, .verified_capture }) |scenario|
         try retainedCaptureScenario(a, io, frame, old_image, new_image, scenario);
 }
@@ -6479,9 +6479,9 @@ const PureRecoveryFixture = struct {
         defer compiled.deinit();
         self.image = try self.frame.alloc(
             u8,
-            try horos.data.program_image.encodedLength(compiled.program),
+            try horos.data.program_image.encodedLength(compiled.image()),
         );
-        _ = try compiled.encode(self.a, self.image);
+        _ = try horos.data.program_image.encode(self.a, compiled.image(), self.image);
         self.admitted_image = try horos.data.program_image.Admitted.decode(self.a, self.image);
         self.admitted_image_live = true;
         self.manifest = try ownerManifest(
@@ -7304,9 +7304,9 @@ const ReceiptLookupHarness = struct {
         defer compiled.deinit();
         const image = try h.frame.alloc(
             u8,
-            try horos.data.program_image.encodedLength(compiled.program),
+            try horos.data.program_image.encodedLength(compiled.image()),
         );
-        _ = try compiled.encode(h.a, image);
+        _ = try horos.data.program_image.encode(h.a, compiled.image(), image);
         const admitted_image = try horos.data.program_image.Admitted.decode(h.a, image);
         defer admitted_image.deinit();
         const manifest = try ownerManifest(
@@ -8811,9 +8811,9 @@ const ControllerMicroprogressFixture = struct {
         defer compiled.deinit();
         self.image = try self.frame.alloc(
             u8,
-            try horos.data.program_image.encodedLength(compiled.program),
+            try horos.data.program_image.encodedLength(compiled.image()),
         );
-        _ = try compiled.encode(self.a, self.image);
+        _ = try horos.data.program_image.encode(self.a, compiled.image(), self.image);
         self.admitted = try horos.data.program_image.Admitted.decode(self.a, self.image);
         self.admitted_live = true;
         self.manifest = try ownerManifest(
@@ -10196,8 +10196,8 @@ fn terminalTranscript(
         .application = LargeResultProgram(Types),
     }));
     defer compiled.deinit();
-    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.program));
-    _ = try compiled.encode(harness, image);
+    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.image()));
+    _ = try horos.data.program_image.encode(harness, compiled.image(), image);
     const admitted = try horos.data.program_image.Admitted.decode(harness, image);
     defer admitted.deinit();
     const manifest = try ownerManifest(a, image, admitted.identity(), "realization-terminal");
@@ -10726,7 +10726,7 @@ fn executorOutward(a: std.mem.Allocator, selected: evaluator.Realization) !Execu
     };
     var result: ExecutorOutward = undefined;
     const prepared = try roots.prepare(std.testing.allocator, &image);
-    const probe = try host.start(prepared, std.testing.allocator, &.{ 1, 42 });
+    const probe = try host.start(prepared, std.testing.allocator, &.{ 1, 42 }, null).result;
     result.prepared = try kosmos.Diagnostics.realization(host, probe);
     try host.releaseResident(probe);
     try host.releasePrepared(prepared);
@@ -11520,9 +11520,9 @@ const ImageIdentityOwner = struct {
             .application = Program,
         }));
         defer compiled.deinit();
-        const length = try horos.data.program_image.encodedLength(compiled.program);
+        const length = try horos.data.program_image.encodedLength(compiled.image());
         self.image = try frame.alloc(u8, length);
-        _ = try compiled.encode(a, self.image);
+        _ = try horos.data.program_image.encode(a, compiled.image(), self.image);
         var admitted = try horos.data.program_image.Admitted.decode(a, self.image);
         defer admitted.deinit();
         self.identity = admitted.identity();
@@ -11780,7 +11780,7 @@ test "a service derives its stored guest from the matching launch" {
         try namespace.commit("test.programs");
         const alternate = try service.prepareStoredProgram(frame, other_ref);
         defer expectCleanup(host.releasePrepared(alternate));
-        const resident = try host.start(alternate, a, &.{ 1, 42 });
+        const resident = try host.start(alternate, a, &.{ 1, 42 }, null).result;
         try host.releaseResident(resident);
         blocked.fail_index = blocked.alloc_index;
         defer blocked.fail_index = std.math.maxInt(usize);
@@ -11794,7 +11794,7 @@ test "a service derives its stored guest from the matching launch" {
     };
     defer expectCleanup(host.releasePrepared(prepared));
     const input = try protean.contracts.encodeOwned(FairTypes.Input, frame, 0);
-    const resident = try host.start(prepared, a, input);
+    const resident = try host.start(prepared, a, input, null).result;
     try host.releaseResident(resident);
 }
 
