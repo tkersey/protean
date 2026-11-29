@@ -31,19 +31,22 @@ pub const WorkerTools = struct {
         if (self.host) |host| try host.destroy();
         self.host = null;
     }
-};
 
-pub const Runner = opaque {
-    fn host(self: *Runner) !*kosmos.Host {
-        const owner: *WorkerTools = @ptrCast(@alignCast(self));
-        if (owner.host) |held| return held;
-        const issued = try kosmos.Host.create(owner.allocator, .{
+    fn getHost(self: *WorkerTools) !*kosmos.Host {
+        if (self.host) |held| return held;
+        const issued = try kosmos.Host.create(self.allocator, .{
             .prepared = 1,
             .resident = 1,
             .runtime = 0,
         });
-        owner.host = issued;
+        self.host = issued;
         return issued;
+    }
+};
+
+pub const Runner = opaque {
+    fn owner(self: *Runner) *WorkerTools {
+        return @ptrCast(@alignCast(self));
     }
 };
 
@@ -300,12 +303,14 @@ pub fn run(
             actual.failure.bytes,
             built.interface.failure.bytes,
         )) return error.IncompatibleInterface;
-    const host = try runner.host();
-    const prepared = try host.prepare(a, built.image.bytes, kosmos.default_realization);
+    const worker = runner.owner();
+    const host = try worker.getHost();
+    const retained = worker.allocator;
+    const prepared = try host.prepare(retained, built.image.bytes, kosmos.default_realization);
     defer host.releasePrepared(prepared) catch |err| {
         std.debug.panic("tool preparation release failed: {s}", .{@errorName(err)});
     };
-    const resident = try host.start(prepared, a, input);
+    const resident = try host.start(prepared, retained, input);
     defer host.discardResident(resident) catch |err| {
         std.debug.panic("tool resident discard failed: {s}", .{@errorName(err)});
     };

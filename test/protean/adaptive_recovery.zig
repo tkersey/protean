@@ -483,6 +483,17 @@ fn checkCatalogReuse(
             try std.testing.expectEqual(0, census.resident);
             try std.testing.expectEqual(0, census.prepared);
         }
+        memory.limit = memory.live;
+        try std.testing.expectError(error.OutOfMemory, engine.run(
+            worker.tools.runner(),
+            a,
+            a,
+            null,
+            product.built,
+            schema,
+            value,
+        ));
+        try std.testing.expect(memory.failed);
     }
     try std.testing.expectEqual(0, memory.live);
 }
