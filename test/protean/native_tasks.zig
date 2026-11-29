@@ -10407,6 +10407,7 @@ fn faultSettledDrive(
 }
 
 fn storageFaultSettledDrive(fixture: *FairSchedulingFixture) !void {
+    try fixture.namespace.barrier();
     const head = fixture.namespace.store.head;
     try fixture.namespace.store.database.exec(
         \\CREATE TEMP TRIGGER realization_cut_failure BEFORE INSERT ON objects BEGIN SELECT RAISE(ABORT,'injected cut failure'); END;
