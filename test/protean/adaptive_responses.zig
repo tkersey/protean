@@ -1156,7 +1156,7 @@ fn Fixture(comptime P: type) type {
                         previous.generation + 1,
                         owner.store.head.generation,
                     );
-                    try directory.deleteTree(std.testing.io, "owned/seal.next");
+                    try directory.deleteFile(std.testing.io, "owned/seal.link");
                 } else try std.testing.expectEqualDeep(previous, owner.store.head);
                 try owner.close();
                 owner.* = try native.Namespace.open(
@@ -1217,10 +1217,12 @@ fn Fixture(comptime P: type) type {
                     \\CREATE TEMP TABLE context_child(parent INTEGER REFERENCES context_parent(id) DEFERRABLE INITIALLY DEFERRED);
                     \\CREATE TEMP TRIGGER context_commit_failure AFTER UPDATE ON meta BEGIN INSERT INTO context_child VALUES(1); END;
                 );
-            } else if (fault == .seal) try directory.createDir(
+            } else if (fault == .seal) try directory.hardLink(
+                "owned/seal",
+                directory,
+                "owned/seal.link",
                 std.testing.io,
-                "owned/seal.next",
-                .default_dir,
+                .{},
             );
         }
 

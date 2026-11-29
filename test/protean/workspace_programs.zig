@@ -17139,11 +17139,13 @@ fn reconstructionProcessCrash(fixture: anytype, frame: std.mem.Allocator, curren
                     if (seal or commit) {
                         const seal_path = try std.fmt.allocPrint(
                             frame,
-                            "{s}/seal.next",
+                            "{s}/seal.link",
                             .{fixture.path},
                         );
                         if (seal) {
-                            try std.Io.Dir.cwd().createDir(fixture.io, seal_path, .default_dir);
+                            const slot = try std.fmt.allocPrint(frame, "{s}/seal", .{fixture.path});
+                            const dir = std.Io.Dir.cwd();
+                            try dir.hardLink(slot, dir, seal_path, fixture.io, .{});
                         } else try fixture.namespace.store.database.exec(
                             \\CREATE TEMP TABLE controller_parent(id INTEGER PRIMARY KEY);
                             \\CREATE TEMP TABLE controller_child(parent INTEGER REFERENCES controller_parent(id) DEFERRABLE INITIALLY DEFERRED);
@@ -17158,7 +17160,7 @@ fn reconstructionProcessCrash(fixture: anytype, frame: std.mem.Allocator, curren
                                     err,
                                 );
                                 try std.testing.expect(fixture.namespace.store.fenced);
-                                if (seal) try std.Io.Dir.cwd().deleteDir(fixture.io, seal_path);
+                                if (seal) try std.Io.Dir.cwd().deleteFile(fixture.io, seal_path);
                                 try p.stop(p.phase, fixture.task, operation_id);
                                 return error.ExpectedProcessDeath;
                             };

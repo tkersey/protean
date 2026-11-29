@@ -63,7 +63,6 @@ fn inspectDirectory(a: std.mem.Allocator, io: std.Io, fd: c_int, validate_files:
             "state.sqlite-journal",
             "seal",
             "creating",
-            "seal.next",
             "state.sqlite-wal",
         }) |name| known = known or std.mem.eql(u8, name, entry.name);
         if (!known) return error.UnsafeStatePath;
@@ -89,8 +88,7 @@ fn exists(dir: c_int, name: [:0]const u8) !bool {
     return true;
 }
 
-fn refusePreviousSeal(dir: c_int, lock: c_int) !void {
-    if ((try regular(lock)).st_size != 0 or try exists(dir, "creating")) return;
+fn refusePreviousSeal(dir: c_int) !void {
     const fd = openFile(dir, "seal", c.O_RDONLY) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
@@ -257,7 +255,7 @@ pub const Namespace = struct {
         errdefer _ = c.close(lock);
         if (c.flock(lock, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
         _ = try inspectDirectory(a, io, dir, true);
-        try refusePreviousSeal(dir, lock);
+        try refusePreviousSeal(dir);
         var stat: c.struct_protean_native_stat = undefined;
         if (c.protean_native_fstat(dir, &stat) != 0) return error.StorageUnavailable;
         const identity_file = try openFile(dir, "identity", c.O_RDONLY);
@@ -314,7 +312,7 @@ pub const Namespace = struct {
         errdefer _ = c.close(lock);
         if (c.flock(lock, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
         _ = try inspectDirectory(a, io, dir, true);
-        try refusePreviousSeal(dir, lock);
+        try refusePreviousSeal(dir);
 
         try sync(dir, &degraded);
         const fresh = try prepareCreation(dir, lock, &degraded);
@@ -385,7 +383,6 @@ pub const Namespace = struct {
             "state.sqlite-wal",
             "state.sqlite-journal",
             "seal",
-            "seal.next",
         }) |name| {
             if (!try exists(dir, name)) continue;
             if (!partial) return error.CorruptState;
@@ -438,21 +435,47 @@ pub const Namespace = struct {
         return bytes[8..40].*;
     }
 
+    const slot_stride = 65536;
+    const seal_size = 2 * slot_stride;
+    const Slot = [112]u8;
+
     fn restoreSeal(self: *Namespace, fresh: bool) !void {
-        if (fresh or try self.sealNeedsRecovery()) try self.seal();
+        if (fresh) {
+            const fd = try openFile(self.directory, "seal", c.O_WRONLY | c.O_CREAT | c.O_EXCL);
+            defer _ = c.close(fd);
+            const page: [4096]u8 = @splat(0);
+            for (0..seal_size / page.len) |index| try writeAt(fd, &page, index * page.len);
+            try self.writeSlot(fd);
+        } else if (try self.sealNeedsRecovery()) try self.seal();
+    }
+
+    fn readSlot(fd: c_int, index: usize) !?journal.Head {
+        var bytes: Slot = undefined;
+        try readAt(fd, &bytes, index * slot_stride);
+        if (!std.mem.eql(u8, bytes[0..8], "AGNHD002")) return null;
+        var checksum: [32]u8 = undefined;
+        Sha256.hash(bytes[0..80], &checksum, .{});
+        if (!std.mem.eql(u8, bytes[80..112], &checksum)) return null;
+        const generation = std.mem.readInt(u64, bytes[8..16], .little);
+        if (generation % 2 != index) return null;
+        return .{
+            .generation = generation,
+            .parent = bytes[16..48].*,
+            .digest = bytes[48..80].*,
+        };
     }
 
     fn sealNeedsRecovery(self: *Namespace) !bool {
         const fd = try openFile(self.directory, "seal", c.O_RDONLY);
         defer _ = c.close(fd);
-        var bytes: [80]u8 = undefined;
-        try readExact(fd, &bytes);
-        if (!std.mem.eql(u8, bytes[0..8], "AGNHD001")) return error.CorruptState;
-        const sealed: journal.Head = .{
-            .generation = std.mem.readInt(u64, bytes[8..16], .little),
-            .parent = bytes[16..48].*,
-            .digest = bytes[48..80].*,
-        };
+        if ((try regular(fd)).st_size != seal_size) return error.CorruptState;
+        var latest: ?journal.Head = null;
+        for (0..2) |index| {
+            if (try readSlot(fd, index)) |head| {
+                if (latest == null or head.generation > latest.?.generation) latest = head;
+            }
+        }
+        const sealed = latest orelse return error.CorruptState;
         const current = self.store.head;
         if (sealed.generation == current.generation) {
             if (!std.meta.eql(sealed, current)) return error.CorruptState;
@@ -463,24 +486,24 @@ pub const Namespace = struct {
         return error.RollbackDetected;
     }
 
-    fn seal(self: *Namespace) !void {
-        errdefer self.store.fence();
-        if (try exists(self.directory, "seal.next")) {
-            if (c.unlinkat(self.directory, "seal.next", 0) != 0) return error.StorageUnavailable;
-        }
-        const fd = try openFile(self.directory, "seal.next", c.O_WRONLY | c.O_CREAT | c.O_EXCL);
-        defer _ = c.close(fd);
+    fn writeSlot(self: *Namespace, fd: c_int) !void {
         const head = self.store.head;
-        var bytes: [80]u8 = undefined;
-        @memcpy(bytes[0..8], "AGNHD001");
+        var bytes: Slot = undefined;
+        @memcpy(bytes[0..8], "AGNHD002");
         std.mem.writeInt(u64, bytes[8..16], head.generation, .little);
         @memcpy(bytes[16..48], &head.parent);
         @memcpy(bytes[48..80], &head.digest);
-        try writeAt(fd, &bytes, 0);
+        Sha256.hash(bytes[0..80], bytes[80..112], .{});
+        try writeAt(fd, &bytes, @as(usize, @intCast(head.generation % 2)) * slot_stride);
         try sync(fd, &self.degraded_durability);
-        if (c.renameat(self.directory, "seal.next", self.directory, "seal") != 0)
-            return error.StorageUnavailable;
-        try sync(self.directory, &self.degraded_durability);
+    }
+
+    fn seal(self: *Namespace) !void {
+        errdefer self.store.fence();
+        const fd = try openFile(self.directory, "seal", c.O_WRONLY);
+        defer _ = c.close(fd);
+        if ((try regular(fd)).st_size != seal_size) return error.CorruptState;
+        try self.writeSlot(fd);
     }
     pub fn commit(self: *Namespace, transition: []const u8) !void {
         try self.stage(transition);
@@ -534,7 +557,6 @@ fn auditSnapshot(a: std.mem.Allocator, path: []const u8) ![32]u8 {
         "state.sqlite-journal",
         "seal",
         "state.sqlite-wal",
-        "seal.next",
         "creating",
     }) |name| {
         hash.update(name);
@@ -853,7 +875,7 @@ test "seal failure invalidates custody after SQL commit and recovery publishes t
     const object = try owner.store.putObject("durable but not yet sealed");
     try std.testing.expectEqual(
         @as(c_int, 0),
-        c.mkdirat(owner.directory, "seal.next", 0o700),
+        c.linkat(owner.directory, "seal", owner.directory, "seal.link", 0),
     );
     try std.testing.expectError(error.UnsafeStatePath, owner.commit("seal-failure"));
     const committed = owner.store.head;
@@ -864,7 +886,7 @@ test "seal failure invalidates custody after SQL commit and recovery publishes t
     try std.testing.expectError(error.StorageUnavailable, owner.store.begin());
     try std.testing.expectEqual(
         @as(c_int, 0),
-        c.unlinkat(owner.directory, "seal.next", c.AT_REMOVEDIR),
+        c.unlinkat(owner.directory, "seal.link", 0),
     );
     try owner.close();
     live = false;
@@ -971,6 +993,32 @@ test "audit of a checkpointed WAL database leaves the sidecar absent" {
     _ = try Namespace.audit(a, io, path, handlers, null);
     try std.testing.expectEqualSlices(u8, &before, &try auditSnapshot(a, path));
     try std.testing.expect(!try exists(dir, "state.sqlite-shm"));
+}
+
+test "a torn new seal slot recovers only through the surviving parent" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var buffer: [4096]u8 = undefined;
+    const length = try temporary.dir.realPath(io, &buffer);
+    const path = try std.fmt.allocPrint(a, "{s}/torn", .{buffer[0..length]});
+    defer a.free(path);
+    var owner = try Namespace.open(a, io, path);
+    try owner.store.begin();
+    try owner.commit("first");
+    const head = owner.store.head;
+    const seal_fd = try openFile(owner.directory, "seal", c.O_RDWR);
+    defer _ = c.close(seal_fd);
+    try writeAt(seal_fd, &@as([32]u8, @splat(0)), Namespace.slot_stride + 80);
+    try owner.close();
+    owner = try Namespace.open(a, io, path);
+    try std.testing.expectEqualDeep(head, owner.store.head);
+    try std.testing.expect(!try owner.sealNeedsRecovery());
+    try owner.close();
+    try writeAt(seal_fd, "torn", Namespace.slot_stride);
+    try writeAt(seal_fd, "torn", 0);
+    try std.testing.expectError(error.CorruptState, Namespace.open(a, io, path));
 }
 
 test "bootstrap recovers unacknowledged creation and preserves an acknowledged identity" {

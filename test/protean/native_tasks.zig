@@ -4944,7 +4944,6 @@ fn namespaceAuditBytes(fixture: *FairSchedulingFixture) ![32]u8 {
         "state.sqlite-journal",
         "seal",
         "state.sqlite-wal",
-        "seal.next",
         "creating",
     }) |name| {
         hash.update(name);
@@ -8373,7 +8372,13 @@ const ReceiptLookupHarness = struct {
     ) !void {
         const seal_failure = fault == .seal;
         if (seal_failure) {
-            try h.temporary.dir.createDir(h.io, "lookup/seal.next", .default_dir);
+            try h.temporary.dir.hardLink(
+                "lookup/seal",
+                h.temporary.dir,
+                "lookup/seal.link",
+                h.io,
+                .{},
+            );
         } else if (fault == .commit) {
             // A deferred foreign-key violation permits every statement
             // and fails the actual COMMIT. The temporary trigger affects
@@ -8447,7 +8452,7 @@ const ReceiptLookupHarness = struct {
             );
             try std.testing.expect(h.namespace.store.fenced);
             try std.testing.expectError(error.StorageUnavailable, h.service.pump(h.frame));
-            try h.temporary.dir.deleteTree(h.io, "lookup/seal.next");
+            try h.temporary.dir.deleteFile(h.io, "lookup/seal.link");
         } else {
             try std.testing.expectEqualDeep(previous_head, h.namespace.store.head);
             if (fault == .commit) {
@@ -10549,7 +10554,13 @@ test "a declared controller realization with a fenced publication releases its r
     const id = try directYielder(&fixture, "fenced-yielder");
     var saved = try fixture.service.task(fixture.frame, id);
     defer saved.deinit();
-    try fixture.temporary.dir.createDir(fixture.io, "state/seal.next", .default_dir);
+    try fixture.temporary.dir.hardLink(
+        "state/seal",
+        fixture.temporary.dir,
+        "state/seal.link",
+        fixture.io,
+        .{},
+    );
     try std.testing.expectError(error.UnsafeStatePath, fixture.service.workspaceRealizeController(
         fixture.frame,
         "fenced-realization",
