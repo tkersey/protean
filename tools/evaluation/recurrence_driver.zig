@@ -554,6 +554,7 @@ const Driver = struct {
     }
 
     fn boundary(self: *Driver, a: std.mem.Allocator, name: []const u8) !Json.Value {
+        try self.service.namespace.barrier();
         _ = try self.service.namespace.store.publicationEpoch();
         const head = self.service.namespace.store.head;
         var result = try jsonValue(a, .{
@@ -688,6 +689,7 @@ const Driver = struct {
             try native.values.fromJson(bool, a, value)
         else
             false;
+        try self.service.namespace.barrier();
         var events: std.array_list.Managed(Json.Value) = .init(a);
         var attempts: std.array_list.Managed(Json.Value) = .init(a);
         var cursor = after;
@@ -843,6 +845,7 @@ const Driver = struct {
 
     fn pause(self: *Driver, a: std.mem.Allocator, params: Json.Value) !Json.Value {
         const expected = try unsigned(try field(params, "epoch"));
+        try self.service.namespace.barrier();
         _ = try self.service.namespace.store.publicationEpoch();
         if (expected != self.service.namespace.store.head.generation) return error.StaleBoundary;
         if (self.worker.future != null or self.service.work != null) return error.WorkerOutstanding;
