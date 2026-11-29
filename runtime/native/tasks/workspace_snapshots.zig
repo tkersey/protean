@@ -812,7 +812,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             runtime_ref: state.Reference,
             expected_runtime: ?state.Reference,
         ) !kosmos.RuntimeArtifact {
-            const host = self.roots.host();
+            const host = self.recordingHost();
             return if (expected_runtime) |expected| chosen: {
                 if (!std.meta.eql(runtime_ref, expected)) return error.InvalidArchive;
                 var owned = try workspaceRuntime(self, a, work.task, expected.digest, work.program);
@@ -1085,7 +1085,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             native_program: bool,
             checked: *SnapshotValidation,
         ) !void {
-            const host = self.roots.host();
+            const host = self.recordingHost();
             const prepared = try inspectionRuntime(self, self.allocator, value);
             defer task_types.releasePrepared(host, prepared);
             const checkpoint = try store(self).object(a, value.checkpoint, null);
@@ -1260,7 +1260,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.InvalidArchive;
         }
         pub fn validateCapsuleCheckpoint(
-            host: *kosmos.Host,
+            package: *kosmos.PackageHost,
             a: std.mem.Allocator,
             work: workspace.Work,
             candidate: kosmos.Resident,
@@ -1268,6 +1268,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             record_value: kosmos.Capsule.Record,
             trace: ?kosmos.Instrumentation.Output,
         ) !void {
+            const host = kosmos.recordingHost(package);
             const checkpoint = try host.checkpoint(candidate, a);
             defer a.free(checkpoint);
             try expectWorkCheckpoint(work, checkpoint);

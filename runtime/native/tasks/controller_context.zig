@@ -344,6 +344,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (work.guard) |guard| {
                 if (guard.reference_operation) |pending| a.free(pending.dependencies.items);
                 if (guard.failure) |failure| a.free(failure.bytes);
+                if (guard.reason) |text| a.free(text.bytes);
             }
             if (work.cancellation) |reason| a.free(reason.bytes);
             if (work.observer) |observer|

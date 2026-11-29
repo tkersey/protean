@@ -466,6 +466,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var updated = saved.value;
             updated.route = .{ .items = route };
             updated.last_error = null;
+            updated.last_error_reason = null;
             try self.placement_pending.ensureUnusedCapacity(self.allocator, 1);
             try store(self).begin();
             defer store(self).rollback();
@@ -512,6 +513,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             saved.value.report = report;
             saved.value.last_error = null;
+            saved.value.last_error_reason = null;
             const wake = (parent.value.cancellation != null or parent.value.terminal()) and
                 try hasLocalCustody(self, a, task_id, null);
             if (wake) {
@@ -704,6 +706,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const offered = same_transfer and custody.?.value.offer != null;
             saved.value.withdraw_requested = true;
             saved.value.last_error = null;
+            saved.value.last_error_reason = null;
             try store(self).begin();
             defer store(self).rollback();
             if (same_transfer and custody.?.value.decision != null) {

@@ -120,6 +120,9 @@ pub fn Service(comptime Types: type) type {
             const domain = @import("tasks/task_queries.zig").Operations(Types, Self);
             return domain.task(self, a, id);
         }
+        pub fn recordingHost(self: *Self) *kosmos.Host {
+            return kosmos.recordingHost(self.roots.host());
+        }
         pub fn schemaArtifact(self: *Self, id: state.Digest) !discovery.Artifact {
             const domain = @import("tasks/task_queries.zig").Operations(Types, Self);
             return domain.schemaArtifact(self, id);

@@ -389,20 +389,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             err: anyerror,
         ) !void {
             const p = @import("../placement.zig");
+            const failure = @import("kosmos").Scope.report(err);
             try store(self).begin();
             defer store(self).rollback();
             switch (kind) {
                 .move => {
                     var saved = try record(self, p.Move, a, "placement_move", id, task_id);
                     defer saved.deinit();
-                    saved.value.last_error = try name(@errorName(err));
+                    saved.value.last_error = try name(failure.name());
+                    saved.value.last_error_reason =
+                        if (failure.reason) |text| .{ .bytes = text } else null;
                     try store(self).putRecord(p.Move, "placement_move", id, task_id, saved.value);
                 },
                 .control => {
                     var saved =
                         try record(self, p.ControlRecord, a, "placement_control", id, task_id);
                     defer saved.deinit();
-                    saved.value.last_error = try name(@errorName(err));
+                    saved.value.last_error = try name(failure.name());
+                    saved.value.last_error_reason =
+                        if (failure.reason) |text| .{ .bytes = text } else null;
                     try store(self).putRecord(
                         p.ControlRecord,
                         "placement_control",
@@ -546,6 +551,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (std.meta.eql(intent.transfer, id) and custody.decision != null) {
                     saved.decision = custody.decision;
                     saved.last_error = null;
+                    saved.last_error_reason = null;
                     try store(self).begin();
                     defer store(self).rollback();
                     try store(self).putRecord(p.Move, "placement_move", id, task_id, saved.*);
@@ -575,6 +581,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return try jobs.Job.start(self.allocator, self.io, peer, input);
         }
         pub fn pumpPlacement(self: *Self, a: std.mem.Allocator) !bool {
+            return @import("kosmos").Scope.recording(advancePlacement, .{ self, a });
+        }
+        fn advancePlacement(self: *Self, a: std.mem.Allocator) !bool {
             if (self.placement_job) |running| {
                 if (!running.job.finished.load(.acquire)) return false;
                 defer {
@@ -635,6 +644,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try self.placementApplyDecision(a, saved.value.subject, decision);
                     saved.value.decision = decision;
                     saved.value.last_error = null;
+                    saved.value.last_error_reason = null;
                     try store(self).begin();
                     defer store(self).rollback();
                     try store(self).putRecord(
@@ -1060,6 +1070,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             &placement.observation,
                             "last_error",
                             try values.toJson(?state.Name, placement.a, saved.last_error),
+                        );
+                        if (saved.last_error_reason) |text| try json.put(
+                            placement.a,
+                            &placement.observation,
+                            "reason",
+                            json.string(try placement.a.dupe(u8, text.bytes)),
                         );
                         placement.queued = .{ .id = control_id, .kind = .control };
                     }

@@ -1776,11 +1776,20 @@ fn realizationOptions(b: *std.Build) Realizations {
     return .{ .product = product, .tests = tests };
 }
 
+fn nativeKosmos(b: *std.Build, package: *std.Build.Module) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("runtime/native/kosmos_refusal.zig"),
+        .target = package.resolved_target,
+        .optimize = package.optimize,
+        .imports = &.{.{ .name = "raw_kosmos", .module = package }},
+    });
+}
+
 fn nativeEnvironment(
     host_tool: *std.Build.Step.Compile,
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
-    kosmos: *std.Build.Module,
+    package: *std.Build.Module,
     data: *std.Build.Module,
     contracts: *std.Build.Module,
     horos: *std.Build.Module,
@@ -1793,6 +1802,7 @@ fn nativeEnvironment(
 ) NativeEnvironment {
     const b = host_tool.step.owner;
     const options = nativeOptions(b);
+    const kosmos = nativeKosmos(b, package);
     const launch = launchModule(b, target, optimize, kosmos, data, contracts, realizations);
     const evaluator = b.createModule(.{
         .root_source_file = b.path("runtime/native/executor.zig"),

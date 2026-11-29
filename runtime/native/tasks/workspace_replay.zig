@@ -702,9 +702,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             pending: occurrence.Occurrence,
             stage: @FieldType(@FieldType(workspace.ReplyEvidence, "rejected"), "stage"),
-            err: anyerror,
-            reason: ?[]const u8,
+            failure: @import("kosmos").Report,
         ) !Step {
+            const err = failure.failure;
             if (store(self).fenced or err == error.OutOfMemory or err == error.StorageUnavailable)
                 return err;
             return settleWorkspaceReply(
@@ -712,8 +712,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 parent,
                 pending,
-                try workspaceRejection(a, @errorName(err), reason),
-                .reject(stage, try name(@errorName(err)), reason),
+                try workspaceRejection(a, failure.name(), failure.reason),
+                .reject(stage, try name(failure.name()), failure.reason),
             );
         }
         pub fn validateHistoricalOccurrence(
@@ -1338,9 +1338,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 null;
             if (failure.stage == .authorization or failure.code.bytes.len == 0)
                 return error.InvalidArchive;
-            if (reason != null and
-                !@import("../kosmos_refusal.zig").Scope.stableCode(failure.code.bytes))
-                return error.InvalidArchive;
+            try @import("kosmos").Report.validate(failure.code.bytes, reason != null);
             if (failure.stage == .preparation) {
                 if (!workspaceCompiles(command)) return error.InvalidArchive;
             }

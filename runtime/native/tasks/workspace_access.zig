@@ -244,6 +244,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (work.guard) |guard| work.guard = try copyWorkspaceGuard(a, guard);
             errdefer if (work.guard) |guard| {
                 if (guard.failure) |failure| a.free(failure.bytes);
+                if (guard.reason) |reason| a.free(reason.bytes);
                 if (guard.reference_operation) |reference| a.free(reference.dependencies.items);
             };
             var pending: ?occurrence.Occurrence = null;
@@ -263,6 +264,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (guard.failure) |failure|
                 guard.failure = .{ .bytes = try a.dupe(u8, failure.bytes) };
             errdefer if (guard.failure) |failure| a.free(failure.bytes);
+            if (guard.reason) |text| guard.reason = .{ .bytes = try a.dupe(u8, text.bytes) };
+            errdefer if (guard.reason) |text| a.free(text.bytes);
             if (guard.reference_operation) |*pending|
                 pending.dependencies.items =
                     try a.dupe(state.Reference, pending.dependencies.items);

@@ -125,7 +125,7 @@ pub const Program = opaque {
     }
     pub fn open(
         a: std.mem.Allocator,
-        host: *kosmos.Host,
+        host: *kosmos.PackageHost,
         image: []const u8,
         selected: Realization,
     ) !*Program {
@@ -134,11 +134,12 @@ pub const Program = opaque {
     /// Runtime selection is made by the task owner after artifact approval.
     pub fn openSelected(
         a: std.mem.Allocator,
-        host: *kosmos.Host,
+        package: *kosmos.PackageHost,
         image: []const u8,
         runtime: ?kosmos.RuntimeArtifact,
         selected: Realization,
     ) !*Program {
+        const host = kosmos.recordingHost(package);
         std.debug.assert(runtime == null or selected == .core);
         const owner = try a.create(ProgramStorage);
         errdefer a.destroy(owner);
@@ -251,9 +252,9 @@ fn retireResident(
         try host.transferCheckpoint(resident, receipt);
         return .transferred;
     }
-    host.releaseResident(resident) catch |err| switch (err) {
+    host.releaseResident(resident) catch |err| switch (kosmos.Scope.code(err)) {
         error.InvalidState => return projectResident(host, resident, a, custody.provenance),
-        else => |other| return other,
+        else => return err,
     };
     return .released;
 }
@@ -265,7 +266,7 @@ fn projectResident(
     provenance: ?kosmos.Capsule.Provenance,
 ) !Ending {
     const state = host.takeCheckpoint(resident, a) catch |err| {
-        if (err != error.GuestCutUnavailable) return err;
+        if (kosmos.Scope.code(err) != error.GuestCutUnavailable) return err;
         const receipt =
             try host.publishCapsule(resident, a, .outer_execution, provenance orelse return err);
         defer a.free(receipt.capsule);
@@ -283,7 +284,7 @@ pub const Driver = opaque {
 
     pub fn open(
         a: std.mem.Allocator,
-        host: *kosmos.Host,
+        host: *kosmos.PackageHost,
         image: []const u8,
         instance: data.invocation.Instance,
     ) !*Driver {
@@ -291,7 +292,7 @@ pub const Driver = opaque {
     }
     pub fn openSelected(
         a: std.mem.Allocator,
-        host: *kosmos.Host,
+        host: *kosmos.PackageHost,
         image: []const u8,
         instance: data.invocation.Instance,
         runtime: ?kosmos.RuntimeArtifact,
@@ -307,7 +308,7 @@ pub const Driver = opaque {
     /// admission alone never installs a resident in the active owner.
     pub fn openCapsule(
         a: std.mem.Allocator,
-        host: *kosmos.Host,
+        host: *kosmos.PackageHost,
         image: []const u8,
         runtime: ?kosmos.RuntimeArtifact,
         bytes: []const u8,
@@ -319,8 +320,16 @@ pub const Driver = opaque {
         const owner = try a.create(Storage);
         errdefer a.destroy(owner);
         const prepared = program.storage().prepared;
-        const resident = host.restoreCapsule(prepared, a, bytes, verifier) catch |err|
-            return if (err == error.UnauthorizedCapsule) error.InvalidArchive else err;
+        const resident = kosmos.recordingHost(host).restoreCapsule(
+            prepared,
+            a,
+            bytes,
+            verifier,
+        ) catch |err|
+            return if (kosmos.Scope.code(err) == error.UnauthorizedCapsule)
+                error.InvalidArchive
+            else
+                err;
         owner.* = .{
             .parent = a,
             .program = program,
@@ -715,7 +724,7 @@ pub const Roots = opaque {
         owner.* = .{
             .parent = a,
             .host = issued,
-            .program = try Program.open(a, issued, image, selected),
+            .program = try Program.open(a, issued.package(), image, selected),
         };
         return @ptrCast(owner);
     }
@@ -733,8 +742,8 @@ pub const Roots = opaque {
         try owner.host.destroy();
         owner.parent.destroy(owner);
     }
-    pub fn host(self: *Roots) *kosmos.Host {
-        return self.storage().host;
+    pub fn host(self: *Roots) *kosmos.PackageHost {
+        return self.storage().host.package();
     }
     pub fn origin(
         self: *Roots,
@@ -784,7 +793,7 @@ pub const Roots = opaque {
         const owner = try a.create(RootStorage);
         errdefer a.destroy(owner);
         const program = self.storage().program;
-        const identity = try self.host().artifactIdentity(runtime);
+        const identity = try self.storage().host.artifactIdentity(runtime);
         const derived = originOf(program, referenceOf(image), identity);
         const driver = switch (derived) {
             .program => try Driver.start(a, program, instance),
@@ -804,7 +813,7 @@ pub const Roots = opaque {
     ) !*Root {
         const derived = self.origin(
             referenceOf(image),
-            if (runtime) |selected| try self.host().artifactIdentity(selected) else null,
+            if (runtime) |selected| try self.storage().host.artifactIdentity(selected) else null,
         );
         const owner = try a.create(RootStorage);
         errdefer a.destroy(owner);
@@ -1196,7 +1205,7 @@ test "driver retains publication across failed drive and transfers without alloc
     defer destroyHost(host);
     var failing = std.testing.FailingAllocator.init(a, .{});
     const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
-    const driver = try Driver.open(failing.allocator(), host, &image, instance);
+    const driver = try Driver.open(failing.allocator(), host.package(), &image, instance);
     defer driver.destroy() catch |err| {
         std.debug.panic("retired test driver destruction failed: {s}", .{@errorName(err)});
     };
@@ -1275,7 +1284,7 @@ fn expectRestoredPublication(
     image: []const u8,
     checkpoint: []const u8,
 ) !void {
-    const restored = try Driver.open(a, host, image, .{ .state = checkpoint });
+    const restored = try Driver.open(a, host.package(), image, .{ .state = checkpoint });
     defer restored.destroy() catch |err| {
         std.debug.panic("closed test driver destruction failed: {s}", .{@errorName(err)});
     };
@@ -1333,7 +1342,7 @@ test "builtin program residents start on the selected realization" {
     const host = try testHost(a);
     defer destroyHost(host);
     for ([_]Realization{ .core, .direct, .lockstep }) |selected| {
-        const program = try Program.open(a, host, &image, selected);
+        const program = try Program.open(a, host.package(), &image, selected);
         defer program.close() catch |err| {
             std.debug.panic("realization test program close failed: {s}", .{@errorName(err)});
         };
@@ -1347,7 +1356,7 @@ test "a full runtime table refuses with RegistryFull and admits again after a re
     const image = try yieldingImage();
     const host = try testHost(a);
     defer destroyHost(host);
-    const program = try Program.open(a, host, &image, .core);
+    const program = try Program.open(a, host.package(), &image, .core);
     defer program.close() catch |err| {
         std.debug.panic("capacity test program close failed: {s}", .{@errorName(err)});
     };
@@ -1364,20 +1373,20 @@ test "runtime-selected programs and drivers stay on the semantic core" {
     const image = try yieldingImage();
     const host = try testHost(a);
     defer destroyHost(host);
-    const packaged = try Program.open(a, host, &image, .direct);
+    const packaged = try Program.open(a, host.package(), &image, .direct);
     defer packaged.close() catch |err| {
         std.debug.panic("builtin test program close failed: {s}", .{@errorName(err)});
     };
     const runtime = try packaged.retainRuntime();
     defer releaseRuntime(host, runtime);
-    const selected = try Program.openSelected(a, host, &image, runtime, .core);
+    const selected = try Program.openSelected(a, host.package(), &image, runtime, .core);
     defer selected.close() catch |err| {
         std.debug.panic("selected test program close failed: {s}", .{@errorName(err)});
     };
     try std.testing.expectEqual(.core, selected.realization());
     try expectStartedRealization(a, selected, .core);
     const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
-    const driver = try Driver.openSelected(a, host, &image, instance, runtime);
+    const driver = try Driver.openSelected(a, host.package(), &image, instance, runtime);
     defer driver.destroy() catch |err| {
         std.debug.panic("selected test driver destruction failed: {s}", .{@errorName(err)});
     };
@@ -1443,7 +1452,7 @@ test "a root hands each request to the form its origin drives on every realizati
         defer launched.close() catch |err| {
             std.debug.panic("form roots close failed: {s}", .{@errorName(err)});
         };
-        const host = launched.roots.host();
+        const host = kosmos.recordingHost(launched.roots.host());
         const runtime = try foreignRuntime(a, host);
         defer releaseRuntime(host, runtime);
         for ([_]Origin{ .program, .selected }, 0..) |origin, kind| {
@@ -1499,7 +1508,7 @@ test "a root's origin follows its image and runtime wherever it is started resto
         defer launched.close() catch |err| {
             std.debug.panic("origin roots close failed: {s}", .{@errorName(err)});
         };
-        const host = launched.roots.host();
+        const host = kosmos.recordingHost(launched.roots.host());
         const packaged = try launched.roots.retainRuntime();
         defer releaseRuntime(host, packaged);
         const foreign = try foreignRuntime(a, host);

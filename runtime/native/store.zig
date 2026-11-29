@@ -307,7 +307,8 @@ pub const Store = struct {
         if (opened) try self.begin();
         defer if (opened) self.rollback();
         const statistics = @import("retention.zig").verify(self, handlers) catch |err| {
-            if (err != error.OutOfMemory and err != error.Capacity) self.fence();
+            const failure = @import("kosmos").Scope.code(err);
+            if (failure != error.OutOfMemory and failure != error.Capacity) self.fence();
             return err;
         };
         if (opened and self.sealed_generation == self.head.generation) {
@@ -336,15 +337,12 @@ pub const Store = struct {
         binding: @import("registry.zig").ProjectionBinding,
         operation: anytype,
     ) anyerror!Result {
-        const Refusals = @import("kosmos_refusal.zig").Scope;
-        const caller = Refusals.exchange(null);
-        defer _ = Refusals.exchange(caller);
         if (!self.transaction and self.sealed_generation == self.head.generation and
             (self.retention_epoch != self.integrity_epoch or self.retention_image == null or
                 !std.meta.eql(self.retention_image.?, binding.application)))
             _ = try self.auditRetention(handlers, binding.application);
         var scope = try ProjectionScope.open(self, binding);
-        const result = operation.run(@as(@import("registry.zig").ProjectionContext, .{
+        const ctx: @import("registry.zig").ProjectionContext = .{
             .allocator = a,
             .task = binding.task,
             .tenant = binding.tenant,
@@ -360,7 +358,10 @@ pub const Store = struct {
                 .read_object = ProjectionScope.read,
                 .native_scope = &scope,
             },
-        }));
+        };
+        const result = @import("kosmos").Scope.unrecorded(@TypeOf(operation).run, .{
+            operation, ctx,
+        });
         // Check and release even when the pure adapter failed. A malformed
         // proposed descendant does not invalidate intact committed ancestors.
         try scope.finish();

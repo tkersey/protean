@@ -438,7 +438,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         );
                         try inspectionSelection(observed.work, selection);
                         task_types.releasePrepared(
-                            self.roots.host(),
+                            self.recordingHost(),
                             try inspectionRuntime(self, a, observed.work),
                         );
                     },

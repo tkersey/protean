@@ -630,7 +630,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 output.value,
                 reply.value,
             );
-            const replayed = try workspaceBuildReply(self, a, program, output.value);
+            const replayed = try workspaceBuildReply(self, a, program, output.value, output.reason);
             const payload = try contracts.encodeOwned(wc.Reply, a, replayed);
             const result = try data.invocation.encodeOwned(data.invocation.Result, a, .{
                 .request_identity = pending.request,

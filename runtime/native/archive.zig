@@ -967,6 +967,10 @@ const Inspection = struct {
             )) return error.InvalidArchive;
     }
     fn placementControl(self: *Inspection, item: storage.Record("placement_control")) !void {
+        try @import("kosmos").Report.validate(
+            if (item.last_error) |failure| failure.bytes else null,
+            item.last_error_reason != null,
+        );
         const p = @import("placement.zig");
         try p.verify(p.Control, self.a, item.control, item.control.value.controller);
         if (!std.meta.eql(item.id, p.controlId(item.control.value)) or !std.meta.eql(
@@ -979,6 +983,10 @@ const Inspection = struct {
         }
     }
     fn placementMove(self: *Inspection, item: storage.Record("placement_move")) !void {
+        try @import("kosmos").Report.validate(
+            if (item.last_error) |failure| failure.bytes else null,
+            item.last_error_reason != null,
+        );
         const p = @import("placement.zig");
         const action_bytes = try self.store.object(self.a, item.action, null);
         defer self.a.free(action_bytes);

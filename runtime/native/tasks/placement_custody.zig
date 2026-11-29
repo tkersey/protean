@@ -86,7 +86,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         program.value.description.image,
                     )) return error.InvalidRuntime;
             }
-            const host = self.roots.host();
+            const host = self.recordingHost();
             const packaged = try self.roots.retainRuntime();
             defer task_types.releaseRuntime(host, packaged);
             const manifest = try host.runtimeManifest(

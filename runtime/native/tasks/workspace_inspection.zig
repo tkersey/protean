@@ -1,5 +1,4 @@
 const std = @import("std");
-const tracked = @import("../kosmos_refusal.zig").Scope.track;
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
@@ -50,21 +49,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var selected =
                     try workspaceRuntime(self, a, work.task, ref.digest, work.program);
                 defer selected.deinit();
-                return tracked(selected.host.prepareWithRuntime(
+                return selected.host.prepareWithRuntime(
                     self.allocator,
                     image,
                     selected.admitted,
-                ));
+                );
             }
-            return tracked(self.roots.prepare(self.allocator, image));
+            return self.roots.prepare(self.allocator, image);
         }
         pub fn inspectionCode(self: *Self, a: std.mem.Allocator, work: workspace.Work) ![]u8 {
-            const host = self.roots.host();
+            const host = self.recordingHost();
             const prepared = try inspectionRuntime(self, a, work);
             defer releasePrepared(host, prepared);
-            const runtime = try tracked(host.retainRuntime(prepared));
+            const runtime = try host.retainRuntime(prepared);
             defer task_types.releaseRuntime(host, runtime);
-            return tracked(host.encodeRuntime(runtime, a));
+            return host.encodeRuntime(runtime, a);
         }
         pub fn workspaceInspectionBytes(
             self: *Self,
@@ -75,7 +74,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const work = origin.observation.work;
             if (!std.meta.eql(work.task, task_id)) return error.Denied;
             try validateWorkspacePublication(self, a, task_id, origin.observation);
-            const host = self.roots.host();
+            const host = self.recordingHost();
             const prepared = try inspectionRuntime(self, a, work);
             defer releasePrepared(host, prepared);
             const code = try store(self).object(a, origin.runtime_code, null);
@@ -112,9 +111,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 selected,
                 scope,
             );
-            const value = try tracked(host.inspect(prepared, a, checkpoint, scope, mask));
+            const value = try host.inspect(prepared, a, checkpoint, scope, mask);
             errdefer a.free(value);
-            return .{ .schema = try tracked(kosmos.Views.schema(a)), .value = value };
+            return .{ .schema = try kosmos.Views.schema(a), .value = value };
         }
         fn inspectionScope(work: workspace.Work, disclosure: state.Digest) kosmos.Views.Scope {
             return .{
@@ -185,15 +184,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             defer disclosure.deinit(a);
             const identity = try operation(workspace.Inspection, a, origin);
-            const value = try tracked(self.roots.host().inspectOuter(
+            const value = try self.recordingHost().inspectOuter(
                 prepared,
                 a,
                 bytes,
                 disclosure.value,
                 identity,
-            ));
+            );
             errdefer a.free(value);
-            return .{ .schema = try tracked(kosmos.Capsule.outerViewSchema(a)), .value = value };
+            return .{ .schema = try kosmos.Capsule.outerViewSchema(a), .value = value };
         }
         fn workspaceDetailedInspection(
             self: *Self,
@@ -213,11 +212,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 selected,
             );
             defer granted.deinit(a);
-            const host = self.roots.host();
+            const host = self.recordingHost();
             const value =
-                try tracked(host.inspectDetailed(prepared, a, checkpoint, scope, granted.value));
+                try host.inspectDetailed(prepared, a, checkpoint, scope, granted.value);
             errdefer a.free(value);
-            return .{ .schema = try tracked(kosmos.Views.detailedSchema(a)), .value = value };
+            return .{ .schema = try kosmos.Views.detailedSchema(a), .value = value };
         }
         pub fn validateDelegatedValue(
             self: *Self,

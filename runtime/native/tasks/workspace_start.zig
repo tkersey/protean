@@ -229,12 +229,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     kosmos.Compiler.checker_identity,
                 );
             }
-            const host = self.roots.host();
+            const host = self.recordingHost();
             const packaged = try self.roots.retainRuntime();
             defer task_types.releaseRuntime(host, packaged);
             const driver = try evaluator.Driver.openSelected(
                 self.allocator,
-                host,
+                host.package(),
                 image,
                 .{ .initial_args = start.input },
                 if (selected) |value| value.admitted else packaged,
@@ -635,7 +635,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 null;
             defer if (heads) |items| a.free(items);
             const driver = try workspaceStartDriver(self, a, start, id, image);
-            errdefer if (!store(self).fenced) retire(self, a) catch
+            errdefer if (!store(self).fenced) kosmos.Scope.unrecorded(retire, .{ self, a }) catch
                 store(self).fence();
             return workspacePublishStartedDriver(
                 self,

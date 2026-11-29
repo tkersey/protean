@@ -204,7 +204,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
 
                 fn replay(ctx: *@This(), prepared: kosmos.Prepared, fact_key: state.Digest) !void {
-                    const host = ctx.self.roots.host();
+                    const host = ctx.self.recordingHost();
                     const execution = if (ctx.initial_checkpoint) |checkpoint|
                         try host.restore(prepared, ctx.self.allocator, checkpoint)
                     else
@@ -263,7 +263,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .control = storage.digest(encoded_control),
                         .quantum = ctx.quantum,
                     }, ctx.work);
-                    const host = ctx.self.roots.host();
+                    const host = ctx.self.recordingHost();
                     const prepared =
                         try inspectionRuntime(ctx.self, ctx.self.allocator, ctx.work);
                     defer task_types.releasePrepared(host, prepared);

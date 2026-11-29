@@ -1,14 +1,13 @@
 //! Frozen compiler work for the existing acquisition slot. No Store or Resident
 //! crosses the worker boundary; only the owner can publish program custody.
 const std = @import("std");
-const RefusalScope = @import("kosmos_refusal.zig").Scope;
+const RefusalScope = @import("kosmos").Scope;
 const c = @import("protean_contracts");
 const construction = @import("program_construction.zig");
 const registry = @import("registry.zig");
 const kosmos = @import("kosmos");
 const data = @import("horos_data");
 const state = @import("state.zig");
-const tracked = RefusalScope.track;
 
 pub const ProgramInput = struct {
     source: c.Bytes(null),
@@ -112,7 +111,7 @@ pub fn decodeOutput(a: std.mem.Allocator, bytes: []const u8) !DecodedOutput {
             .validation => |v| if (v.outcome == .validated) return error.InvalidArchive else v.code,
             else => return error.InvalidArchive,
         };
-        if (!RefusalScope.stableCode(code.bytes)) return error.InvalidArchive;
+        try kosmos.Report.validate(code.bytes, true);
         var text = try c.decodeBorrowed(c.Utf8, a, bytes[consumed..]);
         defer text.deinit();
         break :blk .{ .bytes = try decoded.arena.allocator().dupe(u8, text.value.bytes) };
@@ -140,10 +139,12 @@ pub fn run(ctx: registry.Context, bytes: []const u8) ![]u8 {
 fn runProgram(ctx: registry.Context, input: ProgramInput) ![]u8 {
     var diagnostic: construction.Diagnostic = .{};
     const started = std.Io.Clock.awake.now(ctx.io);
-    var built = compile(ctx, input, &diagnostic) catch |err| {
+    var refusal: RefusalScope = .{};
+    var built = refusal.run(compile, .{ ctx, input, &diagnostic }) catch |err| {
         if (err == error.Canceled or err == error.OutOfMemory) return err;
+        const failure = refusal.caught(err);
         var rejection: Rejection = .{
-            .code = .{ .bytes = @errorName(err) },
+            .code = .{ .bytes = failure.name() },
             .phase = .{ .bytes = @tagName(diagnostic.phase) },
             .function = diagnostic.source.function,
             .term = diagnostic.source.term,
@@ -162,7 +163,7 @@ fn runProgram(ctx: registry.Context, input: ProgramInput) ![]u8 {
                 .compiler_nanoseconds = duration,
             } });
         rejection.compiler_nanoseconds = duration;
-        return c.encodeOwned(Output, ctx.allocator, .{ .rejected = rejection });
+        return encodeOutput(ctx.allocator, .{ .rejected = rejection }, failure.reason);
     };
     defer built.deinit();
     try ctx.checkCancellation();
@@ -232,14 +233,15 @@ fn runDerive(ctx: registry.Context, input: DeriveInput) ![]u8 {
     var refusal: RefusalScope = .{};
     const bytes = refusal.run(derive, .{ ctx, input }) catch |err| {
         if (err == error.Canceled or err == error.OutOfMemory) return err;
+        const failure = refusal.caught(err);
         return encodeOutput(ctx.allocator, .{ .rejected = .{
-            .code = .{ .bytes = @errorName(err) },
+            .code = .{ .bytes = failure.name() },
             .phase = .{ .bytes = "construction" },
             .function = null,
             .term = null,
             .value = null,
             .compiler_nanoseconds = elapsed(ctx.io, started),
-        } }, refusal.reason);
+        } }, failure.reason);
     };
     defer ctx.allocator.free(bytes);
     return c.encodeOwned(Output, ctx.allocator, .{ .derived = .{
@@ -265,10 +267,10 @@ fn admit(host: *kosmos.Host, a: std.mem.Allocator, bytes: []const u8) !kosmos.Ru
 fn derive(ctx: registry.Context, input: DeriveInput) ![]u8 {
     const a = ctx.allocator;
     try ctx.checkCancellation();
-    const host = try tracked(workerHost(a));
+    const host = try workerHost(a);
     defer destroyWorkerHost(host);
-    const ancestor = try tracked(admit(host, a, input.ancestor.bytes));
-    const root = try tracked(host.approvedRootIdentity(ancestor));
+    const ancestor = try admit(host, a, input.ancestor.bytes);
+    const root = try host.approvedRootIdentity(ancestor);
     if (!std.meta.eql(root, input.root))
         return error.InvalidRuntime;
     var proposal = try @import("source_records.zig").decodeRecord(
@@ -278,12 +280,12 @@ fn derive(ctx: registry.Context, input: DeriveInput) ![]u8 {
     );
     defer proposal.deinit();
     if (proposal.value.version != 1) return error.UnsupportedVersion;
-    const bytes = try tracked(host.deriveRecord(
+    const bytes = try host.deriveRecord(
         ancestor,
         a,
         input.guest.bytes,
         proposal.value.proposal,
-    ));
+    );
     errdefer a.free(bytes);
     try ctx.checkCancellation();
     return bytes;
@@ -295,7 +297,7 @@ fn runValidate(ctx: registry.Context, input: ValidateInput) ![]u8 {
     var code: []const u8 = "";
     var outcome: c.workspace.ValidationOutcome = .validated;
     refusal.run(validate, .{ ctx, input }) catch |err| {
-        code = @errorName(err);
+        code = refusal.caught(err).name();
         outcome = switch (@as(anyerror, err)) {
             error.OutOfMemory, error.Capacity, error.Limit => .resource_exhausted,
             error.Canceled => .interrupted,
@@ -314,26 +316,26 @@ fn runValidate(ctx: registry.Context, input: ValidateInput) ![]u8 {
 fn validate(ctx: registry.Context, input: ValidateInput) !void {
     const a = ctx.allocator;
     try ctx.checkCancellation();
-    const host = try tracked(workerHost(a));
+    const host = try workerHost(a);
     defer destroyWorkerHost(host);
-    const ancestor = try tracked(admit(host, a, input.ancestor.bytes));
-    const candidate = try tracked(admit(host, a, input.candidate.bytes));
-    const manifest = try tracked(host.runtimeManifest(candidate, a));
+    const ancestor = try admit(host, a, input.ancestor.bytes);
+    const candidate = try admit(host, a, input.candidate.bytes);
+    const manifest = try host.runtimeManifest(candidate, a);
     defer a.free(manifest.text);
-    const root = try tracked(host.approvedRootIdentity(ancestor));
+    const root = try host.approvedRootIdentity(ancestor);
     if (!std.meta.eql(root, input.root) or
         !std.mem.eql(u8, manifest.policy, input.checker.bytes))
     {
         return error.InvalidRuntime;
     }
-    try tracked(host.validateRuntimeAgainst(candidate, ancestor, a));
+    try host.validateRuntimeAgainst(candidate, ancestor, a);
     try ctx.checkCancellation();
 }
 
 test "record only a propagated Kosmos refusal in the active workspace scope" {
     const Probe = struct {
         fn invalid() !void {
-            _ = try RefusalScope.track(kosmos.Capsule.read(std.testing.allocator, ""));
+            _ = try kosmos.Capsule.read(std.testing.allocator, "");
         }
         fn recovered() !void {
             invalid() catch return error.InvalidInput;

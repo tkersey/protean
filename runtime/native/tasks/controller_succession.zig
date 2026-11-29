@@ -1,3 +1,4 @@
+const kosmos = @import("kosmos");
 const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
@@ -91,8 +92,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             parent: state.Task,
             operation_value: state.ControllerSuccession,
-            err: anyerror,
+            report: kosmos.Report,
         ) !Step {
+            const err = report.failure;
             if (err == error.OutOfMemory or err == error.StorageUnavailable or
                 err == error.CorruptState or err == error.CorruptObject)
                 return err;
@@ -100,8 +102,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             next.phase = if (err == error.Canceled or err == error.StaleInstructions or
                 err == error.StaleController) .aborted else .failed;
             next.diagnostic = .{ .operation = next.id, .code = .{
-                .bytes = @errorName(err),
-            }, .observation = .{ .bytes = @errorName(err) } };
+                .bytes = report.name(),
+            }, .observation = .{ .bytes = report.reason orelse report.name() } };
             if (next.conversion_work) |id| {
                 var work = try self.workspaceWork(a, parent.id, id);
                 defer work.deinit();
@@ -169,6 +171,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             id: state.Digest,
         ) !Step {
+            return @import("kosmos").Scope.recording(pumpSuccession, .{ self, a, parent, id });
+        }
+        fn pumpSuccession(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            id: state.Digest,
+        ) !Step {
             var saved = try record(
                 self,
                 state.ControllerSuccession,
@@ -182,7 +192,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (operation_value.phase != .preparing and operation_value.phase != .ready)
                 return error.CorruptState;
             controllerCutCurrent(self, a, parent, operation_value) catch |err|
-                return controllerPreparationFailure(self, a, parent, operation_value, err);
+                return controllerPreparationFailure(
+                    self,
+                    a,
+                    parent,
+                    operation_value,
+                    kosmos.Scope.report(err),
+                );
             if (operation_value.phase == .ready)
                 return activateController(self, a, parent, operation_value);
             if (operation_value.conversion_work == null) {
@@ -224,7 +240,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_value,
                 null,
             ) catch |err|
-                return controllerPreparationFailure(self, a, parent, operation_value, err);
+                return controllerPreparationFailure(
+                    self,
+                    a,
+                    parent,
+                    operation_value,
+                    kosmos.Scope.report(err),
+                );
             return .progressed;
         }
         fn pumpControllerConversion(
@@ -243,7 +265,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         a,
                         parent,
                         operation_value,
-                        error.ControllerConversionBlocked,
+                        .{ .failure = error.ControllerConversionBlocked },
                     );
                 return .idle;
             }
@@ -253,10 +275,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     a,
                     parent,
                     operation_value,
-                    if (conversion.value.outcome_kind == .cancelled)
+                    .{ .failure = if (conversion.value.outcome_kind == .cancelled)
                         error.ControllerConversionCanceled
                     else
-                        error.ControllerConversionFailed,
+                        error.ControllerConversionFailed },
                 );
             return prepareControllerBoot(self, a, parent, operation_value, conversion.value);
         }
@@ -334,12 +356,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Step {
             const id = operation_value.id;
             try retire(self, a);
-            const host = self.roots.host();
+            const host = self.recordingHost();
             const runtime = try self.roots.retainRuntime();
             defer @import("types.zig").releaseRuntime(host, runtime);
             const driver = evaluator.Driver.openSelected(
                 self.allocator,
-                host,
+                host.package(),
                 image,
                 .{ .initial_args = input },
                 runtime,
@@ -348,7 +370,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 parent,
                 operation_value,
-                err,
+                kosmos.Scope.report(err),
             );
             self.active = .{
                 .task = parent.id,
@@ -357,8 +379,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .driver = .{ .work = driver },
             };
             const publication = driver.drive(a, .none, 256) catch |err| {
+                const report = kosmos.Scope.report(err);
                 try retire(self, a);
-                return controllerPreparationFailure(self, a, parent, operation_value, err);
+                return controllerPreparationFailure(self, a, parent, operation_value, report);
             };
             defer a.free(publication.outcome);
             var outcome =
@@ -371,7 +394,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     a,
                     parent,
                     operation_value,
-                    error.InvalidControllerBoot,
+                    .{ .failure = error.InvalidControllerBoot },
                 );
             }
             var request = try data.invocation.decode(
@@ -523,6 +546,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
             response: []const u8,
         ) !ControllerHandoff {
+            return kosmos.Scope.recording(selectHandoff, .{ self, a, initial, pending, response });
+        }
+        fn selectHandoff(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            pending: occurrence.Occurrence,
+            response: []const u8,
+        ) !ControllerHandoff {
             const command = (try controllerSelection(self, a, initial, response)) orelse
                 return .ordinary;
             const canonical = try contracts.encodeOwned(wc.Adoption, a, command);
@@ -572,10 +604,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (err == error.OutOfMemory or err == error.StorageUnavailable or
                     err == error.CorruptState or err == error.CorruptObject)
                     return err;
+                const report = kosmos.Scope.report(err);
                 operation_value.phase = .rejected;
                 operation_value.diagnostic = .{ .operation = id, .code = .{
-                    .bytes = @errorName(err),
-                }, .observation = .{ .bytes = @errorName(err) } };
+                    .bytes = report.name(),
+                }, .observation = .{ .bytes = report.reason orelse report.name() } };
             }
             return saveControllerHandoff(self, a, initial, &operation_value, canonical, input);
         }

@@ -221,7 +221,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(image);
             const runtime =
                 try controllerRuntime(self, a, value.id, reference, value.controller_runtime);
-            defer task_types.releaseRuntime(self.roots.host(), runtime);
+            defer task_types.releaseRuntime(self.recordingHost(), runtime);
             return self.roots.startSelected(self.allocator, value.id, image, instance, runtime);
         }
         pub fn referenceRootDriver(
@@ -235,11 +235,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const reference = try rootImage(self, a, value);
             const image = try store(self).object(a, reference, null);
             defer a.free(image);
-            const host = self.roots.host();
+            const host = self.recordingHost();
             const runtime =
                 try controllerRuntime(self, a, value.id, reference, value.controller_runtime);
             defer task_types.releaseRuntime(host, runtime);
-            return evaluator.Driver.openSelected(self.allocator, host, image, instance, runtime);
+            return evaluator.Driver.openSelected(
+                self.allocator,
+                host.package(),
+                image,
+                instance,
+                runtime,
+            );
         }
         pub fn controllerRuntime(
             self: *Self,
@@ -408,7 +414,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             const image = try store(self).object(a, effective_image, null);
             defer a.free(image);
-            const host = self.roots.host();
+            const host = self.recordingHost();
             const runtime = try controllerRuntime(
                 self,
                 a,

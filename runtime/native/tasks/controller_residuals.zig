@@ -148,7 +148,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const binding =
                 try controllerBinding(self, a, parent, residual.controller);
             const image = try store(self).object(a, binding.image, null);
-            const host = self.roots.host();
+            const host = self.recordingHost();
             const prepared = try self.roots.prepare(self.allocator, image);
             defer task_types.releasePrepared(host, prepared);
             const checkpoint = try store(self).object(a, residual.checkpoint, null);
@@ -539,7 +539,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try controllerBinding(self, a, parent, value.controller);
             const image = try store(self).object(a, binding.image, null);
             defer a.free(image);
-            const host = self.roots.host();
+            const host = self.recordingHost();
             const runtime = try controllerRuntime(self, a, parent.id, binding.image, value.runtime);
             defer task_types.releaseRuntime(host, runtime);
             var root_control: ?[]u8 = null;
@@ -572,7 +572,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var owner: Owner = .{ .value = value };
                 break :blk try evaluator.Driver.openCapsule(
                     self.allocator,
-                    host,
+                    host.package(),
                     image,
                     runtime,
                     capsule,
@@ -583,7 +583,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer a.free(checkpoint);
                 break :blk try evaluator.Driver.openSelected(
                     self.allocator,
-                    host,
+                    host.package(),
                     image,
                     .{ .state = checkpoint },
                     runtime,

@@ -339,7 +339,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer if (selected) |*item| item.deinit();
             if (selected) |item| if (!std.meta.eql(value.runtime.?, item.record.value.artifact))
                 return error.InvalidRuntime;
-            const host = self.roots.host();
+            const host = self.recordingHost();
             const packaged = try self.roots.retainRuntime();
             defer task_types.releaseRuntime(host, packaged);
             const runtime = if (selected) |item| item.admitted else packaged;
@@ -354,7 +354,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 );
             } else try evaluator.Driver.openSelected(
                 self.allocator,
-                host,
+                host.package(),
                 image,
                 .{ .state = checkpoint },
                 runtime,

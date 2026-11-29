@@ -228,7 +228,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(bytes);
             const refs = [_]?state.Reference{ prior.runtime, selected.runtime };
             const capsules = [_]state.Reference{ selected.source, selected.target };
-            const host = self.roots.host();
+            const host = self.recordingHost();
             for (refs, capsules, selected.dependencies.items[0..2]) |ref, capsule_ref, code_ref| {
                 const runtime = try controllerRuntime(self, a, parent.id, guest, ref);
                 defer releaseRuntime(host, runtime);
@@ -476,7 +476,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 null;
             defer if (selected) |*value| value.deinit();
             const target = if (selected) |value| value.record.value.artifact else null;
-            const host = self.roots.host();
+            const host = self.recordingHost();
             const runtime = try controllerRuntime(self, a, task_id, image, target);
             defer releaseRuntime(host, runtime);
             if (target != null) try requireSemanticPolicy(
@@ -510,7 +510,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const driver = try resident(self, a, parent);
             const source_code = try driver.runtimeBytes(a);
             defer a.free(source_code);
-            const target_code = try self.roots.host().encodeRuntime(runtime, a);
+            const target_code = try self.recordingHost().encodeRuntime(runtime, a);
             defer a.free(target_code);
             var publisher: ControllerRealizationPublisher = .{
                 .host = self,
@@ -718,7 +718,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: state.Digest,
             realization_revision: u64,
         ) !Admission {
-            const host = self.roots.host();
+            const host = self.recordingHost();
             const target_artifact = if (selected.*) |item|
                 try host.copyRuntime(item.admitted)
             else
@@ -908,7 +908,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             const code = try store(self).object(a, runtime_ref, null);
             defer a.free(code);
-            const host = self.roots.host();
+            const host = self.recordingHost();
             const selected = try selectCapsuleRuntime(self, a, work, runtime_ref, expected_runtime);
             defer releaseRuntime(host, selected);
             const prepared = try host.prepareWithRuntime(self.allocator, image, selected);
@@ -943,7 +943,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer host.discardResident(candidate) catch @panic("invalid validation candidate");
             if (pending_operation != null) return;
             try validateCapsuleCheckpoint(
-                host,
+                host.package(),
                 a,
                 work,
                 candidate,

@@ -241,7 +241,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try rootImage(self, a, value),
                     value.controller_runtime,
                 );
-                defer @import("types.zig").releaseRuntime(self.roots.host(), runtime);
+                defer @import("types.zig").releaseRuntime(self.recordingHost(), runtime);
                 const image =
                     try store(self).object(a, try rootImage(self, a, value), null);
                 defer a.free(image);
@@ -284,7 +284,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             try retire(self, a);
             if (self.runtime_cache) |cached| {
-                @import("types.zig").releaseRuntime(self.roots.host(), cached.artifact);
+                @import("types.zig").releaseRuntime(self.recordingHost(), cached.artifact);
                 self.runtime_cache = null;
             }
             if (self.owns_roots) try self.roots.close();

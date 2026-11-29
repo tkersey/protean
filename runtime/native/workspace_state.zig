@@ -194,6 +194,7 @@ pub const Guard = struct {
     guest_quantum: u64 = 0,
     disposition: enum { ready, agreed, incomplete, diverged } = .ready,
     failure: ?state.Name = null,
+    reason: ?contracts.Utf8 = null,
     agreed_segments: u64 = 0,
     reference_nanoseconds: u64 = 0,
     candidate_nanoseconds: u64 = 0,

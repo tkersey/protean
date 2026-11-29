@@ -1,6 +1,5 @@
 //! One checked source build owner. It never executes the authored algorithm.
 const std = @import("std");
-const tracked = @import("kosmos_refusal.zig").Scope.track;
 const horos = @import("horos");
 const data = @import("horos_data");
 const protean = @import("protean");
@@ -216,7 +215,7 @@ pub fn semanticSource(
 
 fn exportSource(arena: std.mem.Allocator, runtime: []const u8) !kosmos.Compiler.ExportedSource {
     const identity = @import("store.zig").digest(runtime);
-    const exported = try tracked(kosmos.Compiler.exportSource(arena, runtime, identity));
+    const exported = try kosmos.Compiler.exportSource(arena, runtime, identity);
     if (exported.source != .lowering) return error.InvalidRuntime;
     return exported;
 }
@@ -336,7 +335,7 @@ pub fn semanticModuleValue(
         },
     };
     if (references) {
-        const indexed = try tracked(kosmos.Compiler.sourceReferences(arena.allocator(), module));
+        const indexed = try kosmos.Compiler.sourceReferences(arena.allocator(), module);
         const schema = try @import("values.zig").schemaBytes(records.IndexedDocument, a);
         errdefer a.free(schema);
         const value = try contracts.encodeOwned(records.IndexedDocument, a, .{

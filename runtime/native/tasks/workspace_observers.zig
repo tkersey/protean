@@ -3,7 +3,6 @@ const contracts = @import("protean_contracts");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const kosmos = @import("kosmos");
 const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
@@ -413,7 +412,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(operation_id);
             _ = workspaceObserve(self, a, operation_id, work.task, selection) catch |err| {
                 const diagnostic: @FieldType(workspace.Observer.Incomplete, "diagnostic") =
-                    switch (@import("../kosmos_refusal.zig").Scope.code(err)) {
+                    switch (@import("kosmos").Scope.code(err)) {
                         error.InvalidDisclosure => .invalid_disclosure,
                         error.OuterCutUnavailable => .outer_cut_unavailable,
                         else => return err,
@@ -591,7 +590,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             source: workspace.WorkObservation,
         ) !void {
             const incomplete = observer.incomplete.?;
-            const host = self.roots.host();
+            const host = self.recordingHost();
             const prepared = try inspectionRuntime(self, a, source.work);
             defer task_types.releasePrepared(host, prepared);
             const code = try store(self).object(a, incomplete.runtime_code, null);
@@ -618,7 +617,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .nodes = observer.selection.source.nodes,
                 .disclosure = observer.selection.source.disclosure,
                 .runtime_code = incomplete.runtime_code,
-            }) catch |err| switch (@import("../kosmos_refusal.zig").Scope.code(err)) {
+            }) catch |err| switch (@import("kosmos").Scope.code(err)) {
                 error.InvalidDisclosure => return,
                 else => return err,
             };

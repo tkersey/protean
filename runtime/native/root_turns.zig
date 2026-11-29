@@ -285,14 +285,14 @@ pub const Replay = struct {
         errdefer a.free(owned);
         const host = try kosmos.Host.create(a, evaluator.host_capacities);
         errdefer destroyHost(host);
-        const core = try evaluator.Program.open(a, host, owned, .core);
+        const core = try evaluator.Program.open(a, host.package(), owned, .core);
         errdefer closeProgram(core);
         return .{
             .allocator = a,
             .host = host,
             .image = owned,
             .core = core,
-            .direct = try evaluator.Program.open(a, host, owned, .direct),
+            .direct = try evaluator.Program.open(a, host.package(), owned, .direct),
         };
     }
 
@@ -383,7 +383,7 @@ pub const Replay = struct {
                 .publication => self.direct,
             };
             lane.driver = self.open(program, recorded, store) catch |err| full: {
-                if (err != error.RegistryFull) return err;
+                if (kosmos.Scope.code(err) != error.RegistryFull) return err;
                 for (self.lanes.values()) |*lanes| for (lanes) |*other| stop(other);
                 break :full try self.open(program, recorded, store);
             };

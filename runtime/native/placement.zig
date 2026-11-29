@@ -147,6 +147,7 @@ pub const ControlRecord = struct {
     route: contracts.Vector(Succession, null) = .{ .items = &.{} },
     report: ?Signed(Report) = null,
     last_error: ?state.Name = null,
+    last_error_reason: ?contracts.Utf8 = null,
 };
 pub const Hello = struct { site: Site, native_build: Digest, challenge: Digest };
 pub const Action = struct {
@@ -256,6 +257,7 @@ pub const Move = struct {
     withdraw_requested: bool = false,
     cancelled: bool = false,
     last_error: ?state.Name = null,
+    last_error_reason: ?contracts.Utf8 = null,
 };
 /// Native stdio requests. Paths and signed peer messages never enter the
 /// authored guest or the model's placement action schema.

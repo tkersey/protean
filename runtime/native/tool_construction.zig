@@ -21,25 +21,25 @@ pub const Input = wire.Input;
 
 pub const WorkerTools = struct {
     allocator: std.mem.Allocator,
-    host: ?*kosmos.Host = null,
+    host: ?*kosmos.PackageHost = null,
 
     pub fn runner(self: *WorkerTools) *Runner {
         return @ptrCast(self);
     }
 
     pub fn deinit(self: *WorkerTools) !void {
-        if (self.host) |host| try host.destroy();
+        if (self.host) |host| try kosmos.recordingHost(host).destroy();
         self.host = null;
     }
 
     fn getHost(self: *WorkerTools) !*kosmos.Host {
-        if (self.host) |held| return held;
+        if (self.host) |held| return kosmos.recordingHost(held);
         const issued = try kosmos.Host.create(self.allocator, .{
             .prepared = 1,
             .resident = 1,
             .runtime = 0,
         });
-        self.host = issued;
+        self.host = issued.package();
         return issued;
     }
 };

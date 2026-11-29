@@ -1,5 +1,5 @@
 const std = @import("std");
-const RefusalScope = @import("../kosmos_refusal.zig").Scope;
+const RefusalScope = @import("kosmos").Scope;
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
@@ -143,19 +143,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var parent = try self.task(a, task_id);
             defer parent.deinit();
             try compatible(self, parent.value);
-            if (command == .placement) return placementModel(
+            var refusal: RefusalScope = .{};
+            if (command == .placement) return refusal.run(placementModel, .{
                 self,
                 a,
                 operation_id,
                 task_id,
                 command.placement,
-            ) catch |err| {
+            }) catch |err| {
                 if (store(self).fenced or err == error.OutOfMemory or
                     err == error.StorageUnavailable)
                     return err;
-                return workspaceRejection(a, @errorName(err), null);
+                const failure = refusal.caught(err);
+                return workspaceRejection(a, failure.name(), failure.reason);
             };
-            var refusal: RefusalScope = .{};
             const executed = refusal.run(workspaceExecute, .{
                 self,
                 a,
@@ -168,7 +169,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (store(self).fenced or err == error.OutOfMemory or
                     err == error.StorageUnavailable)
                     return err;
-                return workspaceRejection(a, @errorName(err), refusal.reason);
+                const failure = refusal.caught(err);
+                return workspaceRejection(a, failure.name(), failure.reason);
             };
             // Admission is durable. Projection failures must never rewrite it
             // as a rejected operation; callers can retry its retained receipt.
@@ -1159,7 +1161,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             diagnostic: construction.Diagnostic,
         ) !WorkspaceExecution {
             var failure = json.object();
-            try json.put(a, &failure, "error", json.string(@errorName(err)));
+            const report = RefusalScope.report(err);
+            try json.put(a, &failure, "error", json.string(report.name()));
+            if (report.reason) |reason| try json.put(a, &failure, "reason", json.string(reason));
             try json.put(a, &failure, "phase", json.string(@tagName(diagnostic.phase)));
             try json.put(
                 a,

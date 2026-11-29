@@ -210,7 +210,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
         }
         pub fn packagedRuntime(self: *Self, a: std.mem.Allocator) ![]u8 {
-            const host = self.roots.host();
+            const host = self.recordingHost();
             const runtime = try self.roots.retainRuntime();
             defer releaseRuntime(host, runtime);
             return host.encodeRuntime(runtime, a);
@@ -568,7 +568,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             ) == store(self).integrity_epoch) continue;
                         }
                         const code = try source.object(a, saved.value.artifact, null);
-                        const host = self.roots.host();
+                        const host = self.recordingHost();
                         const digest = saved.value.artifact.digest;
                         const admitted = try host.admitRuntime(self.allocator, code, digest);
                         defer releaseRuntime(host, admitted);

@@ -590,7 +590,7 @@ pub const RuntimeCache = struct {
 };
 
 pub fn packagedIdentity(roots: *evaluator.Roots) !kosmos.Digest {
-    const host = roots.host();
+    const host = kosmos.recordingHost(roots.host());
     const runtime = try roots.retainRuntime();
     defer releaseRuntime(host, runtime);
     return host.artifactIdentity(runtime);
