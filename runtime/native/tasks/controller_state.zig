@@ -8,6 +8,7 @@ const evaluator = @import("protean_evaluator");
 const kosmos = @import("kosmos");
 const json = @import("../json.zig");
 const workspace = @import("../workspace_state.zig");
+const wp = @import("../workspace_projection.zig");
 const task_types = @import("types.zig");
 const operation = task_types.operation;
 const same = task_types.same;
@@ -201,11 +202,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return value.image;
         }
         pub fn programRoot(self: *Self, a: std.mem.Allocator, value: state.Task) !bool {
+            if (value.controller_runtime != null) return false;
             const image = try rootImage(self, a, value);
-            const runtime = if (value.controller_runtime) |selected| selected.digest else null;
             return self.roots.origin(
                 .{ .digest = image.digest, .bytes = image.bytes },
-                runtime,
+                null,
             ) == .program;
         }
         pub fn rootResident(
@@ -261,9 +262,50 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var program =
                 try self.workspaceProgram(a, task_id, selected.record.value.program);
             defer program.deinit();
-            if (!std.meta.eql(ref, selected.record.value.artifact) or
+            if (!std.meta.eql(ref, try workspace.runtimeSelection(a, selected.record.value)) or
                 !std.meta.eql(image, program.value.description.image)) return error.InvalidRuntime;
             return selected.admitted;
+        }
+        pub const SuccessorBinding = struct { program: state.Digest, runtime: ?state.Reference };
+        pub fn successorBinding(
+            self: *Self,
+            a: std.mem.Allocator,
+            task: state.TaskId,
+            successor: contracts.workspace.Ref,
+        ) !SuccessorBinding {
+            if (successor.kind != .runtime) return .{
+                .program = try wp.identity(successor, .program),
+                .runtime = null,
+            };
+            const id = try wp.identity(successor, .runtime);
+            var row = try Programs.workspaceRuntimeMetadata(self, a, task, id, null);
+            defer row.deinit();
+            const policy = @import("workspace_observations.zig").Operations(Types, Self);
+            const root = try row.host.approvedRootIdentity(row.admitted);
+            try policy.requireSemanticPolicy(self, root, kosmos.Compiler.checker_identity);
+            return .{
+                .program = row.record.value.program,
+                .runtime = try workspace.runtimeSelection(a, row.record.value),
+            };
+        }
+        pub fn successionRuntime(
+            self: *Self,
+            a: std.mem.Allocator,
+            succession: state.ControllerSuccession,
+        ) !?state.Reference {
+            const bytes = try store(self).object(a, succession.command, null);
+            defer a.free(bytes);
+            var command = try contracts.decodeOwned(contracts.workspace.Adoption, a, bytes);
+            defer command.deinit();
+            const selection = try successorBinding(
+                self,
+                a,
+                succession.task,
+                command.value.successor,
+            );
+            if (!std.meta.eql(succession.successor, @as(?state.Digest, selection.program)))
+                return error.InvalidControllerBinding;
+            return selection.runtime;
         }
         pub fn rootIdentity(id: state.TaskId) state.Digest {
             return state.controllerExecutionIdentity(id);
@@ -429,6 +471,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!std.meta.eql(record_value.artifact.digest, try host.artifactIdentity(runtime)) or
                 record_value.artifact.bytes != stored.bytes)
                 return error.InvalidArchive;
+            try Realization.validateProducer(self, a, runtime, record_value);
             const code = try store(self).object(a, stored, null);
             defer a.free(code);
             try validateControllerCommand(

@@ -618,6 +618,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     frozen_input.value,
                     output.value,
                     raw.response.?,
+                    reply.value.evidence,
                     bound.value.value,
                 );
                 return;
@@ -645,10 +646,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             input: build_job.Input,
             output: build_job.Output,
             response: state.Reference,
+            evidence: ?wc.Ref,
             expected: []const u8,
         ) !void {
-            const observed =
-                try retainedSemanticObservation(self, a, task_id, input, output, response);
+            const selector = if (evidence) |ref| selected: {
+                if (ref.kind != .runtime) break :selected null;
+                break :selected try wp.identity(ref, .runtime);
+            } else null;
+            const observed = try retainedSemanticObservation(
+                self,
+                a,
+                task_id,
+                input,
+                output,
+                response,
+                selector,
+            );
             const expected_reply = try workspaceSemanticReply(self, a, task_id, observed);
             const encoded = try contracts.encodeOwned(wc.Reply, a, expected_reply);
             defer a.free(encoded);

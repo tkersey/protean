@@ -146,19 +146,91 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const policy = self.profile.semantic_construction orelse
                 return error.SemanticPolicyDenied;
             if (!policy.guard) return error.GuardPolicyDenied;
-            var candidate = try self.workspaceCandidate(
+            const resolved = try guardTarget(self, a, work, candidate_ref, true);
+            return initialGuard(resolved.reference, resolved.code);
+        }
+        const GuardTarget = struct {
+            reference: state.Reference,
+            code: state.Reference,
+            row: state.Digest,
+            kind: state.RecordKind,
+        };
+        fn guardTarget(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: workspace.Work,
+            selection: wc.Ref,
+            establish: bool,
+        ) !GuardTarget {
+            const origin = try Realization.selectionRoot(
+                self,
                 a,
                 work.task,
-                try wp.identity(candidate_ref, .candidate),
+                work.runtime,
+                work.program,
             );
+            if (selection.kind == .runtime) {
+                const id = try wp.identity(selection, .runtime);
+                var selected = try Programs.workspaceRuntimeMetadata(
+                    self,
+                    a,
+                    work.task,
+                    id,
+                    work.program,
+                );
+                defer selected.deinit();
+                const row = selected.record.value;
+                const ref = try workspace.runtimeSelection(a, row);
+                if (!std.meta.eql(ref.digest, id)) return error.InvalidRuntime;
+                const root = try selected.host.approvedRootIdentity(selected.admitted);
+                try requireSemanticPolicy(self, root, kosmos.Compiler.checker_identity);
+                try Realization.requireCompatibleRoots(self, a, origin, root);
+                return .{
+                    .reference = ref,
+                    .code = row.artifact,
+                    .row = row.id,
+                    .kind = .workspace_runtime,
+                };
+            }
+            const id = try wp.identity(selection, .candidate);
+            var candidate = try self.workspaceCandidate(a, work.task, id);
             defer candidate.deinit();
             const description = candidate.value.description;
             try requireSemanticPolicy(self, description.root, description.checker.bytes);
+            try Realization.requireCompatibleRoots(self, a, origin, description.root);
+            if (establish) try Observations.validateCandidateProduction(self, a, candidate.value);
             var program = try self.workspaceProgram(a, work.task, work.program);
             defer program.deinit();
             if (!std.meta.eql(program.value.description.image, description.guest))
                 return error.GuestIdentityMismatch;
-            return initialGuard(candidate.value.artifact, description.code);
+            return .{
+                .reference = candidate.value.artifact,
+                .code = description.code,
+                .row = candidate.value.id,
+                .kind = .workspace_candidate,
+            };
+        }
+        fn savedGuardTarget(self: *Self, a: std.mem.Allocator, work: workspace.Work) !GuardTarget {
+            const guard = work.guard orelse return error.GuardUnavailable;
+            const digest = guard.candidate.digest;
+            const kind = try guardKind(self, a, work.task, digest);
+            const ref = try wp.reference(a, kind, digest);
+            defer a.free(ref.id.bytes);
+            const target = try guardTarget(self, a, work, ref, false);
+            if (!std.meta.eql(target.reference, guard.candidate) or
+                !std.meta.eql(target.code, guard.code)) return error.InvalidArchive;
+            return target;
+        }
+        fn guardKind(
+            self: *Self,
+            a: std.mem.Allocator,
+            task: state.TaskId,
+            digest: state.Digest,
+        ) !@FieldType(wc.Ref, "kind") {
+            const key = try workspace.custodyId(a, task, digest);
+            const bytes = try store(self).recordBytes(a, "workspace_candidate", key, task);
+            defer if (bytes) |body| a.free(body);
+            return if (bytes != null) .candidate else .runtime;
         }
         fn initialGuard(candidate: state.Reference, code: state.Reference) workspace.Guard {
             return .{ .candidate = candidate, .code = code, .revision = 0 };
@@ -170,6 +242,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             } };
         }
         pub fn validateGuardSelection(
+            self: *Self,
+            a: std.mem.Allocator,
+            task: state.TaskId,
             item: state.WorkPublication,
             prior: state.WorkPublication,
             command: workspace.PublicationCommand,
@@ -195,7 +270,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         !equalGuards(guard, initialGuard(guard.candidate, guard.code)) or
                         selection.realization_revision != prior.realization_revision or
                         !std.meta.eql(
-                            try wp.identity(selection.candidate, .candidate),
+                            try wp.identity(selection.candidate, try guardKind(
+                                self,
+                                a,
+                                task,
+                                guard.candidate.digest,
+                            )),
                             guard.candidate.digest,
                         )) return error.InvalidArchive;
                 },
@@ -294,22 +374,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             if (work.outer_operation != null or work.cancellation != null)
                 return error.InvalidArchive;
-            var candidate =
-                try self.workspaceCandidate(a, work.task, guard.candidate.digest);
-            defer candidate.deinit();
-            if (!std.meta.eql(candidate.value.artifact, guard.candidate) or
-                !std.meta.eql(candidate.value.description.code, guard.code))
-                return error.InvalidArchive;
+            const target = try savedGuardTarget(self, a, work);
             var current = try self.workspaceWork(a, work.task, work.id);
             defer current.deinit();
             if (current.value.guard) |active|
                 if (std.meta.eql(active.candidate, guard.candidate))
                     try requireGuardPolicy(self, a, current.value);
-            try requireArchiveRecord(records, .workspace_candidate, candidate.value.id);
-            var program = try self.workspaceProgram(a, work.task, work.program);
-            defer program.deinit();
-            if (!std.meta.eql(candidate.value.description.guest, program.value.description.image))
-                return error.InvalidArchive;
+            try requireArchiveRecord(records, target.kind, target.row);
             if (guard.initialized and guard.continuation == null) return error.InvalidArchive;
             if (guard.continuation != null and guard.disposition != .agreed) {
                 phase = "candidate continuation";
@@ -421,17 +492,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
         }
         fn requireGuardPolicy(self: *Self, a: std.mem.Allocator, work: workspace.Work) !void {
-            const guard = work.guard orelse return error.GuardUnavailable;
             const policy = self.profile.semantic_construction orelse return error.GuardPolicyDenied;
             if (!policy.guard) return error.GuardPolicyDenied;
-            var candidate =
-                try self.workspaceCandidate(a, work.task, guard.candidate.digest);
-            defer candidate.deinit();
-            try requireSemanticPolicy(
-                self,
-                candidate.value.description.root,
-                candidate.value.description.checker.bytes,
-            );
+            _ = try savedGuardTarget(self, a, work);
         }
         fn workspaceGuardExperiment(
             self: *Self,

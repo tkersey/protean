@@ -814,10 +814,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !kosmos.RuntimeArtifact {
             const host = self.recordingHost();
             return if (expected_runtime) |expected| chosen: {
-                if (!std.meta.eql(runtime_ref, expected)) return error.InvalidArchive;
                 var owned = try workspaceRuntime(self, a, work.task, expected.digest, work.program);
                 defer owned.deinit();
-                if (!std.meta.eql(owned.record.value.artifact, expected))
+                if (!std.meta.eql(owned.record.value.artifact, runtime_ref) or
+                    !std.meta.eql(try workspace.runtimeSelection(a, owned.record.value), expected))
                     return error.InvalidArchive;
                 break :chosen try host.copyRuntime(owned.admitted);
             } else chosen: {
@@ -878,7 +878,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var selected =
                     try workspaceRuntime(self, a, parent.id, ref.digest, value.program);
                 defer selected.deinit();
-                if (!std.meta.eql(ref, selected.record.value.artifact)) return error.InvalidArchive;
+                if (!std.meta.eql(ref, try workspace.runtimeSelection(a, selected.record.value)))
+                    return error.InvalidArchive;
                 try requireArchiveRecord(records, .workspace_runtime, selected.record.value.id);
             }
             if (value.outer_operation) |pending| {

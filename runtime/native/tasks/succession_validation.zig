@@ -277,7 +277,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const image =
                     try store(self).objectContent(a, successor.description.image, null);
                 const host = self.recordingHost();
-                const runtime = try self.roots.retainRuntime();
+                const reference = try Controller.successionRuntime(self, a, operation_value);
+                const runtime = try Controller.controllerRuntime(
+                    self,
+                    a,
+                    parent.id,
+                    successor.description.image,
+                    reference,
+                );
                 defer @import("types.zig").releaseRuntime(host, runtime);
                 const driver = try evaluator.Driver.openSelected(
                     self.allocator,
@@ -373,7 +380,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             const successor_id = operation_value.successor orelse return error.InvalidArchive;
             const converter_id = operation_value.converter orelse return error.InvalidArchive;
-            if (!std.meta.eql(successor_id, try wp.identity(selected.successor, .program)) or
+            const binding = try Controller.successorBinding(self, a, parent.id, selected.successor);
+            if (!std.meta.eql(successor_id, binding.program) or
                 !std.meta.eql(converter_id, try wp.identity(selected.converter, .program)) or
                 selected.expected_controller_epoch != try controllerEpochAt(
                     self,

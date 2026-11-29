@@ -402,7 +402,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     );
                     defer candidate.deinit();
                     const d = candidate.value.description;
-                    try requireSemanticPolicy(self, d.root, d.checker.bytes);
                     const ancestor = try store(self).object(a, d.ancestor, null);
                     defer a.free(ancestor);
                     const code = try store(self).object(a, d.code, null);
@@ -451,7 +450,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 parent.id,
                 selected,
-                ancestor.admitted,
+                ancestor,
                 root,
                 checker,
                 basis.value,
@@ -462,7 +461,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             task_id: state.TaskId,
             selected: @FieldType(wc.Program, "derive"),
-            ancestor: kosmos.RuntimeArtifact,
+            ancestor: task_types.SemanticRuntime,
             root: state.Digest,
             checker: []const u8,
             basis: workspace.ReadObservation,
@@ -472,7 +471,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer program.deinit();
             const image = try store(self).object(a, program.value.description.image, null);
             defer a.free(image);
-            const root_bytes = try self.recordingHost().encodeRuntime(ancestor, a);
+            const root_bytes = try ancestor.host.encodeRuntime(ancestor.admitted, a);
             defer a.free(root_bytes);
             const proposal = try workspaceProposal(self, a, task_id, selected.proposal);
             defer a.free(proposal);
@@ -627,17 +626,40 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             phase = "retained observation";
             var output = try build_job.decodeOutput(a, output_bytes);
             defer output.deinit();
-            const observed = try retainedSemanticObservation(
+            try validateRetainedObservation(
                 self,
                 a,
                 parent.id,
                 input.value,
                 output.value,
                 selected.output,
+                admission,
+            );
+        }
+        fn validateRetainedObservation(
+            self: *Self,
+            a: std.mem.Allocator,
+            task: state.TaskId,
+            input: build_job.Input,
+            output: build_job.Output,
+            response: state.Reference,
+            admission: WorkspaceAdmission,
+        ) !void {
+            const reference = admission.observation orelse return error.InvalidArchive;
+            const bytes = try store(self).object(a, reference, null);
+            var receipt = try contracts.decodeOwned(workspace.SemanticObservation, a, bytes);
+            defer receipt.deinit();
+            const observed = try retainedSemanticObservation(
+                self,
+                a,
+                task,
+                input,
+                output,
+                response,
+                if (receipt.value.runtime) |ref| ref.digest else null,
             );
             const expected = try contracts.encodeOwned(workspace.SemanticObservation, a, observed);
             defer a.free(expected);
-            const reference = admission.observation orelse return error.InvalidArchive;
             if (!std.meta.eql(reference, state.Reference{
                 .digest = storage.digest(expected),
                 .bytes = expected.len,
@@ -843,9 +865,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             input: build_job.DeriveInput,
             code: []const u8,
         ) !state.Reference {
+            const description = semanticCandidateDescription(input, code);
+            const code_ref = try store(self).putObject(code);
+            if (!std.meta.eql(code_ref, description.code)) return error.InvalidCandidate;
             const host = self.recordingHost();
-            const admitted =
-                try host.admitRuntime(self.allocator, code, storage.digest(code));
+            const admitted = try Programs.admitExecutionRuntime(self, code, code_ref);
             defer task_types.releaseRuntime(host, admitted);
             const manifest = try host.runtimeManifest(admitted, a);
             defer a.free(manifest.text);
@@ -857,8 +881,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             _ = try store(self).putObject(input.ancestor.bytes);
             _ = try store(self).putObject(input.guest.bytes);
             _ = try store(self).putObject(input.proposal.bytes);
-            _ = try store(self).putObject(code);
-            const description = semanticCandidateDescription(input, code);
             const bytes = try contracts.encodeOwned(workspace.CandidateArtifact, a, description);
             defer a.free(bytes);
             const artifact = try store(self).putObject(bytes);
@@ -886,6 +908,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 task_id,
                 value,
             );
+            try Programs.retainExecutionRuntime(self, admitted, manifest);
             return artifact;
         }
         fn semanticCandidateDescription(
@@ -918,6 +941,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             input: build_job.Input,
             output: build_job.Output,
             output_ref: state.Reference,
+            selector: ?state.Digest,
         ) !workspace.SemanticObservation {
             var result: workspace.SemanticObservation = .{
                 .candidate = null,
@@ -949,15 +973,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return error.InvalidArchive;
                     result.candidate = candidate.value.artifact;
                     if (validation.outcome == .validated) {
-                        var runtime = try workspaceRuntime(
+                        var runtime = try Programs.workspaceRuntimeMetadata(
                             self,
                             a,
                             task_id,
-                            candidate.value.description.code.digest,
+                            selector orelse return error.InvalidArchive,
                             candidate.value.program,
                         );
                         defer runtime.deinit();
-                        result.runtime = runtime.record.value.artifact;
+                        if (!std.meta.eql(
+                            runtime.record.value.artifact,
+                            candidate.value.description.code,
+                        )) return error.InvalidArchive;
+                        result.runtime = try workspace.runtimeSelection(a, runtime.record.value);
                     }
                 },
                 .compiled, .rejected_contract => return error.InvalidArchive,
@@ -970,47 +998,36 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             input: build_job.ValidateInput,
         ) !state.Reference {
-            var candidate =
-                try self.workspaceCandidate(a, task_id, input.candidate_ref.digest);
+            var candidate = try Observations.retainedCandidate(
+                self,
+                a,
+                task_id,
+                input.candidate_ref.digest,
+            );
             defer candidate.deinit();
             const d = candidate.value.description;
             if (!std.meta.eql(d.root, input.root) or !std.meta.eql(d.guest, input.guest) or
                 !std.meta.eql(d.code.digest, storage.digest(input.candidate.bytes)) or
                 !std.meta.eql(d.ancestor.digest, storage.digest(input.ancestor.bytes)) or
                 !same(d.checker.bytes, input.checker.bytes)) return error.InvalidCandidate;
-            const id = try workspaceContentCustody(a, task_id, d.code.digest);
-            const value: workspace.Runtime = .{
-                .id = id,
-                .task = task_id,
-                .program = candidate.value.program,
-                .artifact = d.code,
-                .validation = .{
+            const guest = try Programs.admittedGuestIdentity(self, a, d.guest);
+            const row = try Programs.storeBoundRuntime(
+                self,
+                a,
+                task_id,
+                candidate.value.program,
+                d.code,
+                guest,
+                .{
                     .candidate = candidate.value.artifact,
                     .ancestor = d.ancestor,
                     .guest = d.guest,
                     .root = d.root,
                     .checker = d.checker,
                 },
-            };
-            if (try store(self).recordBytes(a, "workspace_runtime", id, task_id)) |prior| {
-                defer a.free(prior);
-                var saved = try contracts.decodeOwned(workspace.Runtime, a, prior);
-                defer saved.deinit();
-                var canonical = value;
-                const validation = saved.value.validation orelse return error.InvalidRuntime;
-                canonical.program = saved.value.program;
-                canonical.validation.?.candidate = validation.candidate;
-                const expected = try contracts.encodeOwned(workspace.Runtime, a, canonical);
-                defer a.free(expected);
-                if (!same(prior, expected)) return error.InvalidRuntime;
-            } else try store(self).createRecord(
-                workspace.Runtime,
-                "workspace_runtime",
-                id,
-                task_id,
-                value,
             );
-            return d.code;
+            try Programs.warmExecutionRuntime(self, a, input.candidate.bytes, d.code);
+            return workspace.runtimeSelection(a, row);
         }
         pub fn workspaceSemanticObservation(
             self: *Self,
@@ -1025,7 +1042,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const output = decoded.value;
             var result = json.object();
             if (observed.candidate) |ref| {
-                var candidate = try self.workspaceCandidate(a, task_id, ref.digest);
+                var candidate = try Observations.retainedCandidate(self, a, task_id, ref.digest);
                 defer candidate.deinit();
                 result = try workspaceCandidateObservation(self, a, candidate.value);
             }
@@ -1260,7 +1277,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
                 .validation => {
                     if (input != .validate) return error.InvalidCandidate;
-                    var candidate = try self.workspaceCandidate(
+                    var candidate = try Observations.retainedCandidate(
+                        self,
                         a,
                         initial.id,
                         input.validate.candidate_ref.digest,

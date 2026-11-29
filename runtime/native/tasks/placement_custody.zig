@@ -33,7 +33,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const validateArchiveAdmissions = Occurrences.validateArchiveAdmissions;
         const validateWorkspaceArchive = Snapshots.validateWorkspaceArchive;
         const workspaceIds = Recovery.workspaceIds;
-        const workspaceRuntime = Programs.workspaceRuntime;
+        const workspaceRuntimeMetadata = Programs.workspaceRuntimeMetadata;
         const Occurrences = @import("archive_occurrences.zig").Operations(Types, Self);
         const Compiler = @import("compiler_preparation.zig").Operations(Types, Self);
         const Controller = @import("controller_state.zig").Operations(Types, Self);
@@ -65,47 +65,50 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer child.deinit();
                 if (child.value.guard != null) return error.GuardedMobilityUnsupported;
                 if (child.value.runtime) |ref| {
-                    selected = try workspaceRuntime(
+                    selected = try workspaceRuntimeMetadata(
                         self,
                         a,
                         subject.task,
                         ref.digest,
                         child.value.program,
                     );
-                    if (!std.meta.eql(ref, selected.?.record.value.artifact))
-                        return error.InvalidRuntime;
+                    const selection = try workspace.runtimeSelection(a, selected.?.record.value);
+                    if (!std.meta.eql(ref, selection)) return error.InvalidRuntime;
                 }
             } else if (parent.value.controller_runtime) |ref| {
-                selected = try workspaceRuntime(self, a, subject.task, ref.digest, null);
+                selected = try workspaceRuntimeMetadata(self, a, subject.task, ref.digest, null);
                 var program =
                     try self.workspaceProgram(a, subject.task, selected.?.record.value.program);
                 defer program.deinit();
-                if (!std.meta.eql(ref, selected.?.record.value.artifact) or
-                    !std.meta.eql(
-                        try rootImage(self, a, parent.value),
-                        program.value.description.image,
-                    )) return error.InvalidRuntime;
+                const selection = try workspace.runtimeSelection(a, selected.?.record.value);
+                const guest = try rootImage(self, a, parent.value);
+                if (!std.meta.eql(ref, selection) or !std.meta.eql(
+                    guest,
+                    program.value.description.image,
+                )) return error.InvalidRuntime;
             }
-            const host = self.recordingHost();
-            const packaged = try self.roots.retainRuntime();
-            defer task_types.releaseRuntime(host, packaged);
-            const manifest = try host.runtimeManifest(
-                if (selected) |runtime| runtime.admitted else packaged,
-                a,
-            );
+            const manifest = if (selected) |runtime|
+                try runtime.host.runtimeManifest(runtime.admitted, a)
+            else packaged: {
+                const host = self.recordingHost();
+                const runtime = try self.roots.retainRuntime();
+                defer task_types.releaseRuntime(host, runtime);
+                break :packaged try host.runtimeManifest(runtime, a);
+            };
             defer a.free(manifest.text);
             const validation = if (selected) |runtime| runtime.record.value.validation else null;
+            const root = if (validation) |fact| fact.root else if (selected != null and
+                manifest.guest == null) selected.?.record.value.artifact.digest else null;
+            const default_checker = kosmos.Compiler.checker_identity;
+            const checker = if (validation) |fact| fact.checker.bytes else default_checker;
             return .{
                 .base = storage.digest(manifest.requirements.base),
                 .admission = storage.digest(manifest.requirements.admission),
                 .bridge = storage.digest(manifest.requirements.bridge),
                 .semantics = manifest.source,
                 .private_state = storage.digest(kosmos.Capsule.identity),
-                .semantic_root = if (validation) |fact| fact.root else null,
-                .semantic_checker = if (validation) |fact|
-                    storage.digest(fact.checker.bytes)
-                else
-                    null,
+                .semantic_root = root,
+                .semantic_checker = if (root != null) storage.digest(checker) else null,
             };
         }
         pub fn placementCut(

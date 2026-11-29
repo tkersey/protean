@@ -29,7 +29,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceContentCustody = Programs.workspaceContentCustody;
         const workspaceOwnedDescriptor = Sources.workspaceOwnedDescriptor;
         const workspaceProgram = Programs.workspaceProgram;
-        const workspaceRuntime = Programs.workspaceRuntime;
+        const workspaceRuntime = Programs.workspaceRuntimeMetadata;
         const workspaceSnapshotAccess = Inspection.workspaceSnapshotAccess;
         const workspaceSnapshotRange = Inspection.workspaceSnapshotRange;
         const workspaceValueReference = Contexts.workspaceValueReference;

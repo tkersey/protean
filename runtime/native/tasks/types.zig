@@ -427,10 +427,12 @@ pub const SemanticRuntime = struct {
     host: *kosmos.Host,
     admitted: kosmos.RuntimeArtifact,
     guest: state.Reference,
-    reference: ?state.Digest = null,
+    reference: ?state.Reference = null,
+    owns_host: bool = false,
 
     pub fn deinit(value: *SemanticRuntime) void {
         releaseRuntime(value.host, value.admitted);
+        if (value.owns_host) @import("../workspace_build.zig").destroyHost(value.host);
     }
 };
 
@@ -535,8 +537,11 @@ pub const SelectedRuntime = struct {
     host: *kosmos.Host,
     admitted: kosmos.RuntimeArtifact,
     hooks: kosmos.Instrumentation.Hooks,
+    guest: state.Digest,
+    owns_host: bool = false,
     pub fn deinit(self: *SelectedRuntime) void {
         releaseRuntime(self.host, self.admitted);
+        if (self.owns_host) @import("../workspace_build.zig").destroyHost(self.host);
         self.record.deinit();
     }
 };
@@ -581,6 +586,11 @@ pub const PlacementJob = struct {
 };
 
 pub const RuntimeCache = struct {
+    selection: ?struct {
+        task: state.TaskId,
+        reference: state.Reference,
+        root: state.Digest,
+    } = null,
     epoch: u64,
     artifact: kosmos.RuntimeArtifact,
     identity: kosmos.Digest,

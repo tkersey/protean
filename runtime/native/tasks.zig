@@ -78,6 +78,8 @@ pub fn Service(comptime Types: type) type {
         checked_workspace_programs: std.AutoHashMapUnmanaged(state.Digest, u64) = .empty,
         checked_workspace_runtimes: std.AutoHashMapUnmanaged(CompilerFact, u64) = .empty,
         runtime_cache: ?RuntimeCache = null,
+        execution_runtime_admissions: if (@import("builtin").is_test) u64 else void =
+            if (@import("builtin").is_test) 0 else {},
         compiler_facts: ?*CompilerFacts = null,
         root_drive_probe: if (@import("builtin").is_test) ?*const fn () anyerror!void else void =
             if (@import("builtin").is_test) null else {},
@@ -656,6 +658,17 @@ pub fn Service(comptime Types: type) type {
         ) !Admission {
             const domain = @import("tasks/workspace_interaction.zig").Operations(Types, Self);
             return domain.workspaceInteract(self, allocator, operation_id, task_id, interaction);
+        }
+        pub fn workspaceInstallRoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            program: state.Digest,
+            bytes: []const u8,
+            expected: state.Digest,
+        ) !state.Reference {
+            const domain = @import("tasks/workspace_programs.zig").Operations(Types, Self);
+            return domain.workspaceInstallRoot(self, a, task_id, program, bytes, expected);
         }
         pub fn workspaceSpecialize(
             self: *Self,

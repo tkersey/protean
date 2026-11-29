@@ -354,10 +354,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             input: []const u8,
             image: storage.Content,
         ) !Step {
-            const id = operation_value.id;
             try retire(self, a);
             const host = self.recordingHost();
-            const runtime = try self.roots.retainRuntime();
+            const reference = try ControllerState.successionRuntime(self, a, operation_value);
+            const runtime = try ControllerState.controllerRuntime(
+                self,
+                a,
+                parent.id,
+                image.reference,
+                reference,
+            );
             defer @import("types.zig").releaseRuntime(host, runtime);
             const driver = evaluator.Driver.openSelected(
                 self.allocator,
@@ -374,7 +380,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             self.active = .{
                 .task = parent.id,
-                .subject = .{ .preparation = id },
+                .subject = .{ .preparation = operation_value.id },
                 .execution_revision = 0,
                 .driver = .{ .work = driver },
             };
@@ -425,7 +431,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 command,
                 operator,
             );
-            const successor_id = try wp.identity(command.successor, .program);
+            const binding = try ControllerState.successorBinding(
+                self,
+                a,
+                parent.id,
+                command.successor,
+            );
+            const successor_id = binding.program;
             const converter_id = try wp.identity(command.converter, .program);
             var successor = try self.workspaceProgram(a, parent.id, successor_id);
             defer successor.deinit();

@@ -161,7 +161,7 @@ const Audit = struct {
                 try state.visitObserverSource(this.audit.a, this.audit.store, ref, this.audit);
             }
         }{ .audit = self, .parent = parent };
-        try state.visitReferences(T, input, &sink);
+        try state.visitReferences(self.a, T, input, &sink);
     }
     fn taskRoots(self: *Audit) !void {
         var rows = try self.store.database.prepare(

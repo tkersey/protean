@@ -337,8 +337,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.program,
             ) else null;
             defer if (selected) |*item| item.deinit();
-            if (selected) |item| if (!std.meta.eql(value.runtime.?, item.record.value.artifact))
-                return error.InvalidRuntime;
+            if (selected) |item| if (!std.meta.eql(
+                value.runtime.?,
+                try workspace.runtimeSelection(a, item.record.value),
+            )) return error.InvalidRuntime;
             const host = self.recordingHost();
             const packaged = try self.roots.retainRuntime();
             defer task_types.releaseRuntime(host, packaged);

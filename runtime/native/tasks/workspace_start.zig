@@ -222,7 +222,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             ) else null;
             defer if (selected) |*value| value.deinit();
             if (selected) |value| {
-                if (!std.meta.eql(start.runtime.?, value.record.value.artifact))
+                if (!std.meta.eql(start.runtime.?, try workspace.runtimeSelection(
+                    a,
+                    value.record.value,
+                )))
                     return error.InvalidRuntime;
                 try requireSemanticPolicy(
                     self,

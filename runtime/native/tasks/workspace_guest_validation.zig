@@ -246,6 +246,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         before.checkpoint.?
                     else
                         ctx.work.input;
+                    const host = ctx.self.recordingHost();
+                    const prepared =
+                        try inspectionRuntime(ctx.self, ctx.self.allocator, ctx.work);
+                    defer task_types.releasePrepared(host, prepared);
                     const segment_fact = guestSegmentFact(.{
                         .input = .{
                             .digest = input_reference.digest,
@@ -255,18 +259,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             .digest = program.value.description.image.digest,
                             .bytes = program.value.description.image.bytes,
                         },
-                        .runtime = if (ctx.work.runtime) |runtime|
-                            runtime.digest
-                        else
-                            try task_types.packagedIdentity(ctx.self.roots),
+                        .runtime = try task_types.preparedIdentity(host, prepared),
                         .initial = ctx.prior == null,
                         .control = storage.digest(encoded_control),
                         .quantum = ctx.quantum,
                     }, ctx.work);
-                    const host = ctx.self.recordingHost();
-                    const prepared =
-                        try inspectionRuntime(ctx.self, ctx.self.allocator, ctx.work);
-                    defer task_types.releasePrepared(host, prepared);
                     const fact_key = guestSegmentKey(segment_fact);
                     if (try validatedGuestSegment(
                         ctx.self,

@@ -136,6 +136,29 @@ pub const Runtime = struct {
     validation: ?ValidationFact = null,
 };
 
+const binding_domain = "protean.runtime-binding/2";
+const BindingBytes = [binding_domain.len + 4 + 16 + 32 + 8 + 32]u8;
+
+pub fn runtimeBinding(task: state.TaskId, code: state.Reference, guest: state.Digest) BindingBytes {
+    var length: [8]u8 = undefined;
+    std.mem.writeInt(u64, &length, code.bytes, .little);
+    return binding_domain.* ++ [1]u8{task.len} ++ task ++ [1]u8{code.digest.len} ++
+        code.digest ++ [1]u8{length.len} ++ length ++ [1]u8{guest.len} ++ guest;
+}
+
+pub fn runtimeSelection(a: std.mem.Allocator, row: Runtime) !state.Reference {
+    if (std.meta.eql(row.id, try custodyId(a, row.task, row.artifact.digest))) return row.artifact;
+    return .{ .digest = row.id, .bytes = @sizeOf(BindingBytes) };
+}
+
+pub fn validateRuntimeBinding(a: std.mem.Allocator, row: Runtime, guest: state.Digest) !void {
+    const selection = try runtimeSelection(a, row);
+    if (std.meta.eql(selection, row.artifact)) return;
+    const binding = runtimeBinding(row.task, row.artifact, guest);
+    if (!std.meta.eql(row.id, @import("protean_content").digest(&binding)))
+        return error.InvalidRuntime;
+}
+
 pub const CandidateArtifact = struct {
     version: u32 = 1,
     ancestor: state.Reference,

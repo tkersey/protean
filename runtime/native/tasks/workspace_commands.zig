@@ -492,7 +492,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             if (ref.kind == .runtime) {
                 var selected =
-                    try workspaceRuntime(self, a, task_id, try wp.identity(ref, .runtime), null);
+                    try Programs.workspaceRuntimeMetadata(
+                        self,
+                        a,
+                        task_id,
+                        try wp.identity(ref, .runtime),
+                        null,
+                    );
                 defer selected.deinit();
                 const text = try json.canonical(
                     a,
@@ -661,7 +667,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     program_id,
                 );
                 defer selected.deinit();
-                break :blk selected.record.value.artifact;
+                break :blk try workspace.runtimeSelection(a, selected.record.value);
             } else null;
             return .{
                 .admitted = try workspaceStartAdmitted(
@@ -1459,7 +1465,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var selected = try contracts.decodeOwned(workspace.Runtime, a, bytes);
             defer selected.deinit();
             if (!std.meta.eql(selected.value.task, task_id) or !std.meta.eql(
-                selected.value.artifact.digest,
+                (try workspace.runtimeSelection(a, selected.value)).digest,
                 receipt_value.workspace.?,
             )) return error.CorruptState;
             return try workspaceRuntimeObservation(self, a, selected.value);

@@ -1716,6 +1716,362 @@ fn withWorkspaceFixture(
     try exercise(a, io, assets, &application, handlers, profile);
 }
 
+test "runtime selection checks capsule dependencies by version and position" {
+    const check = native.testing.checkCapsuleDependencies;
+    const Ref = kosmos.Capsule.Reference;
+    const artifact: Ref = .{ .digest = @splat(1), .bytes = 19 };
+    const guest: Ref = .{ .digest = @splat(2), .bytes = 11 };
+    const v1 = "kosmos.runtime-capsule/1";
+    const v2 = "kosmos.runtime-capsule/2";
+    try check(v1, artifact, guest, &.{ artifact, guest });
+    try check(v2, artifact, guest, &.{ artifact, guest, artifact });
+    try std.testing.expectError(error.InvalidRuntime, check(
+        v1,
+        artifact,
+        guest,
+        &.{ artifact, guest, artifact },
+    ));
+    try std.testing.expectError(error.InvalidRuntime, check(
+        v2,
+        artifact,
+        guest,
+        &.{ artifact, guest },
+    ));
+    try std.testing.expectError(error.InvalidRuntime, check(
+        v2,
+        artifact,
+        guest,
+        &.{ guest, artifact, artifact },
+    ));
+    try std.testing.expectError(error.InvalidRuntime, check(
+        v2,
+        artifact,
+        guest,
+        &.{ artifact, guest, .{ .digest = artifact.digest, .bytes = 0 } },
+    ));
+}
+
+test "runtime selection restores distinct guests of one generic artifact and its legacy alias" {
+    try withWorkspaceFixture("bound-runtime", "bound-runtime-test", exerciseBoundGuests);
+}
+
+const BoundGuest = struct {
+    program: [32]u8,
+    selector: native.testing.state.Reference,
+    work: [32]u8,
+    base_result: native.testing.state.Reference,
+};
+
+fn exerciseBoundGuests(
+    owner: std.mem.Allocator,
+    io: std.Io,
+    assets: native.discovery.Assets,
+    application: *native.discovery.Application,
+    handlers: native.Registry,
+    initial_profile: native.tasks.Profile,
+) !void {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var directory: [4096]u8 = undefined;
+    const length = try temp.dir.realPath(io, &directory);
+    var arena = std.heap.ArenaAllocator.init(owner);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try std.fmt.allocPrint(a, "{s}/owner", .{directory[0..length]});
+    const copy = try std.fmt.allocPrint(a, "{s}/copy", .{directory[0..length]});
+    const archive = try std.fmt.allocPrint(a, "{s}/guests.par", .{directory[0..length]});
+    var roots: [1][32]u8 = .{@splat(0)};
+    var profile = initial_profile;
+    profile.semantic_construction = .{
+        .roots = &roots,
+        .checkers = &.{kosmos.Compiler.checker_identity},
+        .guard = true,
+    };
+    var task: [16]u8 = undefined;
+    var guests: [3]BoundGuest = undefined;
+    {
+        var ns = try native.Namespace.open(owner, io, path);
+        defer support.expectCleanup(ns.close());
+        var service = try native.tasks.Service(OwnerTypes).init(
+            owner,
+            io,
+            &ns,
+            assets,
+            application,
+            handlers,
+            profile,
+        );
+        defer support.expectCleanup(service.close(owner));
+        task = (try service.submit(a, "parent", .{ 25, 5 })).receipt.task;
+        const code = try support.packagedRuntime(service.roots, a);
+        try startBoundGuests(a, &service, task, code, &roots, &guests);
+        try bindGuestGuard(a, &service, task, guests[1], guests[2]);
+        _ = try service.exportCheckpoint(a, task, archive);
+    }
+    for ([_][]const u8{ copy, path }, 0..) |destination, index| {
+        var ns = try native.Namespace.open(owner, io, destination);
+        defer support.expectCleanup(ns.close());
+        var service = try native.tasks.Service(OwnerTypes).init(
+            owner,
+            io,
+            &ns,
+            assets,
+            application,
+            handlers,
+            profile,
+        );
+        defer support.expectCleanup(service.close(owner));
+        if (index == 0) _ = try service.importCheckpoint(a, "copy", archive);
+        for (guests) |guest| try checkBoundGuest(a, &service, task, guest, index == 1);
+    }
+}
+
+fn bindGuestGuard(
+    a: std.mem.Allocator,
+    service: anytype,
+    task: [16]u8,
+    guest: BoundGuest,
+    other: BoundGuest,
+) !void {
+    var work = try service.workspaceWork(a, task, guest.work);
+    defer work.deinit();
+    const expected: contracts.workspace.Expected = .{
+        .work = try workspaceRef(a, .work, guest.work),
+        .execution_revision = work.value.execution_revision,
+        .control_revision = work.value.control_revision,
+    };
+    try std.testing.expectError(error.InvalidRuntime, service.workspaceGuard(
+        a,
+        "wrong-guard",
+        task,
+        .{ .guard = .{
+            .expected = expected,
+            .realization_revision = work.value.realization_revision,
+            .candidate = try workspaceRef(a, .runtime, other.selector.digest),
+        } },
+    ));
+    _ = try service.workspaceGuard(a, "bound-guard", task, .{ .guard = .{
+        .expected = expected,
+        .realization_revision = work.value.realization_revision,
+        .candidate = try workspaceRef(a, .runtime, guest.selector.digest),
+    } });
+}
+
+fn checkBoundGuest(
+    a: std.mem.Allocator,
+    service: anytype,
+    task: [16]u8,
+    guest: BoundGuest,
+    resume_local: bool,
+) !void {
+    var work = try service.workspaceWork(a, task, guest.work);
+    defer work.deinit();
+    try std.testing.expect(!work.value.terminal());
+    try std.testing.expectEqualDeep(guest.selector, work.value.runtime.?);
+    try std.testing.expectEqualDeep(guest.program, work.value.program);
+    var program = try service.workspaceProgram(a, task, guest.program);
+    defer program.deinit();
+    const selected = try workspaceRef(a, .runtime, guest.selector.digest);
+    const inspection = try service.workspaceCommand(a, "read", task, .{ .program = .{ .inspect = .{
+        .target = .{ .semantic_source = .{
+            .subject = .{ .runtime = selected },
+            .section = .{ .summary = .{} },
+        } },
+        .page = .{},
+    } } });
+    try std.testing.expectEqual(.observed, inspection.disposition);
+    const text = inspection.observation_json.bytes;
+    const observation = (try native.json.parseAsset(a, text, text.len)).value;
+    try std.testing.expectEqualDeep(program.value.description.image, try native.values.fromJson(
+        native.testing.state.Reference,
+        a,
+        observation.object.get("guest_image").?,
+    ));
+    if (work.value.guard) |guard| {
+        try std.testing.expectEqualDeep(guest.selector, guard.candidate);
+        if (resume_local) _ = try service.workspaceGuard(a, "release-guard", task, .{ .unguard = .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, guest.work),
+                .execution_revision = work.value.execution_revision,
+                .control_revision = work.value.control_revision,
+            },
+            .guard_revision = guard.revision,
+        } });
+    }
+    if (resume_local) try std.testing.expectEqualDeep(
+        guest.base_result,
+        try completeBoundGuest(a, service, task, guest.work),
+    );
+}
+
+fn startBoundGuests(
+    a: std.mem.Allocator,
+    service: anytype,
+    task: [16]u8,
+    code: []const u8,
+    roots: *[1][32]u8,
+    guests: *[3]BoundGuest,
+) !void {
+    const digest = native.testing.digest(code);
+    const input = try contracts.encodeOwned(u64, a, 1);
+    for (guests, 0..) |*item, index| {
+        const program = try boundGuestProgram(a, service, task, @intCast(index + 17));
+        if (index == 0) {
+            try std.testing.expectError(
+                error.SemanticPolicyDenied,
+                service.workspaceInstallRoot(a, task, program, code, digest),
+            );
+            roots[0] = digest;
+            try seedLegacyGuest(a, service, task, program, code);
+        }
+        const binding = try service.workspaceInstallRoot(a, task, program, code, digest);
+        try std.testing.expect(!std.meta.eql(binding.digest, digest));
+        const selector = if (index == 0) legacy: {
+            const current = try boundGuestStart(a, service, task, "upgraded", program, binding);
+            try std.testing.expectEqual(.observed, current.disposition);
+            break :legacy native.testing.state.Reference{ .digest = digest, .bytes = code.len };
+        } else binding;
+        for (guests[0..index]) |prior| {
+            try std.testing.expect(!std.meta.eql(prior.selector, selector));
+        }
+        const base_id = try std.fmt.allocPrint(a, "base-{d}", .{index});
+        const base = try service.workspaceStart(a, base_id, task, program, input, .{});
+        const result = try completeBoundGuest(a, service, task, base.receipt.workspace.?);
+        const actual = try service.namespace.store.object(a, result, null);
+        const wanted = try contracts.encodeOwned(u64, a, @intCast(index + 17));
+        try std.testing.expectEqualSlices(u8, wanted, actual);
+        const command_id = try std.fmt.allocPrint(a, "selected-{d}", .{index});
+        const selected = try boundGuestStart(a, service, task, command_id, program, selector);
+        try std.testing.expectEqual(.observed, selected.disposition);
+        const text = selected.observation_json.bytes;
+        const json = (try native.json.parseAsset(a, text, text.len)).value;
+        item.* = .{
+            .program = program,
+            .selector = selector,
+            .work = try nativeIdentity(try native.values.fromJson(
+                contracts.workspace.Ref,
+                a,
+                json.object.get("work").?,
+            )),
+            .base_result = result,
+        };
+    }
+    try rejectMismatchedBindings(a, service, task, guests, roots);
+}
+
+fn rejectMismatchedBindings(
+    a: std.mem.Allocator,
+    service: anytype,
+    task: [16]u8,
+    guests: *const [3]BoundGuest,
+    roots: *[1][32]u8,
+) !void {
+    const digest = roots[0];
+    const denied = try boundGuestStart(
+        a,
+        service,
+        task,
+        "wrong",
+        guests[0].program,
+        guests[1].selector,
+    );
+    try std.testing.expectEqual(.rejected, denied.disposition);
+    roots[0] = @splat(0);
+    defer roots[0] = digest;
+    const revoked = try boundGuestStart(
+        a,
+        service,
+        task,
+        "revoked",
+        guests[2].program,
+        guests[2].selector,
+    );
+    try std.testing.expectEqual(.rejected, revoked.disposition);
+}
+
+fn boundGuestProgram(a: std.mem.Allocator, service: anytype, task: [16]u8, n: u64) ![32]u8 {
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    const number = try builder.scalar(u64);
+    const unit = try builder.scalar(void);
+    const entry = try builder.declare(&.{number}, number, &.{}, &.{});
+    const result = try builder.pure(try builder.constant(u64, n));
+    try builder.define(entry, try builder.term(.{ .yield_then = result }));
+    const text = try native.source_records.encode(a, builder.module(entry, unit));
+    var diagnostic: native.program_construction.Diagnostic = .{};
+    const label = try std.fmt.allocPrint(a, "guest-{d}", .{n});
+    return (try service.workspaceBuild(a, label, task, text, &diagnostic)).receipt.workspace.?;
+}
+
+fn seedLegacyGuest(
+    a: std.mem.Allocator,
+    service: anytype,
+    task: [16]u8,
+    program: [32]u8,
+    code: []const u8,
+) !void {
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const artifact = try store.putObject(code);
+    const id = try native.workspace.custodyId(a, task, artifact.digest);
+    try store.createRecord(native.workspace.Runtime, "workspace_runtime", id, task, .{
+        .id = id,
+        .task = task,
+        .program = program,
+        .artifact = artifact,
+    });
+    try service.namespace.commit("legacy-runtime");
+}
+
+fn boundGuestStart(
+    a: std.mem.Allocator,
+    service: anytype,
+    task: [16]u8,
+    label: []const u8,
+    program: [32]u8,
+    selector: native.testing.state.Reference,
+) !contracts.workspace.Reply {
+    var saved = try service.workspaceProgram(a, task, program);
+    defer saved.deinit();
+    return service.workspaceCommand(a, label, task, .{ .work = .{ .start = .{
+        .program = try workspaceRef(a, .program, program),
+        .input = .{ .inline_json = .{
+            .schema = try workspaceRef(a, .schema, saved.value.description.input_schema.digest),
+            .json_text = .{ .bytes = "\"1\"" },
+        } },
+        .runtime = .{ .selected = try workspaceRef(a, .runtime, selector.digest) },
+        .policy = .{},
+    } } });
+}
+
+fn completeBoundGuest(
+    a: std.mem.Allocator,
+    service: anytype,
+    task: [16]u8,
+    work: [32]u8,
+) !native.testing.state.Reference {
+    for (0..8) |i| {
+        var saved = try service.workspaceWork(a, task, work);
+        defer saved.deinit();
+        if (saved.value.terminal()) {
+            try std.testing.expectEqual(.completed, saved.value.outcome_kind);
+            return saved.value.result.?;
+        }
+        const label = try std.fmt.allocPrint(a, "advance-{x}-{d}", .{ &work, i });
+        _ = try service.workspaceControl(
+            a,
+            label,
+            task,
+            work,
+            saved.value.execution_revision,
+            saved.value.control_revision,
+            .advance,
+        );
+    }
+    return error.GuestDidNotFinish;
+}
+
 test "scheduler bounds cleanup scans during productive scheduling and completes idle sweeps" {
     try withWorkspaceFixture("scheduler-unit", "scheduler-test", exerciseSchedulerSweeps);
 }
@@ -2323,14 +2679,12 @@ fn runtimeSelectionSpecializeProgram(capture: anytype) !void {
     const parent = fixture.parent.*;
     const a = fixture.a.*;
     const namespace = fixture.namespace;
-    const document = capture.document.*;
-    const diagnostic = capture.diagnostic;
     const program = try service.workspaceBuild(
         scratch,
         "build",
         parent.receipt.task,
-        document,
-        &diagnostic.*,
+        capture.document.*,
+        capture.diagnostic,
     );
     // The request retains its receipt, not the compiler's completed proof
     // arenas. The service allocator still checks every temporary allocation.
@@ -2338,13 +2692,19 @@ fn runtimeSelectionSpecializeProgram(capture: anytype) !void {
     defer a.free(specialization_request_memory);
     var specialization_request = std.heap.FixedBufferAllocator.init(specialization_request_memory);
     fixture.phase.* = "runtime specialization";
-    const specialized = try service.workspaceSpecializeWithHooks(
+    const prior_admissions = service.execution_runtime_admissions;
+    var facts: @TypeOf(service.*).CompilerFacts = .{ .allocator = a };
+    defer facts.deinit();
+    const specialized = try specializeWithFacts(
+        service,
+        &facts,
         specialization_request.allocator(),
         "specialize",
         parent.receipt.task,
         program.receipt.workspace.?,
         .{ .control = true, .storage = true },
     );
+    try std.testing.expectEqual(prior_admissions + 1, service.execution_runtime_admissions);
     var specialized_observation = try contracts.decodeOwned(
         native.workspace.Runtime,
         scratch,
@@ -2366,6 +2726,7 @@ fn runtimeSelectionSpecializeProgram(capture: anytype) !void {
         .output = @as(native.testing.state.Reference, .{ .digest = @splat(0), .bytes = 0 }),
         .context = validation_context,
     };
+    try std.testing.expect(facts.entries.contains(runtime_fact));
     try std.testing.expectEqual(
         namespace.store.integrity_epoch,
         service.checked_workspace_runtimes.get(runtime_fact).?,
@@ -2377,7 +2738,23 @@ fn runtimeSelectionSpecializeProgram(capture: anytype) !void {
         .program = &program,
         .specialized = &specialized,
         .runtime_fact = &runtime_fact,
+        .facts = &facts,
     });
+}
+
+fn specializeWithFacts(
+    service: anytype,
+    facts: anytype,
+    a: std.mem.Allocator,
+    id: []const u8,
+    task: native.testing.state.TaskId,
+    program: [32]u8,
+    hooks: contracts.workspace.RuntimeHooks,
+) @TypeOf(service.workspaceSpecializeWithHooks(a, id, task, program, hooks)) {
+    const prior = service.compiler_facts;
+    service.compiler_facts = facts;
+    defer service.compiler_facts = prior;
+    return service.workspaceSpecializeWithHooks(a, id, task, program, hooks);
 }
 
 fn runtimeSelectionSpecializeAlias(capture: anytype) !void {
@@ -2390,9 +2767,11 @@ fn runtimeSelectionSpecializeAlias(capture: anytype) !void {
     const program = capture.program.*;
     const specialized = capture.specialized.*;
     try std.testing.expectEqualDeep(
-        specialized.receipt.workspace.?,
+        capture.runtime_fact.*.input.digest,
         service.runtime_cache.?.identity,
     );
+    const admissions = service.execution_runtime_admissions;
+    const retained = service.runtime_cache.?.artifact;
     try std.testing.expectEqual(
         fixture.namespace.*.store.integrity_epoch,
         service.runtime_cache.?.epoch,
@@ -2418,7 +2797,9 @@ fn runtimeSelectionSpecializeAlias(capture: anytype) !void {
     try std.testing.expect(
         !std.meta.eql(program.receipt.workspace.?, alias_program.receipt.workspace.?),
     );
-    const alias_specialized = try service.workspaceSpecializeWithHooks(
+    const alias_specialized = try specializeWithFacts(
+        service,
+        capture.facts,
         scratch,
         "specialize-alias",
         parent.receipt.task,
@@ -2426,6 +2807,8 @@ fn runtimeSelectionSpecializeAlias(capture: anytype) !void {
         .{ .control = true, .storage = true },
     );
     try std.testing.expect(!alias_specialized.replayed);
+    try std.testing.expectEqual(retained, service.runtime_cache.?.artifact);
+    try std.testing.expectEqual(admissions, service.execution_runtime_admissions);
     try std.testing.expectEqualDeep(
         specialized.receipt.workspace,
         alias_specialized.receipt.workspace,
@@ -3112,6 +3495,7 @@ fn runtimeSelectionStartTrace(capture: anytype) !void {
     {
         var request_arena = std.heap.ArenaAllocator.init(a);
         defer request_arena.deinit();
+        const prior_admissions = service.execution_runtime_admissions;
         const selected_start = try service.workspaceCommand(
             request_arena.allocator(),
             "selected-start",
@@ -3134,6 +3518,7 @@ fn runtimeSelectionStartTrace(capture: anytype) !void {
             } } },
         );
         try std.testing.expectEqual(.observed, selected_start.disposition);
+        try std.testing.expectEqual(prior_admissions, service.execution_runtime_admissions);
         const traced_json = (try native.json.parseAsset(
             scratch,
             selected_start.observation_json.bytes,
@@ -4105,10 +4490,20 @@ fn expectTerminalTraceAdmission(
     defer program.deinit();
     const store = &service.namespace.store;
     const image = try store.object(a, program.value.description.image, null);
-    const code = try store.object(a, work.runtime.?, null);
+    const selector = work.runtime orelse return error.MissingRuntime;
+    const row = try store.recordBytes(a, "workspace_runtime", selector.digest, work.task) orelse
+        return error.MissingRuntime;
+    var selected = try contracts.decodeOwned(native.workspace.Runtime, a, row);
+    defer selected.deinit();
+    try std.testing.expectEqualDeep(
+        selector,
+        try native.workspace.runtimeSelection(a, selected.value),
+    );
+    const artifact = selected.value.artifact;
+    const code = try store.object(a, artifact, null);
     const host = service.roots.host();
     const owner = service.allocator;
-    const runtime = try host.admitRuntime(owner, code, work.runtime.?.digest);
+    const runtime = try host.admitRuntime(owner, code, artifact.digest);
     defer support.expectCleanup(host.releaseRuntime(runtime));
     const prepared = try host.prepareWithRuntime(owner, image, runtime);
     defer support.expectCleanup(host.releasePrepared(prepared));

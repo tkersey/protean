@@ -1232,7 +1232,7 @@ pub const Store = struct {
                 try this.store.retainValueDirect(V, ref, item);
             }
         }{ .store = self, .parent = parent };
-        try state.visitReferences(T, value, &sink);
+        try state.visitReferences(self.allocator, T, value, &sink);
     }
     fn retainEncoded(self: *Store, comptime T: type, parent: state.Reference) !void {
         const bytes = try self.object(self.allocator, parent, null);

@@ -11,6 +11,7 @@ const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
 const construction = @import("../program_construction.zig");
 const archive_api = @import("../archive.zig");
+const build_job = @import("../workspace_build.zig");
 const task_types = @import("types.zig");
 const CompilerFact = task_types.CompilerFact;
 const SemanticReadSubject = task_types.SemanticReadSubject;
@@ -189,8 +190,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     a,
                     manifest,
                     source,
-                    parent,
-                    selected,
+                    parent.id,
+                    try wp.identity(selected, .runtime),
+                    null,
                 ),
                 .work => try semanticWorkSubject(a, manifest, source, parent, basis),
                 .controller => try semanticControllerSubject(a, manifest, source, parent, basis),
@@ -219,20 +221,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             manifest: state.Archive,
             source: anytype,
-            parent: state.Task,
-            selected: anytype,
+            task: state.TaskId,
+            selector: state.Digest,
+            expected: ?state.Reference,
         ) !SemanticReadSubject {
-            var runtime: ?state.Reference = null;
-            var guest: state.Reference = undefined;
-
-            const key = try workspace.custodyId(a, parent.id, try wp.identity(selected, .runtime));
-            const ref = archive_api.record(manifest, .workspace_runtime, key) orelse
+            const primary = archive_api.record(manifest, .workspace_runtime, selector);
+            const key = if (primary != null) selector else try workspace.custodyId(
+                a,
+                task,
+                selector,
+            );
+            const ref = primary orelse archive_api.record(manifest, .workspace_runtime, key) orelse
                 return error.InvalidArchive;
             var saved =
                 try contracts.decodeOwned(workspace.Runtime, a, try source.object(a, ref, null));
             defer saved.deinit();
-            runtime = saved.value.artifact;
-            const program_key = try workspace.custodyId(a, parent.id, saved.value.program);
+            const selected = try workspace.runtimeSelection(a, saved.value);
+            if (!std.meta.eql(selected.digest, selector) or !std.meta.eql(saved.value.task, task) or
+                !std.meta.eql(saved.value.id, key) or
+                (expected != null and !std.meta.eql(selected, expected.?)))
+                return error.InvalidArchive;
+            const program_key = try workspace.custodyId(a, task, saved.value.program);
             const program_ref = archive_api.record(manifest, .workspace_program, program_key) orelse
                 return error.InvalidArchive;
             var program = try contracts.decodeOwned(
@@ -241,9 +250,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try source.object(a, program_ref, null),
             );
             defer program.deinit();
-            guest = program.value.description.image;
-
-            return .{ .runtime = runtime, .guest = guest };
+            if (!std.meta.eql(program.value.task, task) or
+                !std.meta.eql(program.value.id, program_key) or
+                !std.meta.eql(program.value.artifact.digest, saved.value.program))
+                return error.InvalidArchive;
+            const guest = program.value.description.image;
+            const image = try source.object(a, guest, null);
+            defer a.free(image);
+            const admitted = try data.program_image.Admitted.decode(a, image);
+            defer admitted.deinit();
+            try workspace.validateRuntimeBinding(a, saved.value, admitted.identity());
+            return .{ .runtime = saved.value.artifact, .guest = guest };
+        }
+        fn semanticBoundSubject(
+            a: std.mem.Allocator,
+            manifest: state.Archive,
+            source: anytype,
+            task: state.TaskId,
+            selection: ?state.Reference,
+            guest: state.Reference,
+        ) !SemanticReadSubject {
+            const ref = selection orelse return .{ .runtime = null, .guest = guest };
+            const subject = try semanticRuntimeSubject(a, manifest, source, task, ref.digest, ref);
+            if (!std.meta.eql(subject.guest, guest)) return error.InvalidArchive;
+            return subject;
         }
         fn semanticWorkSubject(
             a: std.mem.Allocator,
@@ -252,22 +282,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             basis: workspace.ReadObservation,
         ) !SemanticReadSubject {
-            var runtime: ?state.Reference = null;
-            var guest: state.Reference = undefined;
-
             if (basis != .works or basis.works.works.items.len == 0)
                 return error.InvalidArchive;
             const observed = basis.works.works.items[0] orelse return error.InvalidArchive;
-            runtime = observed.work.runtime;
             const key = try workspace.custodyId(a, parent.id, observed.work.program);
             const ref = archive_api.record(manifest, .workspace_program, key) orelse
                 return error.InvalidArchive;
             var program =
                 try contracts.decodeOwned(workspace.Program, a, try source.object(a, ref, null));
             defer program.deinit();
-            guest = program.value.description.image;
-
-            return .{ .runtime = runtime, .guest = guest };
+            return semanticBoundSubject(
+                a,
+                manifest,
+                source,
+                parent.id,
+                observed.work.runtime,
+                program.value.description.image,
+            );
         }
         fn semanticControllerSubject(
             a: std.mem.Allocator,
@@ -276,12 +307,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             basis: workspace.ReadObservation,
         ) !SemanticReadSubject {
-            var runtime: ?state.Reference = null;
-            var guest: state.Reference = undefined;
-
             if (basis != .controller) return error.InvalidArchive;
-            runtime = basis.controller.runtime;
-            guest = parent.image;
+            var guest = parent.image;
             if (basis.controller.binding) |id| {
                 const ref = archive_api.record(manifest, .controller_binding, id) orelse
                     return error.InvalidArchive;
@@ -294,7 +321,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 guest = binding.value.image;
             }
 
-            return .{ .runtime = runtime, .guest = guest };
+            return semanticBoundSubject(
+                a,
+                manifest,
+                source,
+                parent.id,
+                basis.controller.runtime,
+                guest,
+            );
         }
         fn prepareSemanticRenderings(self: *Self, manifest: state.Archive, source: anytype) !void {
             for (manifest.records.items) |row| {
@@ -568,9 +602,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             ) == store(self).integrity_epoch) continue;
                         }
                         const code = try source.object(a, saved.value.artifact, null);
-                        const host = self.recordingHost();
+                        const host = try build_job.inspectionHost(a);
+                        defer build_job.destroyHost(host);
                         const digest = saved.value.artifact.digest;
-                        const admitted = try host.admitRuntime(self.allocator, code, digest);
+                        const admitted = try host.admitRuntime(a, code, digest);
                         defer releaseRuntime(host, admitted);
                         const declared = try host.runtimeManifest(admitted, a);
                         defer a.free(declared.text);
@@ -579,6 +614,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             a,
                             saved.value.artifact,
                             saved.value.validation,
+                            host,
                             admitted,
                             declared.lineage != null,
                             source,

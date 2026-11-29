@@ -4309,6 +4309,8 @@ fn expectSemanticCaptureSettled(
     a: std.mem.Allocator,
     captured: native.testing.state.Capture,
     cancellation: bool,
+    code: [32]u8,
+    approved: ?native.tasks.SemanticPolicy,
 ) !contracts.Decoded(contracts.workspace.Reply) {
     const store = &service.namespace.store;
     var acquired = false;
@@ -4327,10 +4329,13 @@ fn expectSemanticCaptureSettled(
         defer pending.deinit();
         if (pending.value.state == .settled_reply) {
             try std.testing.expect(!consumed);
+            try std.testing.expectEqualDeep(code, service.runtime_cache.?.identity);
+            try std.testing.expectEqual(@as(u64, 1), service.execution_runtime_admissions);
             if (!acquired and !cancellation) try expectSemanticActivationDenied(
                 service,
                 a,
                 captured,
+                approved,
             );
             acquired = true;
             try std.testing.expectEqualDeep(
@@ -4368,10 +4373,65 @@ fn expectSemanticCaptureSettled(
     return contracts.decodeOwned(contracts.workspace.Reply, a, result.value.value);
 }
 
+fn coldSemanticCode(
+    service: anytype,
+    a: std.mem.Allocator,
+    captured: native.testing.state.Capture,
+    approved: ?native.tasks.SemanticPolicy,
+) ![32]u8 {
+    try std.testing.expect(service.runtime_cache == null);
+    const store = &service.namespace.store;
+    const request = try store.object(a, captured.request, null);
+    defer a.free(request);
+    var input = try contracts.decodeOwned(native.testing.workspace_build.Input, a, request);
+    defer input.deinit();
+    if (input.value == .validate) {
+        const reference = input.value.validate.candidate_ref;
+        try std.testing.expectError(
+            error.SemanticPolicyDenied,
+            service.workspaceCandidate(a, captured.task, reference.digest),
+        );
+        const previous = service.profile.semantic_construction;
+        service.profile.semantic_construction = approved;
+        defer service.profile.semantic_construction = previous;
+        try inspectWithoutExecutionSlot(service, a, captured.task, reference);
+        try std.testing.expectEqual(@as(u64, 0), service.execution_runtime_admissions);
+        try std.testing.expect(service.runtime_cache == null);
+        return native.testing.digest(input.value.validate.candidate.bytes);
+    }
+    const response = try store.object(a, captured.response.?, null);
+    defer a.free(response);
+    var output = try native.testing.workspace_build.decodeOutput(a, response);
+    defer output.deinit();
+    return native.testing.digest(output.value.derived.artifact.bytes);
+}
+
+fn inspectWithoutExecutionSlot(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: native.testing.state.TaskId,
+    reference: native.testing.state.Reference,
+) !void {
+    const host = service.roots.host();
+    const occupied = (try kosmos.Diagnostics.census(host)).runtime;
+    var slots: [native.evaluator.host_capacities.runtime]kosmos.RuntimeArtifact = undefined;
+    var initialized: usize = 0;
+    defer for (slots[0..initialized]) |slot| support.expectCleanup(host.releaseRuntime(slot));
+    for (slots[0 .. slots.len - occupied]) |*slot| {
+        slot.* = try service.roots.retainRuntime();
+        initialized += 1;
+    }
+    try std.testing.expectError(error.RegistryFull, service.roots.retainRuntime());
+    var candidate = try service.workspaceCandidate(a, task, reference.digest);
+    defer candidate.deinit();
+    try std.testing.expectEqualDeep(reference, candidate.value.artifact);
+}
+
 fn expectSemanticActivationDenied(
     service: anytype,
     a: std.mem.Allocator,
     captured: native.testing.state.Capture,
+    approved: ?native.tasks.SemanticPolicy,
 ) !void {
     var phase: []const u8 = "decode capture";
     errdefer std.debug.print("semantic activation failed at {s}\n", .{phase});
@@ -4383,11 +4443,12 @@ fn expectSemanticActivationDenied(
     try std.testing.expect(input.value == .validate);
     const selected = input.value.validate;
     phase = "fresh validation";
-    const denied = try service.workspaceCommand(a, "revoked-validate", captured.task, .{
+    const validate: contracts.workspace.Command = .{
         .program = .{ .validate = .{
             .candidate = try workspaceRef(a, .candidate, selected.candidate_ref.digest),
         } },
-    });
+    };
+    const denied = try service.workspaceCommand(a, "revoked-validate", captured.task, validate);
     const validation_denied = std.mem.indexOf(
         u8,
         denied.observation_json.bytes,
@@ -4398,8 +4459,7 @@ fn expectSemanticActivationDenied(
     try std.testing.expectEqual(.rejected, denied.disposition);
     try std.testing.expect(validation_denied);
     phase = "runtime input";
-    var candidate = try service.workspaceCandidate(a, captured.task, selected.candidate_ref.digest);
-    defer candidate.deinit();
+    const runtime = try validatedSelection(service, a, captured.task, selected);
     var program = try service.workspaceProgram(a, captured.task, selected.program);
     defer program.deinit();
     const input_json = try native.json.canonical(
@@ -4420,11 +4480,7 @@ fn expectSemanticActivationDenied(
                 .json_text = .{ .bytes = input_json },
             } },
             .policy = .{},
-            .runtime = .{ .selected = try workspaceRef(
-                a,
-                .runtime,
-                candidate.value.description.code.digest,
-            ) },
+            .runtime = .{ .selected = runtime },
         } },
     });
     const runtime_denied = std.mem.indexOf(
@@ -4436,6 +4492,47 @@ fn expectSemanticActivationDenied(
         std.debug.print("revoked runtime start: {s}\n", .{start.observation_json.bytes});
     try std.testing.expectEqual(.rejected, start.disposition);
     try std.testing.expect(runtime_denied);
+    const previous = service.profile.semantic_construction;
+    service.profile.semantic_construction = approved;
+    defer service.profile.semantic_construction = previous;
+    try expectWarmSemanticCommand(service, a, captured.task, "warm-validate", validate, runtime);
+}
+
+fn expectWarmSemanticCommand(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: native.testing.state.TaskId,
+    operation_id: []const u8,
+    command: contracts.workspace.Command,
+    expected: contracts.workspace.Ref,
+) !void {
+    const retained = service.runtime_cache.?.artifact;
+    const admissions = service.execution_runtime_admissions;
+    const reply = try service.workspaceCommand(a, operation_id, task, command);
+    errdefer std.debug.print("{s}: {s}\n", .{ operation_id, reply.observation_json.bytes });
+    try std.testing.expectEqual(.observed, reply.disposition);
+    try std.testing.expectEqualDeep(expected, reply.evidence.?);
+    try std.testing.expectEqual(retained, service.runtime_cache.?.artifact);
+    try std.testing.expectEqual(admissions, service.execution_runtime_admissions);
+}
+
+fn validatedSelection(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: native.testing.state.TaskId,
+    selected: native.testing.workspace_build.ValidateInput,
+) !contracts.workspace.Ref {
+    try std.testing.expectError(
+        error.SemanticPolicyDenied,
+        service.workspaceCandidate(a, task, selected.candidate_ref.digest),
+    );
+    const code = selected.candidate.bytes;
+    const binding = native.workspace.runtimeBinding(
+        task,
+        .{ .digest = native.testing.digest(code), .bytes = code.len },
+        service.runtime_cache.?.guest.?,
+    );
+    return workspaceRef(a, .runtime, native.testing.digest(&binding));
 }
 
 fn expectSemanticFactsRetained(
@@ -5918,6 +6015,14 @@ fn snapshotContextRetainedCapture(fixture: anytype, validation: anytype) !void {
             fixture.candidate_ref.*.?.id.bytes,
             prepared.evidence.?.id.bytes,
         );
+        try expectWarmSemanticCommand(
+            &fixture.service.*,
+            fixture.scratch,
+            task_id,
+            "warm-derive",
+            preparation,
+            prepared.evidence.?,
+        );
     }
     try snapshotContextRetainedAcquisition(fixture, validation, label, &phase, task_id);
 }
@@ -5980,6 +6085,12 @@ fn snapshotContextRetainedAcquisition(
         &attempt,
         frozen_profile,
         &revoked,
+        try coldSemanticCode(
+            &fixture.service.*,
+            fixture.scratch,
+            captured,
+            fixture.approved_policy,
+        ),
     );
 }
 fn snapshotContextRetainedResumption(
@@ -5993,6 +6104,7 @@ fn snapshotContextRetainedResumption(
     attempt: anytype,
     frozen_profile: anytype,
     revoked: anytype,
+    code: [32]u8,
 ) !void {
     try std.testing.expectEqualStrings(frozen_profile, fixture.service.*.profile.bytes);
     try std.testing.expectEqualSlices(
@@ -6046,6 +6158,7 @@ fn snapshotContextRetainedResumption(
         task_id,
         captured,
         revoked,
+        code,
     );
 }
 fn snapshotContextRetainedSettlement(
@@ -6056,6 +6169,7 @@ fn snapshotContextRetainedSettlement(
     task_id: anytype,
     captured: anytype,
     revoked: anytype,
+    code: [32]u8,
 ) !void {
     phase.* = "settle";
     var settled = expectSemanticCaptureSettled(
@@ -6063,6 +6177,8 @@ fn snapshotContextRetainedSettlement(
         fixture.scratch,
         captured,
         !validation,
+        code,
+        fixture.approved_policy,
     ) catch |err| {
         std.debug.print("semantic settlement: {s}\n", .{@errorName(err)});
         return err;
@@ -17664,7 +17780,7 @@ fn reconstructionResponse(
 ) !Reconstruction.Response {
     const response: Reconstruction.Response = if (fixture.progress.calls < 2) blk: {
         const id = current.value.controller_interaction.?;
-        const adoption: contracts.workspace.Adoption = .{
+        var adoption: contracts.workspace.Adoption = .{
             .successor = if (fixture.progress.calls == 0) fixture.programs.*[0] else fixture.a_ref,
             .converter = fixture.programs.*[fixture.progress.calls + 1],
             .expected_controller_epoch = current.value.controller_epoch,
@@ -17674,6 +17790,17 @@ fn reconstructionResponse(
             .reason = .{ .bytes = "Change the executable evidence traversal" },
         };
         if (fixture.progress.calls == 0) {
+            if (fixture.scenario == .operator and fixture.process == null) {
+                const code = try support.packagedRuntime(fixture.service.roots, frame);
+                const selection = try fixture.service.workspaceInstallRoot(
+                    frame,
+                    fixture.task,
+                    try nativeIdentity(adoption.successor),
+                    code,
+                    try support.packagedRoot(fixture.service.roots),
+                );
+                adoption.successor = try workspaceRef(fixture.scratch, .runtime, selection.digest);
+            }
             fixture.progress.first_handoff = adoption;
             fixture.progress.first_succession = id;
         }
@@ -17915,6 +18042,12 @@ fn reconstructionOperatorReopen(fixture: anytype, frame: std.mem.Allocator) !voi
 fn reconstructionEpochIdentity(fixture: anytype, frame: std.mem.Allocator, current: anytype) !void {
     fixture.progress.epochs = @intCast(current.value.controller_epoch);
     try std.testing.expect(fixture.progress.epochs <= 2);
+    if (fixture.scenario == .operator and fixture.process == null) {
+        if (fixture.progress.epochs == 1) try std.testing.expectEqualDeep(
+            try nativeIdentity(fixture.progress.first_handoff.?.successor),
+            current.value.controller_runtime.?.digest,
+        ) else try std.testing.expect(current.value.controller_runtime == null);
+    }
     const binding = try reconstructionRecord(
         native.testing.state.ControllerBinding,
         fixture,
@@ -18589,13 +18722,20 @@ fn reconstructionSourceOwner(registry: anytype) !void {
         .manifest = manifest,
     };
     var grants: [4]native.registry.Grant = undefined;
-    const profile = try reconstructionProfile(
+    var profile = try reconstructionProfile(
         scratch,
         &grants,
         registry.handlers.*,
         application.image_identity,
     );
+    var approved = [_][32]u8{@splat(0)};
+    if (scenario == .operator and environment.process.* == null) profile.semantic_construction = .{
+        .roots = &approved,
+        .checkers = &.{kosmos.Compiler.checker_identity},
+        .guard = false,
+    };
     try reconstructionNamespaceOwner(.{
+        .approved = &approved,
         .original_source = &original_source,
         .application = &application,
         .assets = &assets,
@@ -18668,6 +18808,8 @@ fn reconstructionServiceOwner(namespace_owner: anytype) !void {
     );
     var service_open = true;
     defer if (service_open) support.expectCleanup(service.close(a));
+    if (scenario == .operator and process == null)
+        source_owner.approved.*[0] = try support.packagedRoot(service.roots);
     if (process == null and scenario == .round_trip) try reconstructionContractFailures(
         a,
         &service,

@@ -19,6 +19,27 @@ const same = task_types.same;
 const releaseRuntime = task_types.releaseRuntime;
 const releasePrepared = task_types.releasePrepared;
 
+fn inspectCapsule(
+    _: *anyopaque,
+    _: kosmos.Capsule.Reference,
+    _: kosmos.Capsule.Record,
+    _: kosmos.Capsule.Reference,
+) kosmos.Capsule.ClaimError!void {}
+
+pub fn checkCapsuleDependencies(
+    contract: []const u8,
+    artifact: kosmos.Capsule.Reference,
+    guest: kosmos.Capsule.Reference,
+    refs: []const kosmos.Capsule.Reference,
+) !void {
+    const rooted = same(contract, "kosmos.runtime-capsule/2");
+    if (!rooted and !same(contract, "kosmos.runtime-capsule/1")) return error.InvalidRuntime;
+    if (refs.len != @as(usize, if (rooted) 3 else 2) or
+        !std.meta.eql(refs[0], artifact) or !std.meta.eql(refs[1], guest))
+        return error.InvalidRuntime;
+    if (rooted and refs[2].bytes == 0) return error.InvalidRuntime;
+}
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const authorizeWorkspaceOccurrence = Access.authorizeWorkspaceOccurrence;
@@ -65,6 +86,131 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
         const Publication = @import("workspace_publication.zig").Operations(Types, Self);
         const Snapshots = @import("workspace_snapshots.zig").Operations(Types, Self);
+        pub fn selectionRoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            task: state.TaskId,
+            reference: ?state.Reference,
+            program: ?state.Digest,
+        ) !state.Digest {
+            const root = try producerRoot(self, a, task, reference, program);
+            if (reference != null) try requireSemanticPolicy(
+                self,
+                root,
+                kosmos.Compiler.checker_identity,
+            );
+            return root;
+        }
+        fn producerRoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            task: state.TaskId,
+            reference: ?state.Reference,
+            program: ?state.Digest,
+        ) !state.Digest {
+            if (reference) |ref| {
+                var row = try Programs.workspaceRuntimeMetadata(self, a, task, ref.digest, program);
+                defer row.deinit();
+                if (!std.meta.eql(ref, try workspace.runtimeSelection(a, row.record.value)))
+                    return error.InvalidRuntime;
+                return row.host.approvedRootIdentity(row.admitted);
+            }
+            return packagedRoot(self);
+        }
+        fn packagedRoot(self: *Self) !state.Digest {
+            const host = self.recordingHost();
+            const packaged = try self.roots.retainRuntime();
+            defer releaseRuntime(host, packaged);
+            return host.approvedRootIdentity(packaged);
+        }
+        pub fn requireCompatibleRoots(
+            self: *Self,
+            a: std.mem.Allocator,
+            source: state.Digest,
+            target: state.Digest,
+        ) !void {
+            if (std.meta.eql(source, target)) return;
+            const family = try packagedRoot(self);
+            const from = try rootFamily(self, a, family, source);
+            const to = try rootFamily(self, a, family, target);
+            if (!std.meta.eql(from, to)) return error.IncompatibleRuntime;
+        }
+        const Family = union(enum) { packaged, authored: state.Digest };
+        fn rootFamily(
+            self: *Self,
+            a: std.mem.Allocator,
+            packaged: state.Digest,
+            root: state.Digest,
+        ) !Family {
+            if (std.meta.eql(root, packaged)) return .packaged;
+            const ref = try store(self).objectReference(root, null);
+            const code = try store(self).object(a, ref, null);
+            defer a.free(code);
+            const build = @import("../workspace_build.zig");
+            const host = try build.inspectionHost(self.allocator);
+            defer build.destroyHost(host);
+            const admitted = try host.admitRuntime(self.allocator, code, root);
+            defer releaseRuntime(host, admitted);
+            const manifest = try host.runtimeManifest(admitted, a);
+            defer a.free(manifest.text);
+            if (manifest.lineage != null or !same(
+                manifest.horos_package,
+                kosmos.Compiler.horos_package,
+            )) return error.IncompatibleRuntime;
+            if (same(manifest.policy, "kosmos.source-root/1")) {
+                try requireSemanticPolicy(self, root, kosmos.Compiler.checker_identity);
+                return .{ .authored = manifest.source };
+            }
+            if (!same(manifest.policy, "kosmos.source-lower/2") and
+                !same(manifest.policy, "kosmos.source-lower/3"))
+                return error.IncompatibleRuntime;
+            const fact = try Programs.runtimeCompilerFact(a, ref, null);
+            if (self.checked_workspace_runtimes.get(fact) != store(self).integrity_epoch)
+                try Programs.validateRuntimeCompiler(
+                    self,
+                    self.allocator,
+                    ref,
+                    null,
+                    host,
+                    admitted,
+                    false,
+                    store(self),
+                );
+            return .packaged;
+        }
+        pub fn validateProducer(
+            self: *Self,
+            a: std.mem.Allocator,
+            runtime: kosmos.RuntimeArtifact,
+            rec: kosmos.Capsule.Record,
+        ) !void {
+            try checkCapsuleDependencies(
+                rec.contract,
+                rec.artifact,
+                rec.guest.image,
+                rec.dependencies,
+            );
+            const host = self.recordingHost();
+            const root = try host.approvedRootIdentity(runtime);
+            if (rec.dependencies.len == 2) {
+                if (std.meta.eql(root, try packagedRoot(self))) return;
+                const manifest = try host.runtimeManifest(runtime, a);
+                defer a.free(manifest.text);
+                if (manifest.lineage == null) {
+                    if (same(manifest.policy, "kosmos.source-root/1")) return error.InvalidArchive;
+                    return;
+                }
+                if (try rootFamily(self, a, try packagedRoot(self), root) != .packaged)
+                    return error.InvalidArchive;
+                return;
+            }
+            const producer = rec.dependencies[2];
+            if (!std.meta.eql(root, producer.digest)) return error.InvalidArchive;
+            const ref = try store(self).objectReference(root, null);
+            if (ref.bytes != producer.bytes or
+                try rootFamily(self, a, try packagedRoot(self), root) != .authored)
+                return error.InvalidArchive;
+        }
         pub fn workspaceRequestCut(
             self: *Self,
             a: std.mem.Allocator,
@@ -83,6 +229,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (workspaceParentStopped(self, parent.value)) return error.InvalidState;
             var work = try runtimeWork(self, a, task_id, command.expected);
             defer work.deinit();
+            try Observations.requireRuntimePolicy(self, a, task_id, work.value.runtime);
             const driver = try workspaceResident(self, a, work.value);
             const capsule_receipt = try driver.publishCapsule(a, switch (command.level) {
                 .guest_cut => .guest_cut,
@@ -151,7 +298,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var event_value = try contracts.decodeOwned(state.Event, a, try rows.bytes(0));
                 defer event_value.deinit();
                 if (event_value.value.kind == .controller) {
-                    result = .{};
+                    result = .{ .runtime = try activationRuntime(self, a, event_value.value) };
                     continue;
                 }
                 const reference = event_value.value.workspace_command orelse continue;
@@ -169,6 +316,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 };
             }
             return result;
+        }
+        fn activationRuntime(
+            self: *Self,
+            a: std.mem.Allocator,
+            event_value: state.Event,
+        ) !?state.Reference {
+            const residuals = event_value.residual_publications.items;
+            if (residuals.len != 1) return error.InvalidArchive;
+            var succession = try record(
+                self,
+                state.ControllerSuccession,
+                a,
+                "controller_succession",
+                residuals[0].value.succession,
+                event_value.task,
+            );
+            defer succession.deinit();
+            if (succession.value.activation_event != event_value.seq) return error.InvalidArchive;
+            return Controller.successionRuntime(self, a, succession.value);
         }
         pub fn validateControllerRealization(
             self: *Self,
@@ -224,6 +390,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             prior: ControllerRuntimeCut,
             guest: state.Reference,
         ) !void {
+            try requireCompatibleRoots(
+                self,
+                a,
+                try producerRoot(self, a, parent.id, prior.runtime, null),
+                try producerRoot(self, a, parent.id, selected.runtime, null),
+            );
             const bytes = try store(self).object(a, guest, null);
             defer a.free(bytes);
             const refs = [_]?state.Reference{ prior.runtime, selected.runtime };
@@ -241,26 +413,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var envelope = try task_types.readCapsule(a, capsule);
                 defer envelope.deinit();
                 const record_value = envelope.value.record;
+                try validateProducer(self, a, runtime, record_value);
                 try validateControllerRealizationProvenance(
                     parent,
                     selected,
                     record_value,
                     code_ref,
                 );
-                const Check = struct {
-                    fn claim(
-                        _: *anyopaque,
-                        _: kosmos.Capsule.Reference,
-                        _: kosmos.Capsule.Record,
-                        _: kosmos.Capsule.Reference,
-                    ) kosmos.Capsule.ClaimError!void {}
-                };
                 var context: u8 = 0;
                 const candidate = try host.restoreCapsule(
                     prepared,
                     self.allocator,
                     capsule,
-                    .{ .context = &context, .claim = Check.claim },
+                    .{ .context = &context, .claim = inspectCapsule },
                 );
                 defer host.discardResident(candidate) catch @panic("invalid validation candidate");
                 const checkpoint = try host.checkpoint(candidate, a);
@@ -475,7 +640,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             else
                 null;
             defer if (selected) |*value| value.deinit();
-            const target = if (selected) |value| value.record.value.artifact else null;
+            const target = if (selected) |value|
+                try workspace.runtimeSelection(a, value.record.value)
+            else
+                null;
             const host = self.recordingHost();
             const runtime = try controllerRuntime(self, a, task_id, image, target);
             defer releaseRuntime(host, runtime);
@@ -507,6 +675,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             target: ?state.Reference,
             runtime: kosmos.RuntimeArtifact,
         ) !Admission {
+            const prior = try producerRoot(self, a, parent.id, parent.controller_runtime, null);
+            const next = try self.recordingHost().approvedRootIdentity(runtime);
+            try requireCompatibleRoots(self, a, prior, next);
             const driver = try resident(self, a, parent);
             const source_code = try driver.runtimeBytes(a);
             defer a.free(source_code);
@@ -658,7 +829,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer if (selected) |*item| item.deinit();
             const target: ?state.Reference =
                 if (selected) |item|
-                    item.record.value.artifact
+                    try workspace.runtimeSelection(a, item.record.value)
                 else
                     null;
             const work_id = try wp.identity(command.expected.work, .work);
@@ -724,6 +895,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             else
                 try self.roots.retainRuntime();
             defer releaseRuntime(host, target_artifact);
+            const prior = try producerRoot(self, a, work.task, work.runtime, work.program);
+            const next = try host.approvedRootIdentity(target_artifact);
+            try requireCompatibleRoots(self, a, prior, next);
             const driver = try workspaceResident(self, a, work);
             const source_code = try driver.runtimeBytes(a);
             defer a.free(source_code);
@@ -859,9 +1033,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn capsuleDependencies(a: std.mem.Allocator, bytes: []const u8) ![]state.Reference {
             var decoded = try task_types.readCapsule(a, bytes);
             defer decoded.deinit();
-            if (decoded.value.record.dependencies.len != 2) return error.InvalidRuntime;
-            const refs = try a.alloc(state.Reference, 2);
-            for (refs, decoded.value.record.dependencies) |*out, ref| out.* = .{
+            const rec = decoded.value.record;
+            try checkCapsuleDependencies(
+                rec.contract,
+                rec.artifact,
+                rec.guest.image,
+                rec.dependencies,
+            );
+            const refs = try a.alloc(state.Reference, rec.dependencies.len);
+            for (refs, rec.dependencies) |*out, ref| out.* = .{
                 .digest = ref.digest,
                 .bytes = ref.bytes,
             };
@@ -911,18 +1091,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const host = self.recordingHost();
             const selected = try selectCapsuleRuntime(self, a, work, runtime_ref, expected_runtime);
             defer releaseRuntime(host, selected);
+            try validateProducer(self, a, selected, record_value);
             const prepared = try host.prepareWithRuntime(self.allocator, image, selected);
             defer releasePrepared(host, prepared);
-            const CheckOnly = struct {
-                // Private archive candidate, never installed in Service.active
-                // and never given an environmental adapter or execution turn.
-                fn inspect(
-                    _: *anyopaque,
-                    _: kosmos.Capsule.Reference,
-                    _: kosmos.Capsule.Record,
-                    _: kosmos.Capsule.Reference,
-                ) kosmos.Capsule.ClaimError!void {}
-            };
             try validateCapsuleOperation(
                 self,
                 a,
@@ -938,7 +1109,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 prepared,
                 self.allocator,
                 bytes,
-                .{ .context = &context, .claim = CheckOnly.inspect },
+                .{ .context = &context, .claim = inspectCapsule },
             );
             defer host.discardResident(candidate) catch @panic("invalid validation candidate");
             if (pending_operation != null) return;
@@ -1019,6 +1190,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var current = try self.workspaceWork(a, task_id, item.work);
             defer current.deinit();
             var work = current.value;
+            try requireCompatibleRoots(
+                self,
+                a,
+                try producerRoot(self, a, task_id, prior.runtime, work.program),
+                try producerRoot(self, a, task_id, item.runtime, work.program),
+            );
             work.checkpoint = prior.checkpoint orelse return error.InvalidArchive;
             try validatePublishedCapsule(self, a, work, command.source, prior.runtime);
             try validatePublishedCapsule(self, a, work, command.target, item.runtime);

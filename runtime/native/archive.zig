@@ -356,7 +356,7 @@ const Collector = struct {
         self.bytes = try std.math.add(u64, self.bytes, ref.bytes);
     }
     fn visit(self: *Collector, comptime T: type, value: T) !void {
-        try state.visitReferences(T, value, self);
+        try state.visitReferences(self.allocator, T, value, self);
     }
     pub fn typed(self: *Collector, comptime T: type, ref: state.Reference, value: T) !void {
         try self.add(ref);

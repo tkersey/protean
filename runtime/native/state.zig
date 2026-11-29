@@ -13,7 +13,17 @@ pub const Reference = @import("protean_content").Reference;
 /// Declared host references are the shared source for archive closure and
 /// Store retention. Opaque payloads need their registered application codec;
 /// byte arrays and JSON never acquire reference meaning from their shape.
-pub fn visitReferences(comptime T: type, value: T, collector: anytype) anyerror!void {
+pub fn visitReferences(
+    a: std.mem.Allocator,
+    comptime T: type,
+    value: T,
+    collector: anytype,
+) anyerror!void {
+    const workspace = @import("workspace_state.zig");
+    if (T == workspace.Runtime) {
+        const selection = try workspace.runtimeSelection(a, value);
+        if (!std.meta.eql(selection, value.artifact)) try collector.add(selection);
+    }
     return visitReferencesAs(T, Reference, value, collector);
 }
 /// Application codecs supply their exact nominal reference type. Matching
@@ -864,7 +874,7 @@ pub fn visitWorkspaceReceipt(
             const T = entry[1];
             var decoded = try contracts.decodeOwned(T, a, bytes);
             defer decoded.deinit();
-            try validateWorkspaceReceiptValue(T, decoded.value, id, receipt, ref);
+            try validateWorkspaceReceiptValue(T, a, decoded.value, id, receipt, ref);
             try collector.typed(T, ref, decoded.value);
             return;
         }
@@ -1047,6 +1057,7 @@ fn visitReconciliationCapture(
 
 fn validateWorkspaceReceiptValue(
     comptime T: type,
+    a: std.mem.Allocator,
     value: T,
     id: Digest,
     receipt: Receipt,
@@ -1070,7 +1081,8 @@ fn validateWorkspaceReceiptValue(
             receipt.task,
         )) return error.CorruptState;
     } else if (T == w.Runtime) {
-        if (!std.meta.eql(value.artifact.digest, id) or !std.meta.eql(
+        const selection = try w.runtimeSelection(a, value);
+        if (!std.meta.eql(selection.digest, id) or !std.meta.eql(
             value.task,
             receipt.task,
         )) return error.CorruptState;

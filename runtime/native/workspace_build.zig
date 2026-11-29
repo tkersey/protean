@@ -250,11 +250,11 @@ fn runDerive(ctx: registry.Context, input: DeriveInput) ![]u8 {
     } });
 }
 
-fn workerHost(a: std.mem.Allocator) !*kosmos.Host {
+pub fn inspectionHost(a: std.mem.Allocator) !*kosmos.Host {
     return kosmos.Host.create(a, .{ .prepared = 0, .resident = 0, .runtime = 2 });
 }
 
-fn destroyWorkerHost(host: *kosmos.Host) void {
+pub fn destroyHost(host: *kosmos.Host) void {
     host.destroy() catch |err| {
         std.debug.panic("worker host destruction failed: {s}", .{@errorName(err)});
     };
@@ -267,8 +267,8 @@ fn admit(host: *kosmos.Host, a: std.mem.Allocator, bytes: []const u8) !kosmos.Ru
 fn derive(ctx: registry.Context, input: DeriveInput) ![]u8 {
     const a = ctx.allocator;
     try ctx.checkCancellation();
-    const host = try workerHost(a);
-    defer destroyWorkerHost(host);
+    const host = try inspectionHost(a);
+    defer destroyHost(host);
     const ancestor = try admit(host, a, input.ancestor.bytes);
     const root = try host.approvedRootIdentity(ancestor);
     if (!std.meta.eql(root, input.root))
@@ -316,8 +316,8 @@ fn runValidate(ctx: registry.Context, input: ValidateInput) ![]u8 {
 fn validate(ctx: registry.Context, input: ValidateInput) !void {
     const a = ctx.allocator;
     try ctx.checkCancellation();
-    const host = try workerHost(a);
-    defer destroyWorkerHost(host);
+    const host = try inspectionHost(a);
+    defer destroyHost(host);
     const ancestor = try admit(host, a, input.ancestor.bytes);
     const candidate = try admit(host, a, input.candidate.bytes);
     const manifest = try host.runtimeManifest(candidate, a);

@@ -26,7 +26,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             Observers.validateObserverSuccessionPublication;
         const validateRuntimeSwitch = Realization.validateRuntimeSwitch;
         const validateWorkspaceGuestWork = GuestValidation.validateWorkspaceGuestWork;
-        const workspaceRuntime = Programs.workspaceRuntime;
+        const workspaceRuntime = Programs.workspaceRuntimeMetadata;
         const workspaceStoppedAt = Access.workspaceStoppedAt;
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Access = @import("workspace_access.zig").Operations(Types, Self);
@@ -424,7 +424,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
                 fn commandGuard(ctx: *@This(), decoded: workspace.PublicationCommand) !void {
                     const before = ctx.prior orelse return error.InvalidArchive;
-                    try validateGuardSelection(ctx.item, before, decoded);
+                    try validateGuardSelection(
+                        ctx.self,
+                        ctx.a,
+                        ctx.parent.id,
+                        ctx.item,
+                        before,
+                        decoded,
+                    );
                 }
 
                 fn spontaneous(ctx: *@This()) !void {
