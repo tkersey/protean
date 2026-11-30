@@ -581,43 +581,46 @@ its emulated compiler took 422 seconds to build the product alone.
 
 ## Measured lane times
 
-`tools/native/qualification_groups.json` records these times under `measured`,
-and `zig build qualify` prints the record when it starts a lane or group. They
-were measured with `zig build qualify` on a 12-core Apple silicon Mac shared with
-other builds. Cold means the lane compiled a new candidate's binaries; warm
-means they were cached. The cold figures of `native`, `realization-direct` and
-`realization-lockstep` come from one full run of candidate 9e0be58 with an
-empty local cache, at the loads given above; it took 1,512 seconds. In that run
-the `downstream` lane found the product the `native` lane had just built and
-took 207 seconds. A CI job does not rely on that: the `downstream` cold figure
-below was measured on an earlier candidate as a separate `zig build qualify --
---lane downstream` on a candidate whose product no lane had built, so it built
-the product (192 seconds) and then the consumer from fresh sources with the
-identity comparison (204 seconds), at load averages of 4.7 to 6.2. The consumer
-is always built from fresh sources. The warm figures come from earlier
-candidates, at load averages of 10 to 27, and were not measured again.
+`tools/native/qualification_groups.json` records the macOS lane times under
+`measured`, and `zig build qualify` prints the record when it starts a lane or
+group. The cold figures were measured with `zig build qualify -- --lane NAME` at
+7ae8d0b on a 12-core Apple silicon Mac shared with other builds, at load
+averages of 8 to 18; `downstream` found the product the `native` lane had just
+built and built the consumer from fresh sources. Cold means the lane compiled
+the candidate's binaries and warm that they were cached. The warm figures come
+from earlier candidates and were not measured again.
 
 | Lane | Cold | Warm |
 | --- | --- | --- |
-| `native` (its `native-build-and-tests` group) | 433 s (367 s) | 98 s (72 s) |
-| `downstream` | 400 s | 206 s |
-| `realization-direct` | 430 s | 80 s |
-| `realization-lockstep` | 443 s | 87 s |
+| `native` (its `native-build-and-tests` group) | 551 s (447 s) | 98 s (72 s) |
+| `downstream` | 338 s | 206 s |
+| `realization-direct` | 298 s | 80 s |
+| `realization-lockstep` | 334 s | 87 s |
 
-Each lane fits 600 seconds cold at those loads, with at least 157 seconds to
-spare. Under heavier load it does not: with load averages of 14 to 60 from other
-builds, `realization-direct` and `realization-lockstep` each exceeded their
-deadline cold on an earlier candidate, still compiling or just starting their
-tests, and passed warm in the same conditions. A single job for all four lanes
-needs about 1,510 seconds cold; before the lanes, full macOS qualification
-already exceeded 600 seconds cold.
+Under heavier load a cold lane does not fit: at load averages of 30 to 72 from
+other builds, `native`, `realization-direct` and `realization-lockstep` each
+reached their 600-second deadline while still compiling.
 
-The hosted lanes, the `laws` lane among them, have not been timed: this branch
-has not run on hosted runners, and their first timing waits for its first push. On Linux x86-64 the owner and adaptive test binaries use Zig's
-self-hosted backend, so their compile and run times differ from the Mac's, and
-no self-hosted run could be timed locally (see the executor transcript law
-above). Check the `laws`, `realization-direct` and `realization-lockstep` lanes
-against the budget on their first hosted run.
+Hosted run 46521774410 at 7ae8d0b completed its first attempt in 554 seconds
+from its trigger. Each job, from its start on the runner to its end:
+
+| Job | Time | Longest work |
+| --- | --- | --- |
+| TigerStyle | 38 s | |
+| `authoring` | 214 s | `authoring-https` 130 s |
+| `native` | 522 s | LLVM product 435 s |
+| `direct` | 244 s | direct product 153 s |
+| `downstream` | 541 s | `downstream` 463 s |
+| `laws` | 470 s | build 144 s, then the executor transcript law 244 s |
+| `realization-direct` | 317 s | build 149 s, then the executor transcript law 81 s |
+| `realization-lockstep` | 425 s | build 154 s, then the executor transcript law 186 s |
+| terminal `native` gate | 10 s | |
+
+The dependency archives were not cached yet in that run; `authoring` saved them.
+The jobs ran on AMD EPYC 7763, AMD EPYC 9V74 and Intel Xeon Platinum 8573C
+runners. The LLVM product compile bounds `native` and `downstream`: in earlier
+runs the product group took 367 to 476 s, and on a slower runner the downstream
+consumer build passed 480 s.
 
 ## Coverage deliberately reduced
 
