@@ -87,7 +87,7 @@ pub fn Session(comptime Types: type) type {
         fn advanceRunnable(self: *Self, frame: std.mem.Allocator) !Progress {
             if (self.publication != .none) return error.Busy;
             return switch (try self.service.pump(frame)) {
-                .idle => .idle,
+                .idle => if (try self.service.certify()) .progressed else .idle,
                 .waiting => .waiting,
                 .progressed => .progressed,
                 .work => |work| blk: {

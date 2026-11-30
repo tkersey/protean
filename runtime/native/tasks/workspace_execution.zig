@@ -10,7 +10,6 @@ const workspace = @import("../workspace_state.zig");
 const instrument = @import("../workspace_instrument.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
-const certification = @import("../certification.zig");
 const task_types = @import("types.zig");
 const Admission = task_types.Admission;
 const GuardOperation = task_types.GuardOperation;
@@ -1378,17 +1377,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn workspaceCertify(
             self: *Self,
+            value: workspace.Work,
             publication: evaluator.Driver.Publication,
-        ) !?certification.Owner.Settled {
-            const owner = self.certifier orelse return null;
-            const active = self.active orelse return null;
-            if (active.subject != .work) return null;
-            const settled = try owner.certify(
-                active.driver.work.preparation(),
+        ) !void {
+            const owner = self.certifier orelse return;
+            const active = self.active orelse return;
+            if (active.subject != .work) return;
+            try owner.settle(
+                .{ .task = value.task, .work = value.id },
+                value.execution_revision,
                 publication.certified,
-            ) orelse return null;
-            if (settled.disposition == .mismatch) return error.CertificationMismatch;
-            return settled;
+                active.driver.work.source(),
+                null,
+            );
         }
         pub fn workspaceFinish(
             self: *Self,
@@ -1403,7 +1404,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             command: ?workspace.PublicationCommand,
         ) !Admission {
             const consumed = try workspaceConsumed(self, a, initial, control);
-            const settled = try workspaceCertify(self, publication);
             var value = initial;
             if (value.cancellation != null) value.guard = null;
             value.native_publication_nanoseconds +|= elapsed;
@@ -1425,11 +1425,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             try workspacePublication(self, a, &value, publication);
             defer if (value.runtime_trace) |trace| a.free(trace.dependencies.items);
-            if (settled) |used| try self.certifier.?.settle(
-                .{ .task = value.task, .work = value.id },
-                value.execution_revision,
-                used,
-            );
+            try workspaceCertify(self, value, publication);
             if (parent.observers_present) try retainObservedOuter(self, a, &value);
             defer if (value.runtime_capsule != null) a.free(value.runtime_dependencies.items);
             if (value.outcome_kind == .completed and value.delegation != null) {

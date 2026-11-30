@@ -12,17 +12,23 @@ pub const Pair = Certification.Pair;
 pub const Verdict = Certification.Verdict;
 pub const Subject = evaluator.Subject;
 pub const Attempt = evaluator.Attempt;
+pub const Certified = evaluator.Certified;
+pub const Source = evaluator.Source;
 
 pub const probation: u64 = 32;
 pub const sampling_permille: u64 = 100;
 pub const estimate_default: u64 = 1_000_000;
+pub const refusal_envelope: u64 = 64;
+pub const window_max: u64 = 1024;
+pub const program_capacity = 16;
 pub const pending_capacity = 16;
+pub const lease_block: u64 = 64;
 
 comptime {
     std.debug.assert(builtin.cpu.arch.endian() == .little);
 }
 
-const Kind = enum(u8) { lease = 0, pair = 1, exposure = 3, ledger = 4 };
+const Kind = enum(u8) { lease = 0, pair = 1, job = 2, exposure = 3, ledger = 4, evidence = 5 };
 
 pub const Code = extern struct {
     artifact: [32]u8,
@@ -34,6 +40,21 @@ pub const Code = extern struct {
     }
     pub fn toPair(self: Code) Pair {
         return .{ .artifact = self.artifact, .compiler = self.compiler, .code = self.code };
+    }
+};
+
+pub const Id = extern struct {
+    issuer: u64 = 0,
+    sequence: u64 = 0,
+
+    pub fn of(key: Key) Id {
+        return .{ .issuer = key.issuer, .sequence = key.sequence };
+    }
+    pub fn toKey(self: Id) Key {
+        return .{ .issuer = self.issuer, .sequence = self.sequence };
+    }
+    pub fn empty(self: Id) bool {
+        return self.sequence == 0;
     }
 };
 
@@ -49,11 +70,47 @@ pub const PairState = extern struct {
     ordinal: u64 = 0,
     publications: u64 = 0,
     refusals: u64 = 0,
+    mandatory: u64 = 0,
+    probation_refusals: u64 = 0,
+    overflow: u64 = 0,
+    selected: u64 = 0,
+    unchecked: u64 = 0,
     agreements: u64 = 0,
     incomplete: u64 = 0,
+    holds: u64 = 0,
+    hold_nanoseconds: u64 = 0,
+    replay_nanoseconds: u64 = 0,
     estimate: u64 = estimate_default,
     fenced: u64 = 0,
     witness: Witness = .{},
+};
+
+pub const Obligation = enum(u64) { probation, adaptive };
+pub const Outcome = enum(u64) { publication, refusal };
+pub const Phase = enum(u64) { pending, running };
+
+pub const Job = extern struct {
+    key: Id,
+    pair: Code,
+    task: state.TaskId,
+    has_work: u64,
+    work: state.Digest,
+    image: state.Digest,
+    ordinal: u64,
+    revision: u64,
+    obligation: Obligation,
+    outcome: Outcome,
+    phase: Phase = .pending,
+    estimate: u64,
+    charged: u64 = 0,
+    spent: u64 = 0,
+    lost: u64 = 0,
+    runs: u64 = 0,
+    bytes: u64,
+
+    pub fn subject(self: Job) Subject {
+        return .{ .task = self.task, .work = if (self.has_work != 0) self.work else null };
+    }
 };
 
 pub const Exposure = extern struct {
@@ -73,31 +130,70 @@ pub const Ledger = extern struct {
     task: state.TaskId,
     earned: u64 = 0,
     spent: u64 = 0,
-    accrued_at: u64 = 0,
+    reserved: u64 = 0,
+    lost: u64 = 0,
+    outstanding: Id = .{},
+    closed: u64 = 0,
+    eligible: u64 = 0,
+    seed: u64 = 0,
+    opportunities: u64 = 0,
+    target: u64 = 0,
     selections: u64 = 0,
+    gap: u64 = 0,
+
+    pub fn available(self: Ledger) u64 {
+        return self.earned -| (self.spent +| self.reserved);
+    }
 };
 
 const Lease = extern struct { high_water: u64 };
-
-pub const Disposition = enum { agreement, mismatch, incomplete, unchecked };
 
 pub const Statistics = struct {
     pairs: u64 = 0,
     publications: u64 = 0,
     refusals: u64 = 0,
+    mandatory: u64 = 0,
+    selected: u64 = 0,
+    overflow: u64 = 0,
+    unchecked: u64 = 0,
     agreements: u64 = 0,
     incomplete: u64 = 0,
+    holds: u64 = 0,
+    hold_nanoseconds: u64 = 0,
+    replay_nanoseconds: u64 = 0,
     fenced: u64 = 0,
     suspects: u64 = 0,
+    pending: u64 = 0,
+    interrupted: u64 = 0,
     lost: u64 = 0,
 };
 
-const Pending = struct {
-    subject: Subject,
-    attempt: Attempt,
-    disposition: Disposition,
-    cost: u64,
+pub const Held = struct { cost: u64 };
+pub const Gate = union(enum) { release: ?Held, suspect, mismatch, incomplete, fenced };
+pub const Point = enum { start, replay, verdict };
+
+const Probe = struct {
+    crash: ?Point = null,
+    cost: ?u64 = null,
+    tamper: ?*const fn ([]u8) void = null,
+    verdict: ?*const fn (Verdict) Verdict = null,
 };
+
+const Program = struct {
+    artifact: state.Digest,
+    image: state.Digest,
+    prepared: kosmos.Prepared,
+    owned: bool,
+};
+const Selection = struct { key: Key, subject: Subject, estimate: u64 };
+const Account = struct {
+    ledger: Ledger,
+    accrued_at: u64 = 0,
+    seen_at: u64 = 0,
+    selection: ?Selection = null,
+};
+const Pending = struct { subject: Subject, attempt: Attempt, image: state.Digest };
+const Compared = struct { verdict: ?Verdict, cost: u64 };
 
 pub const Owner = struct {
     allocator: std.mem.Allocator,
@@ -109,9 +205,11 @@ pub const Owner = struct {
     next: u64 = 1,
     durable: u64 = 0,
     lost: u64 = 0,
-    selected: ?Key = null,
-    ledgers: std.AutoHashMapUnmanaged(state.TaskId, Ledger) = .empty,
+    frozen: ?u64 = null,
+    accounts: std.AutoHashMapUnmanaged(state.TaskId, Account) = .empty,
+    programs: [program_capacity]?Program = @splat(null),
     pending: [pending_capacity]?Pending = @splat(null),
+    probe: if (builtin.is_test) Probe else void = if (builtin.is_test) .{} else {},
 
     pub fn init(
         a: std.mem.Allocator,
@@ -122,6 +220,9 @@ pub const Owner = struct {
     ) !Owner {
         const issuer = std.mem.readInt(u64, namespace.identity[0..8], .little) | 1;
         try Certification.attach(host, issuer);
+        errdefer Certification.detach(host) catch |err| {
+            std.log.err("certification detach failed: {s}", .{@errorName(err)});
+        };
         var self: Owner = .{
             .allocator = a,
             .namespace = namespace,
@@ -140,9 +241,15 @@ pub const Owner = struct {
         if (self.quiescent()) self.flushNow() catch |err| {
             std.log.err("certification refusal settlement failed: {s}", .{@errorName(err)});
         };
-        self.ledgers.deinit(self.allocator);
+        self.accounts.deinit(self.allocator);
         for (&self.pending) |*slot| if (slot.*) |held| {
             self.allocator.free(held.attempt.record);
+            slot.* = null;
+        };
+        for (&self.programs) |*slot| if (slot.*) |held| {
+            if (held.owned) self.host.releasePrepared(held.prepared) catch |err| {
+                std.log.err("certification program release failed: {s}", .{@errorName(err)});
+            };
             slot.* = null;
         };
         Certification.detach(self.host) catch |err| {
@@ -193,42 +300,111 @@ pub const Owner = struct {
         return (try decode(Lease, bytes)).high_water;
     }
 
-    pub fn lease(self: *Owner) !Key {
-        std.debug.assert(self.durable < self.next);
+    pub fn lease(self: *Owner) !?Key {
+        if (self.next > self.durable) {
+            if (!self.quiescent()) return null;
+            const high_water = self.next + lease_block - 1;
+            const store = &self.namespace.store;
+            try store.begin();
+            defer store.rollback();
+            try self.put(.lease, std.mem.asBytes(&self.issuer), Lease{ .high_water = high_water });
+            try self.namespace.commit("certification.lease");
+            self.durable = high_water;
+        }
+        std.debug.assert(self.next <= self.durable);
         const sequence = self.next;
         self.next += 1;
         return .{ .issuer = self.issuer, .sequence = sequence };
     }
 
-    fn persistLease(self: *Owner) !void {
-        const used = self.next - 1;
-        if (used == self.durable) return;
-        try self.put(.lease, std.mem.asBytes(&self.issuer), Lease{ .high_water = used });
-        self.durable = used;
+    pub fn now(self: *Owner) u64 {
+        if (self.frozen) |instant| return instant;
+        return instantOf(std.Io.Clock.awake.now(self.io).nanoseconds);
     }
 
-    pub fn persist(self: *Owner) !void {
-        try self.persistLease();
+    fn cpu(self: *Owner) u64 {
+        return instantOf(std.Io.Clock.cpu_thread.now(self.io).nanoseconds);
     }
 
-    fn selectAttempt(context: *anyopaque, subject: Subject, pair: Pair) anyerror!?Key {
+    pub fn register(self: *Owner, artifact: state.Digest, source: Source) !bool {
+        if (self.program(artifact, source.image) != null) return true;
+        const slot = (try self.vacantProgram()) orelse return false;
+        slot.* = .{
+            .artifact = artifact,
+            .image = source.image,
+            .prepared = try self.host.derive(source.prepared, .core),
+            .owned = true,
+        };
+        return true;
+    }
+
+    pub fn registerResident(self: *Owner, source: Source) !void {
+        const described = try Certification.describePrepared(self.host, source.prepared);
+        if (self.program(described.artifact, source.image) != null) return;
+        const slot = (try self.vacantProgram()) orelse return error.Capacity;
+        slot.* = .{
+            .artifact = described.artifact,
+            .image = source.image,
+            .prepared = source.prepared,
+            .owned = false,
+        };
+    }
+
+    fn program(self: *Owner, artifact: state.Digest, image: state.Digest) ?kosmos.Prepared {
+        for (self.programs) |slot| if (slot) |held| {
+            if (std.meta.eql(held.artifact, artifact) and std.meta.eql(held.image, image))
+                return held.prepared;
+        };
+        return null;
+    }
+
+    fn vacantProgram(self: *Owner) !?*?Program {
+        for (&self.programs) |*slot| if (slot.* == null) return slot;
+        const rows = try self.namespace.store.certifications(
+            self.allocator,
+            @backingInt(Kind.job),
+        );
+        defer free(self.allocator, rows);
+        slots: for (&self.programs) |*slot| {
+            const held = slot.*.?;
+            if (!held.owned) continue;
+            for (rows) |row| {
+                const job = try decode(Job, row);
+                if (std.meta.eql(job.pair.artifact, held.artifact) and
+                    std.meta.eql(job.image, held.image)) continue :slots;
+            }
+            try self.host.releasePrepared(held.prepared);
+            slot.* = null;
+            return slot;
+        }
+        return null;
+    }
+
+    fn selectAttempt(
+        context: *anyopaque,
+        subject: Subject,
+        pair: Pair,
+        source: Source,
+    ) anyerror!?Key {
         const self: *Owner = @ptrCast(@alignCast(context));
         const value = try self.pairState(pair);
         if (value.fenced != 0) return null;
-        if (value.publications < probation or self.hold) return try self.lease();
-        if (!try self.admit(subject.task, value.estimate, self.now())) return null;
-        const key = try self.lease();
-        self.selected = key;
-        return key;
+        if (!try self.register(pair.artifact, source)) return null;
+        if (value.publications < probation or self.hold) return self.lease();
+        if (value.replay_nanoseconds == 0) return null;
+        return self.adaptive(subject, value.estimate, self.now());
     }
 
-    fn now(self: *Owner) u64 {
-        const instant = std.Io.Clock.awake.now(self.io).nanoseconds;
-        return std.math.cast(u64, @max(0, instant)) orelse std.math.maxInt(u64);
+    fn account(self: *Owner, task: state.TaskId) !*Account {
+        if (self.accounts.getPtr(task)) |held| return held;
+        const ledger_value = try self.loadLedger(task);
+        const entry = try self.accounts.getOrPut(self.allocator, task);
+        std.debug.assert(!entry.found_existing);
+        entry.value_ptr.* = .{ .ledger = ledger_value };
+        return entry.value_ptr;
     }
 
-    pub fn ledger(self: *Owner, task: state.TaskId) !Ledger {
-        if (self.ledgers.get(task)) |value| return value;
+    fn loadLedger(self: *Owner, task: state.TaskId) !Ledger {
         const bytes = try self.namespace.store.certification(
             self.allocator,
             @backingInt(Kind.ledger),
@@ -238,109 +414,385 @@ pub const Owner = struct {
         return decode(Ledger, bytes);
     }
 
-    pub fn admit(self: *Owner, task: state.TaskId, estimate: u64, instant: u64) !bool {
-        var value = try self.ledger(task);
-        if (value.accrued_at != 0 and instant > value.accrued_at) {
-            const accrued = (instant - value.accrued_at) / 1000 * sampling_permille;
-            value.earned +|= accrued;
-        }
-        value.accrued_at = instant;
-        const chosen = value.earned >= value.spent and value.earned - value.spent >= estimate;
-        if (chosen) value.selections += 1;
-        try self.ledgers.put(self.allocator, task, value);
-        return chosen;
+    pub fn ledger(self: *Owner, task: state.TaskId) !Ledger {
+        if (self.accounts.get(task)) |held| return held.ledger;
+        return self.loadLedger(task);
     }
 
-    pub fn charge(self: *Owner, task: state.TaskId, cost: u64) !void {
-        var value = try self.ledger(task);
-        if (value.accrued_at == 0) return;
-        value.spent +|= cost;
-        try self.put(.ledger, &task, value);
-        try self.ledgers.put(self.allocator, task, value);
+    fn putLedger(self: *Owner, value: Ledger) !void {
+        try self.put(.ledger, &value.task, value);
+    }
+
+    fn accrue(held: *Account, instant: u64) void {
+        defer held.accrued_at = instant;
+        const value = &held.ledger;
+        if (value.closed != 0 or value.eligible == 0 or held.accrued_at == 0) return;
+        if (instant <= held.accrued_at) return;
+        const elapsed = instant - held.accrued_at;
+        const whole = elapsed / 1000 * sampling_permille;
+        const credit = whole + elapsed % 1000 * sampling_permille / 1000;
+        value.earned +|= credit;
+    }
+
+    pub fn adaptive(self: *Owner, subject: Subject, estimate: u64, instant: u64) !?Key {
+        const held = try self.account(subject.task);
+        const value = &held.ledger;
+        if (value.closed != 0) return null;
+        if (value.eligible == 0) {
+            var seed: [8]u8 = undefined;
+            try self.io.randomSecure(&seed);
+            value.eligible = 1;
+            value.seed = std.mem.readInt(u64, &seed, .little);
+        }
+        accrue(held, instant);
+        if (held.seen_at != 0 and instant > held.seen_at) {
+            const gap = instant - held.seen_at;
+            value.gap = if (value.gap == 0) gap else (value.gap *| 3 +| gap) / 4;
+        }
+        held.seen_at = instant;
+        value.opportunities += 1;
+        if (held.selection) |chosen| if (std.meta.eql(chosen.subject, subject)) {
+            held.selection = null;
+        };
+        if (held.selection != null or !value.outstanding.empty()) return null;
+        const available = value.available();
+        if (value.target == 0) value.target = value.opportunities + offset(value.*, estimate);
+        if (value.opportunities < value.target or available < estimate) return null;
+        const key = (try self.lease()) orelse return null;
+        value.target = 0;
+        held.selection = .{ .key = key, .subject = subject, .estimate = estimate };
+        return key;
+    }
+
+    fn offset(value: Ledger, estimate: u64) u64 {
+        const available = value.available();
+        const rate = value.gap *| sampling_permille / 1000;
+        if (rate == 0) return 1;
+        const delay = @min(window_max, divCeil(estimate -| available, rate));
+        const surplus = available -| estimate;
+        const span = std.math.clamp(divCeil(estimate, rate +| surplus), 1, window_max);
+        var random = std.Random.SplitMix64.init(value.seed +% value.selections);
+        return delay + random.next() % span;
+    }
+
+    fn claim(self: *Owner, subject: Subject, key: Key) !?u64 {
+        const held = self.accounts.getPtr(subject.task) orelse return null;
+        const chosen = held.selection orelse return null;
+        if (!std.meta.eql(chosen.key, key)) return null;
+        held.selection = null;
+        const value = &held.ledger;
+        if (!value.outstanding.empty() or value.closed != 0) return null;
+        value.reserved +|= chosen.estimate;
+        value.outstanding = .of(key);
+        value.selections += 1;
+        return chosen.estimate;
+    }
+
+    fn release(self: *Owner, task: state.TaskId, key: Key) void {
+        const held = self.accounts.getPtr(task) orelse return;
+        const chosen = held.selection orelse return;
+        if (std.meta.eql(chosen.key, key)) held.selection = null;
     }
 
     pub fn close(self: *Owner, task: state.TaskId) !void {
-        var value = try self.ledger(task);
-        if (value.accrued_at == 0) return;
-        const instant = self.now();
-        if (instant > value.accrued_at)
-            value.earned +|= (instant - value.accrued_at) / 1000 * sampling_permille;
-        value.accrued_at = 0;
-        try self.put(.ledger, &task, value);
-        _ = self.ledgers.remove(task);
+        var value = if (self.accounts.getPtr(task)) |held| current: {
+            accrue(held, self.now());
+            break :current held.ledger;
+        } else try self.loadLedger(task);
+        _ = self.accounts.remove(task);
+        if (value.eligible == 0 and value.outstanding.empty()) return;
+        value.closed = 1;
+        try self.putLedger(value);
     }
 
-    pub fn compare(
+    pub fn gate(
         self: *Owner,
-        prepared: kosmos.Prepared,
-        attempt: Attempt,
-    ) !struct { disposition: Disposition, verdict: ?Verdict, cost: u64 } {
-        const started = self.now();
-        const replayed = try Certification.replay(
+        subject: Subject,
+        used: ?Certified,
+        source: Source,
+        requested: bool,
+    ) !Gate {
+        const holding = self.hold and requested;
+        if (holding and try self.suspected(subject)) return .suspect;
+        const certified = used orelse return .{ .release = null };
+        if (try Certification.fenced(self.host, certified.pair)) return .fenced;
+        if (!holding) return .{ .release = null };
+        const attempt = certified.attempt orelse return .incomplete;
+        if (!try self.register(certified.pair.artifact, source)) return .incomplete;
+        const prepared = self.program(certified.pair.artifact, source.image).?;
+        const compared = try self.compare(prepared, attempt.record);
+        const verdict = compared.verdict orelse return .incomplete;
+        return switch (verdict) {
+            .agreement => .{ .release = .{ .cost = compared.cost } },
+            .incomplete => .incomplete,
+            .mismatch => mismatch: {
+                try self.reject(verdict);
+                break :mismatch .mismatch;
+            },
+        };
+    }
+
+    fn compare(self: *Owner, prepared: kosmos.Prepared, captured: []const u8) !Compared {
+        var bytes = captured;
+        var tampered: ?[]u8 = null;
+        defer if (tampered) |copy| self.allocator.free(copy);
+        if (builtin.is_test) if (self.probe.tamper) |change| {
+            const copy = try self.allocator.dupe(u8, captured);
+            tampered = copy;
+            change(copy);
+            bytes = copy;
+        };
+        const started = self.cpu();
+        const replayed = Certification.replay(
             self.host,
             prepared,
             self.allocator,
-            attempt.record,
+            bytes,
             std.math.maxInt(u64),
-        );
-        const cost = self.now() -| started;
-        const verdict = replayed.verdict orelse return .{
-            .disposition = .incomplete,
-            .verdict = null,
-            .cost = cost,
+        ) catch |err| {
+            std.log.warn("certification replay incomplete: {s}", .{@errorName(err)});
+            return .{ .verdict = null, .cost = self.measured(started) };
         };
-        return .{ .disposition = switch (verdict) {
-            .agreement => .agreement,
-            .mismatch => .mismatch,
-            .incomplete => .incomplete,
-        }, .verdict = verdict, .cost = cost };
+        const cost = self.measured(started);
+        if (builtin.is_test) if (self.probe.verdict) |change| if (replayed.verdict) |known|
+            return .{ .verdict = change(known), .cost = cost };
+        return .{ .verdict = replayed.verdict, .cost = cost };
     }
 
-    fn refuseAttempt(
-        context: *anyopaque,
+    fn measured(self: *Owner, started: u64) u64 {
+        if (builtin.is_test) if (self.probe.cost) |cost| return cost;
+        return self.cpu() -| started;
+    }
+
+    fn reject(self: *Owner, verdict: Verdict) !void {
+        try Certification.fence(self.host, verdict);
+        if (!self.quiescent()) return error.InvalidState;
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        try self.flush();
+        var value = try self.pairState(verdict.mismatch.pair);
+        try self.suspect(&value, verdict);
+        try self.namespace.commit("certification.fence");
+    }
+
+    pub fn settle(
+        self: *Owner,
         subject: Subject,
+        revision: u64,
+        used: ?Certified,
+        source: Source,
+        held: ?Held,
+    ) !void {
+        try self.flush();
+        const certified = used orelse return;
+        if (certified.attempt != null) _ = try self.register(certified.pair.artifact, source);
+        try self.record(subject, revision, certified, source.image, .publication, held);
+    }
+
+    fn record(
+        self: *Owner,
+        subject: Subject,
+        revision: u64,
+        certified: Certified,
+        image: state.Digest,
+        outcome: Outcome,
+        held: ?Held,
+    ) !void {
+        var value = try self.pairState(certified.pair);
+        const probationary = value.publications < probation;
+        value.ordinal += 1;
+        switch (outcome) {
+            .publication => value.publications += 1,
+            .refusal => value.refusals += 1,
+        }
+        if (held) |compared| {
+            value.holds += 1;
+            value.hold_nanoseconds +|= compared.cost;
+            value.agreements += 1;
+            if (certified.attempt) |attempt| self.release(subject.task, attempt.key);
+        } else if (certified.attempt) |attempt| {
+            try self.oblige(&value, subject, revision, attempt, image, outcome, probationary);
+        } else if (probationary) {
+            value.overflow += 1;
+        } else value.unchecked += 1;
+        try self.put(.pair, std.mem.asBytes(&value.pair), value);
+        if (self.accounts.getPtr(subject.task)) |account_value|
+            if (account_value.ledger.eligible != 0) try self.putLedger(account_value.ledger);
+        if (outcome == .refusal) return;
+        try self.expose(subject, revision, certified.pair, held != null, value.fenced != 0);
+    }
+
+    fn oblige(
+        self: *Owner,
+        value: *PairState,
+        subject: Subject,
+        revision: u64,
         attempt: Attempt,
-        prepared: kosmos.Prepared,
-    ) void {
-        const self: *Owner = @ptrCast(@alignCast(context));
-        self.refuse(subject, attempt, prepared) catch {
-            self.lost += 1;
+        image: state.Digest,
+        outcome: Outcome,
+        probationary: bool,
+    ) !void {
+        const job: Job = .{
+            .key = .of(attempt.key),
+            .pair = .of(attempt.pair),
+            .task = subject.task,
+            .has_work = @intFromBool(subject.work != null),
+            .work = subject.work orelse @splat(0),
+            .image = image,
+            .ordinal = value.ordinal,
+            .revision = revision,
+            .obligation = if (probationary) .probation else .adaptive,
+            .outcome = outcome,
+            .estimate = value.estimate,
+            .bytes = attempt.record.len,
         };
+        if (probationary) {
+            if (outcome == .refusal and value.probation_refusals >= refusal_envelope) {
+                value.overflow += 1;
+                return;
+            }
+            if (outcome == .refusal) value.probation_refusals += 1;
+            value.mandatory += 1;
+            return self.queue(job, attempt.record);
+        }
+        var selected = job;
+        selected.estimate = (try self.claim(subject, attempt.key)) orelse {
+            value.unchecked += 1;
+            return;
+        };
+        value.selected += 1;
+        return self.queue(selected, attempt.record);
+    }
+
+    fn queue(self: *Owner, job: Job, captured: []const u8) !void {
+        const id = std.mem.asBytes(&job.key);
+        try self.put(.job, id, job);
+        try self.namespace.store.putCertification(@backingInt(Kind.evidence), id, captured);
+    }
+
+    fn exposureId(subject: Subject, pair: Pair) [16 + 32 + @sizeOf(Code)]u8 {
+        var id: [16 + 32 + @sizeOf(Code)]u8 = undefined;
+        @memcpy(id[0..16], &subject.task);
+        @memcpy(id[16..48], &(subject.work orelse @as(state.Digest, @splat(0))));
+        const code: Code = .of(pair);
+        @memcpy(id[48..], std.mem.asBytes(&code));
+        return id;
+    }
+
+    fn exposure(self: *Owner, subject: Subject, pair: Pair) !?Exposure {
+        const id = exposureId(subject, pair);
+        const store = &self.namespace.store;
+        const kind = @backingInt(Kind.exposure);
+        const bytes = try store.certification(self.allocator, kind, &id) orelse return null;
+        defer self.allocator.free(bytes);
+        return try decode(Exposure, bytes);
+    }
+
+    fn expose(
+        self: *Owner,
+        subject: Subject,
+        revision: u64,
+        pair: Pair,
+        checked: bool,
+        fenced: bool,
+    ) !void {
+        var value = (try self.exposure(subject, pair)) orelse Exposure{
+            .task = subject.task,
+            .has_work = @intFromBool(subject.work != null),
+            .work = subject.work orelse @splat(0),
+            .pair = .of(pair),
+        };
+        value.uses += 1;
+        value.last = revision;
+        if (!checked) {
+            if (value.unchecked == 0) value.first = revision;
+            value.unchecked += 1;
+            if (fenced) value.suspect = 1;
+        }
+        try self.put(.exposure, &exposureId(subject, pair), value);
+    }
+
+    fn certifyExposure(self: *Owner, job: Job) !void {
+        const subject = job.subject();
+        const pair = job.pair.toPair();
+        var value = (try self.exposure(subject, pair)) orelse return;
+        if (value.unchecked == 0) return;
+        value.unchecked -= 1;
+        if (value.unchecked == 0) value.first = 0;
+        try self.put(.exposure, &exposureId(subject, pair), value);
+    }
+
+    fn suspect(self: *Owner, value: *PairState, verdict: ?Verdict) !void {
+        const witness: Witness = if (value.fenced != 0) value.witness else if (verdict) |known|
+            switch (known) {
+                .mismatch => |m| .{
+                    .issuer = m.key.issuer,
+                    .sequence = m.key.sequence,
+                    .step = m.step,
+                    .field = @backingInt(m.field),
+                },
+                else => value.witness,
+            }
+        else
+            value.witness;
+        value.fenced = 1;
+        value.witness = witness;
+        try self.put(.pair, std.mem.asBytes(&value.pair), value.*);
+        const store = &self.namespace.store;
+        const rows = try store.certifications(self.allocator, @backingInt(Kind.exposure));
+        defer free(self.allocator, rows);
+        for (rows) |row| {
+            var exposed = try decode(Exposure, row);
+            if (!std.meta.eql(exposed.pair, value.pair) or exposed.unchecked == 0) continue;
+            if (exposed.suspect != 0) continue;
+            exposed.suspect = 1;
+            exposed.witness = witness;
+            const subject: Subject = .{
+                .task = exposed.task,
+                .work = if (exposed.has_work != 0) exposed.work else null,
+            };
+            try self.put(.exposure, &exposureId(subject, value.pair.toPair()), exposed);
+        }
+    }
+
+    pub fn importFence(self: *Owner, pair: Pair, witness: Witness) !void {
+        var value = try self.pairState(pair);
+        if (value.fenced != 0) return;
+        value.witness = witness;
+        try Certification.importFence(self.host, pair);
+        try self.suspect(&value, null);
+    }
+
+    fn refuseAttempt(context: *anyopaque, subject: Subject, attempt: Attempt, source: Source) void {
+        const self: *Owner = @ptrCast(@alignCast(context));
+        self.refusal(subject, attempt, source) catch |err| {
+            self.lost += 1;
+            std.log.warn("certification refusal lost: {s}", .{@errorName(err)});
+        };
+    }
+
+    fn refusal(self: *Owner, subject: Subject, attempt: Attempt, source: Source) !void {
+        var owned = true;
+        defer if (owned) self.allocator.free(attempt.record);
+        _ = try self.register(attempt.pair.artifact, source);
+        if (!self.quiescent()) {
+            const slot = self.vacancy() orelse return error.Capacity;
+            slot.* = .{ .subject = subject, .attempt = attempt, .image = source.image };
+            owned = false;
+            return;
+        }
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        const certified: Certified = .{ .pair = attempt.pair, .attempt = attempt };
+        try self.record(subject, 0, certified, source.image, .refusal, null);
+        try self.namespace.commit("certification.refusal");
     }
 
     fn vacancy(self: *Owner) ?*?Pending {
         for (&self.pending) |*slot| if (slot.* == null) return slot;
         return null;
-    }
-
-    fn refuse(self: *Owner, subject: Subject, attempt: Attempt, prepared: kosmos.Prepared) !void {
-        const compared = self.compare(prepared, attempt) catch |err| {
-            self.allocator.free(attempt.record);
-            return err;
-        };
-        const slot = self.vacancy() orelse {
-            self.allocator.free(attempt.record);
-            return error.Capacity;
-        };
-        slot.* = .{
-            .subject = subject,
-            .attempt = attempt,
-            .disposition = compared.disposition,
-            .cost = compared.cost,
-        };
-        const verdict = compared.verdict orelse return;
-        if (verdict != .mismatch) return;
-        try self.reject(.{
-            .pair = attempt.pair,
-            .key = attempt.key,
-            .disposition = .mismatch,
-            .verdict = verdict,
-            .cost = compared.cost,
-        });
-    }
-
-    fn fenceNow(self: *Owner, verdict: Verdict) !void {
-        try Certification.fence(self.host, verdict);
     }
 
     fn flushNow(self: *Owner) !void {
@@ -355,178 +807,146 @@ pub const Owner = struct {
     }
 
     pub fn flush(self: *Owner) !void {
-        try self.persistLease();
         for (&self.pending) |*slot| if (slot.*) |held| {
-            const pair = held.attempt.pair;
-            const cost = self.funded(held.attempt.key, held.cost);
-            try self.record(held.subject, null, pair, .refusal, held.disposition, cost);
-            if (held.disposition == .mismatch) try self.suspect(held.attempt.pair, null);
+            const certified: Certified = .{ .pair = held.attempt.pair, .attempt = held.attempt };
+            try self.record(held.subject, 0, certified, held.image, .refusal, null);
             self.allocator.free(held.attempt.record);
             slot.* = null;
         };
     }
 
-    pub const Settled = struct {
-        pair: Pair,
-        key: ?Key = null,
-        disposition: Disposition,
-        verdict: ?Verdict = null,
-        cost: ?u64 = null,
-    };
-
-    pub fn certify(
-        self: *Owner,
-        prepared: kosmos.Prepared,
-        certified: ?evaluator.Certified,
-    ) !?Settled {
-        const used = certified orelse return null;
-        const armed = used.attempt orelse
-            return .{ .pair = used.pair, .disposition = .unchecked };
-        const compared = try self.compare(prepared, armed);
-        const settled: Settled = .{
-            .pair = used.pair,
-            .key = armed.key,
-            .disposition = compared.disposition,
-            .verdict = compared.verdict,
-            .cost = compared.cost,
-        };
-        if (settled.disposition == .mismatch) try self.reject(settled);
-        return settled;
+    pub fn work(self: *Owner) !bool {
+        if (!self.quiescent()) return false;
+        var job = (try self.nextJob()) orelse return false;
+        const prepared = self.program(job.pair.artifact, job.image).?;
+        try self.start(&job);
+        const compared = try self.replayJob(prepared, job);
+        try self.finish(job, compared);
+        return true;
     }
 
-    fn reject(self: *Owner, settled: Settled) !void {
-        try self.fenceNow(settled.verdict.?);
-        if (!self.quiescent()) return error.InvalidState;
+    fn nextJob(self: *Owner) !?Job {
+        const rows = try self.namespace.store.certifications(
+            self.allocator,
+            @backingInt(Kind.job),
+        );
+        defer free(self.allocator, rows);
+        var best: ?Job = null;
+        for (rows) |row| {
+            const job = try decode(Job, row);
+            if (self.program(job.pair.artifact, job.image) == null) continue;
+            if (best) |chosen| if (!earlier(job, chosen)) continue;
+            if (!try self.funded(job)) continue;
+            best = job;
+        }
+        return best;
+    }
+
+    fn earlier(job: Job, other: Job) bool {
+        if (job.obligation != other.obligation) return job.obligation == .probation;
+        if (job.key.issuer != other.key.issuer) return job.key.issuer < other.key.issuer;
+        return job.key.sequence < other.key.sequence;
+    }
+
+    fn funded(self: *Owner, job: Job) !bool {
+        if (job.obligation == .probation or job.runs == 0) return true;
+        const held = try self.account(job.task);
+        accrue(held, self.now());
+        return held.ledger.available() >= job.estimate;
+    }
+
+    fn start(self: *Owner, job: *Job) !void {
         const store = &self.namespace.store;
         try store.begin();
         defer store.rollback();
-        try self.flush();
-        try self.suspect(settled.pair, settled.verdict);
-        try self.namespace.commit("certification.fence");
-    }
-
-    pub fn settle(self: *Owner, subject: Subject, revision: u64, settled: Settled) !void {
-        std.debug.assert(settled.disposition != .mismatch);
-        try self.flush();
-        try self.record(
-            subject,
-            revision,
-            settled.pair,
-            .publication,
-            settled.disposition,
-            self.funded(settled.key, settled.cost),
-        );
-    }
-
-    fn funded(self: *Owner, key: ?Key, cost: ?u64) ?u64 {
-        const used = key orelse return null;
-        const chosen = self.selected orelse return null;
-        if (!std.meta.eql(used, chosen)) return null;
-        self.selected = null;
-        return cost;
-    }
-
-    const Outcome = enum { publication, refusal };
-
-    fn record(
-        self: *Owner,
-        subject: Subject,
-        revision: ?u64,
-        pair: Pair,
-        outcome: Outcome,
-        disposition: Disposition,
-        cost: ?u64,
-    ) !void {
-        var value = try self.pairState(pair);
-        value.ordinal += 1;
-        switch (outcome) {
-            .publication => value.publications += 1,
-            .refusal => value.refusals += 1,
+        errdefer _ = self.accounts.remove(job.task);
+        const interrupted = if (job.phase == .running) job.charged else 0;
+        job.lost +|= interrupted;
+        job.spent +|= interrupted;
+        if (job.obligation == .adaptive) {
+            const held = try self.account(job.task);
+            if (job.runs == 0) held.ledger.reserved -|= job.estimate;
+            held.ledger.lost +|= interrupted;
+            held.ledger.spent +|= job.estimate;
+            try self.putLedger(held.ledger);
         }
-        switch (disposition) {
-            .agreement => value.agreements += 1,
-            .incomplete => value.incomplete += 1,
-            .unchecked => if (outcome == .publication and value.publications <= probation) {
+        job.charged = job.estimate;
+        job.phase = .running;
+        job.runs += 1;
+        try self.put(.job, std.mem.asBytes(&job.key), job.*);
+        if (builtin.is_test) if (self.probe.crash == .start) return error.Crash;
+        try self.namespace.commit("certification.start");
+    }
+
+    fn replayJob(self: *Owner, prepared: kosmos.Prepared, job: Job) !Compared {
+        if (builtin.is_test) if (self.probe.crash == .replay) return error.Crash;
+        const bytes = try self.namespace.store.certification(
+            self.allocator,
+            @backingInt(Kind.evidence),
+            std.mem.asBytes(&job.key),
+        ) orelse return .{ .verdict = null, .cost = 0 };
+        defer self.allocator.free(bytes);
+        return try self.compare(prepared, bytes);
+    }
+
+    fn finish(self: *Owner, job: Job, compared: Compared) !void {
+        if (compared.verdict) |known| if (known == .mismatch)
+            try Certification.fence(self.host, known);
+        if (builtin.is_test) if (self.probe.crash == .verdict) return error.Crash;
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        errdefer _ = self.accounts.remove(job.task);
+        var value = try self.pairState(job.pair.toPair());
+        value.replay_nanoseconds +|= compared.cost;
+        try self.dispose(&value, job, compared);
+        if (job.obligation == .adaptive) {
+            const held = try self.account(job.task);
+            held.ledger.spent = (held.ledger.spent -| job.charged) +| compared.cost;
+            held.ledger.outstanding = .{};
+            try self.putLedger(held.ledger);
+        }
+        const id = std.mem.asBytes(&job.key);
+        try store.deleteCertification(@backingInt(Kind.job), id);
+        try store.deleteCertification(@backingInt(Kind.evidence), id);
+        try self.namespace.commit("certification.verdict");
+    }
+
+    fn dispose(self: *Owner, value: *PairState, job: Job, compared: Compared) !void {
+        const verdict = compared.verdict orelse Verdict{ .incomplete = .{
+            .key = job.key.toKey(),
+            .reason = .capture,
+        } };
+        switch (verdict) {
+            .agreement => {
+                value.agreements += 1;
+                value.estimate = (value.estimate +| compared.cost) / 2;
+                try self.put(.pair, std.mem.asBytes(&value.pair), value.*);
+                if (job.outcome == .publication) try self.certifyExposure(job);
+            },
+            .incomplete => {
                 value.incomplete += 1;
+                try self.put(.pair, std.mem.asBytes(&value.pair), value.*);
             },
-            .mismatch => {},
-        }
-        if (cost) |spent| value.estimate = (value.estimate + spent) / 2;
-        try self.put(.pair, std.mem.asBytes(&value.pair), value);
-        if (cost) |spent| try self.charge(subject.task, spent);
-        const used = revision orelse return;
-        try self.expose(subject, used, pair, disposition == .agreement);
-    }
-
-    fn exposureId(subject: Subject, pair: Pair) [16 + 32 + @sizeOf(Code)]u8 {
-        var id: [16 + 32 + @sizeOf(Code)]u8 = undefined;
-        @memcpy(id[0..16], &subject.task);
-        @memcpy(id[16..48], &(subject.work orelse @as(state.Digest, @splat(0))));
-        const code: Code = .of(pair);
-        @memcpy(id[48..], std.mem.asBytes(&code));
-        return id;
-    }
-
-    fn expose(self: *Owner, subject: Subject, revision: u64, pair: Pair, checked: bool) !void {
-        const id = exposureId(subject, pair);
-        const store = &self.namespace.store;
-        const prior = try store.certification(self.allocator, @backingInt(Kind.exposure), &id);
-        var value: Exposure = if (prior) |bytes| blk: {
-            defer self.allocator.free(bytes);
-            break :blk try decode(Exposure, bytes);
-        } else .{
-            .task = subject.task,
-            .has_work = @intFromBool(subject.work != null),
-            .work = subject.work orelse @splat(0),
-            .pair = .of(pair),
-        };
-        value.uses += 1;
-        value.last = revision;
-        if (!checked) {
-            if (value.unchecked == 0) value.first = revision;
-            value.unchecked += 1;
-        }
-        try self.put(.exposure, &id, value);
-    }
-
-    fn suspect(self: *Owner, pair: Pair, verdict: ?Verdict) !void {
-        var value = try self.pairState(pair);
-        const witness: Witness = if (verdict) |known| switch (known) {
-            .mismatch => |m| .{
-                .issuer = m.key.issuer,
-                .sequence = m.key.sequence,
-                .step = m.step,
-                .field = @backingInt(m.field),
+            .mismatch => {
+                value.estimate = (value.estimate +| compared.cost) / 2;
+                try self.suspect(value, verdict);
             },
-            else => .{},
-        } else value.witness;
-        value.fenced = 1;
-        value.witness = witness;
-        try self.put(.pair, std.mem.asBytes(&value.pair), value);
-        const store = &self.namespace.store;
-        const rows = try store.certifications(self.allocator, @backingInt(Kind.exposure));
-        defer free(self.allocator, rows);
-        for (rows) |row| {
-            var exposure = try decode(Exposure, row);
-            if (!std.meta.eql(exposure.pair, Code.of(pair)) or exposure.unchecked == 0) continue;
-            if (exposure.suspect != 0) continue;
-            exposure.suspect = 1;
-            exposure.witness = witness;
-            const subject: Subject = .{
-                .task = exposure.task,
-                .work = if (exposure.has_work != 0) exposure.work else null,
-            };
-            try self.put(.exposure, &exposureId(subject, pair), exposure);
         }
     }
 
-    pub fn importFence(self: *Owner, pair: Pair, witness: Witness) !void {
-        var value = try self.pairState(pair);
-        if (value.fenced != 0) return;
-        value.witness = witness;
-        try self.put(.pair, std.mem.asBytes(&value.pair), value);
-        try Certification.importFence(self.host, pair);
-        try self.suspect(pair, null);
+    pub fn jobs(self: *Owner, a: std.mem.Allocator) ![]Job {
+        const rows = try self.namespace.store.certifications(a, @backingInt(Kind.job));
+        defer free(a, rows);
+        const list = try a.alloc(Job, rows.len);
+        errdefer a.free(list);
+        for (rows, list) |row, *value| value.* = try decode(Job, row);
+        return list;
+    }
+
+    pub fn evidence(self: *Owner, a: std.mem.Allocator, key: Id) !?[]u8 {
+        const id = std.mem.asBytes(&key);
+        return self.namespace.store.certification(a, @backingInt(Kind.evidence), id);
     }
 
     pub fn pairs(self: *Owner, a: std.mem.Allocator) ![]PairState {
@@ -539,14 +959,11 @@ pub const Owner = struct {
     }
 
     pub fn fences(self: *Owner, a: std.mem.Allocator) ![]PairState {
-        const rows = try self.namespace.store.certifications(a, @backingInt(Kind.pair));
-        defer free(a, rows);
+        const all = try self.pairs(a);
+        defer a.free(all);
         var list: std.ArrayList(PairState) = .empty;
         errdefer list.deinit(a);
-        for (rows) |row| {
-            const value = try decode(PairState, row);
-            if (value.fenced != 0) try list.append(a, value);
-        }
+        for (all) |value| if (value.fenced != 0) try list.append(a, value);
         return list.toOwnedSlice(a);
     }
 
@@ -567,31 +984,45 @@ pub const Owner = struct {
         defer self.allocator.free(exposed);
         for (exposed) |value| {
             if (!std.meta.eql(value.task, subject.task)) continue;
-            const work = if (value.has_work != 0) @as(?state.Digest, value.work) else null;
-            if (std.meta.eql(work, subject.work)) return true;
+            const work_id = if (value.has_work != 0) @as(?state.Digest, value.work) else null;
+            if (std.meta.eql(work_id, subject.work)) return true;
         }
         return false;
     }
 
     pub fn statistics(self: *Owner, a: std.mem.Allocator) !Statistics {
         var result: Statistics = .{ .lost = self.lost };
-        const rows = try self.namespace.store.certifications(a, @backingInt(Kind.pair));
-        defer free(a, rows);
-        for (rows) |row| {
-            const value = try decode(PairState, row);
+        const all = try self.pairs(a);
+        defer a.free(all);
+        for (all) |value| {
             result.pairs += 1;
-            result.publications += value.publications;
-            result.refusals += value.refusals;
-            result.agreements += value.agreements;
-            result.incomplete += value.incomplete;
-            result.fenced += value.fenced;
+            inline for (.{
+                "publications", "refusals",         "mandatory",          "selected",
+                "overflow",     "unchecked",        "agreements",         "incomplete",
+                "holds",        "hold_nanoseconds", "replay_nanoseconds", "fenced",
+            }) |name| @field(result, name) += @field(value, name);
         }
+        const queued = try self.jobs(a);
+        defer a.free(queued);
+        for (queued) |job| switch (job.phase) {
+            .pending => result.pending += 1,
+            .running => result.interrupted += 1,
+        };
         const exposed = try self.suspects(a);
         defer a.free(exposed);
         result.suspects = exposed.len;
         return result;
     }
 };
+
+fn divCeil(numerator: u64, denominator: u64) u64 {
+    std.debug.assert(denominator != 0);
+    return numerator / denominator + @intFromBool(numerator % denominator != 0);
+}
+
+fn instantOf(nanoseconds: anytype) u64 {
+    return std.math.cast(u64, @max(0, nanoseconds)) orelse std.math.maxInt(u64);
+}
 
 fn decode(comptime T: type, bytes: []const u8) !T {
     if (bytes.len != @sizeOf(T)) return error.CorruptState;

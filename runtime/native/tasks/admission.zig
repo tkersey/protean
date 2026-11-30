@@ -95,10 +95,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     self.namespace.fence();
                 };
             };
+            if (self.certifier) |owner| root.certify(owner.certifier(), .{ .task = task_id });
             const publication = try root.complete(a, root_turns.admission);
             // Retain the new receipt if durable admission fails after publish.
             errdefer self.namespace.fence();
-            if (self.certifier) |owner| root.certify(owner.certifier(), .{ .task = task_id });
             const outcome = publication.outcome;
             defer a.free(outcome);
             const checkpoint = publication.checkpoint;
@@ -106,6 +106,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(resources);
             try store(self).begin();
             defer store(self).rollback();
+            if (self.certifier) |owner| try owner.settle(
+                .{ .task = task_id },
+                0,
+                publication.certified,
+                root.source(),
+                null,
+            );
             return persistSubmittedTask(
                 self,
                 a,

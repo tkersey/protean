@@ -24,6 +24,7 @@ pub const Subject = launch.Subject;
 pub const Attempt = launch.Attempt;
 pub const Certifier = launch.Certifier;
 pub const Certified = launch.Certified;
+pub const Source = launch.Source;
 pub const Meter = launch.Meter;
 pub const referenceOf = launch.referenceOf;
 
@@ -41,7 +42,7 @@ pub const root_outward = [_]Outward{
     .{ .name = "awaitingPublication", .payload = bool, .pending = true },
     .{ .name = "retainTurn", .payload = Suspension },
     .{ .name = "certify", .payload = void },
-    .{ .name = "preparation", .payload = kosmos.Prepared },
+    .{ .name = "source", .payload = Source },
     .{ .name = "runtimeBytes", .payload = []u8 },
     .{ .name = "realize", .payload = kosmos.Capsule.SwitchDecision },
     .{ .name = "retire", .payload = void },
@@ -56,6 +57,7 @@ pub const roots_outward = [_]Outward{
     .{ .name = "prepare", .payload = kosmos.Prepared, .core_only = true },
     .{ .name = "deriveProgram", .payload = kosmos.Prepared, .core_only = true },
     .{ .name = "retainRuntime", .payload = kosmos.RuntimeArtifact },
+    .{ .name = "source", .payload = Source },
     .{ .name = "reference", .payload = *Driver },
     .{ .name = "start", .payload = *Root },
     .{ .name = "startSelected", .payload = *Root },

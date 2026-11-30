@@ -422,7 +422,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = active.execution_revision,
                 .pending = pending,
             });
-            if (pending.attempt != null) try self.certifier.?.persist();
             try self.namespace.commit("controller.outer-suspend");
             self.active.?.outer_operation = pending.capsule;
         }

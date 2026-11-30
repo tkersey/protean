@@ -389,6 +389,11 @@ pub fn Service(comptime Types: type) type {
             const domain = @import("tasks/scheduling.zig").Operations(Types, Self);
             return domain.pump(self, a);
         }
+        pub fn certify(self: *Self) !bool {
+            const owner = self.certifier orelse return false;
+            if (self.namespace.store.fenced) return false;
+            return owner.work();
+        }
         pub fn adoptController(
             self: *Self,
             a: std.mem.Allocator,

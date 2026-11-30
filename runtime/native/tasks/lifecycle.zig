@@ -81,6 +81,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 profile.certification_hold,
             );
             errdefer certifier.deinit();
+            try certifier.registerResident(roots.source());
             self.certifier = certifier;
             try io.randomSecure(&self.owner_epoch);
             _ = try store(&self).auditRetention(handlers, application.image_identity);

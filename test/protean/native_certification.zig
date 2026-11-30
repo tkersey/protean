@@ -3,9 +3,11 @@ const protean = @import("protean");
 const horos = @import("horos");
 const horos_authoring = @import("horos").authoring;
 const native = @import("protean_native");
+const fair = @import("native_tasks.zig");
 const ownerManifest = @import("native_test_support.zig").ownerManifest;
 const expectCleanup = @import("workspace_test_support.zig").expectCleanup;
 const certification = native.certification;
+const Certification = native.kosmos.Diagnostics.Certification;
 
 const Types = struct {
     pub const application_id = "certification-test";
@@ -35,104 +37,175 @@ const Identity = struct {
     }
 };
 
-const System = protean.system(.{
-    .InitialArgs = Types.Input,
-    .Result = Types.Output,
-    .Failure = void,
-    .application = Identity,
-});
+fn Fixture(comptime T: type, comptime Application: type) type {
+    return struct {
+        const Self = @This();
+        const Service = native.tasks.Service(T);
 
-const Fixture = struct {
-    parent: std.mem.Allocator,
-    arena: std.heap.ArenaAllocator,
-    image: []u8,
-    manifest: []const u8,
-    identity: [32]u8,
-    application: native.discovery.Application,
-    handlers: native.Registry,
-    temporary: std.testing.TmpDir,
-    path: []const u8,
+        parent: std.mem.Allocator,
+        arena: std.heap.ArenaAllocator,
+        image: []u8,
+        manifest: []const u8,
+        application: native.discovery.Application,
+        handlers: native.Registry,
+        grants: [3]native.registry.Grant,
+        grant_count: usize,
+        temporary: std.testing.TmpDir,
+        root: []const u8,
 
-    fn init(self: *Fixture, parent: std.mem.Allocator) !void {
-        self.* = .{
-            .parent = parent,
-            .arena = .init(parent),
-            .image = undefined,
-            .manifest = undefined,
-            .identity = undefined,
-            .application = undefined,
-            .handlers = try native.Registry.init(parent, &.{}),
-            .temporary = std.testing.tmpDir(.{}),
-            .path = undefined,
-        };
-        const a = self.arena.allocator();
-        var compiled = try protean.compile(a, System);
-        defer compiled.deinit();
-        self.image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.image()));
-        _ = try horos.data.program_image.encode(a, compiled.image(), self.image);
-        const admitted = try horos.data.program_image.Admitted.decode(a, self.image);
-        defer admitted.deinit();
-        self.identity = admitted.identity();
-        self.manifest = try ownerManifest(a, self.image, self.identity, Types.application_id);
-        self.application = .{
-            .arena = .init(parent),
-            .metadata = .null,
-            .manifest = .null,
-            .manifest_id = "unit",
-            .image = .of(self.image),
-            .image_identity = self.identity,
-        };
-        self.application.manifest = (try native.json.parse(
-            self.application.arena.allocator(),
-            self.manifest,
-            .{},
-        )).value;
-        var buffer: [4096]u8 = undefined;
-        const length = try self.temporary.dir.realPath(std.testing.io, &buffer);
-        self.path = try std.fmt.allocPrint(a, "{s}/state", .{buffer[0..length]});
-    }
+        fn init(
+            self: *Self,
+            parent: std.mem.Allocator,
+            declarations: []const native.registry.Declaration,
+        ) !void {
+            std.debug.assert(declarations.len <= 3);
+            self.* = .{
+                .parent = parent,
+                .arena = .init(parent),
+                .image = undefined,
+                .manifest = undefined,
+                .application = undefined,
+                .handlers = try native.Registry.init(parent, declarations),
+                .grants = undefined,
+                .grant_count = declarations.len,
+                .temporary = std.testing.tmpDir(.{}),
+                .root = undefined,
+            };
+            const a = self.arena.allocator();
+            var compiled = try protean.compile(a, protean.system(.{
+                .InitialArgs = T.Input,
+                .Result = T.Output,
+                .Failure = void,
+                .application = Application,
+            }));
+            defer compiled.deinit();
+            const length = try horos.data.program_image.encodedLength(compiled.image());
+            self.image = try a.alloc(u8, length);
+            _ = try horos.data.program_image.encode(a, compiled.image(), self.image);
+            const admitted = try horos.data.program_image.Admitted.decode(a, self.image);
+            defer admitted.deinit();
+            const identity = admitted.identity();
+            self.manifest = try ownerManifest(a, self.image, identity, T.application_id);
+            self.application = .{
+                .arena = .init(parent),
+                .metadata = .null,
+                .manifest = .null,
+                .manifest_id = "unit",
+                .image = .of(self.image),
+                .image_identity = identity,
+            };
+            const parsed =
+                try native.json.parse(self.application.arena.allocator(), self.manifest, .{});
+            self.application.manifest = parsed.value;
+            var buffer: [4096]u8 = undefined;
+            const used = try self.temporary.dir.realPath(std.testing.io, &buffer);
+            self.root = try a.dupe(u8, buffer[0..used]);
+            const granted = self.profile(false);
+            for (self.grants[0..self.grant_count], self.handlers.entries) |*grant, entry|
+                grant.* = .{
+                    .identity = entry.declaration.identity,
+                    .resource_role = entry.declaration.resource_role,
+                    .resource_identity = try granted.resourceIdentity(a, identity),
+                };
+        }
 
-    fn deinit(self: *Fixture) void {
-        self.application.deinit();
-        self.handlers.deinit();
-        self.temporary.cleanup();
-        self.arena.deinit();
-    }
+        fn deinit(self: *Self) void {
+            self.application.deinit();
+            self.handlers.deinit();
+            self.temporary.cleanup();
+            self.arena.deinit();
+        }
 
-    fn assets(self: *Fixture) native.discovery.Assets {
-        return .{
-            .image = self.image,
-            .application = Types.application_id,
-            .manifest = self.manifest,
-        };
-    }
+        fn profile(self: *Self, hold: bool) native.tasks.Profile {
+            return .{
+                .id = "offline",
+                .runtime_identity = @splat(42),
+                .bytes = "certification-profile",
+                .authority = .{
+                    .grants = self.grants[0..self.grant_count],
+                    .principal = "test",
+                    .tenant = "test",
+                },
+                .certification_hold = hold,
+            };
+        }
 
-    fn profile(hold: bool) native.tasks.Profile {
-        return .{
-            .id = "offline",
-            .runtime_identity = @splat(42),
-            .bytes = "certification-profile",
-            .authority = .{ .grants = &.{}, .principal = "test", .tenant = "test" },
-            .certification_hold = hold,
-        };
-    }
-};
+        fn path(self: *Self, name: []const u8) ![]const u8 {
+            return std.fmt.allocPrint(self.arena.allocator(), "{s}/{s}", .{ self.root, name });
+        }
 
-const Service = native.tasks.Service(Types);
+        fn open(self: *Self, namespace: *native.Namespace, hold: bool) !Service {
+            return Service.init(
+                self.parent,
+                std.testing.io,
+                namespace,
+                .{
+                    .image = self.image,
+                    .application = T.application_id,
+                    .manifest = self.manifest,
+                },
+                &self.application,
+                self.handlers,
+                self.profile(hold),
+            );
+        }
+    };
+}
 
-fn complete(parent: std.mem.Allocator, service: *Service, text: []const u8) ![16]u8 {
+const IdentityFixture = Fixture(Types, Identity);
+const FairFixture = Fixture(fair.FairTypes, fair.FairApplication);
+
+fn submit(service: anytype, parent: std.mem.Allocator, id: []const u8, input: anytype) ![16]u8 {
     var scratch = std.heap.ArenaAllocator.init(parent);
     defer scratch.deinit();
-    const accepted = try service.submit(scratch.allocator(), text, .{ .bytes = text });
+    return (try service.submit(scratch.allocator(), id, input)).receipt.task;
+}
+
+fn finish(service: anytype, parent: std.mem.Allocator, task: [16]u8) !void {
     for (0..64) |_| {
         var frame = std.heap.ArenaAllocator.init(parent);
         defer frame.deinit();
-        _ = try service.pump(frame.allocator());
-        var task = try service.task(frame.allocator(), accepted.receipt.task);
-        defer task.deinit();
-        if (task.value.terminal()) return accepted.receipt.task;
+        switch (try service.pump(frame.allocator())) {
+            .work => |work| try perform(service, parent, frame.allocator(), work),
+            else => {},
+        }
+        var value = try service.task(frame.allocator(), task);
+        defer value.deinit();
+        if (value.value.terminal()) return;
     }
     return error.UnfinishedTask;
+}
+
+fn perform(
+    service: anytype,
+    parent: std.mem.Allocator,
+    frame: std.mem.Allocator,
+    work: native.tasks.Work,
+) !void {
+    const io = std.testing.io;
+    const worker = try native.testing.Worker.init(parent, io);
+    defer expectCleanup(worker.deinit(parent));
+    try worker.start(work, service.profile.authority, null);
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5000;
+    while (!worker.finished()) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TestTimeout;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try worker.join();
+    defer expectCleanup(worker.release());
+    try service.completeWork(frame, work, worker.result.?);
+}
+
+fn complete(service: anytype, parent: std.mem.Allocator, id: []const u8, input: anytype) ![16]u8 {
+    const task = try submit(service, parent, id, input);
+    try finish(service, parent, task);
+    return task;
+}
+
+fn drain(service: anytype) !u64 {
+    var count: u64 = 0;
+    while (try service.certify()) count += 1;
+    return count;
 }
 
 fn rewrittenPair(a: std.mem.Allocator, owner: *certification.Owner) !certification.Pair {
@@ -142,168 +215,477 @@ fn rewrittenPair(a: std.mem.Allocator, owner: *certification.Owner) !certificati
     return states[0].pair.toPair();
 }
 
-test "native_certification. rewritten root publications settle compared probation ordinals" {
-    const parent = std.testing.allocator;
-    const io = std.testing.io;
-    var fixture: Fixture = undefined;
-    try fixture.init(parent);
-    defer fixture.deinit();
-    var namespace = try native.Namespace.open(parent, io, fixture.path);
-    defer expectCleanup(namespace.close());
-    var service = try Service.init(
-        parent,
-        io,
-        &namespace,
-        fixture.assets(),
-        &fixture.application,
-        fixture.handlers,
-        Fixture.profile(false),
-    );
-    defer expectCleanup(service.close(fixture.arena.allocator()));
-    _ = try complete(parent, &service, "first");
-    _ = try complete(parent, &service, "second");
-    const owner = service.certifier.?;
-    const statistics = try owner.statistics(parent);
-    try std.testing.expect(statistics.publications >= 2);
-    try std.testing.expectEqual(statistics.publications, statistics.agreements);
-    try std.testing.expectEqual(@as(u64, 0), statistics.incomplete);
-    try std.testing.expectEqual(@as(u64, 0), statistics.fenced);
-    try std.testing.expectEqual(@as(u64, 0), statistics.suspects);
-    try std.testing.expectEqual(@as(u64, 0), statistics.lost);
+fn text(bytes: []const u8) Types.Input {
+    return .{ .bytes = bytes };
 }
 
-const Fenced = struct { task: [16]u8, pair: certification.Pair, publications: u64 };
+const marker = "tamper-marker";
 
-fn fenceExposedTask(parent: std.mem.Allocator, fixture: *Fixture) !Fenced {
-    const io = std.testing.io;
-    var namespace = try native.Namespace.open(parent, io, fixture.path);
+fn flipMarker(record: []u8) void {
+    const at = std.mem.lastIndexOf(u8, record, marker) orelse return;
+    record[at] ^= 1;
+}
+
+fn mismatched(verdict: certification.Verdict) certification.Verdict {
+    return switch (verdict) {
+        .agreement => |agreed| .{ .mismatch = .{
+            .key = agreed.key,
+            .pair = agreed.pair.?,
+            .step = 0,
+            .field = .outcome,
+        } },
+        else => verdict,
+    };
+}
+
+test "native_certification. publications settle first and certify in the background" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
     defer expectCleanup(namespace.close());
-    var service = try Service.init(
-        parent,
-        io,
-        &namespace,
-        fixture.assets(),
-        &fixture.application,
-        fixture.handlers,
-        Fixture.profile(false),
-    );
+    var service = try fixture.open(&namespace, false);
     defer expectCleanup(service.close(fixture.arena.allocator()));
-    const task = try complete(parent, &service, "exposed");
     const owner = service.certifier.?;
+    const task = try submit(&service, parent, "first", text("first"));
+    const admitted = try owner.statistics(parent);
+    try std.testing.expectEqual(@as(u64, 1), admitted.publications);
+    try std.testing.expectEqual(@as(u64, 1), admitted.mandatory);
+    try std.testing.expectEqual(@as(u64, 1), admitted.pending);
+    try finish(&service, parent, task);
+    _ = try complete(&service, parent, "second", text("second"));
+    const published = try owner.statistics(parent);
+    try std.testing.expect(published.publications >= 4);
+    try std.testing.expectEqual(published.publications, published.mandatory);
+    try std.testing.expectEqual(published.mandatory, published.pending);
+    try std.testing.expectEqual(@as(u64, 0), published.agreements);
+    try std.testing.expectEqual(published.pending, try drain(&service));
+    const certified = try owner.statistics(parent);
+    try std.testing.expectEqual(certified.publications, certified.agreements);
+    try std.testing.expectEqual(@as(u64, 0), certified.pending);
+    try std.testing.expectEqual(@as(u64, 0), certified.incomplete);
+    try std.testing.expectEqual(@as(u64, 0), certified.overflow);
+    try std.testing.expectEqual(@as(u64, 0), certified.lost);
+    try std.testing.expect(certified.replay_nanoseconds > 0);
     const pair = try rewrittenPair(parent, owner);
     try namespace.store.begin();
-    try owner.settle(.{ .task = task }, 99, .{ .pair = pair, .disposition = .unchecked });
-    try owner.importFence(pair, .{ .issuer = owner.issuer, .sequence = 1, .step = 2, .field = 3 });
+    try owner.importFence(pair, .{});
     try namespace.commit("certification.test-fence");
-    const suspects = try owner.suspects(parent);
-    defer parent.free(suspects);
-    try std.testing.expectEqual(@as(usize, 1), suspects.len);
-    try std.testing.expectEqualSlices(u8, &task, &suspects[0].task);
-    try std.testing.expectEqual(@as(u64, 99), suspects[0].first);
-    try std.testing.expectEqual(@as(u64, 2), suspects[0].witness.step);
-    const publications = (try owner.pairState(pair)).publications;
-    return .{ .task = task, .pair = pair, .publications = publications };
+    try std.testing.expectEqual(@as(u64, 0), (try owner.statistics(parent)).suspects);
 }
 
-test "native_certification. a fence survives reopen, reports exposed subjects and forces base" {
+test "native_certification. a background mismatch fences the pair and marks exposed subjects" {
     const parent = std.testing.allocator;
-    const io = std.testing.io;
-    var fixture: Fixture = undefined;
-    try fixture.init(parent);
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
     defer fixture.deinit();
-    const fenced = try fenceExposedTask(parent, &fixture);
-    var namespace = try native.Namespace.open(parent, io, fixture.path);
-    defer expectCleanup(namespace.close());
-    var service = try Service.init(
-        parent,
-        io,
-        &namespace,
-        fixture.assets(),
-        &fixture.application,
-        fixture.handlers,
-        Fixture.profile(false),
-    );
-    defer expectCleanup(service.close(fixture.arena.allocator()));
-    const owner = service.certifier.?;
-    const Certification = native.kosmos.Diagnostics.Certification;
-    try std.testing.expect(try Certification.fenced(owner.host, fenced.pair));
-    _ = try complete(parent, &service, "base");
-    const after = try owner.pairState(fenced.pair);
-    try std.testing.expectEqual(fenced.publications, after.publications);
-    try std.testing.expectEqual(@as(u64, 1), after.fenced);
-    try std.testing.expect(try owner.suspected(.{ .task = fenced.task }));
-}
-
-test "native_certification. attempt keys continue after the high water their owner made durable" {
-    const parent = std.testing.allocator;
-    const io = std.testing.io;
-    var fixture: Fixture = undefined;
-    try fixture.init(parent);
-    defer fixture.deinit();
-    var seen: [6]certification.Key = undefined;
-    for (0..3) |round| {
-        var namespace = try native.Namespace.open(parent, io, fixture.path);
+    const path = try fixture.path("state");
+    var fenced_pair: certification.Pair = undefined;
+    var exposed: [16]u8 = undefined;
+    {
+        var namespace = try native.Namespace.open(parent, std.testing.io, path);
         defer expectCleanup(namespace.close());
-        var service = try Service.init(
-            parent,
-            io,
-            &namespace,
-            fixture.assets(),
-            &fixture.application,
-            fixture.handlers,
-            Fixture.profile(false),
-        );
+        var service = try fixture.open(&namespace, false);
         defer expectCleanup(service.close(fixture.arena.allocator()));
         const owner = service.certifier.?;
-        for (0..2) |index| seen[round * 2 + index] = try owner.lease();
-        if (round == 0) continue;
-        try namespace.store.begin();
-        try owner.persist();
-        try namespace.commit("certification.test-lease");
+        const clean = try complete(&service, parent, "clean", text("clean"));
+        try std.testing.expect(try drain(&service) > 0);
+        exposed = try complete(&service, parent, "exposed", text(marker ++ "-a"));
+        owner.probe.tamper = flipMarker;
+        try std.testing.expect(try drain(&service) > 0);
+        fenced_pair = try rewrittenPair(parent, owner);
+        try std.testing.expect(try Certification.fenced(owner.host, fenced_pair));
+        const value = try owner.pairState(fenced_pair);
+        try std.testing.expectEqual(@as(u64, 1), value.fenced);
+        try std.testing.expect(value.witness.sequence != 0);
+        try std.testing.expect(try owner.suspected(.{ .task = exposed }));
+        try std.testing.expect(!try owner.suspected(.{ .task = clean }));
     }
-    try std.testing.expectEqual(seen[0].issuer, seen[5].issuer);
-    try std.testing.expect(seen[0].sequence < seen[1].sequence);
-    try std.testing.expectEqual(seen[0].sequence, seen[2].sequence);
-    try std.testing.expect(seen[1].sequence < seen[4].sequence);
-    try std.testing.expectEqual(seen[3].sequence + 1, seen[4].sequence);
-    try std.testing.expect(seen[4].sequence < seen[5].sequence);
+    var namespace = try native.Namespace.open(parent, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    try std.testing.expect(try Certification.fenced(owner.host, fenced_pair));
+    const before = (try owner.pairState(fenced_pair)).publications;
+    _ = try complete(&service, parent, "base", text("base"));
+    try std.testing.expectEqual(before, (try owner.pairState(fenced_pair)).publications);
+    try std.testing.expect(try owner.suspected(.{ .task = exposed }));
+    try std.testing.expectEqual(@as(u64, 0), try drain(&service));
 }
 
-test "native_certification. task rights accrue a tenth of eligible wall and fund one selection" {
+fn interruptAt(fixture: *IdentityFixture, point: certification.Point) !void {
     const parent = std.testing.allocator;
-    const io = std.testing.io;
-    var fixture: Fixture = undefined;
-    try fixture.init(parent);
-    defer fixture.deinit();
-    var namespace = try native.Namespace.open(parent, io, fixture.path);
+    const path = try fixture.path(@tagName(point));
+    var publications: u64 = 0;
+    {
+        var namespace = try native.Namespace.open(parent, std.testing.io, path);
+        defer expectCleanup(namespace.close());
+        var service = try fixture.open(&namespace, false);
+        defer expectCleanup(service.close(fixture.arena.allocator()));
+        _ = try complete(&service, parent, "interrupted", text("interrupted"));
+        const owner = service.certifier.?;
+        publications = (try owner.statistics(parent)).publications;
+        owner.probe.crash = point;
+        try std.testing.expectError(error.Crash, service.certify());
+    }
+    var namespace = try native.Namespace.open(parent, std.testing.io, path);
     defer expectCleanup(namespace.close());
-    var service = try Service.init(
-        parent,
-        io,
-        &namespace,
-        fixture.assets(),
-        &fixture.application,
-        fixture.handlers,
-        Fixture.profile(false),
-    );
+    var service = try fixture.open(&namespace, false);
     defer expectCleanup(service.close(fixture.arena.allocator()));
-    const task = try complete(parent, &service, "funded");
     const owner = service.certifier.?;
-    const start: u64 = 1_000_000_000;
-    try std.testing.expect(!try owner.admit(task, 1_000_000, start));
-    try std.testing.expect(!try owner.admit(task, 1_000_000, start + 5_000_000));
-    try std.testing.expect(try owner.admit(task, 1_000_000, start + 10_000_000));
+    const queued = try owner.jobs(parent);
+    defer parent.free(queued);
+    try std.testing.expectEqual(publications, queued.len);
+    var running: u64 = 0;
+    for (queued) |job| if (job.phase == .running) {
+        running += 1;
+        try std.testing.expectEqual(@as(u64, 1), job.runs);
+        try std.testing.expectEqual(job.estimate, job.charged);
+    };
+    try std.testing.expectEqual(@as(u64, @intFromBool(point != .start)), running);
+    try std.testing.expectEqual(publications, try drain(&service));
+    const resumed = try owner.statistics(parent);
+    try std.testing.expectEqual(publications, resumed.publications);
+    try std.testing.expectEqual(publications, resumed.agreements);
+    try std.testing.expectEqual(@as(u64, 0), resumed.pending + resumed.interrupted);
+    for (queued) |job| try std.testing.expectEqual(null, try owner.evidence(parent, job.key));
+}
+
+test "native_certification. a job interrupted at each point resumes once after restart" {
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    inline for (.{ .start, .replay, .verdict }) |point| try interruptAt(&fixture, point);
+}
+
+fn failDrive() anyerror!void {
+    return error.InjectedOwnerFailure;
+}
+
+test "native_certification. a publication lost before its owner commit leaves no job or ordinal" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    const path = try fixture.path("state");
+    var task: [16]u8 = undefined;
+    var first: certification.Id = undefined;
+    {
+        var namespace = try native.Namespace.open(parent, std.testing.io, path);
+        defer expectCleanup(namespace.close());
+        var service = try fixture.open(&namespace, false);
+        defer expectCleanup(service.close(fixture.arena.allocator()));
+        task = try submit(&service, parent, "lost", text("lost"));
+        const admitted = try service.certifier.?.jobs(parent);
+        defer parent.free(admitted);
+        try std.testing.expectEqual(@as(usize, 1), admitted.len);
+        first = admitted[0].key;
+        service.root_drive_probe = failDrive;
+        var frame = std.heap.ArenaAllocator.init(parent);
+        defer frame.deinit();
+        try std.testing.expectError(error.InjectedOwnerFailure, service.pump(frame.allocator()));
+    }
+    var namespace = try native.Namespace.open(parent, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    const pair = try rewrittenPair(parent, owner);
+    try std.testing.expectEqual(@as(u64, 1), (try owner.pairState(pair)).ordinal);
+    {
+        var frame = std.heap.ArenaAllocator.init(parent);
+        defer frame.deinit();
+        var value = try service.task(frame.allocator(), task);
+        defer value.deinit();
+        _ = try service.resumeTask(frame.allocator(), "resume", task, value.value.revision);
+    }
+    try finish(&service, parent, task);
+    const queued = try owner.jobs(parent);
+    defer parent.free(queued);
+    try std.testing.expectEqual(@as(usize, 2), queued.len);
+    for (queued) |job| if (!std.meta.eql(job.key, first)) {
+        try std.testing.expect(job.key.sequence > first.sequence + 1);
+        try std.testing.expectEqual(@as(u64, 2), job.ordinal);
+    };
+    try std.testing.expectEqual(@as(u64, 2), try drain(&service));
+}
+
+test "native_certification. attempt keys are leased in durable blocks and never reused" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    const path = try fixture.path("state");
+    var seen: [6]certification.Key = undefined;
+    for (0..3) |round| {
+        var namespace = try native.Namespace.open(parent, std.testing.io, path);
+        defer expectCleanup(namespace.close());
+        var service = try fixture.open(&namespace, false);
+        defer expectCleanup(service.close(fixture.arena.allocator()));
+        const owner = service.certifier.?;
+        for (0..2) |index| seen[round * 2 + index] = (try owner.lease()).?;
+    }
+    for (seen[0 .. seen.len - 1], seen[1..]) |before, after| {
+        try std.testing.expectEqual(before.issuer, after.issuer);
+        try std.testing.expect(before.sequence < after.sequence);
+    }
+    try std.testing.expectEqual(seen[0].sequence + certification.lease_block, seen[2].sequence);
+}
+
+fn warm(service: anytype, parent: std.mem.Allocator, publications: u64) !void {
+    const owner = service.certifier.?;
+    var index: usize = 0;
+    while ((try owner.statistics(parent)).publications < publications) : (index += 1) {
+        var name: [32]u8 = undefined;
+        const id = try std.fmt.bufPrint(&name, "warm-{d}", .{index});
+        _ = try complete(service, parent, id, text(id));
+    }
+}
+
+fn settleSelected(
+    namespace: *native.Namespace,
+    owner: *certification.Owner,
+    source: certification.Source,
+    subject: certification.Subject,
+    key: certification.Key,
+    pair: certification.Pair,
+) !void {
+    var captured = "invalid-capture".*;
     try namespace.store.begin();
-    try owner.charge(task, 1_000_000);
-    try namespace.commit("certification.test-charge");
-    try std.testing.expect(!try owner.admit(task, 1_000_000, start + 15_000_000));
-    try std.testing.expect(try owner.admit(task, 1_000_000, start + 20_000_000));
-    const ledger = try owner.ledger(task);
-    try std.testing.expectEqual(@as(u64, 2_000_000), ledger.earned);
-    try std.testing.expectEqual(@as(u64, 1_000_000), ledger.spent);
-    try std.testing.expectEqual(@as(u64, 2), ledger.selections);
+    try owner.settle(subject, 1, .{
+        .pair = pair,
+        .attempt = .{ .key = key, .pair = pair, .record = &captured },
+    }, source, null);
+    try namespace.commit("certification.test-select");
+}
+
+fn expectBudget(owner: *certification.Owner, subject: certification.Subject, overrun: u64) !void {
+    const value = try owner.ledger(subject.task);
+    try std.testing.expect(value.spent + value.reserved <= value.earned + overrun);
+    const queued = try owner.jobs(std.testing.allocator);
+    defer std.testing.allocator.free(queued);
+    var outstanding: usize = 0;
+    for (queued) |job| {
+        if (job.obligation == .adaptive and std.meta.eql(job.task, subject.task)) outstanding += 1;
+    }
+    try std.testing.expect(outstanding <= 1);
+    try std.testing.expectEqual(outstanding == 0, value.outstanding.empty());
+}
+
+test "native_certification. adaptive selections stay within a tenth of task wall" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    try warm(&service, parent, certification.probation);
+    _ = try drain(&service);
+    const pair = try rewrittenPair(parent, owner);
+    const estimate = (try owner.pairState(pair)).estimate;
+    const subject: certification.Subject = .{ .task = @splat(7) };
+    const overrun = estimate / 2;
+    owner.probe.cost = estimate + overrun;
+    var instant: u64 = 1_000_000_000;
+    var selected: u64 = 0;
+    for (0..600) |round| {
+        instant += estimate;
+        owner.frozen = instant;
+        if (try owner.adaptive(subject, estimate, instant)) |key| {
+            try settleSelected(&namespace, owner, service.roots.source(), subject, key, pair);
+            selected += 1;
+        }
+        try expectBudget(owner, subject, overrun);
+        if (round % 7 == 0) _ = try drain(&service);
+        try expectBudget(owner, subject, overrun);
+    }
+    try std.testing.expect(selected >= 10);
+    const value = try owner.ledger(subject.task);
+    try std.testing.expectEqual(selected, value.selections);
+    try std.testing.expect(value.earned >= 590 * estimate / 10);
+    try expectInterruptedCharge(&namespace, &service, subject, pair, &instant);
+}
+
+fn expectInterruptedCharge(
+    namespace: *native.Namespace,
+    service: anytype,
+    subject: certification.Subject,
+    pair: certification.Pair,
+    instant: *u64,
+) !void {
+    const owner = service.certifier.?;
+    const estimate = (try owner.pairState(pair)).estimate;
+    _ = try drain(service);
+    const chosen = for (0..certification.window_max) |_| {
+        instant.* += estimate;
+        owner.frozen = instant.*;
+        if (try owner.adaptive(subject, estimate, instant.*)) |key| break key;
+    } else return error.UnselectedOpportunity;
+    try settleSelected(namespace, owner, service.roots.source(), subject, chosen, pair);
+    owner.probe.crash = .replay;
+    try std.testing.expectError(error.Crash, service.certify());
+    owner.probe.crash = null;
+    const interrupted = try owner.ledger(subject.task);
+    try std.testing.expect(interrupted.reserved == 0);
+    for (0..certification.window_max) |_| {
+        if (try service.certify()) break;
+        instant.* += estimate;
+        owner.frozen = instant.*;
+    } else return error.UnfundedRerun;
+    const resumed = try owner.ledger(subject.task);
+    try std.testing.expectEqual(interrupted.lost + estimate, resumed.lost);
+    try std.testing.expectEqual(interrupted.spent + owner.probe.cost.?, resumed.spent);
+    try std.testing.expect(resumed.outstanding.empty());
+}
+
+test "native_certification. refusals before probation are mandatory within their envelope" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    const source = service.roots.source();
+    const planned = try owner.host.derive(source.prepared, .core);
+    defer expectCleanup(owner.host.releasePrepared(planned));
+    const pair = (try Certification.planned(owner.host, planned)).?;
+    const certifier = owner.certifier();
+    const refusals = certification.refusal_envelope + 6;
+    for (0..refusals) |_| {
+        const key = (try owner.lease()).?;
+        const captured = try parent.dupe(u8, "refused-capture");
+        certifier.refuse(certifier.context, .{ .task = @splat(9) }, .{
+            .key = key,
+            .pair = pair,
+            .record = captured,
+        }, source);
+    }
+    const refused = try owner.statistics(parent);
+    try std.testing.expectEqual(refusals, refused.refusals);
+    try std.testing.expectEqual(certification.refusal_envelope, refused.mandatory);
+    try std.testing.expectEqual(@as(u64, 6), refused.overflow);
+    try std.testing.expectEqual(@as(u64, 0), refused.publications);
+    try std.testing.expectEqual(@as(u64, 0), refused.lost);
+    try warm(&service, parent, certification.probation);
+    const published = try owner.statistics(parent);
+    try std.testing.expectEqual(certification.probation, published.publications);
+    const mandatory = certification.refusal_envelope + certification.probation;
+    try std.testing.expectEqual(mandatory, published.mandatory);
+    _ = try complete(&service, parent, "after", text("after"));
+    const after = try owner.statistics(parent);
+    try std.testing.expectEqual(published.mandatory, after.mandatory);
+    try std.testing.expectEqual(refusals + after.publications, (try owner.pairState(pair)).ordinal);
+    try std.testing.expectEqual(after.pending, try drain(&service));
+    const drained = try owner.statistics(parent);
+    try std.testing.expectEqual(certification.refusal_envelope, drained.incomplete);
+    try std.testing.expectEqual(certification.probation + drained.selected, drained.agreements);
+}
+
+fn increment(_: native.Context, value: u32) !u32 {
+    return value + 1;
+}
+
+fn present(ctx: native.Context, value: u32) !native.json.Value {
+    return native.json.number(ctx.allocator, value);
+}
+
+fn fairDeclarations() [3]native.registry.Declaration {
+    return .{
+        native.leaf(u32, u32, .{ .identity = "fair.leaf.v1", .resource_role = "local" }, increment),
+        native.question(u32, u32, .{
+            .identity = "fair.question.v1",
+            .resource_role = "user",
+            .answer_schema_id = "fair.answer.v1",
+        }, present),
+        native.inbox.declaration(u32),
+    };
+}
+
+fn blockedTask(service: anytype, parent: std.mem.Allocator, task: [16]u8) !void {
+    for (0..16) |_| {
+        var frame = std.heap.ArenaAllocator.init(parent);
+        defer frame.deinit();
+        _ = try service.pump(frame.allocator());
+        var value = try service.task(frame.allocator(), task);
+        defer value.deinit();
+        if (value.value.blocker == .denied) {
+            try std.testing.expectEqual(null, value.value.current_occurrence);
+            try std.testing.expect(!value.value.terminal());
+            return;
+        }
+    }
+    return error.UnheldRequest;
+}
+
+test "native_certification. a held request is released only after its own comparison agrees" {
+    const parent = std.testing.allocator;
+    var fixture: FairFixture = undefined;
+    try fixture.init(parent, &fairDeclarations());
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, true);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    _ = try complete(&service, parent, "held", @as(u32, 1));
+    const released = try owner.statistics(parent);
+    try std.testing.expectEqual(@as(u64, 1), released.holds);
+    try std.testing.expect(released.hold_nanoseconds > 0);
+    try std.testing.expectEqual(@as(u64, 1), released.agreements);
+    try std.testing.expectEqual(released.publications, released.pending + released.holds);
+    try std.testing.expectEqual(released.pending, try drain(&service));
+    const certified = try owner.statistics(parent);
+    try std.testing.expectEqual(certified.publications, certified.agreements);
+}
+
+test "native_certification. a held request with a mismatched comparison is never released" {
+    const parent = std.testing.allocator;
+    var fixture: FairFixture = undefined;
+    try fixture.init(parent, &fairDeclarations());
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, true);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    const task = try submit(&service, parent, "mismatch", @as(u32, 1));
+    owner.probe.verdict = mismatched;
+    try blockedTask(&service, parent, task);
+    const pair = try rewrittenPair(parent, owner);
+    try std.testing.expect(try Certification.fenced(owner.host, pair));
+    const value = try owner.statistics(parent);
+    try std.testing.expectEqual(@as(u64, 1), value.fenced);
+    try std.testing.expectEqual(@as(u64, 0), value.holds);
+    try std.testing.expect(try owner.suspected(.{ .task = task }));
+}
+
+test "native_certification. a suspect start holds its request without replay and base releases" {
+    const parent = std.testing.allocator;
+    var fixture: FairFixture = undefined;
+    try fixture.init(parent, &fairDeclarations());
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, true);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    const task = try submit(&service, parent, "suspect", @as(u32, 1));
+    const pair = try rewrittenPair(parent, owner);
     try namespace.store.begin();
-    try owner.close(task);
-    try namespace.commit("certification.test-close");
-    try std.testing.expectEqual(@as(u64, 0), (try owner.ledger(task)).accrued_at);
+    try owner.importFence(pair, .{});
+    try namespace.commit("certification.test-fence");
+    try blockedTask(&service, parent, task);
+    _ = try complete(&service, parent, "clean", @as(u32, 1));
+    const value = try owner.statistics(parent);
+    try std.testing.expectEqual(@as(u64, 0), value.holds);
+    try std.testing.expectEqual(@as(u64, 0), value.replay_nanoseconds);
+    try std.testing.expectEqual(@as(u64, 1), value.publications);
 }

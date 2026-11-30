@@ -243,6 +243,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .initial_args = start.input },
                 if (selected) |value| value.admitted else packaged,
             );
+            if (self.certifier) |owner|
+                driver.certify(owner.certifier(), .{ .task = start.task_id, .work = id });
             self.active = .{
                 .task = start.task_id,
                 .subject = .{ .work = id },
@@ -493,6 +495,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             try workspacePublication(self, a, &saved, publication);
             defer if (saved.runtime_trace) |trace| a.free(trace.dependencies.items);
+            try workspaceStartCertify(self, start.task_id, saved, publication);
             try writeWorkspaceWork(self, &saved, .create);
             try createCustody(self, a, start.task_id, id);
             try workspaceStartRelated(self, start, parent, predecessor, id);
@@ -505,6 +508,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 heads,
                 saved,
                 request,
+            );
+        }
+        fn workspaceStartCertify(
+            self: *Self,
+            task_id: state.TaskId,
+            saved: workspace.Work,
+            publication: evaluator.Driver.Publication,
+        ) !void {
+            const owner = self.certifier orelse return;
+            try owner.settle(
+                .{ .task = task_id, .work = saved.id },
+                saved.execution_revision,
+                publication.certified,
+                self.active.?.driver.work.source(),
+                null,
             );
         }
         fn workspaceStartRequest(

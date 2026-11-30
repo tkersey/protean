@@ -93,22 +93,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.active.?.root_control = null;
             return finishRoot(self, a, initial, root, control, consumed, publication);
         }
-        fn certifyRoot(
-            self: *Self,
-            root: *evaluator.Root,
-            publication: evaluator.Turned,
-        ) !?certification.Owner.Settled {
-            const owner = self.certifier orelse return null;
-            return owner.certify(root.preparation(), publication.certified);
-        }
-        fn heldRoot(
+        fn gateRoot(
             self: *Self,
             initial: state.Task,
+            root: *evaluator.Root,
+            publication: evaluator.Turned,
             outcome: data.invocation.Outcome,
-        ) !bool {
-            const owner = self.certifier orelse return false;
-            if (!owner.hold or outcome != .requested) return false;
-            return owner.suspected(.{ .task = initial.id });
+        ) !certification.Gate {
+            const owner = self.certifier orelse return .{ .release = null };
+            return owner.gate(
+                .{ .task = initial.id },
+                publication.certified,
+                root.source(),
+                outcome == .requested,
+            );
         }
         fn finishRoot(
             self: *Self,
@@ -130,11 +128,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var outcome = try data.invocation.decode(data.invocation.Outcome, a, encoded);
             defer outcome.deinit();
             if (outcome.value == .needs_capacity) return error.Capacity;
-            const settled = try certifyRoot(self, root, publication);
-            if (settled) |value| if (value.disposition == .mismatch)
-                return rejectRoot(self, a, initial, root, "CertificationMismatch");
-            if (try heldRoot(self, initial, outcome.value))
-                return rejectRoot(self, a, initial, root, "CertificationSuspect");
+            const ending = endingOf(outcome.value);
+            const gated = try gateRoot(self, initial, root, publication, outcome.value);
+            const held = switch (gated) {
+                .release => |held| held,
+                .fenced => return retryRoot(self, a, root, ending),
+                else => return rejectRoot(self, a, initial, root, ending, switch (gated) {
+                    .mismatch => "CertificationMismatch",
+                    .suspect => "CertificationSuspect",
+                    else => "CertificationIncomplete",
+                }),
+            };
             var checked_output: ?Decoded(Types.Output) = null;
             defer if (checked_output) |*checked| checked.deinit();
             var checked_failure: ?Decoded(Types.Failure) = null;
@@ -144,14 +148,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 checked_output =
                     decodeRootResult(self, Types.Output, a, initial, output) catch |err| {
                         if (err != error.InvalidResultReference) return err;
-                        return rejectRoot(self, a, initial, root, "InvalidResultReference");
+                        return rejectRoot(self, a, initial, root, .close, "InvalidResultReference");
                     };
             } else if (outcome.value == .failed) {
                 const failure = outcome.value.failed.value;
                 checked_failure =
                     decodeRootResult(self, Types.Failure, a, initial, failure) catch |err| {
                         if (err != error.InvalidResultReference) return err;
-                        return rejectRoot(self, a, initial, root, "InvalidResultReference");
+                        return rejectRoot(self, a, initial, root, .close, "InvalidResultReference");
                     };
             }
             return publishRootCut(
@@ -166,7 +170,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 outcome.value,
                 checked_output,
                 checked_failure,
-                settled,
+                .{ .certified = publication.certified, .source = root.source(), .held = held },
             );
         }
         fn probeRootDrive(self: *Self) !void {
@@ -351,7 +355,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             outcome: data.invocation.Outcome,
             checked_output: ?Decoded(Types.Output),
             checked_failure: ?Decoded(Types.Failure),
-            settled: ?certification.Owner.Settled,
+            settled: Settled,
         ) !Step {
             var value = initial;
             value.revision = try std.math.add(u64, value.revision, 1);
@@ -378,6 +382,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .after = .from(value),
                 },
             );
+            try settleCertification(self, value, settled, endingOf(outcome) == .close);
             // Terminal state has no remaining guest cleanup. Its checkpoint
             // and outcome are now owned by the transaction, so release the
             // physical evaluator before materializing potentially much larger
@@ -389,7 +394,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             if (consumed) |prior| try consumeRootOccurrence(self, a, &value, prior);
             try publishRootOutcome(self, a, &value, outcome, checked_output, checked_failure);
-            try settleCertification(self, value, settled);
             if (value.terminal()) try retireRootMessages(self, a, &value);
             try putRootOperation(self, a, .{
                 .id = rootIdentity(value.id),
@@ -409,25 +413,55 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (value.terminal()) try settleTerminalRoot(self, a, value);
             return .progressed;
         }
+        const Settled = struct {
+            certified: ?evaluator.Certified,
+            source: evaluator.Source,
+            held: ?certification.Held,
+        };
         fn settleCertification(
             self: *Self,
             value: state.Task,
-            settled: ?certification.Owner.Settled,
+            settled: Settled,
+            terminal: bool,
         ) !void {
             const owner = self.certifier orelse return;
-            if (settled) |used|
-                try owner.settle(.{ .task = value.id }, value.execution_revision, used);
-            if (value.terminal()) try owner.close(value.id);
+            try owner.settle(
+                .{ .task = value.id },
+                value.execution_revision,
+                settled.certified,
+                settled.source,
+                settled.held,
+            );
+            if (terminal) try owner.close(value.id);
+        }
+        fn endingOf(outcome: data.invocation.Outcome) task_types.Release {
+            return switch (outcome) {
+                .completed, .failed, .cancelled => .close,
+                else => .retire,
+            };
+        }
+        fn retryRoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            root: *evaluator.Root,
+            ending: task_types.Release,
+        ) !Step {
+            std.debug.assert(self.active.?.driver.root == root);
+            std.debug.assert(self.active.?.root_control == null);
+            try release(self, a, ending);
+            return .progressed;
         }
         fn rejectRoot(
             self: *Self,
             a: std.mem.Allocator,
             initial: state.Task,
             root: *evaluator.Root,
+            ending: task_types.Release,
             reason: []const u8,
         ) !Step {
             std.debug.assert(self.active.?.driver.root == root);
-            try release(self, a, .close);
+            std.debug.assert(self.active.?.root_control == null);
+            try release(self, a, ending);
             var value = initial;
             value.revision = try std.math.add(u64, value.revision, 1);
             value.blocker = .denied;

@@ -160,10 +160,16 @@ pub const Attempt = struct {
     pair: Certification.Pair,
     record: []u8,
 };
+pub const Source = struct { prepared: kosmos.Prepared, image: [32]u8 };
 pub const Certifier = struct {
     context: *anyopaque,
-    select: *const fn (*anyopaque, Subject, Certification.Pair) anyerror!?Certification.Key,
-    refuse: *const fn (*anyopaque, Subject, Attempt, kosmos.Prepared) void,
+    select: *const fn (
+        *anyopaque,
+        Subject,
+        Certification.Pair,
+        Source,
+    ) anyerror!?Certification.Key,
+    refuse: *const fn (*anyopaque, Subject, Attempt, Source) void,
 };
 pub const Certified = struct { pair: Certification.Pair, attempt: ?Attempt };
 
@@ -294,6 +300,9 @@ pub const Program = opaque {
         const owner = self.storage();
         std.debug.assert(owner.core_reference != null or owner.realization == .core);
         return owner.core_reference orelse owner.prepared;
+    }
+    fn source(self: *Program) Source {
+        return .{ .prepared = self.reference(), .image = self.storage().image.digest };
     }
     pub fn close(self: *Program) !void {
         const owner = self.storage();
@@ -824,8 +833,8 @@ pub const Driver = opaque {
     pub fn certify(self: *Driver, certifier: Certifier, subject: Subject) void {
         self.storage().owned = .{ .certifier = certifier, .subject = subject };
     }
-    pub fn preparation(self: *Driver) kosmos.Prepared {
-        return self.storage().program.storage().prepared;
+    pub fn source(self: *Driver) Source {
+        return self.storage().program.source();
     }
     pub fn allowance(self: *Driver) *Meter {
         return &self.storage().meter;
@@ -848,7 +857,12 @@ pub const Driver = opaque {
         const pair = (try self.pairOf()) orelse return;
         if (try Certification.fenced(host, pair)) return;
         const certifier = owned.certifier;
-        const key = (try certifier.select(certifier.context, owned.subject, pair)) orelse return;
+        const key = (try certifier.select(
+            certifier.context,
+            owned.subject,
+            pair,
+            self.source(),
+        )) orelse return;
         try Certification.arm(host, owner.resident, key);
         owner.armed = .{ .key = key, .pair = pair };
     }
@@ -878,12 +892,7 @@ pub const Driver = opaque {
         if (owner.armed == null) return;
         const attempt = (self.evidence(owner.parent) catch null) orelse return;
         if (physical(err)) return owner.parent.free(attempt.record);
-        owned.certifier.refuse(
-            owned.certifier.context,
-            owned.subject,
-            attempt,
-            owner.program.storage().prepared,
-        );
+        owned.certifier.refuse(owned.certifier.context, owned.subject, attempt, self.source());
     }
     pub fn openAttempt(self: *Driver, output: std.mem.Allocator) !?Attempt {
         return self.evidence(output);
@@ -1054,6 +1063,9 @@ pub const Roots = opaque {
     }
     pub fn retainRuntime(self: *Roots) !kosmos.RuntimeArtifact {
         return self.storage().program.retainRuntime();
+    }
+    pub fn source(self: *Roots) Source {
+        return self.storage().program.source();
     }
     pub fn reference(
         self: *Roots,
@@ -1240,8 +1252,8 @@ pub const Root = opaque {
         owner.owned = .{ .certifier = certifier, .subject = subject };
         owner.driver.certify(certifier, subject);
     }
-    pub fn preparation(self: *Root) kosmos.Prepared {
-        return self.storage().driver.preparation();
+    pub fn source(self: *Root) Source {
+        return self.storage().driver.source();
     }
     fn inherit(self: *Root, next: *Driver) void {
         const owner = self.storage();

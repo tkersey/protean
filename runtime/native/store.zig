@@ -1578,6 +1578,13 @@ pub const Store = struct {
             &.{ .{ .integer = kind }, .{ .blob = id }, .{ .blob = body } },
         );
     }
+    pub fn deleteCertification(self: *Store, kind: u8, id: []const u8) !void {
+        try self.writing();
+        try self.database.run(
+            "DELETE FROM certification WHERE kind=? AND id=?",
+            &.{ .{ .integer = kind }, .{ .blob = id } },
+        );
+    }
     pub fn certifications(self: *Store, a: std.mem.Allocator, kind: u8) ![]const []u8 {
         var query = try self.database.prepare(
             "SELECT body FROM certification WHERE kind=? ORDER BY id",
