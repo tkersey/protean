@@ -23,6 +23,8 @@ pub const window_max: u64 = 1024;
 pub const program_capacity = 16;
 pub const pending_capacity = 16;
 pub const lease_block: u64 = 64;
+pub const floor_permille: u64 = sampling_permille;
+pub const floor_burst: u64 = 1_000_000_000;
 
 comptime {
     std.debug.assert(builtin.cpu.arch.endian() == .little);
@@ -214,6 +216,7 @@ const Account = struct {
 };
 const Pending = struct { subject: Subject, attempt: Attempt, image: state.Digest };
 const Compared = struct { verdict: ?Verdict, cost: u64 };
+const Floor = struct { at: u64 = 0, owed: u64 = 0, overrun: u64 = 0 };
 
 pub const Owner = struct {
     allocator: std.mem.Allocator,
@@ -226,6 +229,8 @@ pub const Owner = struct {
     durable: u64 = 0,
     lost: u64 = 0,
     frozen: ?u64 = null,
+    queued: u64 = 0,
+    floor: Floor = .{},
     accounts: std.AutoHashMapUnmanaged(state.TaskId, Account) = .empty,
     programs: [program_capacity]?Program = @splat(null),
     pending: [pending_capacity]?Pending = @splat(null),
@@ -253,6 +258,7 @@ pub const Owner = struct {
         };
         try self.importFences();
         self.durable = try self.leased();
+        self.queued = try self.count(.job);
         self.next = self.durable + 1;
         return self;
     }
@@ -529,15 +535,44 @@ pub const Owner = struct {
         try self.put(.ledger, &value.task, value);
     }
 
+    fn count(self: *Owner, kind: Kind) !u64 {
+        const rows = try self.namespace.store.certifications(self.allocator, @backingInt(kind));
+        defer free(self.allocator, rows);
+        return rows.len;
+    }
+
+    fn share(elapsed: u64, permille: u64) u64 {
+        return elapsed / 1000 * permille + elapsed % 1000 * permille / 1000;
+    }
+
+    pub fn due(self: *Owner) bool {
+        const instant = self.now();
+        const last = self.floor.at;
+        self.floor.at = instant;
+        if (self.queued == 0) {
+            self.floor = .{ .at = instant };
+            return false;
+        }
+        if (last == 0 or instant <= last) return false;
+        const credit = share(instant - last, floor_permille);
+        const repaid = @min(credit, self.floor.overrun);
+        self.floor.overrun -= repaid;
+        self.floor.owed = @min(floor_burst, self.floor.owed +| (credit - repaid));
+        return self.floor.overrun == 0 and self.floor.owed > 0;
+    }
+
+    fn serve(self: *Owner, cost: u64) void {
+        const paid = @min(cost, self.floor.owed);
+        self.floor.owed -= paid;
+        self.floor.overrun +|= cost - paid;
+    }
+
     fn accrue(held: *Account, instant: u64) void {
         defer held.accrued_at = instant;
         const value = &held.ledger;
         if (value.closed != 0 or value.eligible == 0 or held.accrued_at == 0) return;
         if (instant <= held.accrued_at) return;
-        const elapsed = instant - held.accrued_at;
-        const whole = elapsed / 1000 * sampling_permille;
-        const credit = whole + elapsed % 1000 * sampling_permille / 1000;
-        value.earned +|= credit;
+        value.earned +|= share(instant - held.accrued_at, sampling_permille);
     }
 
     pub fn adaptive(self: *Owner, subject: Subject, estimate: u64, instant: u64) !?Key {
@@ -776,6 +811,7 @@ pub const Owner = struct {
         const id = std.mem.asBytes(&job.key);
         try self.put(.job, id, job);
         try self.namespace.store.putCertification(@backingInt(Kind.evidence), id, captured);
+        self.queued +|= 1;
     }
 
     fn exposureId(subject: Subject, pair: Pair) [16 + 32 + @sizeOf(Code)]u8 {
@@ -924,7 +960,11 @@ pub const Owner = struct {
 
     pub fn work(self: *Owner) !bool {
         if (!self.quiescent()) return false;
-        const next = (try self.nextJob()) orelse return false;
+        const next = (try self.nextJob()) orelse {
+            self.queued = 0;
+            return false;
+        };
+        const started = self.now();
         var job = next.job;
         try self.start(&job);
         const compared = switch (next.program) {
@@ -936,6 +976,8 @@ pub const Owner = struct {
             .unavailable => unreachable,
         };
         try self.finish(job, compared);
+        self.queued -|= 1;
+        self.serve(@max(self.now() -| started, compared.cost));
         return true;
     }
 

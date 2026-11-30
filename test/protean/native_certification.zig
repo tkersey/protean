@@ -969,3 +969,45 @@ test "native_certification. a workspace job resumes after restart before its pro
     try std.testing.expectEqual(@as(u64, 0), drained.incomplete);
     try std.testing.expectEqual(drained.publications, drained.agreements);
 }
+
+test "native_certification. sustained foreground load still certifies at the fairness floor" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    for (0..12) |index| {
+        var name: [32]u8 = undefined;
+        const id = try std.fmt.bufPrint(&name, "loaded-{d}", .{index});
+        _ = try submit(&service, parent, id, text(id));
+    }
+    var session = try native.Session(Types).init(&service);
+    defer expectCleanup(session.deinit());
+    const step: u64 = 20_000_000;
+    const cost = step / 20;
+    owner.probe.cost = cost;
+    const begun: u64 = 1_000_000_000;
+    var instant = begun;
+    var served: u64 = 0;
+    var foreground: u64 = 0;
+    for (0..4096) |_| {
+        if (service.runnable.items.len == 0) break;
+        owner.frozen = instant;
+        const before = (try owner.statistics(parent)).agreements;
+        var frame = std.heap.ArenaAllocator.init(parent);
+        defer frame.deinit();
+        try std.testing.expectEqual(.progressed, try session.advance(frame.allocator()));
+        const certified = (try owner.statistics(parent)).agreements - before;
+        served += certified;
+        foreground += @intFromBool(certified == 0);
+        instant += if (certified == 0) step else certified * cost;
+    } else return error.UnfinishedLoad;
+    try std.testing.expect(served > 0);
+    try std.testing.expect(foreground > 0);
+    const elapsed = instant - begun;
+    try std.testing.expect(served * cost <= elapsed / 1000 * certification.floor_permille + cost);
+}

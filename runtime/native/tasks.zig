@@ -394,6 +394,11 @@ pub fn Service(comptime Types: type) type {
             if (self.namespace.store.fenced) return false;
             return owner.work();
         }
+        pub fn certifyDue(self: *Self) !bool {
+            const owner = self.certifier orelse return false;
+            if (self.namespace.store.fenced or !owner.due()) return false;
+            return owner.work();
+        }
         pub fn adoptController(
             self: *Self,
             a: std.mem.Allocator,
