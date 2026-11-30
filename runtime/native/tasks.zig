@@ -622,6 +622,13 @@ pub fn Service(comptime Types: type) type {
             const domain = @import("tasks/placement_custody.zig").Operations(Types, Self);
             return domain.placementApplyDecision(self, a, subject, signed);
         }
+        pub fn placementNotice(
+            self: *Self,
+            a: std.mem.Allocator,
+        ) !@import("placement.zig").Signed(@import("placement.zig").Notice) {
+            const domain = @import("tasks/placement_transport.zig").Operations(Types, Self);
+            return domain.placementNotice(self, a);
+        }
         pub fn placementRefuse(
             self: *Self,
             a: std.mem.Allocator,

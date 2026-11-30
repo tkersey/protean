@@ -150,6 +150,7 @@ pub const ControlRecord = struct {
     last_error_reason: ?contracts.Utf8 = null,
 };
 pub const Hello = struct { site: Site, native_build: Digest, challenge: Digest };
+pub const Notice = struct { site: Site, fences: contracts.Vector(state.ArchiveFence, null) };
 pub const Action = struct {
     id: Digest,
     task: state.TaskId,
@@ -307,6 +308,7 @@ pub const Request = union(enum) {
     },
     follow_controller_proof: struct { offer: Signed(Offer), decision: Signed(Decision) },
     follow_controller_behavior: Signed(Behavior),
+    notice: Signed(Notice),
 };
 pub fn Signed(comptime T: type) type {
     return struct { value: T, signature: [64]u8 };
@@ -317,6 +319,7 @@ fn domain(comptime T: type) []const u8 {
     if (T == Control) return "protean-placement/1/control\x00";
     if (T == Report) return "protean-placement/1/report\x00";
     if (T == Hello) return "protean-placement/1/hello\x00";
+    if (T == Notice) return "protean-placement/1/notice\x00";
     if (T == Action) return "protean-placement/1/action\x00";
     if (T == Behavior) return "protean-placement/1/behavior\x00";
     @compileError("not a signed placement message");
@@ -325,7 +328,7 @@ fn signerOf(comptime T: type, value: T) Site {
     if (T == Offer) return value.intent.source;
     if (T == Decision) return value.destination;
     if (T == Control) return value.controller;
-    if (T == Hello) return value.site;
+    if (T == Hello or T == Notice) return value.site;
     if (T == Action or T == Behavior) return value.owner;
     return value.executor;
 }

@@ -593,6 +593,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var connection =
                 try @import("../placement_transport.zig").Connection.open(a, self.io, peer);
             defer connection.deinit();
+            const noticed = try connection.reconcile(a, try Transport.placementNotice(self, a));
+            try Transport.placementNoticed(self, a, noticed);
             const decision = try connection.transfer(a, offer, path);
             try placementApplyDecision(self, a, subject, decision);
             return decision;

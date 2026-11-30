@@ -65,6 +65,15 @@ pub fn fence(owner: *certification.Owner, notice: []const state.ArchiveFence) !v
         try owner.importFence(codeOf(carried.pair).toPair(), witnessFrom(carried.witness));
 }
 
+pub fn fences(a: std.mem.Allocator, owner: *certification.Owner) ![]state.ArchiveFence {
+    const known = try owner.fences(a);
+    defer a.free(known);
+    const list = try a.alloc(state.ArchiveFence, known.len);
+    for (known, list) |value, *item|
+        item.* = .{ .pair = pairOf(value.pair), .witness = witnessOf(value.witness) };
+    return list;
+}
+
 fn validate(facts: state.ArchiveCertification) !void {
     const exposures = facts.exposures.items;
     for (exposures, 0..) |carried, index| {

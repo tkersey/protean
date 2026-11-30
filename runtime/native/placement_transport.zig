@@ -13,6 +13,7 @@ pub const Connection = struct {
     io: std.Io,
     child: std.process.Child,
     channel: p.Channel,
+    site: p.Site,
     sequence: u64 = 0,
     input: [8192]u8 = undefined,
     start: usize = 0,
@@ -53,6 +54,7 @@ pub const Connection = struct {
             .io = io,
             .child = child,
             .channel = channel,
+            .site = peer.site,
             .frame = frame,
             .cancelled = cancelled,
         };
@@ -179,6 +181,20 @@ pub const Connection = struct {
         var params = json.object();
         try json.put(a, &params, "request", try values.toJson(p.Request, a, value));
         return self.rpc(a, "placement", params);
+    }
+
+    pub fn reconcile(
+        self: *Connection,
+        a: std.mem.Allocator,
+        sent: p.Signed(p.Notice),
+    ) !p.Signed(p.Notice) {
+        const received = try values.fromJson(
+            p.Signed(p.Notice),
+            a,
+            try self.request(a, .{ .notice = sent }),
+        );
+        try p.verify(p.Notice, a, received, self.site);
+        return received;
     }
 
     fn stageArchive(
