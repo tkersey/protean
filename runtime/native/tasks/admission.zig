@@ -105,13 +105,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(resources);
             try store(self).begin();
             defer store(self).rollback();
-            if (self.certifier) |owner| try owner.settle(
-                .{ .task = task_id },
-                0,
-                publication.certified,
-                root.source(),
-                null,
-            );
+            if (self.certifier) |owner| {
+                try owner.admit(task_id);
+                const certified = publication.certified;
+                try owner.settle(.{ .task = task_id }, 0, certified, root.source(), null);
+            }
             return persistSubmittedTask(
                 self,
                 a,

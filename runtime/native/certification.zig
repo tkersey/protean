@@ -31,7 +31,7 @@ comptime {
     std.debug.assert(builtin.cpu.arch.endian() == .little);
 }
 
-const Kind = enum(u8) {
+pub const Kind = enum(u8) {
     lease = 0,
     pair = 1,
     job = 2,
@@ -40,6 +40,7 @@ const Kind = enum(u8) {
     evidence = 5,
     origin = 6,
     suspect = 7,
+    policy = 8,
 };
 
 pub const Code = extern struct {
@@ -136,6 +137,7 @@ pub const Exposure = extern struct {
     unchecked: u64 = 0,
     suspect: u64 = 0,
     witness: Witness = .{},
+    inherited: u64 = 0,
 };
 
 pub const Ledger = extern struct {
@@ -159,6 +161,7 @@ pub const Ledger = extern struct {
 };
 
 const Lease = extern struct { high_water: u64 };
+pub const Policy = extern struct { task: state.TaskId };
 
 pub const Origin = extern struct {
     artifact: state.Digest,
@@ -234,6 +237,7 @@ pub const Owner = struct {
     queued: u64 = 0,
     floor: Floor = .{},
     accounts: std.AutoHashMapUnmanaged(state.TaskId, Account) = .empty,
+    held: std.AutoHashMapUnmanaged(state.TaskId, void) = .empty,
     programs: [program_capacity]?Program = @splat(null),
     pending: [pending_capacity]?Pending = @splat(null),
     probe: if (builtin.is_test) Probe else void = if (builtin.is_test) .{} else {},
@@ -258,7 +262,9 @@ pub const Owner = struct {
             .issuer = issuer,
             .hold = hold,
         };
+        errdefer self.held.deinit(a);
         try self.importFences();
+        try self.importPolicies();
         self.durable = try self.leased();
         self.queued = try self.count(.job);
         self.next = self.durable + 1;
@@ -270,6 +276,7 @@ pub const Owner = struct {
             std.log.err("certification refusal settlement failed: {s}", .{@errorName(err)});
         };
         self.accounts.deinit(self.allocator);
+        self.held.deinit(self.allocator);
         for (&self.pending) |*slot| if (slot.*) |held| {
             self.allocator.free(held.attempt.record);
             slot.* = null;
@@ -297,6 +304,26 @@ pub const Owner = struct {
             const value = try decode(PairState, row);
             if (value.fenced != 0) try Certification.importFence(self.host, value.pair.toPair());
         }
+    }
+
+    fn importPolicies(self: *Owner) !void {
+        const store = &self.namespace.store;
+        const rows = try store.certifications(self.allocator, @backingInt(Kind.policy));
+        defer free(self.allocator, rows);
+        for (rows) |row| try self.held.put(self.allocator, (try decode(Policy, row)).task, {});
+    }
+
+    pub fn holds(self: *const Owner, task: state.TaskId) bool {
+        return self.hold or self.held.contains(task);
+    }
+
+    pub fn adoptHold(self: *Owner, task: state.TaskId) !void {
+        try self.put(.policy, &task, Policy{ .task = task });
+        try self.held.put(self.allocator, task, {});
+    }
+
+    pub fn admit(self: *Owner, task: state.TaskId) !void {
+        if (self.hold) try self.put(.policy, &task, Policy{ .task = task });
     }
 
     pub fn pairState(self: *Owner, pair: Pair) !PairState {
@@ -515,7 +542,7 @@ pub const Owner = struct {
         const value = try self.pairState(pair);
         if (value.fenced != 0) return null;
         if (!try self.register(pair.artifact, source)) return null;
-        if (value.publications < probation or self.hold) return self.lease();
+        if (value.publications < probation or self.holds(subject.task)) return self.lease();
         if (value.replay_nanoseconds == 0) return null;
         return self.adaptive(subject, value.estimate, self.now());
     }
@@ -674,7 +701,7 @@ pub const Owner = struct {
         source: Source,
         requested: bool,
     ) !Gate {
-        const holding = self.hold and requested;
+        const holding = requested and self.holds(subject.task);
         if (holding and try self.suspected(subject)) return .suspect;
         const certified = used orelse return .{ .release = null };
         if (try Certification.fenced(self.host, certified.pair)) return .fenced;
@@ -887,7 +914,7 @@ pub const Owner = struct {
         const subject = job.subject();
         const pair = job.pair.toPair();
         var value = (try self.exposure(subject, pair)) orelse return;
-        if (value.unchecked == 0) return;
+        if (value.unchecked <= value.inherited) return;
         value.unchecked -= 1;
         if (value.unchecked == 0) value.first = 0;
         try self.putExposure(subject, pair, value);
@@ -928,9 +955,10 @@ pub const Owner = struct {
 
     pub fn importFence(self: *Owner, pair: Pair, witness: Witness) !void {
         var value = try self.pairState(pair);
-        if (value.fenced != 0) return;
-        value.witness = witness;
-        try Certification.importFence(self.host, pair);
+        if (value.fenced == 0) {
+            value.witness = witness;
+            try Certification.importFence(self.host, pair);
+        }
         try self.suspect(&value, null);
     }
 
