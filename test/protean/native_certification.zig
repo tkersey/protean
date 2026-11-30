@@ -1089,6 +1089,13 @@ test "native_certification. a workspace job resumes after restart before its pro
     try std.testing.expectEqual(drained.publications, drained.agreements);
 }
 
+fn hasEvidence(owner: *certification.Owner, key: certification.Id) !bool {
+    const a = std.testing.allocator;
+    const bytes = try owner.evidence(a, key) orelse return false;
+    a.free(bytes);
+    return true;
+}
+
 test "native_certification. sustained foreground load still certifies at the fairness floor" {
     const parent = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
@@ -1104,6 +1111,17 @@ test "native_certification. sustained foreground load still certifies at the fai
         const id = try std.fmt.bufPrint(&name, "loaded-{d}", .{index});
         _ = try submit(&service, parent, id, text(id));
     }
+    const queued = try owner.jobs(parent);
+    defer parent.free(queued);
+    try std.testing.expect(queued.len >= 3);
+    std.mem.sort(certification.Job, queued, {}, struct {
+        fn ordered(_: void, left: certification.Job, right: certification.Job) bool {
+            return left.key.sequence < right.key.sequence;
+        }
+    }.ordered);
+    const target = queued[2];
+    try std.testing.expectEqual(.probation, target.obligation);
+    var target_served = false;
     var session = try native.Session(Types).init(&service);
     defer expectCleanup(session.deinit());
     const step: u64 = 20_000_000;
@@ -1116,15 +1134,22 @@ test "native_certification. sustained foreground load still certifies at the fai
     for (0..4096) |_| {
         if (service.runnable.items.len == 0) break;
         owner.frozen = instant;
+        if (!target_served) try std.testing.expect(try hasEvidence(owner, target.key));
         const before = (try owner.statistics(parent)).agreements;
         var frame = std.heap.ArenaAllocator.init(parent);
         defer frame.deinit();
         try std.testing.expectEqual(.progressed, try session.advance(frame.allocator()));
         const certified = (try owner.statistics(parent)).agreements - before;
+        if (!target_served and !try hasEvidence(owner, target.key)) {
+            try std.testing.expectEqual(@as(u64, 1), certified);
+            try std.testing.expect(service.runnable.items.len > 0);
+            target_served = true;
+        }
         served += certified;
         foreground += @intFromBool(certified == 0);
         instant += if (certified == 0) step else certified * cost;
     } else return error.UnfinishedLoad;
+    try std.testing.expect(target_served);
     try std.testing.expect(served > 0);
     try std.testing.expect(foreground > 0);
     const elapsed = instant - begun;
