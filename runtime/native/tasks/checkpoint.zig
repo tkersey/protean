@@ -4,6 +4,7 @@ const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
+const content = @import("protean_content");
 const discovery = @import("../discovery.zig");
 const json = @import("../json.zig");
 const values = @import("../values.zig");
@@ -663,15 +664,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var decoded = try contracts.decodeOwned(T, a, bytes);
             defer decoded.deinit();
             try validateResult(self, T, a, value, decoded.value);
-            const expected = try json.canonicalBounded(
+            var hasher = content.Sha256.init(.{});
+            const rendered_bytes = try json.canonicalDigest(
                 self.allocator,
                 try values.toJson(T, a, decoded.value),
                 try store(self).database.blobLimit(),
+                &hasher,
             );
-            defer self.allocator.free(expected);
             const reference = value.client_result orelse return error.InvalidArchive;
-            if (reference.bytes != expected.len or
-                !same(&reference.digest, &storage.digest(expected))) return error.InvalidArchive;
+            if (reference.bytes != rendered_bytes or
+                !same(&reference.digest, &hasher.finalResult())) return error.InvalidArchive;
             // Verify all stored bytes without retaining a second large value.
             try store(self).objectRange(reference, 0, &.{});
             if (value.result_artifact) |id| {
@@ -686,7 +688,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (value.outcome_kind ==
                         .completed) value.output_schema_id.bytes else value.failure_schema_id.bytes,
                 )) return error.InvalidArchive;
-            } else if (expected.len > (@import("../protocol.zig").Limits{}).inline_bytes)
+            } else if (rendered_bytes > (@import("../protocol.zig").Limits{}).inline_bytes)
                 return error.InvalidArchive;
         }
     };
