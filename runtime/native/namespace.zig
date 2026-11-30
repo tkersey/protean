@@ -48,6 +48,15 @@ fn trustedParent(fd: c_int) !void {
     if (stat.st_uid != 0 and stat.st_uid != c.geteuid()) return error.UnsafeStatePath;
     if (stat.st_mode & 0o022 != 0 and stat.st_mode & c.S_ISVTX == 0) return error.UnsafeStatePath;
 }
+const entries = [_][:0]const u8{
+    "state.sqlite",
+    "state.sqlite-wal",
+    "state.sqlite-journal",
+    "seal",
+    "identity",
+    "owner.lock",
+    "creating",
+};
 fn inspectDirectory(a: std.mem.Allocator, io: std.Io, fd: c_int, validate_files: bool) !bool {
     const directory: std.Io.Dir = .{ .handle = fd };
     var iterator = directory.iterate();
@@ -56,15 +65,7 @@ fn inspectDirectory(a: std.mem.Allocator, io: std.Io, fd: c_int, validate_files:
     var has_marker = false;
     while (try iterator.next(io)) |entry| {
         var known = false;
-        for ([_][]const u8{
-            "owner.lock",
-            "identity",
-            "state.sqlite",
-            "state.sqlite-journal",
-            "seal",
-            "creating",
-            "state.sqlite-wal",
-        }) |name| known = known or std.mem.eql(u8, name, entry.name);
+        for (entries) |name| known = known or std.mem.eql(u8, name, entry.name);
         if (!known) return error.UnsafeStatePath;
         count += 1;
         has_marker = has_marker or std.mem.eql(u8, entry.name, "creating");
@@ -290,7 +291,7 @@ pub const Namespace = struct {
         } else if (!wal_header) return error.RecoveryRequired;
         try store.beginReadOnly();
         errdefer store.rollback();
-        var self: Namespace = .{
+        const self: Namespace = .{
             .allocator = a,
             .directory = dir,
             .lock = lock,
@@ -298,7 +299,7 @@ pub const Namespace = struct {
             .store = store,
             .identity = identity,
         };
-        if (try self.sealNeedsRecovery()) return error.RecoveryRequired;
+        if (try sealNeedsRecovery(dir, store.head)) return error.RecoveryRequired;
         return self;
     }
 
@@ -314,8 +315,6 @@ pub const Namespace = struct {
         if (c.flock(lock, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
         _ = try inspectDirectory(a, io, dir, true);
         try refusePreviousSeal(dir);
-
-        try sync(dir, &degraded);
         const fresh = try prepareCreation(dir, lock, &degraded);
         const identity = try acquireIdentity(io, dir, stat, fresh, &degraded);
         _ = try admitDatabase(dir, fresh);
@@ -337,22 +336,32 @@ pub const Namespace = struct {
             .lock = lock,
             .database = database,
             .degraded_durability = degraded,
-            .store = try journal.Store.initNamespace(a, database, fresh, identity),
+            .store = try openStore(a, database, dir, fresh, identity),
             .identity = identity,
         };
         errdefer self.store.deinit();
-        try self.restoreSeal(fresh);
-        if (fresh) {
-            try sync(dir, &self.degraded_durability);
-            try writeAt(lock, "AGNREADY", 0);
-            try sync(lock, &self.degraded_durability);
-        }
-        if (fresh or try exists(dir, "creating")) {
-            if (c.unlinkat(dir, "creating", 0) != 0) return error.StorageUnavailable;
-            try sync(dir, &self.degraded_durability);
-        }
-        try self.store.confirmSealed(self.store.head);
+        try self.recover(fresh);
         return self;
+    }
+
+    fn openStore(
+        a: std.mem.Allocator,
+        database: *sqlite.Database,
+        dir: c_int,
+        fresh: bool,
+        identity: [32]u8,
+    ) !journal.Store {
+        const admitted: ?journal.Head = if (fresh) null else head: {
+            var candidate = try journal.Store.initReadOnly(a, database, identity);
+            defer candidate.deinit();
+            _ = try sealNeedsRecovery(dir, candidate.head);
+            break :head candidate.head;
+        };
+        try database.expectMode("PRAGMA journal_mode=WAL", "wal");
+        var store = try journal.Store.init(a, database, fresh, identity);
+        errdefer store.deinit();
+        if (admitted) |head| if (!std.meta.eql(head, store.head)) return error.CorruptState;
+        return store;
     }
 
     fn admitDatabase(dir: c_int, create: bool) !bool {
@@ -440,14 +449,27 @@ pub const Namespace = struct {
     const seal_size = 2 * slot_stride;
     const Slot = [112]u8;
 
-    fn restoreSeal(self: *Namespace, fresh: bool) !void {
+    fn recover(self: *Namespace, fresh: bool) !void {
+        const dir = self.directory;
+        try self.database.checkpoint();
+        const wal = try openFile(dir, "state.sqlite-wal", c.O_RDWR);
+        defer _ = c.close(wal);
+        try sync(wal, &self.degraded_durability);
+        try sync(dir, &self.degraded_durability);
         if (fresh) {
             const fd = try openFile(self.directory, "seal", c.O_WRONLY | c.O_CREAT | c.O_EXCL);
             defer _ = c.close(fd);
             const page: [4096]u8 = @splat(0);
             for (0..seal_size / page.len) |index| try writeAt(fd, &page, index * page.len);
             try self.writeSlot(fd);
-        } else if (try self.sealNeedsRecovery()) try self.seal();
+            try sync(dir, &self.degraded_durability);
+        } else try self.seal();
+        try writeAt(self.lock, "AGNREADY", 0);
+        try sync(self.lock, &self.degraded_durability);
+        if (c.unlinkat(dir, "creating", 0) != 0 and std.c.errno(-1) != .NOENT)
+            return error.StorageUnavailable;
+        try sync(dir, &self.degraded_durability);
+        try self.store.confirmSealed(self.store.head);
     }
 
     fn readSlot(fd: c_int, index: usize) !?journal.Head {
@@ -466,8 +488,8 @@ pub const Namespace = struct {
         };
     }
 
-    fn sealNeedsRecovery(self: *Namespace) !bool {
-        const fd = try openFile(self.directory, "seal", c.O_RDONLY);
+    fn sealNeedsRecovery(dir: c_int, current: journal.Head) !bool {
+        const fd = try openFile(dir, "seal", c.O_RDONLY);
         defer _ = c.close(fd);
         if ((try regular(fd)).st_size != seal_size) return error.CorruptState;
         var latest: ?journal.Head = null;
@@ -477,7 +499,6 @@ pub const Namespace = struct {
             }
         }
         const sealed = latest orelse return error.CorruptState;
-        const current = self.store.head;
         if (sealed.generation == current.generation) {
             if (!std.meta.eql(sealed, current)) return error.CorruptState;
             return false;

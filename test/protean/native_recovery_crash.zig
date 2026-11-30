@@ -111,6 +111,19 @@ test "process-crash-controller-only" {
     defer arena.deinit();
     const a = arena.allocator();
     const path = try configureCrash(a);
+    if (std.mem.startsWith(u8, phase, "storage-warm-"))
+        try std.testing.expectError(error.StorageUnavailable, crashPass(a, io, path));
+    return crashPass(a, io, path);
+}
+
+extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
+
+fn armSubmitSync(_: *@FieldType(native.Namespace, "store"), transition: []const u8) !void {
+    if (std.mem.eql(u8, transition, "task.submit") and setenv("PROTEAN_POWER_ARM", "1", 1) != 0)
+        return error.TestEnvironment;
+}
+
+fn crashPass(a: std.mem.Allocator, io: std.Io, path: []const u8) !void {
     if (std.mem.eql(u8, phase, "storage-open")) {
         var owner = try native.Namespace.open(std.testing.allocator, io, path);
         try emit(.{ .head = owner.store.head });
@@ -150,6 +163,19 @@ test "process-crash-controller-only" {
         profile,
     );
     defer @import("native_test_support.zig").cleanup("service close", service.close(a));
+    if (std.mem.startsWith(u8, phase, "storage-warm-")) {
+        namespace.store.observe_transition = armSubmitSync;
+        const reply = try service.submit(a, "original", 1);
+        try namespace.barrier();
+        const bytes = try C.encodeOwned(State.Receipt, a, reply.receipt);
+        defer a.free(bytes);
+        return emit(.{
+            .ack = namespace.store.head,
+            .task = reply.receipt.task,
+            .receipt = native.testing.digest(bytes),
+            .replayed = reply.replayed,
+        });
+    }
     if (verifying) {
         if (std.mem.eql(u8, phase, "control-submitted")) {
             const replay = try service.submit(a, "original", 1);

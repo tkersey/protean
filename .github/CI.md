@@ -663,7 +663,11 @@ extended diagnostics still include them.
 
 On macOS arm64, `zig build check-storage-power -Dnative=true` exercises effect
 dispatch and capture, fresh namespace creation, interrupted sealing, and a
-second power cut while SQLite replays a hot rollback journal. It requires
+second power cut while SQLite replays a hot rollback journal. For a failed
+ready-marker or submission-seal sync it keeps the bytes readable in the same
+process, removes their writeback obligation in the disk model, and cuts power
+at the first successful reply after warm reopen. Cold recovery checks the
+acknowledged head, task and saved operation. The check requires
 `uv`, the system C compiler and the native dependencies used by owner tests.
 To include one W1 check, one W4 ask and the W1d daemon kill matrix, supply a
 PAREDROS scale executable built with the candidate Protean sources. The check

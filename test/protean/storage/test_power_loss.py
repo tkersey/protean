@@ -16,6 +16,17 @@ class PowerCuts(unittest.TestCase):
         volume.apply("F", 8, 0, b"")
         self.assertNotIn(6, volume.image(lambda i, c: 0))
 
+    def test_failed_writeback_requires_rewriting_the_cached_bytes(self):
+        volume = Volume({1: b"", 8: b"old"})
+        volume.apply("w", 8, 0, b"new")
+        volume.apply("e", 8, 0, b"")
+        volume.apply("F", 8, 0, b"")
+        self.assertEqual(volume.image(lambda i, c: 1)[8], b"new")
+        self.assertEqual(volume.image(lambda i, c: 0)[8], b"old")
+        volume.apply("w", 8, 0, b"new")
+        volume.apply("F", 8, 0, b"")
+        self.assertEqual(volume.image(lambda i, c: 0)[8], b"new")
+
     def test_nonprefix_and_torn_writes_are_distinct(self):
         volume = Volume({1: b"", 7: b"abcdefgh"})
         volume.apply("w", 7, 0, b"ABCD")

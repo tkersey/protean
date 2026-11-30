@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE
 #include "native_c.h"
+#include <errno.h>
 #include <string.h>
 
 int protean_native_fd_path(int fd, char *out, size_t capacity) {
@@ -62,7 +63,11 @@ void protean_native_signals_end(void) {
 
 int protean_native_sync(int fd) {
 #ifdef __APPLE__
-    if (fcntl(fd, F_FULLFSYNC) == 0) return 0;
+    int flushed;
+    do { flushed = fcntl(fd, F_FULLFSYNC); } while (flushed < 0 && errno == EINTR);
+    if (flushed == 0) return 0;
+    if (errno != ENOTSUP && errno != EOPNOTSUPP && errno != EINVAL && errno != ENOTTY &&
+        errno != ENOSYS && errno != EPERM && errno != EACCES) return -1;
     return fsync(fd) == 0 ? 1 : -2;
 #else
     return fsync(fd);

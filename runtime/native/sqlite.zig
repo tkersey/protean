@@ -97,6 +97,19 @@ pub const Database = opaque {
         try self.exec("PRAGMA synchronous=FULL;");
     }
 
+    pub fn checkpoint(self: *Database) Error!void {
+        var frames: c_int = -1;
+        var copied: c_int = -1;
+        try result(c.sqlite3_wal_checkpoint_v2(
+            try self.handle(),
+            "main",
+            c.SQLITE_CHECKPOINT_TRUNCATE,
+            &frames,
+            &copied,
+        ));
+        if (frames != 0 or copied != 0) return error.StorageUnavailable;
+    }
+
     pub fn expectMode(
         self: *Database,
         comptime pragma: [:0]const u8,

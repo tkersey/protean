@@ -50,6 +50,9 @@ class Volume:
     def apply(self, op, file, offset, data):
         if op in "sf":
             return
+        if op == "e":
+            self.dirty.pop(("inode", self.names[file]), None)
+            return
         if op in "SF":
             owner = ("dir", file) if file <= 1 else ("inode", self.names[file])
             self.device.update(self.dirty.pop(owner, ()))
@@ -354,9 +357,58 @@ os._exit(0)
                   ({gen: (parent, head, digest)}, gen, gen, attempts), nested=False)
 
 
+def warm_reopen(probe, shim, directory, target):
+    path = directory / ("warm-" + target)
+    trace = directory / ("warm-trace-" + target)
+    checkpoint = target in ("checkpoint", "truncate")
+    if checkpoint:
+        invoke(probe, path, "storage-effect", shim, directory / ("seed-" + target))
+    initial = read_image(path)
+    reply = json.loads(invoke(probe, path, "storage-warm-" + target, shim, trace))
+    events = list(records(trace))
+    check_trace(events, initial, path)
+    expected_file = dict(ready=2, identity=4, checkpoint=FILE, truncate=WAL, seal=SEAL)[target]
+    errors = [i for i, (op, file, _, _) in enumerate(events) if op == "e" and file == expected_file]
+    if len(errors) != 1 or reply["replayed"] != (checkpoint or target == "seal"):
+        raise ValueError("the single failed sync did not precede the expected reply")
+    head = reply["ack"]
+    expected = (head["generation"], bytes(head["parent"]), bytes(head["digest"]))
+    task = bytes(reply["task"])
+    volume = Volume(initial)
+    for i, (op, file, offset, data) in enumerate(events):
+        if op == "o":
+            if i <= errors[0]:
+                raise ValueError("outward reply before sync failure")
+            break
+        volume.apply(op, file, offset, data)
+    else:
+        raise ValueError("no outward reply")
+    image = volume.image(lambda i, c: 0)
+    slot = 65536 * (head["generation"] % 2)
+    if checkpoint and image.get(WAL, b""):
+        raise ValueError("acknowledged recovery retained uncheckpointed WAL bytes")
+    if image.get(2) != b"AGNREADY" or sealed(image.get(SEAL, b"")[slot:]) != expected or 3 in image:
+        raise ValueError(f"warm {target} reply lacks its durable creation marker or matching seal")
+    materialize(image, path)
+    cold = json.loads(invoke(probe, path, "storage-open"))
+    if cold["head"] != head:
+        raise ValueError("cold reopen lost the acknowledged head")
+    with closing(sqlite3.connect(path / NAMES[FILE])) as db:
+        receipt = bytes(reply["receipt"])
+        row = db.execute("SELECT objects.body FROM operations JOIN tasks ON tasks.id=operations.task "
+                         "JOIN objects ON objects.digest=operations.receipt "
+                         "WHERE tasks.id=? AND operations.receipt=?", (task, receipt)).fetchone()
+        if row is None or hashlib.sha256(row[0]).digest() != receipt:
+            raise ValueError("cold reopen lost the acknowledged submission")
+    return dict(generation=head["generation"], replayed=reply["replayed"], cold_receipt=True)
+
+
 def run_workload(args, directory, name):
     directory.mkdir()
     shim = directory.parent / "power.dylib"
+    if name == "warm":
+        return {target: warm_reopen(args.probe, shim, directory, target)
+                for target in ("ready", "seal", "identity", "checkpoint", "truncate")}
     trace = directory / "trace"
     path = directory / "state"
     if name == "effect":
@@ -382,7 +434,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("probe", type=Path)
     parser.add_argument("--scale", type=Path)
-    parser.add_argument("--workload", choices=("effect", "check", "ask"))
+    parser.add_argument("--workload", choices=("effect", "check", "ask", "warm"))
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         parser.error("the full-sync syscall tracer requires native macOS arm64")
@@ -393,7 +445,7 @@ def main():
         subprocess.run(["nice", "-n", "15", "cc", "-Wall", "-Wextra", "-Werror", "-dynamiclib",
                         str(Path(__file__).with_name("power_shim.c")), "-o", str(base / "power.dylib")],
                        check=True)
-        names = ("effect", "check", "ask") if args.scale else ("effect",)
+        names = ("effect", "warm", "check", "ask") if args.scale else ("effect", "warm")
         for name in ([args.workload] if args.workload else names):
             print(json.dumps({name: run_workload(args, base / name, name)}), flush=True)
         if args.scale and not args.workload:

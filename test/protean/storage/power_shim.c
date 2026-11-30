@@ -22,12 +22,19 @@ static const char *const names[] = {
     "state.sqlite-journal", "state.sqlite-wal", "seal", "seal.next"
 };
 static int trace_fd = -1;
+static int fail_file = -1, failed = 0, armed = 0;
 static char root[PATH_MAX], parent[PATH_MAX];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
 __attribute__((constructor)) static void start(void) {
     const char *trace = getenv("PROTEAN_POWER_TRACE"), *path = getenv("PROTEAN_POWER_PATH");
     if (!trace || !path) return;
+    const char *phase = getenv("PROTEAN_CRASH_PHASE");
+    if (phase && !strcmp(phase, "storage-warm-seal")) fail_file = 8;
+    if (phase && !strcmp(phase, "storage-warm-ready")) fail_file = 2;
+    if (phase && !strcmp(phase, "storage-warm-identity")) fail_file = 4;
+    if (phase && !strcmp(phase, "storage-warm-checkpoint")) fail_file = 5;
+    if (phase && !strcmp(phase, "storage-warm-truncate")) fail_file = 7;
     if (path[0] != '/' || strlcpy(root, path, sizeof root) >= sizeof root) _exit(180);
     strlcpy(parent, root, sizeof parent);
     *strrchr(parent, '/') = 0;
@@ -87,7 +94,13 @@ static void event(char op, int file, int64_t offset, const void *bytes, size_t s
 
 static ssize_t trace_pwrite(int fd, const void *bytes, size_t size, off_t offset) {
     ssize_t n = pwrite(fd, bytes, size, offset);
-    if (n > 0) event('w', index_fd(fd), offset, bytes, (size_t)n);
+    if (n > 0) {
+        int file = index_fd(fd);
+        event('w', file, offset, bytes, (size_t)n);
+        if (fail_file == 2 && file == 2 && n == 8 && !memcmp(bytes, "AGNREADY", 8))
+            armed = 1;
+        if (file == fail_file && (file == 4 || file == 5)) armed = 1;
+    }
     return n;
 }
 INTERPOSE(trace_pwrite, pwrite);
@@ -123,14 +136,31 @@ INTERPOSE(trace_writev, writev);
 
 static int trace_truncate(int fd, off_t size) {
     int rc = ftruncate(fd, size);
-    if (!rc) event('t', index_fd(fd), size, NULL, 0);
+    if (!rc) {
+        int file = index_fd(fd);
+        event('t', file, size, NULL, 0);
+        if (file == 7 && fail_file == file && size == 0) armed = 1;
+    }
     return rc;
 }
 INTERPOSE(trace_truncate, ftruncate);
 
+static int fail_sync(int file) {
+    return fail_file >= 0 && file == fail_file && !failed &&
+           (file == 8 ? getenv("PROTEAN_POWER_ARM") != NULL : armed);
+}
+
+static int writeback_error(int file) {
+    failed = 1;
+    event('e', file, 0, NULL, 0);
+    errno = EIO;
+    return -1;
+}
+
 static int trace_sync(int fd) {
     int file = index_fd(fd);
     event('s', file, 0, NULL, 0);
+    if (fail_sync(file)) return writeback_error(file);
     int rc = fsync(fd);
     if (!rc) event('S', file, 0, NULL, 0);
     return rc;
@@ -140,6 +170,11 @@ INTERPOSE(trace_sync, fsync);
 __attribute__((used)) int protean_trace_full(int fd) {
     int file = index_fd(fd);
     event('f', file, 0, NULL, 0);
+    if (fail_sync(file)) {
+        if (file == 8 || file == 4 || file == 7) return writeback_error(file);
+        errno = ENOTSUP;
+        return -1;
+    }
     int rc = fcntl(fd, F_FULLFSYNC);
     if (!rc) event('F', file, 0, NULL, 0);
     return rc;

@@ -266,8 +266,17 @@ application schemas, capabilities, limits, and current profile. Schema and
 artifact reads are bounded. The small client in `test/support/stdio-client.mts`
 is an external verification caller; it is not installed with the product.
 
-A state directory admits one native owner. One durable SQLite commit advances
-the generation by one. The head is the SHA-256 of the domain
+A state directory admits one native owner. On writable reopen the owner checks
+the namespace identity and accepts a seal matching the database head or its
+immediate parent. Under exclusive locking it checkpoints the committed WAL
+frames into the database with FULL synchronous mode, truncates the WAL and
+syncs it and the directory. On macOS SQLite requests full syncs for the WAL
+and the checkpoint. The owner rewrites and syncs the matching seal and syncs
+its directory entry on creation. It rewrites and syncs the ready marker, removes
+any creation marker and syncs the directory before publishing the head. The
+read-only audit leaves recovery to a writer.
+
+One durable SQLite commit advances the generation by one. The head is the SHA-256 of the domain
 `agent.native.store.batch.v1` followed by a zero byte, the parent head digest,
 the new generation, and the ordered transition labels. The generation and each
 label's byte length are little-endian u64s. Each length precedes its label.
@@ -275,7 +284,8 @@ Placement reports identify the sealed generation at which work was observed.
 Task revisions and event sequences still advance with their logical transitions.
 A sealed capture is interpreted from its original bytes after restart.
 Task status and owner-backed ping expose `degraded_durability` if a macOS
-full sync was refused at open or while syncing Protean's seal. SQLite silently
+full sync was refused at open or while syncing Protean's seal. A full-sync
+writeback error fails the operation. SQLite silently
 falls back on an individual full-sync refusal after a successful probe. Owner-backed ping also
 reports `certification`: the rewritten-execution counters as decimal strings,
 up to 64 fenced pairs with their mismatch witness, and up to 64 suspect

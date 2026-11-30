@@ -215,17 +215,6 @@ pub const Store = struct {
         return initReadOnly(a, database, namespace);
     }
 
-    pub fn initNamespace(
-        a: std.mem.Allocator,
-        database: *sqlite.Database,
-        create: bool,
-        namespace: Digest,
-    ) !Store {
-        if (!create) _ = try initReadOnly(a, database, namespace);
-        try database.expectMode("PRAGMA journal_mode=WAL", "wal");
-        return init(a, database, create, namespace);
-    }
-
     pub fn initReadOnly(
         a: std.mem.Allocator,
         database: *sqlite.Database,
