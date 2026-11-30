@@ -42,20 +42,25 @@ jobs:
         include:
           - lane: authoring
             groups: authoring-https
+            tools: ripgrep
+            keep-inputs: true
           - lane: native
             groups: native-smoke,native-placement,realization-placement
+            tools: bubblewrap strace
             identity: PROTEAN_PRODUCT_IDENTITY
             archive: PROTEAN_PRODUCT_ARCHIVE
           - lane: laws
             groups: laws
           - lane: direct
             groups: direct-smoke
+            tools: bubblewrap strace
           - lane: realization-direct
             groups: realization-direct
           - lane: realization-lockstep
             groups: realization-lockstep
           - lane: downstream
             groups: downstream
+            tools: bubblewrap strace
             identity: PROTEAN_DOWNSTREAM_IDENTITY
     runs-on: ubuntu-22.04
     timeout-minutes: 10
@@ -75,15 +80,27 @@ jobs:
           mirror: https://zigmirror.com
           use-tool-cache: true
           use-cache: false
+      - name: Restore authenticated dependency archives
+        id: inputs
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            .zig-cache/p
+            .protean-native/inputs
+          key: protean-inputs-v1-${{ hashFiles('build.zig.zon', 'conformance/protean/dependencies.lock.json', 'conformance/protean/native-dependencies.lock.json') }}
       - name: Install native isolation tools
+        if: matrix.tools
         run: |
           packages=()
-          command -v rg >/dev/null || packages+=(ripgrep)
-          if [ "${{ matrix.lane }}" != authoring ]; then
-            test -x /usr/bin/bwrap || packages+=(bubblewrap)
-            test -x /usr/bin/strace || packages+=(strace)
-          fi
+          for tool in ${{ matrix.tools }}; do
+            case "$tool" in
+              ripgrep) command -v rg >/dev/null || packages+=(ripgrep) ;;
+              bubblewrap) test -x /usr/bin/bwrap || packages+=(bubblewrap) ;;
+              strace) test -x /usr/bin/strace || packages+=(strace) ;;
+            esac
+          done
           if [ "${#packages[@]}" -gt 0 ]; then
+            sudo rm -f /var/lib/man-db/auto-update
             if [ -f /etc/apt/apt-mirrors.txt ]; then
               sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt
             fi
@@ -92,16 +109,37 @@ jobs:
               sudo apt-get install --yes --no-install-recommends "${packages[@]}"
             fi
           fi
-          if [ "${{ matrix.lane }}" != authoring ]; then
-            /usr/bin/bwrap --unshare-user --ro-bind / / /usr/bin/true
-          fi
+          case " ${{ matrix.tools }} " in
+            *" bubblewrap "*) /usr/bin/bwrap --unshare-user --ro-bind / / /usr/bin/true ;;
+          esac
       - name: Qualify ${{ matrix.groups }}
         run: |
+          grep -m 1 '^model name' /proc/cpuinfo || true
           if [ -n "${{ matrix.identity }}" ]; then export "${{ matrix.identity }}=$RUNNER_TEMP/identity.json"; fi
           if [ -n "${{ matrix.archive }}" ]; then export "${{ matrix.archive }}=$RUNNER_TEMP/protean-x86_64-linux-musl-$CANDIDATE.tar.gz"; fi
+          export PROTEAN_QUALIFICATION_PROGRESS="$RUNNER_TEMP/qualification-progress.log"
+          : > "$PROTEAN_QUALIFICATION_PROGRESS"
+          tail -n +1 -f "$PROTEAN_QUALIFICATION_PROGRESS" &
+          progress=$!
+          trap 'kill "$progress"' EXIT
           zig build qualify -- --group "${{ matrix.groups }}"
         env:
           CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Collect the authenticated dependency archives
+        if: matrix.keep-inputs && steps.inputs.outputs.cache-hit != 'true'
+        run: |
+          shopt -s nullglob
+          mkdir -p .protean-native/inputs
+          archives=(.zig-cache/protean-qualification/*/checkout-*/source/.protean-native/inputs/*.{tar.gz,zip})
+          if [ "${#archives[@]}" -gt 0 ]; then cp "${archives[@]}" .protean-native/inputs/; fi
+      - name: Keep the authenticated dependency archives
+        if: matrix.keep-inputs && steps.inputs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            .zig-cache/p
+            .protean-native/inputs
+          key: protean-inputs-v1-${{ hashFiles('build.zig.zon', 'conformance/protean/dependencies.lock.json', 'conformance/protean/native-dependencies.lock.json') }}
       - name: Retain the build identity for comparison
         if: matrix.identity
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
