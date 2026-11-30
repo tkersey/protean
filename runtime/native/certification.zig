@@ -547,20 +547,23 @@ pub const Owner = struct {
         return elapsed / 1000 * permille + elapsed % 1000 * permille / 1000;
     }
 
-    pub fn due(self: *Owner) bool {
+    pub const Due = enum { none, boundary, starved };
+
+    pub fn due(self: *Owner) Due {
         const instant = self.now();
         const last = self.floor.at;
         self.floor.at = instant;
         if (self.queued == 0) {
             self.floor = .{ .at = instant };
-            return false;
+            return .none;
         }
-        if (last == 0 or instant <= last) return false;
+        if (last == 0 or instant <= last) return .none;
         const credit = share(instant - last, floor_permille);
         const repaid = @min(credit, self.floor.overrun);
         self.floor.overrun -= repaid;
         self.floor.owed = @min(floor_burst, self.floor.owed +| (credit - repaid));
-        return self.floor.overrun == 0 and self.floor.owed > 0;
+        if (self.floor.overrun != 0 or self.floor.owed == 0) return .none;
+        return if (self.floor.owed == floor_burst) .starved else .boundary;
     }
 
     fn serve(self: *Owner, cost: u64) void {

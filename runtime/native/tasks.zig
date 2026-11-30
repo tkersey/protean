@@ -396,7 +396,13 @@ pub fn Service(comptime Types: type) type {
         }
         pub fn certifyDue(self: *Self) !bool {
             const owner = self.certifier orelse return false;
-            if (self.namespace.store.fenced or !owner.due()) return false;
+            const store = &self.namespace.store;
+            if (store.fenced) return false;
+            switch (owner.due()) {
+                .none => return false,
+                .boundary => if (store.batch != null) return false,
+                .starved => {},
+            }
             return owner.work();
         }
         pub fn adoptController(
