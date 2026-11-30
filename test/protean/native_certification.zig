@@ -1131,3 +1131,47 @@ test "native_certification. a driver executes rewritten code only under a certif
     ));
     try std.testing.expect(!try drivesRewritten(&service, &fixture, checkpoint, .reference));
 }
+
+test "native_certification. a fenced workspace turn restarts on base instead of publishing" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    const owner = service.certifier.?;
+    const parked = try parkWorkspaceTurn(&service, &owned);
+    const pair: certification.Pair = .{
+        .artifact = parked.attempt.artifact,
+        .compiler = parked.attempt.compiler,
+        .code = parked.attempt.code,
+    };
+    try namespace.store.begin();
+    try owner.importFence(pair, .{});
+    try namespace.commit("certification.test-fence");
+    const prior = try owner.pairState(pair);
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const before = try service.workspaceWork(scratch, parked.task, parked.work);
+    for (0..64) |round| {
+        const current = try service.workspaceWork(scratch, parked.task, parked.work);
+        if (current.value.outer_operation == null) break;
+        const operation = try std.fmt.allocPrint(scratch, "fenced-{d}", .{round});
+        _ = try service.workspacePump(scratch, operation, parked.task, .{
+            .expected = .{
+                .work = try workspace_support.workspaceRef(scratch, .work, parked.work),
+                .execution_revision = current.value.execution_revision,
+                .control_revision = current.value.control_revision,
+            },
+        });
+    } else return error.TurnNotSettled;
+    const after = try service.workspaceWork(scratch, parked.task, parked.work);
+    try std.testing.expect(after.value.execution_revision > before.value.execution_revision);
+    const published = try owner.pairState(pair);
+    try std.testing.expectEqual(prior.ordinal, published.ordinal);
+    try std.testing.expectEqual(prior.publications, published.publications);
+    try std.testing.expect(!try owner.suspected(.{ .task = parked.task, .work = parked.work }));
+}

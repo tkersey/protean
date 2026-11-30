@@ -1381,6 +1381,37 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 command,
             );
         }
+        fn workspaceRejected(self: *Self, publication: evaluator.Driver.Publication) !bool {
+            const owner = self.certifier orelse return false;
+            return owner.rejected(publication.certified);
+        }
+        fn workspaceRestarted(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: workspace.Work,
+        ) !workspace.Work {
+            try retire(self, a);
+            var restarted = initial;
+            restarted.outer_operation = null;
+            return restarted;
+        }
+        fn workspaceDelegatedResult(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            value: *workspace.Work,
+        ) !void {
+            value.answer_value = try workspaceInstrumentAnswer(self, a, parent, value.*);
+            if (value.answer_value) |answer| {
+                const sources = try a.alloc(state.Reference, value.inputs.items.len + 1);
+                @memcpy(sources[0..value.inputs.items.len], value.inputs.items);
+                sources[value.inputs.items.len] = answer;
+                value.inputs = .{ .items = sources };
+            }
+            var program = try self.workspaceProgram(a, value.task, value.program);
+            defer program.deinit();
+            value.result_value = try workspaceResultValue(self, a, value.*, program.value);
+        }
         fn workspaceCertify(
             self: *Self,
             value: workspace.Work,
@@ -1409,6 +1440,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: state.Digest,
             command: ?workspace.PublicationCommand,
         ) !Admission {
+            const rejected = initial.guard == null and try workspaceRejected(self, publication);
+            if (rejected) return workspaceAdvance(
+                self,
+                a,
+                parent,
+                try workspaceRestarted(self, a, initial),
+                control,
+                operation_id,
+                request,
+                command,
+            );
             const consumed = try workspaceConsumed(self, a, initial, control);
             var value = initial;
             if (value.cancellation != null) value.guard = null;
@@ -1434,18 +1476,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try workspaceCertify(self, value, publication);
             if (parent.observers_present) try retainObservedOuter(self, a, &value);
             defer if (value.runtime_capsule != null) a.free(value.runtime_dependencies.items);
-            if (value.outcome_kind == .completed and value.delegation != null) {
-                value.answer_value = try workspaceInstrumentAnswer(self, a, parent, value);
-                if (value.answer_value) |answer| {
-                    const sources = try a.alloc(state.Reference, value.inputs.items.len + 1);
-                    @memcpy(sources[0..value.inputs.items.len], value.inputs.items);
-                    sources[value.inputs.items.len] = answer;
-                    value.inputs = .{ .items = sources };
-                }
-                var program = try self.workspaceProgram(a, value.task, value.program);
-                defer program.deinit();
-                value.result_value = try workspaceResultValue(self, a, value, program.value);
-            }
+            if (value.outcome_kind == .completed and value.delegation != null)
+                try workspaceDelegatedResult(self, a, parent, &value);
             try writeWorkspaceWork(self, &value, .replace);
             const admitted = try workspaceCommit(
                 self,

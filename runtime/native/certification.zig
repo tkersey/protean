@@ -651,6 +651,11 @@ pub const Owner = struct {
         try self.putLedger(value);
     }
 
+    pub fn rejected(self: *Owner, used: ?Certified) !bool {
+        const certified = used orelse return false;
+        return Certification.fenced(self.host, certified.pair);
+    }
+
     pub fn gate(
         self: *Owner,
         subject: Subject,
