@@ -284,13 +284,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .cut_ready = cut_ready,
                         .attempt = attempt,
                     },
+                    self.execution(.{ .task = value.id }),
                 );
             } else restored: {
                 const checkpoint = try store(self).object(a, value.checkpoint, null);
                 defer a.free(checkpoint);
                 break :restored try rootResident(self, a, value, .{ .state = checkpoint });
             };
-            if (self.certifier) |owner| root.certify(owner.certifier(), .{ .task = value.id });
             self.active = .{
                 .task = value.id,
                 .execution_revision = value.execution_revision,

@@ -411,10 +411,11 @@ pub const Replay = struct {
                 self.allocator,
                 program,
                 .{ .initial_args = args },
+                .reference,
             ),
         };
         defer self.allocator.free(input);
-        return evaluator.Driver.start(self.allocator, program, .{ .state = input });
+        return evaluator.Driver.start(self.allocator, program, .{ .state = input }, .reference);
     }
 };
 

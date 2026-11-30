@@ -23,6 +23,8 @@ pub const recordDigest = launch.recordDigest;
 pub const Subject = launch.Subject;
 pub const Attempt = launch.Attempt;
 pub const Certifier = launch.Certifier;
+pub const Owned = launch.Owned;
+pub const Execution = launch.Execution;
 pub const Certified = launch.Certified;
 pub const Source = launch.Source;
 pub const Meter = launch.Meter;
@@ -41,7 +43,6 @@ pub const root_outward = [_]Outward{
     .{ .name = "complete", .payload = Turned },
     .{ .name = "awaitingPublication", .payload = bool, .pending = true },
     .{ .name = "retainTurn", .payload = Suspension },
-    .{ .name = "certify", .payload = void },
     .{ .name = "source", .payload = Source },
     .{ .name = "runtimeBytes", .payload = []u8 },
     .{ .name = "realize", .payload = kosmos.Capsule.SwitchDecision },

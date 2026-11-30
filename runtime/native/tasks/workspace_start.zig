@@ -242,9 +242,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 image,
                 .{ .initial_args = start.input },
                 if (selected) |value| value.admitted else packaged,
+                self.execution(.{ .task = start.task_id, .work = id }),
             );
-            if (self.certifier) |owner|
-                driver.certify(owner.certifier(), .{ .task = start.task_id, .work = id });
             self.active = .{
                 .task = start.task_id,
                 .subject = .{ .work = id },

@@ -84,7 +84,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(execution_input);
             const root = try self.roots.start(self.allocator, task_id, .{
                 .initial_args = execution_input,
-            });
+            }, self.execution(.{ .task = task_id }));
             self.active = .{
                 .task = task_id,
                 .execution_revision = 0,
@@ -95,7 +95,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     self.namespace.fence();
                 };
             };
-            if (self.certifier) |owner| root.certify(owner.certifier(), .{ .task = task_id });
             const publication = try root.complete(a, root_turns.admission);
             // Retain the new receipt if durable admission fails after publish.
             errdefer self.namespace.fence();

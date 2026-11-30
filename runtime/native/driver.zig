@@ -179,7 +179,18 @@ fn physical(err: anyerror) bool {
         else => false,
     };
 }
-const Owned = struct { certifier: Certifier, subject: Subject };
+pub const Owned = struct { certifier: Certifier, subject: Subject };
+pub const Execution = union(enum) {
+    certified: Owned,
+    reference,
+
+    fn owned(self: Execution) ?Owned {
+        return switch (self) {
+            .certified => |value| value,
+            .reference => null,
+        };
+    }
+};
 const Armed = struct { key: Certification.Key, pair: Certification.Pair };
 
 const SegmentOrigin = struct {
@@ -217,6 +228,7 @@ const ProgramStorage = struct {
     host: *kosmos.Host,
     prepared: kosmos.Prepared,
     core_reference: ?kosmos.Prepared = null,
+    baseline: ?kosmos.Prepared = null,
     image: kosmos.Capsule.Reference,
     realization: Realization,
     artifact: kosmos.RuntimeArtifact,
@@ -283,7 +295,8 @@ pub const Program = opaque {
     fn census(self: *Program) kosmos.Diagnostics.Census {
         const owner = self.storage();
         return .{
-            .prepared = 1 + @as(usize, @intFromBool(owner.core_reference != null)),
+            .prepared = 1 + @as(usize, @intFromBool(owner.core_reference != null)) +
+                @intFromBool(owner.baseline != null),
             .resident = owner.residents,
             .runtime = 1,
             .experiment = 0,
@@ -301,6 +314,18 @@ pub const Program = opaque {
         std.debug.assert(owner.core_reference != null or owner.realization == .core);
         return owner.core_reference orelse owner.prepared;
     }
+    fn base(self: *Program) !kosmos.Prepared {
+        const owner = self.storage();
+        if (owner.baseline) |prepared| return prepared;
+        const prepared = try kosmos.Diagnostics.deriveBase(owner.host, self.reference());
+        owner.baseline = prepared;
+        return prepared;
+    }
+    fn executable(self: *Program, execution: Execution) !kosmos.Prepared {
+        const owner = self.storage();
+        if (execution == .certified or owner.realization != .core) return owner.prepared;
+        return self.base();
+    }
     fn source(self: *Program) Source {
         return .{ .prepared = self.reference(), .image = self.storage().image };
     }
@@ -312,6 +337,7 @@ pub const Program = opaque {
     fn destroyUnreferenced(self: *Program) void {
         const owner = self.storage();
         std.debug.assert(owner.residents == 0);
+        if (owner.baseline) |prepared| release(owner.host, prepared);
         if (owner.core_reference) |core| release(owner.host, core);
         release(owner.host, owner.prepared);
         releaseRuntime(owner.host, owner.artifact);
@@ -412,8 +438,9 @@ pub const Driver = opaque {
         host: *kosmos.PackageHost,
         image: Content,
         instance: data.invocation.Instance,
+        execution: Execution,
     ) !*Driver {
-        return openSelected(a, host, image, instance, null);
+        return openSelected(a, host, image, instance, null, execution);
     }
     pub fn openSelected(
         a: std.mem.Allocator,
@@ -421,10 +448,11 @@ pub const Driver = opaque {
         image: Content,
         instance: data.invocation.Instance,
         runtime: ?kosmos.RuntimeArtifact,
+        execution: Execution,
     ) !*Driver {
         const program = try Program.openSelected(a, host, image, runtime, .core);
         errdefer program.destroyUnreferenced();
-        const driver = try start(a, program, instance);
+        const driver = try start(a, program, instance, execution);
         driver.storage().own_program = true;
         return driver;
     }
@@ -439,8 +467,9 @@ pub const Driver = opaque {
         bytes: []const u8,
         verifier: kosmos.Capsule.Verifier,
         attempt: ?Attempt,
+        execution: Execution,
     ) !*Driver {
-        const driver = try restoreCapsule(a, host, image, runtime, bytes, verifier);
+        const driver = try restoreCapsule(a, host, image, runtime, bytes, verifier, execution);
         errdefer discardUnadopted(driver);
         if (attempt) |held| try driver.adopt(held);
         return driver;
@@ -452,13 +481,14 @@ pub const Driver = opaque {
         runtime: ?kosmos.RuntimeArtifact,
         bytes: []const u8,
         verifier: kosmos.Capsule.Verifier,
+        execution: Execution,
     ) !*Driver {
         const provenance = try capsuleProvenance(a, bytes);
         const program = try Program.openSelected(a, host, image, runtime, .core);
         errdefer program.destroyUnreferenced();
         const owner = try a.create(Storage);
         errdefer a.destroy(owner);
-        const prepared = program.storage().prepared;
+        const prepared = try program.executable(execution);
         var meter: Meter = .{};
         const resident = meter.charge(kosmos.recordingHost(host).restoreCapsule(
             prepared,
@@ -484,6 +514,7 @@ pub const Driver = opaque {
             .capsule_provenance = provenance,
             .segment_origin = null,
             .meter = meter,
+            .owned = execution.owned(),
         };
         program.storage().residents += 1;
         return @ptrCast(owner);
@@ -681,21 +712,29 @@ pub const Driver = opaque {
         a: std.mem.Allocator,
         program: *Program,
         instance: data.invocation.Instance,
+        execution: Execution,
     ) !*Driver {
-        return startPrepared(a, program, program.storage().prepared, instance);
+        const prepared = try program.executable(execution);
+        return startPrepared(a, program, prepared, instance, execution.owned());
     }
     fn startReference(
         a: std.mem.Allocator,
         program: *Program,
         instance: data.invocation.Instance,
+        execution: Execution,
     ) !*Driver {
-        return startPrepared(a, program, program.reference(), instance);
+        const prepared = switch (execution) {
+            .certified => program.reference(),
+            .reference => try program.base(),
+        };
+        return startPrepared(a, program, prepared, instance, execution.owned());
     }
     fn startPrepared(
         a: std.mem.Allocator,
         program: *Program,
         prepared: kosmos.Prepared,
         instance: data.invocation.Instance,
+        owned: ?Owned,
     ) !*Driver {
         const owner = try a.create(Storage);
         errdefer a.destroy(owner);
@@ -728,6 +767,7 @@ pub const Driver = opaque {
                 .initial = instance == .initial_args,
             },
             .meter = meter,
+            .owned = owned,
         };
         program.storage().residents += 1;
         return @ptrCast(owner);
@@ -844,8 +884,10 @@ pub const Driver = opaque {
         if (discarded) |attempt| std.heap.page_allocator.free(attempt.record);
         return true;
     }
-    pub fn certify(self: *Driver, certifier: Certifier, subject: Subject) void {
-        self.storage().owned = .{ .certifier = certifier, .subject = subject };
+    pub fn rewritten(self: *Driver) !bool {
+        const owner = self.storage();
+        if (!owner.live) return error.InvalidState;
+        return (try Certification.executing(owner.host(), owner.resident)) != null;
     }
     pub fn source(self: *Driver) Source {
         return self.storage().program.source();
@@ -1089,23 +1131,24 @@ pub const Roots = opaque {
         a: std.mem.Allocator,
         instance: data.invocation.Instance,
     ) !*Driver {
-        return Driver.startReference(a, self.storage().program, instance);
+        return Driver.startReference(a, self.storage().program, instance, .reference);
     }
     pub fn start(
         self: *Roots,
         a: std.mem.Allocator,
         subject: [16]u8,
         instance: data.invocation.Instance,
+        execution: Execution,
     ) !*Root {
         const owner = try a.create(RootStorage);
         errdefer a.destroy(owner);
         const program = self.storage().program;
-        const driver = try Driver.start(a, program, instance);
+        const driver = try Driver.start(a, program, instance, execution);
         return self.adopt(a, owner, driver, subject, originOf(
             program,
             program.storage().image,
             program.packaged(),
-        ), instance);
+        ), instance, execution);
     }
     pub fn startSelected(
         self: *Roots,
@@ -1114,6 +1157,7 @@ pub const Roots = opaque {
         image: Content,
         instance: data.invocation.Instance,
         runtime: kosmos.RuntimeArtifact,
+        execution: Execution,
     ) !*Root {
         const owner = try a.create(RootStorage);
         errdefer a.destroy(owner);
@@ -1121,10 +1165,17 @@ pub const Roots = opaque {
         const identity = try self.storage().host.artifactIdentity(runtime);
         const derived = originOf(program, capsuleReference(image), identity);
         const driver = switch (derived) {
-            .program => try Driver.start(a, program, instance),
-            .selected => try Driver.openSelected(a, self.host(), image, instance, runtime),
+            .program => try Driver.start(a, program, instance, execution),
+            .selected => try Driver.openSelected(
+                a,
+                self.host(),
+                image,
+                instance,
+                runtime,
+                execution,
+            ),
         };
-        return self.adopt(a, owner, driver, subject, derived, instance);
+        return self.adopt(a, owner, driver, subject, derived, instance, execution);
     }
     pub fn restore(
         self: *Roots,
@@ -1135,6 +1186,7 @@ pub const Roots = opaque {
         bytes: []const u8,
         verifier: kosmos.Capsule.Verifier,
         pending: Pending,
+        execution: Execution,
     ) !*Root {
         const derived = self.origin(
             capsuleReference(image),
@@ -1152,10 +1204,11 @@ pub const Roots = opaque {
             bytes,
             verifier,
             pending.attempt,
+            execution,
         );
         errdefer discardUnadopted(driver);
         driver.storage().advancing = true;
-        const root = self.adopt(a, owner, driver, subject, derived, null);
+        const root = self.adopt(a, owner, driver, subject, derived, null, execution);
         owner.core_episode = true;
         owner.turn = .{
             .control = withPayload(pending.control, owned),
@@ -1173,8 +1226,15 @@ pub const Roots = opaque {
         subject: [16]u8,
         derived: Origin,
         instance: ?data.invocation.Instance,
+        execution: Execution,
     ) *Root {
-        owner.* = .{ .allocator = a, .roots = self.storage(), .driver = driver, .origin = derived };
+        owner.* = .{
+            .allocator = a,
+            .roots = self.storage(),
+            .driver = driver,
+            .origin = derived,
+            .owned = execution.owned(),
+        };
         self.storage().rooted += 1;
         driver.watch(self.storage(), subject);
         if (instance) |started| switch (started) {
@@ -1271,18 +1331,16 @@ pub const Root = opaque {
             .certified = publication.certified,
         };
     }
-    pub fn certify(self: *Root, certifier: Certifier, subject: Subject) void {
-        const owner = self.storage();
-        owner.owned = .{ .certifier = certifier, .subject = subject };
-        owner.driver.certify(certifier, subject);
-    }
     pub fn source(self: *Root) Source {
         return self.storage().driver.source();
     }
     fn inherit(self: *Root, next: *Driver) void {
         const owner = self.storage();
         next.storage().watch = owner.driver.storage().watch;
-        if (owner.owned) |owned| next.certify(owned.certifier, owned.subject);
+    }
+    fn execution(self: *Root) Execution {
+        const owned = self.storage().owned orelse return .reference;
+        return .{ .certified = owned };
     }
     fn endTurn(self: *Root) void {
         const owner = self.storage();
@@ -1344,7 +1402,12 @@ pub const Root = opaque {
         const state = try owner.driver.snapshot(owner.allocator);
         defer owner.allocator.free(state);
         const program = owner.roots.program;
-        const next = try Driver.startReference(owner.allocator, program, .{ .state = state });
+        const next = try Driver.startReference(
+            owner.allocator,
+            program,
+            .{ .state = state },
+            self.execution(),
+        );
         errdefer discardUnadopted(next);
         self.inherit(next);
         try owner.driver.abandon();
@@ -1363,7 +1426,12 @@ pub const Root = opaque {
         const owner = self.storage();
         const state = try owner.driver.snapshot(owner.allocator);
         defer owner.allocator.free(state);
-        const next = try Driver.start(owner.allocator, owner.roots.program, .{ .state = state });
+        const next = try Driver.start(
+            owner.allocator,
+            owner.roots.program,
+            .{ .state = state },
+            self.execution(),
+        );
         errdefer discardUnadopted(next);
         self.inherit(next);
         try owner.driver.retire();
@@ -1551,7 +1619,7 @@ test "a drive's segment digests allocate nothing from the driver" {
     const host = try testHost(a);
     defer destroyHost(host);
     const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
-    const driver = try Driver.open(a, host.package(), .of(&image), instance);
+    const driver = try Driver.open(a, host.package(), .of(&image), instance, .reference);
     defer driver.destroy() catch |err| {
         std.debug.panic("test driver destruction failed: {s}", .{@errorName(err)});
     };
@@ -1578,7 +1646,7 @@ test "a finite base allowance carries its remainder across driver calls" {
     const host = try testHost(a);
     defer destroyHost(host);
     const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
-    const driver = try Driver.open(a, host.package(), .of(&image), instance);
+    const driver = try Driver.open(a, host.package(), .of(&image), instance, .reference);
     defer driver.destroy() catch |err| {
         std.debug.panic("test driver destruction failed: {s}", .{@errorName(err)});
     };
@@ -1612,7 +1680,13 @@ test "driver retains publication across failed drive and transfers without alloc
     defer destroyHost(host);
     var failing = std.testing.FailingAllocator.init(a, .{});
     const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
-    const driver = try Driver.open(failing.allocator(), host.package(), .of(&image), instance);
+    const driver = try Driver.open(
+        failing.allocator(),
+        host.package(),
+        .of(&image),
+        instance,
+        .reference,
+    );
     defer driver.destroy() catch |err| {
         std.debug.panic("retired test driver destruction failed: {s}", .{@errorName(err)});
     };
@@ -1691,7 +1765,13 @@ fn expectRestoredPublication(
     image: []const u8,
     checkpoint: []const u8,
 ) !void {
-    const restored = try Driver.open(a, host.package(), .of(image), .{ .state = checkpoint });
+    const restored = try Driver.open(
+        a,
+        host.package(),
+        .of(image),
+        .{ .state = checkpoint },
+        .reference,
+    );
     defer restored.destroy() catch |err| {
         std.debug.panic("closed test driver destruction failed: {s}", .{@errorName(err)});
     };
@@ -1733,7 +1813,7 @@ fn expectStartedRealization(
     program: *Program,
     expected: Realization,
 ) !void {
-    const driver = try Driver.start(a, program, .{ .initial_args = &.{ 1, 42 } });
+    const driver = try Driver.start(a, program, .{ .initial_args = &.{ 1, 42 } }, .reference);
     defer driver.destroy() catch |err| {
         std.debug.panic("realization test driver destruction failed: {s}", .{@errorName(err)});
     };
@@ -1793,7 +1873,14 @@ test "runtime-selected programs and drivers stay on the semantic core" {
     try std.testing.expectEqual(.core, selected.realization());
     try expectStartedRealization(a, selected, .core);
     const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
-    const driver = try Driver.openSelected(a, host.package(), .of(&image), instance, runtime);
+    const driver = try Driver.openSelected(
+        a,
+        host.package(),
+        .of(&image),
+        instance,
+        runtime,
+        .reference,
+    );
     defer driver.destroy() catch |err| {
         std.debug.panic("selected test driver destruction failed: {s}", .{@errorName(err)});
     };
@@ -1867,13 +1954,14 @@ test "a root hands each request to the form its origin drives on every realizati
             launched.witness.observe(log.observer());
             const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
             const root = switch (origin) {
-                .program => try launched.roots.start(a, @splat(7), instance),
+                .program => try launched.roots.start(a, @splat(7), instance, .reference),
                 .selected => try launched.roots.startSelected(
                     a,
                     @splat(7),
                     .of(&image),
                     instance,
                     runtime,
+                    .reference,
                 ),
             };
             defer root.destroy() catch |err| {
@@ -1928,7 +2016,14 @@ test "a root's origin follows its image and runtime wherever it is started resto
         const foreign_origin = launched.roots.origin(reference, try host.artifactIdentity(foreign));
         try std.testing.expectEqual(.selected, foreign_origin);
         const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
-        const root = try launched.roots.startSelected(a, @splat(7), .of(&image), instance, foreign);
+        const root = try launched.roots.startSelected(
+            a,
+            @splat(7),
+            .of(&image),
+            instance,
+            foreign,
+            .reference,
+        );
         try std.testing.expectEqual(.selected, root.storage().origin);
         try std.testing.expectError(error.UnfinishedSession, launched.roots.close());
         var relay: Recorded = .{};
@@ -1949,6 +2044,7 @@ test "a root's origin follows its image and runtime wherever it is started resto
             .of(&image),
             instance,
             packaged,
+            .reference,
         );
         try std.testing.expectEqual(.program, started.storage().origin);
         try std.testing.expectEqual(selected, try started.storage().driver.realization());

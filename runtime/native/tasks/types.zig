@@ -609,6 +609,7 @@ pub const GuardRetention = struct {
     segment: ?kosmos.ExperimentSegment = null,
     reference: ?[]const u8 = null,
     code: ?[]const u8 = null,
+    attempt: ?evaluator.Attempt = null,
 };
 
 pub const PlacementPending = struct {

@@ -1077,3 +1077,57 @@ test "native_certification. ping reports fences and suspect subjects to the oper
     const witness = native.json.get(suspected[0], "witness").?;
     try std.testing.expect(!std.mem.eql(u8, "0", try reported(witness, "sequence")));
 }
+
+fn admittedCheckpoint(service: anytype, a: std.mem.Allocator) ![]u8 {
+    const task = try submit(service, a, "constructed", text("constructed"));
+    var value = try service.task(a, task);
+    defer value.deinit();
+    return service.namespace.store.object(a, value.value.checkpoint, null);
+}
+
+fn drivesRewritten(
+    service: anytype,
+    fixture: *IdentityFixture,
+    checkpoint: []const u8,
+    execution: evaluator.Execution,
+) !bool {
+    const a = std.testing.allocator;
+    const host = service.roots.host();
+    const runtime = try service.roots.retainRuntime();
+    defer expectCleanup(native.kosmos.recordingHost(host).releaseRuntime(runtime));
+    const driver = try evaluator.Driver.openSelected(
+        a,
+        host,
+        fixture.application.image,
+        .{ .state = checkpoint },
+        runtime,
+        execution,
+    );
+    defer expectCleanup(driver.destroy());
+    defer expectCleanup(driver.discard());
+    const publication = try driver.drive(a, .none, 256);
+    a.free(publication.outcome);
+    return driver.rewritten();
+}
+
+test "native_certification. a driver executes rewritten code only under a certifying subject" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    var frame = std.heap.ArenaAllocator.init(parent);
+    defer frame.deinit();
+    const checkpoint = try admittedCheckpoint(&service, frame.allocator());
+    const subject: certification.Subject = .{ .task = @splat(11) };
+    try std.testing.expect(try drivesRewritten(
+        &service,
+        &fixture,
+        checkpoint,
+        service.execution(subject),
+    ));
+    try std.testing.expect(!try drivesRewritten(&service, &fixture, checkpoint, .reference));
+}

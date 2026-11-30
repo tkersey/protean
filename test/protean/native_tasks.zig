@@ -10703,7 +10703,12 @@ test "replay teardown discards an active lane without allocating" {
         const entry = try replay.lanes.getOrPut(a, .{ .scope = 0, .task = @splat(1) });
         entry.value_ptr.* = .{ .{}, .{} };
         const lane = &entry.value_ptr[0];
-        const driver = try evaluator.Driver.start(a, replay.core, .{ .initial_args = &.{ 1, 42 } });
+        const driver = try evaluator.Driver.start(
+            a,
+            replay.core,
+            .{ .initial_args = &.{ 1, 42 } },
+            .reference,
+        );
         lane.driver = driver;
         try driver.beginAdvance(.none, 256);
         memory.limit = 0;
@@ -10739,12 +10744,13 @@ fn executorOutward(a: std.mem.Allocator, selected: evaluator.Realization) !Execu
         capsule,
         .{ .context = &result, .claim = acceptOutwardCapsule },
         .{ .control = .none, .quantum = 256, .cut_ready = false },
+        .reference,
     );
     defer retireOutward(restored);
     result.restored = try steppedOutward(a, restored);
     const realized = try roots.start(std.testing.allocator, @splat(2), .{
         .initial_args = &.{ 1, 42 },
-    });
+    }, .reference);
     defer retireOutward(realized);
     _ = try completedOutward(a, realized, .{ .control = .none, .quantum = 0 });
     result.runtime = outwardDigest(try realized.runtimeBytes(a));
@@ -10768,7 +10774,7 @@ fn retainedOutward(
 ) ![]u8 {
     const root = try roots.start(std.testing.allocator, @splat(1), .{
         .initial_args = &.{ 1, 42 },
-    });
+    }, .reference);
     defer retireOutward(root);
     result.admitted = try completedOutward(a, root, .{ .control = .none, .quantum = 0 });
     try root.begin(.{ .control = .none, .quantum = 256 });
@@ -11067,14 +11073,19 @@ fn handTurn(
         service.active = null;
     }
     const checkpoint = try namespace.store.object(frame, saved.value.checkpoint, null);
-    const root = try service.roots.start(service.allocator, id, .{ .state = checkpoint });
+    const root = try service.roots.start(
+        service.allocator,
+        id,
+        .{ .state = checkpoint },
+        service.execution(.{ .task = id }),
+    );
     const control: protocol.Control =
         if (saved.value.outcome_kind == .yielded) .resume_yield else .none;
     const request = native.testing.root_turns.request(control, false);
     try root.begin(request);
     var custody: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(&id, &custody, .{});
-    _ = try root.retainTurn(.{
+    const suspension = try root.retainTurn(.{
         .execution = native.testing.state.controllerExecutionIdentity(id),
         .custody = custody,
         .publication = .{
@@ -11082,6 +11093,7 @@ fn handTurn(
             .bytes = saved.value.checkpoint.bytes,
         },
     });
+    if (suspension.attempt) |attempt| service.allocator.free(attempt.record);
     service.active = .{
         .task = id,
         .execution_revision = saved.value.execution_revision,

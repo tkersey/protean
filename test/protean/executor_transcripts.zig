@@ -794,13 +794,14 @@ const Run = struct {
         const roots = self.lane.launched.roots;
         const instance: protocol.Instance = .{ .initial_args = start_args };
         const started = switch (created) {
-            .program => roots.start(a, @splat(1), instance),
+            .program => roots.start(a, @splat(1), instance, .reference),
             .selected => roots.startSelected(
                 a,
                 @splat(1),
                 .of(&yielding_image),
                 instance,
                 self.lane.foreign,
+                .reference,
             ),
         };
         const root = started catch |err|
@@ -829,6 +830,7 @@ const Run = struct {
             capsule.bytes,
             .{ .context = self, .claim = acceptCapsule },
             capsule.pending,
+            .reference,
         );
     }
 
@@ -880,6 +882,7 @@ const Run = struct {
             .of(&yielding_image),
             instance,
             self.env.artifact(self.lane, self.runtime),
+            .reference,
         );
     }
 

@@ -304,6 +304,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .claim = Owner.claim,
                 },
                 attempt,
+                self.execution(.{ .task = value.task, .work = value.id }),
             );
         }
         pub fn workspaceResident(
@@ -363,9 +364,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 image,
                 .{ .state = checkpoint },
                 runtime,
+                self.execution(.{ .task = value.task, .work = value.id }),
             );
-            if (self.certifier) |owner|
-                driver.certify(owner.certifier(), .{ .task = value.task, .work = value.id });
             self.active = .{
                 .task = value.task,
                 .subject = .{ .work = value.id },

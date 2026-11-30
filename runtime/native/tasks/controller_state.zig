@@ -215,14 +215,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             instance: data.invocation.Instance,
         ) !*evaluator.Root {
             if (try programRoot(self, a, value))
-                return self.roots.start(self.allocator, value.id, instance);
+                return self.roots.start(
+                    self.allocator,
+                    value.id,
+                    instance,
+                    self.execution(.{ .task = value.id }),
+                );
             const reference = try rootImage(self, a, value);
             const image = try store(self).objectContent(a, reference, null);
             defer a.free(image.bytes);
             const runtime =
                 try controllerRuntime(self, a, value.id, reference, value.controller_runtime);
             defer task_types.releaseRuntime(self.recordingHost(), runtime);
-            return self.roots.startSelected(self.allocator, value.id, image, instance, runtime);
+            return self.roots.startSelected(
+                self.allocator,
+                value.id,
+                image,
+                instance,
+                runtime,
+                self.execution(.{ .task = value.id }),
+            );
         }
         pub fn referenceRootDriver(
             self: *Self,
@@ -245,6 +257,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 image,
                 instance,
                 runtime,
+                .reference,
             );
         }
         pub fn controllerRuntime(

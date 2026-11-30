@@ -504,6 +504,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (saved.value.execution_revision != active.execution_revision)
                 return error.CorruptState;
             const capsule = try active.driver.work.retainCapsule(residualProvenance(saved.value));
+            const attempt = try active.driver.work.openAttempt(self.allocator);
+            defer if (attempt) |held| self.allocator.free(held.record);
             const dependencies = try capsuleDependencies(a, capsule);
             defer a.free(dependencies);
             const code = try active.driver.work.runtimeBytes(a);
@@ -516,6 +518,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .dependencies = .{ .items = dependencies },
                 .control = try store(self).putObject(active.root_control.?),
                 .guest_quantum = active.root_quantum,
+                .attempt = if (attempt) |held| try self.certifier.?.retain(held) else null,
             };
             try store(self).putRecord(
                 state.ControllerResidual,
@@ -575,6 +578,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     }
                 };
                 var owner: Owner = .{ .value = value };
+                const attempt = try Lifecycle.openAttempt(self, a, pending.attempt);
+                defer if (attempt) |held| a.free(held.record);
                 break :blk try evaluator.Driver.openCapsule(
                     self.allocator,
                     host.package(),
@@ -582,7 +587,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     runtime,
                     capsule,
                     .{ .context = &owner, .claim = Owner.claim },
-                    null,
+                    attempt,
+                    self.execution(.{ .task = parent.id, .work = value.id }),
                 );
             } else blk: {
                 const checkpoint = try store(self).object(a, value.checkpoint, null);
@@ -593,6 +599,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     image,
                     .{ .state = checkpoint },
                     runtime,
+                    self.execution(.{ .task = parent.id, .work = value.id }),
                 );
             };
             self.active = .{
@@ -850,6 +857,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 item,
             );
             try storeResidualOutcome(self, a, value, &residual, outcome);
+            if (self.certifier) |owner| try owner.settle(
+                .{ .task = task_id, .work = id },
+                residual.execution_revision,
+                publication.certified,
+                driver.source(),
+                null,
+            );
 
             const terminal = residual.outcome_kind == .completed or
                 residual.outcome_kind == .failed or

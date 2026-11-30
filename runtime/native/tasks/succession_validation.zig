@@ -292,6 +292,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     image,
                     .{ .initial_args = initial },
                     runtime,
+                    .reference,
                 );
                 defer driver.destroy() catch self.namespace.fence();
                 defer driver.discard() catch self.namespace.fence();

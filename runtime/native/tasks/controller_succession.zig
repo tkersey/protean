@@ -321,6 +321,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: state.ControllerSuccession,
             private_ref: state.Reference,
             publication: anytype,
+            source: evaluator.Source,
         ) !Step {
             var operation_value = initial;
             const id = operation_value.id;
@@ -340,6 +341,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 id,
                 parent.id,
                 operation_value,
+            );
+            if (self.certifier) |owner| try owner.settle(
+                .{ .task = parent.id, .work = id },
+                value.revision,
+                publication.certified,
+                source,
+                null,
             );
             try persist(self, a, value, parent.revision, "controller.boot-ready", .preserve);
             try retire(self, a);
@@ -371,6 +379,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 image,
                 .{ .initial_args = input },
                 runtime,
+                self.execution(.{ .task = parent.id, .work = operation_value.id }),
             ) catch |err| return controllerPreparationFailure(
                 self,
                 a,
@@ -390,10 +399,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return controllerPreparationFailure(self, a, parent, operation_value, report);
             };
             defer a.free(publication.outcome);
-            var outcome =
-                try data.invocation.decode(data.invocation.Outcome, a, publication.outcome);
-            defer outcome.deinit();
-            if (outcome.value != .requested) {
+            if (!try controllerBootRequested(a, publication.outcome, input)) {
                 try retire(self, a);
                 return controllerPreparationFailure(
                     self,
@@ -403,6 +409,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .{ .failure = error.InvalidControllerBoot },
                 );
             }
+            return commitControllerBoot(
+                self,
+                a,
+                parent,
+                operation_value,
+                private_ref,
+                publication,
+                driver.source(),
+            );
+        }
+        fn controllerBootRequested(
+            a: std.mem.Allocator,
+            outcome_bytes: []const u8,
+            input: []const u8,
+        ) !bool {
+            var outcome = try data.invocation.decode(data.invocation.Outcome, a, outcome_bytes);
+            defer outcome.deinit();
+            if (outcome.value != .requested) return false;
             var request = try data.invocation.decode(
                 data.invocation.Request,
                 a,
@@ -413,7 +437,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 request.value.binding.semantic_identity,
                 contracts.controller.boot_identity,
             ) or !same(request.value.binding.payload, input)) return error.InvalidControllerBoot;
-            return commitControllerBoot(self, a, parent, operation_value, private_ref, publication);
+            return true;
         }
         fn admitControllerSuccession(
             self: *Self,

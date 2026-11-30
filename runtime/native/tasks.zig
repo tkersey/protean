@@ -394,6 +394,10 @@ pub fn Service(comptime Types: type) type {
             if (self.namespace.store.fenced) return false;
             return owner.work();
         }
+        pub fn execution(self: *Self, subject: evaluator.Subject) evaluator.Execution {
+            const owner = self.certifier orelse return .reference;
+            return .{ .certified = .{ .certifier = owner.certifier(), .subject = subject } };
+        }
         pub fn certifyDue(self: *Self) !bool {
             const owner = self.certifier orelse return false;
             const store = &self.namespace.store;
