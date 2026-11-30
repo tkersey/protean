@@ -1163,7 +1163,7 @@ const BuildGraph = struct {
         example.addImport("protean_contracts", s.native_contracts);
         example.addImport("protean_native", s.public_environment);
         root.addImport("interface_repair_sources", s.repairSources(s.public_environment, example));
-        const crash_backend: ?bool = if (linuxX86(s.b.graph.host)) s.optimize != .debug else null;
+        const crash_backend = s.crashBackend();
         const shared = s.checked_environment == s.public_environment and
             s.adaptive_product.executable.use_llvm == crash_backend;
         root.root_source_file = if (shared)
@@ -1639,6 +1639,10 @@ const BuildGraph = struct {
         );
     }
 
+    fn crashBackend(s: *const BuildGraph) ?bool {
+        return if (linuxX86(s.b.graph.host)) false else null;
+    }
+
     fn nativeCrash(s: *BuildGraph) void {
         // Zig does not collect test declarations from named dependency modules.
         // Run the runtime's own root explicitly; the integration root above
@@ -1669,7 +1673,7 @@ const BuildGraph = struct {
             .name = "protean-recovery-crash",
             .root_module = crash_module,
             .filters = &.{"process-crash-controller-only"},
-            .use_llvm = if (linuxX86(s.b.graph.host)) s.optimize != .debug else null,
+            .use_llvm = s.crashBackend(),
         });
         crash_probe.step.dependOn(&s.native_guard.step);
         const crash_check = nativeCheckCommand(s.b);
