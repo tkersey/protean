@@ -5,6 +5,7 @@ const json = @import("json.zig");
 const protocol = @import("protocol.zig");
 const state = @import("state.zig");
 const Sha256 = @import("protean_content").Sha256;
+const certification = @import("certification.zig");
 
 const Property = struct { []const u8, json.Value };
 fn literal(a: std.mem.Allocator, bytes: []const u8) !json.Value {
@@ -764,7 +765,8 @@ fn addControlResults(
             .{ "server_instance_id", id },
             .{ "realization_fallbacks", try nullable(a, ctx.count) },
             .{ "degraded_durability", ctx.boolean },
-        }, &.{"degraded_durability"}),
+            .{ "certification", try certificationSchema(ctx) },
+        }, &.{ "degraded_durability", "certification" }),
     );
     try json.put(
         a,
@@ -1349,4 +1351,41 @@ fn applicationDescription(ctx: SchemaContext) !ApplicationDescription {
         .schema = try oneOf(a, &.{ try shape(a, app_properties.items, &.{}), app_reference }),
         .reference = schema_reference,
     };
+}
+
+fn certificationSchema(ctx: SchemaContext) !json.Value {
+    const a = ctx.a;
+    const count = ctx.count;
+    const digest = ctx.digest;
+    const witness = try shape(a, &.{
+        .{ "issuer", count },
+        .{ "sequence", count },
+        .{ "step", count },
+        .{ "field", count },
+    }, &.{});
+    const fence = try shape(a, &.{
+        .{ "artifact", digest },
+        .{ "compiler", digest },
+        .{ "code", digest },
+        .{ "witness", witness },
+        .{ "publications", count },
+    }, &.{});
+    const suspect = try shape(a, &.{
+        .{ "task_id", ctx.id },
+        .{ "work_id", try nullable(a, digest) },
+        .{ "artifact", digest },
+        .{ "compiler", digest },
+        .{ "code", digest },
+        .{ "witness", witness },
+        .{ "first", count },
+        .{ "last", count },
+        .{ "uses", count },
+        .{ "unchecked", count },
+    }, &.{});
+    var properties: std.array_list.Managed(Property) = .init(a);
+    inline for (@typeInfo(certification.Statistics).@"struct".field_names) |name|
+        try properties.append(.{ name, count });
+    try properties.append(.{ "fences", try array(a, fence, certification.report_limit) });
+    try properties.append(.{ "suspected", try array(a, suspect, certification.report_limit) });
+    return shape(a, properties.items, &.{});
 }

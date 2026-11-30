@@ -1011,3 +1011,69 @@ test "native_certification. sustained foreground load still certifies at the fai
     const elapsed = instant - begun;
     try std.testing.expect(served * cost <= elapsed / 1000 * certification.floor_permille + cost);
 }
+
+fn pingReport(
+    service: anytype,
+    fixture: *IdentityFixture,
+    a: std.mem.Allocator,
+) !native.json.Value {
+    var client: native.client.Client(Types) = .{ .service = service };
+    var connection: native.testing.Connection(Types) = .{
+        .application = &fixture.application,
+        .instance = "certification-host",
+        .artifact_identity = @splat(0),
+        .client = &client,
+        .initialized = true,
+    };
+    const response = try connection.call(a, .{
+        .id = .{ .integer = 1 },
+        .method = .ping,
+        .params = native.json.object(),
+    });
+    const result = native.json.get(response, "result") orelse return error.MissingResult;
+    return native.json.get(result, "certification") orelse error.MissingCertificationReport;
+}
+
+fn reported(report: native.json.Value, name: []const u8) ![]const u8 {
+    return native.json.text(native.json.get(report, name) orelse return error.MissingField);
+}
+
+test "native_certification. ping reports fences and suspect subjects to the operator" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    var frame = std.heap.ArenaAllocator.init(parent);
+    defer frame.deinit();
+    const a = frame.allocator();
+    const clean = try pingReport(&service, &fixture, a);
+    try std.testing.expectEqualStrings("0", try reported(clean, "fenced"));
+    const none = native.json.get(clean, "suspected").?.array.items;
+    try std.testing.expectEqual(@as(usize, 0), none.len);
+    const exposed = try complete(&service, parent, "exposed", text(marker ++ "-report"));
+    owner.probe.tamper = flipMarker;
+    try std.testing.expect(try drain(&service) > 0);
+    const report = try pingReport(&service, &fixture, a);
+    try std.testing.expectEqualStrings("1", try reported(report, "fenced"));
+    try std.testing.expectEqualStrings("1", try reported(report, "suspects"));
+    const fences = native.json.get(report, "fences").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), fences.len);
+    const pair = try rewrittenPair(parent, owner);
+    try std.testing.expectEqualStrings(
+        &std.fmt.bytesToHex(pair.code, .lower),
+        try native.json.text(native.json.get(fences[0], "code").?),
+    );
+    const suspected = native.json.get(report, "suspected").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), suspected.len);
+    try std.testing.expectEqualStrings(
+        &std.fmt.bytesToHex(exposed, .lower),
+        try native.json.text(native.json.get(suspected[0], "task_id").?),
+    );
+    const witness = native.json.get(suspected[0], "witness").?;
+    try std.testing.expect(!std.mem.eql(u8, "0", try reported(witness, "sequence")));
+}

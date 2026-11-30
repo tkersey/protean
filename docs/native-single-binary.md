@@ -276,7 +276,11 @@ Task revisions and event sequences still advance with their logical transitions.
 A sealed capture is interpreted from its original bytes after restart.
 Task status and owner-backed ping expose `degraded_durability` if a macOS
 full sync was refused at open or while syncing Protean's seal. SQLite silently
-falls back on an individual full-sync refusal after a successful probe. Unknown
+falls back on an individual full-sync refusal after a successful probe. Owner-backed ping also
+reports `certification`: the rewritten-execution counters as decimal strings,
+up to 64 fenced pairs with their mismatch witness, and up to 64 suspect
+subjects with the pair, unchecked revision range and witness that an operator
+needs before disposing of a held request. Unknown
 external delivery cannot be automatically retried or declared cancelled. Cleanup failure and incomplete
 shutdown remain distinct from application failure.
 

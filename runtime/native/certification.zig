@@ -23,6 +23,7 @@ pub const window_max: u64 = 1024;
 pub const program_capacity = 16;
 pub const pending_capacity = 16;
 pub const lease_block: u64 = 64;
+pub const report_limit = 64;
 pub const floor_permille: u64 = sampling_permille;
 pub const floor_burst: u64 = 1_000_000_000;
 
@@ -38,6 +39,7 @@ const Kind = enum(u8) {
     ledger = 4,
     evidence = 5,
     origin = 6,
+    suspect = 7,
 };
 
 pub const Code = extern struct {
@@ -853,7 +855,13 @@ pub const Owner = struct {
             value.unchecked += 1;
             if (fenced) value.suspect = 1;
         }
-        try self.put(.exposure, &exposureId(subject, pair), value);
+        try self.putExposure(subject, pair, value);
+    }
+
+    fn putExposure(self: *Owner, subject: Subject, pair: Pair, value: Exposure) !void {
+        const id = exposureId(subject, pair);
+        try self.put(.exposure, &id, value);
+        if (value.suspect != 0) try self.put(.suspect, &id, value);
     }
 
     fn certifyExposure(self: *Owner, job: Job) !void {
@@ -863,7 +871,7 @@ pub const Owner = struct {
         if (value.unchecked == 0) return;
         value.unchecked -= 1;
         if (value.unchecked == 0) value.first = 0;
-        try self.put(.exposure, &exposureId(subject, pair), value);
+        try self.putExposure(subject, pair, value);
     }
 
     fn suspect(self: *Owner, value: *PairState, verdict: ?Verdict) !void {
@@ -895,7 +903,7 @@ pub const Owner = struct {
                 .task = exposed.task,
                 .work = if (exposed.has_work != 0) exposed.work else null,
             };
-            try self.put(.exposure, &exposureId(subject, value.pair.toPair()), exposed);
+            try self.putExposure(subject, value.pair.toPair(), exposed);
         }
     }
 
@@ -1122,15 +1130,12 @@ pub const Owner = struct {
     }
 
     pub fn suspects(self: *Owner, a: std.mem.Allocator) ![]Exposure {
-        const rows = try self.namespace.store.certifications(a, @backingInt(Kind.exposure));
+        const rows = try self.namespace.store.certifications(a, @backingInt(Kind.suspect));
         defer free(a, rows);
-        var list: std.ArrayList(Exposure) = .empty;
-        errdefer list.deinit(a);
-        for (rows) |row| {
-            const value = try decode(Exposure, row);
-            if (value.suspect != 0) try list.append(a, value);
-        }
-        return list.toOwnedSlice(a);
+        const list = try a.alloc(Exposure, rows.len);
+        errdefer a.free(list);
+        for (rows, list) |row, *value| value.* = try decode(Exposure, row);
+        return list;
     }
 
     pub fn suspected(self: *Owner, subject: Subject) !bool {

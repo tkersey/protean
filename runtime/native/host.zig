@@ -13,6 +13,7 @@ const transport_api = @import("transport.zig");
 const Session = @import("session.zig").Session;
 const c = @import("native_c");
 const identity = @import("identity.zig");
+const certification = @import("certification.zig");
 const Shutdown = enum { park, cancel };
 /// One bounded, nonblocking fatal diagnostic. Error names contain no request,
 /// profile, credential, path or provider payload data.
@@ -155,6 +156,8 @@ pub fn Connection(comptime Types: type) type {
             if (self.client) |client| try json.put(a, &result, "degraded_durability", .{
                 .bool = client.service.namespace.degraded_durability,
             });
+            if (self.client) |client| if (client.service.certifier) |owner|
+                try json.put(a, &result, "certification", try certificationReport(a, owner));
             try json.put(a, &result, "realization_fallbacks", try self.realizationFallbacks(a));
             return protocol.response(a, request.id, result);
         }
@@ -2223,4 +2226,59 @@ fn namespaceCode(err: anyerror) !u8 {
         error.UnsupportedStateFormat => err,
         else => 74,
     };
+}
+
+fn decimal(a: std.mem.Allocator, value: u64) !json.Value {
+    return json.string(try std.fmt.allocPrint(a, "{d}", .{value}));
+}
+
+fn hexadecimal(a: std.mem.Allocator, bytes: anytype) !json.Value {
+    return json.string(try a.dupe(u8, &std.fmt.bytesToHex(bytes, .lower)));
+}
+
+fn certifiedPair(
+    a: std.mem.Allocator,
+    result: *json.Value,
+    pair: certification.Code,
+    witness: certification.Witness,
+) !void {
+    try json.put(a, result, "artifact", try hexadecimal(a, pair.artifact));
+    try json.put(a, result, "compiler", try hexadecimal(a, pair.compiler));
+    try json.put(a, result, "code", try hexadecimal(a, pair.code));
+    var mismatch = json.object();
+    inline for (.{ "issuer", "sequence", "step", "field" }) |name|
+        try json.put(a, &mismatch, name, try decimal(a, @field(witness, name)));
+    try json.put(a, result, "witness", mismatch);
+}
+
+pub fn certificationReport(a: std.mem.Allocator, owner: *certification.Owner) !json.Value {
+    var result = json.object();
+    const statistics = try owner.statistics(a);
+    inline for (@typeInfo(certification.Statistics).@"struct".field_names) |name|
+        try json.put(a, &result, name, try decimal(a, @field(statistics, name)));
+    var fences: std.array_list.Managed(json.Value) = .init(a);
+    const fenced = try owner.fences(a);
+    for (fenced[0..@min(fenced.len, certification.report_limit)]) |value| {
+        var fence = json.object();
+        try certifiedPair(a, &fence, value.pair, value.witness);
+        try json.put(a, &fence, "publications", try decimal(a, value.publications));
+        try fences.append(fence);
+    }
+    try json.put(a, &result, "fences", .{ .array = fences });
+    var suspects: std.array_list.Managed(json.Value) = .init(a);
+    const exposed = try owner.suspects(a);
+    for (exposed[0..@min(exposed.len, certification.report_limit)]) |value| {
+        var subject = json.object();
+        try json.put(a, &subject, "task_id", try hexadecimal(a, value.task));
+        try json.put(a, &subject, "work_id", if (value.has_work != 0)
+            try hexadecimal(a, value.work)
+        else
+            .null);
+        try certifiedPair(a, &subject, value.pair, value.witness);
+        inline for (.{ "first", "last", "uses", "unchecked" }) |name|
+            try json.put(a, &subject, name, try decimal(a, @field(value, name)));
+        try suspects.append(subject);
+    }
+    try json.put(a, &result, "suspected", .{ .array = suspects });
+    return result;
 }
