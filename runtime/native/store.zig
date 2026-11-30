@@ -939,7 +939,7 @@ pub const Store = struct {
         self.batch = null;
         self.transaction = false;
     }
-    fn writing(self: *Store) !void {
+    pub fn writing(self: *Store) !void {
         if (self.projecting) return error.Busy;
         if (self.fenced or self.read_only or !self.transaction) return error.InvalidState;
     }

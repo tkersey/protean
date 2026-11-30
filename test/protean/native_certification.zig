@@ -704,7 +704,8 @@ test "native_certification. refusals before probation are mandatory within their
     for (0..refusals) |_| {
         const key = (try owner.lease()).?;
         const captured = try parent.dupe(u8, "refused-capture");
-        certifier.refuse(certifier.context, .{ .task = @splat(9) }, .{
+        try certifier.reserve_refusal(certifier.context);
+        try certifier.refuse(certifier.context, .{ .task = @splat(9) }, .{
             .key = key,
             .pair = pair,
             .record = captured,
@@ -1318,4 +1319,163 @@ test "native_certification. a fenced workspace turn restarts on base instead of 
     try std.testing.expectEqual(prior.ordinal, published.ordinal);
     try std.testing.expectEqual(prior.publications, published.publications);
     try std.testing.expect(!try owner.suspected(.{ .task = parked.task, .work = parked.work }));
+}
+
+const RefusalLimit = @FieldType(certification.Overflow, "boundary");
+const excess_refusals = 6;
+
+fn overflowSchedule(
+    service: *IdentityFixture.Service,
+    boundary: RefusalLimit,
+) ![excess_refusals]certification.Key {
+    const owner = service.certifier.?;
+    const namespace = service.namespace;
+    const source = service.roots.source();
+    const planned = try owner.host.derive(source.prepared, .core);
+    defer expectCleanup(owner.host.releasePrepared(planned));
+    const pair = (try Certification.planned(owner.host, planned)).?;
+    const certifier = owner.certifier();
+    const limit: usize = switch (boundary) {
+        .arrival => certification.pending_capacity,
+        .probation => certification.refusal_envelope,
+    };
+    var keys: [certification.refusal_envelope + excess_refusals]certification.Key = undefined;
+    for (keys[0 .. limit + excess_refusals]) |*k| k.* = (try owner.lease()).?;
+    if (boundary == .arrival) try namespace.store.begin();
+    errdefer namespace.store.rollback();
+    for (keys[0 .. limit + excess_refusals], 1..) |key, ordinal| {
+        try certifier.reserve_refusal(certifier.context);
+        const captured = try std.testing.allocator.alloc(u8, ordinal);
+        @memset(captured, 0x3c);
+        try certifier.refuse(certifier.context, .{ .task = @splat(9) }, .{
+            .key = key,
+            .pair = pair,
+            .record = captured,
+        }, source);
+    }
+    if (boundary == .arrival) {
+        try std.testing.expectError(error.Busy, owner.deinit());
+        try owner.settle(.{ .task = @splat(7) }, 0, null, source, null);
+        namespace.store.rollback();
+        try std.testing.expectEqual(0, (try owner.pairState(pair)).ordinal);
+        try namespace.store.beginReadOnly();
+        try std.testing.expectError(error.InvalidState, namespace.stage("test.refusal-readonly"));
+        try std.testing.expect(namespace.store.transaction and namespace.store.read_only);
+        namespace.store.rollback();
+        try namespace.store.begin();
+        try namespace.stage("certification.test-arrivals");
+        try namespace.store.begin();
+        namespace.store.rollback();
+        try namespace.store.begin();
+        try namespace.commit("certification.test-sealed-arrivals");
+    }
+    const state = try owner.pairState(pair);
+    try std.testing.expectEqual(limit, state.mandatory);
+    try std.testing.expectEqual(limit + excess_refusals, state.ordinal);
+    try std.testing.expectEqual(state.ordinal, state.refusals);
+    try std.testing.expectEqual(excess_refusals, state.overflow);
+    try std.testing.expectEqual(0, state.agreements);
+    return keys[limit..][0..excess_refusals].*;
+}
+
+fn expectDurableOverflows(boundary: RefusalLimit) !void {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    const path = try fixture.path("state");
+    const keys = initial: {
+        var namespace = try native.Namespace.open(a, std.testing.io, path);
+        defer expectCleanup(namespace.close());
+        var service = try fixture.open(&namespace, false);
+        defer expectCleanup(service.close(a));
+        const keys = try overflowSchedule(&service, boundary);
+        _ = try complete(&service, a, "continued", text("continued"));
+        break :initial keys;
+    };
+    var namespace = try native.Namespace.open(a, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const pair = try rewrittenPair(a, owner);
+    const state = try owner.pairState(pair);
+    try std.testing.expect(state.publications > 0);
+    try std.testing.expectEqual(state.publications + state.refusals, state.ordinal);
+    try std.testing.expectEqual(excess_refusals, state.overflow);
+    for (keys, state.refusals - keys.len + 1..) |key, ordinal| {
+        const id = certification.Id.of(key);
+        const raw = try namespace.store.certification(
+            a,
+            @backingInt(certification.Kind.refusal_overflow),
+            std.mem.asBytes(&id),
+        ) orelse return error.MissingRefusalOverflow;
+        defer a.free(raw);
+        try std.testing.expectEqual(@sizeOf(certification.Overflow), raw.len);
+        const row = std.mem.bytesToValue(certification.Overflow, raw);
+        try std.testing.expectEqual(id, row.key);
+        try std.testing.expectEqual(certification.Code.of(pair), row.pair);
+        try std.testing.expectEqual(@as([16]u8, @splat(9)), row.task);
+        try std.testing.expectEqual(ordinal, row.ordinal);
+        try std.testing.expectEqual(ordinal, row.bytes);
+        try std.testing.expectEqual(certification.estimate_default, row.estimate);
+        try std.testing.expectEqual(.refusal, row.outcome);
+        try std.testing.expectEqual(.probation, row.obligation);
+        try std.testing.expectEqual(boundary, row.boundary);
+        try std.testing.expect(try owner.evidence(a, id) == null);
+    }
+}
+
+test "native_certification. pending refusal overflow survives rollback settlement and reopen" {
+    try expectDurableOverflows(.arrival);
+}
+
+test "native_certification. probation refusal overflow survives a publication and reopen" {
+    try expectDurableOverflows(.probation);
+}
+
+test "native_certification. retrying a selected refusal settlement preserves one funded job" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    try warm(&service, a, certification.probation);
+    _ = try drain(&service);
+    const pair = try rewrittenPair(a, owner);
+    const estimate = (try owner.pairState(pair)).estimate;
+    const subject: certification.Subject = .{ .task = @splat(7) };
+    var instant: u64 = 1;
+    const key = for (0..certification.window_max) |_| {
+        instant += 10 * @max(1, estimate);
+        if (try owner.adaptive(subject, estimate, instant)) |chosen| break chosen;
+    } else return error.UnselectedOpportunity;
+    const certifier = owner.certifier();
+    const source = service.roots.source();
+    try namespace.store.begin();
+    defer namespace.store.rollback();
+    try certifier.reserve_refusal(certifier.context);
+    try certifier.refuse(certifier.context, subject, .{
+        .key = key,
+        .pair = pair,
+        .record = try a.dupe(u8, "invalid-capture"),
+    }, source);
+    try owner.settle(subject, 0, null, source, null);
+    namespace.store.rollback();
+    try namespace.barrier();
+    const jobs = try owner.jobs(a);
+    defer a.free(jobs);
+    try std.testing.expectEqual(1, jobs.len);
+    try std.testing.expectEqual(certification.Id.of(key), jobs[0].key);
+    try std.testing.expectEqual(.adaptive, jobs[0].obligation);
+    try std.testing.expectEqual(.refusal, jobs[0].outcome);
+    const ledger = try owner.ledger(subject.task);
+    try std.testing.expectEqual(1, ledger.selections);
+    try std.testing.expectEqual(estimate, ledger.reserved);
+    try std.testing.expectEqual(jobs[0].key, ledger.outstanding);
+    try std.testing.expectEqual(1, owner.queued);
 }

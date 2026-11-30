@@ -169,7 +169,8 @@ pub const Certifier = struct {
         Certification.Pair,
         Source,
     ) anyerror!?Certification.Key,
-    refuse: *const fn (*anyopaque, Subject, Attempt, Source) void,
+    reserve_refusal: *const fn (*anyopaque) anyerror!void,
+    refuse: *const fn (*anyopaque, Subject, Attempt, Source) anyerror!void,
 };
 pub const Certified = struct { pair: Certification.Pair, attempt: ?Attempt };
 
@@ -658,7 +659,7 @@ pub const Driver = opaque {
         try self.arm();
         self.advanceMetered(control, guest_quantum) catch |err| {
             if (!self.overflowed(err)) {
-                self.refuse(err);
+                try self.refuse(err);
                 return err;
             }
             try self.advanceMetered(control, guest_quantum);
@@ -673,9 +674,10 @@ pub const Driver = opaque {
         if (!owner.live) return error.InvalidState;
         owner.segment_origin = null;
         const quantum = owner.meter.pumpQuantum(base_quantum);
+        try self.reserveRefusal();
         const pumped = owner.host().pump(owner.resident, quantum);
         const result = owner.meter.chargePump(pumped) catch |err| {
-            self.refuse(err);
+            try self.refuse(err);
             return err;
         };
         self.clearReceipt();
@@ -812,7 +814,7 @@ pub const Driver = opaque {
         try self.arm();
         const published = self.publishMetered(output, control, quantum) catch |err| retried: {
             if (!self.overflowed(err)) {
-                self.refuse(err);
+                try self.refuse(err);
                 return err;
             }
             break :retried try self.publishMetered(output, control, quantum);
@@ -904,15 +906,22 @@ pub const Driver = opaque {
         if (described.pair) |pair| return pair;
         return Certification.planned(host, owner.program.storage().prepared);
     }
+    fn reserveRefusal(self: *Driver) !void {
+        const owner = self.storage();
+        if (owner.armed == null) return;
+        const owned = owner.owned orelse return;
+        try owned.certifier.reserve_refusal(owned.certifier.context);
+    }
     fn arm(self: *Driver) !void {
         const owner = self.storage();
-        if (owner.armed != null) return;
+        if (owner.armed != null) return self.reserveRefusal();
         const owned = owner.owned orelse return;
         const host = owner.host();
         if (!Certification.attached(host)) return;
         const pair = (try self.pairOf()) orelse return;
         if (try Certification.fenced(host, pair)) return;
         const certifier = owned.certifier;
+        try certifier.reserve_refusal(certifier.context);
         const key = (try certifier.select(
             certifier.context,
             owned.subject,
@@ -925,10 +934,10 @@ pub const Driver = opaque {
     fn evidence(self: *Driver, output: std.mem.Allocator) !?Attempt {
         const owner = self.storage();
         const armed = owner.armed orelse return null;
-        owner.armed = null;
         const host = owner.host();
-        const record = (try Certification.evidence(host, owner.resident, output, armed.key)) orelse
-            return null;
+        const evidence_bytes = try Certification.evidence(host, owner.resident, output, armed.key);
+        owner.armed = null;
+        const record = evidence_bytes orelse return null;
         return .{ .key = armed.key, .pair = armed.pair, .record = record };
     }
     fn certified(self: *Driver) !?Certified {
@@ -942,13 +951,13 @@ pub const Driver = opaque {
         const pair = if (attempt) |value| value.pair else executing orelse return null;
         return .{ .pair = pair, .attempt = attempt };
     }
-    fn refuse(self: *Driver, err: anyerror) void {
+    fn refuse(self: *Driver, err: anyerror) !void {
         const owner = self.storage();
         const owned = owner.owned orelse return;
         if (owner.armed == null) return;
-        const attempt = (self.evidence(owner.parent) catch null) orelse return;
+        const attempt = (try self.evidence(owner.parent)) orelse return;
         if (physical(err)) return owner.parent.free(attempt.record);
-        owned.certifier.refuse(owned.certifier.context, owned.subject, attempt, self.source());
+        try owned.certifier.refuse(owned.certifier.context, owned.subject, attempt, self.source());
     }
     pub fn openAttempt(self: *Driver, output: std.mem.Allocator) !?Attempt {
         const attempt = (try self.evidence(output)) orelse return null;

@@ -294,6 +294,16 @@ needs before disposing of a held request. Unknown
 external delivery cannot be automatically retried or declared cancelled. Cleanup failure and incomplete
 shutdown remain distinct from application failure.
 
+Certification retains capture bytes for the first 16 semantic refusals waiting
+for a writable settlement in one namespace. For each rewritten pair it protects
+up to 64 refusal captures during the first 32 publications. Refusals do not
+consume publication ordinals within that 32-publication window. Every settled
+refusal still advances the pair's overall ordinal. When either retention limit
+is reached, the namespace records the attempt key, pair, task, ordinal, outcome
+and obligation classes, original capture byte count and exhausted limit. The
+overflow counter reports evidence omitted from coverage. These entries earn
+no agreement. Rewritten execution can continue publishing.
+
 SQLite uses its system allocator and filesystem capacity; Protean imposes no
 namespace byte quota or fixed SQLite heap. The linked library's actual BLOB
 limit is queried at admission. A storage failure during capture publication

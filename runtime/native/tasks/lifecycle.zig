@@ -80,7 +80,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 io,
                 profile.certification_hold,
             );
-            errdefer certifier.deinit();
+            errdefer certifier.abandon();
             try certifier.registerResident(roots.source());
             self.certifier = certifier;
             try io.randomSecure(&self.owner_epoch);
@@ -326,7 +326,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.runtime_cache = null;
             }
             if (self.certifier) |owner| {
-                owner.deinit();
+                try owner.deinit();
                 self.allocator.destroy(owner);
                 self.certifier = null;
             }

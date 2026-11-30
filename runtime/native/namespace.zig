@@ -234,6 +234,7 @@ pub const Namespace = struct {
     identity: [32]u8,
     attempt_keys: @import("certification.zig").AttemptKeys = .{},
     degraded_durability: bool = false,
+    refusals: @import("certification.zig").Refusals = .{},
 
     pub fn audit(
         a: std.mem.Allocator,
@@ -533,17 +534,25 @@ pub const Namespace = struct {
     }
 
     pub fn stage(self: *Namespace, transition: []const u8) !void {
+        try self.refusals.flush(self);
         try self.store.stage(transition);
+        self.refusals.acceptStage();
     }
 
     pub fn barrier(self: *Namespace) !void {
         if (self.store.fenced) return error.StorageUnavailable;
         if (self.store.transaction or self.store.projecting) return error.Busy;
+        if (self.refusals.entries.items.len > self.refusals.staged) {
+            try self.store.begin();
+            errdefer self.store.rollback();
+            try self.stage("certification.refusal");
+        }
         if (self.store.batch == null) return;
         _ = try self.store.flush();
         errdefer self.store.fence();
         try self.seal();
         try self.store.confirmSealed(self.store.head);
+        self.refusals.clear();
     }
 
     pub fn fence(self: *Namespace) void {
@@ -558,6 +567,7 @@ pub const Namespace = struct {
         self.store.rollback();
         const flushed = if (!self.store.fenced) self.barrier() else {};
         if (self.store.fenced) self.store.discardBatch();
+        self.refusals.deinit(self.allocator);
         self.store.deinit();
         try self.database.close();
         try self.database.destroy();

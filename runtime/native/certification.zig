@@ -41,6 +41,7 @@ pub const Kind = enum(u8) {
     origin = 6,
     suspect = 7,
     policy = 8,
+    refusal_overflow = 9,
 };
 
 pub const Code = extern struct {
@@ -265,7 +266,95 @@ const Account = struct {
     seen_at: u64 = 0,
     selection: ?Selection = null,
 };
-const Pending = struct { subject: Subject, attempt: Attempt, image: state.Digest };
+const Capture = struct {
+    key: Key,
+    pair: Pair,
+    bytes: u64,
+    record: ?[]const u8,
+    selected_estimate: ?u64 = null,
+    retrying: bool = false,
+
+    fn of(attempt: Attempt) Capture {
+        return .{
+            .key = attempt.key,
+            .pair = attempt.pair,
+            .bytes = attempt.record.len,
+            .record = attempt.record,
+        };
+    }
+};
+
+pub const Overflow = extern struct {
+    key: Id,
+    pair: Code,
+    task: state.TaskId,
+    ordinal: u64,
+    bytes: u64,
+    estimate: u64,
+    obligation: Obligation,
+    outcome: Outcome,
+    boundary: enum(u64) { arrival, probation },
+};
+
+const Pending = struct {
+    owner: *Owner,
+    allocator: std.mem.Allocator,
+    subject: Subject,
+    capture: Capture,
+    image: state.Digest,
+    queued: bool = false,
+};
+
+pub const Refusals = struct {
+    entries: std.ArrayList(Pending) = .empty,
+    flushed: usize = 0,
+    staged: usize = 0,
+    epoch: u64 = 0,
+
+    pub fn clear(self: *Refusals) void {
+        for (self.entries.items) |entry| if (entry.capture.record) |bytes|
+            entry.allocator.free(bytes);
+        self.entries.clearRetainingCapacity();
+        self.staged = 0;
+        self.flushed = 0;
+    }
+
+    pub fn acceptStage(self: *Refusals) void {
+        for (self.entries.items[self.staged..self.flushed]) |entry| {
+            if (entry.queued) entry.owner.queued +|= 1;
+        }
+        self.staged = self.flushed;
+    }
+
+    pub fn deinit(self: *Refusals, allocator: std.mem.Allocator) void {
+        self.clear();
+        self.entries.deinit(allocator);
+    }
+
+    pub fn flush(self: *Refusals, namespace: *Namespace) !void {
+        if (self.entries.items.len == 0) return;
+        try namespace.store.writing();
+        if (self.epoch != namespace.store.transition_epoch) {
+            self.flushed = self.staged;
+            self.epoch = namespace.store.transition_epoch;
+        }
+        errdefer namespace.store.rollback();
+        for (self.entries.items[self.flushed..]) |*entry| {
+            const capture = entry.capture;
+            entry.capture.retrying = true;
+            entry.queued = try entry.owner.record(
+                entry.subject,
+                0,
+                capture.pair,
+                capture,
+                entry.image,
+                .refusal,
+                null,
+            );
+            self.flushed += 1;
+        }
+    }
+};
 const Compared = struct { verdict: ?Verdict, cost: u64 };
 const Floor = struct { at: u64 = 0, owed: u64 = 0, overrun: u64 = 0 };
 
@@ -275,14 +364,12 @@ pub const Owner = struct {
     host: *kosmos.Host,
     io: std.Io,
     hold: bool,
-    lost: u64 = 0,
     frozen: ?u64 = null,
     queued: u64 = 0,
     floor: Floor = .{},
     accounts: std.AutoHashMapUnmanaged(state.TaskId, Account) = .empty,
     held: std.AutoHashMapUnmanaged(state.TaskId, void) = .empty,
     programs: [program_capacity]?Program = @splat(null),
-    pending: [pending_capacity]?Pending = @splat(null),
     probe: if (builtin.is_test) Probe else void = if (builtin.is_test) .{} else {},
 
     pub fn init(
@@ -312,16 +399,28 @@ pub const Owner = struct {
         return self;
     }
 
-    pub fn deinit(self: *Owner) void {
-        if (self.quiescent()) self.flushNow() catch |err| {
-            std.log.err("certification refusal settlement failed: {s}", .{@errorName(err)});
+    pub fn deinit(self: *Owner) !void {
+        if (self.namespace.store.fenced) {
+            self.namespace.refusals.clear();
+        } else for (self.namespace.refusals.entries.items) |entry| if (entry.owner == self) {
+            try self.namespace.barrier();
+            break;
         };
+        self.releaseResources();
+    }
+
+    pub fn abandon(self: *Owner) void {
+        self.deinit() catch |err| {
+            std.log.err("certification settlement failed during cleanup: {s}", .{@errorName(err)});
+            self.namespace.store.fence();
+            self.namespace.refusals.clear();
+            self.releaseResources();
+        };
+    }
+
+    fn releaseResources(self: *Owner) void {
         self.accounts.deinit(self.allocator);
         self.held.deinit(self.allocator);
-        for (&self.pending) |*slot| if (slot.*) |held| {
-            self.allocator.free(held.attempt.record);
-            slot.* = null;
-        };
         for (&self.programs) |*slot| if (slot.*) |held| {
             if (held.owned) self.host.releasePrepared(held.prepared) catch |err| {
                 std.log.err("certification program release failed: {s}", .{@errorName(err)});
@@ -334,7 +433,12 @@ pub const Owner = struct {
     }
 
     pub fn certifier(self: *Owner) evaluator.Certifier {
-        return .{ .context = self, .select = selectAttempt, .refuse = refuseAttempt };
+        return .{
+            .context = self,
+            .select = selectAttempt,
+            .reserve_refusal = reserveRefusal,
+            .refuse = refuseAttempt,
+        };
     }
 
     fn importFences(self: *Owner) !void {
@@ -691,6 +795,16 @@ pub const Owner = struct {
         return chosen.estimate;
     }
 
+    fn claimCapture(self: *Owner, subject: Subject, attempt: Capture) !?u64 {
+        if (attempt.retrying) if (attempt.selected_estimate) |estimate| {
+            const held = try self.account(subject.task);
+            if (std.meta.eql(held.ledger.outstanding, Id.of(attempt.key))) return estimate;
+            if (held.selection == null and held.ledger.outstanding.empty())
+                held.selection = .{ .key = attempt.key, .subject = subject, .estimate = estimate };
+        };
+        return self.claim(subject, attempt.key);
+    }
+
     fn release(self: *Owner, task: state.TaskId, key: Key) void {
         const held = self.accounts.getPtr(task) orelse return;
         const chosen = held.selection orelse return;
@@ -778,7 +892,7 @@ pub const Owner = struct {
         const store = &self.namespace.store;
         try store.begin();
         defer store.rollback();
-        try self.flush();
+        try self.namespace.refusals.flush(self.namespace);
         var value = try self.pairState(verdict.mismatch.pair);
         try self.suspect(&value, verdict);
         try self.namespace.commit("certification.fence");
@@ -792,22 +906,32 @@ pub const Owner = struct {
         source: Source,
         held: ?Held,
     ) !void {
-        try self.flush();
+        try self.namespace.refusals.flush(self.namespace);
         const certified = used orelse return;
         if (certified.attempt != null) _ = try self.register(certified.pair.artifact, source);
-        try self.record(subject, revision, certified, source.image.digest, .publication, held);
+        if (try self.record(
+            subject,
+            revision,
+            certified.pair,
+            if (certified.attempt) |attempt| Capture.of(attempt) else null,
+            source.image.digest,
+            .publication,
+            held,
+        )) self.queued +|= 1;
     }
 
     fn record(
         self: *Owner,
         subject: Subject,
         revision: u64,
-        certified: Certified,
+        pair: Pair,
+        capture: ?Capture,
         image: state.Digest,
         outcome: Outcome,
         held: ?Held,
-    ) !void {
-        var value = try self.pairState(certified.pair);
+    ) !bool {
+        var value = try self.pairState(pair);
+        var queued = false;
         const probationary = value.publications < probation;
         value.ordinal += 1;
         switch (outcome) {
@@ -818,17 +942,26 @@ pub const Owner = struct {
             value.holds += 1;
             value.hold_nanoseconds +|= compared.cost;
             value.agreements += 1;
-            if (certified.attempt) |attempt| self.release(subject.task, attempt.key);
-        } else if (certified.attempt) |attempt| {
-            try self.oblige(&value, subject, revision, attempt, image, outcome, probationary);
+            if (capture) |attempt| self.release(subject.task, attempt.key);
+        } else if (capture) |attempt| {
+            queued = try self.oblige(
+                &value,
+                subject,
+                revision,
+                attempt,
+                image,
+                outcome,
+                probationary,
+            );
         } else if (probationary) {
             value.overflow += 1;
         } else value.unchecked += 1;
         try self.put(.pair, std.mem.asBytes(&value.pair), value);
         if (self.accounts.getPtr(subject.task)) |account_value|
             if (account_value.ledger.eligible != 0) try self.putLedger(account_value.ledger);
-        if (outcome == .refusal) return;
-        try self.expose(subject, revision, certified.pair, held != null, value.fenced != 0);
+        if (outcome == .publication)
+            try self.expose(subject, revision, pair, held != null, value.fenced != 0);
+        return queued;
     }
 
     fn oblige(
@@ -836,11 +969,11 @@ pub const Owner = struct {
         value: *PairState,
         subject: Subject,
         revision: u64,
-        attempt: Attempt,
+        attempt: Capture,
         image: state.Digest,
         outcome: Outcome,
         probationary: bool,
-    ) !void {
+    ) !bool {
         const job: Job = .{
             .key = .of(attempt.key),
             .pair = .of(attempt.pair),
@@ -853,24 +986,41 @@ pub const Owner = struct {
             .obligation = if (probationary) .probation else .adaptive,
             .outcome = outcome,
             .estimate = value.estimate,
-            .bytes = attempt.record.len,
+            .bytes = attempt.bytes,
         };
+        if (attempt.record == null or (probationary and outcome == .refusal and
+            value.probation_refusals >= refusal_envelope))
+        {
+            const overflow: Overflow = .{
+                .key = job.key,
+                .pair = job.pair,
+                .task = job.task,
+                .ordinal = job.ordinal,
+                .bytes = job.bytes,
+                .estimate = job.estimate,
+                .obligation = job.obligation,
+                .outcome = job.outcome,
+                .boundary = if (attempt.record == null) .arrival else .probation,
+            };
+            try self.put(.refusal_overflow, std.mem.asBytes(&job.key), overflow);
+            value.overflow += 1;
+            self.release(subject.task, attempt.key);
+            return false;
+        }
         if (probationary) {
-            if (outcome == .refusal and value.probation_refusals >= refusal_envelope) {
-                value.overflow += 1;
-                return;
-            }
             if (outcome == .refusal) value.probation_refusals += 1;
             value.mandatory += 1;
-            return self.queue(job, attempt.record);
+            try self.queue(job, attempt.record.?);
+            return true;
         }
         var selected = job;
-        selected.estimate = (try self.claim(subject, attempt.key)) orelse {
+        selected.estimate = (try self.claimCapture(subject, attempt)) orelse {
             value.unchecked += 1;
-            return;
+            return false;
         };
         value.selected += 1;
-        return self.queue(selected, attempt.record);
+        try self.queue(selected, attempt.record.?);
+        return true;
     }
 
     fn queue(self: *Owner, job: Job, captured: []const u8) !void {
@@ -878,7 +1028,6 @@ pub const Owner = struct {
         const id = std.mem.asBytes(&job.key);
         try self.put(.job, id, job);
         try self.namespace.store.putCertification(@backingInt(Kind.evidence), id, captured);
-        self.queued +|= 1;
     }
 
     fn exposureId(subject: Subject, pair: Pair) [16 + 32 + @sizeOf(Code)]u8 {
@@ -981,55 +1130,38 @@ pub const Owner = struct {
         try self.suspect(&value, null);
     }
 
-    fn refuseAttempt(context: *anyopaque, subject: Subject, attempt: Attempt, source: Source) void {
+    fn reserveRefusal(context: *anyopaque) !void {
         const self: *Owner = @ptrCast(@alignCast(context));
-        self.refusal(subject, attempt, source) catch |err| {
-            self.lost += 1;
-            std.log.warn("certification refusal lost: {s}", .{@errorName(err)});
-        };
+        try self.namespace.refusals.entries.ensureUnusedCapacity(self.namespace.allocator, 1);
     }
 
-    fn refusal(self: *Owner, subject: Subject, attempt: Attempt, source: Source) !void {
-        var owned = true;
-        defer if (owned) self.allocator.free(attempt.record);
-        _ = try self.register(attempt.pair.artifact, source);
-        if (!self.quiescent()) {
-            const slot = self.vacancy() orelse return error.Capacity;
-            slot.* = .{ .subject = subject, .attempt = attempt, .image = source.image.digest };
-            owned = false;
-            return;
+    fn refuseAttempt(
+        context: *anyopaque,
+        subject: Subject,
+        attempt: Attempt,
+        source: Source,
+    ) !void {
+        const self: *Owner = @ptrCast(@alignCast(context));
+        const arrivals = &self.namespace.refusals.entries;
+        var capture = Capture.of(attempt);
+        if (self.accounts.get(subject.task)) |held| {
+            if (held.selection) |chosen| if (std.meta.eql(chosen.key, attempt.key)) {
+                capture.selected_estimate = chosen.estimate;
+            };
         }
-        const store = &self.namespace.store;
-        try store.begin();
-        defer store.rollback();
-        const certified: Certified = .{ .pair = attempt.pair, .attempt = attempt };
-        try self.record(subject, 0, certified, source.image.digest, .refusal, null);
-        try self.namespace.commit("certification.refusal");
-    }
-
-    fn vacancy(self: *Owner) ?*?Pending {
-        for (&self.pending) |*slot| if (slot.* == null) return slot;
-        return null;
-    }
-
-    fn flushNow(self: *Owner) !void {
-        for (self.pending) |slot| {
-            if (slot != null) break;
-        } else return;
-        const store = &self.namespace.store;
-        try store.begin();
-        defer store.rollback();
-        try self.flush();
-        try self.namespace.commit("certification.refusal");
-    }
-
-    pub fn flush(self: *Owner) !void {
-        for (&self.pending) |*slot| if (slot.*) |held| {
-            const certified: Certified = .{ .pair = held.attempt.pair, .attempt = held.attempt };
-            try self.record(held.subject, 0, certified, held.image, .refusal, null);
-            self.allocator.free(held.attempt.record);
-            slot.* = null;
-        };
+        if (arrivals.items.len >= pending_capacity) {
+            self.allocator.free(attempt.record);
+            capture.record = null;
+        }
+        arrivals.appendAssumeCapacity(.{
+            .owner = self,
+            .allocator = self.allocator,
+            .subject = subject,
+            .capture = capture,
+            .image = source.image.digest,
+        });
+        if (capture.record != null) _ = try self.register(attempt.pair.artifact, source);
+        if (self.quiescent()) try self.namespace.barrier();
     }
 
     pub fn work(self: *Owner) !bool {
@@ -1216,7 +1348,7 @@ pub const Owner = struct {
     }
 
     pub fn statistics(self: *Owner, a: std.mem.Allocator) !Statistics {
-        var result: Statistics = .{ .lost = self.lost };
+        var result: Statistics = .{};
         const all = try self.pairs(a);
         defer a.free(all);
         for (all) |value| {
