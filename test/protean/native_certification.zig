@@ -613,6 +613,46 @@ test "native_certification. adaptive selections stay within a tenth of task wall
     try expectInterruptedCharge(&namespace, &service, subject, pair, &instant);
 }
 
+test "native_certification. eligible wall credit omits the outage and counts the live wait" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    const path = try fixture.path("state");
+    const estimate: u64 = 10_000_000_000;
+    const subject: certification.Subject = .{ .task = @splat(77) };
+    const last_live: u64 = 1_000_000_000;
+    const earned: u64 = 10_000;
+    {
+        var namespace = try native.Namespace.open(parent, std.testing.io, path);
+        defer expectCleanup(namespace.close());
+        var service = try fixture.open(&namespace, false);
+        defer expectCleanup(service.close(fixture.arena.allocator()));
+        const owner = service.certifier.?;
+        _ = try complete(&service, parent, "pair", text("pair"));
+        const pair = try rewrittenPair(parent, owner);
+        _ = try owner.adaptive(subject, estimate, last_live - earned * 10);
+        _ = try owner.adaptive(subject, estimate, last_live);
+        try namespace.store.begin();
+        defer namespace.store.rollback();
+        const used: certification.Certified = .{ .pair = pair, .attempt = null };
+        try owner.settle(subject, 1, used, service.roots.source(), null);
+        try namespace.commit("test.eligible");
+        try std.testing.expectEqual(earned, (try owner.ledger(subject.task)).earned);
+    }
+    var namespace = try native.Namespace.open(parent, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    const resumed = last_live + std.time.ns_per_day;
+    try std.testing.expectEqual(earned, (try owner.ledger(subject.task)).earned);
+    _ = try owner.adaptive(subject, estimate, resumed);
+    try std.testing.expectEqual(earned, (try owner.ledger(subject.task)).earned);
+    _ = try owner.adaptive(subject, estimate, resumed + 3 * std.time.ns_per_s);
+    try std.testing.expectEqual(earned + 300_000_000, (try owner.ledger(subject.task)).earned);
+}
+
 fn expectInterruptedCharge(
     namespace: *native.Namespace,
     service: anytype,
