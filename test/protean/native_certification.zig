@@ -807,6 +807,13 @@ test "native_certification. a held request with a mismatched comparison is never
     try std.testing.expectEqual(@as(u64, 1), value.fenced);
     try std.testing.expectEqual(@as(u64, 0), value.holds);
     try std.testing.expect(try owner.suspected(.{ .task = task }));
+    try std.testing.expect(!namespace.store.fenced);
+    owner.probe.verdict = null;
+    const fresh = try complete(&service, parent, "after-held-rejection", @as(u32, 1));
+    try std.testing.expect(!std.meta.eql(fresh, task));
+    var successor = try service.task(parent, fresh);
+    defer successor.deinit();
+    try std.testing.expectEqual(.completed, successor.value.outcome_kind);
 }
 
 test "native_certification. a suspect start holds its request without replay and base releases" {
