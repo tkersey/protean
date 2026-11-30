@@ -154,8 +154,8 @@ function inventory(work, prefix) {
   add('realization-placement', [process.execPath, 'test/protean/native_placement.mjs', join(prefix, 'bin/protean'),
     'direct'], ['product']);
   for (const realization of ['direct', 'lockstep'])
-    add('realization-' + realization, buildIn(join(prefix, 'realization-' + realization), 'check-native-owner-tasks',
-      'check-native-owner-adaptive', 'check-native-recovery-crash', '-Dtest-realization=' + realization), ['setup']);
+    add('realization-' + realization, buildIn(join(prefix, 'realization-' + realization), 'check-native-owner-realization',
+      'check-native-recovery-crash', '-Dtest-realization=' + realization), ['setup']);
   add('downstream-identity', [process.execPath, 'test/protean/installations.mjs', inputs, join(prefix, 'bin/protean')], ['product']);
   add('downstream', [process.execPath, 'test/protean/installations.mjs', inputs], ['setup']);
   const full = hostLanes.length ? hostLanes : [{name: 'full', groups: ['tigerstyle', 'tigerstyle-integration',

@@ -1,6 +1,7 @@
 const std = @import("std");
 const QualificationGroups = struct {
     owner: []const []const []const u8,
+    realization_owner: []const usize,
     laws: []const []const []const u8,
     adaptive: []const []const []const u8,
     workspace: []const []const []const u8,
@@ -1433,6 +1434,7 @@ const BuildGraph = struct {
             if (comptime std.mem.eql(u8, group[0], "tasks")) {
                 s.nativeEmbeddingDiagnostic(suite);
                 s.nativeLaws(suite);
+                s.nativeOwnerRealization(suite);
             }
             s.b.step(
                 "build-native-owner-" ++ group[0] ++ "-check",
@@ -1460,6 +1462,23 @@ const BuildGraph = struct {
         if (linuxX86(s.b.graph.host)) tests.use_llvm = false;
         s.native_graph.runGrouped(laws, tests, s.groups.laws);
         s.realizationControls(laws);
+    }
+
+    fn nativeOwnerRealization(s: *BuildGraph, suite: *std.Build.Module) void {
+        const realized = s.b.step(
+            "check-native-owner-realization",
+            "Qualify the owner laws and certification that run on the test realization",
+        );
+        var filters: std.ArrayList([]const u8) = .empty;
+        var groups: std.ArrayList([]const []const u8) = .empty;
+        for (s.groups.realization_owner) |index| {
+            const group = s.groups.owner[index];
+            filters.appendSlice(s.b.allocator, group) catch @panic("out of memory");
+            groups.append(s.b.allocator, group) catch @panic("out of memory");
+        }
+        const tests = s.native_graph.compileTests(suite, filters.items);
+        if (linuxX86(s.b.graph.host)) tests.use_llvm = false;
+        s.native_graph.runGrouped(realized, tests, groups.items);
     }
 
     fn realizationControls(s: *BuildGraph, laws: *std.Build.Step) void {
