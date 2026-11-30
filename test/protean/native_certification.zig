@@ -7,6 +7,7 @@ const fair = @import("native_tasks.zig");
 const ownerManifest = @import("native_test_support.zig").ownerManifest;
 const expectCleanup = @import("workspace_test_support.zig").expectCleanup;
 const certification = native.certification;
+const evaluator = @import("protean_launch");
 const Certification = native.kosmos.Diagnostics.Certification;
 
 const Types = struct {
@@ -37,6 +38,30 @@ const Identity = struct {
     }
 };
 
+const Launches = struct {
+    held: [8]evaluator.Launched = undefined,
+    count: usize = 0,
+
+    fn core(
+        self: *Launches,
+        a: std.mem.Allocator,
+        image: @FieldType(native.discovery.Application, "image"),
+    ) !*evaluator.Roots {
+        std.debug.assert(self.count < self.held.len);
+        const launched = try evaluator.launch(a, image, .core);
+        self.held[self.count] = launched;
+        self.count += 1;
+        return launched.roots;
+    }
+
+    fn close(self: *Launches) void {
+        while (self.count > 0) {
+            self.count -= 1;
+            expectCleanup(self.held[self.count].close());
+        }
+    }
+};
+
 fn Fixture(comptime T: type, comptime Application: type) type {
     return struct {
         const Self = @This();
@@ -52,6 +77,7 @@ fn Fixture(comptime T: type, comptime Application: type) type {
         grant_count: usize,
         temporary: std.testing.TmpDir,
         root: []const u8,
+        launches: Launches,
 
         fn init(
             self: *Self,
@@ -70,6 +96,7 @@ fn Fixture(comptime T: type, comptime Application: type) type {
                 .grant_count = declarations.len,
                 .temporary = std.testing.tmpDir(.{}),
                 .root = undefined,
+                .launches = .{},
             };
             const a = self.arena.allocator();
             var compiled = try protean.compile(a, protean.system(.{
@@ -110,6 +137,7 @@ fn Fixture(comptime T: type, comptime Application: type) type {
         }
 
         fn deinit(self: *Self) void {
+            self.launches.close();
             self.application.deinit();
             self.handlers.deinit();
             self.temporary.cleanup();
@@ -135,6 +163,8 @@ fn Fixture(comptime T: type, comptime Application: type) type {
         }
 
         fn open(self: *Self, namespace: *native.Namespace, hold: bool) !Service {
+            var selected = self.profile(hold);
+            selected.roots = try self.launches.core(self.parent, self.application.image);
             return Service.init(
                 self.parent,
                 std.testing.io,
@@ -146,7 +176,7 @@ fn Fixture(comptime T: type, comptime Application: type) type {
                 },
                 &self.application,
                 self.handlers,
-                self.profile(hold),
+                selected,
             );
         }
     };
@@ -703,9 +733,11 @@ const Owned = struct {
     handlers: native.Registry,
     temporary: std.testing.TmpDir,
     path: []u8,
+    launches: Launches,
 
     fn init(self: *Owned, parent: std.mem.Allocator) !void {
         self.parent = parent;
+        self.launches = .{};
         self.builder = horos.source.Builder.init(parent);
         errdefer self.builder.deinit();
         self.built = try workspace_support.compile(
@@ -732,6 +764,7 @@ const Owned = struct {
     }
 
     fn deinit(self: *Owned) void {
+        self.launches.close();
         self.parent.free(self.path);
         self.temporary.cleanup();
         self.handlers.deinit();
@@ -762,6 +795,7 @@ const Owned = struct {
                 .bytes = "certification-profile",
                 .authority = .{ .grants = &.{}, .principal = "test", .tenant = "test" },
                 .certification_hold = false,
+                .roots = try self.launches.core(self.parent, self.application.image),
             },
         );
     }
