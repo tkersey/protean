@@ -204,6 +204,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try acceptImportedCustody(self, a, value, original_runtime, placement);
             try retireImportedCustody(self, a, value.id, reader.manifest.value.records.items);
             try publishImportedCustody(self, a, &value, placement, accepted_custody);
+            try @import("../certification_archive.zig").admit(
+                self.certifier orelse return error.InvalidState,
+                value.id,
+                reader.manifest.value.certification,
+            );
             return publishCheckpointImport(
                 self,
                 a,

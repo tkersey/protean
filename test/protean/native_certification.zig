@@ -10,7 +10,7 @@ const certification = native.certification;
 const evaluator = @import("protean_launch");
 const Certification = native.kosmos.Diagnostics.Certification;
 
-const Types = struct {
+pub const Types = struct {
     pub const application_id = "certification-test";
     pub const input_schema_id = "certification.input.v1";
     pub const output_schema_id = "certification.output.v1";
@@ -62,10 +62,10 @@ const Launches = struct {
     }
 };
 
-fn Fixture(comptime T: type, comptime Application: type) type {
+pub fn Fixture(comptime T: type, comptime Application: type) type {
     return struct {
         const Self = @This();
-        const Service = native.tasks.Service(T);
+        pub const Service = native.tasks.Service(T);
 
         parent: std.mem.Allocator,
         arena: std.heap.ArenaAllocator,
@@ -79,7 +79,7 @@ fn Fixture(comptime T: type, comptime Application: type) type {
         root: []const u8,
         launches: Launches,
 
-        fn init(
+        pub fn init(
             self: *Self,
             parent: std.mem.Allocator,
             declarations: []const native.registry.Declaration,
@@ -136,7 +136,7 @@ fn Fixture(comptime T: type, comptime Application: type) type {
                 };
         }
 
-        fn deinit(self: *Self) void {
+        pub fn deinit(self: *Self) void {
             self.launches.close();
             self.application.deinit();
             self.handlers.deinit();
@@ -144,7 +144,7 @@ fn Fixture(comptime T: type, comptime Application: type) type {
             self.arena.deinit();
         }
 
-        fn profile(self: *Self, hold: bool) native.tasks.Profile {
+        pub fn profile(self: *Self, hold: bool) native.tasks.Profile {
             return .{
                 .id = "offline",
                 .runtime_identity = @splat(42),
@@ -158,11 +158,11 @@ fn Fixture(comptime T: type, comptime Application: type) type {
             };
         }
 
-        fn path(self: *Self, name: []const u8) ![]const u8 {
+        pub fn path(self: *Self, name: []const u8) ![]const u8 {
             return std.fmt.allocPrint(self.arena.allocator(), "{s}/{s}", .{ self.root, name });
         }
 
-        fn open(self: *Self, namespace: *native.Namespace, hold: bool) !Service {
+        pub fn open(self: *Self, namespace: *native.Namespace, hold: bool) !Service {
             var selected = self.profile(hold);
             selected.roots = try self.launches.core(self.parent, self.application.image);
             return Service.init(
@@ -182,16 +182,16 @@ fn Fixture(comptime T: type, comptime Application: type) type {
     };
 }
 
-const IdentityFixture = Fixture(Types, Identity);
-const FairFixture = Fixture(fair.FairTypes, fair.FairApplication);
+pub const IdentityFixture = Fixture(Types, Identity);
+pub const FairFixture = Fixture(fair.FairTypes, fair.FairApplication);
 
-fn submit(service: anytype, parent: std.mem.Allocator, id: []const u8, input: anytype) ![16]u8 {
+pub fn submit(service: anytype, parent: std.mem.Allocator, id: []const u8, input: anytype) ![16]u8 {
     var scratch = std.heap.ArenaAllocator.init(parent);
     defer scratch.deinit();
     return (try service.submit(scratch.allocator(), id, input)).receipt.task;
 }
 
-fn finish(service: anytype, parent: std.mem.Allocator, task: [16]u8) !void {
+pub fn finish(service: anytype, parent: std.mem.Allocator, task: [16]u8) !void {
     for (0..64) |_| {
         var frame = std.heap.ArenaAllocator.init(parent);
         defer frame.deinit();
@@ -226,32 +226,37 @@ fn perform(
     try service.completeWork(frame, work, worker.result.?);
 }
 
-fn complete(service: anytype, parent: std.mem.Allocator, id: []const u8, input: anytype) ![16]u8 {
+pub fn complete(
+    service: anytype,
+    parent: std.mem.Allocator,
+    id: []const u8,
+    input: anytype,
+) ![16]u8 {
     const task = try submit(service, parent, id, input);
     try finish(service, parent, task);
     return task;
 }
 
-fn drain(service: anytype) !u64 {
+pub fn drain(service: anytype) !u64 {
     var count: u64 = 0;
     while (try service.certify()) count += 1;
     return count;
 }
 
-fn rewrittenPair(a: std.mem.Allocator, owner: *certification.Owner) !certification.Pair {
+pub fn rewrittenPair(a: std.mem.Allocator, owner: *certification.Owner) !certification.Pair {
     const states = try owner.pairs(a);
     defer a.free(states);
     if (states.len != 1) return error.MissingRewrittenPair;
     return states[0].pair.toPair();
 }
 
-fn text(bytes: []const u8) Types.Input {
+pub fn text(bytes: []const u8) Types.Input {
     return .{ .bytes = bytes };
 }
 
-const marker = "tamper-marker";
+pub const marker = "tamper-marker";
 
-fn flipMarker(record: []u8) void {
+pub fn flipMarker(record: []u8) void {
     const at = std.mem.lastIndexOf(u8, record, marker) orelse return;
     record[at] ^= 1;
 }
@@ -627,7 +632,7 @@ fn present(ctx: native.Context, value: u32) !native.json.Value {
     return native.json.number(ctx.allocator, value);
 }
 
-fn fairDeclarations() [3]native.registry.Declaration {
+pub fn fairDeclarations() [3]native.registry.Declaration {
     return .{
         native.leaf(u32, u32, .{ .identity = "fair.leaf.v1", .resource_role = "local" }, increment),
         native.question(u32, u32, .{
@@ -639,7 +644,7 @@ fn fairDeclarations() [3]native.registry.Declaration {
     };
 }
 
-fn blockedTask(service: anytype, parent: std.mem.Allocator, task: [16]u8) !void {
+pub fn blockedTask(service: anytype, parent: std.mem.Allocator, task: [16]u8) !void {
     for (0..16) |_| {
         var frame = std.heap.ArenaAllocator.init(parent);
         defer frame.deinit();

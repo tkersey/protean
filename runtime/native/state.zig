@@ -934,6 +934,25 @@ pub const ArchiveRecord = struct { kind: RecordKind, id: Digest, body: Reference
 pub const ArchiveEvent = struct { seq: u64, revision: u64, body: Reference };
 pub const ArchiveOperation = struct { key: Name, request: Digest, body: Reference };
 pub const ArchiveSchema = struct { name: Name, definition: Reference };
+pub const ArchivePair = struct { artifact: Digest, compiler: Digest, code: Digest };
+pub const ArchiveWitness = struct { issuer: u64, sequence: u64, step: u64, field: u64 };
+pub const ArchiveFence = struct { pair: ArchivePair, witness: ArchiveWitness };
+pub const ArchiveExposure = struct {
+    work: ?Digest,
+    pair: ArchivePair,
+    first: u64,
+    last: u64,
+    uses: u64,
+    unchecked: u64,
+    inherited: u64,
+    suspect: bool,
+    witness: ArchiveWitness,
+};
+pub const ArchiveCertification = struct {
+    hold: bool,
+    fences: contracts.Vector(ArchiveFence, null),
+    exposures: contracts.Vector(ArchiveExposure, null),
+};
 pub const Archive = struct {
     version: u32,
     classification: enum { private },
@@ -945,6 +964,7 @@ pub const Archive = struct {
     events: contracts.Vector(ArchiveEvent, null),
     operations: contracts.Vector(ArchiveOperation, null),
     objects: contracts.Vector(Reference, null),
+    certification: ArchiveCertification,
 };
 
 test "task metadata retains resource and input identities past former capacities" {

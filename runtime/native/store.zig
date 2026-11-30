@@ -1719,7 +1719,7 @@ pub const Store = struct {
         try self.collectArchiveEvents(a, task_id, &events);
         try self.collectArchiveOperations(a, task_id, &operations);
         return .{
-            .version = 2,
+            .version = 3,
             .classification = .private,
             .profile = .offline_copy,
             .task = .{ .digest = digest(task_bytes), .bytes = task_bytes.len },
@@ -1729,6 +1729,11 @@ pub const Store = struct {
             .events = .{ .items = try events.toOwnedSlice(a) },
             .operations = .{ .items = try operations.toOwnedSlice(a) },
             .objects = .{ .items = &.{} },
+            .certification = .{
+                .hold = false,
+                .fences = .{ .items = &.{} },
+                .exposures = .{ .items = &.{} },
+            },
         };
     }
 

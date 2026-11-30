@@ -871,7 +871,7 @@ pub const Owner = struct {
         return id;
     }
 
-    fn exposure(self: *Owner, subject: Subject, pair: Pair) !?Exposure {
+    pub fn exposure(self: *Owner, subject: Subject, pair: Pair) !?Exposure {
         const id = exposureId(subject, pair);
         const store = &self.namespace.store;
         const kind = @backingInt(Kind.exposure);
@@ -904,7 +904,7 @@ pub const Owner = struct {
         try self.putExposure(subject, pair, value);
     }
 
-    fn putExposure(self: *Owner, subject: Subject, pair: Pair, value: Exposure) !void {
+    pub fn putExposure(self: *Owner, subject: Subject, pair: Pair, value: Exposure) !void {
         const id = exposureId(subject, pair);
         try self.put(.exposure, &id, value);
         if (value.suspect != 0) try self.put(.suspect, &id, value);

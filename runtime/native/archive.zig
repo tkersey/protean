@@ -296,7 +296,7 @@ pub const Reader = struct {
 };
 
 fn validateArchiveObjects(value: state.Archive, count: u32, body_len: u64) !void {
-    if (value.version != 2 or count != value.objects.items.len) return error.NonPortable;
+    if (value.version != 3 or count != value.objects.items.len) return error.NonPortable;
     var total: u64 = 0;
     for (value.objects.items, 0..) |ref, i| {
         if ((i != 0 and std.mem.order(
@@ -1433,6 +1433,7 @@ pub fn prepare(
     });
     const definitions = try schemaSet(a, store.allocator);
     manifest.schemas.items = definitions.schemas;
+    manifest.certification = try @import("certification_archive.zig").collect(a, store, task);
     var inspected = try inspect(a, store, manifest, build);
     defer inspected.task.deinit();
     manifest.objects.items = inspected.objects;

@@ -16,9 +16,10 @@ export function readArchive(bytes) {
   const schemaBytes = bytes.subarray(32, 32 + schemaLength);
   const schema = decodeSchema(schemaBytes);
   const manifest = decodeValue(schema, bytes.subarray(32 + schemaLength, 32 + schemaLength + manifestLength));
-  assert.equal(manifest.length, 10);
-  assert.deepEqual(manifest.slice(0, 3), [2, 0, 0]);
-  const [,,, taskReference, buildReference, definitions,,,, references] = manifest;
+  assert.equal(manifest.length, 11);
+  assert.deepEqual(manifest.slice(0, 3), [3, 0, 0]);
+  const [,,, taskReference, buildReference, definitions,,,, references, certification] = manifest;
+  assert.equal(certification.length, 3);
   assert.equal(references.length, bytes.readUInt32LE(16));
   let offset = 32 + schemaLength + manifestLength;
   assert.equal(BigInt(bytes.length - offset), bytes.readBigUInt64LE(24));
