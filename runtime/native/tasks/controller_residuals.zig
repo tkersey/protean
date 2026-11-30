@@ -582,6 +582,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     runtime,
                     capsule,
                     .{ .context = &owner, .claim = Owner.claim },
+                    null,
                 );
             } else blk: {
                 const checkpoint = try store(self).object(a, value.checkpoint, null);

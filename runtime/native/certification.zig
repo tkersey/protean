@@ -380,6 +380,25 @@ pub const Owner = struct {
         return null;
     }
 
+    pub fn retain(self: *Owner, attempt: Attempt) !state.OpenAttempt {
+        return .{
+            .issuer = attempt.key.issuer,
+            .sequence = attempt.key.sequence,
+            .artifact = attempt.pair.artifact,
+            .compiler = attempt.pair.compiler,
+            .code = attempt.pair.code,
+            .record = try self.namespace.store.putObject(attempt.record),
+        };
+    }
+
+    pub fn reopen(self: *Owner, a: std.mem.Allocator, saved: state.OpenAttempt) !Attempt {
+        return .{
+            .key = .{ .issuer = saved.issuer, .sequence = saved.sequence },
+            .pair = .{ .artifact = saved.artifact, .compiler = saved.compiler, .code = saved.code },
+            .record = try self.namespace.store.object(a, saved.record, null),
+        };
+    }
+
     fn selectAttempt(
         context: *anyopaque,
         subject: Subject,

@@ -438,6 +438,20 @@ pub const Driver = opaque {
         runtime: ?kosmos.RuntimeArtifact,
         bytes: []const u8,
         verifier: kosmos.Capsule.Verifier,
+        attempt: ?Attempt,
+    ) !*Driver {
+        const driver = try restoreCapsule(a, host, image, runtime, bytes, verifier);
+        errdefer discardUnadopted(driver);
+        if (attempt) |held| try driver.adopt(held);
+        return driver;
+    }
+    fn restoreCapsule(
+        a: std.mem.Allocator,
+        host: *kosmos.PackageHost,
+        image: Content,
+        runtime: ?kosmos.RuntimeArtifact,
+        bytes: []const u8,
+        verifier: kosmos.Capsule.Verifier,
     ) !*Driver {
         const provenance = try capsuleProvenance(a, bytes);
         const program = try Program.openSelected(a, host, image, runtime, .core);
@@ -895,7 +909,10 @@ pub const Driver = opaque {
         owned.certifier.refuse(owned.certifier.context, owned.subject, attempt, self.source());
     }
     pub fn openAttempt(self: *Driver, output: std.mem.Allocator) !?Attempt {
-        return self.evidence(output);
+        const attempt = (try self.evidence(output)) orelse return null;
+        errdefer output.free(attempt.record);
+        try self.adopt(attempt);
+        return attempt;
     }
     pub fn adopt(self: *Driver, attempt: Attempt) !void {
         const owner = self.storage();
@@ -1127,9 +1144,16 @@ pub const Roots = opaque {
         errdefer a.destroy(owner);
         const owned = try a.dupe(u8, payload(pending.control));
         errdefer a.free(owned);
-        const driver = try Driver.openCapsule(a, self.host(), image, runtime, bytes, verifier);
+        const driver = try Driver.openCapsule(
+            a,
+            self.host(),
+            image,
+            runtime,
+            bytes,
+            verifier,
+            pending.attempt,
+        );
         errdefer discardUnadopted(driver);
-        if (pending.attempt) |attempt| try driver.adopt(attempt);
         driver.storage().advancing = true;
         const root = self.adopt(a, owner, driver, subject, derived, null);
         owner.core_episode = true;

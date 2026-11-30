@@ -407,14 +407,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .dependencies = .{ .items = dependencies },
                 .control = try store(self).putObject(control),
                 .guest_quantum = suspension.quantum,
-                .attempt = if (suspension.attempt) |attempt| .{
-                    .issuer = attempt.key.issuer,
-                    .sequence = attempt.key.sequence,
-                    .artifact = attempt.pair.artifact,
-                    .compiler = attempt.pair.compiler,
-                    .code = attempt.pair.code,
-                    .record = try store(self).putObject(attempt.record),
-                } else null,
+                .attempt = if (suspension.attempt) |attempt|
+                    try self.certifier.?.retain(attempt)
+                else
+                    null,
             };
             try putRootOperation(self, a, .{
                 .id = rootIdentity(active.task),

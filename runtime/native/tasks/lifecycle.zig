@@ -304,22 +304,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             return root;
         }
-        fn openAttempt(
+        pub fn openAttempt(
             self: *Self,
             a: std.mem.Allocator,
             saved: ?state.OpenAttempt,
         ) !?evaluator.Attempt {
             const open = saved orelse return null;
-            if (self.certifier == null) return null;
-            return .{
-                .key = .{ .issuer = open.issuer, .sequence = open.sequence },
-                .pair = .{
-                    .artifact = open.artifact,
-                    .compiler = open.compiler,
-                    .code = open.code,
-                },
-                .record = try store(self).object(a, open.record, null),
-            };
+            const owner = self.certifier orelse return null;
+            return try owner.reopen(a, open);
         }
         pub fn close(self: *Self, a: std.mem.Allocator) !void {
             if (self.work != null or self.session_attached) return error.Busy;

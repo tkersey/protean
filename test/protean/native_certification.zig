@@ -689,3 +689,204 @@ test "native_certification. a suspect start holds its request without replay and
     try std.testing.expectEqual(@as(u64, 0), value.replay_nanoseconds);
     try std.testing.expectEqual(@as(u64, 1), value.publications);
 }
+
+const workspace_sources = @import("workspace_sources.zig");
+const workspace_support = @import("workspace_test_support.zig");
+const OwnerTypes = workspace_support.OwnerTypes;
+const OwnerService = native.tasks.Service(OwnerTypes);
+
+const Owned = struct {
+    parent: std.mem.Allocator,
+    builder: horos.source.Builder,
+    built: native.program_construction.Built,
+    application: native.discovery.Application,
+    handlers: native.Registry,
+    temporary: std.testing.TmpDir,
+    path: []u8,
+
+    fn init(self: *Owned, parent: std.mem.Allocator) !void {
+        self.parent = parent;
+        self.builder = horos.source.Builder.init(parent);
+        errdefer self.builder.deinit();
+        self.built = try workspace_support.compile(
+            parent,
+            &self.builder,
+            try workspace_sources.gcd(&self.builder),
+        );
+        errdefer self.built.deinit();
+        const admitted = try horos.data.program_image.Admitted.decode(parent, self.built.image);
+        defer admitted.deinit();
+        self.application = .{
+            .arena = .init(parent),
+            .metadata = .null,
+            .manifest = .null,
+            .manifest_id = "certification-workspace",
+            .image = .of(self.built.image),
+            .image_identity = admitted.identity(),
+        };
+        self.handlers = try native.Registry.init(parent, &.{});
+        self.temporary = std.testing.tmpDir(.{});
+        var buffer: [4096]u8 = undefined;
+        const length = try self.temporary.dir.realPath(std.testing.io, &buffer);
+        self.path = try std.fmt.allocPrint(parent, "{s}/state", .{buffer[0..length]});
+    }
+
+    fn deinit(self: *Owned) void {
+        self.parent.free(self.path);
+        self.temporary.cleanup();
+        self.handlers.deinit();
+        self.application.deinit();
+        self.built.deinit();
+        self.builder.deinit();
+    }
+
+    fn assets(self: *Owned) native.discovery.Assets {
+        return .{
+            .image = self.built.image,
+            .application = "certification-workspace",
+            .manifest = "{}",
+        };
+    }
+
+    fn service(self: *Owned, namespace: *native.Namespace) !OwnerService {
+        return OwnerService.init(
+            self.parent,
+            std.testing.io,
+            namespace,
+            self.assets(),
+            &self.application,
+            self.handlers,
+            .{
+                .id = "offline",
+                .runtime_identity = @splat(42),
+                .bytes = "certification-profile",
+                .authority = .{ .grants = &.{}, .principal = "test", .tenant = "test" },
+                .certification_hold = false,
+            },
+        );
+    }
+};
+
+const Parked = struct { task: [16]u8, work: [32]u8, attempt: native.testing.state.OpenAttempt };
+
+fn parkWorkspaceTurn(service: *OwnerService, owned: *Owned) !Parked {
+    var arena = std.heap.ArenaAllocator.init(owned.parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const submitted = try service.submit(scratch, "parent", .{ 25, 5 });
+    const task = submitted.receipt.task;
+    const document = try native.source_records.encode(
+        scratch,
+        try workspace_sources.listLength(&owned.builder),
+    );
+    var diagnostic: native.program_construction.Diagnostic = .{};
+    const program = try service.workspaceBuild(scratch, "build", task, document, &diagnostic);
+    const input = try scratch.alloc(u8, 32 * 9 + 1);
+    var writer: horos.data.wire.Writer = .{ .output = input };
+    for (0..32) |index| {
+        try writer.natural(1);
+        try writer.fixed(u64, @intCast(index));
+    }
+    try writer.natural(0);
+    const started = try service.workspaceStart(
+        scratch,
+        "start",
+        task,
+        program.receipt.workspace.?,
+        input,
+        .{},
+    );
+    const id = started.receipt.workspace.?;
+    var before = try service.workspaceWork(scratch, task, id);
+    _ = try service.workspaceControl(
+        scratch,
+        "advance",
+        task,
+        id,
+        before.value.execution_revision,
+        before.value.control_revision,
+        .advance,
+    );
+    before = try service.workspaceWork(scratch, task, id);
+    _ = try service.workspacePump(scratch, "bounded", task, .{
+        .expected = .{
+            .work = try workspace_support.workspaceRef(scratch, .work, id),
+            .execution_revision = before.value.execution_revision,
+            .control_revision = before.value.control_revision,
+        },
+        .base_quantum = 1,
+    });
+    const parked = try service.workspaceWork(scratch, task, id);
+    const pending = parked.value.outer_operation orelse return error.TurnNotParked;
+    const attempt = pending.attempt orelse return error.AttemptNotRetained;
+    try std.testing.expect(service.certifier.?.durable >= attempt.sequence);
+    _ = try drain(service);
+    return .{ .task = task, .work = id, .attempt = attempt };
+}
+
+fn settleParkedTurn(service: *OwnerService, parked: Parked) !void {
+    const owner = service.certifier.?;
+    const pair: certification.Pair = .{
+        .artifact = parked.attempt.artifact,
+        .compiler = parked.attempt.compiler,
+        .code = parked.attempt.code,
+    };
+    const prior = try owner.pairState(pair);
+    const issued = owner.next;
+    var arena = std.heap.ArenaAllocator.init(owner.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    for (0..64) |round| {
+        const current = try service.workspaceWork(scratch, parked.task, parked.work);
+        if (current.value.outer_operation == null) break;
+        const operation = try std.fmt.allocPrint(scratch, "resume-{d}", .{round});
+        _ = try service.workspacePump(scratch, operation, parked.task, .{
+            .expected = .{
+                .work = try workspace_support.workspaceRef(scratch, .work, parked.work),
+                .execution_revision = current.value.execution_revision,
+                .control_revision = current.value.control_revision,
+            },
+        });
+    } else return error.TurnNotSettled;
+    const published = try owner.pairState(pair);
+    try std.testing.expectEqual(prior.ordinal + 1, published.ordinal);
+    try std.testing.expectEqual(prior.publications + 1, published.publications);
+    try std.testing.expectEqual(prior.agreements, published.agreements);
+    try std.testing.expectEqual(@as(u64, 1), try drain(service));
+    const after = try owner.pairState(pair);
+    try std.testing.expectEqual(prior.agreements + 1, after.agreements);
+    try std.testing.expectEqual(prior.incomplete, after.incomplete);
+    try std.testing.expectEqual(@as(u64, 0), after.fenced);
+    try std.testing.expectEqual(issued, owner.next);
+}
+
+test "native_certification. a parked workspace turn settles its kept attempt once after eviction" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    const parked = parked: {
+        var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+        defer expectCleanup(namespace.close());
+        var service = try owned.service(&namespace);
+        defer expectCleanup(service.close(parent));
+        break :parked try parkWorkspaceTurn(&service, &owned);
+    };
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    try settleParkedTurn(&service, parked);
+}
+
+test "native_certification. a live workspace turn stays armed after its open attempt is parked" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    try settleParkedTurn(&service, try parkWorkspaceTurn(&service, &owned));
+}

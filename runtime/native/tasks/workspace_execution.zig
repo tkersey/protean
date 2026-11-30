@@ -291,6 +291,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // The task's immutable publication and current exclusive native
             // namespace ownership authorize this one resident installation.
             var owner: Owner = .{ .work = value, .reference = pending.capsule };
+            const attempt = try Lifecycle.openAttempt(self, a, pending.attempt);
+            defer if (attempt) |held| a.free(held.record);
             return evaluator.Driver.openCapsule(
                 self.allocator,
                 self.roots.host(),
@@ -301,6 +303,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .context = &owner,
                     .claim = Owner.claim,
                 },
+                attempt,
             );
         }
         pub fn workspaceResident(
@@ -1122,6 +1125,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             command: ?workspace.PublicationCommand,
         ) !Admission {
             const capsule = try driver.retainCapsule(runtimeProvenance(initial));
+            const attempt = try driver.openAttempt(self.allocator);
+            defer if (attempt) |held| self.allocator.free(held.record);
             const code = try driver.runtimeBytes(a);
             defer a.free(code);
             try store(self).begin();
@@ -1136,6 +1141,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else
                     try store(self).putObject(control_bytes.?),
                 .guest_quantum = guest_quantum,
+                .attempt = if (attempt) |held| try self.certifier.?.retain(held) else null,
             };
             defer a.free(value.outer_operation.?.dependencies.items);
             value.runtime_capsule = null;
