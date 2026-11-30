@@ -3,62 +3,62 @@
   "status": "released-integration",
   "boundary": {
     "repository": "tkersey/horos",
-    "commit": "c4a5650bfd4cc829c6c6127ad3c8f541ddb21d86",
-    "gitTree": "6d0e92954a70097894a16acebab2a6f2d847bf6a",
-    "version": "8.1.0",
+    "commit": "2f99ff4c468ef8e332acbde92b1b48f8f4e22e8c",
+    "gitTree": "5e4a2301e2549b8694d3e1b8c2de87634d171a95",
+    "version": "9.0.0",
     "source": {
-      "inventorySha256": "b3c224ac228af1cb19439b8cc0f71c1fc3e6aaa76d9538208367bebf9cbc2246",
-      "entries": 466,
-      "bytes": 10678149
+      "inventorySha256": "8c7c206f4bc631a3d5b6deeb3478f26cfd7821cd2fe45ca8441098f0f40c235e",
+      "entries": 483,
+      "bytes": 6956969
     },
     "archive": {
-      "url": "https://github.com/tkersey/horos/archive/c4a5650bfd4cc829c6c6127ad3c8f541ddb21d86.tar.gz",
-      "sha256": "ef31183c9d2b0faadd7944af1b3a033a7ec52a8617b0bf04aa3a41e414874a62",
-      "bytes": 1938902,
+      "url": "https://github.com/tkersey/horos/archive/2f99ff4c468ef8e332acbde92b1b48f8f4e22e8c.tar.gz",
+      "sha256": "0297e7adaaa496f355666c3795f7da23c038ab9c733a15f8f4547341004e438a",
+      "bytes": 1327027,
       "origin": "GitHub commit archive authenticated against the complete Git tree."
     },
     "authentication": "Complete public archive paths, Git blob identities and executable modes authenticated against the recorded Git tree.",
     "package": {
-      "zigHash": "horos-8.1.0-flclaFUyWwCl9i01zOWnYBP9dkda_CL0XC7trjnM4E_O",
+      "zigHash": "horos-9.0.0-flclaPu0XQDj-yh68Srb7uALIjXiw9B2W4bJ8itXGTCa",
       "defaultProfile": "zig-managed",
       "profiles": {
         "zig-managed": {
-          "inventorySha256": "e9ef4d5489a036f6aee086d6dde60ff32dca5230d1016548fbd6f04fbd068f97",
-          "entries": 443,
-          "bytes": 5976661
+          "inventorySha256": "de82d86647ed206ac039248d895afcb290c84634dd1ca8d5f251a3237b42e664",
+          "entries": 467,
+          "bytes": 6141179
         },
         "archive-extracted": {
-          "inventorySha256": "dae9501ad415e5cc1337c6758d4ca64f5782321c53ab8b3aae71654e5c4c2a63",
-          "entries": 443,
-          "bytes": 5976661
+          "inventorySha256": "0ae90d0b5d639f8d038901c922f8d8bb0a66ecfe6375df81c0aeec3dcbec2170",
+          "entries": 467,
+          "bytes": 6141179
         }
       },
       "archive": {
-        "sha256": "5d96fb6945d7c59002632cbca327a04cce4f5ec6be4acc7a54467077d6a5e9ce",
-        "bytes": 1139381
+        "sha256": "f12f43dc78ef2f7582c6d9793cc278b01de495b4ef91cd464db5a60a541e4c3c",
+        "bytes": 1175867
       }
     },
     "api": {
       "authoring": "src/root.zig",
       "data": "src/data/root.zig",
       "source": "src/source.zig",
-      "profile": "Horos 8 canonical typed library policies and source-only raw construction, typed hyperfunctions, finite source relations and pure slices, opt-in recovery scalar field reuse and bounded-work specialization; unchanged BMO1/BPI3/PST3 and invocation grammars",
+      "profile": "Horos 9 canonical typed library policies and source-only raw construction, typed hyperfunctions, finite source relations and pure slices, opt-in recovery scalar field reuse, bounded-work specialization and one-shot disposal boundaries",
       "files": [
         {
           "path": "src/root.zig",
-          "sha256": "af533cac3562763096c551a7ece06f9fc6e4581e861ac5f9f30e50e0f9e077d7"
+          "sha256": "1a2120e912cada13635b816977f41139ba1245e1ed99115d1fda0feef4989f46"
         },
         {
           "path": "src/data/root.zig",
-          "sha256": "299df4e13a0b159364640b4aff8513f5d5981956ced24a6a7c4e4fd37d44bd02"
+          "sha256": "0084db43f4ba2b7f28094b256c3068a2ce127ce540f2b721af358ef2c5feb17c"
         },
         {
           "path": "src/source.zig",
-          "sha256": "f6f29559ec30298b22e7cdd7f503d89f44b8ce9f5fc64835873dbf45fa40b97b"
+          "sha256": "fb6b869071a55c340431d215d2a188d9c8d828b41ea93d19feace2886f33679c"
         },
         {
           "path": "docs/bpi3-wire.md",
-          "sha256": "b348cf03c08c1c0c83a74d33a45274d2334fd029670397956eab1de7fafcb085"
+          "sha256": "950accc37d5caa022e25573eec060517a9812360084e7bc9d097adb03b23d0fd"
         },
         {
           "path": "src/data/activation.zig",
@@ -74,15 +74,15 @@
         },
         {
           "path": "src/data/closed_compilation.zig",
-          "sha256": "dd163c414a3310b259d7e35bda70f7eeb8ef8ebbca3397ce9079e7b7a4e649ae"
+          "sha256": "e5a693a9df99db914e24f09d0d3320868fcfc9a3710463f432edcb5633e1ab71"
         },
         {
           "path": "src/source/diagnostic.zig",
-          "sha256": "dd57d383fe36bb71c9db2902d48cb62e28cf875e3b372d726b007a1633245761"
+          "sha256": "6d7b9d53685217ac0da712d349e08834f446aa8e25af6898afbf1f8149f37d9f"
         },
         {
           "path": "src/authoring.zig",
-          "sha256": "157e6608862af7bed22c378d75c876a523f16f7fd9ec21bfcd314e5aed960956"
+          "sha256": "b333160d8c06ca9472239fe109b67055c58435acd33513fd2b6838f7bbf65028"
         },
         {
           "path": "src/data/native_shape.zig",
@@ -90,7 +90,7 @@
         },
         {
           "path": "src/authoring/runtime.zig",
-          "sha256": "8d38d8077c5aa804577c3cf677a68d68bccf4a42a1bdd07a2a7e2418bc8a2730"
+          "sha256": "f761ee268122105896ce7623c97e3d16bb41e4e94060f9ca2e0b4a3c18e94317"
         },
         {
           "path": "src/library/generator.zig",
@@ -129,34 +129,34 @@
   },
   "world": {
     "repository": "tkersey/kosmos",
-    "commit": "bc78cc85871171db5cfe930f6c948fe93899239d",
-    "gitTree": "24dfde4f04f3fbb7d4a19634aaf4e25f95feae0d",
-    "version": "9.3.0",
+    "commit": "41642dd1688594d63a6ac1888f4caff67eed154e",
+    "gitTree": "25c7fbff5f4da937ff47fe153b41fb8f0194f632",
+    "version": "9.4.0",
     "source": {
-      "inventorySha256": "0199208b6288be2c542f20466911a870210de865ef0c740af951a7f1c1a1d54d",
-      "entries": 245,
-      "bytes": 3914955
+      "inventorySha256": "026839fa1c0c2f65220ca89448574a255ba974dea89e34ed581ee289e7a17459",
+      "entries": 419,
+      "bytes": 6216576
     },
     "archive": {
-      "url": "https://github.com/tkersey/kosmos/archive/bc78cc85871171db5cfe930f6c948fe93899239d.tar.gz",
-      "sha256": "cd301d4753b7fb8315e5e00523ac44b792fd4106c2fbe15ad5eec2526626fc21",
-      "bytes": 870173,
+      "url": "https://github.com/tkersey/kosmos/archive/41642dd1688594d63a6ac1888f4caff67eed154e.tar.gz",
+      "sha256": "466015b4795c942a32d5841eff273cccba87199505c0bdeac103961577053425",
+      "bytes": 1653222,
       "origin": "GitHub commit archive authenticated against the complete Git tree."
     },
     "authentication": "Complete public archive paths, Git blob identities and executable modes authenticated against the recorded Git tree.",
     "package": {
-      "zigHash": "kosmos-9.3.0-vcJNBzaUMgD7swj-xbEMmmIlm4Dp1zIBTlk6siX0-F9T",
+      "zigHash": "kosmos-9.4.0-vcJNB1YCXQCXdBYVCw-pqThdR_U0_dO87-20oNySrzC2",
       "defaultProfile": "zig-managed",
       "profiles": {
         "zig-managed": {
-          "inventorySha256": "c4e855207065e7a8791800b97d831bb763cfb973bedadf1084b36e3ed5408455",
-          "entries": 226,
-          "bytes": 3314742
+          "inventorySha256": "35b1f6ca30111be894b78dc70504f8eb1355f8d29d1e4bb4d42c4ef55e576c93",
+          "entries": 398,
+          "bytes": 6095446
         },
         "archive-extracted": {
-          "inventorySha256": "416bdad31f0c09d0bd5bf3ee849b02da7f9da3846b513cd9943aef02a4373447",
-          "entries": 226,
-          "bytes": 3314742
+          "inventorySha256": "bebfeac32ef8494d7496bc854907ea3c4e722169f30275c326c25bf111e2fd10",
+          "entries": 398,
+          "bytes": 6095446
         }
       }
     }
@@ -170,20 +170,17 @@
     "architecture": "arm64"
   },
   "publicationObservation": {
-    "compatiblePublishedReleaseObserved": true,
-    "releases": [
-      "https://github.com/tkersey/horos/releases/tag/v8.1.0",
-      "https://github.com/tkersey/kosmos/releases/tag/v9.3.0"
-    ],
+    "compatiblePublishedReleaseObserved": false,
+    "releases": [],
     "pullRequests": [
-      "https://github.com/tkersey/horos/pull/186",
-      "https://github.com/tkersey/kosmos/pull/89"
+      "https://github.com/tkersey/horos/pull/192",
+      "https://github.com/tkersey/kosmos/pull/92"
     ]
   },
   "limitations": [
     "Controlled-provider qualification does not establish live-provider availability or model quality; existing saved tasks retain their original executable and image bindings."
   ],
   "notes": [
-    "Published Horos 8.1.0 and Kosmos 9.3.0 source releases are selected by immutable commits, authenticated complete source inventories and exact Zig 0.17.1 package bindings. Kosmos selects the same Horos release for its ordinary and checked recovery compilers, and its packaged semantic artifact is regenerated against that release."
+    "Integration selects the unreleased Horos 9.0.0 and Kosmos 9.4.0 candidates published on their pull requests by immutable commits, authenticated complete source inventories and exact Zig 0.17.1 package bindings. Kosmos selects the same Horos commit for its ordinary and checked recovery compilers, and its packaged semantic artifact is regenerated against that commit."
   ]
 }
