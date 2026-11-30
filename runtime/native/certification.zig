@@ -161,6 +161,52 @@ pub const Ledger = extern struct {
 };
 
 const Lease = extern struct { high_water: u64 };
+pub const AttemptKeys = struct {
+    issued: u64 = 0,
+    durable: u64 = 0,
+
+    fn issuer(namespace: *const Namespace) u64 {
+        return std.mem.readInt(u64, namespace.identity[0..8], .little) | 1;
+    }
+
+    fn highWater(namespace: *Namespace) !u64 {
+        const id = issuer(namespace);
+        const prior = try namespace.store.certification(
+            namespace.allocator,
+            @backingInt(Kind.lease),
+            std.mem.asBytes(&id),
+        ) orelse return 0;
+        defer namespace.allocator.free(prior);
+        return (try decode(Lease, prior)).high_water;
+    }
+
+    fn take(namespace: *Namespace) !?Key {
+        const store = &namespace.store;
+        if (store.fenced) return error.StorageUnavailable;
+        const keys = &namespace.attempt_keys;
+        const id = issuer(namespace);
+        if (keys.issued == keys.durable) {
+            if (store.transaction or store.projecting) return null;
+            try store.begin();
+            defer store.rollback();
+            const prior = try highWater(namespace);
+            if (prior < keys.durable) return error.CorruptState;
+            const block: Lease = .{ .high_water = prior +| lease_block };
+            if (block.high_water == prior) return error.SequenceExhausted;
+            try store.putCertification(
+                @backingInt(Kind.lease),
+                std.mem.asBytes(&id),
+                std.mem.asBytes(&block),
+            );
+            try namespace.commit("certification.lease");
+            keys.* = .{ .issued = prior, .durable = block.high_water };
+        }
+        std.debug.assert(keys.issued < keys.durable);
+        keys.issued += 1;
+        return .{ .issuer = id, .sequence = keys.issued };
+    }
+};
+
 pub const Policy = extern struct { task: state.TaskId };
 
 pub const Origin = extern struct {
@@ -228,10 +274,7 @@ pub const Owner = struct {
     namespace: *Namespace,
     host: *kosmos.Host,
     io: std.Io,
-    issuer: u64,
     hold: bool,
-    next: u64 = 1,
-    durable: u64 = 0,
     lost: u64 = 0,
     frozen: ?u64 = null,
     queued: u64 = 0,
@@ -249,7 +292,7 @@ pub const Owner = struct {
         io: std.Io,
         hold: bool,
     ) !Owner {
-        const issuer = std.mem.readInt(u64, namespace.identity[0..8], .little) | 1;
+        const issuer = AttemptKeys.issuer(namespace);
         try Certification.attach(host, issuer);
         errdefer Certification.detach(host) catch |err| {
             std.log.err("certification detach failed: {s}", .{@errorName(err)});
@@ -259,15 +302,13 @@ pub const Owner = struct {
             .namespace = namespace,
             .host = host,
             .io = io,
-            .issuer = issuer,
             .hold = hold,
         };
         errdefer self.held.deinit(a);
         try self.importFences();
         try self.importPolicies();
-        self.durable = try self.leased();
+        _ = try AttemptKeys.highWater(namespace);
         self.queued = try self.count(.job);
-        self.next = self.durable + 1;
         return self;
     }
 
@@ -346,30 +387,8 @@ pub const Owner = struct {
         return !store.transaction and !store.projecting and !store.fenced;
     }
 
-    fn leased(self: *Owner) !u64 {
-        const id = std.mem.asBytes(&self.issuer);
-        const store = &self.namespace.store;
-        const prior = try store.certification(self.allocator, @backingInt(Kind.lease), id);
-        const bytes = prior orelse return 0;
-        defer self.allocator.free(bytes);
-        return (try decode(Lease, bytes)).high_water;
-    }
-
     pub fn lease(self: *Owner) !?Key {
-        if (self.next > self.durable) {
-            if (!self.quiescent()) return null;
-            const high_water = self.next + lease_block - 1;
-            const store = &self.namespace.store;
-            try store.begin();
-            defer store.rollback();
-            try self.put(.lease, std.mem.asBytes(&self.issuer), Lease{ .high_water = high_water });
-            try self.namespace.commit("certification.lease");
-            self.durable = high_water;
-        }
-        std.debug.assert(self.next <= self.durable);
-        const sequence = self.next;
-        self.next += 1;
-        return .{ .issuer = self.issuer, .sequence = sequence };
+        return AttemptKeys.take(self.namespace);
     }
 
     pub fn now(self: *Owner) u64 {

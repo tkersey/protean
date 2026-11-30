@@ -231,6 +231,7 @@ pub const Namespace = struct {
     database: *sqlite.Database,
     store: journal.Store,
     identity: [32]u8,
+    attempt_keys: @import("certification.zig").AttemptKeys = .{},
     degraded_durability: bool = false,
 
     pub fn audit(

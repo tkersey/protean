@@ -469,6 +469,73 @@ test "native_certification. attempt keys are leased in durable blocks and never 
     try std.testing.expectEqual(seen[0].sequence + certification.lease_block, seen[2].sequence);
 }
 
+pub const LeaseTrace = struct {
+    other: certification.Key,
+    last: certification.Key,
+};
+
+pub fn interleaveLeases(first: *certification.Owner, second: *certification.Owner) !LeaseTrace {
+    for (1..certification.lease_block + 2) |sequence| {
+        try std.testing.expectEqual(sequence, (try first.lease()).?.sequence);
+    }
+    const other = (try second.lease()).?;
+    return .{ .other = other, .last = (try first.lease()).? };
+}
+
+test "native_certification. two owners share one lease and restart burns its suffix" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    const path = try fixture.path("state");
+    const issued = issued: {
+        var namespace = try native.Namespace.open(parent, std.testing.io, path);
+        defer expectCleanup(namespace.close());
+        var first = try fixture.open(&namespace, false);
+        defer expectCleanup(first.close(fixture.arena.allocator()));
+        var second = try fixture.open(&namespace, false);
+        defer expectCleanup(second.close(fixture.arena.allocator()));
+        break :issued try interleaveLeases(first.certifier.?, second.certifier.?);
+    };
+    var namespace = try native.Namespace.open(parent, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    var recovered = try fixture.open(&namespace, false);
+    defer expectCleanup(recovered.close(fixture.arena.allocator()));
+    const next = (try recovered.certifier.?.lease()).?;
+    try std.testing.expectEqual(2 * certification.lease_block + 1, next.sequence);
+    try std.testing.expectEqual(certification.lease_block + 2, issued.other.sequence);
+    try std.testing.expectEqual(issued.other.sequence + 1, issued.last.sequence);
+    try std.testing.expectEqual(issued.other.issuer, next.issuer);
+}
+
+test "native_certification. a final partial lease ends at sequence exhaustion" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    const path = try fixture.path("state");
+    for (0..2) |round| {
+        var namespace = try native.Namespace.open(parent, std.testing.io, path);
+        defer expectCleanup(namespace.close());
+        var service = try fixture.open(&namespace, false);
+        defer expectCleanup(service.close(fixture.arena.allocator()));
+        const owner = service.certifier.?;
+        if (round == 0) {
+            const issuer = std.mem.readInt(u64, namespace.identity[0..8], .little) | 1;
+            const prior: u64 = std.math.maxInt(u64) - 1;
+            try namespace.store.begin();
+            try namespace.store.putCertification(
+                @backingInt(certification.Kind.lease),
+                std.mem.asBytes(&issuer),
+                std.mem.asBytes(&prior),
+            );
+            try namespace.commit("test.last-key");
+            try std.testing.expectEqual(std.math.maxInt(u64), (try owner.lease()).?.sequence);
+        }
+        try std.testing.expectError(error.SequenceExhausted, owner.lease());
+    }
+}
+
 fn warm(service: anytype, parent: std.mem.Allocator, publications: u64) !void {
     const owner = service.certifier.?;
     var index: usize = 0;
@@ -865,7 +932,7 @@ fn parkWorkspaceTurn(service: *OwnerService, owned: *Owned) !Parked {
     const parked = try service.workspaceWork(scratch, task, id);
     const pending = parked.value.outer_operation orelse return error.TurnNotParked;
     const attempt = pending.attempt orelse return error.AttemptNotRetained;
-    try std.testing.expect(service.certifier.?.durable >= attempt.sequence);
+    try std.testing.expect(service.namespace.attempt_keys.durable >= attempt.sequence);
     _ = try drain(service);
     return .{ .task = task, .work = id, .attempt = attempt };
 }
@@ -878,7 +945,7 @@ fn settleParkedTurn(service: *OwnerService, parked: Parked) !void {
         .code = parked.attempt.code,
     };
     const prior = try owner.pairState(pair);
-    const issued = owner.next;
+    const issued = owner.namespace.attempt_keys.issued;
     var arena = std.heap.ArenaAllocator.init(owner.allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -903,7 +970,7 @@ fn settleParkedTurn(service: *OwnerService, parked: Parked) !void {
     try std.testing.expectEqual(prior.agreements + 1, after.agreements);
     try std.testing.expectEqual(prior.incomplete, after.incomplete);
     try std.testing.expectEqual(@as(u64, 0), after.fenced);
-    try std.testing.expectEqual(issued, owner.next);
+    try std.testing.expectEqual(issued, owner.namespace.attempt_keys.issued);
 }
 
 test "native_certification. a parked workspace turn settles its kept attempt once after eviction" {

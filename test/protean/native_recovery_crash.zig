@@ -18,6 +18,8 @@ const Witness = struct {
     recovery: ?[32]u8 = null,
     revision: u64 = 0,
     request_bytes: u64 = 0,
+    lease_issuer: u64 = 0,
+    lease_end: u64 = 0,
 };
 var witness: Witness = undefined;
 var phase: []const u8 = undefined;
@@ -115,6 +117,7 @@ test "process-crash-controller-only" {
         try owner.close();
         return;
     }
+    if (std.mem.eql(u8, phase, "lease-issued")) return leaseCrash(path);
     if (std.mem.startsWith(u8, phase, "controller-")) return controllerCrash(path);
     const prepared = try crashAssets(a);
     var application: native.discovery.Application = .{
@@ -173,6 +176,36 @@ fn configureCrash(a: std.mem.Allocator) ![]const u8 {
         witness = (try std.json.parseFromSlice(Witness, a, bytes, .{})).value;
     }
     return env.getPosix("PROTEAN_CRASH_PATH") orelse error.InvalidArguments;
+}
+
+fn leaseCrash(path: []const u8) !void {
+    const cert = @import("native_certification.zig");
+    const a = std.testing.allocator;
+    var fixture: cert.IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, path);
+    defer @import("native_test_support.zig").cleanup("namespace close", namespace.close());
+    if (verifying) {
+        var service = try fixture.open(&namespace, false);
+        defer @import("native_test_support.zig").cleanup("service close", service.close(a));
+        const key = (try service.certifier.?.lease()).?;
+        try std.testing.expectEqual(witness.lease_issuer, key.issuer);
+        try std.testing.expect(key.sequence > witness.lease_end);
+        return emit(.{ .verified = phase });
+    }
+    var first = try fixture.open(&namespace, false);
+    defer @import("native_test_support.zig").cleanup("service close", first.close(a));
+    var second = try fixture.open(&namespace, false);
+    defer @import("native_test_support.zig").cleanup("service close", second.close(a));
+    const issued = try cert.interleaveLeases(first.certifier.?, second.certifier.?);
+    witness = .{
+        .task = @splat(0),
+        .occurrence = @splat(0),
+        .lease_issuer = issued.last.issuer,
+        .lease_end = 2 * native.certification.lease_block,
+    };
+    try stopAt("lease-issued");
 }
 
 fn controllerCrash(path: []const u8) !void {

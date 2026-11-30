@@ -10,7 +10,7 @@ import {once} from 'node:events';
 
 const executable = process.argv[2];
 const phases = [
-  'control-submitted', 'original-unpublished',
+  'control-submitted', 'lease-issued', 'original-unpublished',
   ...['ready', 'dispatched', 'invoked', 'acquired', 'captured', 'interpreted', 'settled', 'driven', 'completed'].map(cut => `original-${cut}`),
   ...['admitted', 'dispatched', 'invoked', 'acquired', 'captured', 'interpreted', 'settled', 'driven', 'completed'].map(cut => `lookup-${cut}`),
   ...['ready', 'commit', 'seal', 'activated'].map(cut => `controller-${cut}`),
@@ -40,7 +40,7 @@ try {
       assert(witness, `${phase}: no cut reached: ${code}/${signal}\n${stderr}`);
       assert.equal(signal, 'SIGKILL');
       const beforeInvocation = phase === 'control-submitted' || /-(ready|admitted|dispatched)$/.test(phase);
-      assert.deepEqual(invocations, beforeInvocation || phase.startsWith('controller-') ? [] : [phase.split('-')[0]]);
+      assert.deepEqual(invocations, beforeInvocation || phase === 'lease-issued' || phase.startsWith('controller-') ? [] : [phase.split('-')[0]]);
       // Reopening twice also detects duplicate charges or recovery execution.
       for (let reopen = 0; reopen < 2; reopen++) {
         const expected = reopen === 1 && phase.startsWith('controller-') ? 'controller-activated' : reopen === 1 && /-(captured|interpreted|settled|driven)$/.test(phase) ? `${phase.split('-')[0]}-completed` : phase;
