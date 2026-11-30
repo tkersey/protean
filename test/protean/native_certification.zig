@@ -802,11 +802,9 @@ const Owned = struct {
 };
 
 const Parked = struct { task: [16]u8, work: [32]u8, attempt: native.testing.state.OpenAttempt };
+const Started = struct { task: [16]u8, work: [32]u8 };
 
-fn parkWorkspaceTurn(service: *OwnerService, owned: *Owned) !Parked {
-    var arena = std.heap.ArenaAllocator.init(owned.parent);
-    defer arena.deinit();
-    const scratch = arena.allocator();
+fn startWorkspace(service: *OwnerService, owned: *Owned, scratch: std.mem.Allocator) !Started {
     const submitted = try service.submit(scratch, "parent", .{ 25, 5 });
     const task = submitted.receipt.task;
     const document = try native.source_records.encode(
@@ -830,7 +828,16 @@ fn parkWorkspaceTurn(service: *OwnerService, owned: *Owned) !Parked {
         input,
         .{},
     );
-    const id = started.receipt.workspace.?;
+    return .{ .task = task, .work = started.receipt.workspace.? };
+}
+
+fn parkWorkspaceTurn(service: *OwnerService, owned: *Owned) !Parked {
+    var arena = std.heap.ArenaAllocator.init(owned.parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const started = try startWorkspace(service, owned, scratch);
+    const task = started.task;
+    const id = started.work;
     var before = try service.workspaceWork(scratch, task, id);
     _ = try service.workspaceControl(
         scratch,
@@ -923,4 +930,42 @@ test "native_certification. a live workspace turn stays armed after its open att
     var service = try owned.service(&namespace);
     defer expectCleanup(service.close(parent));
     try settleParkedTurn(&service, try parkWorkspaceTurn(&service, &owned));
+}
+
+fn workspaceJobs(owner: *certification.Owner) !u64 {
+    const queued = try owner.jobs(std.testing.allocator);
+    defer std.testing.allocator.free(queued);
+    var count: u64 = 0;
+    for (queued) |job| count += job.has_work;
+    return count;
+}
+
+test "native_certification. a workspace job resumes after restart before its program runs again" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    const queued = queued: {
+        var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+        defer expectCleanup(namespace.close());
+        var service = try owned.service(&namespace);
+        defer expectCleanup(service.close(parent));
+        var arena = std.heap.ArenaAllocator.init(parent);
+        defer arena.deinit();
+        _ = try startWorkspace(&service, &owned, arena.allocator());
+        break :queued try workspaceJobs(service.certifier.?);
+    };
+    try std.testing.expect(queued > 0);
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    const owner = service.certifier.?;
+    try std.testing.expectEqual(queued, try workspaceJobs(owner));
+    _ = try drain(&service);
+    try std.testing.expectEqual(@as(u64, 0), try workspaceJobs(owner));
+    const drained = try owner.statistics(parent);
+    try std.testing.expectEqual(@as(u64, 0), drained.pending + drained.interrupted);
+    try std.testing.expectEqual(@as(u64, 0), drained.incomplete);
+    try std.testing.expectEqual(drained.publications, drained.agreements);
 }

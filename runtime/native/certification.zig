@@ -28,7 +28,15 @@ comptime {
     std.debug.assert(builtin.cpu.arch.endian() == .little);
 }
 
-const Kind = enum(u8) { lease = 0, pair = 1, job = 2, exposure = 3, ledger = 4, evidence = 5 };
+const Kind = enum(u8) {
+    lease = 0,
+    pair = 1,
+    job = 2,
+    exposure = 3,
+    ledger = 4,
+    evidence = 5,
+    origin = 6,
+};
 
 pub const Code = extern struct {
     artifact: [32]u8,
@@ -148,6 +156,18 @@ pub const Ledger = extern struct {
 
 const Lease = extern struct { high_water: u64 };
 
+pub const Origin = extern struct {
+    artifact: state.Digest,
+    image: state.Digest,
+    image_bytes: u64,
+    runtime: state.Digest,
+    runtime_bytes: u64,
+
+    fn id(artifact: state.Digest, image: state.Digest) [64]u8 {
+        return artifact ++ image;
+    }
+};
+
 pub const Statistics = struct {
     pairs: u64 = 0,
     publications: u64 = 0,
@@ -181,7 +201,7 @@ const Probe = struct {
 
 const Program = struct {
     artifact: state.Digest,
-    image: state.Digest,
+    image: kosmos.Capsule.Reference,
     prepared: kosmos.Prepared,
     owned: bool,
 };
@@ -327,7 +347,7 @@ pub const Owner = struct {
     }
 
     pub fn register(self: *Owner, artifact: state.Digest, source: Source) !bool {
-        if (self.program(artifact, source.image) != null) return true;
+        if (self.program(artifact, source.image.digest) != null) return true;
         const slot = (try self.vacantProgram()) orelse return false;
         slot.* = .{
             .artifact = artifact,
@@ -340,7 +360,7 @@ pub const Owner = struct {
 
     pub fn registerResident(self: *Owner, source: Source) !void {
         const described = try Certification.describePrepared(self.host, source.prepared);
-        if (self.program(described.artifact, source.image) != null) return;
+        if (self.program(described.artifact, source.image.digest) != null) return;
         const slot = (try self.vacantProgram()) orelse return error.Capacity;
         slot.* = .{
             .artifact = described.artifact,
@@ -350,12 +370,17 @@ pub const Owner = struct {
         };
     }
 
-    fn program(self: *Owner, artifact: state.Digest, image: state.Digest) ?kosmos.Prepared {
-        for (self.programs) |slot| if (slot) |held| {
-            if (std.meta.eql(held.artifact, artifact) and std.meta.eql(held.image, image))
-                return held.prepared;
+    fn cached(self: *Owner, artifact: state.Digest, image: state.Digest) ?*const Program {
+        for (&self.programs) |*slot| if (slot.*) |*known| {
+            if (std.meta.eql(known.artifact, artifact) and std.meta.eql(known.image.digest, image))
+                return known;
         };
         return null;
+    }
+
+    fn program(self: *Owner, artifact: state.Digest, image: state.Digest) ?kosmos.Prepared {
+        const known = self.cached(artifact, image) orelse return null;
+        return known.prepared;
     }
 
     fn vacantProgram(self: *Owner) !?*?Program {
@@ -371,13 +396,75 @@ pub const Owner = struct {
             for (rows) |row| {
                 const job = try decode(Job, row);
                 if (std.meta.eql(job.pair.artifact, held.artifact) and
-                    std.meta.eql(job.image, held.image)) continue :slots;
+                    std.meta.eql(job.image, held.image.digest)) continue :slots;
             }
             try self.host.releasePrepared(held.prepared);
             slot.* = null;
             return slot;
         }
         return null;
+    }
+
+    fn recordOrigin(self: *Owner, artifact: state.Digest, image: state.Digest) !void {
+        const id = Origin.id(artifact, image);
+        const store = &self.namespace.store;
+        const kind = @backingInt(Kind.origin);
+        if (try store.certification(self.allocator, kind, &id)) |bytes|
+            return self.allocator.free(bytes);
+        const known = self.cached(artifact, image) orelse return;
+        const runtime = try self.host.retainRuntime(known.prepared);
+        defer self.host.releaseRuntime(runtime) catch |err| {
+            std.log.err("certification runtime release failed: {s}", .{@errorName(err)});
+        };
+        const code = try self.host.encodeRuntime(runtime, self.allocator);
+        defer self.allocator.free(code);
+        const reference = try store.putObject(code);
+        try self.put(.origin, &id, Origin{
+            .artifact = artifact,
+            .image = known.image.digest,
+            .image_bytes = known.image.bytes,
+            .runtime = reference.digest,
+            .runtime_bytes = reference.bytes,
+        });
+    }
+
+    const Resolved = union(enum) { prepared: kosmos.Prepared, unavailable, lost };
+
+    fn resolve(self: *Owner, job: Job) !Resolved {
+        if (self.program(job.pair.artifact, job.image)) |prepared| return .{ .prepared = prepared };
+        const store = &self.namespace.store;
+        const id = Origin.id(job.pair.artifact, job.image);
+        const bytes = try store.certification(self.allocator, @backingInt(Kind.origin), &id) orelse
+            return .lost;
+        defer self.allocator.free(bytes);
+        const origin = try decode(Origin, bytes);
+        const slot = (try self.vacantProgram()) orelse return .unavailable;
+        const image_reference: state.Reference = .{
+            .digest = origin.image,
+            .bytes = origin.image_bytes,
+        };
+        const runtime_reference: state.Reference = .{
+            .digest = origin.runtime,
+            .bytes = origin.runtime_bytes,
+        };
+        const image = store.object(self.allocator, image_reference, null) catch |err|
+            return if (err == error.MissingArtifact) .lost else err;
+        defer self.allocator.free(image);
+        const code = store.object(self.allocator, runtime_reference, null) catch |err|
+            return if (err == error.MissingArtifact) .lost else err;
+        defer self.allocator.free(code);
+        const runtime = try self.host.admitRuntime(self.allocator, code, origin.runtime);
+        defer self.host.releaseRuntime(runtime) catch |err| {
+            std.log.err("certification runtime release failed: {s}", .{@errorName(err)});
+        };
+        const prepared = try self.host.prepareWithRuntime(self.allocator, image, runtime, .{});
+        slot.* = .{
+            .artifact = job.pair.artifact,
+            .image = .{ .digest = origin.image, .bytes = origin.image_bytes },
+            .prepared = prepared,
+            .owned = true,
+        };
+        return .{ .prepared = prepared };
     }
 
     pub fn retain(self: *Owner, attempt: Attempt) !state.OpenAttempt {
@@ -538,7 +625,7 @@ pub const Owner = struct {
         if (!holding) return .{ .release = null };
         const attempt = certified.attempt orelse return .incomplete;
         if (!try self.register(certified.pair.artifact, source)) return .incomplete;
-        const prepared = self.program(certified.pair.artifact, source.image).?;
+        const prepared = self.program(certified.pair.artifact, source.image.digest).?;
         const compared = try self.compare(prepared, attempt.record);
         const verdict = compared.verdict orelse return .incomplete;
         return switch (verdict) {
@@ -606,7 +693,7 @@ pub const Owner = struct {
         try self.flush();
         const certified = used orelse return;
         if (certified.attempt != null) _ = try self.register(certified.pair.artifact, source);
-        try self.record(subject, revision, certified, source.image, .publication, held);
+        try self.record(subject, revision, certified, source.image.digest, .publication, held);
     }
 
     fn record(
@@ -685,6 +772,7 @@ pub const Owner = struct {
     }
 
     fn queue(self: *Owner, job: Job, captured: []const u8) !void {
+        try self.recordOrigin(job.pair.artifact, job.image);
         const id = std.mem.asBytes(&job.key);
         try self.put(.job, id, job);
         try self.namespace.store.putCertification(@backingInt(Kind.evidence), id, captured);
@@ -797,7 +885,7 @@ pub const Owner = struct {
         _ = try self.register(attempt.pair.artifact, source);
         if (!self.quiescent()) {
             const slot = self.vacancy() orelse return error.Capacity;
-            slot.* = .{ .subject = subject, .attempt = attempt, .image = source.image };
+            slot.* = .{ .subject = subject, .attempt = attempt, .image = source.image.digest };
             owned = false;
             return;
         }
@@ -805,7 +893,7 @@ pub const Owner = struct {
         try store.begin();
         defer store.rollback();
         const certified: Certified = .{ .pair = attempt.pair, .attempt = attempt };
-        try self.record(subject, 0, certified, source.image, .refusal, null);
+        try self.record(subject, 0, certified, source.image.digest, .refusal, null);
         try self.namespace.commit("certification.refusal");
     }
 
@@ -836,32 +924,37 @@ pub const Owner = struct {
 
     pub fn work(self: *Owner) !bool {
         if (!self.quiescent()) return false;
-        var job = (try self.nextJob()) orelse return false;
-        const prepared = self.program(job.pair.artifact, job.image).?;
+        const next = (try self.nextJob()) orelse return false;
+        var job = next.job;
         try self.start(&job);
-        const compared = try self.replayJob(prepared, job);
+        const compared = switch (next.program) {
+            .prepared => |prepared| try self.replayJob(prepared, job),
+            .lost => Compared{ .verdict = .{ .incomplete = .{
+                .key = job.key.toKey(),
+                .reason = .origin,
+            } }, .cost = 0 },
+            .unavailable => unreachable,
+        };
         try self.finish(job, compared);
         return true;
     }
 
-    fn nextJob(self: *Owner) !?Job {
-        const rows = try self.namespace.store.certifications(
-            self.allocator,
-            @backingInt(Kind.job),
-        );
-        defer free(self.allocator, rows);
-        var best: ?Job = null;
-        for (rows) |row| {
-            const job = try decode(Job, row);
-            if (self.program(job.pair.artifact, job.image) == null) continue;
-            if (best) |chosen| if (!earlier(job, chosen)) continue;
+    const Next = struct { job: Job, program: Resolved };
+
+    fn nextJob(self: *Owner) !?Next {
+        const queued = try self.jobs(self.allocator);
+        defer self.allocator.free(queued);
+        std.mem.sort(Job, queued, {}, earlier);
+        for (queued) |job| {
             if (!try self.funded(job)) continue;
-            best = job;
+            const resolved = try self.resolve(job);
+            if (resolved == .unavailable) continue;
+            return .{ .job = job, .program = resolved };
         }
-        return best;
+        return null;
     }
 
-    fn earlier(job: Job, other: Job) bool {
+    fn earlier(_: void, job: Job, other: Job) bool {
         if (job.obligation != other.obligation) return job.obligation == .probation;
         if (job.key.issuer != other.key.issuer) return job.key.issuer < other.key.issuer;
         return job.key.sequence < other.key.sequence;

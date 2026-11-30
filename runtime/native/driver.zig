@@ -160,7 +160,7 @@ pub const Attempt = struct {
     pair: Certification.Pair,
     record: []u8,
 };
-pub const Source = struct { prepared: kosmos.Prepared, image: [32]u8 };
+pub const Source = struct { prepared: kosmos.Prepared, image: kosmos.Capsule.Reference };
 pub const Certifier = struct {
     context: *anyopaque,
     select: *const fn (
@@ -302,7 +302,7 @@ pub const Program = opaque {
         return owner.core_reference orelse owner.prepared;
     }
     fn source(self: *Program) Source {
-        return .{ .prepared = self.reference(), .image = self.storage().image.digest };
+        return .{ .prepared = self.reference(), .image = self.storage().image };
     }
     pub fn close(self: *Program) !void {
         const owner = self.storage();
