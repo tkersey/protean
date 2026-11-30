@@ -438,6 +438,14 @@ pub const Owner = struct {
 
     const Resolved = union(enum) { prepared: kosmos.Prepared, unavailable, lost };
 
+    fn unresolved(err: anyerror) anyerror!Resolved {
+        return switch (kosmos.Scope.code(err)) {
+            error.Capacity, error.OutOfMemory => .unavailable,
+            error.Busy => err,
+            else => .lost,
+        };
+    }
+
     fn resolve(self: *Owner, job: Job) !Resolved {
         if (self.program(job.pair.artifact, job.image)) |prepared| return .{ .prepared = prepared };
         const store = &self.namespace.store;
@@ -461,11 +469,14 @@ pub const Owner = struct {
         const code = store.object(self.allocator, runtime_reference, null) catch |err|
             return if (err == error.MissingArtifact) .lost else err;
         defer self.allocator.free(code);
-        const runtime = try self.host.admitRuntime(self.allocator, code, origin.runtime);
+        const runtime = self.host.admitRuntime(self.allocator, code, origin.runtime) catch |err|
+            return unresolved(err);
         defer self.host.releaseRuntime(runtime) catch |err| {
             std.log.err("certification runtime release failed: {s}", .{@errorName(err)});
         };
-        const prepared = try self.host.prepareWithRuntime(self.allocator, image, runtime, .{});
+        const prepared =
+            self.host.prepareWithRuntime(self.allocator, image, runtime, .{}) catch |err|
+                return unresolved(err);
         slot.* = .{
             .artifact = job.pair.artifact,
             .image = .{ .digest = origin.image, .bytes = origin.image_bytes },
