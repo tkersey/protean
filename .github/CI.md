@@ -17,7 +17,15 @@ push head, or manual-run head, including unchanged code. It runs the pinned
 auditor's tests and launcher integration probes.
 
 Each lane runs `zig build qualify -- --group GROUPS`, the same command and
-groups as local qualification, against a private checkout of the commit.
+groups as local qualification, against a private checkout of the commit. A lane
+installs only the tools its groups use: `ripgrep` for `authoring`, and
+`bubblewrap` and `strace` for the lanes that run the product under isolation.
+Every lane restores the dependency archives `setup` authenticates (the Kosmos
+and Horos packages and the source archives), keyed by `build.zig.zon` and both
+lock files, and `authoring` saves them under a new key; every lane still compiles
+from source. Each test's start and finish is appended to the file
+`PROTEAN_QUALIFICATION_PROGRESS` names, which the job prints as it grows, so a
+lane stopped by its time limit still shows which tests ran and for how long.
 
 | Lane | Groups | Checks |
 | --- | --- | --- |
@@ -25,9 +33,15 @@ groups as local qualification, against a private checkout of the commit.
 | `native` | `native-smoke`, `native-placement`, `realization-placement` | Build the adaptive product with LLVM; verify its manifest and protocol/state rejection through the isolated native deployment; execute the same binary through authenticated transfer, reopen, refusal and duplicate-acceptance checks, once on its default realization and once launched with `--kosmos-realization direct`. |
 | `laws` | `laws` | `check-native-laws`: the root-execution laws, the core share of the executor transcript law and `check-realization-blind`, described below. |
 | `direct` | `direct-smoke` | Build the product with direct Zig x86-64 code generation and Zig’s bundled Clang for SQLite and the POSIX shim, check direct SHA-256 dispatch against the software oracle, and run the same deployment smoke. |
-| `realization-direct` | `realization-direct` | Build and run the native owner task suite, the adaptive owner suite and the kill/reopen recovery fixture with `-Dtest-realization=direct`. Tests that pin the core keep running on it. |
-| `realization-lockstep` | `realization-lockstep` | The same suites with `-Dtest-realization=lockstep`, so every unpinned root turn is a core-versus-direct differential. |
+| `realization-direct` | `realization-direct` | `check-native-owner-realization` and the kill/reopen recovery fixture with `-Dtest-realization=direct`. The first runs the native task owner groups listed under `realization_owner` in `tools/native/qualification_groups.json`: the executor transcript law, the generated root workloads and the certification tests, which run on core roots under every test realization. |
+| `realization-lockstep` | `realization-lockstep` | The same with `-Dtest-realization=lockstep`, so every unpinned root turn is a core-versus-direct differential. |
 | `downstream` | `downstream` | Independently acquire, authenticate, package, build, install and execute the public `addNativeSystem` consumer; reject altered Horos and Kosmos inputs. |
+
+The laws that drive core, direct and lockstep side by side, and the core-only
+and direct-only controls, fix their realizations themselves, so their transcripts
+do not depend on `-Dtest-realization`: they run once, in `laws`. On Linux x86-64
+every test binary, the recovery probe included, uses Zig's self-hosted backend;
+only the products of `native` and `downstream` are compiled by LLVM.
 
 The `native` and `downstream` lanes each upload a small build-identity file. The
 terminal gate requires the independently built downstream product's program,
@@ -64,11 +78,11 @@ whole run applies only to the hosted workflow. The lanes are recorded under
 | --- | --- | --- |
 | `native` | `tigerstyle`, `tigerstyle-integration`, `native-build-and-tests`, `native-smoke`, `native-placement`, `realization-placement` | TigerStyle and its launcher fixtures; one build of the LLVM product, authoring, the bundled-Clang witness, baseline-CPU SHA-256, the HTTPS endpoint and the realization laws; the product smoke; placement on the default realization and launched with `--kosmos-realization direct`. |
 | `downstream` | `downstream-identity` | The downstream consumer built from fresh sources and its identity comparison with the product. |
-| `realization-direct` | `realization-direct` | The native task owner suite, the adaptive owner suite and the kill/reopen recovery fixture with `-Dtest-realization=direct`, as in the hosted lane. |
-| `realization-lockstep` | `realization-lockstep` | The same suites with `-Dtest-realization=lockstep`, as in the hosted lane. |
+| `realization-direct` | `realization-direct` | `check-native-owner-realization` and the kill/reopen recovery fixture with `-Dtest-realization=direct`, as in the hosted lane. |
+| `realization-lockstep` | `realization-lockstep` | The same with `-Dtest-realization=lockstep`, as in the hosted lane. |
 
-So the fallback runs the owner, adaptive, recovery-crash and placement groups on
-direct and lockstep, the same groups as the hosted `native`, `laws`,
+So the fallback runs the owner laws, certification, recovery-crash and placement
+groups on direct and lockstep, the same groups as the hosted `native`, `laws`,
 `realization-direct` and `realization-lockstep` lanes. Full local qualification
 on macOS runs the same four lanes in this order, each against its own 600-second
 deadline; the first lane's deadline counts from `zig build` start.
@@ -292,9 +306,8 @@ every request and fault, seeded by the lane's test realization and alternating
 between 512 and 65,536 base steps. These counts hold for LLVM builds. A test
 binary built by Zig's self-hosted backend, as the hosted Linux x86-64 lanes
 build theirs, runs the exhaustive walks of up to two operations (78 walks) in
-the direct lane and 64 seeded walks in the others: no self-hosted run could be
-measured here (see below), and the counts assume the 13-fold slowdown PAREDROS
-measured for its self-hosted product on hosted runners. `-Dexecutor-walks=N`
+the direct lane and 64 seeded walks in the others (see the self-hosted
+measurements below). `-Dexecutor-walks=N`
 replaces a lane's seeded count; `-Dexecutor-walks=10000` is the 10^4 diagnostic,
 which no lane runs. The law is a test group of its own, so its time overlaps the
 other groups'. A failure prints the seed, the base quantum, the law, the
@@ -329,16 +342,17 @@ walks and 256 seeded walks: pinned walks 1.5 s, exhaustive walks 24 ms each
 72 s and the lockstep lane's about 73 s, computed from the per-walk cost rather
 than measured, near the 68 s of its longest other group.
 
-No self-hosted build could be timed here. Zig 0.17.1's aarch64 self-hosted backend
-crashes on a trivial test, and under Rosetta in an Apple container every binary
-the x86-64 self-hosted backend emits, Zig's own build runner included, stops with
-`rosetta error: bss_size overflow`. The self-hosted counts therefore assume the
-13-fold slowdown PAREDROS measured for its self-hosted product on hosted runners:
-about 40 s for the direct lane's pinned walks and 78 exhaustive walks, and about
-100 s for the pinned walks and 64 seeded walks of the other lanes. At that factor
-the owner tests that take about a minute here would take more than 13 minutes, so
-the hosted realization lanes need their first hosted timing whatever the law
-costs.
+Self-hosted x86-64 test binaries run in an Apple container (linux/amd64 under
+Rosetta, four CPUs). Built for baseline x86-64 and measured there on the shared
+Mac at load 20 to 100, the self-hosted law share took 77 s with
+`-Dtest-realization=direct` and 171 s with lockstep. The rest of the owner suite
+ran 7 to 94 times slower than its LLVM build on the Mac: large-buffer
+comparison, software SHA-256 and `@memset` compiled by the self-hosted backend
+are 40, 21 and 15 times slower than LLVM's in the same container, and the tests
+that move large results are the slowest. `legacy outer operations finish` took
+740 s and `direct root turns hand the resident` 685 s there, against 63 to 77 s
+under LLVM; both spend most of their time replaying recorded turns through the
+core, whose encoded collections are indexed by scanning from the start.
 
 The two paragraphs and the table below were measured with the previous version
 of the law (37 operations, 2,814 exhaustive walks, no reload or close, and a
@@ -608,9 +622,19 @@ against the budget on their first hosted run.
 ## Coverage deliberately reduced
 
 Required verification is the essential set above. The realization lanes run the
-native task and adaptive owner suites and crash recovery only on the non-core
-realizations, which full macOS qualification also runs; full Linux qualification
-runs only their realization laws. The core default keeps the reduction below. The native task, adaptive and
+owner laws and certification that depend on the test realization, and crash
+recovery, on direct and lockstep; the laws that compare the three forms run once,
+in `laws`. The ordinary native task owner tests and the adaptive owner suite no
+longer run on direct or lockstep in CI or `zig build qualify`. Compiled by the
+self-hosted backend, measured as above, the ordinary owner tests needed about
+500 s of test time on direct, and the adaptive suite 1,482 s on direct and
+3,417 s on lockstep with single tests up to 580 s, which no 600-second hosted
+lane holds. They remain diagnostics: `zig build check-native-owner-tasks` or
+`check-native-owner-adaptive` with `-Dtest-realization=direct` or `lockstep`.
+Self-hosted test builds also drive `legacy outer operations finish` and `direct
+root turns hand the resident` over 1,024-operation images instead of 4,096; LLVM
+builds, as on macOS, keep 4,096. Measured as above, the two laws took 114 s and
+88 s instead of 740 s and 685 s. The core default keeps the reduction below. The native task, adaptive and
 projection owner suites, owner support and crash recovery, the workspace
 execution, retention and history tests, source-oracle correspondence, and the
 recurrence driver's capture/SIGKILL/reopen witnesses on both backends are no
@@ -621,8 +645,9 @@ They do not gate a candidate, and their absence from a result is not a pass.
 
 The historical retention diagnostic is local: run
 `test/protean/workspace_runtime_retention.mjs` with a baseline and a candidate
-executable, such as the retained `native` product. CI also no longer restores compiled
-artifacts or compiler caches; every lane builds from source.
+executable, such as the retained `native` product. CI restores no compiled artifacts
+or compiler caches; every lane builds from source. It restores only the
+authenticated dependency archives described above.
 
 Earlier reductions remain in force. The required native smoke does not run the
 extended controlled-provider, captured-record/archive, held-inbox or
