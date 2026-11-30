@@ -1,5 +1,6 @@
 const horos_authoring = @import("horos").authoring;
 const std = @import("std");
+const law_image_length: usize = if (@import("builtin").zig_backend == .stage2_llvm) 4096 else 1024;
 const protean = @import("protean");
 const horos = @import("horos");
 const native = @import("protean_native");
@@ -10278,7 +10279,7 @@ fn residentTranscript(
 ) anyerror!RealizationTranscript {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
-    try fixture.initImageWithLength(4096);
+    try fixture.initImageWithLength(law_image_length);
     try fixture.initApplication();
     try fixture.initPaths();
     fixture.launch.selection = selected;
@@ -11182,7 +11183,7 @@ fn finishLegacy(
 }
 
 fn legacyOwner(fixture: *ControllerMicroprogressFixture) !void {
-    try fixture.initImageWithLength(4096);
+    try fixture.initImageWithLength(law_image_length);
     try fixture.initApplication();
     try fixture.initPaths();
     try fixture.initOwner();
