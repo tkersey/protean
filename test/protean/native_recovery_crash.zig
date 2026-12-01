@@ -32,7 +32,11 @@ var lookup_calls: usize = 0;
 fn emit(value: anytype) !void {
     var buffer: [4096]u8 = undefined;
     var out = std.Io.File.stdout().writer(process_io, &buffer);
-    try std.json.Stringify.value(value, .{}, &out.interface);
+    try std.json.Stringify.value(
+        value,
+        .{ .emit_nonportable_numbers_as_strings = true },
+        &out.interface,
+    );
     try out.interface.writeByte('\n');
     try out.interface.flush();
 }
