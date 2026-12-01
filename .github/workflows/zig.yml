@@ -84,9 +84,10 @@ jobs:
           done
           if [ "${#packages[@]}" -gt 0 ]; then
             sudo rm -f /var/lib/man-db/auto-update
-            if ! sudo apt-get install --yes --no-install-recommends "${packages[@]}"; then
-              sudo apt-get update
-              sudo apt-get install --yes --no-install-recommends "${packages[@]}"
+            apt=(sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=2)
+            if ! "${apt[@]}" install --yes --no-install-recommends "${packages[@]}"; then
+              "${apt[@]}" update
+              "${apt[@]}" install --yes --no-install-recommends "${packages[@]}"
             fi
           fi
           case " $LANE_TOOLS " in

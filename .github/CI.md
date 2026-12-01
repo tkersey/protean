@@ -50,7 +50,10 @@ one runner runs on any other runner's CPU.
 
 A job installs only the tools its groups use: `ripgrep` for `authoring`, and
 `bubblewrap` and `strace` for the jobs that run the product under isolation,
-the `downstream` build and the `native` and `direct` runs. Each test's start
+the `downstream` build and the `native` and `direct` runs. It installs them
+through the runner's own mirror list, the Azure mirror first and the public
+Ubuntu archive after it, and gives each mirror 20 seconds, so a stalled or
+unreachable mirror falls through to the next. Each test's start
 and finish is appended to the file `PROTEAN_QUALIFICATION_PROGRESS` names,
 which the job prints as it grows, so a job stopped by its time limit still shows
 which tests ran and for how long.
