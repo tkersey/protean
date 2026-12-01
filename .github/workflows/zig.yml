@@ -101,9 +101,6 @@ jobs:
           done
           if [ "${#packages[@]}" -gt 0 ]; then
             sudo rm -f /var/lib/man-db/auto-update
-            if [ -f /etc/apt/apt-mirrors.txt ]; then
-              sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt
-            fi
             if ! sudo apt-get install --yes --no-install-recommends "${packages[@]}"; then
               sudo apt-get update
               sudo apt-get install --yes --no-install-recommends "${packages[@]}"
