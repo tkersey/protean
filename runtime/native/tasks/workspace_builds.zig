@@ -1220,7 +1220,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .of(output.compiled),
                 ) else null;
             const reply = try workspaceBuildReply(self, a, program, output, reason);
-            const payload = try contracts.encodeOwned(wc.Reply, a, reply);
+            const payload = try reply.encodeOwned(a);
             defer a.free(payload);
             const bound = try data.invocation.encodeOwned(data.invocation.Result, a, .{
                 .request_identity = pending.request,
@@ -1293,7 +1293,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const observed =
                 try workspaceStoreSemantic(self, a, initial.id, input, output, response);
             const reply = try workspaceSemanticReply(self, a, initial.id, observed);
-            const payload = try contracts.encodeOwned(wc.Reply, a, reply);
+            const payload = try reply.encodeOwned(a);
             defer a.free(payload);
             const bound = try data.invocation.encodeOwned(data.invocation.Result, a, .{
                 .request_identity = pending.request,

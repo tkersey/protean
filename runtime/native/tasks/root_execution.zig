@@ -65,6 +65,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const toJson = values.toJson;
         const unclaim = Scheduling.unclaim;
         const workspaceContentCustody = Programs.workspaceContentCustody;
+        const findCandidateRow = Observations.findCandidateRow;
+        const findRuntimeRow = Programs.findRuntimeRow;
         const workspaceIds = Recovery.workspaceIds;
         const workspaceProgram = Programs.workspaceProgram;
         const workspaceValueReference = Contexts.workspaceValueReference;
@@ -578,42 +580,48 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     kind: @FieldType(wc.Ref, "kind"),
                 ) !void {
                     const id = wp.identity(ref, kind) catch return error.InvalidResultReference;
-                    const custody_id =
-                        try workspaceContentCustody(this.allocator, this.task, id);
-                    switch (kind) {
-                        .program => {
-                            const bytes = (try store(this.service).recordBytes(
-                                this.allocator,
-                                "workspace_program",
-                                custody_id,
-                                this.task,
-                            )) orelse return error.InvalidResultReference;
-                            this.allocator.free(bytes);
-                            var program = try workspaceProgram(
-                                this.service,
-                                this.allocator,
-                                this.task,
-                                id,
-                            );
-                            defer program.deinit();
-                        },
-                        .value => {
-                            const bytes = (try store(this.service).recordBytes(
-                                this.allocator,
-                                "workspace_value",
-                                custody_id,
-                                this.task,
-                            )) orelse return error.InvalidResultReference;
-                            this.allocator.free(bytes);
-                            _ = try workspaceValueReference(
-                                this.service,
-                                this.allocator,
-                                this.task,
-                                ref,
-                            );
-                        },
-                        else => return error.InvalidResultReference,
+                    const a = this.allocator;
+                    const host = this.service;
+                    if (kind == .program) {
+                        try this.requireContentRecord("workspace_program", id);
+                        var program = try workspaceProgram(host, a, this.task, id);
+                        defer program.deinit();
+                        return;
                     }
+                    switch (try ref.evidenceKind()) {
+                        .value => {
+                            try this.requireContentRecord("workspace_value", id);
+                            _ = try workspaceValueReference(host, a, this.task, ref);
+                        },
+                        .runtime => {
+                            var row = (findRuntimeRow(host, a, this.task, id) catch |err|
+                                switch (err) {
+                                    error.InvalidRuntime => return error.InvalidResultReference,
+                                    else => return err,
+                                }) orelse return error.InvalidResultReference;
+                            row.deinit();
+                        },
+                        .candidate => {
+                            var row = (findCandidateRow(host, a, this.task, id) catch |err|
+                                switch (err) {
+                                    error.InvalidCandidate => return error.InvalidResultReference,
+                                    else => return err,
+                                }) orelse return error.InvalidResultReference;
+                            row.deinit();
+                        },
+                    }
+                }
+                fn requireContentRecord(
+                    this: @This(),
+                    comptime record_kind: []const u8,
+                    id: state.Digest,
+                ) !void {
+                    const a = this.allocator;
+                    const key = try workspaceContentCustody(a, this.task, id);
+                    const db = store(this.service);
+                    const bytes = try db.recordBytes(a, record_kind, key, this.task) orelse
+                        return error.InvalidResultReference;
+                    a.free(bytes);
                 }
             };
         }

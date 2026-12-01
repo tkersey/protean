@@ -167,26 +167,39 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try requireSemanticPolicy(self, d.root, d.checker.bytes);
             return saved;
         }
+        pub fn findCandidateRow(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            digest: state.Digest,
+        ) !?contracts.Decoded(workspace.Candidate) {
+            const key = try workspaceContentCustody(a, task_id, digest);
+            const bytes = try store(self).recordBytes(a, "workspace_candidate", key, task_id) orelse
+                return null;
+            defer a.free(bytes);
+            var row = try contracts.decodeOwned(workspace.Candidate, a, bytes);
+            errdefer row.deinit();
+            if (!std.meta.eql(row.value.task, task_id) or !std.meta.eql(row.value.id, key) or
+                !std.meta.eql(row.value.artifact.digest, digest)) return error.InvalidCandidate;
+            return row;
+        }
         pub fn retainedCandidate(
             self: *Self,
             a: std.mem.Allocator,
             task_id: state.TaskId,
             digest: state.Digest,
         ) !contracts.Decoded(workspace.Candidate) {
-            const id = try workspaceContentCustody(a, task_id, digest);
-            var saved =
-                try record(self, workspace.Candidate, a, "workspace_candidate", id, task_id);
+            var saved = try findCandidateRow(self, a, task_id, digest) orelse
+                return error.CorruptState;
             errdefer saved.deinit();
             const value = saved.value;
             const bytes =
                 try contracts.encodeOwned(workspace.CandidateArtifact, a, value.description);
             defer a.free(bytes);
-            if (!std.meta.eql(value.task, task_id) or !std.meta.eql(value.id, id) or
-                !std.meta.eql(value.artifact, state.Reference{
-                    .digest = storage.digest(bytes),
-                    .bytes = bytes.len,
-                }) or !std.meta.eql(value.artifact.digest, digest) or
-                value.description.version != 1) return error.InvalidCandidate;
+            if (!std.meta.eql(value.artifact, state.Reference{
+                .digest = storage.digest(bytes),
+                .bytes = bytes.len,
+            }) or value.description.version != 1) return error.InvalidCandidate;
             var program = try self.workspaceProgram(a, task_id, value.program);
             defer program.deinit();
             if (!std.meta.eql(program.value.description.image, value.description.guest))

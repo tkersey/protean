@@ -76,6 +76,7 @@ pub const testing = if (@import("builtin").is_test) struct {
     pub const digest_observation = @import("protean_content").observation;
     pub const archive = @import("archive.zig");
     pub const evaluator = @import("protean_evaluator");
+    pub const root_execution = @import("tasks/root_execution.zig");
     pub const root_turns = @import("root_turns.zig");
     pub const Connection = @import("host.zig").Connection;
     pub const workspace_publication = @import("tasks/workspace_publication.zig");

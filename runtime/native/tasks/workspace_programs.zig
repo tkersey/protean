@@ -224,14 +224,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !SelectedRuntime {
             return selectRuntime(self, a, task, selector, program, true);
         }
-        fn runtimeRow(
+        pub fn findRuntimeRow(
             self: *Self,
             a: std.mem.Allocator,
             task: state.TaskId,
             selector: state.Digest,
-        ) !contracts.Decoded(workspace.Runtime) {
-            const legacy = try workspace.custodyId(a, task, selector);
-            for ([2]state.Digest{ selector, legacy }) |key| {
+        ) !?contracts.Decoded(workspace.Runtime) {
+            for ([_]bool{ false, true }) |legacy| {
+                const key = if (legacy) try workspace.custodyId(a, task, selector) else selector;
                 const bytes = try store(self).recordBytes(
                     a,
                     "workspace_runtime",
@@ -246,7 +246,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     !std.meta.eql(selected.digest, selector)) return error.InvalidRuntime;
                 return saved;
             }
-            return error.CorruptState;
+            return null;
         }
         fn runtimeGuest(
             self: *Self,
@@ -286,7 +286,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             requested: ?state.Digest,
             metadata: bool,
         ) !SelectedRuntime {
-            var saved = try runtimeRow(self, a, task, selector);
+            var saved = try findRuntimeRow(self, a, task, selector) orelse
+                return error.CorruptState;
             errdefer saved.deinit();
             const row = saved.value;
             const guest = try runtimeGuest(self, a, row, requested);

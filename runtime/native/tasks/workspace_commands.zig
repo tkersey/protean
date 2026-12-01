@@ -118,9 +118,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer parent.deinit();
             var observers = Observers.CurrentObservers.init(a, task_id, parent.value.event_high);
             defer observers.deinit();
-            return workspaceCommandFromIn(self, a, operation_id, task_id, admitted, basis, .{
-                .current = &observers,
-            });
+            const scope: Observers.ObserverScope = .{ .current = &observers };
+            const reply =
+                try workspaceCommandFromIn(self, a, operation_id, task_id, admitted, basis, scope);
+            return reply.checked();
         }
         pub fn workspaceCommandFromIn(
             self: *Self,

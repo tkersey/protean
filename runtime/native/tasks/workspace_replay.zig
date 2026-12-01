@@ -1140,7 +1140,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     &operation_id,
                 ),
             };
-            if (!same(reply, try contracts.encodeOwned(wc.Reply, a, expected)))
+            if (!same(reply, try expected.encodeOwned(a)))
                 return error.InvalidArchive;
         }
         fn validateWorkspaceAuthorizationFailure(
@@ -1153,7 +1153,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !same(saved.evidence.rejected.code.bytes, @errorName(err)))
                 return error.InvalidArchive;
             const rejected = try workspaceRejection(a, @errorName(err), null);
-            const expected = try contracts.encodeOwned(wc.Reply, a, rejected);
+            const expected = try rejected.encodeOwned(a);
             if (!same(reply, expected)) return error.InvalidArchive;
         }
         fn validateWorkspaceReplyIdentity(

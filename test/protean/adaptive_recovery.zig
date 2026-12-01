@@ -4082,6 +4082,159 @@ fn submitWorkspaceRecovery(
 
 const ProviderFixture = @import("projection_recovery.zig").Fixture;
 
+test "adaptive workspace reply evidence kinds preserve the wire contract" {
+    const c = protean.contracts;
+    const a = std.testing.allocator;
+    for (std.enums.values(@FieldType(c.workspace.Ref, "kind"))) |kind| {
+        const reply: c.workspace.Reply = .{
+            .disposition = .observed,
+            .observation_json = .{ .bytes = "{}" },
+            .evidence = .{ .kind = kind, .id = .{ .bytes = &(@as([64]u8, @splat('0'))) } },
+        };
+        switch (kind) {
+            .value, .runtime, .candidate => {
+                const bytes = try reply.encodeOwned(a);
+                defer a.free(bytes);
+                const wire_bytes = try c.encodeOwned(c.workspace.Reply, a, reply);
+                defer a.free(wire_bytes);
+                try std.testing.expectEqualSlices(u8, wire_bytes, bytes);
+            },
+            else => try std.testing.expectError(error.InvalidResultReference, reply.encodeOwned(a)),
+        }
+    }
+}
+
+test "adaptive workspace runtime evidence survives stop" {
+    try finishWithRuntimeEvidence(false);
+}
+
+test "adaptive workspace runtime evidence supports a report" {
+    try finishWithRuntimeEvidence(true);
+}
+
+fn finishWithRuntimeEvidence(report: bool) !void {
+    const support = @import("workspace_test_support.zig");
+    var f: ProviderFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const roots = [_][32]u8{try support.packagedRoot(f.service.roots)};
+    f.service.profile.semantic_construction = .{
+        .roots = &roots,
+        .checkers = &.{kosmos.Compiler.checker_identity},
+    };
+    const sibling = try @import("projection_recovery.zig").sibling(&f);
+    const derived = try f.perform(.{ .program = .{ .command = .{ .derive = .{
+        .ancestor = .{ .work = .{
+            .expected = .{
+                .work = try support.workspaceRef(f.permanent, .work, sibling.id),
+                .execution_revision = sibling.execution_revision,
+                .control_revision = sibling.control_revision,
+            },
+            .realization_revision = sibling.realization_revision,
+        } },
+        .program = try support.workspaceRef(f.permanent, .program, sibling.program),
+        .proposal = .{ .json_text = .{ .bytes = try packagedCandidateProposal(&f) } },
+    } } } });
+    const candidate = try f.ref(derived, "candidate");
+    try std.testing.expectEqual(.candidate, candidate.kind);
+    const validated = try f.attempt(.{ .program = .{ .command = .{ .validate = .{
+        .candidate = candidate,
+    } } } });
+    const runtime = try f.ref(validated.object.get("observation").?, "runtime");
+    try std.testing.expectEqual(.runtime, runtime.kind);
+    const index = try native.json.numberInteger(u64, try native.json.canonical(
+        f.permanent,
+        validated.object.get("evidence_index") orelse return error.MissingRuntimeEvidence,
+    ));
+    const statement = "The derived runtime passed validation.";
+    try f.send(if (report) .{ .report = .{
+        .summary = .{ .bytes = statement },
+        .claims = .{ .items = &.{.{
+            .kind = .observation,
+            .statement = .{ .bytes = statement },
+            .reasoning = .{ .bytes = "" },
+            .evidence_indices = .{ .items = &.{index} },
+        }} },
+        .limitations = .{ .items = &.{} },
+    } } else .{ .stop = .{ .reason = .{ .bytes = statement } } });
+    const output = providerOutput(&f) catch |err| {
+        try printLastTaskEvent(&f);
+        return err;
+    };
+    try std.testing.expectEqual(2, output.evidence.items.len);
+    try std.testing.expectEqualDeep(candidate, output.evidence.items[0].workspace);
+    try std.testing.expectEqual(1, index);
+    try std.testing.expectEqualDeep(runtime, output.evidence.items[index].workspace);
+    if (report) {
+        const indices = output.result.report.claims.items[0].evidence_indices.items;
+        try std.testing.expectEqualSlices(u64, &.{index}, indices);
+    } else {
+        try std.testing.expectEqualStrings(statement, output.result.no_result.bytes);
+        try checkRuntimeEvidenceCustody(&f, output);
+    }
+}
+
+fn checkRuntimeEvidenceCustody(f: *ProviderFixture, output: t.Output) !void {
+    const Root = native.testing.root_execution.Operations(t, @TypeOf(f.service));
+    const a = f.permanent;
+    var owner = try f.service.task(a, f.task);
+    defer owner.deinit();
+    const second = try f.service.submit(a, "second-owner", .{ .task = .{
+        .bytes = "Independent",
+    } });
+    var foreign = try f.service.task(a, second.receipt.task);
+    defer foreign.deinit();
+    var isolated = output;
+    isolated.programs.items = &.{};
+    isolated.receipts.items = &.{};
+    for (output.evidence.items) |ref| {
+        var item = [_]t.EvidenceReference{ref};
+        isolated.evidence.items = &item;
+        try Root.validateResult(&f.service, t.Output, a, owner.value, isolated);
+        try std.testing.expectError(
+            error.InvalidResultReference,
+            Root.validateResult(&f.service, t.Output, a, foreign.value, isolated),
+        );
+        item[0].workspace.id.bytes = &(@as([64]u8, @splat('0')));
+        try std.testing.expectError(
+            error.InvalidResultReference,
+            Root.validateResult(&f.service, t.Output, a, owner.value, isolated),
+        );
+    }
+    isolated.evidence.items = &.{.{ .workspace = output.programs.items[0] }};
+    try std.testing.expectError(
+        error.InvalidResultReference,
+        Root.validateResult(&f.service, t.Output, a, owner.value, isolated),
+    );
+}
+
+fn printLastTaskEvent(f: *ProviderFixture) !void {
+    const task = (try f.service.task(f.permanent, f.task)).value;
+    const tail = try f.namespace.store.eventsAfter(f.permanent, f.task, task.event_high - 1, 1);
+    const event = (try protean.contracts.decodeOwned(
+        native.testing.state.Event,
+        f.permanent,
+        tail[0],
+    )).value;
+    std.debug.print("schedule={s} blocker={any} event={s} {s}\n", .{
+        @tagName(task.schedule), task.blocker, @tagName(event.kind), event.data.bytes,
+    });
+}
+
+fn packagedCandidateProposal(f: *ProviderFixture) ![]const u8 {
+    var arena = std.heap.ArenaAllocator.init(f.a);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = try @import("workspace_test_support.zig").packagedRuntime(f.service.roots, a);
+    const digest = native.evaluator.referenceOf(bytes).digest;
+    const exported = try kosmos.Compiler.exportSource(a, bytes, digest, .{});
+    const document: native.program_construction.CandidateDocument = .{ .version = 1, .proposal = .{
+        .selected = exported.source.lowering.selected.module,
+        .steps = &.{},
+    } };
+    return native.source_records.encodeRecord(@TypeOf(document), f.permanent, document);
+}
+
 fn providerQuestion(f: *ProviderFixture) !native.testing.state.Question {
     for (0..16384) |_| {
         var scratch = std.heap.ArenaAllocator.init(f.a);

@@ -705,7 +705,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 reply.value,
             );
             const replayed = try workspaceBuildReply(self, a, program, output.value, output.reason);
-            const payload = try contracts.encodeOwned(wc.Reply, a, replayed);
+            const payload = try replayed.encodeOwned(a);
             const result = try data.invocation.encodeOwned(data.invocation.Result, a, .{
                 .request_identity = pending.request,
                 .value = payload,
@@ -736,7 +736,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 selector,
             );
             const expected_reply = try workspaceSemanticReply(self, a, task_id, observed);
-            const encoded = try contracts.encodeOwned(wc.Reply, a, expected_reply);
+            const encoded = try expected_reply.encodeOwned(a);
             defer a.free(encoded);
             if (!same(encoded, expected)) return error.InvalidArchive;
         }

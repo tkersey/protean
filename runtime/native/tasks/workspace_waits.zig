@@ -131,7 +131,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             observation: wc.Reply,
             evidence: workspace.ReplyEvidence,
         ) !Step {
-            const reply = try contracts.encodeOwned(wc.Reply, a, observation);
+            const reply = try observation.encodeOwned(a);
             defer a.free(reply);
             const bound = try data.invocation.encodeOwned(data.invocation.Result, a, .{
                 .request_identity = pending.request,
