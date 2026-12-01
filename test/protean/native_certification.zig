@@ -933,6 +933,55 @@ test "native_certification. an idle expensive stream's window cannot hold back a
     try std.testing.expectEqual(0, stored.target);
 }
 
+test "native_certification. two services count every selection of one stream" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    const path = try fixture.path("shared-stream");
+    var pair: certification.Pair = undefined;
+    {
+        var namespace = try native.Namespace.open(a, std.testing.io, path);
+        defer expectCleanup(namespace.close());
+        var first = try fixture.open(&namespace, false);
+        defer expectCleanup(first.close(fixture.arena.allocator()));
+        try warm(&first, a, certification.probation);
+        _ = try drain(&first);
+        var second = try fixture.open(&namespace, false);
+        defer expectCleanup(second.close(fixture.arena.allocator()));
+        const services = [_]*@TypeOf(first){ &first, &second };
+        pair = try rewrittenPair(a, first.certifier.?);
+        const estimate = (try first.certifier.?.pairState(pair)).estimate;
+        for (services) |service| {
+            const owner = service.certifier.?;
+            owner.frozen = std.time.ns_per_s;
+            const initial = try owner.adaptive(adaptive_subject, pair, estimate, owner.now());
+            try std.testing.expectEqual(null, initial);
+        }
+        for (services) |service| {
+            const owner = service.certifier.?;
+            _ = (try reselect(owner, adaptive_subject, pair, estimate)) orelse
+                return error.SelectionStranded;
+            const source = service.roots.source();
+            try surrenderBySettlement(&namespace, owner, source, adaptive_subject, pair);
+        }
+    }
+    var namespace = try native.Namespace.open(a, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    try std.testing.expectEqual(2, (try owner.ledger(adaptive_subject.task)).selections);
+    const id = certification.Stream.id(adaptive_subject.task, pair);
+    const row = (try namespace.store.certification(
+        a,
+        @backingInt(certification.Kind.adaptive_stream),
+        &id,
+    )).?;
+    defer a.free(row);
+    try std.testing.expectEqual(2, std.mem.bytesToValue(certification.Stream, row).selections);
+}
+
 test "native_certification. two local services serialize the outstanding adaptive right" {
     const a = std.testing.allocator;
     var fixture: IdentityFixture = undefined;

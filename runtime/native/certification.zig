@@ -987,18 +987,25 @@ pub const Owner = struct {
 
     fn stream(self: *Owner, task: state.TaskId, pair: Pair) !*Stream {
         const id = Stream.id(task, pair);
+        const stored = try self.storedStream(id, task, pair);
         const entry = try self.streams.getOrPut(self.allocator, id);
-        if (entry.found_existing) return entry.value_ptr;
-        errdefer _ = self.streams.remove(id);
-        const stored = try self.body(.adaptive_stream, &id, self.allocator);
-        entry.value_ptr.* = if (stored) |bytes| known: {
-            defer self.allocator.free(bytes);
-            const value = try decode(Stream, bytes);
-            const address = Stream.id(value.task, value.pair.toPair());
-            if (!std.meta.eql(address, id)) return error.CorruptState;
-            break :known value;
-        } else .{ .task = task, .pair = .of(pair) };
+        if (entry.found_existing and entry.value_ptr.selections == stored.selections)
+            return entry.value_ptr;
+        var value = stored;
+        if (entry.found_existing)
+            value.opportunities = @max(value.opportunities, entry.value_ptr.opportunities);
+        entry.value_ptr.* = value;
         return entry.value_ptr;
+    }
+
+    fn storedStream(self: *Owner, id: Stream.Address, task: state.TaskId, pair: Pair) !Stream {
+        const bytes = try self.body(.adaptive_stream, &id, self.allocator) orelse
+            return .{ .task = task, .pair = .of(pair) };
+        defer self.allocator.free(bytes);
+        const value = try decode(Stream, bytes);
+        if (!std.meta.eql(Stream.id(value.task, value.pair.toPair()), id))
+            return error.CorruptState;
+        return value;
     }
 
     fn putStream(self: *Owner, value: Stream) !void {
@@ -1489,7 +1496,8 @@ pub const Owner = struct {
             const account_value = try self.refreshAccount(subject.task, self.now());
             if (account_value.ledger.eligible != 0) try self.putLedger(account_value.ledger);
         }
-        if (self.streams.get(Stream.id(subject.task, pair))) |window| try self.putStream(window);
+        if (self.streams.contains(Stream.id(subject.task, pair)))
+            try self.putStream((try self.stream(subject.task, pair)).*);
         var value = try self.pairState(pair);
         var queued = false;
         const probationary = value.publications < probation;
