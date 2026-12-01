@@ -51,6 +51,7 @@ pub const Kind = enum(u8) {
     adaptive_authority = 13,
     adaptive_selection = 17,
     adaptive_stream = 18,
+    report = 19,
 };
 
 pub const Code = extern struct {
@@ -106,6 +107,7 @@ pub const PairState = extern struct {
     estimate: u64 = estimate_default,
     fenced: u64 = 0,
     witness: Witness = .{},
+    hold_wall_nanoseconds: u64 = 0,
 };
 
 pub const Obligation = enum(u64) { probation, adaptive };
@@ -130,6 +132,7 @@ pub const Job = extern struct {
     lost: u64 = 0,
     runs: u64 = 0,
     bytes: u64,
+    queued_at: u64 = 0,
 
     pub fn subject(self: Job) Subject {
         return .{ .task = self.task, .work = if (self.has_work != 0) self.work else null };
@@ -201,6 +204,13 @@ pub const Stream = extern struct {
 };
 
 const Lease = extern struct { high_water: u64 };
+
+pub const Report = extern struct {
+    base_publications: u64 = 0,
+    evidence_high_water: u64 = 0,
+
+    const id = "report";
+};
 pub const AttemptKeys = struct {
     issued: u64 = 0,
     durable: u64 = 0,
@@ -280,10 +290,30 @@ pub const Statistics = struct {
     interrupted: u64 = 0,
     residual: u64 = 0,
     lost: u64 = 0,
+    first32_publications: u64 = 0,
+    first32_publications_compared: u64 = 0,
+    first32_refusals: u64 = 0,
+    first32_refusals_compared: u64 = 0,
+    hold_wall_nanoseconds: u64 = 0,
+    oldest_pending_age_nanoseconds: u64 = 0,
+    evidence_retained_bytes: u64 = 0,
+    evidence_high_water_bytes: u64 = 0,
+    base_publications: u64 = 0,
+    t_share_permille: u64 = 0,
+    adaptive_earned_nanoseconds: u64 = 0,
+    adaptive_spent_nanoseconds: u64 = 0,
+    adaptive_rate_permille: u64 = 0,
+    adaptive_opportunities: u64 = 0,
+    adaptive_selections: u64 = 0,
+    unreconciled_reserved_nanoseconds: u64 = 0,
+    unreconciled_selections: u64 = 0,
+    escrowed_rights: u64 = 0,
+    overrun_nanoseconds: u64 = 0,
 };
 
 pub const Held = struct {
     cost: u64,
+    wall: u64 = 0,
     subject: Subject,
     key: Key,
     pair: Pair,
@@ -1249,6 +1279,7 @@ pub const Owner = struct {
         if (try Certification.fenced(self.host, certified.pair)) return .fenced;
         if (!holding) return .{ .release = null };
         const attempt = certified.attempt orelse return .incomplete;
+        const wall_started = self.now();
         const artifact = certified.pair.artifact;
         const replayed = self.foreground(artifact, source, attempt.record) catch |err| {
             if (retryable(err) or kosmos.Scope.code(err) == error.Busy) return .deferred;
@@ -1264,6 +1295,7 @@ pub const Owner = struct {
         return switch (verdict) {
             .agreement => .{ .release = .{
                 .cost = compared.cost,
+                .wall = self.now() -| wall_started,
                 .subject = subject,
                 .key = attempt.key,
                 .pair = certified.pair,
@@ -1384,7 +1416,9 @@ pub const Owner = struct {
         try self.namespace.refusals.flush(self.namespace);
         const certified = used orelse {
             _ = try self.takeSelection(subject, null, .publication, .surrender);
-            return;
+            var counters = try self.report();
+            counters.base_publications +|= 1;
+            return self.put(.report, Report.id, counters);
         };
         if (certified.attempt != null) _ = try self.register(certified.pair.artifact, source);
         if (try self.record(
@@ -1434,6 +1468,7 @@ pub const Owner = struct {
         if (held) |compared| {
             value.holds += 1;
             value.hold_nanoseconds +|= compared.cost;
+            value.hold_wall_nanoseconds +|= compared.wall;
             value.agreements += 1;
         } else if (capture) |attempt| {
             queued = try self.oblige(
@@ -1479,6 +1514,7 @@ pub const Owner = struct {
             .outcome = outcome,
             .estimate = selected orelse value.estimate,
             .bytes = attempt.bytes,
+            .queued_at = self.wall(),
         };
         if (attempt.record == null or (probationary and outcome == .refusal and
             try self.refusalFull(value.*)))
@@ -1534,6 +1570,24 @@ pub const Owner = struct {
         const id = std.mem.asBytes(&job.key);
         try self.put(.job, id, job);
         try self.namespace.store.putCertification(@backingInt(Kind.evidence), id, captured);
+        const queued = try self.jobs(self.allocator);
+        defer self.allocator.free(queued);
+        var retained: u64 = 0;
+        for (queued) |held| retained +|= held.bytes;
+        var counters = try self.report();
+        if (retained <= counters.evidence_high_water) return;
+        counters.evidence_high_water = retained;
+        try self.put(.report, Report.id, counters);
+    }
+
+    fn report(self: *Owner) !Report {
+        const bytes = try self.body(.report, Report.id, self.allocator) orelse return .{};
+        defer self.allocator.free(bytes);
+        return decode(Report, bytes);
+    }
+
+    fn wall(self: *Owner) u64 {
+        return instantOf(std.Io.Clock.real.now(self.io).nanoseconds);
     }
 
     fn exposureId(subject: Subject, pair: Pair) [16 + 32 + @sizeOf(Code)]u8 {
@@ -2123,17 +2177,81 @@ pub const Owner = struct {
         }
         const queued = try self.jobs(a);
         defer a.free(queued);
-        for (queued) |job| switch (job.phase) {
-            .pending => result.pending += 1,
-            .running => result.interrupted += 1,
-            .residual => result.residual += 1,
-        };
+        const instant = self.wall();
+        var oldest: u64 = instant;
+        for (queued) |job| {
+            switch (job.phase) {
+                .pending => result.pending += 1,
+                .running => result.interrupted += 1,
+                .residual => result.residual += 1,
+            }
+            result.evidence_retained_bytes +|= job.bytes;
+            if (job.phase != .residual and job.queued_at != 0) oldest = @min(oldest, job.queued_at);
+        }
+        result.oldest_pending_age_nanoseconds = instant -| oldest;
+        for (all) |value| coverage(&result, value, queued);
+        try self.overflowCoverage(&result, a);
+        const reported = try self.report();
+        const retained = result.evidence_retained_bytes;
+        result.evidence_high_water_bytes = @max(reported.evidence_high_water, retained);
+        result.base_publications = reported.base_publications;
+        const total = result.publications +| result.base_publications;
+        result.t_share_permille = if (total == 0) 0 else result.publications *| 1000 / total;
+        try self.rights(&result, a);
         const exposed = try self.suspects(a);
         defer a.free(exposed);
         result.suspects = exposed.len;
         return result;
     }
 
+    fn coverage(result: *Statistics, value: PairState, queued: []const Job) void {
+        var pending_publications: u64 = 0;
+        var pending_refusals: u64 = 0;
+        for (queued) |job| {
+            if (job.obligation != .probation or job.phase == .residual or
+                !std.meta.eql(job.pair, value.pair)) continue;
+            switch (job.outcome) {
+                .publication => pending_publications += 1,
+                .refusal => pending_refusals += 1,
+            }
+        }
+        const queued_publications = value.mandatory -| value.probation_refusals;
+        result.first32_publications +|= @min(value.publications, probation);
+        result.first32_publications_compared +|= queued_publications -| pending_publications;
+        result.first32_refusals +|= value.probation_refusals;
+        result.first32_refusals_compared +|= value.probation_refusals -| pending_refusals;
+        result.hold_wall_nanoseconds +|= value.hold_wall_nanoseconds;
+    }
+
+    fn overflowCoverage(self: *Owner, result: *Statistics, a: std.mem.Allocator) !void {
+        const kind = @backingInt(Kind.refusal_overflow);
+        const overflowed = try self.namespace.store.certifications(a, kind);
+        defer free(a, overflowed);
+        for (overflowed) |row| {
+            const value = try decode(Overflow, row);
+            if (value.obligation == .probation and value.outcome == .refusal)
+                result.first32_refusals +|= 1;
+        }
+    }
+
+    fn rights(self: *Owner, result: *Statistics, a: std.mem.Allocator) !void {
+        const ledgers = try self.namespace.store.certifications(a, @backingInt(Kind.ledger));
+        defer free(a, ledgers);
+        for (ledgers) |row| {
+            const value = try decode(Ledger, row);
+            result.adaptive_earned_nanoseconds +|= value.earned;
+            result.adaptive_spent_nanoseconds +|= value.spent +| value.overrun;
+            result.adaptive_opportunities +|= value.opportunities;
+            result.adaptive_selections +|= value.selections;
+            result.unreconciled_reserved_nanoseconds +|= value.reserved;
+            result.overrun_nanoseconds +|= value.overrun;
+        }
+        const earned = result.adaptive_earned_nanoseconds;
+        if (earned != 0) result.adaptive_rate_permille =
+            result.adaptive_spent_nanoseconds *| sampling_permille / earned;
+        result.unreconciled_selections = try self.count(.adaptive_selection);
+        result.escrowed_rights = try self.count(.adaptive_transfer);
+    }
 };
 
 fn divCeil(numerator: u64, denominator: u64) u64 {

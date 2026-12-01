@@ -1962,6 +1962,60 @@ test "native_certification. ping reports fences and suspect subjects to the oper
     try std.testing.expect(!std.mem.eql(u8, "0", try reported(witness, "sequence")));
 }
 
+test "native_certification. the operator report carries coverage, holds, backlog and rights" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("report"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    var frame = std.heap.ArenaAllocator.init(parent);
+    defer frame.deinit();
+    const a = frame.allocator();
+    try warm(&service, parent, certification.probation);
+    const queued = try pingReport(&service, &fixture, a);
+    try std.testing.expectEqualStrings("32", try reported(queued, "first32_publications"));
+    const age = try reported(queued, "oldest_pending_age_nanoseconds");
+    try std.testing.expect(!std.mem.eql(u8, "0", age));
+    const high_water = try reported(queued, "evidence_high_water_bytes");
+    try std.testing.expect(!std.mem.eql(u8, "0", high_water));
+    try std.testing.expectEqualStrings(high_water, try reported(queued, "evidence_retained_bytes"));
+    _ = try drain(&service);
+    const drained = try pingReport(&service, &fixture, a);
+    const compared = try reported(drained, "first32_publications_compared");
+    try std.testing.expectEqualStrings("32", compared);
+    const settled_age = try reported(drained, "oldest_pending_age_nanoseconds");
+    try std.testing.expectEqualStrings("0", settled_age);
+    try std.testing.expectEqualStrings("0", try reported(drained, "evidence_retained_bytes"));
+    const kept = try reported(drained, "evidence_high_water_bytes");
+    try std.testing.expectEqualStrings(high_water, kept);
+    const share = try std.fmt.parseInt(u64, try reported(drained, "t_share_permille"), 10);
+    try std.testing.expect(share > 0 and share <= 1000);
+    for ([_][]const u8{
+        "first32_refusals",    "first32_refusals_compared", "hold_wall_nanoseconds",
+        "base_publications",   "adaptive_rate_permille",    "escrowed_rights",
+        "overrun_nanoseconds", "adaptive_opportunities",
+    }) |name| _ = try reported(drained, name);
+    const pair = try rewrittenPair(parent, owner);
+    const estimate = (try owner.pairState(pair)).estimate;
+    owner.frozen = std.time.ns_per_s;
+    const first = try owner.adaptive(adaptive_subject, pair, estimate, owner.now());
+    try std.testing.expectEqual(null, first);
+    _ = (try reselect(owner, adaptive_subject, pair, estimate)).?;
+    const selected = try pingReport(&service, &fixture, a);
+    try std.testing.expectEqualStrings("1", try reported(selected, "unreconciled_selections"));
+    try std.testing.expectEqualStrings("1", try reported(selected, "adaptive_selections"));
+    try std.testing.expectEqualStrings(
+        try std.fmt.allocPrint(a, "{d}", .{estimate}),
+        try reported(selected, "unreconciled_reserved_nanoseconds"),
+    );
+    const earned = try reported(selected, "adaptive_earned_nanoseconds");
+    try std.testing.expect(!std.mem.eql(u8, "0", earned));
+}
+
 fn admittedCheckpoint(service: anytype, a: std.mem.Allocator) ![]u8 {
     const task = try submit(service, a, "constructed", text("constructed"));
     var value = try service.task(a, task);
