@@ -420,6 +420,7 @@ fn funded(source: *Site) !InFlight {
     const a = std.testing.allocator;
     try base.warm(&source.service, a, certification.probation);
     _ = try base.drain(&source.service);
+    source.owner().frozen = std.time.ns_per_s;
     const task = try base.submit(&source.service, a, "moving", base.text("move"));
     const job = try base.enqueueTaskSteps(&source.namespace, &source.service, .{ .task = task });
     try std.testing.expect(try source.service.certify());
@@ -633,7 +634,7 @@ test "native_certification. placement carries a selection made before settlement
         const subject: certification.Subject = .{ .task = task };
         owner.frozen = std.time.ns_per_s;
         try std.testing.expectEqual(null, try owner.adaptive(subject, any_pair, 10, owner.now()));
-        owner.frozen = owner.now() + std.time.ns_per_s;
+        owner.frozen = owner.now() + 20 * std.time.ns_per_s;
         choice = (try owner.adaptive(subject, any_pair, 10, owner.now())).?;
         try placed.configure(&source, target, task);
         const offered = try offer(&fixture, &source, task, "pending.bundle");

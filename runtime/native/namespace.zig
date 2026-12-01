@@ -233,6 +233,7 @@ pub const Namespace = struct {
     store: journal.Store,
     replay_active: std.atomic.Value(u64) = .init(0),
     identity: [32]u8,
+    accounts: @import("certification.zig").Accounts = .{},
     attempt_keys: @import("certification.zig").AttemptKeys = .{},
     degraded_durability: bool = false,
     refusals: @import("certification.zig").Refusals = .{},
@@ -581,6 +582,7 @@ pub const Namespace = struct {
             try self.database.destroy();
             self.store.deinit();
             self.refusals.deinit(self.allocator);
+            self.accounts.deinit(self.allocator);
             self.custody.deinit(self.allocator);
             _ = c.close(self.lock);
             _ = c.close(self.directory);

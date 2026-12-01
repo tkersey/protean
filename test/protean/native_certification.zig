@@ -631,12 +631,16 @@ fn settleSelected(
 
 fn expectBudget(owner: *certification.Owner, subject: certification.Subject) !void {
     const value = try owner.ledger(subject.task);
-    try std.testing.expect(value.spent + value.reserved <= value.earned);
+    try std.testing.expect(value.consumed() + value.reserved <= value.earned);
     const queued = try owner.jobs(std.testing.allocator);
     defer std.testing.allocator.free(queued);
     var outstanding: usize = 0;
     for (queued) |job| {
         if (job.obligation == .adaptive and std.meta.eql(job.task, subject.task)) outstanding += 1;
+    }
+    if (try owner.selection(subject.task)) |selection| {
+        try std.testing.expectEqual(value.outstanding, selection.key);
+        outstanding += 1;
     }
     try std.testing.expect(outstanding <= 1);
     try std.testing.expectEqual(outstanding == 0, value.outstanding.empty());
@@ -730,7 +734,7 @@ fn reselect(
     estimate: u64,
 ) !?certification.Key {
     for (0..64) |_| {
-        owner.frozen = owner.now() + 10 * estimate;
+        owner.frozen = owner.now() + 10 * @max(estimate, slice_charge);
         if (try owner.adaptive(subject, pair, estimate, owner.now())) |key| return key;
     }
     return null;
@@ -885,6 +889,193 @@ fn surrenderBySettlement(
     try namespace.commit("certification.test-surrender");
 }
 
+test "native_certification. queued probation allows a funded first adaptive comparison" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("unmeasured"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    owner.frozen = 1;
+    try warm(&service, a, certification.probation);
+    const pair = try rewrittenPair(a, owner);
+    const initial = try owner.pairState(pair);
+    try std.testing.expectEqual(certification.probation, initial.mandatory);
+    try std.testing.expectEqual(0, initial.replay_nanoseconds);
+    const image = fixture.application.image;
+    const guest = try evaluator.Program.open(a, service.roots.host(), image, .core);
+    defer expectCleanup(guest.close());
+    try std.testing.expect(!try publishUnderPressure(&service, guest, 1, true));
+    owner.frozen = owner.now() + 10 * slice_charge;
+    try std.testing.expect(try publishUnderPressure(&service, guest, 2, true));
+    const queued = try owner.pairState(pair);
+    try std.testing.expectEqual(1, queued.selected);
+    try std.testing.expectEqual(0, queued.replay_nanoseconds);
+    try expectBudget(owner, omitted_subject);
+    _ = try drain(&service);
+    const ledger = try owner.ledger(omitted_subject.task);
+    try std.testing.expect(ledger.spent > 0);
+    try expectBudget(owner, omitted_subject);
+}
+
+fn schedulingPairs(service: *IdentityFixture.Service) ![2]certification.Pair {
+    const owner = service.certifier.?;
+    const a = std.testing.allocator;
+    try warm(service, a, certification.probation);
+    _ = try drain(service);
+    const steady = try rewrittenPair(a, owner);
+    var rewritten = try owner.pairState(steady);
+    rewritten.pair.code[0] ^= 1;
+    try owner.namespace.store.begin();
+    defer owner.namespace.store.rollback();
+    try owner.namespace.store.putCertification(
+        @backingInt(certification.Kind.pair),
+        std.mem.asBytes(&rewritten.pair),
+        std.mem.asBytes(&rewritten),
+    );
+    try owner.namespace.commit("test.post-probation-stream");
+    return .{ steady, rewritten.pair.toPair() };
+}
+
+test "native_certification. a retiring stream cannot take an unfundable first slice" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("first-slice"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const pairs = try schedulingPairs(&service);
+    const work: certification.Subject = .{ .task = adaptive_subject.task, .work = @splat(1) };
+    const estimate = std.time.ns_per_ms;
+    owner.frozen = 1;
+    try std.testing.expectEqual(null, try owner.adaptive(adaptive_subject, pairs[0], estimate, 1));
+    owner.frozen = 1 + 10 * slice_charge - 10;
+    if (try owner.adaptive(adaptive_subject, pairs[0], estimate, owner.now())) |early| {
+        const source = service.roots.source();
+        try settleSelected(&namespace, owner, source, adaptive_subject, early, pairs[0]);
+        try std.testing.expect(!(try owner.work()));
+        try std.testing.expectEqual(null, try owner.selection(work.task));
+        try std.testing.expect(!(try owner.ledger(work.task)).outstanding.empty());
+        owner.frozen = owner.now() + 10;
+        const blocked = try owner.adaptive(work, pairs[1], estimate, owner.now());
+        try std.testing.expectEqual(null, blocked);
+        std.debug.print("First slice unfunded. Settled right blocked the rewritten stream.\n", .{});
+        return error.UnfundedSettledJobBlockedRewrittenStream;
+    }
+    try expectBudget(owner, work);
+    owner.frozen = owner.now() + 10;
+    const last = (try owner.adaptive(adaptive_subject, pairs[0], estimate, owner.now())).?;
+    const source = service.roots.source();
+    try settleSelected(&namespace, owner, source, adaptive_subject, last, pairs[0]);
+    try expectBudget(owner, work);
+    try std.testing.expectEqual(null, try owner.adaptive(work, pairs[1], estimate, owner.now()));
+    try std.testing.expect(try owner.work());
+    const steady_cost = (try owner.ledger(work.task)).consumed();
+    try std.testing.expect(steady_cost > 0);
+    owner.frozen = owner.now() + 10 * steady_cost;
+    const chosen = (try owner.adaptive(work, pairs[1], estimate, owner.now())) orelse
+        return error.FundedBurstStarved;
+    try settleSelected(&namespace, owner, source, work, chosen, pairs[1]);
+    try std.testing.expect(try owner.work());
+    try expectBudget(owner, work);
+    try std.testing.expect((try owner.ledger(work.task)).consumed() > steady_cost);
+}
+
+fn paidOpportunity(service: *IdentityFixture.Service, pair: certification.Pair, work: bool) !u64 {
+    const owner = service.certifier.?;
+    const subject: certification.Subject = .{
+        .task = adaptive_subject.task,
+        .work = if (work) @splat(1) else null,
+    };
+    const estimate = @as(u64, if (work) 20 else 10) * std.time.ns_per_ms;
+    const before = try owner.ledger(subject.task);
+    const key = try owner.adaptive(subject, pair, estimate, owner.now());
+    try expectBudget(owner, subject);
+    if (key) |chosen| {
+        try settleSelected(owner.namespace, owner, service.roots.source(), subject, chosen, pair);
+        try expectBudget(owner, subject);
+        try std.testing.expectEqual(estimate, (try owner.ledger(subject.task)).reserved);
+        try std.testing.expect(try owner.work());
+        try std.testing.expect((try owner.ledger(subject.task)).spent > before.spent);
+    } else try surrenderBySettlement(owner.namespace, owner, service.roots.source(), subject, pair);
+    try expectBudget(owner, subject);
+    return if (key != null) estimate else 0;
+}
+
+fn expectStreamShare(steady: u64, rewritten: u64, wall: u64, burst: u64) !void {
+    const total = steady + rewritten;
+    const expected: u64 = @intCast(@as(u128, total) * burst / (wall + burst));
+    const lag = @max(expected, rewritten) - @min(expected, rewritten);
+    if (lag > 20 * std.time.ns_per_ms)
+        std.debug.print("served {d} and {d}, expected {d} ns\n", .{ steady, rewritten, expected });
+    try std.testing.expect(lag <= 20 * std.time.ns_per_ms);
+}
+
+fn storedStream(namespace: *native.Namespace, pair: certification.Pair) !certification.Stream {
+    const a = std.testing.allocator;
+    const id = certification.Stream.id(adaptive_subject.task, pair);
+    const kind = @backingInt(certification.Kind.adaptive_stream);
+    const raw = (try namespace.store.certification(a, kind, &id)).?;
+    defer a.free(raw);
+    return std.mem.bytesToValue(certification.Stream, raw);
+}
+
+fn checkStreamShares(spacing: u64, duration: u64) !void {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("funded-share"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const pairs = try schedulingPairs(&service);
+    var other = try fixture.open(&namespace, false);
+    defer expectCleanup(other.close(a));
+    const start = 20 * std.time.ns_per_s;
+    var steady: u64 = 0;
+    var rewritten: u64 = 0;
+    var tick: u64 = 0;
+    const step = @min(std.time.ns_per_s, spacing);
+    while (tick <= start + duration) : (tick += step) {
+        service.certifier.?.frozen = tick + 1;
+        other.certifier.?.frozen = tick + 1;
+        if (tick % std.time.ns_per_s == 0)
+            steady += try paidOpportunity(&service, pairs[0], false);
+        if (tick >= start and (tick - start) % spacing == 0)
+            rewritten += try paidOpportunity(&other, pairs[1], true);
+        if (tick >= start and tick % std.time.ns_per_s == 0 and (tick - start) % spacing == 0)
+            try expectStreamShare(steady, rewritten, tick, tick - start);
+    }
+    const walls = [_]u64{ start + duration, duration };
+    for (pairs, [_]u64{ steady, rewritten }, walls) |pair, served, wall| {
+        const row = try storedStream(&namespace, pair);
+        try std.testing.expectEqual(served, row.served);
+        try std.testing.expectEqual(wall, row.eligible);
+    }
+    try std.testing.expect(steady > 0 and rewritten > 0);
+    const resumed = start + duration + 4 * @max(spacing, std.time.ns_per_s);
+    service.certifier.?.frozen = resumed;
+    try std.testing.expect(try paidOpportunity(&service, pairs[0], false) > 0);
+    other.certifier.?.frozen = resumed;
+    _ = try paidOpportunity(&other, pairs[1], true);
+    try std.testing.expectEqual(duration, (try storedStream(&namespace, pairs[1])).eligible);
+}
+
+test "native_certification. a dense rewritten burst receives its eligible share" {
+    try checkStreamShares(std.time.ns_per_s / 4, 32 * std.time.ns_per_s);
+}
+
+test "native_certification. a sparse rewritten burst receives its eligible share" {
+    try checkStreamShares(4 * std.time.ns_per_s, 128 * std.time.ns_per_s);
+}
+
 test "native_certification. an idle expensive stream's window cannot hold back another stream" {
     const a = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
@@ -904,7 +1095,7 @@ test "native_certification. an idle expensive stream's window cannot hold back a
     owner.frozen = std.time.ns_per_s;
     const first = try owner.adaptive(subject, cheap, cheap_estimate, owner.now());
     try std.testing.expectEqual(null, first);
-    owner.frozen = owner.now() + std.time.ns_per_s;
+    owner.frozen = owner.now() + 10 * slice_charge;
     _ = (try owner.adaptive(subject, cheap, cheap_estimate, owner.now())).?;
     const source = service.roots.source();
     try surrenderBySettlement(&namespace, owner, source, subject, cheap);
@@ -932,6 +1123,15 @@ test "native_certification. an idle expensive stream's window cannot hold back a
     const stored = std.mem.bytesToValue(certification.Stream, row);
     try std.testing.expectEqual(2, stored.selections);
     try std.testing.expectEqual(0, stored.target);
+    owner.frozen = owner.now() + std.time.ns_per_s;
+    try std.testing.expectEqual(
+        null,
+        try owner.adaptive(subject, expensive, expensive_estimate, owner.now()),
+    );
+    _ = (try owner.adaptive(subject, cheap, cheap_estimate, owner.now())) orelse
+        return error.UnfundedPeerHeldBack;
+    try surrenderBySettlement(&namespace, owner, source, subject, cheap);
+    try expectBudget(owner, subject);
 }
 
 test "native_certification. two services count every selection of one stream" {
@@ -1004,10 +1204,9 @@ test "native_certification. two local services serialize the outstanding adaptiv
         owner.frozen = std.time.ns_per_s;
         const initial = try owner.adaptive(adaptive_subject, pair, estimate, owner.now());
         try std.testing.expectEqual(null, initial);
-        owner.frozen = owner.now() + 10 * estimate;
+        owner.frozen = owner.now() + 10 * slice_charge;
     }
     const chosen = (try owners[0].adaptive(adaptive_subject, pair, estimate, owners[0].now())).?;
-    owners[1].frozen = owners[1].now() + 10 * estimate;
     const competing = try owners[1].adaptive(adaptive_subject, pair, estimate, owners[1].now());
     try std.testing.expect((try owners[1].ledger(adaptive_subject.task)).available() >= estimate);
     try std.testing.expectEqual(null, competing);
@@ -1019,6 +1218,7 @@ test "native_certification. two local services serialize the outstanding adaptiv
     }
     const source = first.roots.source();
     try settleSelected(&namespace, owners[0], source, adaptive_subject, chosen, pair);
+    try retainLegacyReservation(&namespace, try owners[0].ledger(adaptive_subject.task));
     for (owners) |owner| {
         try std.testing.expect(!try owner.work());
         const outstanding = try onlyJob(owner);
@@ -1031,7 +1231,20 @@ test "native_certification. two local services serialize the outstanding adaptiv
         try expectBudget(owner, adaptive_subject);
     }
     try checkLegacyCharge(&namespace, owners[0], try onlyJob(owners[0]));
-    try checkSharedWall(&namespace, owners, source, pair, estimate);
+    try checkSharedWall(&namespace, owners, source, pair, slice_charge);
+}
+
+fn retainLegacyReservation(namespace: *native.Namespace, saved: certification.Ledger) !void {
+    var balance = saved;
+    balance.spent = balance.earned - balance.reserved;
+    try namespace.store.begin();
+    defer namespace.store.rollback();
+    try namespace.store.putCertification(
+        @backingInt(certification.Kind.ledger),
+        &balance.task,
+        std.mem.asBytes(&balance),
+    );
+    try namespace.commit("test.legacy-underfunded-first-slice");
 }
 
 fn checkLegacyCharge(
@@ -2647,7 +2860,7 @@ test "native_certification. retrying a selected refusal settlement preserves one
     const subject: certification.Subject = .{ .task = @splat(7) };
     var instant: u64 = 1;
     const key = for (0..certification.window_max) |_| {
-        instant += 10 * @max(1, estimate);
+        instant += 10 * @max(slice_charge, estimate);
         owner.frozen = instant;
         if (try owner.adaptive(subject, any_pair, estimate, instant)) |chosen| break chosen;
     } else return error.UnselectedOpportunity;
@@ -3407,10 +3620,11 @@ test "native_certification. a superseding publication surrenders only its own su
     defer expectCleanup(service.close(a));
     const owner = service.certifier.?;
     try std.testing.expectEqual(null, try owner.adaptive(subject, any_pair, 10, 1));
-    const choice = (try owner.adaptive(subject, any_pair, 10, 101)).?;
+    const funded = 1 + 10 * slice_charge;
+    const choice = (try owner.adaptive(subject, any_pair, 10, funded)).?;
     const source = service.roots.source();
     const other: certification.Subject = .{ .task = subject.task };
-    try std.testing.expectEqual(null, try owner.adaptive(other, any_pair, 1, 200));
+    try std.testing.expectEqual(null, try owner.adaptive(other, any_pair, 1, funded + 100));
     try namespace.store.begin();
     defer namespace.store.rollback();
     try owner.settle(other, 1, null, source, null);

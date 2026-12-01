@@ -320,8 +320,8 @@ and up to 64 queued refusal captures per pair during probation. Completing a
 refusal job frees its slot. Refusals take pair ordinals and have a separate
 retention allowance.
 
-Every omission is recorded with the pair and its settlement ordinal in the same
-transaction. The row identifies the task, optional work, revision, outcome,
+The namespace records a missed probationary capture or a dropped refusal with
+the pair and its settlement ordinal in the same transaction. The row identifies the task, optional work, revision, outcome,
 obligation, reason and replay estimate. When capture bytes existed, the row also
 retains the attempt key and original byte count. The operator report keeps the
 chronological first-32 counters and reports publications and refusals across the
@@ -330,8 +330,20 @@ Later comparisons can complete the 32 captures while the chronological first-32
 coverage still shows its original shortfall. Omitted evidence earns no verdict.
 
 Adaptive certification earns 100 ms of replay CPU per second of eligible task
-wall time. Selection seals the attempt key and reserves its estimate in the
-same writer transaction. The task holds that right until surrender, completion,
+wall time. Each task has one account shared by its local services. A stream is
+one task and rewritten pair. Its opportunity gap sets its sampling window and
+idle horizon. Consecutive opportunities within twice the smoothed gap add
+eligible time. A longer pause starts a new cadence. The namespace persists
+eligible time and service at the reserved estimate with stream settlements
+and selections. A funded stream keeps its target and yields to a funded live peer
+that can reach its target at its next opportunity and has received less service
+per eligible nanosecond. Once a peer's horizon expires, the other streams can
+use the task's available credit.
+
+The stream seed and selection count determine prospective sample positions
+before execution. Available credit must cover the greater of the estimate and
+the minimum first slice. Selection seals the attempt key and reserves the
+estimate in the same writer transaction. The task holds that right until surrender, completion,
 or close with an unfunded residual. Before running one recorded step, the owner
 seals the worker epoch, slice number, fuel, and full nanosecond charge. The worker
 executes in a fresh instance of the native executable with equal soft and hard
