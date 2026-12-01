@@ -775,7 +775,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(input_bytes);
             const task_name = std.fmt.bytesToHex(task_id, .lower);
             if (store(self).transaction) return error.CompilerPreparationRequired;
-            const result = try build_job.runWithValidation(.{
+            const output_bytes = try build_job.run(.{
                 .allocator = a,
                 .io = self.io,
                 .authority = &self.profile.authority,
@@ -783,9 +783,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .profile = self.profile.bytes,
                 .environment = null,
             }, input_bytes);
-            const output_bytes = result.response;
             defer a.free(output_bytes);
-            if (result.validation) |fact| try Programs.rememberRuntimeValidation(self, fact);
             var input = try contracts.decodeOwned(build_job.Input, a, input_bytes);
             defer input.deinit();
             var output = try build_job.decodeOutput(a, output_bytes);
@@ -804,7 +802,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try contracts.encodeOwned(workspace.SemanticObservation, a, observed);
             defer a.free(observed_bytes);
             const observation = try store(self).putObject(observed_bytes);
-            return workspaceCommit(
+            const admission = try workspaceCommit(
                 self,
                 a,
                 parent.value,
@@ -819,6 +817,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .output = observed.output,
                 } },
             );
+            Programs.rememberWorkerValidation(self, a, input_bytes, output_bytes);
+            return admission;
         }
         fn workspaceStoreSemantic(
             self: *Self,

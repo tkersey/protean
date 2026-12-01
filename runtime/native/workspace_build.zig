@@ -136,20 +136,37 @@ fn encodeOutput(a: std.mem.Allocator, output: Output, reason: ?[]const u8) ![]u8
 }
 
 pub fn run(ctx: registry.Context, bytes: []const u8) ![]u8 {
-    return (try runWithValidation(ctx, bytes)).response;
-}
-
-const Result = struct { response: []u8, validation: ?CompilerFact = null };
-
-pub fn runWithValidation(ctx: registry.Context, bytes: []const u8) !Result {
     try ctx.checkCancellation();
     var input = try c.decodeOwned(Input, ctx.allocator, bytes);
     defer input.deinit();
-    return switch (input.value) {
-        .program => |program| .{ .response = try runProgram(ctx, program) },
-        .derive => |proposal| .{ .response = try runDerive(ctx, proposal) },
-        .validate => |candidate| runValidate(ctx, candidate),
+    switch (input.value) {
+        .program => |program| return runProgram(ctx, program),
+        .derive => |proposal| return runDerive(ctx, proposal),
+        .validate => |candidate| return runValidate(ctx, candidate),
+    }
+}
+
+pub fn validatedRuntime(
+    a: std.mem.Allocator,
+    prepared: []const u8,
+    response: []const u8,
+) !?CompilerFact {
+    var input = try c.decodeOwned(Input, a, prepared);
+    defer input.deinit();
+    const selected = switch (input.value) {
+        .validate => |value| value,
+        .program, .derive => return null,
     };
+    var output = try decodeOutput(a, response);
+    defer output.deinit();
+    if (output.value != .validation) return null;
+    if (output.value.validation.outcome != .validated) return null;
+    const content = @import("store.zig").Content;
+    return .derivedRuntime(
+        content.of(selected.candidate.bytes).reference,
+        content.of(selected.ancestor.bytes).reference,
+        selected.checker.bytes,
+    );
 }
 
 fn runProgram(ctx: registry.Context, input: ProgramInput) ![]u8 {
@@ -308,12 +325,12 @@ fn derive(ctx: registry.Context, input: DeriveInput) ![]u8 {
     return bytes;
 }
 
-fn runValidate(ctx: registry.Context, input: ValidateInput) !Result {
+fn runValidate(ctx: registry.Context, input: ValidateInput) ![]u8 {
     const started = std.Io.Clock.awake.now(ctx.io);
     var refusal: RefusalScope = .{ .capture_allocation = true };
     var code: []const u8 = "";
     var outcome: c.workspace.ValidationOutcome = .validated;
-    const fact: ?CompilerFact = refusal.run(validate, .{ ctx, input }) catch |err| failed: {
+    refusal.run(validate, .{ ctx, input }) catch |err| {
         code = refusal.caught(err).name();
         outcome = switch (@as(anyerror, err)) {
             error.OutOfMemory, error.Capacity, error.Limit => .resource_exhausted,
@@ -322,26 +339,21 @@ fn runValidate(ctx: registry.Context, input: ValidateInput) !Result {
             error.ArtifactUnavailable => .unavailable_dependency,
             else => .rejected,
         };
-        break :failed null;
     };
-    const response = try encodeOutput(ctx.allocator, .{ .validation = .{
+    return encodeOutput(ctx.allocator, .{ .validation = .{
         .outcome = outcome,
         .code = .{ .bytes = code },
         .compiler_nanoseconds = elapsed(ctx.io, started),
     } }, refusal.reason);
-    return .{ .response = response, .validation = fact };
 }
 
-fn validate(ctx: registry.Context, input: ValidateInput) !CompilerFact {
+fn validate(ctx: registry.Context, input: ValidateInput) !void {
     const a = ctx.allocator;
     try ctx.checkCancellation();
     const host = try inspectionHost(a);
     defer destroyHost(host);
-    const Content = @import("store.zig").Content;
-    const parent = Content.of(input.ancestor.bytes);
-    const ancestor = try host.admitRuntime(a, parent.bytes, parent.reference.digest);
-    const code = Content.of(input.candidate.bytes);
-    const candidate = try host.admitRuntime(a, code.bytes, code.reference.digest);
+    const ancestor = try admit(host, a, input.ancestor.bytes);
+    const candidate = try admit(host, a, input.candidate.bytes);
     const manifest = try host.runtimeManifest(candidate, a);
     defer a.free(manifest.text);
     const root = try host.approvedRootIdentity(ancestor);
@@ -352,7 +364,6 @@ fn validate(ctx: registry.Context, input: ValidateInput) !CompilerFact {
     }
     try host.validateRuntimeAgainst(candidate, ancestor, a, .{});
     try ctx.checkCancellation();
-    return .derivedRuntime(code.reference, parent.reference, input.checker.bytes);
 }
 
 test "record only a propagated Kosmos refusal in the active workspace scope" {

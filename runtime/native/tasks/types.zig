@@ -150,7 +150,6 @@ pub const Work = struct {
 };
 pub const WorkResult = union(enum) {
     acquired: []const u8,
-    validated_runtime: struct { response: []const u8, fact: CompilerFact },
     rederived: registry.RederivationFinding,
     not_sent,
     not_sent_with_reason: registry.EnvironmentFailure,

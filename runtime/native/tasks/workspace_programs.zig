@@ -61,10 +61,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Inspection = @import("workspace_inspection.zig").Operations(Types, Self);
         const Observations = @import("workspace_observations.zig").Operations(Types, Self);
         const Publication = @import("workspace_publication.zig").Operations(Types, Self);
-        pub fn rememberRuntimeValidation(self: *Self, fact: CompilerFact) !void {
+        pub fn rememberRuntimeValidation(self: *Self, fact: CompilerFact) void {
             const stamp = store(self).contentStamp();
             if (self.checked_workspace_runtimes.get(fact) == stamp) return;
-            try self.checked_workspace_runtimes.put(self.allocator, fact, stamp);
+            self.checked_workspace_runtimes.put(self.allocator, fact, stamp) catch |err|
+                switch (err) {
+                    error.OutOfMemory => return,
+                };
+        }
+        pub fn rememberWorkerValidation(
+            self: *Self,
+            a: std.mem.Allocator,
+            prepared: []const u8,
+            response: []const u8,
+        ) void {
+            const fact = build_job.validatedRuntime(a, prepared, response) catch return;
+            rememberRuntimeValidation(self, fact orelse return);
         }
         fn retainValidatedRuntime(
             self: *Self,
@@ -197,7 +209,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try validateAgainst(self, host, a, admitted, bytes, declared.ancestor.digest);
                 }
                 if (comptime @TypeOf(source) == *storage.Store)
-                    try rememberRuntimeValidation(self, .derivedRuntime(
+                    rememberRuntimeValidation(self, .derivedRuntime(
                         reference,
                         declared.ancestor,
                         declared.checker.bytes,
