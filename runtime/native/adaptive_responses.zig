@@ -302,6 +302,9 @@ pub fn Admission(comptime P: type) type {
 pub fn Adapter(comptime P: type) type {
     return struct {
         const A = Admission(P);
+        const testing = @import("builtin").is_test;
+        pub var normalization_allocator: if (testing) ?std.mem.Allocator else void =
+            if (testing) null else {};
         pub const Context = @import("adaptive_context.zig").Projection(P);
         pub const Prepared = P.AdaptivePrepared;
         pub fn declaration() registry.Declaration {
@@ -839,20 +842,14 @@ pub fn Adapter(comptime P: type) type {
                 if (contracts.exceeds(raw.body.bytes.len, input.selected.transport.response_bytes))
                     return unsupported(ctx, .normalization_limit, null);
             }
-            const decoded = responses.decode(
+            const decoded = switch (try responses.decodeCapture(
                 ctx.allocator,
                 input.selected.transport.contract,
                 raw,
-            ) catch |err| return unsupported(ctx, switch (err) {
-                error.OutOfMemory => return err,
-                error.Capacity => .normalization_limit,
-                error.UnsupportedResponseEncoding,
-                error.InvalidResponseFormat,
-                error.InvalidResponseMediaType,
-                error.UnsupportedResponse,
-                => .unsupported_output_item,
-                else => .malformed_json,
-            }, null);
+            )) {
+                .valid => |value| value,
+                .invalid => |reason| return unsupported(ctx, reason, null),
+            };
             if (decoded.failure) |failure| return encode(ctx, .{
                 .result = .{ .provider_failure = failure },
                 .replay = null,
@@ -878,19 +875,15 @@ pub fn Adapter(comptime P: type) type {
                 output.array.items.len,
                 P.representation.maximum_output_items,
             )) return unsupported(ctx, .normalization_limit, observed.value);
-            const normalized = responses.OutputNormalizer(P).normalize(
-                ctx.allocator,
+            const allocator = if (testing) normalization_allocator else null;
+            const normalized = switch (try responses.OutputNormalizer(P).normalizeCapture(
+                allocator orelse ctx.allocator,
                 input.request.invocation,
                 output,
-            ) catch |err| return unsupported(
-                ctx,
-                switch (err) {
-                    error.Capacity => .normalization_limit,
-                    error.MixedRefusal => .mixed_refusal,
-                    else => .unsupported_output_item,
-                },
-                observed.value,
-            );
+            )) {
+                .valid => |value| value,
+                .invalid => |reason| return unsupported(ctx, reason, observed.value),
+            };
             if (!observed.valid) return unsupported(ctx, .unsupported_output_item, observed.value);
             return completeInterpretation(ctx, input, body, output, normalized, observed.value);
         }
@@ -920,7 +913,15 @@ pub fn Adapter(comptime P: type) type {
             var pending = Context.pending(
                 ctx.allocator,
                 projected.history,
-            ) catch return unsupported(ctx, .unsupported_output_item, observed);
+            ) catch |err| switch (err) {
+                error.InvalidContext,
+                error.InvalidParams,
+                error.CallPairMismatch,
+                error.MissingCallResult,
+                error.UnsupportedResponse,
+                => return unsupported(ctx, .unsupported_output_item, observed),
+                error.OutOfMemory => return error.OutOfMemory,
+            };
             pending.deinit();
             var response_id: ?contracts.Utf8 = null;
             if (json.get(body, "id")) |id| {

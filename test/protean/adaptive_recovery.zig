@@ -4333,3 +4333,66 @@ fn expectFailedStreamProjection(
     try std.testing.expectEqual(@as(?u64, 7), reply.value.usage.?.output_tokens);
     try std.testing.expect(reply.value.usage.?.input_tokens == null);
 }
+
+fn providerRecord(
+    f: *ProviderFixture,
+    comptime T: type,
+    comptime table: []const u8,
+    id: [32]u8,
+) !T {
+    const bytes = (try f.namespace.store.recordBytes(f.permanent, table, id, f.task)).?;
+    return (try protean.contracts.decodeOwned(T, f.permanent, bytes)).value;
+}
+
+test "adaptive cancellation retries the same capture after output allocation fails" {
+    var f: ProviderFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = f.permanent;
+    const pending = f.pending;
+    const raw = try protean.contracts.encodeOwned(native.responses.Raw, a, .{
+        .status = 200,
+        .identity_encoding = true,
+        .request_id = null,
+        .body = .{ .bytes = "{\"status\":\"completed\",\"error\":null,\"output\":[{" ++
+            "\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\"," ++
+            "\"content\":[{\"type\":\"output_text\",\"text\":\"\"}]}]}" },
+    });
+    try f.service.acquire(a, pending, raw);
+    _ = try f.service.requestCancel(a, "cancel-captured-message", f.task, "cancel");
+    const Adapter = native.adaptive_responses.Adapter(t.P);
+    {
+        var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        Adapter.normalization_allocator = exhausted.allocator();
+        defer Adapter.normalization_allocator = null;
+        const step = try f.service.pump(a);
+        try std.testing.expect(exhausted.has_induced_failure);
+        try std.testing.expectEqual(.waiting, std.meta.activeTag(step));
+    }
+    const Occurrence = native.testing.occurrence.Occurrence;
+    const before = try providerRecord(&f, Occurrence, "occurrence", pending.occurrence);
+    try std.testing.expectEqual(.captured, std.meta.activeTag(before.state));
+    try std.testing.expectEqual(pending.attempt, before.state.captured.id);
+    const Capture = native.testing.state.Capture;
+    const capture = try providerRecord(&f, Capture, "capture", pending.attempt);
+    try std.testing.expectEqual(null, capture.projection);
+    try std.testing.expectEqualSlices(u8, raw, try f.namespace.store.object(
+        a,
+        capture.response.?,
+        null,
+    ));
+    const parked = (try f.service.task(a, f.task)).value;
+    _ = try f.service.resumeTask(a, "retry-captured-message", f.task, parked.revision);
+    try std.testing.expectEqual(.progressed, std.meta.activeTag(try f.service.pump(a)));
+    const settled = try providerRecord(&f, Capture, "capture", pending.attempt);
+    try std.testing.expectEqual(capture.response, settled.response);
+    const bound = try protocol.decode(
+        protocol.Result,
+        a,
+        try f.namespace.store.object(a, settled.projection.?.reply, null),
+    );
+    const result = try protean.contracts.decodeOwned(t.P.AdaptiveResult, a, bound.value.value);
+    const reply = result.value;
+    try std.testing.expectEqual(.complete, reply.replay_status);
+    try std.testing.expectEqual(.message, std.meta.activeTag(reply.result.output.items.items[0]));
+}

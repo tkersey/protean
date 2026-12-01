@@ -8102,6 +8102,7 @@ const DelegatedAnswerScenario = enum {
     park_cancel_not_sent,
     invalid_capture,
     cancel_invalid_capture,
+    cancel_malformed_json,
     response_failed,
     response_incomplete,
     response_error,
@@ -8674,7 +8675,8 @@ fn delegatedAnswerDispatch(
         !std.meta.eql(root.value.current_occurrence, step.work.occurrence),
     );
     const wait_for_failure = switch (scenario) {
-        .unknown_wait, .not_sent_wait, .cancel_capture, .cancel_invalid_capture => true,
+        .unknown_wait, .not_sent_wait, .cancel_capture => true,
+        .cancel_invalid_capture, .cancel_malformed_json => true,
         else => false,
     };
     var waiting_revision: u64 = 0;
@@ -8774,7 +8776,7 @@ fn delegatedAnswerCancellation(
         );
     }
     if (scenario == .unknown or scenario == .cancel_capture or
-        scenario == .cancel_invalid_capture or cancel_not_sent)
+        cancelsInvalidCapture(scenario) or cancel_not_sent)
     {
         try delegatedAnswerCancelPending(fixture, scenario, suffix, parent, instrument_id, step);
     }
@@ -8868,30 +8870,39 @@ fn delegatedAnswerSettlement(
         }
     } else {
         try delegatedAnswerModelCapture(fixture, scenario, step);
-        if (scenario == .cancel_invalid_capture) try delegatedAnswerDisposed(fixture, parent, step);
+        if (cancelsInvalidCapture(scenario)) try delegatedAnswerDisposed(fixture, parent, step);
     }
 }
+fn cancelsInvalidCapture(scenario: DelegatedAnswerScenario) bool {
+    return scenario == .cancel_invalid_capture or scenario == .cancel_malformed_json;
+}
+
 fn delegatedAnswerDisposed(fixture: anytype, parent: anytype, step: anytype) !void {
+    const occurrence = native.testing.occurrence;
+    var observed: occurrence.State = .ready;
+    var refusal: ?occurrence.Attempt = null;
     for (0..32) |_| {
         const root_step = try fixture.service.*.pump(fixture.scratch);
         try std.testing.expect(root_step != .work);
+        var pending = try contracts.decodeOwned(
+            occurrence.Occurrence,
+            fixture.scratch,
+            (try fixture.namespace.*.store.recordBytes(
+                fixture.scratch,
+                "occurrence",
+                step.work.occurrence,
+                parent.receipt.task,
+            )).?,
+        );
+        defer pending.deinit();
+        observed = pending.value.state;
+        if (observed == .refused) refusal = observed.refused;
         if (root_step == .idle) break;
     }
-    var pending = try contracts.decodeOwned(
-        native.testing.occurrence.Occurrence,
-        fixture.scratch,
-        (try fixture.namespace.*.store.recordBytes(
-            fixture.scratch,
-            "occurrence",
-            step.work.occurrence,
-            parent.receipt.task,
-        )).?,
-    );
-    defer pending.deinit();
-    try std.testing.expectEqualDeep(
-        native.testing.occurrence.Admitted{ .disposed = .{ .id = step.work.attempt } },
-        pending.value.state.admitted,
-    );
+    try std.testing.expectEqual(.admitted, std.meta.activeTag(observed));
+    const attempt: occurrence.Attempt = .{ .id = step.work.attempt };
+    try std.testing.expectEqual(@as(?occurrence.Attempt, attempt), refusal);
+    try std.testing.expectEqualDeep(occurrence.Admitted{ .disposed = attempt }, observed.admitted);
     try fixture.service.*.validateWorkspace(fixture.scratch, parent.receipt.task);
 }
 fn delegatedAnswerModelCapture(fixture: anytype, scenario: anytype, step: anytype) !void {
@@ -8920,7 +8931,7 @@ fn delegatedAnswerModelCapture(fixture: anytype, scenario: anytype, step: anytyp
             response.value.body.bytes[1..],
         },
     );
-    response.value.body.bytes = envelope;
+    response.value.body.bytes = if (scenario == .cancel_malformed_json) "{" else envelope;
     if (scenario == .model_unavailable) {
         response.value.body.bytes = "{\"status\":\"completed\",\"error\":null," ++
             "\"output\":[],\"usage\":" ++
@@ -9272,7 +9283,7 @@ fn delegatedAnswerFailedResult(
         !try fixture.service.*.associatedWorkDisposed(fixture.scratch, parent.receipt.task),
     );
     if (scenario == .cancel_capture or scenario == .cancel_not_sent or
-        scenario == .park_cancel_not_sent or scenario == .cancel_invalid_capture)
+        scenario == .park_cancel_not_sent or cancelsInvalidCapture(scenario))
     {
         try std.testing.expectEqual(.cancelled, child.value.outcome_kind);
         try std.testing.expect(child.value.cancellation_applied);

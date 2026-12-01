@@ -132,7 +132,10 @@ fn scan(allocator: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!v
     while (scanning) {
         const token = scanner.next() catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
-            else => error.InvalidJson,
+            error.SyntaxError,
+            error.UnexpectedEndOfInput,
+            error.BufferUnderrun,
+            => error.InvalidJson,
         };
         switch (token) {
             .end_of_document => scanning = false,
@@ -168,11 +171,23 @@ fn parseOptions(limits: Limits) std.json.ParseOptions {
     };
 }
 
-fn parseError(err: anyerror) Error {
+fn parseError(err: std.json.ParseError(std.json.Scanner)) Error {
     return switch (err) {
         error.DuplicateField => error.DuplicateKey,
         error.OutOfMemory => error.OutOfMemory,
-        else => error.InvalidJson,
+        error.BufferUnderrun,
+        error.InvalidCharacter,
+        error.InvalidEnumTag,
+        error.InvalidNumber,
+        error.LengthMismatch,
+        error.MissingField,
+        error.Overflow,
+        error.SyntaxError,
+        error.UnexpectedEndOfInput,
+        error.UnexpectedToken,
+        error.UnknownField,
+        error.ValueTooLong,
+        => error.InvalidJson,
     };
 }
 

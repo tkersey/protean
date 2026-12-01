@@ -412,10 +412,14 @@ fn interpret(
     if (!plan and (raw.value.status < 200 or raw.value.status >= 300 or
         !raw.value.identity_encoding))
         return .refused;
-    const decoded = try responses.decode(a, contract, raw.value);
-    if (!plan and (decoded.failure != null or decoded.unsupported == .status))
+    const decoded = switch (try responses.decodeCapture(a, contract, raw.value)) {
+        .valid => |value| value,
+        .invalid => return .refused,
+    };
+    if (!plan and (decoded.failure != null or decoded.unsupported != null))
         return .refused;
-    const result = try interpretedAnswer(a, prepared.value.schema.bytes, plan, decoded);
+    const result = try interpretedAnswer(a, prepared.value.schema.bytes, plan, decoded) orelse
+        return .refused;
     var output_tokens: ?u64 = null;
     if (json.get(decoded.body, "usage")) |usage| if (json.get(usage, "output_tokens")) |tokens| {
         if (tokens == .number_string) output_tokens = json.numberInteger(
@@ -436,29 +440,29 @@ fn interpretedAnswer(
     schema: []const u8,
     plan: bool,
     decoded: responses.DecodedResponse,
-) !Output {
+) !?Output {
     if (decoded.failure != null) return .{
         .unavailable = .{ .bytes = "The provider rejected the delegated inference. " ++
             "Repair the selected source and submit a fresh checked delegation." },
     };
     if (plan and decoded.unsupported != null) return unavailableAnswer();
     const output = json.get(decoded.body, "output").?;
-    if (output != .array) return error.InvalidCapture;
+    std.debug.assert(output == .array);
     var invocation = try P.templateValue(Model, .{ .items = &.{} }, .{
         .minimum_calls = 1,
         .maximum_calls = 1,
         .parallel_calls = false,
     });
     invocation.tools = P.allDeclarations();
-    const normalized = responses.OutputNormalizer(P).normalize(
+    const normalized = switch (try responses.OutputNormalizer(P).normalizeCapture(
         a,
         invocation,
         output,
-    ) catch |err| {
-        if (err == error.OutOfMemory or !plan) return err;
-        return unavailableAnswer();
+    )) {
+        .valid => |value| value,
+        .invalid => return if (plan) unavailableAnswer() else null,
     };
-    return typedAnswer(a, schema, normalized);
+    return try typedAnswer(a, schema, normalized);
 }
 
 fn unavailableAnswer() Output {
@@ -476,8 +480,8 @@ fn typedAnswer(a: std.mem.Allocator, schema: []const u8, normalized: anytype) !O
             .tokens = text.len,
             .members = text.len,
         }) catch |err| switch (err) {
+            error.InvalidJson, error.DuplicateKey, error.Capacity => continue,
             error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
         };
         defer answer.deinit();
         const bytes = dynamic.encode(
@@ -485,8 +489,8 @@ fn typedAnswer(a: std.mem.Allocator, schema: []const u8, normalized: anytype) !O
             schema,
             answer.value,
         ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
+            error.InvalidParams => continue,
+            else => return err,
         };
         result = .{ .answer = .{ .bytes = bytes } };
     };
