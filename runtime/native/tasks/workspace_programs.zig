@@ -336,6 +336,31 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer guest.deinit();
             return guest.identity();
         }
+        fn checkRuntimeFact(
+            self: *Self,
+            row: workspace.Runtime,
+            fact: CompilerFact,
+            host: *kosmos.Host,
+            admitted: kosmos.RuntimeArtifact,
+            derived: bool,
+        ) !void {
+            if (store(self).acceptsValidation(self.checked_workspace_runtimes.get(fact))) return;
+            try validateRuntimeCompiler(
+                self,
+                self.allocator,
+                row.artifact,
+                row.validation,
+                host,
+                admitted,
+                derived,
+                store(self),
+            );
+            try store(self).rememberValidation(
+                self.allocator,
+                &self.checked_workspace_runtimes,
+                fact,
+            );
+        }
         fn selectRuntime(
             self: *Self,
             a: std.mem.Allocator,
@@ -375,17 +400,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (manifest.lineage != null) {
                 try validateDerivedRuntime(self, a, row);
             } else if (row.validation != null) return error.InvalidRuntime;
-            if (!store(self).acceptsValidation(self.checked_workspace_runtimes.get(fact)))
-                try validateRuntimeCompiler(
-                    self,
-                    self.allocator,
-                    row.artifact,
-                    row.validation,
-                    host,
-                    admitted,
-                    manifest.lineage != null,
-                    store(self),
-                );
+            try checkRuntimeFact(self, row, fact, host, admitted, manifest.lineage != null);
             if (!metadata) {
                 try retainValidatedRuntime(self, admitted, manifest, fact);
                 self.runtime_cache.?.epoch = store(self).validationStamp();
