@@ -67,7 +67,6 @@ pub const Database = opaque {
 
     pub fn openChecked(a: std.mem.Allocator, path: []const u8) Error!*Database {
         if (@import("builtin").os.tag != .macos) return open(a, path, false);
-        try result(c.protean_checked_vfs_register(fullSync));
         return openFlags(a, path, c.SQLITE_OPEN_READWRITE, c.PROTEAN_CHECKED_VFS);
     }
 
@@ -159,6 +158,8 @@ pub const Database = opaque {
         errdefer _ = c.sqlite3_shutdown();
         try result(c.sqlite3_initialize());
         if (c.sqlite3_libversion_number() != 3053004) return error.StorageUnavailable;
+        if (@import("builtin").os.tag == .macos) if (vfs != null)
+            try result(c.protean_checked_vfs_register(fullSync));
         const name = try a.dupeSentinel(u8, path, 0);
         defer a.free(name);
         var db: ?*c.sqlite3 = null;

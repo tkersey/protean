@@ -321,7 +321,7 @@ pub const Namespace = struct {
         try refusePreviousSeal(dir);
         const fresh = try prepareCreation(dir, lock, &degraded);
         const identity = try acquireIdentity(io, dir, stat, fresh, &degraded);
-        try sync(lock, &degraded);
+        if (@import("builtin").os.tag == .macos) try sync(lock, &degraded);
         _ = try admitDatabase(dir, fresh);
         const name = try std.fmt.allocPrint(a, "{s}/state.sqlite", .{path});
         defer a.free(name);
