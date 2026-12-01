@@ -628,7 +628,8 @@ Zig 0.17.1. Use native macOS checks for local feedback on Apple silicon; do not
 reproduce required Linux CI through Rosetta, QEMU, or an emulated local container.
 Cross-compilation and local emulation do not substitute for the Linux CI result.
 Preserve execution tracing, user/mount/PID isolation, every required assertion,
-and the 600-second limit for each qualification run and the complete workflow.
+the 600-second limit for each local qualification lane, and CI's 900-second
+build and 600-second run stages.
 
 `check-protean` checks reusable authoring, compile-time rejections, and independent
 wire fixtures. `check-native` checks native owners plus the adaptive and HTTPS
@@ -642,8 +643,9 @@ product's smoke and placement checks, and the direct x86-64 product on Linux. An
 independent downstream build must match the product's identity. The realization
 groups run the native owner, adaptive and crash-recovery suites with
 `-Dtest-realization=direct` and `lockstep`, and the product's placement check
-launched on `direct`. CI runs those groups in six parallel hosted lanes and every
-lane builds from source; see [CI](../.github/CI.md). On the core default,
+launched on `direct`. CI builds each product and test executable once in its
+build stage and runs the downloaded builds in its run stage; see
+[CI](../.github/CI.md). On the core default,
 `check-native`, `check-native-owner`, the workspace suites,
 `check-workspace-semantics` and `check-recurrence-driver` remain diagnostics.
 They do not gate a candidate.

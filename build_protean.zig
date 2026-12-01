@@ -1436,16 +1436,19 @@ const BuildGraph = struct {
                 s.nativeLaws(suite);
                 s.nativeOwnerRealization(suite);
             }
-            s.b.step(
-                "build-native-owner-" ++ group[0] ++ "-check",
-                "Build the retained native " ++ group[0] ++ " test executable",
-            )
-                .dependOn(&s.b.addInstallArtifact(tests, .{
-                .dest_dir = .{ .override = .{ .custom = "verification" } },
-                .dest_sub_path = "native-owner-" ++ group[0],
-            }).step);
+            s.retainedCheck("native-owner-" ++ group[0], tests);
             s.native_owner_integration.dependOn(checks);
         }
+    }
+
+    fn retainedCheck(s: *BuildGraph, name: []const u8, tests: *std.Build.Step.Compile) void {
+        s.b.step(
+            s.b.fmt("build-{s}-check", .{name}),
+            s.b.fmt("Build the retained {s} test executable", .{name}),
+        ).dependOn(&s.b.addInstallArtifact(tests, .{
+            .dest_dir = .{ .override = .{ .custom = "verification" } },
+            .dest_sub_path = name,
+        }).step);
     }
 
     fn nativeLaws(s: *BuildGraph, suite: *std.Build.Module) void {
@@ -1462,6 +1465,7 @@ const BuildGraph = struct {
         if (linuxX86(s.b.graph.host)) tests.use_llvm = false;
         s.native_graph.runGrouped(laws, tests, s.groups.laws);
         s.realizationControls(laws);
+        s.retainedCheck("native-laws", tests);
     }
 
     fn nativeOwnerRealization(s: *BuildGraph, suite: *std.Build.Module) void {
@@ -1479,6 +1483,7 @@ const BuildGraph = struct {
         const tests = s.native_graph.compileTests(suite, filters.items);
         if (linuxX86(s.b.graph.host)) tests.use_llvm = false;
         s.native_graph.runGrouped(realized, tests, groups.items);
+        s.retainedCheck("native-owner-realization", tests);
     }
 
     fn realizationControls(s: *BuildGraph, laws: *std.Build.Step) void {
@@ -1696,6 +1701,7 @@ const BuildGraph = struct {
             .use_llvm = s.crashBackend(),
         });
         crash_probe.step.dependOn(&s.native_guard.step);
+        s.retainedCheck("native-recovery-crash", crash_probe);
         const crash_check = nativeCheckCommand(s.b);
         crash_check.addArgs(&.{ "node", "test/protean/native_recovery_crash.mjs" });
         crash_check.addFileArg2(crash_probe.getEmittedBin(), .{ .make_absolute = true });

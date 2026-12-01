@@ -124,9 +124,11 @@ Python during acquisition, authoring, public-API building, installation, inspect
 and offline execution. Source and compiler caches are authenticated or reused
 without deleting unrelated local data.
 
-CI runs the same groups on Linux in six parallel lanes plus TigerStyle. The
-complete workflow must finish within 600 seconds. GitHub-hosted runners run it
-by default. When none of their jobs start, CI runs full macOS qualification on
+CI runs the Linux groups, and the `realization-direct` and `realization-lockstep`
+groups, in two stages beside TigerStyle: build jobs
+compile each product and test executable once, within 900 seconds of the run's
+start, and run jobs check the downloaded builds within 600 seconds of the last
+build. GitHub-hosted runners run it by default. When none of their jobs start, CI runs full macOS qualification on
 the Mac's self-hosted runner as a separate `macOS fallback` check, in four serial
 lanes that each must finish within their own 600 seconds. See
 [CI](.github/CI.md). Exact-head results belong to

@@ -15,7 +15,9 @@ if (process.argv.length > 4 || process.argv.slice(2).some(arg => arg.startsWith(
 const root = resolve(import.meta.dirname, '../..');
 // Linux CI reserves its final minute for identity publication and cleanup.
 // macOS runs the same correctness checks without a wall-time performance gate.
-const deadline = process.platform === 'linux' ? performance.now() + 540_000 : null;
+const budget = Number(process.env.PROTEAN_QUALIFICATION_BUDGET_SECONDS ?? 600) * 1000;
+assert(Number.isInteger(budget) && budget > 120_000 && budget <= 900_000, 'invalid qualification budget');
+const deadline = process.platform === 'linux' ? performance.now() + budget - 60_000 : null;
 const zig = realpathSync(process.env.PROTEAN_ZIG_EXE ?? execFileSync('which', ['zig'], {encoding: 'utf8'}).trim());
 const description = execFileSync(zig, ['env'], {encoding: 'utf8'});
 const zigPath = key => JSON.parse(description.match(new RegExp(`^\\s*\\.${key} = (".*"),$`, 'm'))[1]);
@@ -55,7 +57,7 @@ if (process.platform === 'darwin') {
 
 function run(executable, args, cwd = scratch, {failure = false, diagnostic, timeout = 300000} = {}) {
   timeout = deadline === null ? undefined : Math.min(timeout, Math.floor(deadline - performance.now()));
-  assert(timeout === undefined || timeout > 0, 'independent installation exceeded its nine-minute budget');
+  assert(timeout === undefined || timeout > 0, 'independent installation exceeded its budget');
   const command = [...prefix, ...(process.platform === 'linux' ? ['--chdir', sandboxPath(cwd)] : []), sandboxPath(executable), ...args.map(sandboxPath)];
   const operation = `${basename(executable)} ${args[0] ?? ''}${failure ? ' negative' : ''}`;
   const started = performance.now();
@@ -133,7 +135,7 @@ async function verify() {
   run(zig, ['run', join(source, 'tools/native/dependencies.zig'), '--', 'setup', sourceLock, nativeLock, inputs, zig]);
   const prefixDir = join(scratch, 'installed');
   const buildArgs = ['build', '--fork', packageAlias, '-Doptimize=safe', `-Dsqlite-source=${join(inputs, 'sqlite')}`, '--prefix', prefixDir, '--prefix-exe-dir', 'executables', '--summary', 'all'];
-  run(zig, buildArgs, consumer, {timeout: 480_000});
+  run(zig, buildArgs, consumer, {timeout: budget - 120_000});
   for (const path of [join(consumer, 'zig-pkg', lock.boundary.package.zigHash, 'src/root.zig'),
     join(consumer, 'zig-pkg', lock.world.package.zigHash, 'build.zig')]) {
     const original = readFileSync(path);

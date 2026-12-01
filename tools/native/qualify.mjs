@@ -1,14 +1,13 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync} from 'node:fs';
+import {copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {availableParallelism, totalmem} from 'node:os';
 import {basename, dirname, isAbsolute, join, resolve} from 'node:path';
 import {runQualificationCommand} from './qualification_process.mjs';
 import {acquireWorkspace, gitEnvironment} from './qualification_workspace.mjs';
 
 const started = performance.now();
-const budget = 600_000;
 const [cacheArg, globalArg, systemPackages, ...options] = process.argv.slice(2);
 const zig = process.env.PROTEAN_ZIG_EXE;
 const mac = process.platform === 'darwin' && process.arch === 'arm64';
@@ -19,11 +18,25 @@ const localCache = resolve(cacheArg), globalCache = resolve(globalArg);
 const env = gitEnvironment({...process.env, ZIG_GLOBAL_CACHE_DIR: globalCache});
 delete env.ZIG_PROGRESS;
 delete env.ZIG_LOCAL_PKG_DIR;
+const usage = 'usage: zig build qualify [-- --list | -- [--budget-seconds SECONDS] ' +
+  '[--build-only DIRECTORY | --prebuilt DIRECTORY] [--group NAME[,NAME...] | --lane NAME]]';
 const listing = options.length === 1 && options[0] === '--list';
-const selection = options.length === 2 && options[0] === '--group' ? options[1].split(',') : null;
-const laneName = options.length === 2 && options[0] === '--lane' ? options[1] : null;
-assert(options.length === 0 || listing || selection?.every(Boolean) || laneName,
-  'usage: zig build qualify [-- --list | -- --group NAME[,NAME...] | -- --lane NAME]');
+const flags = new Map();
+for (let index = 0; !listing && index < options.length; index += 2) {
+  const [flag, value] = options.slice(index, index + 2);
+  assert(['--group', '--lane', '--budget-seconds', '--build-only', '--prebuilt'].includes(flag) && value &&
+    !flags.has(flag), usage);
+  flags.set(flag, value);
+}
+const selection = flags.get('--group')?.split(',') ?? null;
+const laneName = flags.get('--lane') ?? null;
+const mode = flags.has('--build-only') ? 'build' : flags.has('--prebuilt') ? 'run' : 'full';
+const artifacts = mode === 'full' ? null : resolve(flags.get('--build-only') ?? flags.get('--prebuilt'));
+const budgetSeconds = Number(flags.get('--budget-seconds') ?? 600);
+assert(!(selection && laneName) && !(flags.has('--build-only') && flags.has('--prebuilt')) &&
+  (selection?.every(Boolean) ?? true) && Number.isInteger(budgetSeconds) && budgetSeconds > 0 &&
+  budgetSeconds <= 900, usage);
+const budget = budgetSeconds * 1000;
 const source = realpathSync(resolve(import.meta.dirname, '../..'));
 const measuredHost = mac ? 'macOS arm64' : 'Linux x86-64';
 const recorded = JSON.parse(readFileSync(join(source, 'tools/native/qualification_groups.json')));
@@ -94,18 +107,18 @@ function seedArchives(work) {
   const read = file => JSON.parse(readFileSync(join(work, 'conformance/protean', file)));
   const lock = read('dependencies.lock.json'), native = read('native-dependencies.lock.json');
   mkdirSync(join(work, inputs), {recursive: true});
-  for (const file of [`horos-${lock.boundary.commit}.tar.gz`, `kosmos-${lock.world.commit}.tar.gz`,
-    native.sqlite.archive.root + '.zip']) {
+  for (const [file, expected] of [[`horos-${lock.boundary.commit}.tar.gz`, lock.boundary.archive],
+    [`kosmos-${lock.world.commit}.tar.gz`, lock.world.archive], [native.sqlite.archive.root + '.zip', native.sqlite.archive]]) {
     const origin = join(source, inputs, file), target = join(work, inputs, file);
     if (existsSync(target) || !existsSync(origin)) continue;
+    if (createHash('sha256').update(readFileSync(origin)).digest('hex') !== expected.sha256) continue;
     const partial = target + '.partial-' + process.pid;
     copyFileSync(origin, partial);
     renameSync(partial, target);
   }
 }
 
-function packQualifiedProduct(work, prefix, archive) {
-  const stage = join(prefix, 'qualified-product');
+function packQualifiedProduct(work, prefix, stage, archive) {
   rmSync(stage, {recursive: true, force: true});
   mkdirSync(join(stage, 'adaptive-example'), {recursive: true});
   const binary = join(prefix, 'bin/protean');
@@ -122,8 +135,10 @@ function packQualifiedProduct(work, prefix, archive) {
     'RUNBOOK.md', 'ADAPTIVE.md', 'adaptive-program', 'adaptive-example']);
 }
 
-function inventory(work, prefix) {
-  const directPrefix = join(prefix, 'direct');
+function inventory(work, prefix, outputs = artifacts ?? prefix) {
+  const home = name => join(outputs, name);
+  const product = home('product');
+  const groups = JSON.parse(readFileSync(join(work, 'tools/native/qualification_groups.json')));
   const direct = ['-Dtarget=x86_64-linux-musl', '-Dnative-direct=true'];
   const offline = systemPackages ? ['--system', systemPackages] : [];
   const jobs = Math.max(1, Math.min(availableParallelism(), Math.floor(totalmem() / 3 / 2 ** 30)));
@@ -132,8 +147,12 @@ function inventory(work, prefix) {
   const build = (...targets) => buildIn(prefix, ...targets);
   const smoke = (root, backend) => [process.execPath, 'test/protean/native_adaptive.mjs', join(root, 'bin/protean'),
     join(root, 'protean/adaptive/application.json'), join(root, 'protean/adaptive/program.bpi3'), 'smoke', backend];
+  const retained = (tests, name) => join(home(tests), 'verification', name);
+  const grouped = (tests, name, filters) => [process.execPath, 'tools/native/qualification_tests.mjs',
+    retained(tests, name), JSON.stringify(filters)];
   const commands = new Map();
-  const add = (name, command, needs = []) => commands.set(name, {name, command, needs});
+  const add = (name, command, needs = [], output = null) => commands.set(name, {name, command, needs, output});
+  const built = (name, command) => add(name, command, ['setup'], home(name));
   add('tigerstyle', ['bash', 'tools/tiger-style.sh', '--all', 'HEAD']);
   add('tigerstyle-integration', ['bash', 'tools/test-tiger-style.sh',
     ...(selection?.includes('tigerstyle-integration') ? [] : ['--if-changed', localCache])]);
@@ -141,38 +160,52 @@ function inventory(work, prefix) {
     'conformance/protean/dependencies.lock.json', 'conformance/protean/native-dependencies.lock.json',
     inputs, zig, ...(systemPackages ? ['--offline'] : [])]);
   add('authoring-https', build('check-protean', 'check-native-hash', 'check-native-https'), ['setup']);
-  add('product', build('protean'), ['setup']);
-  add('laws', build('check-native-laws'), ['setup']);
-  if (mac) add('native-build-and-tests', build('protean', 'check-protean', 'check-native-hash', 'check-native-https', 'check-native-laws'),
-    ['setup']);
+  built('product', buildIn(product, 'protean'));
+  built('laws-tests', buildIn(home('laws-tests'), 'build-native-laws-check', 'check-realization-blind'));
+  add('laws', grouped('laws-tests', 'native-laws', groups.laws), ['laws-tests']);
+  if (mac) add('native-build-and-tests', buildIn(product, 'protean', 'check-protean', 'check-native-hash',
+    'check-native-https', 'check-native-laws'), ['setup']);
   if (linux) {
-    add('direct-product', buildIn(directPrefix, 'protean', 'check-native-direct-hash', ...direct), ['setup']);
-    add('direct-smoke', smoke(directPrefix, 'stage2_x86_64'), ['direct-product']);
+    built('direct-product', buildIn(home('direct-product'), 'protean', 'check-native-direct-hash', ...direct));
+    add('direct-smoke', smoke(home('direct-product'), 'stage2_x86_64'), ['direct-product']);
   }
-  add('native-smoke', smoke(prefix, 'stage2_llvm'), ['product']);
-  add('native-placement', [process.execPath, 'test/protean/native_placement.mjs', join(prefix, 'bin/protean')], ['product']);
-  add('realization-placement', [process.execPath, 'test/protean/native_placement.mjs', join(prefix, 'bin/protean'),
+  add('native-smoke', smoke(product, 'stage2_llvm'), ['product']);
+  add('native-placement', [process.execPath, 'test/protean/native_placement.mjs', join(product, 'bin/protean')], ['product']);
+  add('realization-placement', [process.execPath, 'test/protean/native_placement.mjs', join(product, 'bin/protean'),
     'direct'], ['product']);
-  for (const realization of ['direct', 'lockstep'])
-    add('realization-' + realization, buildIn(join(prefix, 'realization-' + realization), 'check-native-owner-realization',
-      'check-native-recovery-crash', '-Dtest-realization=' + realization), ['setup']);
-  add('downstream-identity', [process.execPath, 'test/protean/installations.mjs', inputs, join(prefix, 'bin/protean')], ['product']);
+  const owner = groups.realization_owner.map(index => groups.owner[index]);
+  for (const realization of ['direct', 'lockstep']) {
+    const name = 'realization-' + realization, tests = name + '-tests';
+    built(tests, buildIn(home(tests), 'build-native-owner-realization-check', 'build-native-recovery-crash-check',
+      '-Dtest-realization=' + realization));
+    add(name + '-recovery', [process.execPath, 'test/protean/native_recovery_crash.mjs',
+      retained(tests, 'native-recovery-crash')], [tests]);
+    add(name, grouped(tests, 'native-owner-realization', owner), [tests, name + '-recovery']);
+  }
+  add('downstream-identity', [process.execPath, 'test/protean/installations.mjs', inputs, join(product, 'bin/protean')],
+    ['product']);
   add('downstream', [process.execPath, 'test/protean/installations.mjs', inputs], ['setup']);
   const full = hostLanes.length ? hostLanes : [{name: 'full', groups: ['tigerstyle', 'tigerstyle-integration',
     'setup', 'authoring-https', 'product', 'laws', 'direct-product', 'direct-smoke', 'native-smoke',
     'native-placement', 'realization-placement', 'downstream-identity']}];
-  return {commands, full};
+  return {commands, full, product};
 }
 
 function selected(commands, names) {
   const result = new Set();
-  function include(group) {
+  function include(group, building) {
     assert(commands.has(group), 'unknown qualification group: ' + group);
+    const {needs, output} = commands.get(group);
     if (result.has(group)) return;
-    for (const prerequisite of commands.get(group).needs) include(prerequisite);
-    result.add(group);
+    if (mode === 'run' && output) {
+      assert(existsSync(output), 'prebuilt ' + group + ' is missing from ' + artifacts);
+      return;
+    }
+    const runs = mode !== 'build' || building || output !== null;
+    for (const prerequisite of needs) include(prerequisite, runs);
+    if (runs) result.add(group);
   }
-  names.forEach(include);
+  for (const name of names) include(name, false);
   return [...result];
 }
 
@@ -210,12 +243,21 @@ try {
   const directory = join(slots, 'checkout-' + lease.slot);
   mkdirSync(directory, {recursive: true});
   const work = checkout(directory, candidate);
-  const {commands, full} = inventory(work, lease.path);
+  const {commands, full, product} = inventory(work, lease.path);
   const lanes = plan(commands, full);
   pending = lanes.flatMap(lane => lane.groups);
   planned = undefined;
-  console.log('Protean local qualification', candidate, process.platform, process.arch,
-    '600 s per lane (owner decision 2026-11-26)');
+  assert(pending.length > 0, 'the selection runs nothing in ' + mode + ' mode');
+  const stamp = artifacts && join(artifacts, 'candidate');
+  if (mode === 'run') assert.equal(readFileSync(stamp, 'utf8'), candidate, 'prebuilt outputs belong to another candidate');
+  if (mode === 'build') {
+    assert(!existsSync(artifacts) || readdirSync(artifacts).length === 0, 'build-only needs an empty ' + artifacts);
+    assert(pending.some(name => commands.get(name).output), 'build-only selection builds nothing');
+    mkdirSync(artifacts, {recursive: true});
+  }
+  env.PROTEAN_QUALIFICATION_BUDGET_SECONDS = String(budgetSeconds);
+  console.log('Protean local qualification', candidate, process.platform, process.arch, mode,
+    budgetSeconds + ' s per lane');
   for (const [index, lane] of lanes.entries()) {
     const laneStart = performance.now();
     const laneDeadline = index === 0 ? deadline : laneStart + budget;
@@ -239,20 +281,21 @@ try {
       ran.add(name);
       pending.shift();
     }
-    assert(performance.now() < laneDeadline, 'lane ' + lane.name + ' exceeded its 600 s deadline');
+    assert(performance.now() < laneDeadline, 'lane ' + lane.name + ' exceeded its ' + budgetSeconds + ' s deadline');
     const laneOrigin = index === 0 ? origin : laneStart;
     console.log('Passed lane', lane.name, seconds(performance.now() - laneOrigin));
   }
   const identityPath = process.env.PROTEAN_PRODUCT_IDENTITY;
   if (identityPath && (ran.has('product') || ran.has('native-build-and-tests'))) {
-    const manifest = JSON.parse(execFileSync(join(lease.path, 'bin/protean'), ['describe-build'], {encoding: 'utf8'}));
+    const manifest = JSON.parse(execFileSync(join(product, 'bin/protean'), ['describe-build'], {encoding: 'utf8'}));
     writeFileSync(identityPath, JSON.stringify(Object.fromEntries(identityKeys.map(key => [key, manifest[key]]))));
   }
   const productArchive = process.env.PROTEAN_PRODUCT_ARCHIVE;
   if (productArchive && (ran.has('product') || ran.has('native-build-and-tests')))
-    packQualifiedProduct(work, lease.path, resolve(productArchive));
+    packQualifiedProduct(work, product, join(lease.path, 'qualified-product'), resolve(productArchive));
   clean(work);
   assert.equal(git(work, 'rev-parse', 'HEAD'), candidate, 'qualification checkout changed');
+  if (mode === 'build') writeFileSync(stamp, candidate);
   lease.release();
   lease = undefined;
   controller.signal.throwIfAborted();
