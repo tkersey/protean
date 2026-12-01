@@ -1047,7 +1047,7 @@ test "a torn new seal slot recovers only through the surviving parent" {
     try owner.close();
     owner = try Namespace.open(a, io, path);
     try std.testing.expectEqualDeep(head, owner.store.head);
-    try std.testing.expect(!try owner.sealNeedsRecovery());
+    try std.testing.expect(!try Namespace.sealNeedsRecovery(owner.directory, owner.store.head));
     try owner.close();
     try writeAt(seal_fd, "torn", Namespace.slot_stride);
     try writeAt(seal_fd, "torn", 0);
