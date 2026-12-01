@@ -236,6 +236,7 @@ pub const Namespace = struct {
     attempt_keys: @import("certification.zig").AttemptKeys = .{},
     degraded_durability: bool = false,
     refusals: @import("certification.zig").Refusals = .{},
+    close_status: union(enum) { owned: ?anyerror, released: ?anyerror } = .{ .owned = null },
 
     pub fn audit(
         a: std.mem.Allocator,
@@ -565,17 +566,23 @@ pub const Namespace = struct {
     }
     /// The task owner joins all workers and retires residents first.
     pub fn close(self: *Namespace) !void {
-        self.store.rollback();
-        const flushed = if (!self.store.fenced) self.barrier() else {};
-        if (self.store.fenced) self.store.discardBatch();
-        self.store.deinit();
-        try self.database.close();
-        try self.database.destroy();
-        self.refusals.deinit(self.allocator);
-        _ = c.close(self.lock);
-        _ = c.close(self.directory);
-        self.* = undefined;
-        try flushed;
+        if (self.close_status == .owned) {
+            self.store.rollback();
+            if (!self.store.fenced) self.barrier() catch |err| {
+                self.close_status.owned = self.close_status.owned orelse err;
+            };
+            if (self.store.fenced) self.store.discardBatch();
+            try self.database.close();
+            try self.database.destroy();
+            self.store.deinit();
+            self.refusals.deinit(self.allocator);
+            _ = c.close(self.lock);
+            _ = c.close(self.directory);
+            const failure = self.close_status.owned;
+            self.* = undefined;
+            self.close_status = .{ .released = failure };
+        }
+        if (self.close_status.released) |err| return err;
     }
 };
 
@@ -846,6 +853,71 @@ test "namespace excludes a second owner and recovers the SQLite commit to seal g
     _ = try recovered.store.putObject("after recovery");
     try recovered.commit("after-recovery");
     try std.testing.expectEqual(2, recovered.store.head.generation);
+}
+
+test "busy close retains a failed seal through statement release" {
+    try expectFailedClose(true);
+}
+
+test "a failed close releases ownership when no statement is live" {
+    try expectFailedClose(false);
+}
+
+fn expectFailedClose(busy: bool) !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var buffer: [4096]u8 = undefined;
+    const length = try temporary.dir.realPath(io, &buffer);
+    const path = try std.fmt.allocPrint(a, "{s}/state", .{buffer[0..length]});
+    defer a.free(path);
+    var owner = try Namespace.open(a, io, path);
+    try owner.store.begin();
+    try owner.stage("pending");
+    try std.testing.expectEqual(0, c.linkat(owner.directory, "seal", owner.directory, "link", 0));
+    if (busy) {
+        var statement = try owner.database.prepare("SELECT 1", &.{});
+        defer statement.deinit();
+        try std.testing.expectError(error.Busy, owner.close());
+        try std.testing.expect(owner.close_status == .owned);
+        try std.testing.expect(owner.store.fenced);
+        try std.testing.expectEqual(0, c.unlinkat(owner.directory, "link", 0));
+        try std.testing.expectError(error.Busy, Namespace.open(a, io, path));
+    }
+    try std.testing.expectError(error.UnsafeStatePath, owner.close());
+    try std.testing.expect(owner.close_status == .released);
+    if (!busy) try temporary.dir.deleteFile(io, "state/link");
+    var recovered = try Namespace.open(a, io, path);
+    defer recovered.close() catch @panic("close");
+    try std.testing.expectEqual(1, recovered.store.head.generation);
+    try std.testing.expectError(error.UnsafeStatePath, owner.close());
+}
+
+test "busy close keeps the refusal buffer until the database closes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var buffer: [4096]u8 = undefined;
+    const length = try temporary.dir.realPath(io, &buffer);
+    const path = try std.fmt.allocPrint(a, "{s}/state", .{buffer[0..length]});
+    defer a.free(path);
+    var owner = try Namespace.open(a, io, path);
+    try owner.refusals.entries.ensureUnusedCapacity(a, 1);
+    const reserved = owner.refusals.entries.allocatedSlice();
+    {
+        var statement = try owner.database.prepare("SELECT 1", &.{});
+        defer statement.deinit();
+        try std.testing.expectError(error.Busy, owner.close());
+        try std.testing.expectEqual(reserved.ptr, owner.refusals.entries.items.ptr);
+        try std.testing.expectEqual(reserved.len, owner.refusals.entries.capacity);
+        try std.testing.expectEqual(.row, try statement.step());
+    }
+    try owner.close();
+    try std.testing.expect(owner.close_status == .released);
+    var reopened = try Namespace.open(a, io, path);
+    try reopened.close();
 }
 
 test "namespace refuses a database older than its published seal" {

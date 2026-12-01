@@ -77,6 +77,12 @@ collecting its worker before `park` or `deinit`, and
 must be released before closing the service. Transport threads may queue inputs
 but must not call owner operations concurrently.
 
+After the service closes, call `namespace.close()`. Its `close_status` tag
+records ownership. While `.owned`, the caller retains the namespace and can
+retry close after releasing any live SQLite statements. Once `.released`, all
+resources have been freed. Repeating close returns the recorded result,
+including any barrier failure from an earlier close attempt.
+
 Worker callbacks borrow `Context.tools` for serial use during the callback.
 The first tool run creates the worker's Kosmos Host. Each run releases its preparation
 and resident before returning, including on cancellation or failure. Later runs
