@@ -739,6 +739,7 @@ pub const Store = struct {
         store: *Store,
         epoch: u64,
         opened: bool,
+        borrowed: bool,
         binding: @import("registry.zig").ProjectionBinding,
 
         fn open(self: *Store, binding: @import("registry.zig").ProjectionBinding) !ProjectionScope {
@@ -758,6 +759,7 @@ pub const Store = struct {
                 .store = self,
                 .epoch = self.integrity_epoch,
                 .opened = opened,
+                .borrowed = self.transaction,
                 .binding = binding,
             };
         }
@@ -846,23 +848,12 @@ pub const Store = struct {
         );
     }
 
-    pub fn adaptiveModel(
-        comptime P: type,
-        ctx: @import("registry.zig").ProjectionContext,
-        bytes: []const u8,
-        capture: ?@import("adaptive_responses.zig").Capture,
-    ) !@import("adaptive_responses.zig").ModelResult {
-        const adapter = @import("adaptive_responses.zig").Adapter(P);
-        if (try projectionScope(ctx.objects.native_scope)) |scope| {
-            if (scope.matches(ctx)) return adapter.project(
-                ctx,
-                bytes,
-                capture,
-                scope.store,
-                scope.retained(),
-            );
-        }
-        return adapter.project(ctx, bytes, capture, null, false);
+    pub const ProjectionMemo = struct { store: *Store, retained: bool };
+
+    pub fn projectionMemo(ctx: @import("registry.zig").ProjectionContext) !?ProjectionMemo {
+        const scope = try projectionScope(ctx.objects.native_scope) orelse return null;
+        if (scope.borrowed or !scope.matches(ctx)) return null;
+        return .{ .store = scope.store, .retained = scope.retained() };
     }
 
     pub fn recordHistoryRead(source: *anyopaque, bytes: usize) void {

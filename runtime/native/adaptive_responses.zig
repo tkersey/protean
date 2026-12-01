@@ -18,6 +18,7 @@ pub const ProjectionCache = struct {
     const Slot = struct { task: @import("state.zig").TaskId, adapter: *const u8 };
     const Key = struct { binding: [32]u8, request: [32]u8 };
     pub const capacity = 8;
+    pub const byte_capacity = 512 * 1024 * 1024;
     const Entry = struct {
         key: Key,
         stamp: u64,
@@ -54,13 +55,6 @@ pub const ProjectionCache = struct {
         errdefer arena.deinit();
         const saved = try arena.allocator().create(@TypeOf(projected));
         saved.* = try projected.copy(arena.allocator());
-        const full = cache.entries.count() >= capacity;
-        if (full and !cache.entries.contains(slot)) cache.evictOldest();
-        const entry = try cache.entries.getOrPut(a, slot);
-        if (entry.found_existing) {
-            cache.retained_bytes -= entry.value_ptr.bytes;
-            entry.value_ptr.deinit();
-        }
         var bytes = @sizeOf(std.heap.ArenaAllocator) + arena.queryCapacity();
         const lists = [_]@TypeOf(arena.state.used_list){
             arena.state.used_list, arena.state.free_list,
@@ -69,6 +63,19 @@ pub const ProjectionCache = struct {
             var cursor = first;
             while (cursor) |node| : (cursor = node.next) bytes += @sizeOf(@TypeOf(node.*));
         }
+        if (cache.entries.fetchRemove(slot)) |previous| {
+            cache.retained_bytes -= previous.value.bytes;
+            previous.value.deinit();
+        }
+        if (bytes > byte_capacity) {
+            arena.deinit();
+            a.destroy(arena);
+            return;
+        }
+        while (cache.entries.count() >= capacity or
+            cache.retained_bytes + bytes > byte_capacity) cache.evictOldest();
+        const entry = try cache.entries.getOrPut(a, slot);
+        std.debug.assert(!entry.found_existing);
         cache.retained_bytes += bytes;
         entry.value_ptr.* = .{
             .key = key,
@@ -80,6 +87,7 @@ pub const ProjectionCache = struct {
             .bytes = bytes,
         };
         std.debug.assert(cache.entries.count() <= capacity);
+        std.debug.assert(cache.retained_bytes <= byte_capacity);
     }
 
     fn tick(cache: *ProjectionCache) u64 {
@@ -482,7 +490,7 @@ pub fn Adapter(comptime P: type) type {
         }
 
         pub fn prepare(ctx: registry.ProjectionContext, bytes: []const u8) ![]u8 {
-            return (try storage.Store.adaptiveModel(P, ctx, bytes, null)).prepared;
+            return (try modelResult(ctx, bytes, null)).prepared;
         }
 
         pub fn projectionRejection(
@@ -927,7 +935,7 @@ pub fn Adapter(comptime P: type) type {
             prepared_bytes: []const u8,
             captured: []const u8,
         ) !registry.CaptureVerdict {
-            return (try storage.Store.adaptiveModel(P, ctx, request_bytes, .{
+            return (try modelResult(ctx, request_bytes, .{
                 .prepared = prepared_bytes,
                 .raw = captured,
             })).verdict;
@@ -946,7 +954,18 @@ pub fn Adapter(comptime P: type) type {
             }
         };
 
-        pub fn project(
+        fn modelResult(
+            ctx: registry.ProjectionContext,
+            bytes: []const u8,
+            capture: ?Capture,
+        ) !ModelResult {
+            const memo = try storage.Store.projectionMemo(ctx);
+            const owner = if (memo) |found| found.store else null;
+            const retained = if (memo) |found| found.retained else false;
+            return project(ctx, bytes, capture, owner, retained);
+        }
+
+        fn project(
             ctx: registry.ProjectionContext,
             bytes: []const u8,
             capture: ?Capture,
