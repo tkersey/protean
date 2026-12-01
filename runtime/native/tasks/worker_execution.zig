@@ -1160,9 +1160,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             try effectSchedule(self, a, &value, saved.value, .queued, null);
             try persistOccurrence(self, a, value, previous, .capture, saved.value, true);
-            if (work.operation == .workspace_build and work.recovery == null and
-                work.content_stamp == store(self).contentStamp())
-                Programs.rememberWorkerValidation(self, a, work.prepared.?, raw);
+            const held = self.work.?;
+            if (held.operation == .workspace_build and held.recovery == null and
+                held.content_stamp == store(self).contentStamp())
+                Programs.rememberWorkerValidation(self, a, held.prepared.?, raw);
         }
         const Interpretation = union(enum) {
             workspace_build: struct {

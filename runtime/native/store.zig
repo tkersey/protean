@@ -848,12 +848,32 @@ pub const Store = struct {
         );
     }
 
-    pub const ProjectionMemo = struct { store: *Store, retained: bool };
+    pub const ProjectionMemo = struct {
+        cache: *@import("adaptive_responses.zig").ProjectionCache,
+        allocator: std.mem.Allocator,
+        stamp: u64,
+        validation_epoch: u64,
+        transition_epoch: u64,
+        retained: bool,
+
+        pub fn accepts(memo: ProjectionMemo, stamp: u64) bool {
+            return stamp == memo.validation_epoch or stamp == memo.transition_epoch;
+        }
+    };
 
     pub fn projectionMemo(ctx: @import("registry.zig").ProjectionContext) !?ProjectionMemo {
         const scope = try projectionScope(ctx.objects.native_scope) orelse return null;
         if (scope.borrowed or !scope.matches(ctx)) return null;
-        return .{ .store = scope.store, .retained = scope.retained() };
+        const store = scope.store;
+        if (store.fenced) return null;
+        return .{
+            .cache = &store.projection_cache,
+            .allocator = store.allocator,
+            .stamp = store.validationStamp(),
+            .validation_epoch = store.validation_epoch,
+            .transition_epoch = store.transition_epoch,
+            .retained = scope.retained(),
+        };
     }
 
     pub fn recordHistoryRead(source: *anyopaque, bytes: usize) void {

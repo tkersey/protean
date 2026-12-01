@@ -534,8 +534,8 @@ fn Fixture(comptime P: type) type {
             try ns.store.begin();
             defer ns.store.rollback();
             const staged_misses = memo.misses;
+            const staged_hits = memo.hits;
             try std.testing.expectEqualDeep(expected, try turn.interpretCapture(ns));
-            try std.testing.expectEqual(staged_misses + 1, memo.misses);
             var staged = turn.ctx;
             staged.controller = .{
                 .overlay = try ns.store.putObject("{\"user\":1,\"control\":0}"),
@@ -548,9 +548,10 @@ fn Fixture(comptime P: type) type {
             const second_overlay = try prepare(ns, staged, turn.encoded);
             try std.testing.expect(!std.mem.eql(u8, first_overlay, second_overlay));
             try std.testing.expectEqual(first_overlay.len, second_overlay.len);
-            var entries = memo.entries.valueIterator();
-            try std.testing.expectEqual(entries.next().?.bytes, memo.retained_bytes);
-            try std.testing.expectEqual(1, memo.entries.count());
+            try std.testing.expectEqual(staged_misses, memo.misses);
+            try std.testing.expectEqual(staged_hits, memo.hits);
+            try std.testing.expectEqual(0, memo.entries.count());
+            try std.testing.expectEqual(0, memo.retained_bytes);
             ns.store.rollback();
             try std.testing.expectError(error.MissingArtifact, prepare(ns, staged, turn.encoded));
             try std.testing.expectEqualSlices(u8, cold, try prepare(ns, turn.ctx, turn.encoded));

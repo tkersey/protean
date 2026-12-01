@@ -959,18 +959,14 @@ pub fn Adapter(comptime P: type) type {
             bytes: []const u8,
             capture: ?Capture,
         ) !ModelResult {
-            const memo = try storage.Store.projectionMemo(ctx);
-            const owner = if (memo) |found| found.store else null;
-            const retained = if (memo) |found| found.retained else false;
-            return project(ctx, bytes, capture, owner, retained);
+            return project(ctx, bytes, capture, try storage.Store.projectionMemo(ctx));
         }
 
         fn project(
             ctx: registry.ProjectionContext,
             bytes: []const u8,
             capture: ?Capture,
-            owner: ?*storage.Store,
-            retained: bool,
+            memo: ?storage.Store.ProjectionMemo,
         ) !ModelResult {
             const a = ctx.allocator;
             var request = try contracts.decodeOwned(P.AdaptiveRequest, a, bytes);
@@ -985,7 +981,7 @@ pub fn Adapter(comptime P: type) type {
                 .selected = selected,
                 .catalog = catalog.value,
             };
-            const projection = try modelProjection(ctx, bytes, input, owner, retained);
+            const projection = try modelProjection(ctx, bytes, input, memo);
             const projected = projection.value;
             const raw_capture = capture orelse return .{
                 .prepared = if (projection.owned) projected.prepared else try a.dupe(
@@ -1015,14 +1011,13 @@ pub fn Adapter(comptime P: type) type {
             ctx: registry.ProjectionContext,
             bytes: []const u8,
             input: Bound,
-            owner: ?*storage.Store,
-            retained: bool,
+            memo: ?storage.Store.ProjectionMemo,
         ) !ModelProjection {
             const slot: ProjectionCache.Slot = .{
                 .task = ctx.task,
                 .adapter = &projection_identity,
             };
-            const store = owner orelse return .{ .value = try input.render(ctx), .owned = true };
+            const owner = memo orelse return .{ .value = try input.render(ctx), .owned = true };
             const key: ProjectionCache.Key = .{
                 .binding = Context.projectionBinding(
                     ctx,
@@ -1031,15 +1026,15 @@ pub fn Adapter(comptime P: type) type {
                 ),
                 .request = storage.digest(bytes),
             };
-            if (try lookup(store, slot, key, ctx, input, retained)) |saved|
+            if (try lookup(owner, slot, key, ctx, input)) |saved|
                 return .{ .value = saved, .owned = false };
             const projected = try input.render(ctx);
-            store.projection_cache.retain(
-                store.allocator,
-                store.validationStamp(),
+            owner.cache.retain(
+                owner.allocator,
+                owner.stamp,
                 slot,
                 key,
-                retained,
+                owner.retained,
                 projected,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return .{ .value = projected, .owned = true },
@@ -1048,17 +1043,16 @@ pub fn Adapter(comptime P: type) type {
         }
 
         fn lookup(
-            store: *storage.Store,
+            owner: storage.Store.ProjectionMemo,
             slot: ProjectionCache.Slot,
             key: ProjectionCache.Key,
             ctx: registry.ProjectionContext,
             input: Bound,
-            retained: bool,
         ) !?Projected {
-            const memo = &store.projection_cache;
+            const memo = owner.cache;
             if (memo.entries.getPtr(slot)) |entry| {
-                if (store.acceptsValidation(entry.stamp) and std.meta.eql(entry.key, key)) {
-                    if (retained and !entry.retained) {
+                if (owner.accepts(entry.stamp) and std.meta.eql(entry.key, key)) {
+                    if (owner.retained and !entry.retained) {
                         if (input.request.plan.prior) |ref| {
                             var reader: History.Reader = .{ .ctx = ctx };
                             defer reader.deinit();
