@@ -275,7 +275,7 @@ pub fn fixtureManifest(
         .native_host_contract = "unit-native-contract",
         .protocol = "agent-host/2.2",
         .client_mapping = "agent-client-values/1.1",
-        .state_format = "agent-native-state/27",
+        .state_format = "agent-native-state/28",
         .optimize = "debug",
         .program_sha256 = @as([]const u8, &image_hex),
         .program_identity = @as([]const u8, &identity_hex),
