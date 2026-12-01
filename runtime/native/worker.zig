@@ -152,12 +152,15 @@ pub const Worker = struct {
         if (self.work.operation == .workspace_build) {
             // Compilation has no external delivery. Cancellation is definitely
             // not sent and never invents an uncertain environmental effect.
-            return .{
-                .acquired = try @import("workspace_build.zig").run(
-                    ctx,
-                    self.work.prepared orelse return error.InvalidPreparedRequest,
-                ),
-            };
+            const result = try @import("workspace_build.zig").runWithValidation(
+                ctx,
+                self.work.prepared orelse return error.InvalidPreparedRequest,
+            );
+            if (result.validation) |fact| return .{ .validated_runtime = .{
+                .response = result.response,
+                .fact = fact,
+            } };
+            return .{ .acquired = result.response };
         }
         self.invoked = true;
         if (self.work.recovery) |item|

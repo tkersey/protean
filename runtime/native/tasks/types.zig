@@ -131,6 +131,7 @@ pub const RecoveryAvailability = struct {
 pub const Status = state.Status;
 pub const Work = struct {
     owner_epoch: state.Digest,
+    content_stamp: ?u64 = null,
     task: state.TaskId,
     subject_work: ?state.Digest = null,
     subject_residual: ?state.Digest = null,
@@ -149,6 +150,7 @@ pub const Work = struct {
 };
 pub const WorkResult = union(enum) {
     acquired: []const u8,
+    validated_runtime: struct { response: []const u8, fact: CompilerFact },
     rederived: registry.RederivationFinding,
     not_sent,
     not_sent_with_reason: registry.EnvironmentFailure,
@@ -409,6 +411,19 @@ pub const CompilerFact = struct {
     input: state.Reference,
     output: state.Reference,
     context: state.Digest = @splat(0),
+
+    pub fn derivedRuntime(
+        code: state.Reference,
+        ancestor: state.Reference,
+        checker: []const u8,
+    ) CompilerFact {
+        return .{
+            .kind = .runtime,
+            .input = code,
+            .output = ancestor,
+            .context = storage.digest(checker),
+        };
+    }
 };
 
 pub const SemanticRendering = union(enum) {

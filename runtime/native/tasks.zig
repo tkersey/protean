@@ -83,6 +83,8 @@ pub fn Service(comptime Types: type) type {
         runtime_cache: ?RuntimeCache = null,
         execution_runtime_admissions: if (@import("builtin").is_test) u64 else void =
             if (@import("builtin").is_test) 0 else {},
+        runtime_compiler_validations: if (@import("builtin").is_test) u64 else void =
+            if (@import("builtin").is_test) 0 else {},
         compiler_facts: ?*CompilerFacts = null,
         root_drive_probe: if (@import("builtin").is_test) ?*const fn () anyerror!void else void =
             if (@import("builtin").is_test) null else {},

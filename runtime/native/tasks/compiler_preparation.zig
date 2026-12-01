@@ -591,14 +591,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         var saved = try contracts.decodeOwned(workspace.Runtime, a, bytes);
                         defer saved.deinit();
                         if (comptime @TypeOf(source) == *storage.Store) {
-                            const fact = try runtimeCompilerFact(
+                            const selection = try Programs.selectionCompilerFact(
                                 a,
                                 saved.value.artifact,
                                 saved.value.validation,
                             );
-                            const stamp = self.checked_workspace_runtimes.get(fact);
+                            const stamp = self.checked_workspace_runtimes.get(selection);
                             if (store(self).acceptsValidation(stamp)) {
-                                try retainCompilerFact(self, fact);
+                                try retainCompilerFact(self, try runtimeCompilerFact(
+                                    a,
+                                    saved.value.artifact,
+                                    saved.value.validation,
+                                ));
                                 continue;
                             }
                         }

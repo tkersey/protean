@@ -61,6 +61,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Inspection = @import("workspace_inspection.zig").Operations(Types, Self);
         const Observations = @import("workspace_observations.zig").Operations(Types, Self);
         const Publication = @import("workspace_publication.zig").Operations(Types, Self);
+        pub fn rememberRuntimeValidation(self: *Self, fact: CompilerFact) !void {
+            const stamp = store(self).contentStamp();
+            if (self.checked_workspace_runtimes.get(fact) == stamp) return;
+            try self.checked_workspace_runtimes.put(self.allocator, fact, stamp);
+        }
         fn retainValidatedRuntime(
             self: *Self,
             admitted: kosmos.RuntimeArtifact,
@@ -187,8 +192,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     defer a.free(code);
                     const copy = try inspector.admitRuntime(a, code, reference.digest);
                     defer releaseRuntime(inspector, copy);
-                    try validateAgainst(inspector, a, copy, bytes, declared.ancestor.digest);
-                } else try validateAgainst(host, a, admitted, bytes, declared.ancestor.digest);
+                    try validateAgainst(self, inspector, a, copy, bytes, declared.ancestor.digest);
+                } else {
+                    try validateAgainst(self, host, a, admitted, bytes, declared.ancestor.digest);
+                }
+                if (comptime @TypeOf(source) == *storage.Store)
+                    try rememberRuntimeValidation(self, .derivedRuntime(
+                        reference,
+                        declared.ancestor,
+                        declared.checker.bytes,
+                    ));
             } else {
                 if (validation != null) return error.InvalidRuntime;
                 try host.validateRuntime(admitted, a, .{});
@@ -196,6 +209,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try retainCompilerFact(self, fact);
         }
         fn validateAgainst(
+            self: *Self,
             host: *kosmos.Host,
             a: std.mem.Allocator,
             candidate: kosmos.RuntimeArtifact,
@@ -204,6 +218,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             const ancestor = try host.admitRuntime(a, bytes, expected);
             defer releaseRuntime(host, ancestor);
+            if (comptime @import("builtin").is_test) self.runtime_compiler_validations += 1;
             try host.validateRuntimeAgainst(candidate, ancestor, a, .{});
         }
         pub fn workspaceRuntime(
@@ -313,7 +328,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const manifest = try host.runtimeManifest(admitted, a);
             defer a.free(manifest.text);
             try checkRuntimeGuest(self, row, manifest, guest);
-            const fact = try runtimeCompilerFact(a, row.artifact, row.validation);
+            const fact = try selectionCompilerFact(a, row.artifact, row.validation);
             if (manifest.lineage != null) {
                 try validateDerivedRuntime(self, a, row);
             } else if (row.validation != null) return error.InvalidRuntime;
@@ -345,6 +360,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .hooks = manifest.hooks,
                 .owns_host = isolated,
             };
+        }
+        pub fn selectionCompilerFact(
+            a: std.mem.Allocator,
+            reference: state.Reference,
+            validation: ?workspace.ValidationFact,
+        ) !CompilerFact {
+            if (validation) |v| return .derivedRuntime(reference, v.ancestor, v.checker.bytes);
+            return runtimeCompilerFact(a, reference, null);
         }
         fn checkRuntimeGuest(
             self: *Self,

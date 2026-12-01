@@ -320,6 +320,10 @@ pub const Store = struct {
         return self.validation_epoch;
     }
 
+    pub fn contentStamp(self: *const Store) u64 {
+        return self.validation_epoch;
+    }
+
     pub fn acceptsValidation(self: *const Store, stamp: ?u64) bool {
         return !self.fenced and (stamp == self.validation_epoch or stamp == self.transition_epoch);
     }

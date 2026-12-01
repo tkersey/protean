@@ -4254,7 +4254,9 @@ fn captureSemanticSuccess(
     validation: bool,
 ) !native.testing.state.Capture {
     for (0..64) |_| {
-        const step = try service.pump(a);
+        var turn = std.heap.ArenaAllocator.init(a);
+        defer turn.deinit();
+        const step = try service.pump(turn.allocator());
         if (step != .work) continue;
         try std.testing.expectEqual(.workspace_build, step.work.operation);
         try std.testing.expectEqualDeep(task, step.work.task);
@@ -4447,7 +4449,6 @@ fn expectSemanticActivationDenied(
         std.debug.print("revoked validation: {s}\n", .{denied.observation_json.bytes});
     try std.testing.expectEqual(.rejected, denied.disposition);
     try std.testing.expect(validation_denied);
-    phase = "runtime input";
     const runtime = try validatedSelection(service, a, captured.task, selected);
     var program = try service.workspaceProgram(a, captured.task, selected.program);
     defer program.deinit();
@@ -4484,7 +4485,22 @@ fn expectSemanticActivationDenied(
     const previous = service.profile.semantic_construction;
     service.profile.semantic_construction = approved;
     defer service.profile.semantic_construction = previous;
+    try expectRecoveredRuntimeValidation(service, a, captured.task, runtime);
     try expectWarmSemanticCommand(service, a, captured.task, "warm-validate", validate, runtime);
+}
+
+fn expectRecoveredRuntimeValidation(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    runtime: contracts.workspace.Ref,
+) !void {
+    try std.testing.expectEqual(@as(u64, 0), service.runtime_compiler_validations);
+    const inspected = try service.workspaceCommand(a, "inspect-recovered-runtime", task, .{
+        .program = .{ .inspect = .{ .target = .{ .program = runtime }, .page = .{} } },
+    });
+    try std.testing.expectEqual(.observed, inspected.disposition);
+    try std.testing.expectEqual(@as(u64, 1), service.runtime_compiler_validations);
 }
 
 fn expectWarmSemanticCommand(
@@ -4566,6 +4582,14 @@ fn expectSemanticFactsRetained(
     }
 }
 test "CTX-01 snapshot materialization retains omitted source for a broader evidence pivot" {
+    try withContextOwner(snapshotContextRun);
+}
+
+test "workspace commands reuse worker runtime validation across realization, start and rollback" {
+    try withContextOwner(workerValidationReuse);
+}
+
+fn withContextOwner(comptime exercise: anytype) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const protean = @import("protean");
@@ -4614,7 +4638,7 @@ test "CTX-01 snapshot materialization retains omitted source for a broader evide
         .resume_schema = ContextApplication.resultSchema,
     }});
     defer handlers.deinit();
-    try snapshotContextEvidence(.{
+    try snapshotContextEvidence(exercise, .{
         .a = a,
         .io = io,
         .application = &application,
@@ -4623,7 +4647,7 @@ test "CTX-01 snapshot materialization retains omitted source for a broader evide
     });
 }
 
-fn snapshotContextEvidence(fixture: anytype) !void {
+fn snapshotContextEvidence(comptime exercise: anytype, fixture: anytype) !void {
     const text = "ordinary rows agree\nrare exception: missing invoice\n";
     var file_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(text, &file_digest, .{});
@@ -4657,7 +4681,7 @@ fn snapshotContextEvidence(fixture: anytype) !void {
         .{ .items = &.{.{ .id = .{ .bytes = "gcd" }, .object = .{ .bytes = component_bytes } }} },
     );
     defer fixture.a.free(catalog);
-    try snapshotContextFrozenInput(.{
+    try snapshotContextFrozenInput(exercise, .{
         .a = fixture.a,
         .io = fixture.io,
         .application = fixture.application,
@@ -4670,7 +4694,7 @@ fn snapshotContextEvidence(fixture: anytype) !void {
     });
 }
 
-fn snapshotContextFrozenInput(fixture: anytype) !void {
+fn snapshotContextFrozenInput(comptime exercise: anytype, fixture: anytype) !void {
     const compact_schema = try data.schema.encodeOwned(
         fixture.a,
         &.{ .{ .array = .{ .element = 1, .length = 1_000_000_000 } }, .unit },
@@ -4699,7 +4723,7 @@ fn snapshotContextFrozenInput(fixture: anytype) !void {
         fixture.a,
         fixture.application.*.image_identity,
     );
-    try snapshotContextOwner(.{
+    try snapshotContextOwner(exercise, .{
         .a = fixture.a,
         .io = fixture.io,
         .application = fixture.application,
@@ -4711,7 +4735,7 @@ fn snapshotContextFrozenInput(fixture: anytype) !void {
     });
 }
 
-fn snapshotContextOwner(fixture: anytype) !void {
+fn snapshotContextOwner(comptime exercise: anytype, fixture: anytype) !void {
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
     var path_buffer: [4096]u8 = undefined;
@@ -4735,7 +4759,7 @@ fn snapshotContextOwner(fixture: anytype) !void {
     var arena = std.heap.ArenaAllocator.init(fixture.a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    try snapshotContextRun(.{
+    try exercise(.{
         .a = fixture.a,
         .io = fixture.io,
         .application = fixture.application,
@@ -4753,6 +4777,169 @@ fn snapshotContextOwner(fixture: anytype) !void {
         .service_open = &service_open,
         .scratch = scratch,
     });
+}
+
+fn workerValidationReuse(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const root = try support.packagedRoot(service.roots);
+    const profile = service.profile;
+    service.profile.semantic_construction = .{
+        .roots = &.{root},
+        .checkers = &.{kosmos.Compiler.checker_identity},
+    };
+    defer service.profile = profile;
+    const code = try support.packagedRuntime(service.roots, a);
+    const exported = try kosmos.Compiler.exportSource(a, code, native.testing.digest(code), .{});
+    const proposal = try native.source_records.encodeRecord(
+        native.program_construction.CandidateDocument,
+        a,
+        .{ .version = 1, .proposal = .{
+            .selected = exported.source.lowering.selected.module,
+            .steps = &.{},
+        } },
+    );
+    const document = try native.source_records.encode(a, fixture.gcd_module);
+    const seed = try service.submit(a, "seed", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } });
+    const seeded = try deriveValidationCandidate(service, a, seed.receipt.task, document, proposal);
+    const parent = try service.submit(a, "validate", .{
+        .program = .{ .validate = .{ .candidate = seeded.candidate } },
+    });
+    const task = parent.receipt.task;
+    const derived = try deriveValidationCandidate(service, a, task, document, proposal);
+    try std.testing.expectEqualDeep(seeded.candidate, derived.candidate);
+    const captured = try captureSemanticSuccess(service, fixture.a, task, true);
+    const store = &fixture.namespace.store;
+    try std.testing.expect(store.batch != null);
+    try std.testing.expect(store.validationStamp() != store.contentStamp());
+    try fixture.namespace.barrier();
+    try store.begin();
+    {
+        defer store.rollback();
+        _ = try store.putObject("unrelated rolled-back write");
+    }
+    const runtime = try acquireValidatedRuntime(service, a, captured);
+    try std.testing.expectEqual(@as(u64, 0), service.runtime_compiler_validations);
+    try expectRuntimeSelectionReuse(fixture, task, derived.program, runtime);
+}
+
+const ValidationCandidate = struct { candidate: contracts.workspace.Ref, program: [32]u8 };
+
+fn deriveValidationCandidate(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    document: []const u8,
+    proposal: []const u8,
+) !ValidationCandidate {
+    var diagnostic: native.program_construction.Diagnostic = .{};
+    const build = try service.workspaceBuild(
+        a,
+        try std.fmt.allocPrint(a, "program-{x}", .{&task}),
+        task,
+        document,
+        &diagnostic,
+    );
+    var parent = try service.task(a, task);
+    defer parent.deinit();
+    const program = build.receipt.workspace.?;
+    const reply = try service.workspaceCommand(a, try std.fmt.allocPrint(a, "derive-{x}", .{
+        &task,
+    }), task, .{ .program = .{ .derive = .{
+        .ancestor = .{ .controller = .{ .cut = .{
+            .epoch = parent.value.controller_epoch,
+            .execution_revision = parent.value.execution_revision,
+        } } },
+        .program = try workspaceRef(a, .program, program),
+        .proposal = .{ .json_text = .{ .bytes = proposal } },
+    } } });
+    try std.testing.expectEqual(.observed, reply.disposition);
+    return .{ .candidate = reply.evidence.?, .program = program };
+}
+
+fn acquireValidatedRuntime(
+    service: anytype,
+    a: std.mem.Allocator,
+    captured: native.testing.state.Capture,
+) !contracts.workspace.Ref {
+    const db = &service.namespace.store;
+    for (0..64) |_| {
+        try std.testing.expect(try service.pump(a) != .work);
+        const bytes = (try db.recordBytes(a, "capture", captured.attempt, captured.task)).?;
+        var current = try contracts.decodeOwned(native.testing.state.Capture, a, bytes);
+        defer current.deinit();
+        const acquired = current.value.projection orelse continue;
+        const bound = try db.object(a, acquired.reply, null);
+        var result = try data.invocation.decode(data.invocation.Result, a, bound);
+        defer result.deinit();
+        var reply = try contracts.decodeOwned(contracts.workspace.Reply, a, result.value.value);
+        defer reply.deinit();
+        try std.testing.expectEqual(.admitted, reply.value.disposition);
+        const ref = reply.value.evidence.?;
+        try std.testing.expectEqual(.runtime, ref.kind);
+        return .{ .kind = ref.kind, .id = .{ .bytes = try a.dupe(u8, ref.id.bytes) } };
+    }
+    return error.MissingValidatedRuntime;
+}
+
+fn expectRuntimeSelectionReuse(
+    fixture: anytype,
+    task: [16]u8,
+    program: [32]u8,
+    runtime: contracts.workspace.Ref,
+) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const store = &fixture.namespace.store;
+    const input = try contracts.encodeOwned(struct { u64, u64 }, a, .{ 1071, 462 });
+    const started = try service.workspaceStart(a, "base", task, program, input, .{});
+    var work = try service.workspaceWork(a, task, started.receipt.workspace.?);
+    defer work.deinit();
+    _ = try service.workspaceRealize(a, "approve", task, .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, work.value.id),
+            .execution_revision = work.value.execution_revision,
+            .control_revision = work.value.control_revision,
+        },
+        .realization_revision = work.value.realization_revision,
+        .runtime = .{ .selected = runtime },
+    });
+    const start: contracts.workspace.Command = .{ .work = .{ .start = .{
+        .program = try workspaceRef(a, .program, program),
+        .input = .{ .reference = try workspaceRef(a, .value, work.value.input_value.?.digest) },
+        .runtime = .{ .selected = runtime },
+        .policy = .{},
+    } } };
+    const warm = try service.workspaceCommand(a, "start-warm", task, start);
+    try std.testing.expectEqual(.observed, warm.disposition);
+    try std.testing.expectEqual(@as(u64, 0), service.runtime_compiler_validations);
+    store.invalidateIntegrity();
+    for ([_][]const u8{ "start-invalidated", "start-invalidated-again" }) |id| {
+        const reply = try service.workspaceCommand(a, id, task, start);
+        try std.testing.expectEqual(.observed, reply.disposition);
+        try std.testing.expectEqual(@as(u64, 1), service.runtime_compiler_validations);
+    }
+    const approved = service.profile;
+    try service.close(fixture.a);
+    fixture.service_open.* = false;
+    service.* = try native.tasks.Service(ContextTypes).init(
+        fixture.a,
+        fixture.io,
+        fixture.namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        approved,
+    );
+    fixture.service_open.* = true;
+    for ([_][]const u8{ "start-reopened", "start-reopened-again" }) |id| {
+        const reply = try service.workspaceCommand(a, id, task, start);
+        try std.testing.expectEqual(.observed, reply.disposition);
+        try std.testing.expectEqual(@as(u64, 1), service.runtime_compiler_validations);
+    }
 }
 
 fn snapshotContextRun(fixture: anytype) !void {

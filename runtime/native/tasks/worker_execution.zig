@@ -677,6 +677,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             controller_context.* = try currentControllerContext(self, a, initial, pending);
             return .{
                 .owner_epoch = self.owner_epoch,
+                .content_stamp = store(self).contentStamp(),
                 .task = initial.id,
                 .subject_work = pending.work,
                 .subject_residual = pending.residual,
@@ -1109,7 +1110,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
             );
         }
-        fn capture(self: *Self, a: std.mem.Allocator, work: Work, raw: []const u8) !void {
+        fn capture(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: Work,
+            raw: []const u8,
+            validation: ?task_types.CompilerFact,
+        ) !void {
             defer releaseWork(self);
             errdefer self.namespace.fence();
             // Publication failure fences this owner. The durable dispatched
@@ -1137,6 +1144,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.revision = try std.math.add(u64, previous, 1);
             try store(self).begin();
             defer store(self).rollback();
+            if (validation) |fact| {
+                if (self.work.?.content_stamp == store(self).contentStamp())
+                    try Programs.rememberRuntimeValidation(self, fact);
+            }
             try store(self).createRecord(state.Capture, "capture", work.attempt, work.task, .{
                 .task = work.task,
                 .occurrence = work.occurrence,
@@ -1547,6 +1558,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try requireCustody(self, a, work.task, work.subject_work);
             switch (result) {
                 .acquired => |bytes| return acquire(self, a, work, bytes),
+                .validated_runtime => |validated| {
+                    if (work.operation != .workspace_build) return error.InvalidPreparedRequest;
+                    if (work.recovery != null) return acquire(self, a, work, validated.response);
+                    return capture(self, a, work, validated.response, validated.fact);
+                },
                 .not_sent => return notSent(self, a, work),
                 .not_sent_with_reason => |reason| return notSentBlocked(
                     self,
@@ -1623,7 +1639,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .evidence = reply,
             });
             if (work.operation == .workspace_build or work.entry.declaration.capture != null)
-                return capture(self, a, work, reply);
+                return capture(self, a, work, reply, null);
             defer releaseWork(self);
             errdefer self.namespace.fence();
             var schema = try data.schema.decode(a, work.entry.resume_schema);
