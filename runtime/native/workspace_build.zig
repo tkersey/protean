@@ -119,6 +119,15 @@ pub fn decodeOutput(a: std.mem.Allocator, bytes: []const u8) !DecodedOutput {
     return .{ .arena = decoded.arena, .value = decoded.value, .reason = reason };
 }
 
+pub fn decodable(a: std.mem.Allocator, bytes: []const u8) !bool {
+    var output = decodeOutput(a, bytes) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return false;
+    };
+    output.deinit();
+    return true;
+}
+
 fn encodeOutput(a: std.mem.Allocator, output: Output, reason: ?[]const u8) ![]u8 {
     const detail = reason orelse return c.encodeOwned(Output, a, output);
     const Report = struct { output: Output, reason: c.Utf8 };

@@ -483,10 +483,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (validation.saved.state == .refused or
                             (validation.saved.state == .admitted and
                                 validation.saved.state.admitted == .disposed))
+                        {
+                            if (validation.attempt.operation == .workspace_build)
+                                return validation.refusedBuild();
                             return validation.project(null);
+                        }
                         return null;
                     };
                     return validation.project(projection);
+                }
+                fn refusedBuild(validation: *@This()) !?u64 {
+                    const output = validation.capture.response orelse return error.CorruptState;
+                    const bytes = try store(validation.service).object(validation.a, output, null);
+                    if (try build_job.decodable(validation.a, bytes)) return error.InvalidArchive;
+                    return null;
                 }
                 fn operatorDisposition(validation: *@This()) !void {
                     const cleanup = validation.saved.residual orelse return error.InvalidArchive;
@@ -651,6 +661,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.InvalidArchive;
             const prepared = try store(self).object(a, raw.request, null);
             const response = try store(self).object(a, raw.response.?, null);
+            if (raw.projection == null and !try build_job.decodable(a, response)) return;
             try validateCompilerOutput(self, parent.id, prepared, response);
             const projection = raw.projection orelse return;
             if (projection.objects.items.len != 0 or projection.output_tokens != null)

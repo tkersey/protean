@@ -552,11 +552,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 );
                 defer attempt.deinit();
                 if (attempt.value.operation != .workspace_build) continue;
+                const response = try source.object(a, output, null);
+                if (captured.value.projection == null and !try build_job.decodable(a, response))
+                    continue;
                 try validateCompilerOutput(
                     self,
                     attempt.value.task,
                     try source.object(a, captured.value.request, null),
-                    try source.object(a, output, null),
+                    response,
                 );
             }
         }

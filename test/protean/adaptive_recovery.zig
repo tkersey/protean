@@ -3104,6 +3104,26 @@ fn refuseTruncatedBuild(
     var settled = try protean.contracts.decodeOwned(Occurrence, frame, bytes);
     defer settled.deinit();
     try std.testing.expect(settled.value.state == .refused);
+    const captured = (try store.recordBytes(frame, "capture", work.attempt, task)).?;
+    const archive_path = try std.fmt.allocPrint(frame, "{s}/refused.agnx", .{fixture.directory});
+    _ = try fixture.service.exportCheckpoint(frame, task, archive_path);
+    try fixture.service.close(frame);
+    try fixture.namespace.close();
+    {
+        const copied_path = try std.fmt.allocPrint(frame, "{s}/refused", .{fixture.directory});
+        var copied_namespace = try native.Namespace.open(fixture.a, fixture.io, copied_path);
+        defer expectCleanup("copied_namespace.close", copied_namespace.close());
+        var copied = try recoveryService(fixture, &copied_namespace);
+        defer expectCleanup("copied.close", copied.close(frame));
+        _ = try copied.importCheckpoint(frame, "import-refused", archive_path);
+        const copy = &copied_namespace.store;
+        const imported = (try copy.recordBytes(frame, "occurrence", work.occurrence, task)).?;
+        try std.testing.expectEqualSlices(u8, bytes, imported);
+        const kept = (try copy.recordBytes(frame, "capture", work.attempt, task)).?;
+        try std.testing.expectEqualSlices(u8, captured, kept);
+    }
+    fixture.namespace.* = try native.Namespace.open(fixture.a, fixture.io, fixture.path);
+    fixture.service.* = try recoveryService(fixture, fixture.namespace);
 }
 
 fn captureWorkspaceBuild(
