@@ -568,10 +568,10 @@ pub const Namespace = struct {
         self.store.rollback();
         const flushed = if (!self.store.fenced) self.barrier() else {};
         if (self.store.fenced) self.store.discardBatch();
-        self.refusals.deinit(self.allocator);
         self.store.deinit();
         try self.database.close();
         try self.database.destroy();
+        self.refusals.deinit(self.allocator);
         _ = c.close(self.lock);
         _ = c.close(self.directory);
         self.* = undefined;
