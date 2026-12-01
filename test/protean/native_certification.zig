@@ -2302,6 +2302,70 @@ test "native_certification. a failed successor allocation retains the settled re
     try std.testing.expectEqual(pair.agreements + 1, done.agreements);
 }
 
+fn readmitRefusal(service: *IdentityFixture.Service, overflow: u64) !void {
+    const owner = service.certifier.?;
+    const source = service.roots.source();
+    const pair = try rewrittenPair(std.testing.allocator, owner);
+    const certifier = owner.certifier();
+    const key = (try owner.lease()).?;
+    try certifier.reserve_refusal(certifier.context);
+    try certifier.refuse(certifier.context, .{ .task = @splat(9) }, .{
+        .key = key,
+        .pair = pair,
+        .record = try std.testing.allocator.dupe(u8, "retained"),
+    }, source);
+    try service.namespace.barrier();
+    try std.testing.expect(try hasEvidence(owner, .of(key)));
+    const state = try owner.pairState(pair);
+    try std.testing.expectEqual(overflow, state.overflow);
+}
+
+test "native_certification. draining a full probation refusal queue restores its capacity" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("drain"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    _ = try overflowSchedule(&service, .probation);
+    try std.testing.expectEqual(certification.refusal_envelope, try drain(&service));
+    try readmitRefusal(&service, excess_refusals);
+}
+
+test "native_certification. staging a full arrival queue makes room for another payload" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("arrival"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const source = service.roots.source();
+    const planned = try owner.host.derive(source.prepared, .core);
+    defer expectCleanup(owner.host.releasePrepared(planned));
+    const pair = (try Certification.planned(owner.host, planned)).?;
+    const certifier = owner.certifier();
+    var keys: [certification.pending_capacity]certification.Key = undefined;
+    for (&keys) |*key| key.* = (try owner.lease()).?;
+    try namespace.store.begin();
+    defer namespace.store.rollback();
+    for (keys) |key| {
+        try certifier.reserve_refusal(certifier.context);
+        try certifier.refuse(certifier.context, adaptive_subject, .{
+            .key = key,
+            .pair = pair,
+            .record = try a.dupe(u8, "refused"),
+        }, source);
+    }
+    try namespace.stage("test.full-arrival-queue");
+    try readmitRefusal(&service, 0);
+    try std.testing.expectEqual(keys.len + 1, (try owner.pairState(pair)).mandatory);
+}
+
 test "native_certification. a superseding publication surrenders only its own subject right" {
     const a = std.testing.allocator;
     var fixture: IdentityFixture = undefined;

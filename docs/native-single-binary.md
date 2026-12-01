@@ -313,8 +313,9 @@ shutdown remain distinct from application failure.
 
 Certification retains capture bytes for the first 16 semantic refusals waiting
 for a writable settlement in one namespace. For each rewritten pair it protects
-up to 64 refusal captures during the first 32 publications. Refusals do not
-consume publication ordinals within that 32-publication window. Every settled
+up to 64 queued refusal captures during the first 32 publications. Completing a
+refusal job frees its slot. Refusals do not consume publication ordinals within
+that 32-publication window. Every settled
 refusal still advances the pair's overall ordinal. When either retention limit
 is reached, the namespace records the attempt key, pair, task, ordinal, outcome
 and obligation classes, original capture byte count and exhausted limit. The

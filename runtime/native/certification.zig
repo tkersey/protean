@@ -414,8 +414,9 @@ pub const Refusals = struct {
     }
 
     pub fn acceptStage(self: *Refusals) void {
-        for (self.entries.items[self.staged..self.flushed]) |entry| {
+        for (self.entries.items[self.staged..self.flushed]) |*entry| {
             if (entry.queued) entry.owner.queued +|= 1;
+            if (entry.releaseCapture()) self.retained -= 1;
         }
         self.staged = self.flushed;
     }
@@ -1270,7 +1271,7 @@ pub const Owner = struct {
             .bytes = attempt.bytes,
         };
         if (attempt.record == null or (probationary and outcome == .refusal and
-            value.probation_refusals >= refusal_envelope))
+            try self.refusalFull(value.*)))
         {
             const overflow: Overflow = .{
                 .key = job.key,
@@ -1298,6 +1299,24 @@ pub const Owner = struct {
         }
         try self.queue(job, attempt.record.?);
         return true;
+    }
+
+    fn refusalFull(self: *Owner, value: PairState) !bool {
+        if (value.probation_refusals < refusal_envelope) return false;
+        var query = try self.namespace.store.database.prepare(
+            "SELECT body FROM certification WHERE kind=?",
+            &.{.{ .integer = @backingInt(Kind.job) }},
+        );
+        defer query.deinit();
+        var retained: u64 = 0;
+        while (try query.step() == .row) {
+            const job = try decode(Job, try query.bytes(0));
+            if (job.obligation != .probation or job.outcome != .refusal or
+                !std.meta.eql(job.pair, value.pair)) continue;
+            retained += 1;
+            if (retained == refusal_envelope) return true;
+        }
+        return false;
     }
 
     fn queue(self: *Owner, job: Job, captured: []const u8) !void {
