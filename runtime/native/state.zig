@@ -217,6 +217,7 @@ pub const OuterOperation = struct {
     control: Reference,
     guest_quantum: u64,
     attempt: ?OpenAttempt = null,
+    omission: ?@import("protean_evaluator").Omission = null,
 };
 pub const RootOperation = struct {
     id: Digest,

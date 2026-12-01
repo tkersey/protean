@@ -316,6 +316,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .claim = Owner.claim,
                 },
                 attempt,
+                pending.omission,
                 self.execution(.{ .task = value.task, .work = value.id }),
             );
         }
@@ -1166,6 +1167,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try store(self).putObject(control_bytes.?),
                 .guest_quantum = guest_quantum,
                 .attempt = if (attempt) |held| try self.certifier.?.retain(held) else null,
+                .omission = driver.omission(),
             };
             defer a.free(value.outer_operation.?.dependencies.items);
             value.runtime_capsule = null;

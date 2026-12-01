@@ -610,6 +610,7 @@ pub const GuardRetention = struct {
     reference: ?[]const u8 = null,
     code: ?[]const u8 = null,
     attempt: ?evaluator.Attempt = null,
+    omission: ?evaluator.Omission = null,
 };
 
 pub const PlacementPending = struct {

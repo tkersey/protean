@@ -22,6 +22,7 @@ pub const Status = launch.Status;
 pub const recordDigest = launch.recordDigest;
 pub const Subject = launch.Subject;
 pub const Attempt = launch.Attempt;
+pub const Omission = launch.Omission;
 pub const CaptureSelection = launch.CaptureSelection;
 pub const MissingCapture = launch.MissingCapture;
 pub const Certifier = launch.Certifier;

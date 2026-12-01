@@ -162,6 +162,7 @@ pub const Attempt = struct {
 };
 pub const Source = struct { prepared: kosmos.Prepared, image: kosmos.Capsule.Reference };
 pub const MissingCapture = enum { no_program_slot, key_lease_unavailable, evidence_unavailable };
+pub const Omission = struct { pair: Certification.Pair, reason: MissingCapture };
 pub const CaptureSelection = union(enum) {
     skipped,
     omitted: MissingCapture,
@@ -227,7 +228,7 @@ const Storage = struct {
     meter: Meter = .{},
     owned: ?Owned = null,
     armed: ?Armed = null,
-    omission: ?struct { pair: Certification.Pair, reason: MissingCapture } = null,
+    omission: ?Omission = null,
     custody: ?Certification.Key = null,
     evidence: ?[]u8 = null,
     watch: Watch = unwatched,
@@ -482,10 +483,24 @@ pub const Driver = opaque {
         bytes: []const u8,
         verifier: kosmos.Capsule.Verifier,
         attempt: ?Attempt,
+        omitted: ?Omission,
         execution: Execution,
     ) !*Driver {
+        if (attempt != null and omitted != null) return error.InvalidArchive;
         const driver = try restoreCapsule(a, host, image, runtime, bytes, verifier, execution);
         errdefer discardUnadopted(driver);
+        const owner = driver.storage();
+        owner.advancing = true;
+        if (omitted) |saved| {
+            if (try Certification.executing(owner.host(), owner.resident)) |pair|
+                owner.omission = .{
+                    .pair = pair,
+                    .reason = if (std.meta.eql(saved.pair, pair))
+                        saved.reason
+                    else
+                        .evidence_unavailable,
+                };
+        }
         if (attempt) |held| try driver.adopt(held);
         return driver;
     }
@@ -933,7 +948,7 @@ pub const Driver = opaque {
     }
     fn arm(self: *Driver) !void {
         const owner = self.storage();
-        if (owner.armed != null) return self.reserveRefusal();
+        if (owner.advancing or owner.armed != null) return self.reserveRefusal();
         owner.omission = null;
         const owned = owner.owned orelse return;
         const host = owner.host();
@@ -998,6 +1013,7 @@ pub const Driver = opaque {
         const owner = self.storage();
         if (owner.owned == null) return null;
         std.debug.assert(owner.evidence == null);
+        defer owner.omission = null;
         const attempt = try self.evidence(owner.parent);
         if (attempt) |value| owner.evidence = value.record;
         if (attempt == null and try formOf(owner.host(), owner.resident) != .core) return null;
@@ -1020,6 +1036,9 @@ pub const Driver = opaque {
             return self.surrender(attempt.key);
         }
         try owned.certifier.refuse(owned.certifier.context, owned.subject, attempt, self.source());
+    }
+    pub fn omission(self: *Driver) ?Omission {
+        return self.storage().omission;
     }
     pub fn openAttempt(self: *Driver, output: std.mem.Allocator) !?Attempt {
         const attempt = (try self.evidence(output)) orelse return null;
@@ -1129,6 +1148,7 @@ pub const Pending = struct {
     quantum: u64,
     cut_ready: bool,
     attempt: ?Attempt = null,
+    omission: ?Omission = null,
 };
 pub const Turned = struct { outcome: []u8, checkpoint: []const u8, certified: ?Certified = null };
 pub const Suspension = struct {
@@ -1136,6 +1156,7 @@ pub const Suspension = struct {
     control: data.invocation.Control,
     quantum: u64,
     attempt: ?Attempt = null,
+    omission: ?Omission = null,
 };
 pub const Publisher = struct {
     context: *anyopaque,
@@ -1278,10 +1299,10 @@ pub const Roots = opaque {
             bytes,
             verifier,
             pending.attempt,
+            pending.omission,
             execution,
         );
         errdefer discardUnadopted(driver);
-        driver.storage().advancing = true;
         const root = self.adopt(a, owner, driver, subject, derived, null, execution);
         owner.core_episode = true;
         owner.turn = .{
@@ -1444,6 +1465,7 @@ pub const Root = opaque {
             .control = current.control,
             .quantum = current.quantum,
             .attempt = try owner.driver.openAttempt(owner.allocator),
+            .omission = owner.driver.omission(),
         };
     }
     pub fn runtimeBytes(self: *Root, a: std.mem.Allocator) ![]u8 {

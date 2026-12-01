@@ -616,6 +616,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .control = try store(self).putObject(active.root_control.?),
                 .guest_quantum = active.root_quantum,
                 .attempt = if (attempt) |held| try self.certifier.?.retain(held) else null,
+                .omission = active.driver.work.omission(),
             };
             try store(self).putRecord(
                 state.ControllerResidual,
@@ -685,6 +686,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     capsule,
                     .{ .context = &owner, .claim = Owner.claim },
                     attempt,
+                    pending.omission,
                     self.execution(.{ .task = parent.id, .work = value.id }),
                 );
             } else blk: {

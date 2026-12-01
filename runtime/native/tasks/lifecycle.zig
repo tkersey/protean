@@ -282,6 +282,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .control = control.value,
                         .quantum = operation_value.guest_quantum,
                         .cut_ready = cut_ready,
+                        .omission = operation_value.omission,
                         .attempt = attempt,
                     },
                     self.execution(.{ .task = value.id }),

@@ -761,6 +761,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .dependencies = .{ .items = try capsuleDependencies(a, bytes) },
                 .control = guard.pending_control.?,
                 .guest_quantum = guard.guest_quantum,
+                .omission = retained.omission,
                 .attempt = if (retained.attempt) |held| try self.certifier.?.retain(held) else null,
             };
             defer if (retained.reference != null) a.free(
@@ -828,7 +829,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 parent,
                 work,
                 encoded,
-                .{ .reference = capsule, .code = code, .attempt = attempt },
+                .{
+                    .reference = capsule,
+                    .code = code,
+                    .attempt = attempt,
+                    .omission = driver.omission(),
+                },
                 operation_value,
             );
             self.active.?.outer_operation = .{

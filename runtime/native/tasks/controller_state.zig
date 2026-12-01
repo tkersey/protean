@@ -420,6 +420,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .dependencies = .{ .items = dependencies },
                 .control = try store(self).putObject(control),
                 .guest_quantum = suspension.quantum,
+                .omission = suspension.omission,
                 .attempt = if (suspension.attempt) |attempt|
                     try self.certifier.?.retain(attempt)
                 else

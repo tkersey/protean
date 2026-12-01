@@ -1901,6 +1901,86 @@ fn publishUnderPressure(
     return used.attempt != null;
 }
 
+fn withGuestProgram(comptime run: anytype) !void {
+    const a = std.testing.allocator;
+    var resident: FairFixture = undefined;
+    try resident.init(a, &fairDeclarations());
+    defer resident.deinit();
+    var target: IdentityFixture = undefined;
+    try target.init(a, &.{});
+    defer target.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try resident.path("turn"));
+    defer expectCleanup(namespace.close());
+    var service = try resident.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    service.certifier.?.frozen = 1;
+    const guest =
+        try evaluator.Program.open(a, service.roots.host(), target.application.image, .core);
+    defer expectCleanup(guest.close());
+    try run(&service, guest);
+}
+
+fn splitTurn(service: anytype, guest: *evaluator.Program, comptime probationary: bool) !void {
+    const a = std.testing.allocator;
+    const owner = service.certifier.?;
+    if (probationary) {
+        try pinProgramSlots(service);
+    } else {
+        for (0..certification.probation) |i|
+            try std.testing.expect(try publishUnderPressure(service, guest, i + 1, true));
+    }
+    const input = try protean.contracts.encodeOwned(Types.Input, a, text("split"));
+    defer a.free(input);
+    const driver = try evaluator.Driver.start(
+        a,
+        guest,
+        .{ .initial_args = input },
+        service.execution(omitted_subject),
+    );
+    defer expectCleanup(driver.destroy());
+    defer expectCleanup(driver.discard());
+    try driver.beginAdvance(.none, 256);
+    try std.testing.expect(!try driver.pumpCut(1));
+    if (probationary) {
+        try freeProgramSlots(service, a);
+    } else owner.frozen = owner.now() + 10 * slice_charge;
+    try std.testing.expect(try driver.pumpCut(std.math.maxInt(u64)));
+    const publication = try driver.drive(a, .none, 0);
+    defer a.free(publication.outcome);
+    const used = publication.certified orelse return error.MissingPair;
+    try std.testing.expect(used.attempt == null);
+    try service.namespace.store.begin();
+    defer service.namespace.store.rollback();
+    try owner.settle(omitted_subject, 33, used, driver.source(), null);
+    try service.namespace.commit("test.split-turn");
+    const pair = try owner.pairState(used.pair);
+    try std.testing.expectEqual(0, pair.selected);
+    if (probationary) {
+        try std.testing.expectEqual(.no_program_slot, used.missing);
+        try std.testing.expectEqual(1, pair.omitted_publications);
+        try std.testing.expectEqual(0, pair.mandatory);
+    } else {
+        try std.testing.expectEqual(1, (try owner.ledger(omitted_subject.task)).opportunities);
+        try std.testing.expect(try publishUnderPressure(service, guest, 34, true));
+    }
+}
+
+fn omittedSplit(service: anytype, guest: *evaluator.Program) !void {
+    try splitTurn(service, guest, true);
+}
+
+fn skippedSplit(service: anytype, guest: *evaluator.Program) !void {
+    try splitTurn(service, guest, false);
+}
+
+test "native_certification. a split probation turn keeps its original omission at the cut" {
+    try withGuestProgram(omittedSplit);
+}
+
+test "native_certification. a split adaptive turn cannot select after funding arrives" {
+    try withGuestProgram(skippedSplit);
+}
+
 fn checkSlotPressure(service: anytype, guest: *evaluator.Program, recover: bool) !void {
     const a = std.testing.allocator;
     const owner = service.certifier.?;
