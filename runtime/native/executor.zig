@@ -25,6 +25,7 @@ pub const Attempt = launch.Attempt;
 pub const Omission = launch.Omission;
 pub const CaptureSelection = launch.CaptureSelection;
 pub const MissingCapture = launch.MissingCapture;
+pub const Refusal = launch.Refusal;
 pub const Certifier = launch.Certifier;
 pub const Owned = launch.Owned;
 pub const Execution = launch.Execution;

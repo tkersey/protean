@@ -571,16 +571,22 @@ const Pending = struct {
     subject: Subject,
     action: union(enum) {
         surrender: Key,
-        refusal: struct { allocator: std.mem.Allocator, capture: Capture, image: state.Digest },
+        refusal: struct {
+            allocator: std.mem.Allocator,
+            pair: Pair,
+            arrival: Arrival,
+            image: state.Digest,
+        },
     },
     queued: bool = false,
 
     fn releaseCapture(self: *Pending) bool {
         if (self.action != .refusal) return false;
         const refusal = &self.action.refusal;
-        const record = refusal.capture.record orelse return false;
+        if (refusal.arrival != .capture) return false;
+        const record = refusal.arrival.capture.record orelse return false;
         refusal.allocator.free(record);
-        refusal.capture.record = null;
+        refusal.arrival.capture.record = null;
         return true;
     }
 
@@ -593,8 +599,8 @@ const Pending = struct {
                 self.queued = try self.owner.record(
                     self.subject,
                     0,
-                    refusal.capture.pair,
-                    .{ .capture = refusal.capture },
+                    refusal.pair,
+                    refusal.arrival,
                     refusal.image,
                     .refusal,
                     null,
@@ -1247,7 +1253,8 @@ pub const Owner = struct {
     fn live(self: *Owner, task: state.TaskId, chosen: Selection) !bool {
         if (self.namespace.custody.contains(custodyId(chosen.key.toKey()))) return true;
         for (self.namespace.refusals.entries.items) |entry| switch (entry.action) {
-            .refusal => |refusal| if (std.meta.eql(refusal.capture.key, chosen.key.toKey()) and
+            .refusal => |refusal| if (refusal.arrival == .capture and
+                std.meta.eql(refusal.arrival.capture.key, chosen.key.toKey()) and
                 std.meta.eql(entry.subject.task, task)) return true,
             .surrender => {},
         };
@@ -1972,32 +1979,43 @@ pub const Owner = struct {
 
     fn reserveRefusal(context: *anyopaque) !void {
         const self: *Owner = @ptrCast(@alignCast(context));
-        try self.namespace.refusals.entries.ensureUnusedCapacity(self.namespace.allocator, 1);
+        try self.namespace.refusals.entries.ensureUnusedCapacity(self.namespace.allocator, 2);
     }
 
     fn refuseAttempt(
         context: *anyopaque,
         subject: Subject,
-        attempt: Attempt,
+        refused: evaluator.Refusal,
         source: Source,
     ) !void {
         const self: *Owner = @ptrCast(@alignCast(context));
         const arrivals = &self.namespace.refusals;
-        var capture = Capture.of(attempt);
-        if (arrivals.retained >= pending_capacity) {
-            self.allocator.free(attempt.record);
-            capture.record = null;
-        } else arrivals.retained += 1;
+        const pair = switch (refused) {
+            inline else => |value| value.pair,
+        };
+        const arrival: Arrival = switch (refused) {
+            .missing => |omitted| .{ .missing = omitted.reason },
+            .captured => |attempt| kept: {
+                var capture = Capture.of(attempt);
+                if (arrivals.retained >= pending_capacity) {
+                    self.allocator.free(attempt.record);
+                    capture.record = null;
+                } else arrivals.retained += 1;
+                break :kept .{ .capture = capture };
+            },
+        };
         arrivals.entries.appendAssumeCapacity(.{
             .owner = self,
             .subject = subject,
             .action = .{ .refusal = .{
                 .allocator = self.allocator,
-                .capture = capture,
+                .pair = pair,
+                .arrival = arrival,
                 .image = source.image.digest,
             } },
         });
-        if (capture.record != null) _ = try self.register(attempt.pair.artifact, source);
+        if (arrival == .capture and arrival.capture.record != null)
+            _ = try self.register(pair.artifact, source);
         if (self.quiescent()) try self.namespace.barrier();
     }
 

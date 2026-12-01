@@ -1658,11 +1658,11 @@ test "native_certification. refusals before probation are mandatory within their
         const key = (try owner.lease()).?;
         const captured = try parent.dupe(u8, "refused-capture");
         try certifier.reserve_refusal(certifier.context);
-        try certifier.refuse(certifier.context, .{ .task = @splat(9) }, .{
+        try certifier.refuse(certifier.context, .{ .task = @splat(9) }, .{ .captured = .{
             .key = key,
             .pair = pair,
             .record = captured,
-        }, source);
+        } }, source);
     }
     const refused = try owner.statistics(parent);
     try std.testing.expectEqual(refusals, refused.refusals);
@@ -2020,6 +2020,58 @@ fn checkSlotPressure(service: anytype, guest: *evaluator.Program, recover: bool)
     } else return error.NoFundedSelection;
     try std.testing.expectEqual(1, (try owner.pairState(pair)).selected);
     try std.testing.expectEqual(certification.probation, (try owner.pairState(pair)).mandatory);
+}
+
+fn omittedRefusal(service: anytype, guest: *evaluator.Program) !void {
+    const a = std.testing.allocator;
+    try pinProgramSlots(service);
+    const input = try protean.contracts.encodeOwned(Types.Input, a, text("refusal"));
+    defer a.free(input);
+    const driver = try evaluator.Driver.start(
+        a,
+        guest,
+        .{ .initial_args = input },
+        service.execution(omitted_subject),
+    );
+    defer expectCleanup(driver.destroy());
+    defer expectCleanup(driver.discard());
+    try driver.beginAdvance(.none, 256);
+    try std.testing.expect(try driver.pumpCut(std.math.maxInt(u64)));
+    for (0..2) |_| {
+        if (driver.drive(a, .{ .reply = "unsolicited" }, 0)) |publication| {
+            a.free(publication.outcome);
+            return error.ExpectedSemanticRefusal;
+        } else |err| try std.testing.expect(!certification.retryable(err));
+    }
+    try freeProgramSlots(service, a);
+    for (0..certification.probation) |i|
+        try std.testing.expect(try publishUnderPressure(service, guest, i + 1, true));
+    try std.testing.expectEqual(certification.probation, try drain(service));
+    const owner = service.certifier.?;
+    const pair = try rewrittenPair(a, owner);
+    const state = try owner.pairState(pair);
+    try std.testing.expectEqual(certification.probation, state.agreements);
+    try std.testing.expectEqual(1, state.first32_refusals);
+    try std.testing.expectEqual(0, state.first32_refusals_compared);
+    try std.testing.expectEqual(1, state.omitted_refusals);
+    try std.testing.expectEqual(33, state.ordinal);
+    const kind = @backingInt(certification.Kind.overflow);
+    const id = certification.Overflow.id(.of(pair), 1);
+    const raw = try service.namespace.store.certification(a, kind, &id) orelse
+        return error.MissingOmission;
+    defer a.free(raw);
+    const row = std.mem.bytesToValue(certification.Overflow, raw);
+    try std.testing.expectEqual(.no_program_slot, row.boundary);
+    try std.testing.expectEqual(.refusal, row.outcome);
+    try std.testing.expectEqual(.probation, row.obligation);
+    try std.testing.expectEqual(omitted_subject.task, row.task);
+    try std.testing.expectEqual(omitted_subject.work.?, row.work);
+    try std.testing.expectEqual(0, row.bytes);
+    try std.testing.expect(row.key.empty());
+}
+
+test "native_certification. an unarmed probation refusal keeps its ordinal and omission" {
+    try withGuestProgram(omittedRefusal);
 }
 
 fn persistedSlotPressure(recover: bool) !void {
@@ -2826,11 +2878,12 @@ fn overflowSchedule(
         try certifier.reserve_refusal(certifier.context);
         const captured = try std.testing.allocator.alloc(u8, ordinal);
         @memset(captured, 0x3c);
-        try certifier.refuse(certifier.context, .{ .task = @splat(9), .work = @splat(19) }, .{
+        const subject: certification.Subject = .{ .task = @splat(9), .work = @splat(19) };
+        try certifier.refuse(certifier.context, subject, .{ .captured = .{
             .key = key,
             .pair = pair,
             .record = captured,
-        }, source);
+        } }, source);
     }
     if (boundary == .pending_capture_capacity) {
         try std.testing.expectError(error.Busy, owner.deinit());
@@ -2949,11 +3002,11 @@ test "native_certification. retrying a selected refusal settlement preserves one
     try namespace.store.begin();
     defer namespace.store.rollback();
     try certifier.reserve_refusal(certifier.context);
-    try certifier.refuse(certifier.context, subject, .{
+    try certifier.refuse(certifier.context, subject, .{ .captured = .{
         .key = key,
         .pair = pair,
         .record = try a.dupe(u8, "invalid-capture"),
-    }, source);
+    } }, source);
     try owner.settle(subject, 0, null, source, null);
     namespace.store.rollback();
     try namespace.barrier();
@@ -3630,11 +3683,11 @@ fn readmitRefusal(service: *IdentityFixture.Service, overflow: u64) !void {
     const certifier = owner.certifier();
     const key = (try owner.lease()).?;
     try certifier.reserve_refusal(certifier.context);
-    try certifier.refuse(certifier.context, .{ .task = @splat(9) }, .{
+    try certifier.refuse(certifier.context, .{ .task = @splat(9) }, .{ .captured = .{
         .key = key,
         .pair = pair,
         .record = try std.testing.allocator.dupe(u8, "retained"),
-    }, source);
+    } }, source);
     try service.namespace.barrier();
     try std.testing.expect(try hasEvidence(owner, .of(key)));
     const state = try owner.pairState(pair);
@@ -3676,11 +3729,11 @@ test "native_certification. staging a full arrival queue makes room for another 
     defer namespace.store.rollback();
     for (keys) |key| {
         try certifier.reserve_refusal(certifier.context);
-        try certifier.refuse(certifier.context, adaptive_subject, .{
+        try certifier.refuse(certifier.context, adaptive_subject, .{ .captured = .{
             .key = key,
             .pair = pair,
             .record = try a.dupe(u8, "refused"),
-        }, source);
+        } }, source);
     }
     try namespace.stage("test.full-arrival-queue");
     try readmitRefusal(&service, 0);

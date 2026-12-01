@@ -168,6 +168,7 @@ pub const CaptureSelection = union(enum) {
     omitted: MissingCapture,
     selected: Certification.Key,
 };
+pub const Refusal = union(enum) { captured: Attempt, missing: Omission };
 pub const Certifier = struct {
     context: *anyopaque,
     select: *const fn (
@@ -179,7 +180,7 @@ pub const Certifier = struct {
     surrender: ?*const fn (*anyopaque, Subject, Certification.Key) anyerror!void = null,
     release: ?*const fn (*anyopaque, Certification.Key) void = null,
     reserve_refusal: *const fn (*anyopaque) anyerror!void,
-    refuse: *const fn (*anyopaque, Subject, Attempt, Source) anyerror!void,
+    refuse: *const fn (*anyopaque, Subject, Refusal, Source) anyerror!void,
 };
 pub const Certified = struct {
     pair: Certification.Pair,
@@ -692,7 +693,10 @@ pub const Driver = opaque {
                 try self.refuse(err);
                 return err;
             }
-            try self.advanceMetered(control, guest_quantum);
+            self.advanceMetered(control, guest_quantum) catch |retry| {
+                try self.refuse(retry);
+                return retry;
+            };
         };
         self.clearReceipt();
         owner.advancing = true;
@@ -847,7 +851,10 @@ pub const Driver = opaque {
                 try self.refuse(err);
                 return err;
             }
-            break :retried try self.publishMetered(output, control, quantum);
+            break :retried self.publishMetered(output, control, quantum) catch |retry| {
+                try self.refuse(retry);
+                return retry;
+            };
         };
         const checkpoint = published.checkpoint.?;
         kosmos.ownProducer(published.producer) catch |err| {
@@ -911,13 +918,16 @@ pub const Driver = opaque {
         ));
     }
     fn overflowed(self: *Driver, err: anyerror) !bool {
-        if (self.storage().armed == null or !physical(err)) return false;
+        const armed = self.storage().armed orelse return false;
+        if (!physical(err)) return false;
         const discarded = try self.evidence(std.heap.page_allocator);
         defer self.relinquish();
         if (discarded) |attempt| {
             defer std.heap.page_allocator.free(attempt.record);
             try self.surrender(attempt.key);
         }
+        self.storage().omission = .{ .pair = armed.pair, .reason = .evidence_unavailable };
+        try self.reserveRefusal();
         return true;
     }
     pub fn rewritten(self: *Driver) !bool {
@@ -942,7 +952,7 @@ pub const Driver = opaque {
     }
     fn reserveRefusal(self: *Driver) !void {
         const owner = self.storage();
-        if (owner.armed == null) return;
+        if (owner.armed == null and owner.omission == null) return;
         const owned = owner.owned orelse return;
         try owned.certifier.reserve_refusal(owned.certifier.context);
     }
@@ -963,7 +973,10 @@ pub const Driver = opaque {
             pair,
             self.source(),
         )) {
-            .skipped => return,
+            .skipped => {
+                owner.omission = .{ .pair = pair, .reason = .evidence_unavailable };
+                return;
+            },
             .omitted => |reason| {
                 owner.omission = .{ .pair = pair, .reason = reason };
                 return;
@@ -1028,14 +1041,26 @@ pub const Driver = opaque {
     fn refuse(self: *Driver, err: anyerror) !void {
         const owner = self.storage();
         const owned = owner.owned orelse return;
-        if (owner.armed == null) return;
-        const attempt = (try self.evidence(owner.parent)) orelse return;
-        defer self.relinquish();
+        const armed = owner.armed;
+        const attempt = try self.evidence(owner.parent);
+        defer if (armed != null) self.relinquish();
         if (physical(err)) {
-            defer owner.parent.free(attempt.record);
-            return self.surrender(attempt.key);
+            if (attempt) |held| {
+                defer owner.parent.free(held.record);
+                try self.surrender(held.key);
+            }
+            return;
         }
-        try owned.certifier.refuse(owned.certifier.context, owned.subject, attempt, self.source());
+        const refusal: Refusal = if (attempt) |held|
+            .{ .captured = held }
+        else if (owner.omission) |omitted|
+            .{ .missing = omitted }
+        else if (armed) |held|
+            .{ .missing = .{ .pair = held.pair, .reason = .evidence_unavailable } }
+        else
+            return;
+        owner.omission = null;
+        try owned.certifier.refuse(owned.certifier.context, owned.subject, refusal, self.source());
     }
     pub fn omission(self: *Driver) ?Omission {
         return self.storage().omission;
