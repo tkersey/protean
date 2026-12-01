@@ -108,6 +108,8 @@ pub const PairState = extern struct {
     fenced: u64 = 0,
     witness: Witness = .{},
     hold_wall_nanoseconds: u64 = 0,
+    compared_publications: u64 = 0,
+    compared_refusals: u64 = 0,
 };
 
 pub const Obligation = enum(u64) { probation, adaptive };
@@ -1521,6 +1523,7 @@ pub const Owner = struct {
             value.hold_nanoseconds +|= compared.cost;
             value.hold_wall_nanoseconds +|= compared.wall;
             value.agreements += 1;
+            if (probationary and outcome == .publication) value.compared_publications += 1;
         } else if (capture) |attempt| {
             queued = try self.oblige(
                 &value,
@@ -2145,6 +2148,10 @@ pub const Owner = struct {
             .key = job.key.toKey(),
             .reason = .capture,
         } };
+        if (job.obligation == .probation and verdict != .incomplete) switch (job.outcome) {
+            .publication => value.compared_publications += 1,
+            .refusal => value.compared_refusals += 1,
+        };
         switch (verdict) {
             .agreement => {
                 value.agreements += 1;
@@ -2241,7 +2248,7 @@ pub const Owner = struct {
             if (job.phase != .residual and job.queued_at != 0) oldest = @min(oldest, job.queued_at);
         }
         result.oldest_pending_age_nanoseconds = instant -| oldest;
-        for (all) |value| coverage(&result, value, queued);
+        for (all) |value| coverage(&result, value);
         try self.overflowCoverage(&result, a);
         const reported = try self.report();
         const retained = result.evidence_retained_bytes;
@@ -2256,22 +2263,11 @@ pub const Owner = struct {
         return result;
     }
 
-    fn coverage(result: *Statistics, value: PairState, queued: []const Job) void {
-        var pending_publications: u64 = 0;
-        var pending_refusals: u64 = 0;
-        for (queued) |job| {
-            if (job.obligation != .probation or job.phase == .residual or
-                !std.meta.eql(job.pair, value.pair)) continue;
-            switch (job.outcome) {
-                .publication => pending_publications += 1,
-                .refusal => pending_refusals += 1,
-            }
-        }
-        const queued_publications = value.mandatory -| value.probation_refusals;
+    fn coverage(result: *Statistics, value: PairState) void {
         result.first32_publications +|= @min(value.publications, probation);
-        result.first32_publications_compared +|= queued_publications -| pending_publications;
+        result.first32_publications_compared +|= value.compared_publications;
         result.first32_refusals +|= value.probation_refusals;
-        result.first32_refusals_compared +|= value.probation_refusals -| pending_refusals;
+        result.first32_refusals_compared +|= value.compared_refusals;
         result.hold_wall_nanoseconds +|= value.hold_wall_nanoseconds;
     }
 

@@ -2150,6 +2150,41 @@ fn drivesRewritten(
     return driver.rewritten();
 }
 
+test "native_certification. first-32 coverage counts only comparisons that ran" {
+    const parent = std.testing.allocator;
+    var fixture: FairFixture = undefined;
+    try fixture.init(parent, &fairDeclarations());
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, true);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    _ = try complete(&service, parent, "held", @as(u32, 1));
+    const held = try owner.statistics(a);
+    try std.testing.expectEqual(@as(u64, 1), held.holds);
+    try std.testing.expect(held.pending > 0);
+    try std.testing.expectEqual(@as(u64, 1), held.first32_publications_compared);
+    const queued = try owner.jobs(a);
+    try namespace.store.begin();
+    for (queued) |job| {
+        var lost = job;
+        lost.image = @splat(0x5a);
+        try namespace.store.putCertification(
+            @backingInt(certification.Kind.job),
+            std.mem.asBytes(&lost.key),
+            std.mem.asBytes(&lost),
+        );
+    }
+    try namespace.commit("certification.test-lose-origins");
+    try std.testing.expectEqual(queued.len, try drain(&service));
+    const settled = try owner.statistics(a);
+    try std.testing.expectEqual(@as(u64, 0), settled.pending);
+    try std.testing.expectEqual(held.incomplete + queued.len, settled.incomplete);
+    try std.testing.expectEqual(@as(u64, 1), settled.first32_publications_compared);
+}
+
 test "native_certification. a driver executes rewritten code only under a certifying subject" {
     const parent = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
