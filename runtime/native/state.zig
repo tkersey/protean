@@ -49,10 +49,10 @@ pub inline fn visitReferencesAs(
             collector,
         ),
         .pointer => |info| if (info.size == .slice and info.child != u8) {
-            try visitElements(info.child, Ref, value, collector);
+            try visitElements(T, Ref, value, collector);
         },
         .array => |info| if (info.child != u8) {
-            try visitElements(info.child, Ref, &value, collector);
+            try visitElements([]const info.child, Ref, &value, collector);
         },
         else => {},
     }
@@ -73,12 +73,13 @@ fn visitSum(comptime T: type, comptime Ref: type, value: T, collector: anytype) 
 }
 
 fn visitElements(
-    comptime T: type,
+    comptime Slice: type,
     comptime Ref: type,
-    elements: []const T,
+    elements: Slice,
     collector: anytype,
 ) anyerror!void {
-    for (elements) |element| try visitReferencesAs(T, Ref, element, collector);
+    const Element = @typeInfo(Slice).pointer.child;
+    for (elements) |element| try visitReferencesAs(Element, Ref, element, collector);
 }
 
 fn Referencing(comptime T: type, comptime Ref: type) type {
@@ -1017,6 +1018,41 @@ pub const Archive = struct {
     objects: contracts.Vector(Reference, null),
     certification: ArchiveCertification,
 };
+
+test "the reference visitor walks under-aligned slices in declared order" {
+    const Held = struct {
+        first: Reference,
+        loose: []align(1) const Reference,
+        choice: union(enum) { none, one: Reference },
+        maybe: ?Reference,
+        pair: [2]Reference,
+    };
+    var references: [7]Reference = undefined;
+    for (&references, 0..) |*ref, index| ref.* = .{ .digest = @splat(@intCast(index)), .bytes = 1 };
+    var bytes: [2 * @sizeOf(Reference) + 1]u8 align(@alignOf(Reference)) = undefined;
+    const many: [*]align(1) Reference = @ptrCast(bytes[1..].ptr);
+    many[0] = references[1];
+    many[1] = references[2];
+    const value: Held = .{
+        .first = references[0],
+        .loose = many[0..2],
+        .choice = .{ .one = references[3] },
+        .maybe = references[4],
+        .pair = .{ references[5], references[6] },
+    };
+    var seen: [7]u8 = undefined;
+    var collector = struct {
+        seen: []u8,
+        count: usize = 0,
+        pub fn add(self: *@This(), ref: Reference) !void {
+            self.seen[self.count] = ref.digest[0];
+            self.count += 1;
+        }
+    }{ .seen = &seen };
+    try visitReferencesAs(Held, Reference, value, &collector);
+    try std.testing.expectEqual(seen.len, collector.count);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 3, 4, 5, 6 }, &seen);
+}
 
 test "task metadata retains resource and input identities past former capacities" {
     const a = std.testing.allocator;
