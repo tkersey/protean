@@ -849,6 +849,23 @@ pub fn enqueueTaskSteps(
     owner.frozen = owner.now() + 10 * slice_charge;
     const key = (try owner.adaptive(subject, estimate, owner.now())).?;
     const source = service.roots.source();
+    const record = try armedRecord(a, owner, source, key);
+    try namespace.store.begin();
+    defer namespace.store.rollback();
+    try owner.settle(subject, 1, .{
+        .pair = pair,
+        .attempt = .{ .key = key, .pair = pair, .record = record },
+    }, source, null);
+    try namespace.commit("certification.test-steps");
+    return onlyJob(owner);
+}
+
+pub fn armedRecord(
+    a: std.mem.Allocator,
+    owner: *certification.Owner,
+    source: evaluator.Source,
+    key: certification.Key,
+) ![]u8 {
     const prepared = try owner.host.derive(source.prepared, .core);
     defer expectCleanup(owner.host.releasePrepared(prepared));
     const arguments = try protean.contracts.encodeOwned(Types.Input, a, text("selected"));
@@ -859,15 +876,7 @@ pub fn enqueueTaskSteps(
     try std.testing.expectEqual(.suspended, try owner.host.pump(resident, 1).result);
     try std.testing.expect((try owner.host.pump(resident, std.math.maxInt(u64)).result) == .cut);
     _ = try owner.host.publish(resident, .{ .encoded = a }, .none, .{ .quantum = 0 }).result;
-    const record = (try Certification.evidence(owner.host, resident, a, key)).?;
-    try namespace.store.begin();
-    defer namespace.store.rollback();
-    try owner.settle(subject, 1, .{
-        .pair = pair,
-        .attempt = .{ .key = key, .pair = pair, .record = record },
-    }, source, null);
-    try namespace.commit("certification.test-steps");
-    return onlyJob(owner);
+    return (try Certification.evidence(owner.host, resident, a, key)).?;
 }
 
 pub fn onlyJob(owner: *certification.Owner) !certification.Job {

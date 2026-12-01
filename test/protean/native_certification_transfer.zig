@@ -147,20 +147,18 @@ fn uncheckedExport(fixture: *Fixture) !Unchecked {
 }
 
 fn settleBorrowed(site: *Site, task: [16]u8, pair: certification.Pair) !void {
-    const parent = site.service.allocator;
+    var scratch = std.heap.ArenaAllocator.init(site.service.allocator);
+    defer scratch.deinit();
     const owner = site.owner();
-    const queued = try owner.jobs(parent);
-    defer parent.free(queued);
-    try std.testing.expect(queued.len > 0);
-    const record = (try owner.evidence(parent, queued[0].key)).?;
-    defer parent.free(record);
     const key = (try owner.lease()).?;
+    const source = site.service.roots.source();
+    const record = try base.armedRecord(scratch.allocator(), owner, source, key);
     try site.namespace.store.begin();
     defer site.namespace.store.rollback();
     try owner.settle(.{ .task = task }, 1, .{
         .pair = pair,
         .attempt = .{ .key = key, .pair = pair, .record = record },
-    }, site.service.roots.source(), null);
+    }, source, null);
     try site.namespace.commit("certification.test-suffix");
 }
 
