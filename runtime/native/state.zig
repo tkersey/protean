@@ -34,43 +34,75 @@ pub inline fn visitReferencesAs(
     value: T,
     collector: anytype,
 ) anyerror!void {
-    @setEvalBranchQuota(100_000);
+    if (comptime !Referencing(T, Ref).reaches) return;
     if (T == Ref) return collector.add(.{ .digest = value.digest, .bytes = value.bytes });
     if (T == occurrence.Acquired) try collector.reply(value);
     if (T == @import("workspace_state.zig").Observer.Incomplete)
         try collector.observerSource(value.source);
     switch (@typeInfo(T)) {
-        .@"struct" => |info| {
-            inline for (info.field_names, info.field_types) |name, Field| {
-                try visitReferencesAs(Field, Ref, @field(value, name), collector);
-            }
-        },
+        .@"struct" => try visitProduct(T, Ref, value, collector),
+        .@"union" => try visitSum(T, Ref, value, collector),
         .optional => |info| if (value) |child| try visitReferencesAs(
             info.child,
             Ref,
             child,
             collector,
         ),
-        .@"union" => |info| inline for (info.field_names, info.field_types) |name, Field| {
-            if (std.mem.eql(
-                u8,
-                @tagName(value),
-                name,
-            )) try visitReferencesAs(
-                Field,
-                Ref,
-                @field(value, name),
-                collector,
-            );
-        },
         .pointer => |info| if (info.size == .slice and info.child != u8) {
-            for (value) |child| try visitReferencesAs(info.child, Ref, child, collector);
+            try visitElements(info.child, Ref, value, collector);
         },
         .array => |info| if (info.child != u8) {
-            for (value) |child| try visitReferencesAs(info.child, Ref, child, collector);
+            try visitElements(info.child, Ref, &value, collector);
         },
         else => {},
     }
+}
+
+fn visitProduct(comptime T: type, comptime Ref: type, value: T, collector: anytype) anyerror!void {
+    @setEvalBranchQuota(100_000);
+    const info = @typeInfo(T).@"struct";
+    inline for (info.field_names, info.field_types) |name, Field| {
+        try visitReferencesAs(Field, Ref, @field(value, name), collector);
+    }
+}
+
+fn visitSum(comptime T: type, comptime Ref: type, value: T, collector: anytype) anyerror!void {
+    switch (value) {
+        inline else => |payload| try visitReferencesAs(@TypeOf(payload), Ref, payload, collector),
+    }
+}
+
+fn visitElements(
+    comptime T: type,
+    comptime Ref: type,
+    elements: []const T,
+    collector: anytype,
+) anyerror!void {
+    for (elements) |element| try visitReferencesAs(T, Ref, element, collector);
+}
+
+fn Referencing(comptime T: type, comptime Ref: type) type {
+    return struct {
+        const reaches: bool = referencing(T, Ref);
+    };
+}
+
+fn referencing(comptime T: type, comptime Ref: type) bool {
+    @setEvalBranchQuota(100_000);
+    if (T == Ref) return true;
+    const own = T == occurrence.Acquired or T == @import("workspace_state.zig").Observer.Incomplete;
+    return switch (@typeInfo(T)) {
+        .optional => |info| Referencing(info.child, Ref).reaches or own,
+        .pointer => |info| (info.size == .slice and info.child != u8 and
+            Referencing(info.child, Ref).reaches) or own,
+        .array => |info| (info.child != u8 and Referencing(info.child, Ref).reaches) or own,
+        inline .@"struct", .@"union" => |info| blk: {
+            var reaches = own;
+            for (info.field_types) |Field| reaches = Referencing(Field, Ref).reaches or reaches;
+            break :blk reaches;
+        },
+        else => own,
+    };
 }
 
 pub fn visitObserverSource(
