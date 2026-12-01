@@ -813,14 +813,20 @@ fn crashSlice(fixture: *IdentityFixture, path: []const u8) !certification.Slice 
     defer expectCleanup(service.close(fixture.arena.allocator()));
     const owner = service.certifier.?;
     const job = try enqueueSteps(&namespace, &service);
-    try std.testing.expect(try service.certify());
-    const prior = try owner.slice(try onlyJob(owner));
-    try std.testing.expect(prior.cursor_bytes > 0);
-    try std.testing.expectEqual(1, prior.number);
+    var exhausted: u64 = 0;
+    const prior = for (0..6) |_| {
+        try std.testing.expect(try service.certify());
+        const slice = try owner.slice(try onlyJob(owner));
+        if (slice.cursor_bytes > 0) break slice;
+        const balance = try owner.ledger(job.task);
+        exhausted = balance.spent;
+        owner.frozen = owner.now() + 10 * (slice.nanoseconds -| balance.available());
+    } else return error.ReplayDidNotAdvance;
+    try std.testing.expect(prior.number >= 1);
     try std.testing.expect(!try service.certify());
     try expectBudget(owner, adaptive_subject);
     const first = try owner.ledger(job.task);
-    try std.testing.expect(first.spent > 0 and first.spent < slice_charge);
+    try std.testing.expect(first.spent > exhausted and first.spent - exhausted < slice_charge);
     owner.frozen = owner.now() + first.spent * 10;
     owner.probe.crash = .verdict;
     try std.testing.expectError(error.Crash, service.certify());
@@ -865,8 +871,11 @@ test "native_certification. a crash burns the issued replay slice and resumes th
     try std.testing.expectEqual(issued.key, suspended.outstanding);
     try std.testing.expectEqual(issued, try owner.slice(try onlyJob(owner)));
     try expectBudget(owner, adaptive_subject);
-    for (0..5) |_| {
-        owner.frozen = owner.now() + 10 * slice_charge;
+    for (0..8) |_| {
+        const pending = try owner.slice(try onlyJob(owner));
+        const balance = try owner.ledger(issued.task);
+        const needed = @max(slice_charge, pending.nanoseconds -| balance.available());
+        owner.frozen = owner.now() + 10 * needed;
         _ = try drain(&service);
         try expectBudget(owner, adaptive_subject);
         if ((try owner.ledger(issued.task)).outstanding.empty()) break;
@@ -883,7 +892,36 @@ test "native_certification. the kernel stops an expensive slice and close keeps 
     var fixture: IdentityFixture = undefined;
     try fixture.init(a, &.{});
     defer fixture.deinit();
-    const path = try fixture.path("adaptive-limit");
+    const limited = try fixture.path("adaptive-limit");
+    {
+        var namespace = try native.Namespace.open(a, std.testing.io, limited);
+        defer expectCleanup(namespace.close());
+        var service = try fixture.open(&namespace, false);
+        defer expectCleanup(service.close(fixture.arena.allocator()));
+        const owner = service.certifier.?;
+        const selected = try enqueueSteps(&namespace, &service);
+        const stopped = try stopBurningSlice(owner, &service, selected);
+        var previous = stopped;
+        var grant = try owner.slice(stopped);
+        const advanced = for (0..6) |_| {
+            const balance = try owner.ledger(previous.task);
+            owner.frozen = owner.now() + 10 * (grant.nanoseconds -| balance.available());
+            try std.testing.expect(try service.certify());
+            const next = try onlyJob(owner);
+            try std.testing.expectEqual(selected.key, next.key);
+            const issued = try owner.slice(next);
+            if (issued.cursor_bytes > 0) break next;
+            try std.testing.expectEqual(grant.nanoseconds * 2, issued.nanoseconds);
+            try std.testing.expect(next.spent > previous.spent);
+            try std.testing.expect(next.spent - previous.spent <= grant.nanoseconds);
+            previous = next;
+            grant = issued;
+        } else return error.ReplayDidNotAdvance;
+        try std.testing.expect(advanced.spent - previous.spent > slice_charge);
+        try std.testing.expectEqual(slice_charge, (try owner.slice(advanced)).nanoseconds);
+        try expectBudget(owner, adaptive_subject);
+    }
+    const path = try fixture.path("adaptive-close");
     var expected: certification.Job = undefined;
     {
         var namespace = try native.Namespace.open(a, std.testing.io, path);
@@ -894,26 +932,7 @@ test "native_certification. the kernel stops an expensive slice and close keeps 
         const selected = try enqueueSteps(&namespace, &service);
         const pair = selected.pair.toPair();
         const before = try owner.pairState(pair);
-        owner.probe.burn = true;
-        try std.testing.expect(try service.certify());
-        const stopped = try onlyJob(owner);
-        const retry = try owner.slice(stopped);
-        try std.testing.expectEqual(selected.key, stopped.key);
-        try std.testing.expectEqual(slice_charge * 2, retry.nanoseconds);
-        try std.testing.expectEqual(0, retry.cursor_bytes);
-        try std.testing.expect(stopped.spent > 0 and stopped.spent <= slice_charge);
-        try std.testing.expectEqual(stopped.spent, (try owner.ledger(stopped.task)).spent);
-        try std.testing.expect(!try service.certify());
-        try expectBudget(owner, adaptive_subject);
-        const balance = try owner.ledger(stopped.task);
-        owner.frozen = owner.now() + 10 * (retry.nanoseconds - balance.available());
-        try std.testing.expect(try service.certify());
-        const advanced = try onlyJob(owner);
-        try std.testing.expectEqual(selected.key, advanced.key);
-        try std.testing.expect((try owner.slice(advanced)).cursor_bytes > 0);
-        try std.testing.expect(advanced.spent - stopped.spent > slice_charge);
-        try std.testing.expect(!try service.certify());
-        try expectBudget(owner, adaptive_subject);
+        const stopped = try stopBurningSlice(owner, &service, selected);
         try namespace.store.begin();
         try owner.close(stopped.task);
         try namespace.commit("certification.test-close");
@@ -933,6 +952,25 @@ test "native_certification. the kernel stops an expensive slice and close keeps 
     try std.testing.expectEqual(expected, try onlyJob(owner));
     try std.testing.expectEqual(1, (try owner.statistics(a)).residual);
     try std.testing.expect(!try service.certify());
+}
+
+fn stopBurningSlice(
+    owner: *certification.Owner,
+    service: anytype,
+    selected: certification.Job,
+) !certification.Job {
+    owner.probe.burn = true;
+    try std.testing.expect(try service.certify());
+    const stopped = try onlyJob(owner);
+    const retry = try owner.slice(stopped);
+    try std.testing.expectEqual(selected.key, stopped.key);
+    try std.testing.expectEqual(slice_charge * 2, retry.nanoseconds);
+    try std.testing.expectEqual(0, retry.cursor_bytes);
+    try std.testing.expect(stopped.spent > 0 and stopped.spent <= slice_charge);
+    try std.testing.expectEqual(stopped.spent, (try owner.ledger(stopped.task)).spent);
+    try std.testing.expect(!try service.certify());
+    try expectBudget(owner, adaptive_subject);
+    return stopped;
 }
 
 test "native_certification. refusals before probation are mandatory within their envelope" {
