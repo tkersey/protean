@@ -195,6 +195,7 @@ pub const Store = struct {
     object_cache: ObjectCache = .{},
     auditing_objects: bool = false,
     context_cache: @import("adaptive_context.zig").Cache = .{},
+    projection_cache: @import("adaptive_responses.zig").ProjectionCache = .{},
     retention_epoch: ?u64 = null,
     retention_image: ?Digest = null,
 
@@ -290,6 +291,7 @@ pub const Store = struct {
         self.invalidateTransition();
         self.validation_epoch = self.nextValidationEpoch();
         self.context_cache.deinit(self.allocator);
+        self.projection_cache.deinit(self.allocator);
         self.retention_epoch = null;
         self.retention_image = null;
         self.sealed_generation = null;
@@ -388,6 +390,7 @@ pub const Store = struct {
     pub fn deinit(self: *Store) void {
         self.object_cache.clear();
         self.context_cache.deinit(self.allocator);
+        self.projection_cache.deinit(self.allocator);
     }
 
     /// Run a pure projection under one read snapshot, releasing it before the
@@ -776,6 +779,28 @@ pub const Store = struct {
             return bytes;
         }
 
+        fn matches(
+            scope: *const ProjectionScope,
+            ctx: @import("registry.zig").ProjectionContext,
+        ) bool {
+            const source: *const anyopaque = scope;
+            return ctx.objects.source == source and ctx.objects.read_object == read and
+                std.meta.eql(ctx.task, scope.binding.task) and
+                std.mem.eql(u8, ctx.tenant, scope.binding.tenant) and
+                std.mem.eql(u8, ctx.profile, scope.binding.profile) and
+                std.meta.eql(ctx.application, @as(?Digest, scope.binding.application)) and
+                std.meta.eql(ctx.execution, scope.binding.execution) and
+                std.meta.eql(ctx.controller, scope.binding.controller) and
+                std.meta.eql(ctx.trial, scope.binding.trial);
+        }
+
+        fn retained(scope: *const ProjectionScope) bool {
+            const store = scope.store;
+            return scope.opened and store.sealed_generation == store.head.generation and
+                store.retention_epoch == scope.epoch and store.retention_image != null and
+                std.meta.eql(store.retention_image.?, scope.binding.application);
+        }
+
         fn finish(self: *ProjectionScope) !void {
             const owner = self.store;
             defer owner.projecting = false;
@@ -807,24 +832,9 @@ pub const Store = struct {
                 store.fenced or
                 scope.epoch != store.integrity_epoch)
                 return error.InvalidState;
-            if (ctx.objects.source != pointer or ctx.objects.read_object != ProjectionScope.read or
-                reader.ctx.objects.source != pointer or
-                reader.ctx.objects.read_object != ProjectionScope.read)
-                return error.InvalidContext;
-            if (!std.meta.eql(ctx.task, scope.binding.task) or
-                !std.mem.eql(u8, ctx.tenant, scope.binding.tenant) or
-                !std.mem.eql(u8, ctx.profile, scope.binding.profile) or ctx.application == null or
-                !std.meta.eql(
-                    ctx.application.?,
-                    scope.binding.application,
-                )) return error.InvalidContext;
-            if (!std.meta.eql(ctx.execution, scope.binding.execution) or
-                !std.meta.eql(ctx.controller, scope.binding.controller) or
-                !std.meta.eql(ctx.trial, scope.binding.trial))
-                return error.InvalidContext;
-            if (scope.opened and store.sealed_generation == store.head.generation and
-                store.retention_epoch == scope.epoch and store.retention_image != null and
-                std.meta.eql(store.retention_image.?, scope.binding.application)) owner = store;
+            if (!scope.matches(ctx) or reader.ctx.objects.source != pointer or
+                reader.ctx.objects.read_object != ProjectionScope.read) return error.InvalidContext;
+            if (scope.retained()) owner = store;
         }
         return @import("adaptive_context.zig").Projection(P).validate(
             ctx,
@@ -834,6 +844,25 @@ pub const Store = struct {
             reader,
             owner,
         );
+    }
+
+    pub fn adaptiveModel(
+        comptime P: type,
+        ctx: @import("registry.zig").ProjectionContext,
+        bytes: []const u8,
+        capture: ?@import("adaptive_responses.zig").Capture,
+    ) !@import("adaptive_responses.zig").ModelResult {
+        const adapter = @import("adaptive_responses.zig").Adapter(P);
+        if (try projectionScope(ctx.objects.native_scope)) |scope| {
+            if (scope.matches(ctx)) return adapter.project(
+                ctx,
+                bytes,
+                capture,
+                scope.store,
+                scope.retained(),
+            );
+        }
+        return adapter.project(ctx, bytes, capture, null, false);
     }
 
     pub fn recordHistoryRead(source: *anyopaque, bytes: usize) void {

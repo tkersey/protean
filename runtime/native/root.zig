@@ -44,6 +44,7 @@ pub const NamespaceApplicationValue = @import("namespace.zig").ApplicationAuditV
 
 test {
     _ = json;
+    _ = adaptive_responses;
     _ = values;
     _ = dynamic_values;
     _ = projection_proposal;

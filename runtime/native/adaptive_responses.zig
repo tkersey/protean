@@ -11,6 +11,110 @@ const https = @import("https.zig");
 const storage = @import("store.zig");
 const wire = @import("responses_contract.zig");
 
+pub const Capture = struct { prepared: []const u8, raw: []const u8 };
+pub const ModelResult = union(enum) { prepared: []u8, verdict: registry.CaptureVerdict };
+
+pub const ProjectionCache = struct {
+    const Slot = struct { task: @import("state.zig").TaskId, adapter: *const u8 };
+    const Key = struct { binding: [32]u8, request: [32]u8 };
+    pub const capacity = 8;
+    const Entry = struct {
+        key: Key,
+        stamp: u64,
+        used: u64,
+        retained: bool,
+        arena: *std.heap.ArenaAllocator,
+        projected: *const anyopaque,
+        bytes: usize,
+
+        fn deinit(self: Entry) void {
+            const a = self.arena.child_allocator;
+            self.arena.deinit();
+            a.destroy(self.arena);
+        }
+    };
+    entries: std.AutoHashMapUnmanaged(Slot, Entry) = .empty,
+    clock: u64 = 0,
+    retained_bytes: usize = 0,
+    hits: u64 = 0,
+    misses: u64 = 0,
+
+    fn retain(
+        cache: *ProjectionCache,
+        a: std.mem.Allocator,
+        stamp: u64,
+        slot: Slot,
+        key: Key,
+        retained: bool,
+        projected: anytype,
+    ) !void {
+        const arena = try a.create(std.heap.ArenaAllocator);
+        errdefer a.destroy(arena);
+        arena.* = .init(a);
+        errdefer arena.deinit();
+        const saved = try arena.allocator().create(@TypeOf(projected));
+        saved.* = try projected.copy(arena.allocator());
+        const full = cache.entries.count() >= capacity;
+        if (full and !cache.entries.contains(slot)) cache.evictOldest();
+        const entry = try cache.entries.getOrPut(a, slot);
+        if (entry.found_existing) {
+            cache.retained_bytes -= entry.value_ptr.bytes;
+            entry.value_ptr.deinit();
+        }
+        var bytes = @sizeOf(std.heap.ArenaAllocator) + arena.queryCapacity();
+        const lists = [_]@TypeOf(arena.state.used_list){
+            arena.state.used_list, arena.state.free_list,
+        };
+        for (lists) |first| {
+            var cursor = first;
+            while (cursor) |node| : (cursor = node.next) bytes += @sizeOf(@TypeOf(node.*));
+        }
+        cache.retained_bytes += bytes;
+        entry.value_ptr.* = .{
+            .key = key,
+            .stamp = stamp,
+            .used = cache.tick(),
+            .retained = retained,
+            .arena = arena,
+            .projected = saved,
+            .bytes = bytes,
+        };
+        std.debug.assert(cache.entries.count() <= capacity);
+    }
+
+    fn tick(cache: *ProjectionCache) u64 {
+        cache.clock += 1;
+        return cache.clock;
+    }
+
+    fn touch(cache: *ProjectionCache, entry: *Entry) void {
+        entry.used = cache.tick();
+    }
+
+    fn evictOldest(cache: *ProjectionCache) void {
+        std.debug.assert(cache.entries.count() > 0);
+        var oldest: ?Slot = null;
+        var used: u64 = std.math.maxInt(u64);
+        var iterator = cache.entries.iterator();
+        while (iterator.next()) |item| {
+            if (item.value_ptr.used < used) {
+                used = item.value_ptr.used;
+                oldest = item.key_ptr.*;
+            }
+        }
+        const removed = cache.entries.fetchRemove(oldest.?).?;
+        cache.retained_bytes -= removed.value.bytes;
+        removed.value.deinit();
+    }
+
+    pub fn deinit(cache: *ProjectionCache, a: std.mem.Allocator) void {
+        var entries = cache.entries.valueIterator();
+        while (entries.next()) |entry| entry.deinit();
+        cache.entries.deinit(a);
+        cache.* = .{};
+    }
+};
+
 fn equal(left: []const u8, right: []const u8) bool {
     return std.mem.eql(u8, left, right);
 }
@@ -378,13 +482,7 @@ pub fn Adapter(comptime P: type) type {
         }
 
         pub fn prepare(ctx: registry.ProjectionContext, bytes: []const u8) ![]u8 {
-            var request = try contracts.decodeOwned(P.AdaptiveRequest, ctx.allocator, bytes);
-            defer request.deinit();
-            const policy = try A.policy(ctx.allocator, ctx.profile);
-            var catalog = try A.catalog(ctx, policy);
-            defer catalog.deinit();
-            const selected = try A.bind(ctx, policy, request.value, catalog.value);
-            return (try project(ctx, request.value, policy, selected, catalog.value)).prepared;
+            return (try storage.Store.adaptiveModel(P, ctx, bytes, null)).prepared;
         }
 
         pub fn projectionRejection(
@@ -425,10 +523,43 @@ pub fn Adapter(comptime P: type) type {
             });
         }
 
-        const Projected = struct { prepared: []u8, context: Context.Rendered };
-        // Both consumers share one projection. The caller keeps decoded request
-        // and catalog owners alive until it has consumed this borrowed view.
-        fn project(
+        const History = @import("adaptive_history.zig").History(P);
+        const Replay = struct {
+            history_base: ?History.Prefix,
+            unchanged_prefix: bool,
+            items: []const json.Value,
+            origins: []const P.ContextOrigin,
+            reasoning_skills: P.ReasoningSkills,
+        };
+        const Projected = struct {
+            prepared: []u8,
+            replay: Replay,
+
+            fn copy(self: Projected, a: std.mem.Allocator) !Projected {
+                const source = self.replay;
+                const items = try a.alloc(json.Value, source.items.len);
+                for (items, source.items) |*dst, item| dst.* = try json.copy(a, item);
+                const origins = try a.dupe(P.ContextOrigin, source.origins);
+                for (origins) |*origin| {
+                    origin.reasoning_skills.items = try a.dupe(u64, origin.reasoning_skills.items);
+                }
+                return .{ .prepared = try a.dupe(u8, self.prepared), .replay = .{
+                    .history_base = if (source.history_base) |base| .{
+                        .fingerprints = try a.dupe([32]u8, base.fingerprints),
+                        .checkpoints = try a.dupe(History.Checkpoint, base.checkpoints),
+                    } else null,
+                    .unchanged_prefix = source.unchanged_prefix,
+                    .items = items,
+                    .origins = origins,
+                    .reasoning_skills = .{ .items = try a.dupe(
+                        u64,
+                        source.reasoning_skills.items,
+                    ) },
+                } };
+            }
+        };
+
+        fn renderBound(
             ctx: registry.ProjectionContext,
             request: P.AdaptiveRequest,
             policy: A.Policy,
@@ -475,7 +606,13 @@ pub fn Adapter(comptime P: type) type {
                         } else null,
                     },
                 ),
-                .context = projected,
+                .replay = .{
+                    .history_base = projected.history_base,
+                    .unchanged_prefix = projected.unchanged_prefix,
+                    .items = projected.history.array.items,
+                    .origins = projected.origins.items,
+                    .reasoning_skills = projected.reasoning_skills,
+                },
             };
         }
 
@@ -790,34 +927,144 @@ pub fn Adapter(comptime P: type) type {
             prepared_bytes: []const u8,
             captured: []const u8,
         ) !registry.CaptureVerdict {
-            var request = try contracts.decodeOwned(
-                P.AdaptiveRequest,
-                ctx.allocator,
-                request_bytes,
-            );
+            return (try storage.Store.adaptiveModel(P, ctx, request_bytes, .{
+                .prepared = prepared_bytes,
+                .raw = captured,
+            })).verdict;
+        }
+
+        var projection_identity: u8 = 0;
+
+        const Bound = struct {
+            request: P.AdaptiveRequest,
+            policy: A.Policy,
+            selected: A.Selected,
+            catalog: P.AdaptiveCatalog,
+
+            fn render(input: Bound, ctx: registry.ProjectionContext) !Projected {
+                return renderBound(ctx, input.request, input.policy, input.selected, input.catalog);
+            }
+        };
+
+        pub fn project(
+            ctx: registry.ProjectionContext,
+            bytes: []const u8,
+            capture: ?Capture,
+            owner: ?*storage.Store,
+            retained: bool,
+        ) !ModelResult {
+            const a = ctx.allocator;
+            var request = try contracts.decodeOwned(P.AdaptiveRequest, a, bytes);
             defer request.deinit();
-            const policy = try A.policy(ctx.allocator, ctx.profile);
+            const policy = try A.policy(a, ctx.profile);
             var catalog = try A.catalog(ctx, policy);
             defer catalog.deinit();
             const selected = try A.bind(ctx, policy, request.value, catalog.value);
-            const projection = try project(ctx, request.value, policy, selected, catalog.value);
-            defer ctx.allocator.free(projection.prepared);
-            if (!equal(projection.prepared, prepared_bytes)) return .refused;
-            var raw = contracts.decodeOwned(
-                responses.Raw,
-                ctx.allocator,
-                captured,
-            ) catch |err| return registry.CaptureVerdict.decodingFailure(err);
+            const input: Bound = .{
+                .request = request.value,
+                .policy = policy,
+                .selected = selected,
+                .catalog = catalog.value,
+            };
+            const projection = try modelProjection(ctx, bytes, input, owner, retained);
+            const projected = projection.value;
+            const raw_capture = capture orelse return .{
+                .prepared = if (projection.owned) projected.prepared else try a.dupe(
+                    u8,
+                    projected.prepared,
+                ),
+            };
+            defer if (projection.owned) a.free(projected.prepared);
+            if (!equal(projected.prepared, raw_capture.prepared)) return .{ .verdict = .refused };
+            var raw = contracts.decodeOwned(responses.Raw, a, raw_capture.raw) catch |err|
+                return .{ .verdict = try registry.CaptureVerdict.decodingFailure(err) };
             defer raw.deinit();
-            return .{ .accepted = try interpretRaw(ctx, .{
+            return .{ .verdict = .{ .accepted = try interpretRaw(ctx, .{
                 .request = request.value,
                 .policy = policy,
                 .catalog = catalog.value,
                 .selected = selected,
-                .projected = projection.context,
-                .prepared = prepared_bytes,
-                .captured = captured,
-            }, raw.value) };
+                .projected = projected.replay,
+                .prepared = raw_capture.prepared,
+                .captured = raw_capture.raw,
+            }, raw.value) } };
+        }
+
+        const ModelProjection = struct { value: Projected, owned: bool };
+
+        fn modelProjection(
+            ctx: registry.ProjectionContext,
+            bytes: []const u8,
+            input: Bound,
+            owner: ?*storage.Store,
+            retained: bool,
+        ) !ModelProjection {
+            const slot: ProjectionCache.Slot = .{
+                .task = ctx.task,
+                .adapter = &projection_identity,
+            };
+            const store = owner orelse return .{ .value = try input.render(ctx), .owned = true };
+            const key: ProjectionCache.Key = .{
+                .binding = Context.projectionBinding(
+                    ctx,
+                    input.policy.audience.bytes,
+                    input.policy.catalog.digest,
+                ),
+                .request = storage.digest(bytes),
+            };
+            if (try lookup(store, slot, key, ctx, input, retained)) |saved|
+                return .{ .value = saved, .owned = false };
+            const projected = try input.render(ctx);
+            store.projection_cache.retain(
+                store.allocator,
+                store.validationStamp(),
+                slot,
+                key,
+                retained,
+                projected,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return .{ .value = projected, .owned = true },
+            };
+            return .{ .value = projected, .owned = true };
+        }
+
+        fn lookup(
+            store: *storage.Store,
+            slot: ProjectionCache.Slot,
+            key: ProjectionCache.Key,
+            ctx: registry.ProjectionContext,
+            input: Bound,
+            retained: bool,
+        ) !?Projected {
+            const memo = &store.projection_cache;
+            if (memo.entries.getPtr(slot)) |entry| {
+                if (store.acceptsValidation(entry.stamp) and std.meta.eql(entry.key, key)) {
+                    if (retained and !entry.retained) {
+                        if (input.request.plan.prior) |ref| {
+                            var reader: History.Reader = .{ .ctx = ctx };
+                            defer reader.deinit();
+                            const prior = try ctx.objects.context(
+                                P,
+                                ctx,
+                                ref,
+                                input.policy.audience.bytes,
+                                input.catalog,
+                                &reader,
+                            );
+                            prior.deinit();
+                        }
+                        entry.retained = true;
+                    }
+                    if (input.request.plan.research) |selection|
+                        try @import("workspace_presentation.zig").recheck(ctx, selection.view);
+                    memo.hits +|= 1;
+                    memo.touch(entry);
+                    const saved: *const Projected = @ptrCast(@alignCast(entry.projected));
+                    return saved.*;
+                }
+            }
+            memo.misses +|= 1;
+            return null;
         }
 
         const Interpretation = struct {
@@ -825,7 +1072,7 @@ pub fn Adapter(comptime P: type) type {
             policy: A.Policy,
             catalog: P.AdaptiveCatalog,
             selected: A.Selected,
-            projected: Context.Rendered,
+            projected: Replay,
             prepared: []const u8,
             captured: []const u8,
         };
@@ -896,13 +1143,18 @@ pub fn Adapter(comptime P: type) type {
             normalized: P.Result,
             observed: ?Usage,
         ) !registry.Projection {
-            var projected = input.projected;
+            const replay = input.projected;
+            const count = try std.math.add(usize, replay.items.len, output.array.items.len);
+            var history: json.Value = .{ .array = try .initCapacity(ctx.allocator, count) };
+            history.array.appendSliceAssumeCapacity(replay.items);
+            var origins = try std.ArrayList(P.ContextOrigin).initCapacity(ctx.allocator, count);
+            origins.appendSliceAssumeCapacity(replay.origins);
             for (output.array.items) |item| {
-                try projected.history.array.append(try responses.replayItem(ctx.allocator, item));
+                history.array.appendAssumeCapacity(try responses.replayItem(ctx.allocator, item));
                 const reasoning_item = jsonTextEquals(item, "type", "reasoning");
-                try projected.origins.append(ctx.allocator, .{
+                origins.appendAssumeCapacity(.{
                     .watermark = input.request.plan.watermark,
-                    .reasoning_skills = if (reasoning_item) projected.reasoning_skills else .{
+                    .reasoning_skills = if (reasoning_item) replay.reasoning_skills else .{
                         .items = &.{},
                     },
                     .reasoning_tools = if (reasoning_item) input.request.materialized else @splat(
@@ -912,7 +1164,7 @@ pub fn Adapter(comptime P: type) type {
             }
             var pending = Context.pending(
                 ctx.allocator,
-                projected.history,
+                history,
             ) catch |err| switch (err) {
                 error.InvalidContext,
                 error.InvalidParams,
@@ -932,13 +1184,22 @@ pub fn Adapter(comptime P: type) type {
                 );
                 response_id = .{ .bytes = id.string };
             }
-            return publishInterpretation(ctx, input, projected, response_id, normalized, observed);
+            return publishInterpretation(
+                ctx,
+                input,
+                history,
+                origins.items,
+                response_id,
+                normalized,
+                observed,
+            );
         }
 
         fn publishInterpretation(
             ctx: registry.ProjectionContext,
             input: Interpretation,
-            projected: Context.Rendered,
+            history: json.Value,
+            origins: []const P.ContextOrigin,
             response_id: ?contracts.Utf8,
             normalized: P.Result,
             observed: ?Usage,
@@ -966,10 +1227,10 @@ pub fn Adapter(comptime P: type) type {
             var objects: std.ArrayList([]const u8) = .empty;
             const published = try @import("adaptive_history.zig").History(P).publish(
                 ctx,
-                projected.history_base,
-                projected.unchanged_prefix,
-                projected.history,
-                projected.origins.items,
+                input.projected.history_base,
+                input.projected.unchanged_prefix,
+                history,
+                origins,
                 input.request.plan,
                 input.catalog,
             );
@@ -1000,4 +1261,38 @@ pub fn Adapter(comptime P: type) type {
             );
         }
     };
+}
+
+test "projection memo keeps at most capacity entries and evicts the least recently used task" {
+    const a = std.testing.allocator;
+    const Fixture = struct {
+        value: u64,
+        fn copy(self: @This(), _: std.mem.Allocator) !@This() {
+            return self;
+        }
+    };
+    var adapter: u8 = 0;
+    var cache: ProjectionCache = .{};
+    defer cache.deinit(a);
+    const key: ProjectionCache.Key = .{ .binding = @splat(1), .request = @splat(2) };
+    var task: u8 = 0;
+    while (task <= ProjectionCache.capacity) : (task += 1) {
+        const slot: ProjectionCache.Slot = .{ .task = @splat(task), .adapter = &adapter };
+        try cache.retain(a, 7, slot, key, false, Fixture{ .value = task });
+        if (task == 0) cache.touch(cache.entries.getPtr(slot).?);
+        const first: ProjectionCache.Slot = .{ .task = @splat(0), .adapter = &adapter };
+        if (task == 1) cache.touch(cache.entries.getPtr(first).?);
+    }
+    try std.testing.expectEqual(@as(u32, ProjectionCache.capacity), cache.entries.count());
+    try std.testing.expect(cache.entries.contains(.{ .task = @splat(0), .adapter = &adapter }));
+    try std.testing.expect(!cache.entries.contains(.{ .task = @splat(1), .adapter = &adapter }));
+    var bytes: usize = 0;
+    var entries = cache.entries.valueIterator();
+    while (entries.next()) |entry| bytes += entry.bytes;
+    try std.testing.expectEqual(bytes, cache.retained_bytes);
+    const replaced: ProjectionCache.Slot = .{ .task = @splat(0), .adapter = &adapter };
+    try cache.retain(a, 7, replaced, key, false, Fixture{ .value = 99 });
+    try std.testing.expectEqual(@as(u32, ProjectionCache.capacity), cache.entries.count());
+    const saved: *const Fixture = @ptrCast(@alignCast(cache.entries.get(replaced).?.projected));
+    try std.testing.expectEqual(@as(u64, 99), saved.value);
 }

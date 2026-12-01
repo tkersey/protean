@@ -230,6 +230,29 @@ fn rejectLateViewAsInitial(f: *Fixture, first: t.P.AdaptiveRequest) !void {
             .next_message = task.value.next_message,
         },
     };
+    const store = &f.namespace.store;
+    const current: projection = .{ .input = f.prepared.request };
+    var cut = binding;
+    cut.consumer_cut = null;
+    _ = try store.project([]u8, f.permanent, f.handlers, cut, current);
+    cut = binding;
+    cut.consumer_cut.?.event_watermark = 0;
+    try std.testing.expectError(error.ProjectionUnavailable, store.project(
+        []u8,
+        f.permanent,
+        f.handlers,
+        cut,
+        current,
+    ));
+    cut = binding;
+    cut.consumer_cut.?.next_message ^= 1;
+    try std.testing.expectError(error.StaleConsumer, store.project(
+        []u8,
+        f.permanent,
+        f.handlers,
+        cut,
+        current,
+    ));
     var input = first;
     input.plan.research = f.prepared.request.plan.research.?;
     input.plan.research.?.selected_at = 0;
