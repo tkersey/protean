@@ -57,6 +57,7 @@ pub const Stage = struct {
     segment: ?evaluator.Driver.Segment,
     pair: cert.Code,
     key: ?cert.Id,
+    missing: evaluator.MissingCapture = .evidence_unavailable,
     record: contracts.Bytes(null),
 
     fn capture(
@@ -81,6 +82,7 @@ pub const Stage = struct {
             .segment = value.segment,
             .pair = .of(used.pair),
             .key = if (used.attempt) |attempt| .of(attempt.key) else null,
+            .missing = used.missing,
             .record = .{ .bytes = if (used.attempt) |attempt| attempt.record else &.{} },
         };
     }
@@ -114,7 +116,7 @@ pub const Stage = struct {
             .key = key.toKey(),
             .pair = pair,
             .record = @constCast(self.record.bytes),
-        } else null };
+        } else null, .missing = self.missing };
     }
 };
 

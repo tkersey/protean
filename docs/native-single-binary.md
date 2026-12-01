@@ -311,16 +311,23 @@ needs before disposing of a held request. Unknown
 external delivery cannot be automatically retried or declared cancelled. Cleanup failure and incomplete
 shutdown remain distinct from application failure.
 
-Certification retains capture bytes for the first 16 semantic refusals waiting
-for a writable settlement in one namespace. For each rewritten pair it protects
-up to 64 queued refusal captures during the first 32 publications. Completing a
-refusal job frees its slot. Refusals do not consume publication ordinals within
-that 32-publication window. Every settled
-refusal still advances the pair's overall ordinal. When either retention limit
-is reached, the namespace records the attempt key, pair, task, ordinal, outcome
-and obligation classes, original capture byte count and exhausted limit. The
-overflow counter reports evidence omitted from coverage. These entries earn
-no agreement. Rewritten execution can continue publishing.
+Each rewritten pair stays in probation until 32 publications have queued a
+mandatory capture or received a matching hold comparison. Publications continue
+when all prepared program slots are pinned. The next available capture resumes
+probation immediately, even while earlier jobs await comparison. Certification
+retains the first 16 refusal captures awaiting writable settlement per namespace
+and up to 64 queued refusal captures per pair during probation. Completing a
+refusal job frees its slot. Refusals take pair ordinals and have a separate
+retention allowance.
+
+Every omission is recorded with the pair and its settlement ordinal in the same
+transaction. The row identifies the task, optional work, revision, outcome,
+obligation, reason and replay estimate. When capture bytes existed, the row also
+retains the attempt key and original byte count. The operator report keeps the
+chronological first-32 counters and reports publications and refusals across the
+entire probation window, including separate compared and omitted counts.
+Later comparisons can complete the 32 captures while the chronological first-32
+coverage still shows its original shortfall. Omitted evidence earns no verdict.
 
 Adaptive certification earns 100 ms of replay CPU per second of eligible task
 wall time. Selection seals the attempt key and reserves its estimate in the

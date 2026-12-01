@@ -66,6 +66,7 @@ pub fn Fixture(comptime T: type, comptime Application: type) type {
     return struct {
         const Self = @This();
         pub const Service = native.tasks.Service(T);
+        pub const Protocol = T;
 
         parent: std.mem.Allocator,
         arena: std.heap.ArenaAllocator,
@@ -1634,6 +1635,200 @@ test "native_certification. a held comparison runs when every program slot is re
     try std.testing.expectEqual(key, gated.release.?.key);
 }
 
+const omitted_subject: certification.Subject = .{ .task = @splat(47), .work = @splat(92) };
+
+fn pinProgramSlots(service: anytype) !void {
+    const owner = service.certifier.?;
+    const source = service.roots.source();
+    for (0..certification.program_capacity - 1) |index| {
+        var artifact: [32]u8 = @splat(0xee);
+        artifact[0] = @intCast(index);
+        try std.testing.expect(try owner.register(artifact, source));
+        try occupy(service.namespace, artifact, source.image.digest, index);
+    }
+}
+
+fn freeProgramSlots(service: anytype, a: std.mem.Allocator) !void {
+    const jobs = try service.certifier.?.jobs(a);
+    defer a.free(jobs);
+    try std.testing.expectEqual(certification.program_capacity - 1, jobs.len);
+    try service.namespace.store.begin();
+    defer service.namespace.store.rollback();
+    for (jobs) |job| try service.namespace.store.deleteCertification(
+        @backingInt(certification.Kind.job),
+        std.mem.asBytes(&job.key),
+    );
+    try service.namespace.commit("certification.test-unpin");
+}
+
+fn publishUnderPressure(
+    service: anytype,
+    guest: *evaluator.Program,
+    revision: u64,
+    commit: bool,
+) !bool {
+    const a = std.testing.allocator;
+    const input = try protean.contracts.encodeOwned(Types.Input, a, text("pressure"));
+    defer a.free(input);
+    const driver = try evaluator.Driver.start(
+        a,
+        guest,
+        .{ .initial_args = input },
+        service.execution(omitted_subject),
+    );
+    defer expectCleanup(driver.destroy());
+    defer expectCleanup(driver.discard());
+    const publication = try driver.drive(a, .none, 256);
+    defer a.free(publication.outcome);
+    const used = publication.certified orelse return error.MissingPair;
+    if (!service.namespace.store.transaction) try service.namespace.store.begin();
+    defer service.namespace.store.rollback();
+    try service.certifier.?.settle(omitted_subject, revision, used, driver.source(), null);
+    if (commit) try service.namespace.commit("certification.test-pressure");
+    return used.attempt != null;
+}
+
+fn checkSlotPressure(service: anytype, guest: *evaluator.Program, recover: bool) !void {
+    const a = std.testing.allocator;
+    const owner = service.certifier.?;
+    owner.frozen = std.time.ns_per_s;
+    try pinProgramSlots(service);
+    try std.testing.expect(!try publishUnderPressure(service, guest, 99, false));
+    const rolled = try owner.statistics(a);
+    try std.testing.expectEqual(0, rolled.pairs);
+    const kind = @backingInt(certification.Kind.overflow);
+    const rows = try service.namespace.store.certifications(a, kind);
+    defer a.free(rows);
+    defer for (rows) |row| a.free(row);
+    try std.testing.expectEqual(0, rows.len);
+    for (0..certification.probation) |index|
+        try std.testing.expect(!try publishUnderPressure(service, guest, 100 + index, true));
+    const pair = try rewrittenPair(a, owner);
+    const before = try owner.pairState(pair);
+    try std.testing.expectEqual(certification.probation, before.publications);
+    try std.testing.expectEqual(certification.probation, before.overflow);
+    try std.testing.expectEqual(0, before.mandatory);
+    try std.testing.expectEqual(0, before.agreements);
+    try freeProgramSlots(service, a);
+    if (!recover) return;
+    for (0..certification.probation) |index|
+        try std.testing.expect(try publishUnderPressure(service, guest, 132 + index, true));
+    try std.testing.expect(!try publishUnderPressure(service, guest, 164, true));
+    const queued = try owner.pairState(pair);
+    try std.testing.expectEqual(certification.probation, queued.mandatory);
+    try std.testing.expectEqual(0, queued.agreements);
+    try std.testing.expectEqual(certification.probation, try drain(service));
+    const after = try owner.pairState(pair);
+    try std.testing.expectEqual(certification.probation, after.agreements);
+    try std.testing.expectEqual(certification.probation, after.overflow);
+    for (0..64) |index| {
+        owner.frozen = owner.now() + 10 * slice_charge;
+        if (try publishUnderPressure(service, guest, 165 + index, true)) break;
+    } else return error.NoFundedSelection;
+    try std.testing.expectEqual(1, (try owner.pairState(pair)).selected);
+    try std.testing.expectEqual(certification.probation, (try owner.pairState(pair)).mandatory);
+}
+
+fn persistedSlotPressure(recover: bool) !void {
+    const a = std.testing.allocator;
+    var resident: FairFixture = undefined;
+    try resident.init(a, &fairDeclarations());
+    defer resident.deinit();
+    var target: IdentityFixture = undefined;
+    try target.init(a, &.{});
+    defer target.deinit();
+    const path = try resident.path("pressure");
+    {
+        var namespace = try native.Namespace.open(a, std.testing.io, path);
+        defer expectCleanup(namespace.close());
+        var service = try resident.open(&namespace, false);
+        defer expectCleanup(service.close(a));
+        const guest = try evaluator.Program.open(
+            a,
+            service.roots.host(),
+            target.application.image,
+            .core,
+        );
+        defer expectCleanup(guest.close());
+        try checkSlotPressure(&service, guest, recover);
+    }
+    var namespace = try native.Namespace.open(a, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    var service = try resident.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const pair = try rewrittenPair(a, owner);
+    const stats = try pingReport(&service, &resident, resident.arena.allocator());
+    try std.testing.expectEqualStrings("32", try reported(stats, "first32_publications"));
+    try std.testing.expectEqualStrings("0", try reported(stats, "first32_publications_compared"));
+    const window = try reported(stats, "probation_publications");
+    try std.testing.expectEqualStrings(if (recover) "64" else "32", window);
+    const compared = try reported(stats, "probation_publications_compared");
+    try std.testing.expectEqualStrings(if (recover) "32" else "0", compared);
+    try std.testing.expectEqualStrings("32", try reported(stats, "probation_publications_omitted"));
+    const rows = try namespace.store.certifications(a, @backingInt(certification.Kind.overflow));
+    defer a.free(rows);
+    defer for (rows) |row| a.free(row);
+    try std.testing.expectEqual(certification.probation, rows.len);
+    var seen: [certification.probation]bool = @splat(false);
+    for (rows) |raw| {
+        const row = std.mem.bytesToValue(certification.Overflow, raw);
+        try std.testing.expectEqual(certification.Code.of(pair), row.pair);
+        try std.testing.expectEqual(omitted_subject.task, row.task);
+        try std.testing.expectEqual(1, row.has_work);
+        try std.testing.expectEqual(omitted_subject.work.?, row.work);
+        try std.testing.expectEqual(99 + row.ordinal, row.revision);
+        try std.testing.expectEqual(.no_program_slot, row.boundary);
+        try std.testing.expect(row.key.empty());
+        try std.testing.expectEqual(0, row.bytes);
+        try std.testing.expectEqual(certification.estimate_default, row.estimate);
+        try std.testing.expectEqual(.publication, row.outcome);
+        try std.testing.expectEqual(.probation, row.obligation);
+        try std.testing.expect(row.ordinal >= 1 and row.ordinal <= certification.probation);
+        try std.testing.expect(!seen[row.ordinal - 1]);
+        seen[row.ordinal - 1] = true;
+    }
+}
+
+test "native_certification. seventeenth pair resumes thirty-two mandatory captures after loss" {
+    try persistedSlotPressure(true);
+}
+
+test "native_certification. skipped publications survive reopen at their settlement ordinals" {
+    try persistedSlotPressure(false);
+}
+
+test "native_certification. a missed key lease reports its own omission with a free program slot" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("lease"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const guest = try evaluator.Program.open(
+        a,
+        service.roots.host(),
+        fixture.application.image,
+        .core,
+    );
+    defer expectCleanup(guest.close());
+    try namespace.store.begin();
+    defer namespace.store.rollback();
+    try std.testing.expect(!try publishUnderPressure(&service, guest, 1, true));
+    const pair = try rewrittenPair(a, owner);
+    const id = certification.Overflow.id(.of(pair), 1);
+    const kind = @backingInt(certification.Kind.overflow);
+    const raw = (try namespace.store.certification(a, kind, &id)).?;
+    defer a.free(raw);
+    const row = std.mem.bytesToValue(certification.Overflow, raw);
+    try std.testing.expectEqual(.key_lease_unavailable, row.boundary);
+    try std.testing.expectEqual(1, row.revision);
+    try std.testing.expectEqual(1, (try owner.pairState(pair)).omitted_publications);
+}
+
 fn occupy(namespace: *native.Namespace, artifact: [32]u8, image: [32]u8, index: usize) !void {
     const job: certification.Job = .{
         .key = .{ .issuer = 1, .sequence = index + 1 },
@@ -2060,11 +2255,12 @@ test "native_certification. sustained foreground load still certifies at the fai
 
 fn pingReport(
     service: anytype,
-    fixture: *IdentityFixture,
+    fixture: anytype,
     a: std.mem.Allocator,
 ) !native.json.Value {
-    var client: native.client.Client(Types) = .{ .service = service };
-    var connection: native.testing.Connection(Types) = .{
+    const Protocol = @TypeOf(fixture.*).Protocol;
+    var client: native.client.Client(Protocol) = .{ .service = service };
+    var connection: native.testing.Connection(Protocol) = .{
         .application = &fixture.application,
         .instance = "certification-host",
         .artifact_identity = @splat(0),
@@ -2311,7 +2507,7 @@ test "native_certification. a fenced workspace turn restarts on base instead of 
     try std.testing.expect(!try owner.suspected(.{ .task = parked.task, .work = parked.work }));
 }
 
-const RefusalLimit = @FieldType(certification.Overflow, "boundary");
+const RefusalLimit = enum { pending_capture_capacity, probation_refusal_envelope };
 const excess_refusals = 6;
 
 fn overflowSchedule(
@@ -2326,28 +2522,35 @@ fn overflowSchedule(
     const pair = (try Certification.planned(owner.host, planned)).?;
     const certifier = owner.certifier();
     const limit: usize = switch (boundary) {
-        .arrival => certification.pending_capacity,
-        .probation => certification.refusal_envelope,
+        .pending_capture_capacity => certification.pending_capacity,
+        .probation_refusal_envelope => certification.refusal_envelope,
     };
     var keys: [certification.refusal_envelope + excess_refusals]certification.Key = undefined;
     for (keys[0 .. limit + excess_refusals]) |*k| k.* = (try owner.lease()).?;
-    if (boundary == .arrival) try namespace.store.begin();
+    if (boundary == .pending_capture_capacity) try namespace.store.begin();
     errdefer namespace.store.rollback();
     for (keys[0 .. limit + excess_refusals], 1..) |key, ordinal| {
         try certifier.reserve_refusal(certifier.context);
         const captured = try std.testing.allocator.alloc(u8, ordinal);
         @memset(captured, 0x3c);
-        try certifier.refuse(certifier.context, .{ .task = @splat(9) }, .{
+        try certifier.refuse(certifier.context, .{ .task = @splat(9), .work = @splat(19) }, .{
             .key = key,
             .pair = pair,
             .record = captured,
         }, source);
     }
-    if (boundary == .arrival) {
+    if (boundary == .pending_capture_capacity) {
         try std.testing.expectError(error.Busy, owner.deinit());
         try owner.settle(.{ .task = @splat(7) }, 0, null, source, null);
         namespace.store.rollback();
         try std.testing.expectEqual(0, (try owner.pairState(pair)).ordinal);
+        const rows = try namespace.store.certifications(
+            owner.allocator,
+            @backingInt(certification.Kind.overflow),
+        );
+        defer owner.allocator.free(rows);
+        defer for (rows) |row| owner.allocator.free(row);
+        try std.testing.expectEqual(0, rows.len);
         try namespace.store.beginReadOnly();
         try std.testing.expectError(error.InvalidState, namespace.stage("test.refusal-readonly"));
         try std.testing.expect(namespace.store.transaction and namespace.store.read_only);
@@ -2397,8 +2600,8 @@ fn expectDurableOverflows(boundary: RefusalLimit) !void {
         const id = certification.Id.of(key);
         const raw = try namespace.store.certification(
             a,
-            @backingInt(certification.Kind.refusal_overflow),
-            std.mem.asBytes(&id),
+            @backingInt(certification.Kind.overflow),
+            &certification.Overflow.id(.of(pair), ordinal),
         ) orelse return error.MissingRefusalOverflow;
         defer a.free(raw);
         try std.testing.expectEqual(@sizeOf(certification.Overflow), raw.len);
@@ -2406,22 +2609,25 @@ fn expectDurableOverflows(boundary: RefusalLimit) !void {
         try std.testing.expectEqual(id, row.key);
         try std.testing.expectEqual(certification.Code.of(pair), row.pair);
         try std.testing.expectEqual(@as([16]u8, @splat(9)), row.task);
+        try std.testing.expectEqual(1, row.has_work);
+        try std.testing.expectEqual(@as([32]u8, @splat(19)), row.work);
+        try std.testing.expectEqual(0, row.revision);
         try std.testing.expectEqual(ordinal, row.ordinal);
         try std.testing.expectEqual(ordinal, row.bytes);
         try std.testing.expectEqual(certification.estimate_default, row.estimate);
         try std.testing.expectEqual(.refusal, row.outcome);
         try std.testing.expectEqual(.probation, row.obligation);
-        try std.testing.expectEqual(boundary, row.boundary);
+        try std.testing.expectEqualStrings(@tagName(boundary), @tagName(row.boundary));
         try std.testing.expect(try owner.evidence(a, id) == null);
     }
 }
 
 test "native_certification. pending refusal overflow survives rollback settlement and reopen" {
-    try expectDurableOverflows(.arrival);
+    try expectDurableOverflows(.pending_capture_capacity);
 }
 
 test "native_certification. probation refusal overflow survives a publication and reopen" {
-    try expectDurableOverflows(.probation);
+    try expectDurableOverflows(.probation_refusal_envelope);
 }
 
 test "native_certification. retrying a selected refusal settlement preserves one funded job" {
@@ -3151,7 +3357,7 @@ test "native_certification. draining a full probation refusal queue restores its
     defer expectCleanup(namespace.close());
     var service = try fixture.open(&namespace, false);
     defer expectCleanup(service.close(a));
-    _ = try overflowSchedule(&service, .probation);
+    _ = try overflowSchedule(&service, .probation_refusal_envelope);
     try std.testing.expectEqual(certification.refusal_envelope, try drain(&service));
     try readmitRefusal(&service, excess_refusals);
 }

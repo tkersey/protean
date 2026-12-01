@@ -43,7 +43,7 @@ pub const Kind = enum(u8) {
     origin = 6,
     suspect = 7,
     policy = 8,
-    refusal_overflow = 9,
+    overflow = 9,
     request_stage = 16,
     adaptive_slice = 10,
     adaptive_cursor = 11,
@@ -110,6 +110,45 @@ pub const PairState = extern struct {
     hold_wall_nanoseconds: u64 = 0,
     compared_publications: u64 = 0,
     compared_refusals: u64 = 0,
+    omitted_publications: u64 = 0,
+    omitted_refusals: u64 = 0,
+    first32_end_ordinal: u64 = 0,
+    first32_refusals: u64 = 0,
+    first32_publications_compared: u64 = 0,
+    first32_refusals_compared: u64 = 0,
+
+    fn probationary(self: *const PairState) bool {
+        return self.publications - self.omitted_publications < probation;
+    }
+
+    fn advance(self: *PairState, outcome: Outcome) bool {
+        const first32 = self.publications < probation;
+        self.ordinal += 1;
+        switch (outcome) {
+            .publication => {
+                self.publications += 1;
+                if (self.publications == probation) self.first32_end_ordinal = self.ordinal;
+            },
+            .refusal => {
+                self.refusals += 1;
+                if (first32) self.first32_refusals += 1;
+            },
+        }
+        return first32;
+    }
+
+    fn compared(self: *PairState, outcome: Outcome, first32: u64) void {
+        switch (outcome) {
+            .publication => {
+                self.compared_publications += 1;
+                self.first32_publications_compared += first32;
+            },
+            .refusal => {
+                self.compared_refusals += 1;
+                self.first32_refusals_compared += first32;
+            },
+        }
+    }
 };
 
 pub const Obligation = enum(u64) { probation, adaptive };
@@ -302,6 +341,12 @@ pub const Statistics = struct {
     first32_refusals: u64 = 0,
     first32_refusals_compared: u64 = 0,
     hold_wall_nanoseconds: u64 = 0,
+    probation_publications: u64 = 0,
+    probation_publications_compared: u64 = 0,
+    probation_publications_omitted: u64 = 0,
+    probation_refusals: u64 = 0,
+    probation_refusals_compared: u64 = 0,
+    probation_refusals_omitted: u64 = 0,
     oldest_pending_age_nanoseconds: u64 = 0,
     evidence_retained_bytes: u64 = 0,
     evidence_high_water_bytes: u64 = 0,
@@ -423,6 +468,11 @@ const Capture = struct {
     }
 };
 
+const Arrival = union(enum) {
+    capture: Capture,
+    missing: evaluator.MissingCapture,
+};
+
 pub const Overflow = extern struct {
     key: Id,
     pair: Code,
@@ -432,7 +482,20 @@ pub const Overflow = extern struct {
     estimate: u64,
     obligation: Obligation,
     outcome: Outcome,
-    boundary: enum(u64) { arrival, probation },
+    has_work: u64,
+    work: state.Digest,
+    revision: u64,
+    boundary: enum(u64) {
+        pending_capture_capacity,
+        probation_refusal_envelope,
+        no_program_slot,
+        key_lease_unavailable,
+        evidence_unavailable,
+    },
+
+    pub fn id(pair: Code, ordinal: u64) [@sizeOf(Code) + @sizeOf(u64)]u8 {
+        return std.mem.toBytes(pair) ++ std.mem.toBytes(ordinal);
+    }
 };
 
 const Pending = struct {
@@ -463,7 +526,7 @@ const Pending = struct {
                     self.subject,
                     0,
                     refusal.capture.pair,
-                    refusal.capture,
+                    .{ .capture = refusal.capture },
                     refusal.image,
                     .refusal,
                     null,
@@ -839,17 +902,25 @@ pub const Owner = struct {
         subject: Subject,
         pair: Pair,
         source: Source,
-    ) anyerror!?Key {
+    ) anyerror!evaluator.CaptureSelection {
         const self: *Owner = @ptrCast(@alignCast(context));
         const value = try self.pairState(pair);
-        if (value.fenced != 0) return null;
+        if (value.fenced != 0) return .skipped;
         const registered = try self.register(pair.artifact, source);
-        if (value.publications < probation and registered) return self.lease();
+        if (value.probationary() and registered) return self.selectMandatory();
         const held = try self.currentHold(subject.task);
-        if (!registered and !held) return null;
-        if (value.publications < probation or held) return self.lease();
-        if (value.replay_nanoseconds == 0) return null;
-        return self.adaptive(subject, pair, value.estimate, self.now());
+        if (!registered and !held) return .{ .omitted = .no_program_slot };
+        if (held) return self.selectMandatory();
+        if (value.replay_nanoseconds == 0) return .skipped;
+        return if (try self.adaptive(subject, pair, value.estimate, self.now())) |key|
+            .{ .selected = key }
+        else
+            .skipped;
+    }
+
+    fn selectMandatory(self: *Owner) !evaluator.CaptureSelection {
+        const key = try self.lease() orelse return .{ .omitted = .key_lease_unavailable };
+        return .{ .selected = key };
     }
 
     fn account(self: *Owner, task: state.TaskId) !*Account {
@@ -1511,7 +1582,10 @@ pub const Owner = struct {
             subject,
             revision,
             certified.pair,
-            if (certified.attempt) |attempt| Capture.of(attempt) else null,
+            if (certified.attempt) |attempt|
+                .{ .capture = Capture.of(attempt) }
+            else
+                .{ .missing = certified.missing },
             source.image.digest,
             .publication,
             held,
@@ -1523,7 +1597,7 @@ pub const Owner = struct {
         subject: Subject,
         revision: u64,
         pair: Pair,
-        capture: ?Capture,
+        arrival: Arrival,
         image: state.Digest,
         outcome: Outcome,
         held: ?Held,
@@ -1536,7 +1610,8 @@ pub const Owner = struct {
             try self.putStream((try self.stream(subject.task, pair)).*);
         var value = try self.pairState(pair);
         var queued = false;
-        const probationary = value.publications < probation;
+        const probationary = value.probationary();
+        const capture = if (arrival == .capture) arrival.capture else null;
         const adaptive_capture = if (capture) |attempt|
             !probationary and held == null and attempt.record != null
         else
@@ -1547,17 +1622,13 @@ pub const Owner = struct {
             if (outcome == .publication) .publication else .attempt,
             if (adaptive_capture) .queue else .surrender,
         );
-        value.ordinal += 1;
-        switch (outcome) {
-            .publication => value.publications += 1,
-            .refusal => value.refusals += 1,
-        }
+        const first32 = value.advance(outcome);
         if (held) |compared| {
             value.holds += 1;
             value.hold_nanoseconds +|= compared.cost;
             value.hold_wall_nanoseconds +|= compared.wall;
             value.agreements += 1;
-            if (probationary and outcome == .publication) value.compared_publications += 1;
+            if (probationary) value.compared(outcome, @intFromBool(first32));
         } else if (capture) |attempt| {
             queued = try self.oblige(
                 &value,
@@ -1570,7 +1641,13 @@ pub const Owner = struct {
                 if (adaptive_capture) selected else null,
             );
         } else if (probationary) {
-            value.overflow += 1;
+            const reason: @FieldType(Overflow, "boundary") = switch (arrival.missing) {
+                .no_program_slot => .no_program_slot,
+                .key_lease_unavailable => .key_lease_unavailable,
+                .evidence_unavailable => .evidence_unavailable,
+            };
+            const estimate = value.estimate;
+            try self.omit(&value, subject, revision, outcome, .probation, null, estimate, reason);
         } else value.unchecked += 1;
         try self.put(.pair, std.mem.asBytes(&value.pair), value);
         if (outcome == .publication)
@@ -1589,6 +1666,27 @@ pub const Owner = struct {
         probationary: bool,
         selected: ?u64,
     ) !bool {
+        const obligation: Obligation = if (probationary) .probation else .adaptive;
+        const estimate = selected orelse value.estimate;
+        if (attempt.record == null or (probationary and outcome == .refusal and
+            try self.refusalFull(value.*)))
+        {
+            const boundary: @FieldType(Overflow, "boundary") = if (attempt.record == null)
+                .pending_capture_capacity
+            else
+                .probation_refusal_envelope;
+            try self.omit(
+                value,
+                subject,
+                revision,
+                outcome,
+                obligation,
+                attempt,
+                estimate,
+                boundary,
+            );
+            return false;
+        }
         const job: Job = .{
             .key = .of(attempt.key),
             .pair = .of(attempt.pair),
@@ -1598,30 +1696,12 @@ pub const Owner = struct {
             .image = image,
             .ordinal = value.ordinal,
             .revision = revision,
-            .obligation = if (probationary) .probation else .adaptive,
+            .obligation = obligation,
             .outcome = outcome,
-            .estimate = selected orelse value.estimate,
+            .estimate = estimate,
             .bytes = attempt.bytes,
             .queued_at = self.wall(),
         };
-        if (attempt.record == null or (probationary and outcome == .refusal and
-            try self.refusalFull(value.*)))
-        {
-            const overflow: Overflow = .{
-                .key = job.key,
-                .pair = job.pair,
-                .task = job.task,
-                .ordinal = job.ordinal,
-                .bytes = job.bytes,
-                .estimate = job.estimate,
-                .obligation = job.obligation,
-                .outcome = job.outcome,
-                .boundary = if (attempt.record == null) .arrival else .probation,
-            };
-            try self.put(.refusal_overflow, std.mem.asBytes(&job.key), overflow);
-            value.overflow += 1;
-            return false;
-        }
         if (probationary) {
             if (outcome == .refusal) value.probation_refusals += 1;
             value.mandatory += 1;
@@ -1651,6 +1731,39 @@ pub const Owner = struct {
             if (retained == refusal_envelope) return true;
         }
         return false;
+    }
+
+    fn omit(
+        self: *Owner,
+        value: *PairState,
+        subject: Subject,
+        revision: u64,
+        outcome: Outcome,
+        obligation: Obligation,
+        capture: ?Capture,
+        estimate: u64,
+        boundary: @FieldType(Overflow, "boundary"),
+    ) !void {
+        const overflow: Overflow = .{
+            .key = if (capture) |attempt| .of(attempt.key) else .{},
+            .pair = value.pair,
+            .task = subject.task,
+            .has_work = @intFromBool(subject.work != null),
+            .work = subject.work orelse @splat(0),
+            .revision = revision,
+            .ordinal = value.ordinal,
+            .bytes = if (capture) |attempt| attempt.bytes else 0,
+            .estimate = estimate,
+            .obligation = obligation,
+            .outcome = outcome,
+            .boundary = boundary,
+        };
+        try self.put(.overflow, &Overflow.id(value.pair, value.ordinal), overflow);
+        value.overflow += 1;
+        if (obligation == .probation) switch (outcome) {
+            .publication => value.omitted_publications += 1,
+            .refusal => value.omitted_refusals += 1,
+        };
     }
 
     fn queue(self: *Owner, job: Job, captured: []const u8) !void {
@@ -2192,10 +2305,10 @@ pub const Owner = struct {
             .key = job.key.toKey(),
             .reason = .capture,
         } };
-        if (job.obligation == .probation and verdict != .incomplete) switch (job.outcome) {
-            .publication => value.compared_publications += 1,
-            .refusal => value.compared_refusals += 1,
-        };
+        if (job.obligation == .probation and verdict != .incomplete) {
+            const end = value.first32_end_ordinal;
+            value.compared(job.outcome, @intFromBool(end == 0 or job.ordinal <= end));
+        }
         switch (verdict) {
             .agreement => {
                 value.agreements += 1;
@@ -2295,7 +2408,6 @@ pub const Owner = struct {
         }
         result.oldest_pending_age_nanoseconds = instant -| oldest;
         for (all) |value| coverage(&result, value);
-        try self.overflowCoverage(&result, a);
         const reported = try self.report();
         const retained = result.evidence_retained_bytes;
         result.evidence_high_water_bytes = @max(reported.evidence_high_water, retained);
@@ -2311,21 +2423,17 @@ pub const Owner = struct {
 
     fn coverage(result: *Statistics, value: PairState) void {
         result.first32_publications +|= @min(value.publications, probation);
-        result.first32_publications_compared +|= value.compared_publications;
-        result.first32_refusals +|= value.probation_refusals;
-        result.first32_refusals_compared +|= value.compared_refusals;
+        result.first32_publications_compared +|= value.first32_publications_compared;
+        result.first32_refusals +|= value.first32_refusals;
+        result.first32_refusals_compared +|= value.first32_refusals_compared;
+        const window = probation +| value.omitted_publications;
+        result.probation_publications +|= @min(value.publications, window);
+        result.probation_publications_omitted +|= value.omitted_publications;
+        result.probation_publications_compared +|= value.compared_publications;
+        result.probation_refusals +|= value.probation_refusals +| value.omitted_refusals;
+        result.probation_refusals_omitted +|= value.omitted_refusals;
+        result.probation_refusals_compared +|= value.compared_refusals;
         result.hold_wall_nanoseconds +|= value.hold_wall_nanoseconds;
-    }
-
-    fn overflowCoverage(self: *Owner, result: *Statistics, a: std.mem.Allocator) !void {
-        const kind = @backingInt(Kind.refusal_overflow);
-        const overflowed = try self.namespace.store.certifications(a, kind);
-        defer free(a, overflowed);
-        for (overflowed) |row| {
-            const value = try decode(Overflow, row);
-            if (value.obligation == .probation and value.outcome == .refusal)
-                result.first32_refusals +|= 1;
-        }
     }
 
     fn rights(self: *Owner, result: *Statistics, a: std.mem.Allocator) !void {

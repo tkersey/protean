@@ -161,6 +161,12 @@ pub const Attempt = struct {
     record: []u8,
 };
 pub const Source = struct { prepared: kosmos.Prepared, image: kosmos.Capsule.Reference };
+pub const MissingCapture = enum { no_program_slot, key_lease_unavailable, evidence_unavailable };
+pub const CaptureSelection = union(enum) {
+    skipped,
+    omitted: MissingCapture,
+    selected: Certification.Key,
+};
 pub const Certifier = struct {
     context: *anyopaque,
     select: *const fn (
@@ -168,13 +174,17 @@ pub const Certifier = struct {
         Subject,
         Certification.Pair,
         Source,
-    ) anyerror!?Certification.Key,
+    ) anyerror!CaptureSelection,
     surrender: ?*const fn (*anyopaque, Subject, Certification.Key) anyerror!void = null,
     release: ?*const fn (*anyopaque, Certification.Key) void = null,
     reserve_refusal: *const fn (*anyopaque) anyerror!void,
     refuse: *const fn (*anyopaque, Subject, Attempt, Source) anyerror!void,
 };
-pub const Certified = struct { pair: Certification.Pair, attempt: ?Attempt };
+pub const Certified = struct {
+    pair: Certification.Pair,
+    attempt: ?Attempt,
+    missing: MissingCapture = .evidence_unavailable,
+};
 
 fn physical(err: anyerror) bool {
     return switch (kosmos.Scope.code(err)) {
@@ -217,6 +227,7 @@ const Storage = struct {
     meter: Meter = .{},
     owned: ?Owned = null,
     armed: ?Armed = null,
+    omission: ?struct { pair: Certification.Pair, reason: MissingCapture } = null,
     custody: ?Certification.Key = null,
     evidence: ?[]u8 = null,
     watch: Watch = unwatched,
@@ -923,6 +934,7 @@ pub const Driver = opaque {
     fn arm(self: *Driver) !void {
         const owner = self.storage();
         if (owner.armed != null) return self.reserveRefusal();
+        owner.omission = null;
         const owned = owner.owned orelse return;
         const host = owner.host();
         if (!Certification.attached(host)) return;
@@ -930,12 +942,19 @@ pub const Driver = opaque {
         if (try Certification.fenced(host, pair)) return;
         const certifier = owned.certifier;
         try certifier.reserve_refusal(certifier.context);
-        const key = (try certifier.select(
+        const key = switch (try certifier.select(
             certifier.context,
             owned.subject,
             pair,
             self.source(),
-        )) orelse return;
+        )) {
+            .skipped => return,
+            .omitted => |reason| {
+                owner.omission = .{ .pair = pair, .reason = reason };
+                return;
+            },
+            .selected => |key| key,
+        };
         self.hold(key);
         Certification.arm(host, owner.resident, key) catch |err| {
             defer self.relinquish();
@@ -984,7 +1003,11 @@ pub const Driver = opaque {
         if (attempt == null and try formOf(owner.host(), owner.resident) != .core) return null;
         const executing = try Certification.executing(owner.host(), owner.resident);
         const pair = if (attempt) |value| value.pair else executing orelse return null;
-        return .{ .pair = pair, .attempt = attempt };
+        const missing = if (owner.omission) |omitted|
+            if (std.meta.eql(pair, omitted.pair)) omitted.reason else .evidence_unavailable
+        else
+            MissingCapture.evidence_unavailable;
+        return .{ .pair = pair, .attempt = attempt, .missing = missing };
     }
     fn refuse(self: *Driver, err: anyerror) !void {
         const owner = self.storage();
@@ -1008,6 +1031,7 @@ pub const Driver = opaque {
         const owner = self.storage();
         if (owner.armed != null) return error.InvalidState;
         try Certification.adopt(owner.host(), owner.resident, attempt.record);
+        owner.omission = null;
         owner.armed = .{ .key = attempt.key, .pair = attempt.pair };
         self.hold(attempt.key);
     }
