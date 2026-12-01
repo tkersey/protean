@@ -290,6 +290,7 @@ const Probe = struct {
     crash: ?Point = null,
     cost: ?u64 = null,
     staged: ?*const fn () anyerror!void = null,
+    agreed: ?*const fn (*Owner, Held) anyerror!void = null,
     burn: bool = false,
     completed_cursor: bool = false,
     slice_cost: u64 = 0,

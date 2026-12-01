@@ -127,6 +127,9 @@ pub fn beginGate(
         gate;
     switch (checked) {
         .release => |comparison| {
+            if (@import("builtin").is_test) if (comparison) |agreement| {
+                if (owner.?.probe.agreed) |interleave| try interleave(owner.?, agreement);
+            };
             const store = &service.namespace.store;
             try store.begin();
             errdefer store.rollback();

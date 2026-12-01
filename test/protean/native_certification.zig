@@ -1974,6 +1974,68 @@ test "native_certification. workspace request agreement releases exactly one occ
     try checkWorkspaceHold(.agreement);
 }
 
+fn finishEarlierMismatch(owner: *certification.Owner, agreed: certification.Held) !void {
+    const jobs = try owner.jobs(owner.allocator);
+    defer owner.allocator.free(jobs);
+    try std.testing.expectEqual(1, jobs.len);
+    const earlier = jobs[0];
+    try std.testing.expectEqual(.publication, earlier.outcome);
+    try std.testing.expectEqual(agreed.subject, earlier.subject());
+    try std.testing.expectEqual(agreed.pair, earlier.pair.toPair());
+    try std.testing.expectEqual(agreed.key.issuer, earlier.key.issuer);
+    try std.testing.expect(earlier.key.sequence < agreed.key.sequence);
+    try std.testing.expect(!try Certification.fenced(owner.host, agreed.pair));
+    owner.probe.verdict = mismatched;
+    defer owner.probe.verdict = null;
+    try std.testing.expect(try owner.work());
+    const pair = try owner.pairState(agreed.pair);
+    try std.testing.expectEqual(earlier.key.sequence, pair.witness.sequence);
+    try std.testing.expectEqual(earlier.key.issuer, pair.witness.issuer);
+    try std.testing.expect(try Certification.fenced(owner.host, agreed.pair));
+}
+
+test "native_certification. an earlier mismatch fences an agreed workspace request before commit" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    const owner = service.certifier.?;
+    owner.hold = true;
+    const task = (try service.submit(a, "parent", .{ 25, 5 })).receipt.task;
+    const program = try workspaceQuestion(&service, a, task, true);
+    _ = try drain(&service);
+    const started = try service.workspaceStart(a, "yield", task, program, &.{}, .{
+        .stop = .terminal,
+        .continuation = .owner_scheduled,
+    });
+    const id = started.receipt.workspace.?;
+    const yielded = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.yielded, yielded.outcome_kind);
+    owner.probe.agreed = finishEarlierMismatch;
+    _ = try service.workspaceControl(
+        a,
+        "request",
+        task,
+        id,
+        yielded.execution_revision,
+        yielded.control_revision,
+        .advance,
+    );
+    const held = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(null, held.current_occurrence);
+    try std.testing.expectEqual(.parked, held.schedule);
+    try std.testing.expectEqual(.certification_suspect, held.blocker.?);
+    try std.testing.expectEqual(yielded.checkpoint, held.checkpoint);
+    try std.testing.expectEqual(1, (try owner.statistics(a)).fenced);
+}
+
 test "native_certification. workspace request disagreement parks before occurrence creation" {
     try checkWorkspaceHold(.mismatch);
 }
