@@ -86,7 +86,8 @@ fn response(a: std.mem.Allocator, fd: c_int) !Output {
     if (sizes.cursor_bytes > 0) {
         if (sizes.verdict_bytes != 0) return error.InvalidResponse;
         const bytes = try recvAllocated(a, fd, sizes.cursor_bytes);
-        return .{ .cursor = .{ .bytes = bytes, .digest = @import("protean_content").digest(bytes) } };
+        const digest = @import("protean_content").digest(bytes);
+        return .{ .cursor = .{ .bytes = bytes, .digest = digest } };
     }
     if (sizes.verdict_bytes == 0) return error.InvalidResponse;
     const bytes = try recvAllocated(a, fd, sizes.verdict_bytes);
@@ -161,10 +162,9 @@ fn worker() !void {
 }
 
 fn settle(a: std.mem.Allocator, key: C.Key, err: anyerror, reason: Reason) !void {
-    return switch (kosmos.Scope.code(err)) {
-        error.Capacity, error.OutOfMemory, error.Busy => err,
-        else => sendVerdict(a, .{ .incomplete = .{ .key = key, .reason = reason } }),
-    };
+    if (@import("certification.zig").retryable(err) or kosmos.Scope.code(err) == error.Busy)
+        return err;
+    return sendVerdict(a, .{ .incomplete = .{ .key = key, .reason = reason } });
 }
 
 fn sendVerdict(a: std.mem.Allocator, verdict: C.Verdict) !void {

@@ -338,6 +338,43 @@ test "native_certification. a probation comparison retries with its retained evi
     try std.testing.expectEqual(@as(u64, 0), after.incomplete);
 }
 
+test "native_certification. a probation agreement for another attempt counts as incomplete" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    const a = fixture.arena.allocator();
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    _ = try submit(&service, a, "foreign-probation", text("foreign-probation"));
+    const key = (try onlyJob(owner)).key;
+    owner.probe.verdict = foreignVerdict;
+    defer owner.probe.verdict = null;
+    try std.testing.expect(try service.certify());
+    try std.testing.expect(!try hasEvidence(owner, key));
+    const after = try owner.statistics(a);
+    try std.testing.expectEqual(@as(u64, 0), after.agreements);
+    try std.testing.expectEqual(@as(u64, 1), after.incomplete);
+}
+
+test "native_certification. resource exhaustion stays retryable through a refusal scope" {
+    try std.testing.expect(certification.retryable(error.RegistryFull));
+    try std.testing.expect(certification.retryable(error.Capacity));
+    try std.testing.expect(certification.retryable(error.OutOfMemory));
+    try std.testing.expect(!certification.retryable(error.InvalidInput));
+    var scope: native.kosmos.Scope = .{ .failure = error.RegistryFull };
+    const prior = native.kosmos.Scope.exchange(&scope);
+    defer _ = native.kosmos.Scope.exchange(prior);
+    try std.testing.expect(certification.retryable(error.CapturedWorkspaceRefusal));
+    scope.failure = error.InvalidInput;
+    try std.testing.expect(!certification.retryable(error.CapturedWorkspaceRefusal));
+    const scoped = native.kosmos.Scope.code(error.CapturedWorkspaceRefusal);
+    try std.testing.expectEqual(error.InvalidInput, scoped);
+}
+
 test "native_certification. a background mismatch fences the pair and marks exposed subjects" {
     const parent = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
@@ -2443,6 +2480,37 @@ test "native_certification. a cursor that no longer authenticates closes the job
     cursor[cursor.len - 1] ^= 1;
     try namespace.store.begin();
     try namespace.store.putCertification(kind, id, cursor);
+    try namespace.commit("test.cursor");
+    try std.testing.expect(try service.certify());
+    try std.testing.expect((try owner.ledger(job.task)).outstanding.empty());
+    const done = try owner.pairState(job.pair.toPair());
+    try std.testing.expectEqual(pair.incomplete + 1, done.incomplete);
+    try std.testing.expect(!try hasEvidence(owner, job.key));
+}
+
+test "native_certification. a truncated cursor closes the job as incomplete" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("truncated"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const job = try enqueueSteps(&namespace, &service);
+    owner.frozen = owner.now() + 200 * std.time.ns_per_s;
+    for (0..6) |_| {
+        try std.testing.expect(try service.certify());
+        if ((try owner.slice(try onlyJob(owner))).cursor_bytes != 0) break;
+    } else return error.ReplayDidNotAdvance;
+    const pair = try owner.pairState(job.pair.toPair());
+    const id = std.mem.asBytes(&job.key);
+    const kind = @backingInt(certification.Kind.adaptive_cursor);
+    const cursor = (try namespace.store.certification(a, kind, id)).?;
+    defer a.free(cursor);
+    try namespace.store.begin();
+    try namespace.store.putCertification(kind, id, cursor[0 .. cursor.len - 1]);
     try namespace.commit("test.cursor");
     try std.testing.expect(try service.certify());
     try std.testing.expect((try owner.ledger(job.task)).outstanding.empty());

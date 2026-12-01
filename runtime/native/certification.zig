@@ -277,6 +277,13 @@ pub const Held = struct {
     }
 };
 
+pub fn retryable(err: anyerror) bool {
+    return switch (kosmos.Scope.code(err)) {
+        error.Capacity, error.OutOfMemory, error.RegistryFull => true,
+        else => false,
+    };
+}
+
 pub fn matchesAttempt(verdict: Verdict, key: Key, pair: Pair) bool {
     return switch (verdict) {
         .agreement => |v| std.meta.eql(key, v.key) and std.meta.eql(@as(?Pair, pair), v.pair),
@@ -443,7 +450,7 @@ pub const Refusals = struct {
     }
 };
 const Compared = struct { verdict: ?Verdict, cost: u64 };
-const ReplayComparison = union(enum) { replayed: Compared, invalid_input: u64 };
+const ReplayComparison = union(enum) { replayed: Compared, unreplayable: u64 };
 const Floor = struct { at: u64 = 0, owed: u64 = 0, overrun: u64 = 0 };
 
 pub const Owner = struct {
@@ -679,11 +686,9 @@ pub const Owner = struct {
     const Resolved = union(enum) { prepared: kosmos.Prepared, unavailable, lost };
 
     fn unresolved(err: anyerror) anyerror!Resolved {
-        return switch (kosmos.Scope.code(err)) {
-            error.Capacity, error.OutOfMemory => .unavailable,
-            error.Busy => err,
-            else => .lost,
-        };
+        if (retryable(err)) return .unavailable;
+        if (kosmos.Scope.code(err) == error.Busy) return err;
+        return .lost;
     }
 
     fn resolve(self: *Owner, job: Job) !Resolved {
@@ -1071,7 +1076,7 @@ pub const Owner = struct {
         const prepared = self.program(certified.pair.artifact, source.image.digest).?;
         const compared = switch (try self.compare(prepared, attempt.record)) {
             .replayed => |result| result,
-            .invalid_input => return .incomplete,
+            .unreplayable => return .incomplete,
         };
         const verdict = compared.verdict orelse return .incomplete;
         if (!std.meta.eql(attempt.pair, certified.pair) or
@@ -1144,9 +1149,9 @@ pub const Owner = struct {
             allocator orelse self.allocator,
             bytes,
             std.math.maxInt(u64),
-        ) catch |err| switch (err) {
-            error.InvalidInput => return .{ .invalid_input = self.measured(started) },
-            else => return err,
+        ) catch |err| {
+            if (retryable(err) or kosmos.Scope.code(err) == error.Busy) return err;
+            return .{ .unreplayable = self.measured(started) };
         };
         const cost = self.measured(started);
         var verdict = replayed.verdict;
@@ -1657,7 +1662,10 @@ pub const Owner = struct {
                 .reason = .capture,
             } } }, .child_cpu = 0 };
         const cursor = try self.body(.adaptive_cursor, id, a) orelse "";
-        if (cursor.len != right.cursor_bytes) return error.CorruptState;
+        if (cursor.len != right.cursor_bytes) return .{ .output = .{ .verdict = .{ .incomplete = .{
+            .key = job.key.toKey(),
+            .reason = .restore,
+        } } }, .child_cpu = 0 };
         const setup = self.cpu() -| started;
         const remaining = right.nanoseconds -| setup / std.time.ns_per_s * std.time.ns_per_s;
         if (remaining < runner.minimum_charge)
@@ -1783,10 +1791,20 @@ pub const Owner = struct {
             std.mem.asBytes(&job.key),
         ) orelse return .{ .verdict = null, .cost = 0 };
         defer self.allocator.free(bytes);
+        const key = job.key.toKey();
         return switch (try self.compare(prepared, bytes)) {
-            .replayed => |result| result,
-            .invalid_input => |cost| .{
-                .verdict = .{ .incomplete = .{ .key = job.key.toKey(), .reason = .capture } },
+            .replayed => |result| .{
+                .verdict = if (result.verdict) |verdict|
+                    if (matchesAttempt(verdict, key, job.pair.toPair()))
+                        verdict
+                    else
+                        .{ .incomplete = .{ .key = key, .reason = .origin } }
+                else
+                    null,
+                .cost = result.cost,
+            },
+            .unreplayable => |cost| .{
+                .verdict = .{ .incomplete = .{ .key = key, .reason = .capture } },
                 .cost = cost,
             },
         };
