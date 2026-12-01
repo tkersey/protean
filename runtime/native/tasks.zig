@@ -90,6 +90,8 @@ pub fn Service(comptime Types: type) type {
             ?*const fn (*evaluator.Driver) anyerror!void
         else
             void = if (@import("builtin").is_test) null else {},
+        work_identity_probe: if (@import("builtin").is_test) ?state.Digest else void =
+            if (@import("builtin").is_test) null else {},
         // Import may use ordinary mutation projections only through an existing
         // matching receipt. Missing receipts must never execute a new mutation.
         workspace_replay: ?struct {

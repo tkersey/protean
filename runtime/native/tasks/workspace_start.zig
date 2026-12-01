@@ -648,6 +648,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: state.Digest,
         ) state.Digest {
             if (start.delegated) |bound| return bound.record.instrument;
+            if (comptime @import("builtin").is_test) if (self.work_identity_probe) |id| return id;
             return evaluator.recordDigest(WorkIdentity, .{
                 .namespace = self.namespace.identity,
                 .task = start.task_id,

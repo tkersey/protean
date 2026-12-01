@@ -3970,21 +3970,9 @@ fn startDeriveDispatchWork(
     work_id: [32]u8,
 ) !void {
     {
-        const WorkIdentity = struct {
-            var assigned = false;
-            fn random(_: ?*anyopaque, buffer: []u8) std.Io.RandomSecureError!void {
-                if (!assigned and buffer.len == 32) {
-                    @memset(buffer, 73);
-                    assigned = true;
-                } else try std.testing.io.randomSecure(buffer);
-            }
-        };
-        WorkIdentity.assigned = false;
-        const original = service.io;
-        defer service.io = original;
-        var vtable = original.vtable.*;
-        vtable.randomSecure = WorkIdentity.random;
-        service.io.vtable = &vtable;
+        const original = service.work_identity_probe;
+        defer service.work_identity_probe = original;
+        service.work_identity_probe = work_id;
         const started = try service.workspaceStart(
             a,
             "work-derive-source-start",
