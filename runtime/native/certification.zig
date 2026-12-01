@@ -174,9 +174,14 @@ pub const Ledger = extern struct {
     opportunities: u64 = 0,
     selections: u64 = 0,
     gap: u64 = 0,
+    overrun: u64 = 0,
 
     pub fn available(self: Ledger) u64 {
-        return self.earned -| (self.spent +| self.reserved);
+        return self.earned -| (self.spent +| self.reserved +| self.overrun);
+    }
+
+    pub fn unspent(self: Ledger) u64 {
+        return self.earned -| (self.spent +| self.overrun);
     }
 };
 
@@ -316,6 +321,7 @@ const Probe = struct {
     staged: ?*const fn () anyerror!void = null,
     agreed: ?*const fn (*Owner, Held) anyerror!void = null,
     burn: bool = false,
+    setup: u64 = 0,
     completed_cursor: bool = false,
     slice_cost: u64 = 0,
     response_allocator: ?std.mem.Allocator = null,
@@ -856,6 +862,7 @@ pub const Owner = struct {
         value.spent = stored.spent;
         value.lost = stored.lost;
         value.reserved = stored.reserved;
+        value.overrun = stored.overrun;
         value.outstanding = stored.outstanding;
         value.earned = @max(value.earned, stored.earned);
         value.selections = stored.selections;
@@ -1206,7 +1213,7 @@ pub const Owner = struct {
         defer self.allocator.free(bytes);
         var job = try decode(Job, bytes);
         const right = try self.slice(job);
-        if (right.nanoseconds <= value.earned -| value.spent) return;
+        if (right.nanoseconds <= value.unspent()) return;
         interruptCharge(&job, value);
         job.phase = .residual;
         try self.put(.job, id, job);
@@ -1752,7 +1759,7 @@ pub const Owner = struct {
         if (!std.meta.eql(value.outstanding, job.key)) return error.CorruptState;
         const interrupted = job.phase == .running;
         interruptCharge(job, value);
-        if (right.nanoseconds > value.earned -| value.spent) {
+        if (right.nanoseconds > value.unspent()) {
             if (value.closed != 0) {
                 job.phase = .residual;
                 value.outstanding = .{};
@@ -1855,8 +1862,9 @@ pub const Owner = struct {
             .key = job.key.toKey(),
             .reason = .restore,
         } } }, .child_cpu = 0 };
-        const setup = self.cpu() -| started;
-        const remaining = right.nanoseconds -| setup / std.time.ns_per_s * std.time.ns_per_s;
+        if (builtin.is_test) burnSetup(self, started);
+        const setup = (self.cpu() -| started) / std.time.ns_per_s * std.time.ns_per_s;
+        const remaining = right.nanoseconds -| setup;
         if (remaining < runner.minimum_charge)
             return .{ .output = .{ .retry = .exhausted }, .child_cpu = 0 };
         return runner.run(receiver, .{
@@ -1870,6 +1878,13 @@ pub const Owner = struct {
             .fuel = right.fuel,
             .burn = builtin.is_test and self.probe.burn and cursor.len == 0,
         }, remaining);
+    }
+
+    fn burnSetup(self: *Owner, started: u64) void {
+        if (self.probe.setup == 0) return;
+        var spin: u64 = 0;
+        while (self.cpu() -| started < self.probe.setup) spin +%= 1;
+        std.mem.doNotOptimizeAway(spin);
     }
 
     fn reconcile(
@@ -1905,11 +1920,13 @@ pub const Owner = struct {
             else => result.output,
         };
         try self.storeOutput(id, right, output);
-        const cost = if (result.child_cpu) |child|
-            @min(job.charged, child +| (self.cpu() -| started))
-        else
-            job.charged;
-        value.spent -= job.charged - cost;
+        const parent = self.cpu() -| started;
+        const cost = if (result.child_cpu) |child| child +| parent else @max(job.charged, parent);
+        const overrun = cost -| job.charged;
+        value.spent -= job.charged - (cost - overrun);
+        const covered = @min(overrun, value.available());
+        value.spent += covered;
+        value.overrun +|= overrun - covered;
         job.spent +|= cost;
         job.charged = 0;
         job.phase = .pending;

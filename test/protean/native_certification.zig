@@ -1214,6 +1214,32 @@ fn stopBurningSlice(
     return stopped;
 }
 
+test "native_certification. a slice's parent setup is charged inside its debit" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("setup"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    const selected = try enqueueSteps(&namespace, &service);
+    owner.probe.setup = slice_charge + 500 * std.time.ns_per_ms;
+    try std.testing.expect(try service.certify());
+    owner.probe.setup = 0;
+    const charged = try onlyJob(owner);
+    const burned = slice_charge + 500 * std.time.ns_per_ms;
+    try std.testing.expect(charged.spent - selected.spent >= burned);
+    const issued = try owner.slice(charged);
+    try std.testing.expectEqual(2 * slice_charge, issued.nanoseconds);
+    try std.testing.expectEqual(0, issued.cursor_bytes);
+    const balance = try owner.ledger(charged.task);
+    try std.testing.expectEqual(charged.spent, balance.spent + balance.overrun);
+    try std.testing.expect(balance.spent + balance.reserved <= balance.earned);
+    try std.testing.expect(balance.overrun > 0);
+}
+
 test "native_certification. refusals before probation are mandatory within their envelope" {
     const parent = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
