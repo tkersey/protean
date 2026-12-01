@@ -7,6 +7,7 @@ const Reason = @FieldType(@FieldType(C.Verdict, "incomplete"), "reason");
 
 pub const minimum_charge = 2 * std.time.ns_per_s;
 pub const watchdog_factor: u64 = 4;
+const watchdog_limit: u64 = 100_000_000;
 
 pub const Input = struct {
     key: C.Key,
@@ -18,6 +19,8 @@ pub const Input = struct {
     cursor: []const u8,
     fuel: u64,
     burn: u64 = 0,
+    spin: u64 = 0,
+    kill: bool = false,
 };
 
 const Header = extern struct {
@@ -28,6 +31,8 @@ const Header = extern struct {
     sizes: [4]u64,
     fuel: u64,
     burn: u64,
+    spin: u64,
+    kill: u64,
 };
 
 const Cursor = struct { bytes: []u8, digest: [32]u8 };
@@ -75,6 +80,8 @@ fn transmit(fd: c_int, input: Input) !void {
         .sizes = .{ input.runtime.len, input.image.len, input.record.len, input.cursor.len },
         .fuel = input.fuel,
         .burn = input.burn,
+        .spin = input.spin,
+        .kill = @intFromBool(input.kill),
     };
     try send(fd, std.mem.asBytes(&header));
     for ([4][]const u8{ input.runtime, input.image, input.record, input.cursor }) |part|
@@ -98,12 +105,12 @@ fn response(a: std.mem.Allocator, fd: c_int) !Output {
     return .{ .verdict = parsed.value };
 }
 
-pub fn run(a: std.mem.Allocator, input: Input, charge: u64) !Finished {
+pub fn run(a: std.mem.Allocator, input: Input, charge: u64, stalls: u64) !Finished {
     std.debug.assert(charge >= minimum_charge and charge % std.time.ns_per_s == 0);
     const seconds = charge / std.time.ns_per_s - 1;
     var child: c.struct_protean_replay_child = undefined;
-    const watchdog = std.math.mul(u64, seconds, watchdog_factor) catch std.math.maxInt(u64);
-    if (c.protean_replay_launch(seconds, watchdog, &child) != 0) return error.WorkerUnavailable;
+    if (c.protean_replay_launch(seconds, watchdog(seconds, stalls), &child) != 0)
+        return error.WorkerUnavailable;
     var output: Output = output: {
         transmit(child.channel, input) catch break :output .{ .retry = .operational };
         break :output response(a, child.channel) catch .{ .retry = .operational };
@@ -111,14 +118,20 @@ pub fn run(a: std.mem.Allocator, input: Input, charge: u64) !Finished {
     _ = c.close(child.channel);
     var cost: u64 = 0;
     const status = c.protean_replay_wait(child.pid, &cost);
-    const hung = status == 3;
-    const measured = status >= 0 and cost <= charge and !hung;
-    if (status != 0 or !measured) {
+    if (status != 0) {
         if (output == .cursor) a.free(output.cursor.bytes);
-        const exhausted = status == 1 and child.restricted == 0;
-        output = .{ .retry = if (hung) .hung else if (exhausted) .exhausted else .operational };
+        const spent = status == 1 and child.restricted == 0 and
+            cost >= seconds * std.time.ns_per_s / 2;
+        output = .{ .retry = if (status == 3) .hung else if (spent) .exhausted else .operational };
     }
-    return .{ .output = output, .child_cpu = if (measured) cost else null };
+    return .{ .output = output, .child_cpu = if (status >= 0) cost else null };
+}
+
+fn watchdog(seconds: u64, stalls: u64) u64 {
+    const base = std.math.mul(u64, seconds, watchdog_factor) catch return watchdog_limit;
+    const shift: u6 = @intCast(@min(stalls, 63));
+    const widened = std.math.shlExact(u64, base, shift) catch return watchdog_limit;
+    return @min(widened, watchdog_limit);
 }
 
 fn verify(context: *anyopaque, digest: [32]u8) error{UnauthorizedCapsule}!void {
@@ -130,6 +143,8 @@ fn worker() !void {
     const a = std.heap.c_allocator;
     var header: Header = undefined;
     try receive(0, std.mem.asBytes(&header));
+    if (builtin.is_test and header.spin > 0) spinCpu(header.spin);
+    if (builtin.is_test and header.kill == 1) _ = std.c.raise(.KILL);
     if (builtin.is_test and header.burn == 1) {
         var now: std.c.timespec = undefined;
         while (std.c.clock_gettime(.PROCESS_CPUTIME_ID, &now) == 0) {

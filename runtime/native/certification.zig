@@ -150,6 +150,7 @@ pub const Slice = extern struct {
     nanoseconds: u64 = runner.minimum_charge,
     authorized_cursor: state.Digest = @splat(0),
     cursor_bytes: u64 = 0,
+    stalls: u64 = 0,
 };
 
 pub const Exposure = extern struct {
@@ -361,6 +362,8 @@ const Probe = struct {
     staged: ?*const fn () anyerror!void = null,
     agreed: ?*const fn (*Owner, Held) anyerror!void = null,
     burn: u64 = 0,
+    spin: u64 = 0,
+    kill: bool = false,
     setup: u64 = 0,
     completed_cursor: bool = false,
     slice_cost: u64 = 0,
@@ -1346,8 +1349,8 @@ pub const Owner = struct {
             !matchesAttempt(verdict, attempt.key, certified.pair)) return .incomplete;
         return switch (verdict) {
             .agreement => .{ .release = .{
-                .cost = compared.cost,
-                .wall = self.now() -| wall_started,
+                .cost = done.compared.cost,
+                .wall = done.wall,
                 .subject = subject,
                 .key = attempt.key,
                 .pair = certified.pair,
@@ -1957,6 +1960,7 @@ pub const Owner = struct {
                 result.output.verdict = change(result.output.verdict);
             };
             self.probe.completed_cursor = result.output == .cursor;
+            self.probe.child_cpu = result.child_cpu;
             self.probe.slice_cost = (result.child_cpu orelse 0) +| (self.cpu() -| started);
             if (self.probe.crash == .verdict) return error.Crash;
         }
@@ -2017,7 +2021,9 @@ pub const Owner = struct {
             .cursor = cursor,
             .fuel = right.fuel,
             .burn = if (builtin.is_test and cursor.len == 0) self.probe.burn else 0,
-        }, remaining);
+            .spin = if (builtin.is_test) self.probe.spin else 0,
+            .kill = builtin.is_test and self.probe.kill,
+        }, remaining, right.stalls);
     }
 
     fn burnSetup(self: *Owner, started: u64) void {
@@ -2060,8 +2066,7 @@ pub const Owner = struct {
             else => result.output,
         };
         try self.storeOutput(id, right, output);
-        const parent = self.cpu() -| started;
-        const cost = if (result.child_cpu) |child| child +| parent else @max(job.charged, parent);
+        const cost = sliceCost(job.charged, result, self.cpu() -| started);
         const overrun = cost -| job.charged;
         value.spent -= job.charged - (cost - overrun);
         const covered = @min(overrun, value.available());
@@ -2091,6 +2096,12 @@ pub const Owner = struct {
         return cost;
     }
 
+    fn sliceCost(charged: u64, result: runner.Finished, parent: u64) u64 {
+        const observed = if (result.child_cpu) |child| child +| parent else charged +| parent;
+        const hung = result.output == .retry and result.output.retry == .hung;
+        return if (hung) @max(charged, observed) else observed;
+    }
+
     fn storeOutput(self: *Owner, id: []const u8, right: *Slice, output: runner.Output) !void {
         const store = &self.namespace.store;
         switch (output) {
@@ -2099,9 +2110,11 @@ pub const Owner = struct {
                 right.cursor_bytes = cursor.bytes.len;
                 try store.putCertification(@backingInt(Kind.adaptive_cursor), id, cursor.bytes);
                 right.nanoseconds = runner.minimum_charge;
+                right.stalls = 0;
             },
             .retry => |reason| switch (reason) {
-                .operational, .hung => {},
+                .operational => {},
+                .hung => right.stalls +|= 1,
                 .exhausted => right.nanoseconds = std.math.mul(u64, right.nanoseconds, 2) catch
                     (std.math.maxInt(u64) / std.time.ns_per_s * std.time.ns_per_s),
             },
