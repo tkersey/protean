@@ -1723,6 +1723,46 @@ test "native_certification. final funded replays release closed task accounts" {
     }
 }
 
+fn overlapLastProbationTurn(service: anytype, guest: *evaluator.Program) !void {
+    const a = std.testing.allocator;
+    const owner = service.certifier.?;
+    for (1..certification.probation) |revision|
+        try std.testing.expect(try publishUnderPressure(service, guest, revision, true));
+    const input = try protean.contracts.encodeOwned(Types.Input, a, text("overlap"));
+    defer a.free(input);
+    const early_subject: certification.Subject = .{ .task = @splat(93) };
+    const early = try evaluator.Driver.start(
+        a,
+        guest,
+        .{ .initial_args = input },
+        service.execution(early_subject),
+    );
+    defer expectCleanup(early.destroy());
+    defer expectCleanup(early.discard());
+    const publication = try early.drive(a, .none, 256);
+    defer a.free(publication.outcome);
+    const used = publication.certified orelse return error.MissingPair;
+    const attempt = used.attempt orelse return error.MissingAttempt;
+    try std.testing.expect(try publishUnderPressure(service, guest, 32, true));
+    try service.namespace.store.begin();
+    defer service.namespace.store.rollback();
+    try owner.settle(early_subject, 1, used, early.source(), null);
+    try service.namespace.commit("test.overlap-probation");
+    try std.testing.expectEqual(null, try owner.evidence(a, .of(attempt.key)));
+    const row = try owner.pairState(used.pair);
+    try std.testing.expectEqual(33, row.publications);
+    try std.testing.expectEqual(32, row.mandatory);
+    try std.testing.expectEqual(1, row.unchecked);
+    try std.testing.expectEqual(0, row.overflow);
+    try std.testing.expect(!try publishUnderPressure(service, guest, 33, true));
+    try std.testing.expectEqual(32, try drain(service));
+    try std.testing.expectEqual(32, (try owner.pairState(used.pair)).first32_publications_compared);
+}
+
+test "native_certification. the last probation slot follows settlement order under overlap" {
+    try withGuestProgram(overlapLastProbationTurn);
+}
+
 fn stopBurningSlice(
     owner: *certification.Owner,
     service: anytype,
