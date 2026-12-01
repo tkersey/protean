@@ -576,11 +576,28 @@ fn requireInitialProgram(ctx: native.registry.ProjectionContext, state: t.State)
 }
 
 fn prepare(ctx: native.registry.ProjectionContext, bytes: []const u8) ![]u8 {
+    return (try renderPreparation(ctx, bytes)).bytes;
+}
+
+const RenderedPreparation = struct { bytes: []u8, unavailable: ?anyerror };
+
+fn renderPreparation(
+    ctx: native.registry.ProjectionContext,
+    bytes: []const u8,
+) !RenderedPreparation {
     var input = try contracts.decodeOwned(t.Preparation, ctx.allocator, bytes);
     defer input.deinit();
-    const product = evaluate(ctx, input.value) catch |err|
-        try preparationRejection(input.value, err);
-    return contracts.encodeOwned(Product, ctx.allocator, product);
+    var unavailable: ?anyerror = null;
+    const product = evaluate(ctx, input.value) catch |err| product: {
+        const rejected = try preparationRejection(input.value, err);
+        if (rejected.result == .projection_rejected and
+            rejected.result.projection_rejected.code == .unavailable) unavailable = err;
+        break :product rejected;
+    };
+    return .{
+        .bytes = try contracts.encodeOwned(Product, ctx.allocator, product),
+        .unavailable = unavailable,
+    };
 }
 
 fn preparationRejection(input: t.Preparation, err: anyerror) !Product {
@@ -643,9 +660,11 @@ fn interpret(
     ) catch |err|
         return native.registry.CaptureVerdict.decodingFailure(err);
     defer observation.deinit();
-    if (!equal(&observation.value.prepared, &digest(prepared)) or
-        !equal(try prepare(ctx, request), prepared))
-        return .refused;
+    if (!equal(&observation.value.prepared, &digest(prepared))) return .refused;
+    const rendered = try renderPreparation(ctx, request);
+    defer ctx.allocator.free(rendered.bytes);
+    if (!equal(rendered.bytes, prepared))
+        return if (rendered.unavailable) |failure| failure else .refused;
     var product = try contracts.decodeOwned(Product, ctx.allocator, prepared);
     defer product.deinit();
     const objects = try ctx.allocator.alloc(
