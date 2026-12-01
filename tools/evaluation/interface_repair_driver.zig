@@ -626,6 +626,7 @@ fn captureOutcome(
     switch (capture.value.disposition) {
         .unknown => return .unknown,
         .definitely_not_sent => return .not_sent,
+        .operator_disposed => return .failed,
         .complete => {},
     }
     const prepared = request orelse return error.InvalidBootstrapReceipt;
