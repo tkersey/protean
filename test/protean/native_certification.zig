@@ -662,7 +662,7 @@ test "native_certification. adaptive selections stay within a tenth of task wall
     for (0..600) |round| {
         instant += interval;
         owner.frozen = instant;
-        if (try owner.adaptive(subject, estimate, instant)) |key| {
+        if (try owner.adaptive(subject, pair, estimate, instant)) |key| {
             try settleSelected(&namespace, owner, service.roots.source(), subject, key, pair);
             selected += 1;
         }
@@ -694,9 +694,9 @@ test "native_certification. eligible wall credit omits the outage and counts the
         const owner = service.certifier.?;
         _ = try complete(&service, parent, "pair", text("pair"));
         const pair = try rewrittenPair(parent, owner);
-        _ = try owner.adaptive(subject, estimate, last_live - earned * 10);
+        _ = try owner.adaptive(subject, any_pair, estimate, last_live - earned * 10);
         owner.frozen = last_live;
-        _ = try owner.adaptive(subject, estimate, last_live);
+        _ = try owner.adaptive(subject, any_pair, estimate, last_live);
         try namespace.store.begin();
         defer namespace.store.rollback();
         const used: certification.Certified = .{ .pair = pair, .attempt = null };
@@ -711,23 +711,26 @@ test "native_certification. eligible wall credit omits the outage and counts the
     const owner = service.certifier.?;
     const resumed = last_live + std.time.ns_per_day;
     try std.testing.expectEqual(earned, (try owner.ledger(subject.task)).earned);
-    _ = try owner.adaptive(subject, estimate, resumed);
+    _ = try owner.adaptive(subject, any_pair, estimate, resumed);
     try std.testing.expectEqual(earned, (try owner.ledger(subject.task)).earned);
-    _ = try owner.adaptive(subject, estimate, resumed + 3 * std.time.ns_per_s);
+    _ = try owner.adaptive(subject, any_pair, estimate, resumed + 3 * std.time.ns_per_s);
     try std.testing.expectEqual(earned + 300_000_000, (try owner.ledger(subject.task)).earned);
 }
 
 const adaptive_subject: certification.Subject = .{ .task = @splat(7) };
 const slice_charge = 2 * std.time.ns_per_s;
 
+pub const any_pair: certification.Pair = std.mem.zeroes(certification.Pair);
+
 fn reselect(
     owner: *certification.Owner,
     subject: certification.Subject,
+    pair: certification.Pair,
     estimate: u64,
 ) !?certification.Key {
     for (0..64) |_| {
         owner.frozen = owner.now() + 10 * estimate;
-        if (try owner.adaptive(subject, estimate, owner.now())) |key| return key;
+        if (try owner.adaptive(subject, pair, estimate, owner.now())) |key| return key;
     }
     return null;
 }
@@ -752,9 +755,9 @@ test "native_certification. a selection whose attempt vanished in a crash return
         pair = try rewrittenPair(a, owner);
         estimate = (try owner.pairState(pair)).estimate;
         owner.frozen = std.time.ns_per_s;
-        const first = try owner.adaptive(adaptive_subject, estimate, owner.now());
+        const first = try owner.adaptive(adaptive_subject, pair, estimate, owner.now());
         try std.testing.expectEqual(null, first);
-        chosen = (try reselect(owner, adaptive_subject, estimate)).?;
+        chosen = (try reselect(owner, adaptive_subject, pair, estimate)).?;
     }
     var namespace = try native.Namespace.open(a, std.testing.io, path);
     defer expectCleanup(namespace.close());
@@ -764,7 +767,7 @@ test "native_certification. a selection whose attempt vanished in a crash return
     const stranded = try owner.ledger(adaptive_subject.task);
     try std.testing.expectEqual(certification.Id.of(chosen), stranded.outstanding);
     owner.frozen = 1000 * std.time.ns_per_s;
-    const replacement = (try reselect(owner, adaptive_subject, estimate)) orelse
+    const replacement = (try reselect(owner, adaptive_subject, pair, estimate)) orelse
         return error.SelectionStranded;
     try std.testing.expect(!std.meta.eql(chosen, replacement));
     const balance = try owner.ledger(adaptive_subject.task);
@@ -793,10 +796,10 @@ test "native_certification. a selection its driver released returns its right" {
     const pair = try rewrittenPair(a, owner);
     const estimate = (try owner.pairState(pair)).estimate;
     owner.frozen = std.time.ns_per_s;
-    const first = try owner.adaptive(adaptive_subject, estimate, owner.now());
+    const first = try owner.adaptive(adaptive_subject, pair, estimate, owner.now());
     try std.testing.expectEqual(null, first);
-    const chosen = (try reselect(owner, adaptive_subject, estimate)).?;
-    try std.testing.expectEqual(null, try reselect(owner, adaptive_subject, estimate));
+    const chosen = (try reselect(owner, adaptive_subject, pair, estimate)).?;
+    try std.testing.expectEqual(null, try reselect(owner, adaptive_subject, pair, estimate));
     try std.testing.expectEqual(
         certification.Id.of(chosen),
         (try owner.ledger(adaptive_subject.task)).outstanding,
@@ -807,12 +810,74 @@ test "native_certification. a selection its driver released returns its right" {
         certification.Id.of(chosen),
         (try owner.ledger(adaptive_subject.task)).outstanding,
     );
-    const replacement = (try reselect(owner, adaptive_subject, estimate)) orelse
+    const replacement = (try reselect(owner, adaptive_subject, pair, estimate)) orelse
         return error.SelectionStranded;
     try std.testing.expect(!std.meta.eql(chosen, replacement));
     const balance = try owner.ledger(adaptive_subject.task);
     try std.testing.expectEqual(estimate, balance.reserved);
     try std.testing.expectEqual(2, balance.selections);
+}
+
+fn surrenderBySettlement(
+    namespace: *native.Namespace,
+    owner: *certification.Owner,
+    source: certification.Source,
+    subject: certification.Subject,
+    pair: certification.Pair,
+) !void {
+    try namespace.store.begin();
+    defer namespace.store.rollback();
+    try owner.settle(subject, 1, .{ .pair = pair, .attempt = null }, source, null);
+    try namespace.commit("certification.test-surrender");
+}
+
+test "native_certification. an idle expensive stream's window cannot hold back another stream" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("streams"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    const subject: certification.Subject = .{ .task = @splat(9) };
+    const expensive = any_pair;
+    var cheap = any_pair;
+    cheap.artifact = @splat(1);
+    const cheap_estimate: u64 = 50 * std.time.ns_per_ms;
+    const expensive_estimate: u64 = 1000 * std.time.ns_per_s;
+    owner.frozen = std.time.ns_per_s;
+    const first = try owner.adaptive(subject, cheap, cheap_estimate, owner.now());
+    try std.testing.expectEqual(null, first);
+    owner.frozen = owner.now() + std.time.ns_per_s;
+    _ = (try owner.adaptive(subject, cheap, cheap_estimate, owner.now())).?;
+    const source = service.roots.source();
+    try surrenderBySettlement(&namespace, owner, source, subject, cheap);
+    owner.frozen = owner.now() + std.time.ns_per_s;
+    try std.testing.expectEqual(
+        null,
+        try owner.adaptive(subject, expensive, expensive_estimate, owner.now()),
+    );
+    var waited: usize = 0;
+    while (waited < 16) : (waited += 1) {
+        owner.frozen = owner.now() + std.time.ns_per_s;
+        if (try owner.adaptive(subject, cheap, cheap_estimate, owner.now()) != null) break;
+    } else return error.StreamHeldBack;
+    try surrenderBySettlement(&namespace, owner, source, subject, cheap);
+    const balance = try owner.ledger(subject.task);
+    try std.testing.expectEqual(2, balance.selections);
+    try std.testing.expect(balance.outstanding.empty());
+    const id = certification.Stream.id(subject.task, cheap);
+    const row = (try owner.namespace.store.certification(
+        a,
+        @backingInt(certification.Kind.adaptive_stream),
+        &id,
+    )).?;
+    defer a.free(row);
+    const stored = std.mem.bytesToValue(certification.Stream, row);
+    try std.testing.expectEqual(2, stored.selections);
+    try std.testing.expectEqual(0, stored.target);
 }
 
 test "native_certification. two local services serialize the outstanding adaptive right" {
@@ -834,13 +899,13 @@ test "native_certification. two local services serialize the outstanding adaptiv
     try std.testing.expect(estimate < slice_charge);
     for (owners) |owner| {
         owner.frozen = std.time.ns_per_s;
-        const initial = try owner.adaptive(adaptive_subject, estimate, owner.now());
+        const initial = try owner.adaptive(adaptive_subject, pair, estimate, owner.now());
         try std.testing.expectEqual(null, initial);
         owner.frozen = owner.now() + 10 * estimate;
     }
-    const chosen = (try owners[0].adaptive(adaptive_subject, estimate, owners[0].now())).?;
+    const chosen = (try owners[0].adaptive(adaptive_subject, pair, estimate, owners[0].now())).?;
     owners[1].frozen = owners[1].now() + 10 * estimate;
-    const competing = try owners[1].adaptive(adaptive_subject, estimate, owners[1].now());
+    const competing = try owners[1].adaptive(adaptive_subject, pair, estimate, owners[1].now());
     try std.testing.expect((try owners[1].ledger(adaptive_subject.task)).available() >= estimate);
     try std.testing.expectEqual(null, competing);
     for (owners) |owner| {
@@ -910,15 +975,15 @@ fn checkSharedWall(
     const end = start + estimate * 10;
     for (owners) |owner| {
         owner.frozen = start;
-        try std.testing.expectEqual(null, try owner.adaptive(subject, estimate, start));
+        try std.testing.expectEqual(null, try owner.adaptive(subject, any_pair, estimate, start));
     }
     owners[0].frozen = end;
-    const chosen = (try owners[0].adaptive(subject, estimate, end)).?;
+    const chosen = (try owners[0].adaptive(subject, any_pair, estimate, end)).?;
     try settleSelected(namespace, owners[0], source, subject, chosen, pair);
     const observed = try owners[1].ledger(subject.task);
     try std.testing.expectEqual(estimate, observed.earned);
     owners[1].frozen = end;
-    try std.testing.expectEqual(null, try owners[1].adaptive(subject, estimate, end));
+    try std.testing.expectEqual(null, try owners[1].adaptive(subject, any_pair, estimate, end));
     try std.testing.expectEqual(observed.earned, (try owners[1].ledger(subject.task)).earned);
 }
 
@@ -940,9 +1005,9 @@ pub fn enqueueTaskSteps(
     const pair = try rewrittenPair(a, owner);
     const estimate = (try owner.pairState(pair)).estimate;
     owner.frozen = std.time.ns_per_s;
-    try std.testing.expectEqual(null, try owner.adaptive(subject, estimate, owner.now()));
+    try std.testing.expectEqual(null, try owner.adaptive(subject, pair, estimate, owner.now()));
     owner.frozen = owner.now() + 10 * slice_charge;
-    const key = (try owner.adaptive(subject, estimate, owner.now())).?;
+    const key = (try owner.adaptive(subject, pair, estimate, owner.now())).?;
     const source = service.roots.source();
     const record = try armedRecord(a, owner, source, key);
     try namespace.store.begin();
@@ -1982,7 +2047,7 @@ test "native_certification. retrying a selected refusal settlement preserves one
     const key = for (0..certification.window_max) |_| {
         instant += 10 * @max(1, estimate);
         owner.frozen = instant;
-        if (try owner.adaptive(subject, estimate, instant)) |chosen| break chosen;
+        if (try owner.adaptive(subject, any_pair, estimate, instant)) |chosen| break chosen;
     } else return error.UnselectedOpportunity;
     const certifier = owner.certifier();
     const source = service.roots.source();
@@ -2699,11 +2764,11 @@ test "native_certification. a superseding publication surrenders only its own su
     var service = try fixture.open(&namespace, false);
     defer expectCleanup(service.close(a));
     const owner = service.certifier.?;
-    try std.testing.expectEqual(null, try owner.adaptive(subject, 10, 1));
-    const choice = (try owner.adaptive(subject, 10, 101)).?;
+    try std.testing.expectEqual(null, try owner.adaptive(subject, any_pair, 10, 1));
+    const choice = (try owner.adaptive(subject, any_pair, 10, 101)).?;
     const source = service.roots.source();
     const other: certification.Subject = .{ .task = subject.task };
-    try std.testing.expectEqual(null, try owner.adaptive(other, 1, 200));
+    try std.testing.expectEqual(null, try owner.adaptive(other, any_pair, 1, 200));
     try namespace.store.begin();
     defer namespace.store.rollback();
     try owner.settle(other, 1, null, source, null);

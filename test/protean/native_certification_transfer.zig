@@ -1,6 +1,7 @@
 const std = @import("std");
 const native = @import("protean_native");
 const base = @import("native_certification.zig");
+const any_pair = base.any_pair;
 const expectCleanup = @import("workspace_test_support.zig").expectCleanup;
 const certification = native.certification;
 const Certification = native.kosmos.Diagnostics.Certification;
@@ -436,7 +437,7 @@ fn cannotSelect(site: *Site, task: [16]u8) !void {
     const owner = site.owner();
     for (0..3) |_| {
         owner.frozen = owner.now() + 100 * std.time.ns_per_s;
-        const selection = try owner.adaptive(.{ .task = task }, 1, owner.now());
+        const selection = try owner.adaptive(.{ .task = task }, any_pair, 1, owner.now());
         try std.testing.expectEqual(null, selection);
     }
 }
@@ -589,9 +590,9 @@ test "native_certification. placement carries a selection made before settlement
         const owner = source.owner();
         const subject: certification.Subject = .{ .task = task };
         owner.frozen = std.time.ns_per_s;
-        try std.testing.expectEqual(null, try owner.adaptive(subject, 10, owner.now()));
+        try std.testing.expectEqual(null, try owner.adaptive(subject, any_pair, 10, owner.now()));
         owner.frozen = owner.now() + std.time.ns_per_s;
-        choice = (try owner.adaptive(subject, 10, owner.now())).?;
+        choice = (try owner.adaptive(subject, any_pair, 10, owner.now())).?;
         try placed.configure(&source, target, task);
         const offered = try offer(&fixture, &source, task, "pending.bundle");
         try cannotSelect(&source, task);
