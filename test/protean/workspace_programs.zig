@@ -14404,6 +14404,7 @@ pub const ReconstructionCase = enum {
     residual_mutation,
     residual_cancel,
     residual_custody,
+    residual_request_hold,
     residual_outer,
     late_placement,
     model_mobility,
@@ -14415,6 +14416,10 @@ pub const ReconstructionCase = enum {
     operator_failure_plain,
     operator_cancel,
 };
+
+test "WORK-C07 certification gates a controller residual cleanup request" {
+    try reconstructionContinuity(null, .residual_request_hold);
+}
 
 test "WORK-C03 reconstruction indexes records and returns through current facts" {
     try reconstructionContinuity(null, .round_trip);
@@ -17093,6 +17098,29 @@ fn reconstructionInvalidOffer(fixture: anytype, frame: std.mem.Allocator, curren
     return false;
 }
 
+const inherited_pair: native.certification.Pair = .{
+    .artifact = @splat(41),
+    .compiler = @splat(42),
+    .code = @splat(43),
+};
+
+fn reconstructionImportedExposure(fixture: anytype, revision: u64) !void {
+    const owner = fixture.service.certifier.?;
+    const subject: native.certification.Subject = .{ .task = fixture.task };
+    try fixture.namespace.store.begin();
+    defer fixture.namespace.store.rollback();
+    try owner.putExposure(subject, inherited_pair, .{
+        .task = fixture.task,
+        .pair = .of(inherited_pair),
+        .first = revision,
+        .last = revision,
+        .uses = 1,
+        .unchecked = 1,
+        .inherited = 1,
+    });
+    try fixture.namespace.commit("certification.test-predecessor-exposure");
+}
+
 fn reconstructionPreparation(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
     if (current.value.controller_succession) |operation_id| {
         const operation_value = try reconstructionRecord(
@@ -17102,6 +17130,8 @@ fn reconstructionPreparation(fixture: anytype, frame: std.mem.Allocator, current
             "controller_succession",
             operation_id,
         );
+        if (fixture.scenario == .residual_request_hold and operation_value.phase == .ready)
+            try reconstructionImportedExposure(fixture, current.value.execution_revision);
         if (try reconstructionParkPreparingChild(fixture, frame, operation_value)) return true;
         if (!fixture.progress.interleaved and operation_value.phase == .preparing) {
             if (fixture.scenario == .instructions) {
@@ -17253,6 +17283,8 @@ fn reconstructionEpochAdvance(fixture: anytype, frame: std.mem.Allocator, curren
             try reconstructionReplayOperator(fixture, frame);
             if (try reconstructionResidualWorkspace(fixture, frame)) return true;
             if (try reconstructionResidualCustody(fixture, frame)) return true;
+            if (fixture.scenario == .residual_request_hold)
+                return reconstructionResidualHold(fixture, frame);
             if (try reconstructionResidualCancellation(fixture, frame)) return true;
             try reconstructionRetiredController(fixture, frame);
             try reconstructionRejectStaleController(fixture, frame);
@@ -18257,6 +18289,62 @@ fn reconstructionResidualWorkspace(fixture: anytype, frame: std.mem.Allocator) !
         return true;
     }
     return false;
+}
+
+fn reconstructionResidualHold(fixture: anytype, a: std.mem.Allocator) !bool {
+    const succession = try reconstructionRecord(
+        native.testing.state.ControllerSuccession,
+        fixture,
+        a,
+        "controller_succession",
+        fixture.progress.first_succession.?,
+    );
+    const id = succession.residual.?;
+    const owner = fixture.service.certifier.?;
+    owner.hold = true;
+    const subject: native.certification.Subject = .{ .task = fixture.task, .work = id };
+    const carried = try owner.exposure(subject, inherited_pair) orelse
+        return error.MissingPredecessorExposure;
+    try std.testing.expectEqual(@as(u64, 1), carried.inherited);
+    try fixture.namespace.store.begin();
+    try owner.importFence(inherited_pair, .{});
+    try fixture.namespace.commit("certification.test-residual-fence");
+    try std.testing.expect(try owner.suspected(subject));
+    const before = try reconstructionRecord(
+        native.testing.state.ControllerResidual,
+        fixture,
+        a,
+        "controller_residual",
+        id,
+    );
+    for (0..128) |_| {
+        for (fixture.service.runnable.items, 0..) |queued, index| {
+            if (std.meta.eql(queued.residual, @as(?[32]u8, id))) {
+                fixture.service.runnable_cursor = index;
+                break;
+            }
+        } else return error.ResidualVanished;
+        const step = try fixture.service.pump(a);
+        if (step == .work and std.meta.eql(step.work.subject_residual, @as(?[32]u8, id)))
+            return error.UncertifiedResidualDispatch;
+        const held = try reconstructionRecord(
+            native.testing.state.ControllerResidual,
+            fixture,
+            a,
+            "controller_residual",
+            id,
+        );
+        if (held.blocker != .certification_suspect) continue;
+        try std.testing.expectEqual(.parked, held.schedule);
+        try std.testing.expectEqual(before.execution_revision, held.execution_revision);
+        try std.testing.expectEqual(before.checkpoint, held.checkpoint);
+        try std.testing.expectEqual(before.current_occurrence, held.current_occurrence);
+        for (fixture.service.runnable.items) |queued|
+            try std.testing.expect(!std.meta.eql(queued.residual, @as(?[32]u8, id)));
+        try fixture.service.validateWorkspace(a, fixture.task);
+        return true;
+    }
+    return error.ResidualRequestWasNotHeld;
 }
 
 fn reconstructionResidualCustody(fixture: anytype, frame: std.mem.Allocator) !bool {

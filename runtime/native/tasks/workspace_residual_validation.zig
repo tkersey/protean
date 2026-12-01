@@ -639,6 +639,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (ctx.item.occurrence) |pending| if (pending.state != .ready)
                             return error.InvalidArchive;
                         try validateResidualObservation(ctx.self, ctx.a, ctx.value);
+                    } else if (state.Blocker.certification(ctx.value.blocker)) {
+                        ctx.expected.schedule = .parked;
+                        ctx.expected.blocker = ctx.value.blocker;
+                        if (!std.meta.eql(ctx.expected, ctx.value) or
+                            !std.meta.eql(before.occurrence, ctx.item.occurrence))
+                            return error.InvalidArchive;
                     } else {
                         try ctx.deliveryProgress(before);
                     }

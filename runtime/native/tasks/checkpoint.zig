@@ -204,6 +204,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try acceptImportedCustody(self, a, value, original_runtime, placement);
             try retireImportedCustody(self, a, value.id, reader.manifest.value.records.items);
             try publishImportedCustody(self, a, &value, placement, accepted_custody);
+            try @import("request_stage.zig").importParked(
+                a,
+                store(self),
+                value.id,
+                reader.manifest.value.records.items,
+            );
             try @import("../certification_archive.zig").admit(
                 self.certifier orelse return error.InvalidState,
                 value.id,

@@ -95,17 +95,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn gateRoot(
             self: *Self,
+            a: std.mem.Allocator,
             initial: state.Task,
             root: *evaluator.Root,
             publication: evaluator.Turned,
             outcome: data.invocation.Outcome,
         ) !certification.Gate {
-            const owner = self.certifier orelse return .{ .release = null };
-            return owner.gate(
+            return @import("certified_publication.zig").beginGate(
+                Types,
+                self,
+                a,
                 .{ .task = initial.id },
+                null,
                 publication.certified,
                 root.source(),
                 outcome == .requested,
+                false,
             );
         }
         fn finishRoot(
@@ -129,7 +134,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer outcome.deinit();
             if (outcome.value == .needs_capacity) return error.Capacity;
             const ending = endingOf(outcome.value);
-            const gated = try gateRoot(self, initial, root, publication, outcome.value);
+            const gated = try gateRoot(self, a, initial, root, publication, outcome.value);
+            defer store(self).rollback();
             const held = switch (gated) {
                 .release => |held| held,
                 .fenced => return retryRoot(self, a, root, ending),
@@ -365,8 +371,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.schedule = .active;
             value.blocker = null;
             if (control == .cancel) value.cancellation_applied = true;
-            try store(self).begin();
-            defer store(self).rollback();
             value.checkpoint = try store(self).putObject(checkpoint);
             value.outcome = try store(self).putObject(encoded);
             try subjectPublicationEvent(
@@ -460,6 +464,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             ending: task_types.Release,
             reason: []const u8,
         ) !Step {
+            store(self).rollback();
             std.debug.assert(self.active.?.driver.root == root);
             std.debug.assert(self.active.?.root_control == null);
             try release(self, a, ending);

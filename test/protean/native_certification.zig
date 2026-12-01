@@ -849,6 +849,7 @@ const Owned = struct {
     parent: std.mem.Allocator,
     builder: horos.source.Builder,
     built: native.program_construction.Built,
+    manifest: []const u8,
     application: native.discovery.Application,
     handlers: native.Registry,
     temporary: std.testing.TmpDir,
@@ -876,6 +877,14 @@ const Owned = struct {
             .image = .of(self.built.image),
             .image_identity = admitted.identity(),
         };
+        const a = self.application.arena.allocator();
+        self.manifest = try workspace_support.fixtureManifest(
+            a,
+            self.built.image,
+            admitted.identity(),
+            "certification-workspace",
+        );
+        self.application.manifest = (try native.json.parse(a, self.manifest, .{})).value;
         self.handlers = try native.Registry.init(parent, &.{});
         self.temporary = std.testing.tmpDir(.{});
         var buffer: [4096]u8 = undefined;
@@ -897,7 +906,7 @@ const Owned = struct {
         return .{
             .image = self.built.image,
             .application = "certification-workspace",
-            .manifest = "{}",
+            .manifest = self.manifest,
         };
     }
 
@@ -1478,4 +1487,387 @@ test "native_certification. retrying a selected refusal settlement preserves one
     try std.testing.expectEqual(estimate, ledger.reserved);
     try std.testing.expectEqual(jobs[0].key, ledger.outstanding);
     try std.testing.expectEqual(1, owner.queued);
+}
+
+fn workspaceQuestion(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    yielding: bool,
+) ![32]u8 {
+    var builder = horos.source.Builder.init(a);
+    defer builder.deinit();
+    var module = try workspace_sources.binaryQuestion(&builder);
+    if (yielding) {
+        const unit = module.failure;
+        const boolean = try builder.scalar(bool);
+        const effect = builder.functions.items[@intCast(module.entry)].effects[0];
+        const entry = try builder.declare(&.{unit}, boolean, &.{effect}, &.{});
+        const ask = try builder.term(.{ .call = .{
+            .function = module.entry,
+            .arguments = &.{try builder.constant(void, {})},
+        } });
+        try builder.define(entry, try builder.term(.{ .yield_then = ask }));
+        module = builder.module(entry, unit);
+    }
+    const encoded = try native.source_records.encode(a, module);
+    const result = try service.workspaceCommand(a, "build-question", task, .{
+        .program = .{ .build = .{
+            .source = .{ .json_text = .{ .bytes = encoded } },
+            .source_kind = .source_records,
+            .exposures = .{ .items = &.{.{ .effect = 0, .class = .input }} },
+        } },
+    });
+    return workspace_support.nativeIdentity(result.program orelse return error.NoQuestionProgram);
+}
+
+const HoldCase = enum { agreement, mismatch, suspect, base, incomplete, foreign };
+
+var hold_comparisons: u64 = 0;
+
+fn countComparison(verdict: certification.Verdict) certification.Verdict {
+    hold_comparisons += 1;
+    return verdict;
+}
+
+fn foreignComparison(verdict: certification.Verdict) certification.Verdict {
+    var result = verdict;
+    if (result == .agreement) result.agreement.key.sequence +%= 1;
+    return result;
+}
+
+fn incompleteComparison(verdict: certification.Verdict) certification.Verdict {
+    return switch (verdict) {
+        .agreement => |v| .{ .incomplete = .{ .key = v.key, .reason = .capture } },
+        else => verdict,
+    };
+}
+
+const HeldArchive = struct {
+    path: []const u8,
+    task: [16]u8,
+    work: [32]u8,
+    first: native.workspace.Work,
+};
+
+fn checkWorkspaceHold(comptime check: HoldCase) !void {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const exported = try exportHeldArchive(&owned, a, check);
+    try verifyHeldArchive(&owned, a, exported);
+}
+
+fn exportHeldArchive(owned: *Owned, a: std.mem.Allocator, comptime check: HoldCase) !HeldArchive {
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    const owner = service.certifier.?;
+    owner.hold = true;
+    const task = (try service.submit(a, "parent", .{ 25, 5 })).receipt.task;
+    const program = try workspaceQuestion(&service, a, task, check == .suspect);
+    if (check == .mismatch) owner.probe.verdict = mismatched;
+    if (check == .incomplete) owner.probe.verdict = incompleteComparison;
+    if (check == .foreign) owner.probe.verdict = foreignComparison;
+    hold_comparisons = 0;
+    if (check == .base or check == .suspect) owner.probe.verdict = countComparison;
+    if (check == .base) {
+        const pair = try rewrittenPair(a, owner);
+        try namespace.store.begin();
+        try owner.importFence(pair, .{});
+        try namespace.commit("certification.test-base");
+    }
+    const before = try owner.statistics(a);
+    const policy: native.workspace.RunPolicy = .{
+        .stop = .terminal,
+        .continuation = .owner_scheduled,
+    };
+    const started = try service.workspaceStart(a, "start", task, program, &.{}, policy);
+    const id = started.receipt.workspace.?;
+    if (check == .suspect) {
+        try fenceAfterYield(&service, a, task, id);
+    }
+    const first = (try service.workspaceWork(a, task, id)).value;
+    const after = try owner.statistics(a);
+    try std.testing.expectEqual(before.holds + @intFromBool(check == .agreement), after.holds);
+    if (check == .agreement or check == .base) {
+        try std.testing.expect(first.current_occurrence != null);
+    } else {
+        try std.testing.expectEqual(null, first.current_occurrence);
+        try std.testing.expectEqual(.parked, first.schedule);
+        try std.testing.expect(first.blocker != null);
+        if (check == .suspect or check == .incomplete)
+            try std.testing.expectEqual(before.replay_nanoseconds, after.replay_nanoseconds);
+        for (service.runnable.items) |subject| {
+            if (std.meta.eql(subject.work, @as(?[32]u8, id))) return error.HeldWorkRunnable;
+        }
+    }
+    const repeated = try service.workspaceStart(a, "start", task, program, &.{}, policy);
+    try std.testing.expect(repeated.replayed);
+    const again = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(first.current_occurrence, again.current_occurrence);
+    try std.testing.expectEqual(after.holds, (try owner.statistics(a)).holds);
+    if (check == .suspect or check == .base)
+        try std.testing.expectEqual(@as(u64, 0), hold_comparisons);
+    const path = try std.fmt.allocPrint(a, "{s}.bundle", .{owned.path});
+    _ = try service.exportCheckpoint(a, task, path);
+    if (check == .suspect) try disposeSuspect(&service, a, task, id, first);
+    return .{ .path = path, .task = task, .work = id, .first = first };
+}
+
+fn disposeSuspect(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    first: native.workspace.Work,
+) !void {
+    _ = try service.workspaceControl(
+        a,
+        "dispose-suspect",
+        task,
+        id,
+        first.execution_revision,
+        first.control_revision,
+        .{ .cancel = .{ .bytes = "Operator disposition" } },
+    );
+    const disposed = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.cancelled, disposed.outcome_kind);
+    try std.testing.expectEqual(null, disposed.current_occurrence);
+}
+
+fn fenceAfterYield(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !void {
+    const owner = service.certifier.?;
+    const namespace = service.namespace;
+    const yielded = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.yielded, yielded.outcome_kind);
+    const pair = try rewrittenPair(a, owner);
+    try namespace.store.begin();
+    try owner.importFence(pair, .{});
+    try namespace.commit("certification.test-suspect");
+    try std.testing.expect(try owner.suspected(.{ .task = task, .work = id }));
+    _ = try service.workspaceControl(
+        a,
+        "advance-held",
+        task,
+        id,
+        yielded.execution_revision,
+        yielded.control_revision,
+        .advance,
+    );
+}
+
+fn verifyHeldArchive(owned: *Owned, a: std.mem.Allocator, exported: HeldArchive) !void {
+    const first = exported.first;
+    const path = try std.fmt.allocPrint(a, "{s}.destination", .{owned.path});
+    var destination = try native.Namespace.open(owned.parent, std.testing.io, path);
+    defer expectCleanup(destination.close());
+    var imported = try owned.service(&destination);
+    defer expectCleanup(imported.close(a));
+    _ = try imported.importCheckpoint(a, "import-held", exported.path);
+    const after = (try imported.workspaceWork(a, exported.task, exported.work)).value;
+    try std.testing.expectEqual(first.blocker, after.blocker);
+    try std.testing.expectEqual(first.current_occurrence, after.current_occurrence);
+    try std.testing.expectEqual(first.checkpoint, after.checkpoint);
+}
+
+test "native_certification. workspace request agreement releases exactly one occurrence" {
+    try checkWorkspaceHold(.agreement);
+}
+
+test "native_certification. workspace request disagreement parks before occurrence creation" {
+    try checkWorkspaceHold(.mismatch);
+}
+
+test "native_certification. clean base workspace requests commit without comparison" {
+    try checkWorkspaceHold(.base);
+}
+
+test "native_certification. suspect workspace starts park without replaying the next request" {
+    try checkWorkspaceHold(.suspect);
+}
+
+test "native_certification. incomplete workspace comparisons retain the unadvanced cut" {
+    try checkWorkspaceHold(.incomplete);
+}
+
+test "native_certification. a foreign workspace request agreement cannot release this segment" {
+    try checkWorkspaceHold(.foreign);
+}
+
+const StagedQuestion = struct {
+    task: [16]u8,
+    program: [32]u8,
+    key: certification.Id,
+};
+
+fn stageQuestion(owned: *Owned, a: std.mem.Allocator) !StagedQuestion {
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    const owner = service.certifier.?;
+    owner.hold = true;
+    const task = (try service.submit(a, "staged-parent", .{ 25, 5 })).receipt.task;
+    const program = try workspaceQuestion(&service, a, task, false);
+    owner.probe.staged = failDrive;
+    try std.testing.expectError(
+        error.InjectedOwnerFailure,
+        service.workspaceStart(a, "staged-question", task, program, &.{}, .{}),
+    );
+    const kind = @backingInt(certification.Kind.request_stage);
+    const rows = try namespace.store.certifications(a, kind);
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    const stage = try protean.contracts.decodeOwned(certification.RequestStage, a, rows[0]);
+    const key = stage.value.key orelse return error.MissingStagedEvidence;
+    try std.testing.expect(stage.value.record.bytes.len != 0);
+    try std.testing.expect(stage.value.outcome.bytes.len != 0);
+    try std.testing.expect(stage.value.checkpoint.bytes.len != 0);
+    return .{ .task = task, .program = program, .key = key };
+}
+
+var compared_key: ?certification.Id = null;
+
+fn keepComparedKey(verdict: certification.Verdict) certification.Verdict {
+    if (verdict == .agreement) compared_key = .of(verdict.agreement.key);
+    return verdict;
+}
+
+test "native_certification. a private staged workspace request resumes its exact comparison" {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const saved = try stageQuestion(&owned, a);
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    compared_key = null;
+    const owner = service.certifier.?;
+    owner.probe.verdict = keepComparedKey;
+    const resumed = try service.workspaceStart(
+        a,
+        "staged-question",
+        saved.task,
+        saved.program,
+        &.{},
+        .{},
+    );
+    const work = (try service.workspaceWork(a, saved.task, resumed.receipt.workspace.?)).value;
+    try std.testing.expect(work.current_occurrence != null);
+    try std.testing.expectEqual(@as(?certification.Id, saved.key), compared_key);
+    const kind = @backingInt(certification.Kind.request_stage);
+    const rows = try namespace.store.certifications(a, kind);
+    try std.testing.expectEqual(@as(usize, 0), rows.len);
+    try std.testing.expectEqual(@as(u64, 1), (try owner.statistics(a)).holds);
+}
+
+fn matchesStagedTrace(
+    saved: certification.RequestStage,
+    publication: evaluator.Driver.Publication,
+    outer: []u8,
+) bool {
+    return saved.matches(
+        .{ .revision = saved.revision, .control = saved.control },
+        saved.image,
+        publication,
+        .{ .allocator = std.testing.allocator, .bytes = outer },
+    );
+}
+
+test "native_certification. a private staged workspace trace compares capsule bytes" {
+    const original = "outer".*;
+    var recovered = original;
+    var outcome = "request".*;
+    var capsule_hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&original, &capsule_hash, .{});
+    const trace: native.kosmos.Instrumentation.Output = .{
+        .source = @splat(1),
+        .realization = @splat(2),
+        .guest = @splat(3),
+        .guest_revision = 10,
+        .trace = .{ .control = null, .storage = .{ .node_slots = 7, .blob_slots = 5 } },
+    };
+    const saved: certification.RequestStage = .{
+        .task = @splat(4),
+        .work = @splat(5),
+        .revision = 6,
+        .control = @splat(7),
+        .image = @splat(8),
+        .checkpoint = .{ .bytes = "checkpoint" },
+        .outcome = .{ .bytes = &outcome },
+        .trace = trace,
+        .outer = capsule_hash,
+        .guest_work = 9,
+        .segment = null,
+        .pair = .{ .artifact = @splat(10), .compiler = @splat(11), .code = @splat(12) },
+        .key = .{ .issuer = 13, .sequence = 14 },
+        .record = .{ .bytes = "record" },
+    };
+    var candidate: evaluator.Driver.Publication = .{
+        .checkpoint = "checkpoint",
+        .outcome = &outcome,
+        .trace = trace,
+        .guest_work = 9,
+    };
+    try std.testing.expect(matchesStagedTrace(saved, candidate, &recovered));
+    recovered[1] ^= 1;
+    try std.testing.expect(!matchesStagedTrace(saved, candidate, &recovered));
+    recovered[1] ^= 1;
+    candidate.trace.?.trace.storage.?.node_slots += 1;
+    try std.testing.expect(!matchesStagedTrace(saved, candidate, &recovered));
+}
+
+test "native_certification. a private staged workspace request parked incomplete can agree once" {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const held = try exportHeldArchive(&owned, a, .incomplete);
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    const owner = service.certifier.?;
+    const kind = @backingInt(certification.Kind.request_stage);
+    const rows = try namespace.store.certifications(a, kind);
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    const stage = try protean.contracts.decodeOwned(certification.RequestStage, a, rows[0]);
+    const key = stage.value.key orelse return error.MissingStagedEvidence;
+    compared_key = null;
+    owner.probe.verdict = keepComparedKey;
+    for (0..2) |attempt| {
+        const admission = try service.workspaceControl(
+            a,
+            "retry-incomplete",
+            held.task,
+            held.work,
+            held.first.execution_revision,
+            held.first.control_revision,
+            .advance,
+        );
+        try std.testing.expectEqual(attempt == 1, admission.replayed);
+        const work = (try service.workspaceWork(a, held.task, held.work)).value;
+        try std.testing.expect(work.current_occurrence != null);
+        try std.testing.expectEqual(held.first.execution_revision + 1, work.execution_revision);
+        try std.testing.expectEqual(@as(?certification.Id, key), compared_key);
+        try std.testing.expectEqual(@as(u64, 1), (try owner.statistics(a)).holds);
+        const pending = try namespace.store.certifications(a, kind);
+        try std.testing.expectEqual(@as(usize, 0), pending.len);
+    }
 }

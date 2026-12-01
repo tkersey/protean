@@ -8,6 +8,7 @@ const evaluator = @import("protean_evaluator");
 const kosmos = @import("kosmos");
 const json = @import("../json.zig");
 const values = @import("../values.zig");
+const cuts = @import("certified_publication.zig");
 const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
@@ -935,10 +936,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             driver: *evaluator.Driver,
             control: data.invocation.Control,
             consumed: ?occurrence.Occurrence,
-            publication: anytype,
+            released: cuts.Released,
             outcome: data.invocation.Outcome,
         ) !Step {
+            const publication = released.publication;
             var residual = initial;
+            residual.blocker = null;
             const task_id = parent.id;
             const id = residual.id;
             residual.cancellation_applied = residual.cancellation_applied or control == .cancel;
@@ -948,8 +951,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             residual.schedule = .queued;
             var value = parent;
             value.revision = try std.math.add(u64, value.revision, 1);
-            try store(self).begin();
-            defer store(self).rollback();
             residual.checkpoint = try store(self).putObject(publication.checkpoint);
             residual.outcome = try store(self).putObject(publication.outcome);
             if (consumed) |item| try store(self).putRecord(
@@ -965,7 +966,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 residual.execution_revision,
                 publication.certified,
                 driver.source(),
-                null,
+                released.comparison,
             );
 
             const terminal = residual.outcome_kind == .completed or
@@ -988,6 +989,39 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try release(self, a, .close);
             }
             return .progressed;
+        }
+        fn rejectResidual(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: state.ControllerResidual,
+            decision: cuts.Decision,
+        ) !Step {
+            try retire(self, a);
+            var residual = initial;
+            residual.outer_operation = null;
+            if (decision == .restart) {
+                _ = try residualResident(self, a, parent, residual);
+                return .progressed;
+            }
+            residual.blocker = decision.hold;
+            residual.schedule = .parked;
+            var value = parent;
+            value.revision = try std.math.add(u64, value.revision, 1);
+            try store(self).begin();
+            defer store(self).rollback();
+            try requireCustody(self, a, parent.id, null);
+            try store(self).putRecord(
+                state.ControllerResidual,
+                "controller_residual",
+                residual.id,
+                parent.id,
+                residual,
+            );
+            try residualProgressEvent(self, a, &value, residual);
+            try persist(self, a, value, parent.revision, "controller.residual-held", .preserve);
+            subjectRemove(self, .{ .task = parent.id, .residual = residual.id });
+            return .waiting;
         }
         fn advanceResidualController(
             self: *Self,
@@ -1014,6 +1048,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try data.invocation.decode(data.invocation.Outcome, a, publication.outcome);
             defer outcome.deinit();
             if (outcome.value == .needs_capacity) return error.Capacity;
+            var decision = try cuts.begin(Types, self, a, .{
+                .task = parent.id,
+                .work = residual.id,
+            }, null, publication, false, .{
+                .revision = residual.execution_revision,
+                .control = evaluator.recordDigest(data.invocation.Control, control),
+                .blocker = residual.blocker,
+                .cancel = control == .cancel,
+            });
+            defer decision.deinit();
+            defer store(self).rollback();
+            if (decision != .release)
+                return rejectResidual(self, a, parent, residual, decision);
             return publishResidualAdvance(
                 self,
                 a,
@@ -1022,7 +1069,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 driver,
                 control,
                 consumed,
-                publication,
+                decision.release,
                 outcome.value,
             );
         }

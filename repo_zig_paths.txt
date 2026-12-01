@@ -78,6 +78,7 @@ runtime/native/tasks/archive_captures.zig
 runtime/native/tasks/archive_occurrences.zig
 runtime/native/tasks/attempt_views.zig
 runtime/native/tasks/cancellation.zig
+runtime/native/tasks/certified_publication.zig
 runtime/native/tasks/checkpoint.zig
 runtime/native/tasks/compiler_preparation.zig
 runtime/native/tasks/controller_activation.zig
@@ -94,6 +95,7 @@ runtime/native/tasks/placement_transport.zig
 runtime/native/tasks/reconciliation.zig
 runtime/native/tasks/records.zig
 runtime/native/tasks/remote_work.zig
+runtime/native/tasks/request_stage.zig
 runtime/native/tasks/root_execution.zig
 runtime/native/tasks/scheduling.zig
 runtime/native/tasks/succession_validation.zig

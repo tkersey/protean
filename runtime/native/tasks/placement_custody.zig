@@ -189,6 +189,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.StaleRevision;
             if (self.work) |running| if (std.meta.eql(running.task, subject.task) and
                 std.meta.eql(running.subject_work, subject.work)) return error.UnsettledOccurrence;
+            try @import("request_stage.zig").requireParked(a, store(self), subject.task);
             try requireSettledPlacementDelegations(self, a, parent.value, subject);
             try requireSettledPlacementOccurrences(self, a, subject);
             const intent = try placementFreezeIntent(

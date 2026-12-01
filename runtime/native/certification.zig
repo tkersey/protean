@@ -14,6 +14,7 @@ pub const Subject = evaluator.Subject;
 pub const Attempt = evaluator.Attempt;
 pub const Certified = evaluator.Certified;
 pub const Source = evaluator.Source;
+pub const RequestStage = @import("tasks/request_stage.zig").Stage;
 
 pub const probation: u64 = 32;
 pub const sampling_permille: u64 = 100;
@@ -42,6 +43,7 @@ pub const Kind = enum(u8) {
     suspect = 7,
     policy = 8,
     refusal_overflow = 9,
+    request_stage = 16,
 };
 
 pub const Code = extern struct {
@@ -242,13 +244,35 @@ pub const Statistics = struct {
     lost: u64 = 0,
 };
 
-pub const Held = struct { cost: u64 };
+pub const Held = struct {
+    cost: u64,
+    subject: Subject,
+    key: Key,
+    pair: Pair,
+    record: state.Digest,
+
+    fn authorizes(self: Held, subject: Subject, candidate: Certified) bool {
+        const attempt = candidate.attempt orelse return false;
+        return std.meta.eql(self.subject, subject) and std.meta.eql(self.key, attempt.key) and
+            std.meta.eql(self.pair, candidate.pair) and std.meta.eql(self.pair, attempt.pair) and
+            std.meta.eql(self.record, @import("protean_content").digest(attempt.record));
+    }
+};
+
+pub fn matchesAttempt(verdict: Verdict, key: Key, pair: Pair) bool {
+    return switch (verdict) {
+        .agreement => |v| std.meta.eql(key, v.key) and std.meta.eql(@as(?Pair, pair), v.pair),
+        .mismatch => |v| std.meta.eql(key, v.key) and std.meta.eql(pair, v.pair),
+        .incomplete => |v| std.meta.eql(key, v.key),
+    };
+}
 pub const Gate = union(enum) { release: ?Held, suspect, mismatch, incomplete, fenced };
 pub const Point = enum { start, replay, verdict };
 
 const Probe = struct {
     crash: ?Point = null,
     cost: ?u64 = null,
+    staged: ?*const fn () anyerror!void = null,
     tamper: ?*const fn ([]u8) void = null,
     verdict: ?*const fn (Verdict) Verdict = null,
 };
@@ -665,7 +689,8 @@ pub const Owner = struct {
         const value = try self.pairState(pair);
         if (value.fenced != 0) return null;
         if (!try self.register(pair.artifact, source)) return null;
-        if (value.publications < probation or self.holds(subject.task)) return self.lease();
+        if (value.publications < probation or try self.currentHold(subject.task))
+            return self.lease();
         if (value.replay_nanoseconds == 0) return null;
         return self.adaptive(subject, value.estimate, self.now());
     }
@@ -834,7 +859,7 @@ pub const Owner = struct {
         source: Source,
         requested: bool,
     ) !Gate {
-        const holding = requested and self.holds(subject.task);
+        const holding = requested and try self.currentHold(subject.task);
         if (holding and try self.suspected(subject)) return .suspect;
         const certified = used orelse return .{ .release = null };
         if (try Certification.fenced(self.host, certified.pair)) return .fenced;
@@ -844,14 +869,56 @@ pub const Owner = struct {
         const prepared = self.program(certified.pair.artifact, source.image.digest).?;
         const compared = try self.compare(prepared, attempt.record);
         const verdict = compared.verdict orelse return .incomplete;
+        if (!std.meta.eql(attempt.pair, certified.pair) or
+            !matchesAttempt(verdict, attempt.key, certified.pair)) return .incomplete;
         return switch (verdict) {
-            .agreement => .{ .release = .{ .cost = compared.cost } },
+            .agreement => .{ .release = .{
+                .cost = compared.cost,
+                .subject = subject,
+                .key = attempt.key,
+                .pair = certified.pair,
+                .record = @import("protean_content").digest(attempt.record),
+            } },
             .incomplete => .incomplete,
             .mismatch => mismatch: {
                 try self.reject(verdict);
                 break :mismatch .mismatch;
             },
         };
+    }
+
+    pub fn checkRelease(
+        self: *Owner,
+        subject: Subject,
+        used: ?Certified,
+        requested: bool,
+        compared: ?Held,
+    ) !Gate {
+        const holding = requested and try self.currentHold(subject.task);
+        if (holding and try self.suspected(subject)) return .suspect;
+        const candidate = used orelse return .{ .release = null };
+        if (try self.rejected(used)) return .fenced;
+        if (requested and (try self.pairState(candidate.pair)).fenced != 0) {
+            try Certification.importFence(self.host, candidate.pair);
+            return .fenced;
+        }
+        if (compared) |held| {
+            if (!held.authorizes(subject, candidate)) return .incomplete;
+        } else if (holding) return .incomplete;
+        return .{ .release = compared };
+    }
+
+    pub fn currentHold(self: *Owner, task: state.TaskId) !bool {
+        if (self.hold) return true;
+        const stored = try self.namespace.store.certification(
+            self.allocator,
+            @backingInt(Kind.policy),
+            &task,
+        ) orelse return false;
+        defer self.allocator.free(stored);
+        if (!std.meta.eql((try decode(Policy, stored)).task, task)) return error.CorruptState;
+        try self.held.put(self.allocator, task, {});
+        return true;
     }
 
     fn compare(self: *Owner, prepared: kosmos.Prepared, captured: []const u8) !Compared {
@@ -1070,6 +1137,22 @@ pub const Owner = struct {
             if (fenced) value.suspect = 1;
         }
         try self.putExposure(subject, pair, value);
+    }
+
+    pub fn forkResidual(self: *Owner, task: state.TaskId, residual: state.Digest) !void {
+        const rows = try self.namespace.store.certifications(self.allocator, @backingInt(
+            Kind.exposure,
+        ));
+        defer free(self.allocator, rows);
+        for (rows) |row| {
+            var value = try decode(Exposure, row);
+            if (!std.meta.eql(value.task, task) or value.has_work != 0 or
+                (value.unchecked == 0 and value.suspect == 0)) continue;
+            value.has_work = 1;
+            value.work = residual;
+            value.inherited = value.unchecked;
+            try self.putExposure(.{ .task = task, .work = residual }, value.pair.toPair(), value);
+        }
     }
 
     pub fn putExposure(self: *Owner, subject: Subject, pair: Pair, value: Exposure) !void {

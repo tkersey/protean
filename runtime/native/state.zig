@@ -151,6 +151,16 @@ pub const Blocker = enum {
     unsupported_inference_capability,
     chatgpt_sign_in_required,
     chatgpt_plan_usage_disabled,
+    certification_suspect,
+    certification_mismatch,
+    certification_incomplete,
+
+    pub fn certification(blocker: ?Blocker) bool {
+        return switch (blocker orelse return false) {
+            .certification_suspect, .certification_mismatch, .certification_incomplete => true,
+            else => false,
+        };
+    }
 };
 
 /// Physical controller progress is independent of the last published guest cut.

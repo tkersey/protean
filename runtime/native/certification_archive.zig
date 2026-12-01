@@ -14,6 +14,7 @@ pub fn collect(
     store: *storage.Store,
     task: state.TaskId,
 ) !state.ArchiveCertification {
+    try @import("tasks/request_stage.zig").requireParked(a, store, task);
     var fenced: std.ArrayList(state.ArchiveFence) = .empty;
     for (try rows(a, store, .pair)) |row| {
         const value = try decode(PairState, row);

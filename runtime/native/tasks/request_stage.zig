@@ -1,0 +1,232 @@
+const std = @import("std");
+const contracts = @import("protean_contracts");
+const evaluator = @import("protean_evaluator");
+const kosmos = @import("kosmos");
+const cert = @import("../certification.zig");
+const state = @import("../state.zig");
+const storage = @import("../store.zig");
+
+pub const Basis = struct {
+    revision: u64,
+    control: state.Digest,
+    blocker: ?state.Blocker = null,
+    cancel: bool = false,
+    foundation: bool = false,
+};
+
+pub const Outer = struct {
+    allocator: std.mem.Allocator,
+    bytes: []u8,
+
+    pub fn capture(
+        a: std.mem.Allocator,
+        driver: *evaluator.Driver,
+        subject: cert.Subject,
+        value: evaluator.Driver.Publication,
+    ) !?Outer {
+        if (value.trace == null) return null;
+        const checkpoint = value.checkpoint;
+        const receipt = try driver.publishCapsule(a, .outer_execution, .{
+            .execution = subject.work.?,
+            .custody = storage.digest(&subject.task),
+            .publication = .{ .digest = storage.digest(checkpoint), .bytes = checkpoint.len },
+        });
+        return .{ .allocator = a, .bytes = receipt.capsule };
+    }
+
+    pub fn identity(self: ?Outer) ?state.Digest {
+        return if (self) |outer| storage.digest(outer.bytes) else null;
+    }
+
+    pub fn deinit(self: Outer) void {
+        self.allocator.free(self.bytes);
+    }
+};
+
+pub const Stage = struct {
+    task: state.TaskId,
+    work: state.Digest,
+    revision: u64,
+    control: state.Digest,
+    image: state.Digest,
+    checkpoint: contracts.Bytes(null),
+    outcome: contracts.Bytes(null),
+    trace: ?kosmos.Instrumentation.Output,
+    outer: ?state.Digest,
+    guest_work: u64,
+    segment: ?evaluator.Driver.Segment,
+    pair: cert.Code,
+    key: ?cert.Id,
+    record: contracts.Bytes(null),
+
+    fn capture(
+        subject: cert.Subject,
+        basis: Basis,
+        image: state.Digest,
+        value: evaluator.Driver.Publication,
+        outer: ?Outer,
+    ) Stage {
+        const used = value.certified.?;
+        return .{
+            .task = subject.task,
+            .work = subject.work.?,
+            .revision = basis.revision,
+            .control = basis.control,
+            .image = image,
+            .checkpoint = .{ .bytes = value.checkpoint },
+            .outcome = .{ .bytes = value.outcome },
+            .trace = value.trace,
+            .outer = Outer.identity(outer),
+            .guest_work = value.guest_work,
+            .segment = value.segment,
+            .pair = .of(used.pair),
+            .key = if (used.attempt) |attempt| .of(attempt.key) else null,
+            .record = .{ .bytes = if (used.attempt) |attempt| attempt.record else &.{} },
+        };
+    }
+
+    pub fn matches(
+        self: Stage,
+        basis: Basis,
+        image: state.Digest,
+        value: evaluator.Driver.Publication,
+        outer: ?Outer,
+    ) bool {
+        if (self.revision != basis.revision or !std.meta.eql(self.control, basis.control) or
+            !std.meta.eql(self.image, image) or self.guest_work != value.guest_work or
+            !std.meta.eql(self.segment, value.segment) or !std.meta.eql(self.trace, value.trace))
+            return false;
+        if (!std.meta.eql(self.outer, Outer.identity(outer))) return false;
+        return std.mem.eql(u8, self.checkpoint.bytes, value.checkpoint) and
+            std.mem.eql(u8, self.outcome.bytes, value.outcome);
+    }
+
+    fn put(self: Stage, a: std.mem.Allocator, store: *storage.Store) !void {
+        const raw = try contracts.encodeOwned(Stage, a, self);
+        defer a.free(raw);
+        const id = self.task ++ self.work;
+        try store.putCertification(@backingInt(cert.Kind.request_stage), &id, raw);
+    }
+
+    pub fn certified(self: Stage) cert.Certified {
+        const pair = self.pair.toPair();
+        return .{ .pair = pair, .attempt = if (self.key) |key| .{
+            .key = key.toKey(),
+            .pair = pair,
+            .record = @constCast(self.record.bytes),
+        } else null };
+    }
+};
+
+pub fn load(a: std.mem.Allocator, store: *storage.Store, subject: cert.Subject) !?contracts.Decoded(
+    Stage,
+) {
+    const id = subject.task ++ subject.work.?;
+    const raw = try store.certification(a, @backingInt(cert.Kind.request_stage), &id) orelse
+        return null;
+    defer a.free(raw);
+    if (raw.len == 0) return error.PrivateStageUnavailable;
+    var decoded = try contracts.decodeOwned(Stage, a, raw);
+    errdefer decoded.deinit();
+    if (!std.meta.eql(decoded.value.task, subject.task) or
+        !std.meta.eql(decoded.value.work, subject.work.?)) return error.CorruptState;
+    return decoded;
+}
+
+pub fn save(
+    owner: *cert.Owner,
+    subject: cert.Subject,
+    basis: Basis,
+    image: state.Digest,
+    value: evaluator.Driver.Publication,
+    outer: ?Outer,
+) !void {
+    const capture = Stage.capture(subject, basis, image, value, outer);
+    const namespace = owner.namespace;
+    try namespace.store.begin();
+    defer namespace.store.rollback();
+    try owner.adoptHold(subject.task);
+    try capture.put(owner.allocator, &namespace.store);
+    try namespace.commit("certification.request-staged");
+}
+
+pub fn bindInitialCheckpoint(
+    a: std.mem.Allocator,
+    store: *storage.Store,
+    request: state.Digest,
+    work: *@import("../workspace_state.zig").Work,
+    blocker: state.Blocker,
+) !void {
+    if (work.outcome_kind != .progressed or work.guest_work != 0 or work.execution_revision != 1)
+        return error.InvalidInitialCheckpoint;
+    work.blocker = blocker;
+    work.schedule = .parked;
+    var held = try load(a, store, .{ .task = work.task, .work = work.id }) orelse return;
+    defer held.deinit();
+    const value = &held.value;
+    if (value.revision != 0 or !std.meta.eql(value.control, request))
+        return error.CorruptState;
+    value.revision = work.execution_revision;
+    value.control = evaluator.recordDigest(@import("horos_data").invocation.Control, .none);
+    if (value.segment) |*segment| {
+        if (!segment.initial or !std.meta.eql(segment.control, value.control))
+            return error.CorruptState;
+        segment.initial = false;
+        segment.input = .{ .digest = work.checkpoint.digest, .bytes = work.checkpoint.bytes };
+    }
+    try value.put(a, store);
+}
+
+pub fn consume(store: *storage.Store, subject: cert.Subject) !void {
+    const id = subject.task ++ subject.work.?;
+    try store.deleteCertification(@backingInt(cert.Kind.request_stage), &id);
+}
+
+fn parked(
+    a: std.mem.Allocator,
+    store: *storage.Store,
+    task: state.TaskId,
+    id: state.Digest,
+    comptime name: []const u8,
+) !bool {
+    const raw = try store.recordBytes(a, name, id, task) orelse return false;
+    defer a.free(raw);
+    var decoded = try contracts.decodeOwned(storage.Record(name), a, raw);
+    defer decoded.deinit();
+    return decoded.value.schedule == .parked and state.Blocker.certification(decoded.value.blocker);
+}
+
+pub fn requireParked(a: std.mem.Allocator, store: *storage.Store, task: state.TaskId) !void {
+    var query = try store.database.prepare(
+        "SELECT id FROM certification WHERE kind=? AND substr(id,1,16)=? ORDER BY id",
+        &.{ .{ .integer = @backingInt(cert.Kind.request_stage) }, .{ .blob = &task } },
+    );
+    defer query.deinit();
+    while (try query.step() == .row) {
+        const id = try query.bytes(0);
+        if (id.len != 48) return error.CorruptState;
+        const work = id[16..48].*;
+        if (!try parked(a, store, task, work, "workspace_work") and
+            !try parked(a, store, task, work, "controller_residual"))
+            return error.UnsettledOccurrence;
+    }
+}
+
+pub fn importParked(
+    a: std.mem.Allocator,
+    store: *storage.Store,
+    task: state.TaskId,
+    records: []const state.ArchiveRecord,
+) !void {
+    for (records) |row| {
+        const held = switch (row.kind) {
+            .workspace_work => try parked(a, store, task, row.id, "workspace_work"),
+            .controller_residual => try parked(a, store, task, row.id, "controller_residual"),
+            else => continue,
+        };
+        if (held) {
+            const id = task ++ row.id;
+            try store.putCertification(@backingInt(cert.Kind.request_stage), &id, &.{});
+        }
+    }
+}

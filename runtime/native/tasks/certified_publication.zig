@@ -1,0 +1,156 @@
+const std = @import("std");
+const data = @import("horos_data");
+const evaluator = @import("protean_evaluator");
+const certification = @import("../certification.zig");
+const state = @import("../state.zig");
+
+const stage = @import("request_stage.zig");
+const contracts = @import("protean_contracts");
+
+pub const Released = struct {
+    recovered: ?contracts.Decoded(stage.Stage) = null,
+    outer: ?stage.Outer = null,
+    publication: evaluator.Driver.Publication,
+    comparison: ?certification.Held = null,
+
+    fn deinit(self: *Released) void {
+        if (self.recovered) |*saved| saved.deinit();
+        if (self.outer) |outer| outer.deinit();
+    }
+
+    fn take(self: *Released, comparison: ?certification.Held) Decision {
+        self.comparison = comparison;
+        const result = self.*;
+        self.recovered = null;
+        self.outer = null;
+        return .{ .release = result };
+    }
+};
+
+pub const Decision = union(enum) {
+    release: Released,
+    hold: state.Blocker,
+    restart,
+
+    pub fn deinit(self: *Decision) void {
+        if (self.* == .release) self.release.deinit();
+    }
+};
+
+pub fn begin(
+    comptime Types: type,
+    service: anytype,
+    a: std.mem.Allocator,
+    subject: certification.Subject,
+    custody: ?state.Digest,
+    publication: evaluator.Driver.Publication,
+    guarded: bool,
+    basis: stage.Basis,
+) !Decision {
+    var outcome = try data.invocation.decode(data.invocation.Outcome, a, publication.outcome);
+    defer outcome.deinit();
+    const requested = outcome.value == .requested;
+    const driver = service.active.?.driver.work;
+    const source = driver.source();
+    const store = &service.namespace.store;
+    var cut: Released = .{ .publication = publication };
+    defer cut.deinit();
+    var missing = false;
+    cut.recovered = if (basis.foundation) null else stage.load(a, store, subject) catch |err| blk: {
+        if (err != error.PrivateStageUnavailable) return err;
+        missing = true;
+        break :blk null;
+    };
+    const dispose = basis.cancel and !requested;
+    if (missing and !dispose) return .{ .hold = basis.blocker orelse .certification_incomplete };
+    var staged = cut.recovered != null or missing;
+    if (service.certifier) |owner| if (!basis.foundation and !dispose) {
+        if (cut.recovered) |saved| {
+            if (try owner.suspected(subject)) return .{ .hold = .certification_suspect };
+            if (requested) cut.outer = try stage.Outer.capture(a, driver, subject, publication);
+            const image = source.image.digest;
+            if (!requested or !saved.value.matches(basis, image, publication, cut.outer))
+                return .{ .hold = .certification_incomplete };
+            cut.publication.certified = saved.value.certified();
+        } else if (state.Blocker.certification(basis.blocker)) {
+            return .{ .hold = basis.blocker.? };
+        } else if (requested and publication.certified != null and
+            try owner.currentHold(subject.task))
+        {
+            cut.outer = try stage.Outer.capture(a, driver, subject, publication);
+            try stage.save(owner, subject, basis, source.image.digest, publication, cut.outer);
+            if (@import("builtin").is_test) if (owner.probe.staged) |interrupt| try interrupt();
+            staged = true;
+        }
+    };
+    const gate = try beginGate(
+        Types,
+        service,
+        a,
+        subject,
+        custody,
+        cut.publication.certified,
+        source,
+        requested,
+        guarded,
+    );
+    if (gate != .release) {
+        if (staged and gate == .fenced) return .{ .hold = .certification_mismatch };
+        return denied(gate);
+    }
+    errdefer store.rollback();
+    if (staged) try stage.consume(store, subject);
+    return cut.take(gate.release);
+}
+
+pub fn beginGate(
+    comptime Types: type,
+    service: anytype,
+    a: std.mem.Allocator,
+    subject: certification.Subject,
+    custody: ?state.Digest,
+    certified: ?evaluator.Certified,
+    source: evaluator.Source,
+    requested: bool,
+    guarded: bool,
+) !certification.Gate {
+    const owner = service.certifier;
+    const gate: certification.Gate = if (owner) |o| try o.gate(
+        subject,
+        certified,
+        source,
+        requested,
+    ) else .{ .release = null };
+    const checked = if (gate == .fenced and guarded and !requested)
+        certification.Gate{ .release = null }
+    else
+        gate;
+    switch (checked) {
+        .release => |comparison| {
+            const store = &service.namespace.store;
+            try store.begin();
+            errdefer store.rollback();
+            const Lifecycle = @import("lifecycle.zig").Operations(Types, @TypeOf(service.*));
+            try Lifecycle.requireCustody(service, a, subject.task, custody);
+            if (owner) |o| {
+                const fresh = try o.checkRelease(subject, certified, requested, comparison);
+                if (fresh != .release and !(guarded and !requested and fresh == .fenced)) {
+                    store.rollback();
+                    return fresh;
+                }
+            }
+            return .{ .release = comparison };
+        },
+        else => return checked,
+    }
+}
+
+fn denied(gate: certification.Gate) Decision {
+    return switch (gate) {
+        .mismatch => .{ .hold = .certification_mismatch },
+        .suspect => .{ .hold = .certification_suspect },
+        .incomplete => .{ .hold = .certification_incomplete },
+        .fenced => .restart,
+        .release => unreachable,
+    };
+}

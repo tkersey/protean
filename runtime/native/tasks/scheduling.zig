@@ -202,7 +202,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     continue;
                 if (residual.schedule != .parked) {
                     try subjectAdd(self, .{ .task = parent.id, .residual = id });
-                } else if (parent.cancellation != null and
+                } else if (!state.Blocker.certification(residual.blocker) and
+                    parent.cancellation != null and
                     try residualCancellationPending(self, a, parent.id, id))
                 {
                     const operation_id = try std.fmt.allocPrint(a, "residual-cancel-{s}-{d}", .{

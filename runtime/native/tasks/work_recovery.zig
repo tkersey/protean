@@ -400,7 +400,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer child.deinit();
             if (self.shutdown_cancel_requested and
                 try stopLocalWorkspaceObserver(self, a, child.value)) return true;
-            if (child.value.terminal()) return false;
+            if (child.value.terminal() or (child.value.cancellation != null and
+                state.Blocker.certification(child.value.blocker))) return false;
             if (!controller or parent.cancellation == null) {
                 if (child.value.cancellation != null and
                     child.value.schedule != .parked) try subjectAdd(

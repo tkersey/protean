@@ -198,7 +198,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             } else if (ctx.command == null or ctx.command.? != .pump)
                                 return error.InvalidArchive;
                         } else return error.InvalidArchive;
-                    } else if (!ctx.execution_changed and ctx.prior != null and
+                    } else if (!ctx.execution_changed and
+                        !state.Blocker.certification(ctx.actual.blocker) and ctx.prior != null and
                         ctx.prior.?.outer_operation != null)
                         return error.InvalidArchive;
                 }
@@ -224,7 +225,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.expected.policy = before.control.policy;
                         ctx.expected.cancellation = before.control.cancellation;
                         ctx.expected.blocker = before.control.blocker;
-                        if (ctx.execution_changed and ctx.expected.blocker == .observation_blocked)
+                        const cleared = ctx.expected.blocker == .observation_blocked or
+                            state.Blocker.certification(ctx.expected.blocker);
+                        if (ctx.execution_changed and cleared)
                             ctx.expected.blocker = null;
                         ctx.expected.schedule = before.control.schedule;
                         if (ctx.actual.instrument != before.control.instrument or
@@ -367,6 +370,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         selection.base_quantum == 0 or
                         selection.base_quantum > 1048576)
                         return error.InvalidArchive;
+                    if (ctx.held(before)) return;
                     if (ctx.execution_changed) {
                         ctx.expected.schedule = publicationSchedule(ctx.expected);
                     } else if (ctx.guarded_progress) {
@@ -436,6 +440,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
                 fn spontaneous(ctx: *@This()) !void {
                     const before = ctx.prior orelse return error.InvalidArchive;
+                    if (ctx.item.control_revision == before.control_revision and
+                        ctx.held(before)) return;
                     if (ctx.item.execution_revision > before.execution_revision) {
                         if (ctx.item.control_revision != before.control_revision)
                             return error.InvalidArchive;
@@ -497,7 +503,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     }
                 }
 
+                fn held(ctx: *@This(), before: state.WorkPublication) bool {
+                    if (!state.Blocker.certification(ctx.actual.blocker) or ctx.execution_changed or
+                        ctx.item.outer_operation != null or
+                        ctx.actual.delivery != before.control.delivery) return false;
+                    ctx.expected.blocker = ctx.actual.blocker;
+                    ctx.expected.schedule = .parked;
+                    return true;
+                }
+
                 fn equalObservation(ctx: *@This()) !void {
+                    if (ctx.prior == null and state.Blocker.certification(ctx.actual.blocker)) {
+                        if (ctx.actual.outcome != .progressed or ctx.item.guest_work != 0 or
+                            ctx.actual.delivery != null) return error.InvalidArchive;
+                        ctx.expected.blocker = ctx.actual.blocker;
+                        ctx.expected.schedule = .parked;
+                    }
                     const expected_bytes = try contracts.encodeOwned(
                         workspace.ControlObservation,
                         ctx.a,
@@ -514,6 +535,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     before: state.WorkPublication,
                     advanced: bool,
                 ) !void {
+                    if (ctx.item.control_revision == before.control_revision and
+                        ctx.held(before)) return;
                     if (!advanced and ctx.guarded_progress) {
                         if (ctx.item.control_revision != before.control_revision or
                             ctx.actual.delivery != before.control.delivery)
@@ -571,6 +594,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .cancel => |reason| {
                             if (ctx.expected.cancellation == null)
                                 ctx.expected.cancellation = reason;
+                            if (ctx.held(before)) return;
                             if (advanced) {
                                 ctx.expected.schedule = publicationSchedule(ctx.expected);
                             } else if (ctx.actual.blocker == .observation_blocked) {

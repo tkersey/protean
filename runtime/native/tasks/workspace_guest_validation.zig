@@ -101,7 +101,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try ctx.identity();
                     defer if (ctx.frozen_control) |*decoded| decoded.deinit();
 
-                    if (ctx.prior) |before| try ctx.initialControl(before);
+                    if (ctx.prior) |before| {
+                        try ctx.initialControl(before);
+                    } else if (state.Blocker.certification(ctx.item.control.blocker)) {
+                        ctx.quantum = 0;
+                    }
                     if (ctx.quantum > 256) return error.InvalidArchive;
                     const encoded_control =
                         try contracts.encodeOwned(data.invocation.Control, ctx.a, ctx.control);
