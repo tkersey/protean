@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const c = @import("native_c");
 const kosmos = @import("kosmos");
 const C = kosmos.Diagnostics.Certification;
+const Reason = @FieldType(@FieldType(C.Verdict, "incomplete"), "reason");
 
 pub const minimum_charge = 2 * std.time.ns_per_s;
 
@@ -34,12 +35,8 @@ pub const Output = union(enum) {
     cursor: Cursor,
     retry: enum { operational, exhausted },
 };
-pub const Finished = struct { output: Output, child_cpu: u64 };
-const Response = extern struct {
-    cursor_bytes: u64,
-    verdict_bytes: u64,
-    digest: [32]u8 = @splat(0),
-};
+pub const Finished = struct { output: Output, child_cpu: ?u64 };
+const Response = extern struct { cursor_bytes: u64, verdict_bytes: u64 };
 
 fn receive(fd: c_int, bytes: []u8) !void {
     var offset: usize = 0;
@@ -88,10 +85,8 @@ fn response(a: std.mem.Allocator, fd: c_int) !Output {
     try receive(fd, std.mem.asBytes(&sizes));
     if (sizes.cursor_bytes > 0) {
         if (sizes.verdict_bytes != 0) return error.InvalidResponse;
-        return .{ .cursor = .{
-            .bytes = try recvAllocated(a, fd, sizes.cursor_bytes),
-            .digest = sizes.digest,
-        } };
+        const bytes = try recvAllocated(a, fd, sizes.cursor_bytes);
+        return .{ .cursor = .{ .bytes = bytes, .digest = @import("protean_content").digest(bytes) } };
     }
     if (sizes.verdict_bytes == 0) return error.InvalidResponse;
     const bytes = try recvAllocated(a, fd, sizes.verdict_bytes);
@@ -113,13 +108,13 @@ pub fn run(a: std.mem.Allocator, input: Input, charge: u64) !Finished {
     _ = c.close(child.channel);
     var cost: u64 = 0;
     const status = c.protean_replay_wait(child.pid, &cost);
-    if (status != 0 or cost > charge) {
+    const measured = status >= 0 and cost <= charge;
+    if (status != 0 or !measured) {
         if (output == .cursor) a.free(output.cursor.bytes);
-        if (status < 0 or cost > charge) return error.ReplayLimitUnavailable;
         const exhausted = status == 1 and child.restricted == 0;
         output = .{ .retry = if (exhausted) .exhausted else .operational };
     }
-    return .{ .output = output, .child_cpu = cost };
+    return .{ .output = output, .child_cpu = if (measured) cost else null };
 }
 
 fn verify(context: *anyopaque, digest: [32]u8) error{UnauthorizedCapsule}!void {
@@ -144,31 +139,32 @@ fn worker() !void {
         .runtime = 1,
         .resident = 0,
     }, 1);
-    const runtime = try host.admitRuntime(a, parts[0], header.artifact);
-    const prepared = try host.prepareWithRuntime(a, parts[1], runtime, .{});
+    const key: C.Key = .{ .issuer = header.issuer, .sequence = header.sequence };
+    const runtime = host.admitRuntime(a, parts[0], header.artifact) catch |err|
+        return settle(a, key, err, .origin);
+    const prepared = host.prepareWithRuntime(a, parts[1], runtime, .{}) catch |err|
+        return settle(a, key, err, .origin);
     const replay = if (parts[3].len == 0)
-        C.openReplay(host, prepared, a, parts[2]) catch |err| switch (kosmos.Scope.code(err)) {
-            error.InvalidInput => return sendVerdict(a, .{ .incomplete = .{
-                .key = .{ .issuer = header.issuer, .sequence = header.sequence },
-                .reason = .capture,
-            } }),
-            else => return err,
-        }
+        C.openReplay(host, prepared, a, parts[2]) catch |err| return settle(a, key, err, .capture)
     else
-        try C.restoreReplay(host, prepared, a, parts[2], parts[3], .{
+        C.restoreReplay(host, prepared, a, parts[2], parts[3], .{
             .context = &header.authorized,
             .verify = verify,
-        });
-    const result = try C.advanceReplay(host, replay, header.fuel);
+        }) catch |err| return settle(a, key, err, .restore);
+    const result = C.advanceReplay(host, replay, header.fuel) catch |err|
+        return settle(a, key, err, .restore);
     if (result.verdict) |verdict| return sendVerdict(a, verdict);
     const cursor = try C.saveReplay(host, replay, a);
-    const reply: Response = .{
-        .cursor_bytes = cursor.len,
-        .verdict_bytes = 0,
-        .digest = @import("protean_content").digest(cursor),
-    };
+    const reply: Response = .{ .cursor_bytes = cursor.len, .verdict_bytes = 0 };
     try send(0, std.mem.asBytes(&reply));
     try send(0, cursor);
+}
+
+fn settle(a: std.mem.Allocator, key: C.Key, err: anyerror, reason: Reason) !void {
+    return switch (kosmos.Scope.code(err)) {
+        error.Capacity, error.OutOfMemory, error.Busy => err,
+        else => sendVerdict(a, .{ .incomplete = .{ .key = key, .reason = reason } }),
+    };
 }
 
 fn sendVerdict(a: std.mem.Allocator, verdict: C.Verdict) !void {

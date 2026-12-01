@@ -2302,6 +2302,71 @@ test "native_certification. a failed successor allocation retains the settled re
     try std.testing.expectEqual(pair.agreements + 1, done.agreements);
 }
 
+fn foreignVerdict(verdict: Certification.Verdict) Certification.Verdict {
+    var changed = verdict;
+    switch (changed) {
+        inline else => |*value| value.key.sequence +%= 1,
+    }
+    return changed;
+}
+
+test "native_certification. a slice verdict for another attempt closes the job as incomplete" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("foreign"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const job = try enqueueSteps(&namespace, &service);
+    owner.frozen = owner.now() + 200 * std.time.ns_per_s;
+    const pair = try owner.pairState(job.pair.toPair());
+    owner.probe.slice_verdict = foreignVerdict;
+    defer owner.probe.slice_verdict = null;
+    for (0..16) |_| {
+        _ = try service.certify();
+        if ((try owner.ledger(job.task)).outstanding.empty()) break;
+    } else return error.ReplayDidNotFinish;
+    const done = try owner.pairState(job.pair.toPair());
+    try std.testing.expectEqual(pair.incomplete + 1, done.incomplete);
+    try std.testing.expectEqual(pair.agreements, done.agreements);
+    try std.testing.expect(!try hasEvidence(owner, job.key));
+}
+
+test "native_certification. a cursor that no longer authenticates closes the job as incomplete" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("tampered"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const job = try enqueueSteps(&namespace, &service);
+    owner.frozen = owner.now() + 200 * std.time.ns_per_s;
+    for (0..6) |_| {
+        try std.testing.expect(try service.certify());
+        if ((try owner.slice(try onlyJob(owner))).cursor_bytes != 0) break;
+    } else return error.ReplayDidNotAdvance;
+    const pair = try owner.pairState(job.pair.toPair());
+    const id = std.mem.asBytes(&job.key);
+    const kind = @backingInt(certification.Kind.adaptive_cursor);
+    const cursor = (try namespace.store.certification(a, kind, id)).?;
+    defer a.free(cursor);
+    cursor[cursor.len - 1] ^= 1;
+    try namespace.store.begin();
+    try namespace.store.putCertification(kind, id, cursor);
+    try namespace.commit("test.cursor");
+    try std.testing.expect(try service.certify());
+    try std.testing.expect((try owner.ledger(job.task)).outstanding.empty());
+    const done = try owner.pairState(job.pair.toPair());
+    try std.testing.expectEqual(pair.incomplete + 1, done.incomplete);
+    try std.testing.expect(!try hasEvidence(owner, job.key));
+}
+
 fn readmitRefusal(service: *IdentityFixture.Service, overflow: u64) !void {
     const owner = service.certifier.?;
     const source = service.roots.source();

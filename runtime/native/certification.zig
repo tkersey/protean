@@ -298,6 +298,7 @@ const Probe = struct {
     response_allocator: ?std.mem.Allocator = null,
     tamper: ?*const fn ([]u8) void = null,
     verdict: ?*const fn (Verdict) Verdict = null,
+    slice_verdict: ?*const fn (Verdict) Verdict = null,
 };
 
 const Program = struct {
@@ -1594,7 +1595,7 @@ pub const Owner = struct {
             self.probe.response_allocator orelse self.allocator
         else
             self.allocator;
-        const result = self.runSlice(receiver, job, right, started) catch |err| switch (err) {
+        var result = self.runSlice(receiver, job, right, started) catch |err| switch (err) {
             error.OutOfMemory, error.WorkerUnavailable => runner.Finished{
                 .output = .{ .retry = .operational },
                 .child_cpu = 0,
@@ -1603,8 +1604,11 @@ pub const Owner = struct {
         };
         defer if (result.output == .cursor) receiver.free(result.output.cursor.bytes);
         if (builtin.is_test) {
+            if (self.probe.slice_verdict) |change| if (result.output == .verdict) {
+                result.output.verdict = change(result.output.verdict);
+            };
             self.probe.completed_cursor = result.output == .cursor;
-            self.probe.slice_cost = result.child_cpu +| (self.cpu() -| started);
+            self.probe.slice_cost = (result.child_cpu orelse 0) +| (self.cpu() -| started);
             if (self.probe.crash == .verdict) return error.Crash;
         }
         self.serve(try self.reconcile(&job, &right, result, started));
@@ -1685,18 +1689,21 @@ pub const Owner = struct {
         const held = try self.refreshAccount(job.task, self.now());
         errdefer _ = self.accounts.remove(job.task);
         const value = &held.ledger;
-        if (!std.meta.eql(value.outstanding, job.key) or result.child_cpu > job.charged or
-            job.phase != .running or value.spent < job.charged) return error.CorruptState;
+        if (!std.meta.eql(value.outstanding, job.key) or job.phase != .running or
+            value.spent < job.charged) return error.CorruptState;
+        const key = job.key.toKey();
         const output: runner.Output = switch (result.output) {
-            .verdict => |verdict| if (matchesAttempt(verdict, job.key.toKey(), job.pair.toPair()))
+            .verdict => |verdict| if (matchesAttempt(verdict, key, job.pair.toPair()))
                 result.output
             else
-                .{ .retry = .operational },
+                .{ .verdict = .{ .incomplete = .{ .key = key, .reason = .origin } } },
             else => result.output,
         };
         try self.storeOutput(id, right, output);
-        const cost = result.child_cpu +| (self.cpu() -| started);
-        if (cost > job.charged) return error.ReplayLimitUnavailable;
+        const cost = if (result.child_cpu) |child|
+            @min(job.charged, child +| (self.cpu() -| started))
+        else
+            job.charged;
         value.spent -= job.charged - cost;
         job.spent +|= cost;
         job.charged = 0;
