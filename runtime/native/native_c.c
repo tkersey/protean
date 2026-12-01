@@ -97,7 +97,7 @@ __attribute__((constructor)) static void protean_replay_entry(void) {
     _exit(protean_replay_worker());
 }
 
-int protean_replay_launch(uint64_t seconds, struct protean_replay_child *child) {
+int protean_replay_launch(uint64_t seconds, uint64_t watchdog, struct protean_replay_child *child) {
     struct rlimit inherited;
     if (getrlimit(RLIMIT_CPU, &inherited) != 0) return -1;
     child->restricted = seconds > inherited.rlim_cur;
@@ -146,9 +146,10 @@ int protean_replay_launch(uint64_t seconds, struct protean_replay_child *child) 
         if (sigaction(SIGXCPU, &action, NULL) || sigaction(SIGPROF, &action, NULL) ||
             sigaction(SIGALRM, &action, NULL) ||
             sigprocmask(SIG_UNBLOCK, &mask, NULL)) _exit(126);
-        struct itimerval timer = { .it_value = { .tv_sec = (time_t)seconds, .tv_usec = 0 } };
-        if (seconds == 0 || setitimer(ITIMER_REAL, &timer, NULL) != 0 ||
-            setitimer(ITIMER_PROF, &timer, NULL) != 0) _exit(126);
+        struct itimerval cpu = { .it_value = { .tv_sec = (time_t)seconds, .tv_usec = 0 } };
+        struct itimerval wall = { .it_value = { .tv_sec = (time_t)watchdog, .tv_usec = 0 } };
+        if (seconds == 0 || watchdog < seconds || setitimer(ITIMER_REAL, &wall, NULL) != 0 ||
+            setitimer(ITIMER_PROF, &cpu, NULL) != 0) _exit(126);
         if (dup2(fds[1], STDIN_FILENO) == -1 ||
             fcntl(STDIN_FILENO, F_SETFD, 0) == -1) _exit(126);
         if (fds[1] != STDIN_FILENO) close(fds[1]);
@@ -186,8 +187,9 @@ int protean_replay_wait(int pid, uint64_t *nanoseconds) {
     uint64_t micros = (uint64_t)usage.ru_utime.tv_usec + (uint64_t)usage.ru_stime.tv_usec;
     *nanoseconds = seconds * 1000000000 + micros * 1000;
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
-    if (WIFSIGNALED(status) && (WTERMSIG(status) == SIGPROF || WTERMSIG(status) == SIGALRM ||
+    if (WIFSIGNALED(status) && (WTERMSIG(status) == SIGPROF ||
         WTERMSIG(status) == SIGXCPU || WTERMSIG(status) == SIGKILL))
         return 1;
+    if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM) return 3;
     return 2;
 }

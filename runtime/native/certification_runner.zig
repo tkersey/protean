@@ -6,6 +6,7 @@ const C = kosmos.Diagnostics.Certification;
 const Reason = @FieldType(@FieldType(C.Verdict, "incomplete"), "reason");
 
 pub const minimum_charge = 2 * std.time.ns_per_s;
+pub const watchdog_factor: u64 = 4;
 
 pub const Input = struct {
     key: C.Key,
@@ -16,7 +17,7 @@ pub const Input = struct {
     record: []const u8,
     cursor: []const u8,
     fuel: u64,
-    burn: bool = false,
+    burn: u64 = 0,
 };
 
 const Header = extern struct {
@@ -33,7 +34,7 @@ const Cursor = struct { bytes: []u8, digest: [32]u8 };
 pub const Output = union(enum) {
     verdict: C.Verdict,
     cursor: Cursor,
-    retry: enum { operational, exhausted },
+    retry: enum { operational, exhausted, hung },
 };
 pub const Finished = struct { output: Output, child_cpu: ?u64 };
 const Response = extern struct { cursor_bytes: u64, verdict_bytes: u64 };
@@ -73,7 +74,7 @@ fn transmit(fd: c_int, input: Input) !void {
         .authorized = input.authorized,
         .sizes = .{ input.runtime.len, input.image.len, input.record.len, input.cursor.len },
         .fuel = input.fuel,
-        .burn = @intFromBool(input.burn),
+        .burn = input.burn,
     };
     try send(fd, std.mem.asBytes(&header));
     for ([4][]const u8{ input.runtime, input.image, input.record, input.cursor }) |part|
@@ -101,7 +102,8 @@ pub fn run(a: std.mem.Allocator, input: Input, charge: u64) !Finished {
     std.debug.assert(charge >= minimum_charge and charge % std.time.ns_per_s == 0);
     const seconds = charge / std.time.ns_per_s - 1;
     var child: c.struct_protean_replay_child = undefined;
-    if (c.protean_replay_launch(seconds, &child) != 0) return error.WorkerUnavailable;
+    const watchdog = std.math.mul(u64, seconds, watchdog_factor) catch std.math.maxInt(u64);
+    if (c.protean_replay_launch(seconds, watchdog, &child) != 0) return error.WorkerUnavailable;
     var output: Output = output: {
         transmit(child.channel, input) catch break :output .{ .retry = .operational };
         break :output response(a, child.channel) catch .{ .retry = .operational };
@@ -109,11 +111,12 @@ pub fn run(a: std.mem.Allocator, input: Input, charge: u64) !Finished {
     _ = c.close(child.channel);
     var cost: u64 = 0;
     const status = c.protean_replay_wait(child.pid, &cost);
-    const measured = status >= 0 and cost <= charge;
+    const hung = status == 3;
+    const measured = status >= 0 and cost <= charge and !hung;
     if (status != 0 or !measured) {
         if (output == .cursor) a.free(output.cursor.bytes);
         const exhausted = status == 1 and child.restricted == 0;
-        output = .{ .retry = if (exhausted) .exhausted else .operational };
+        output = .{ .retry = if (hung) .hung else if (exhausted) .exhausted else .operational };
     }
     return .{ .output = output, .child_cpu = if (measured) cost else null };
 }
@@ -132,6 +135,13 @@ fn worker() !void {
         while (std.c.clock_gettime(.PROCESS_CPUTIME_ID, &now) == 0) {
             if (now.sec >= 2 and (now.sec > 2 or now.nsec >= 250_000_000)) break;
         }
+    }
+    if (builtin.is_test and header.burn > 1) {
+        var stall: std.c.timespec = .{
+            .sec = @intCast(header.burn / std.time.ms_per_s),
+            .nsec = @intCast(header.burn % std.time.ms_per_s * std.time.ns_per_ms),
+        };
+        for (0..64) |_| if (std.c.nanosleep(&stall, &stall) == 0) break;
     }
     var parts: [4][]u8 = undefined;
     for (&parts, header.sizes) |*part, size| part.* = try recvAllocated(a, 0, size);

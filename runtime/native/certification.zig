@@ -320,7 +320,7 @@ const Probe = struct {
     cost: ?u64 = null,
     staged: ?*const fn () anyerror!void = null,
     agreed: ?*const fn (*Owner, Held) anyerror!void = null,
-    burn: bool = false,
+    burn: u64 = 0,
     setup: u64 = 0,
     completed_cursor: bool = false,
     slice_cost: u64 = 0,
@@ -1876,7 +1876,7 @@ pub const Owner = struct {
             .authorized = right.authorized_cursor,
             .cursor = cursor,
             .fuel = right.fuel,
-            .burn = builtin.is_test and self.probe.burn and cursor.len == 0,
+            .burn = if (builtin.is_test and cursor.len == 0) self.probe.burn else 0,
         }, remaining);
     }
 
@@ -1961,7 +1961,7 @@ pub const Owner = struct {
                 right.nanoseconds = runner.minimum_charge;
             },
             .retry => |reason| switch (reason) {
-                .operational => {},
+                .operational, .hung => {},
                 .exhausted => right.nanoseconds = std.math.mul(u64, right.nanoseconds, 2) catch
                     (std.math.maxInt(u64) / std.time.ns_per_s * std.time.ns_per_s),
             },

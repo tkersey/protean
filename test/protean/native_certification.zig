@@ -1200,7 +1200,7 @@ fn stopBurningSlice(
     service: anytype,
     selected: certification.Job,
 ) !certification.Job {
-    owner.probe.burn = true;
+    owner.probe.burn = 1;
     try std.testing.expect(try service.certify());
     const stopped = try onlyJob(owner);
     const retry = try owner.slice(stopped);
@@ -1212,6 +1212,58 @@ fn stopBurningSlice(
     try std.testing.expect(!try service.certify());
     try expectBudget(owner, adaptive_subject);
     return stopped;
+}
+
+test "native_certification. a descheduled slice keeps its grant" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("descheduled"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    const selected = try enqueueSteps(&namespace, &service);
+    owner.probe.burn = 2 * std.time.ms_per_s;
+    try std.testing.expect(try service.certify());
+    const after = try onlyJob(owner);
+    try std.testing.expectEqual(selected.key, after.key);
+    const issued = try owner.slice(after);
+    try std.testing.expectEqual(slice_charge, issued.nanoseconds);
+    try std.testing.expect(issued.cursor_bytes > 0);
+    try std.testing.expect(after.spent < slice_charge);
+    try expectBudget(owner, adaptive_subject);
+}
+
+test "native_certification. a hung slice retries its grant and is charged in full" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("hung"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    const selected = try enqueueSteps(&namespace, &service);
+    const watchdog = (slice_charge / std.time.ns_per_s - 1) * native.testing.replay_watchdog_factor;
+    owner.probe.burn = watchdog * std.time.ms_per_s + 500;
+    try std.testing.expect(try service.certify());
+    const hung = try onlyJob(owner);
+    const retry = try owner.slice(hung);
+    try std.testing.expectEqual(slice_charge, retry.nanoseconds);
+    try std.testing.expectEqual(0, retry.cursor_bytes);
+    try std.testing.expectEqual(selected.spent + slice_charge, hung.spent);
+    try std.testing.expectEqual(hung.spent, (try owner.ledger(hung.task)).spent);
+    owner.probe.burn = 0;
+    const balance = try owner.ledger(hung.task);
+    owner.frozen = owner.now() + 10 * (slice_charge -| balance.available());
+    try std.testing.expect(try service.certify());
+    const resumed = try onlyJob(owner);
+    try std.testing.expectEqual(slice_charge, (try owner.slice(resumed)).nanoseconds);
+    try std.testing.expect((try owner.slice(resumed)).cursor_bytes > 0);
+    try expectBudget(owner, adaptive_subject);
 }
 
 test "native_certification. a slice's parent setup is charged inside its debit" {

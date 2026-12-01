@@ -91,4 +91,5 @@ pub const testing = if (@import("builtin").is_test) struct {
     pub const Worker = @import("worker.zig").Worker;
     pub const workspace_build = @import("workspace_build.zig");
     pub const workspace_observers = @import("workspace_observers.zig");
+    pub const replay_watchdog_factor = @import("certification_runner.zig").watchdog_factor;
 } else struct {};

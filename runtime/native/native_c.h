@@ -28,6 +28,6 @@ int protean_native_signals_begin(protean_native_signal_handler handler);
 void protean_native_signals_end(void);
 int protean_native_sync(int fd);
 struct protean_replay_child { int pid; int channel; int restricted; };
-int protean_replay_launch(uint64_t seconds, struct protean_replay_child *child);
+int protean_replay_launch(uint64_t seconds, uint64_t watchdog, struct protean_replay_child *child);
 ssize_t protean_replay_send(int fd, const void *bytes, size_t size);
 int protean_replay_wait(int pid, uint64_t *nanoseconds);
