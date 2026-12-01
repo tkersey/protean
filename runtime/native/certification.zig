@@ -243,6 +243,9 @@ pub const Stream = extern struct {
 
     eligible: u64 = 0,
     served: u64 = 0,
+    clock: [16]u8 = @splat(0),
+    observed_at: u64 = 0,
+    gap: u64 = 0,
 
     pub const Address = [16 + @sizeOf(Code)]u8;
 
@@ -458,34 +461,39 @@ pub const Authority = extern struct {
 
 const LiveStream = struct {
     row: Stream,
-    last: ?u64 = null,
-    gap: u64 = 0,
+    persisted: ?u64 = null,
     first_grant: u64 = 0,
 
     fn horizon(self: LiveStream) u64 {
-        return self.gap *| 2;
+        return self.row.gap *| 2;
     }
 
-    fn observe(self: *LiveStream, instant: u64) void {
+    fn observe(self: *LiveStream, instant: u64, clock: [16]u8) void {
+        self.persisted = null;
         self.row.opportunities += 1;
-        if (self.last) |last| {
+        if (std.meta.eql(self.row.clock, clock)) {
+            const last = self.row.observed_at;
             if (instant <= last) return;
             const elapsed = instant - last;
-            if (self.gap == 0 or elapsed <= self.horizon()) {
+            const gap = self.row.gap;
+            if (gap == 0 or elapsed <= self.horizon()) {
                 self.row.eligible +|= elapsed;
-                self.gap = if (self.gap == 0) elapsed else self.gap - self.gap / 4 + elapsed / 4;
+                self.row.gap = if (gap == 0) elapsed else gap - gap / 4 + elapsed / 4;
             } else {
-                self.gap = 0;
+                self.row.gap = 0;
                 self.row.target = 0;
             }
+        } else {
+            self.row.clock = clock;
+            self.row.gap = 0;
         }
-        self.last = instant;
+        self.row.observed_at = instant;
     }
 
     fn precedes(self: *const LiveStream, next: *const LiveStream, now: u64, available: u64) bool {
-        if (self == next or self.gap == 0 or self.first_grant > available) return false;
+        if (self == next or self.row.gap == 0 or self.first_grant > available) return false;
         if (self.row.target > self.row.opportunities +| 1) return false;
-        const age = now -| self.last.?;
+        const age = now -| self.row.observed_at;
         if (age > self.horizon()) return false;
         return self.row.serviceOrder(&next.row) == .lt;
     }
@@ -496,6 +504,8 @@ fn firstGrant(estimate: u64) u64 {
 }
 
 const Account = struct {
+    clock: [16]u8,
+    next_expiry: u64 = std.math.maxInt(u64),
     epoch: state.Digest = @splat(0),
     ledger: Ledger,
     accrued_at: u64 = 0,
@@ -997,12 +1007,20 @@ pub const Owner = struct {
         return .{ .selected = key };
     }
 
-    fn account(self: *Owner, task: state.TaskId) !*Account {
+    fn newClock(self: *Owner) ![16]u8 {
+        var clock: [16]u8 = undefined;
+        try self.io.randomSecure(&clock);
+        clock[0] |= 1;
+        return clock;
+    }
+
+    fn account(self: *Owner, stored: Ledger) !*Account {
+        const task = stored.task;
         if (self.namespace.accounts.tasks.getPtr(task)) |held| return held;
-        const ledger_value = try self.loadLedger(task);
+        const clock = try self.newClock();
         const entry = try self.namespace.accounts.tasks.getOrPut(self.namespace.allocator, task);
         std.debug.assert(!entry.found_existing);
-        entry.value_ptr.* = .{ .ledger = ledger_value };
+        entry.value_ptr.* = .{ .ledger = stored, .clock = clock };
         return entry.value_ptr;
     }
 
@@ -1046,18 +1064,27 @@ pub const Owner = struct {
     }
 
     pub fn freezeBalance(self: *Owner, task: state.TaskId) !Ledger {
-        return (try self.refreshAccount(task, self.now())).ledger;
+        const stored = try self.loadLedger(task);
+        if (stored.closed != 0) return stored;
+        return (try self.refreshOpenAccount(stored, self.now())).ledger;
     }
 
-    fn refreshAccount(self: *Owner, task: state.TaskId, instant: u64) !*Account {
-        const account_value = try self.account(task);
+    fn refreshAccount(self: *Owner, task: state.TaskId, instant: u64) !?*Account {
         const stored = try self.loadLedger(task);
-        const authority = try self.budgetAuthority(task);
+        if (stored.closed != 0) return null;
+        return try self.refreshOpenAccount(stored, instant);
+    }
+
+    fn refreshOpenAccount(self: *Owner, stored: Ledger, instant: u64) !*Account {
+        std.debug.assert(stored.closed == 0);
+        const account_value = try self.account(stored);
+        const authority = try self.budgetAuthority(stored.task);
         if (!authority.local() or !std.meta.eql(authority.epoch, account_value.epoch)) {
+            const clock = try self.newClock();
             account_value.streams.deinit(self.namespace.allocator);
-            account_value.* = .{ .ledger = stored, .epoch = authority.epoch };
+            account_value.* = .{ .ledger = stored, .epoch = authority.epoch, .clock = clock };
         }
-        if (authority.local() and stored.closed == 0) accrue(account_value, instant);
+        if (authority.local()) accrue(account_value, instant);
         account_value.ledger = observedLedger(account_value.ledger, stored);
         return account_value;
     }
@@ -1152,6 +1179,35 @@ pub const Owner = struct {
         return entry.value_ptr;
     }
 
+    fn pruneStreams(self: *Owner, held: *Account, current: Code, instant: u64) !void {
+        if (instant <= held.next_expiry or !self.quiescent()) return;
+        const store = &self.namespace.store;
+        var writing = false;
+        defer if (writing) store.rollback();
+        for (held.streams.values()) |*window| {
+            if (std.meta.eql(window.row.pair, current)) continue;
+            if (instant <= window.row.observed_at +| window.horizon()) continue;
+            if (store.acceptsValidation(window.persisted)) continue;
+            if (!writing) {
+                try store.begin();
+                writing = true;
+            }
+            try self.putStream(window.row);
+        }
+        if (writing) try self.namespace.commit("certification.expired-streams");
+        held.next_expiry = std.math.maxInt(u64);
+        var index = held.streams.count();
+        while (index > 0) {
+            index -= 1;
+            const window = &held.streams.values()[index];
+            if (std.meta.eql(window.row.pair, current)) continue;
+            const expiry = window.row.observed_at +| window.horizon();
+            if (instant > expiry) held.streams.swapRemoveAt(index) else {
+                held.next_expiry = @min(held.next_expiry, expiry);
+            }
+        }
+    }
+
     fn storedStream(self: *Owner, id: Stream.Address, task: state.TaskId, pair: Pair) !Stream {
         const bytes = try self.body(.adaptive_stream, &id, self.allocator) orelse
             return .{ .task = task, .pair = .of(pair) };
@@ -1175,9 +1231,8 @@ pub const Owner = struct {
     ) !?Key {
         const estimate = @max(1, prediction);
         if (!(try self.budgetAuthority(subject.task)).local()) return null;
-        const held = try self.refreshAccount(subject.task, instant);
+        const held = try self.refreshAccount(subject.task, instant) orelse return null;
         const value = &held.ledger;
-        if (value.closed != 0) return null;
         if (value.eligible == 0) {
             var seed: [8]u8 = undefined;
             try self.io.randomSecure(&seed);
@@ -1185,9 +1240,11 @@ pub const Owner = struct {
             value.seed = std.mem.readInt(u64, &seed, .little);
         }
         value.opportunities += 1;
+        try self.pruneStreams(held, .of(pair), instant);
         const window = try self.stream(held, pair);
         window.first_grant = firstGrant(estimate);
-        window.observe(instant);
+        window.observe(instant, held.clock);
+        held.next_expiry = @min(held.next_expiry, window.row.observed_at +| window.horizon());
         if (window.row.target == 0)
             window.row.target = window.row.opportunities +| offset(value.*, window.*, estimate);
         if (!value.outstanding.empty()) {
@@ -1197,9 +1254,9 @@ pub const Owner = struct {
         }
         if (window.row.opportunities < window.row.target) return null;
         if (value.available() < firstGrant(estimate)) return null;
-        if (!held.prefers(window, instant)) return null;
         if (self.namespace.store.fenced) return error.StorageUnavailable;
         if (!self.quiescent()) return null;
+        if (!held.prefers(window, instant)) return null;
         const key = (try self.lease()) orelse return null;
         return self.acquire(subject, pair, key, estimate, instant);
     }
@@ -1217,7 +1274,7 @@ pub const Owner = struct {
         defer store.rollback();
         try self.namespace.refusals.flush(self.namespace);
         if (!(try self.budgetAuthority(subject.task)).local()) return null;
-        const account_value = try self.refreshAccount(subject.task, instant);
+        const account_value = try self.refreshAccount(subject.task, instant) orelse return null;
         const value = account_value.ledger;
         if (value.closed != 0 or !value.outstanding.empty() or
             value.available() < firstGrant(estimate)) return null;
@@ -1243,6 +1300,7 @@ pub const Owner = struct {
         try self.namespace.commit("certification.selection");
         custody.putAssumeCapacity(custodyId(key), {});
         window.row = chosen;
+        window.persisted = store.validationStamp();
         return key;
     }
 
@@ -1367,7 +1425,7 @@ pub const Owner = struct {
 
     fn offset(value: Ledger, window: LiveStream, estimate: u64) u64 {
         const available = value.available();
-        const rate = share(window.gap, sampling_permille);
+        const rate = share(window.row.gap, sampling_permille);
         if (rate == 0) return @intFromBool(available < firstGrant(estimate));
         const threshold = firstGrant(estimate);
         const delay = @min(window_max, divCeil(threshold -| available, rate));
@@ -1422,7 +1480,7 @@ pub const Owner = struct {
 
     pub fn close(self: *Owner, task: state.TaskId) !void {
         if (!(try self.budgetAuthority(task)).local()) return;
-        var value = (try self.refreshAccount(task, self.now())).ledger;
+        var value = try self.freezeBalance(task);
         self.namespace.accounts.remove(self.namespace.allocator, task);
         if (value.eligible == 0 and value.outstanding.empty()) return;
         value.closed = 1;
@@ -1667,6 +1725,16 @@ pub const Owner = struct {
         )) self.queued +|= 1;
     }
 
+    fn persistObservation(self: *Owner, task: state.TaskId, pair: Pair) !void {
+        if (!self.namespace.accounts.tasks.contains(task)) return;
+        const held = try self.refreshAccount(task, self.now()) orelse return;
+        if (held.ledger.eligible != 0) try self.putLedger(held.ledger);
+        if (held.streams.getPtr(Code.of(pair))) |stream_value| {
+            try self.putStream(stream_value.row);
+            stream_value.persisted = self.namespace.store.validationStamp();
+        }
+    }
+
     fn record(
         self: *Owner,
         subject: Subject,
@@ -1677,12 +1745,7 @@ pub const Owner = struct {
         outcome: Outcome,
         held: ?Held,
     ) !bool {
-        if (self.namespace.accounts.tasks.contains(subject.task)) {
-            const account_value = try self.refreshAccount(subject.task, self.now());
-            if (account_value.ledger.eligible != 0) try self.putLedger(account_value.ledger);
-            if (account_value.streams.getPtr(Code.of(pair))) |stream_value|
-                try self.putStream(stream_value.row);
-        }
+        try self.persistObservation(subject.task, pair);
         var value = try self.pairState(pair);
         var queued = false;
         const probationary = value.probationary();
@@ -2095,9 +2158,8 @@ pub const Owner = struct {
         const current = try self.body(.job, id, self.allocator) orelse return .waiting;
         defer self.allocator.free(current);
         if (!std.mem.eql(u8, current, std.mem.asBytes(job))) return .waiting;
-        const held = try self.refreshAccount(job.task, self.now());
-        errdefer self.namespace.accounts.remove(self.namespace.allocator, job.task);
-        const value = &held.ledger;
+        var balance = try self.freezeBalance(job.task);
+        const value = &balance;
         if (!std.meta.eql(value.outstanding, job.key)) return error.CorruptState;
         const interrupted = job.phase == .running;
         interruptCharge(job, value);
@@ -2251,9 +2313,8 @@ pub const Owner = struct {
         const bytes = try self.body(.job, id, self.allocator) orelse return error.StaleSlice;
         defer self.allocator.free(bytes);
         if (!std.mem.eql(u8, bytes, std.mem.asBytes(job))) return error.StaleSlice;
-        const held = try self.refreshAccount(job.task, self.now());
-        errdefer self.namespace.accounts.remove(self.namespace.allocator, job.task);
-        const value = &held.ledger;
+        var balance = try self.freezeBalance(job.task);
+        const value = &balance;
         if (!std.meta.eql(value.outstanding, job.key) or job.phase != .running or
             value.spent < job.charged) return error.CorruptState;
         const key = job.key.toKey();

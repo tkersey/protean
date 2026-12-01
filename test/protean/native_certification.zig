@@ -1269,6 +1269,51 @@ test "native_certification. an idle expensive stream's window cannot hold back a
     try expectBudget(owner, subject);
 }
 
+test "native_certification. expired stream rows leave the active arbitration set" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("expired"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const source = service.roots.source();
+    const subject = adaptive_subject;
+    owner.frozen = 1;
+    for (0..12) |index| {
+        var pair = any_pair;
+        pair.code[0] = @intCast(index);
+        for (0..2) |_| {
+            owner.frozen = owner.now() + 100;
+            try std.testing.expectEqual(null, try owner.adaptive(subject, pair, 1, owner.now()));
+            try surrenderBySettlement(&namespace, owner, source, subject, pair);
+        }
+    }
+    owner.frozen = owner.now() + 1000;
+    var resumed = any_pair;
+    resumed.code[0] = 0;
+    try std.testing.expectEqual(null, try owner.adaptive(subject, resumed, 1, owner.now()));
+    try surrenderBySettlement(&namespace, owner, source, subject, resumed);
+    const account = namespace.accounts.tasks.get(subject.task).?;
+    try std.testing.expectEqual(1, account.streams.count());
+    const row = try storedStream(&namespace, resumed);
+    try std.testing.expectEqual(3, row.opportunities);
+    try std.testing.expectEqual(100, row.eligible);
+    var single = any_pair;
+    single.code[0] = 12;
+    try std.testing.expectEqual(null, try owner.adaptive(subject, single, 1, owner.now()));
+    try surrenderBySettlement(&namespace, owner, source, subject, single);
+    owner.frozen = owner.now() + 1000;
+    try std.testing.expectEqual(null, try owner.adaptive(subject, resumed, 1, owner.now()));
+    try surrenderBySettlement(&namespace, owner, source, subject, resumed);
+    try std.testing.expectEqual(1, namespace.accounts.tasks.get(subject.task).?.streams.count());
+    try std.testing.expectEqual(null, try owner.adaptive(subject, single, 1, owner.now()));
+    try surrenderBySettlement(&namespace, owner, source, subject, single);
+    try std.testing.expectEqual(1000, (try storedStream(&namespace, single)).eligible);
+}
+
 test "native_certification. two services count every selection of one stream" {
     const a = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
@@ -1644,6 +1689,38 @@ test "native_certification. the kernel stops an expensive slice and close keeps 
     try std.testing.expectEqual(expected, try onlyJob(owner));
     try std.testing.expectEqual(1, (try owner.statistics(a)).residual);
     try std.testing.expect(!try service.certify());
+}
+
+test "native_certification. final funded replays release closed task accounts" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("final-jobs"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    try warm(&service, a, certification.probation);
+    _ = try drain(&service);
+    const owner = service.certifier.?;
+    for ([_]u8{ 81, 82, 83 }) |token| {
+        const subject: certification.Subject = .{ .task = @splat(token) };
+        const job = try enqueueTaskSteps(&namespace, &service, subject);
+        const pair = job.pair.toPair();
+        const before = try owner.pairState(pair);
+        owner.frozen = owner.now() + 100 * slice_charge;
+        try namespace.store.begin();
+        try owner.close(subject.task);
+        try namespace.commit("certification.test-final-job");
+        try std.testing.expect((try owner.ledger(subject.task)).closed != 0);
+        try std.testing.expectEqual(job.key, (try owner.ledger(subject.task)).outstanding);
+        try std.testing.expect((try drain(&service)) > 0);
+        try std.testing.expectEqual(before.agreements + 1, (try owner.pairState(pair)).agreements);
+        try std.testing.expect((try owner.ledger(subject.task)).outstanding.empty());
+        try std.testing.expect(!namespace.accounts.tasks.contains(subject.task));
+        _ = try owner.adaptive(subject, pair, before.estimate, owner.now());
+        try std.testing.expect(!namespace.accounts.tasks.contains(subject.task));
+    }
 }
 
 fn stopBurningSlice(
