@@ -7,6 +7,7 @@ const C = kosmos.Diagnostics.Certification;
 pub const minimum_charge = 2 * std.time.ns_per_s;
 
 pub const Input = struct {
+    key: C.Key,
     artifact: [32]u8,
     authorized: [32]u8,
     runtime: []const u8,
@@ -18,6 +19,8 @@ pub const Input = struct {
 };
 
 const Header = extern struct {
+    issuer: u64,
+    sequence: u64,
     artifact: [32]u8,
     authorized: [32]u8,
     sizes: [4]u64,
@@ -26,8 +29,12 @@ const Header = extern struct {
 };
 
 const Cursor = struct { bytes: []u8, digest: [32]u8 };
-pub const Output = union(enum) { verdict: ?C.Verdict, cursor: Cursor, exhausted, failed };
-pub const Finished = struct { output: Output, cost: u64 };
+pub const Output = union(enum) {
+    verdict: C.Verdict,
+    cursor: Cursor,
+    retry: enum { operational, exhausted },
+};
+pub const Finished = struct { output: Output, child_cpu: u64 };
 const Response = extern struct {
     cursor_bytes: u64,
     verdict_bytes: u64,
@@ -63,6 +70,8 @@ fn recvAllocated(a: std.mem.Allocator, fd: c_int, size: u64) ![]u8 {
 
 fn transmit(fd: c_int, input: Input) !void {
     const header: Header = .{
+        .issuer = input.key.issuer,
+        .sequence = input.key.sequence,
         .artifact = input.artifact,
         .authorized = input.authorized,
         .sizes = .{ input.runtime.len, input.image.len, input.record.len, input.cursor.len },
@@ -84,7 +93,7 @@ fn response(a: std.mem.Allocator, fd: c_int) !Output {
             .digest = sizes.digest,
         } };
     }
-    if (sizes.verdict_bytes == 0) return .{ .verdict = null };
+    if (sizes.verdict_bytes == 0) return error.InvalidResponse;
     const bytes = try recvAllocated(a, fd, sizes.verdict_bytes);
     defer a.free(bytes);
     var parsed = try std.json.parseFromSlice(C.Verdict, a, bytes, .{});
@@ -98,8 +107,8 @@ pub fn run(a: std.mem.Allocator, input: Input, charge: u64) !Finished {
     var child: c.struct_protean_replay_child = undefined;
     if (c.protean_replay_launch(seconds, &child) != 0) return error.WorkerUnavailable;
     var output: Output = output: {
-        transmit(child.channel, input) catch break :output .failed;
-        break :output response(a, child.channel) catch .failed;
+        transmit(child.channel, input) catch break :output .{ .retry = .operational };
+        break :output response(a, child.channel) catch .{ .retry = .operational };
     };
     _ = c.close(child.channel);
     var cost: u64 = 0;
@@ -107,9 +116,10 @@ pub fn run(a: std.mem.Allocator, input: Input, charge: u64) !Finished {
     if (status != 0 or cost > charge) {
         if (output == .cursor) a.free(output.cursor.bytes);
         if (status < 0 or cost > charge) return error.ReplayLimitUnavailable;
-        output = if (status == 1 and child.restricted == 0) .exhausted else .failed;
+        const exhausted = status == 1 and child.restricted == 0;
+        output = .{ .retry = if (exhausted) .exhausted else .operational };
     }
-    return .{ .output = output, .cost = cost };
+    return .{ .output = output, .child_cpu = cost };
 }
 
 fn verify(context: *anyopaque, digest: [32]u8) error{UnauthorizedCapsule}!void {
@@ -137,7 +147,13 @@ fn worker() !void {
     const runtime = try host.admitRuntime(a, parts[0], header.artifact);
     const prepared = try host.prepareWithRuntime(a, parts[1], runtime, .{});
     const replay = if (parts[3].len == 0)
-        C.openReplay(host, prepared, a, parts[2]) catch return sendVerdict(a, null)
+        C.openReplay(host, prepared, a, parts[2]) catch |err| switch (kosmos.Scope.code(err)) {
+            error.InvalidInput => return sendVerdict(a, .{ .incomplete = .{
+                .key = .{ .issuer = header.issuer, .sequence = header.sequence },
+                .reason = .capture,
+            } }),
+            else => return err,
+        }
     else
         try C.restoreReplay(host, prepared, a, parts[2], parts[3], .{
             .context = &header.authorized,
@@ -155,8 +171,9 @@ fn worker() !void {
     try send(0, cursor);
 }
 
-fn sendVerdict(a: std.mem.Allocator, verdict: ?C.Verdict) !void {
-    const bytes = if (verdict) |v| try std.json.Stringify.valueAlloc(a, v, .{}) else "";
+fn sendVerdict(a: std.mem.Allocator, verdict: C.Verdict) !void {
+    const bytes = try std.json.Stringify.valueAlloc(a, verdict, .{});
+    defer a.free(bytes);
     const reply: Response = .{ .cursor_bytes = 0, .verdict_bytes = bytes.len };
     try send(0, std.mem.asBytes(&reply));
     try send(0, bytes);

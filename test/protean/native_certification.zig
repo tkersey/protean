@@ -2230,6 +2230,48 @@ test "native_certification. a private staged workspace request parked incomplete
     }
 }
 
+test "native_certification. a failed successor allocation retains the settled replay cursor" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("alloc"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const job = try enqueueSteps(&namespace, &service);
+    owner.frozen = owner.now() + 200 * std.time.ns_per_s;
+    const previous = for (0..6) |_| {
+        try std.testing.expect(try service.certify());
+        const slice = try owner.slice(try onlyJob(owner));
+        if (slice.cursor_bytes != 0) break slice;
+    } else return error.ReplayDidNotAdvance;
+    const prior = try owner.ledger(job.task);
+    const pair = try owner.pairState(job.pair.toPair());
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    owner.probe.response_allocator = failing.allocator();
+    try std.testing.expect(try service.certify());
+    owner.probe.response_allocator = null;
+    try std.testing.expect(failing.has_induced_failure);
+    const retry = try onlyJob(owner);
+    const slice = try owner.slice(retry);
+    try std.testing.expectEqual(.pending, retry.phase);
+    try std.testing.expectEqual(job.key, retry.key);
+    try std.testing.expectEqual(previous.authorized_cursor, slice.authorized_cursor);
+    try std.testing.expectEqual(previous.cursor_bytes, slice.cursor_bytes);
+    try std.testing.expect(try hasEvidence(owner, job.key));
+    const paid = try owner.ledger(job.task);
+    try std.testing.expectEqual(job.key, paid.outstanding);
+    try std.testing.expect(paid.spent > prior.spent);
+    const paused = try owner.pairState(job.pair.toPair());
+    try std.testing.expectEqual(pair.incomplete, paused.incomplete);
+    _ = try drain(&service);
+    try std.testing.expect((try owner.ledger(job.task)).outstanding.empty());
+    const done = try owner.pairState(job.pair.toPair());
+    try std.testing.expectEqual(pair.agreements + 1, done.agreements);
+}
+
 test "native_certification. a superseding publication surrenders only its own subject right" {
     const a = std.testing.allocator;
     var fixture: IdentityFixture = undefined;

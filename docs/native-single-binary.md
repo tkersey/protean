@@ -331,7 +331,8 @@ process CPU limits. The first grant reserves two seconds, one for execution and
 one for kernel accounting granularity. Exhaustion retains the preceding cursor
 and doubles the grant required for the same step. The owner reconciles the
 child's user and system CPU from `wait4` and seals the next cursor or the
-verdict. Losing settlement burns the entire grant. Probation and request holds
+verdict. An operational failure keeps the evidence and last settled cursor for
+another slice. Losing settlement burns the entire grant. Probation and request holds
 draw on separate mandatory allocations.
 
 Freezing controller placement escrows the task ledger and selected replay

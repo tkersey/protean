@@ -295,6 +295,7 @@ const Probe = struct {
     burn: bool = false,
     completed_cursor: bool = false,
     slice_cost: u64 = 0,
+    response_allocator: ?std.mem.Allocator = null,
     tamper: ?*const fn ([]u8) void = null,
     verdict: ?*const fn (Verdict) Verdict = null,
 };
@@ -1569,27 +1570,42 @@ pub const Owner = struct {
             .issued => {},
         }
         if (builtin.is_test and self.probe.crash == .replay) return error.Crash;
-        var scratch = std.heap.ArenaAllocator.init(self.allocator);
-        defer scratch.deinit();
-        const a = scratch.allocator();
-        const result = try self.runSlice(a, job, right);
+        const receiver = if (builtin.is_test)
+            self.probe.response_allocator orelse self.allocator
+        else
+            self.allocator;
+        const result = self.runSlice(receiver, job, right) catch |err| switch (err) {
+            error.OutOfMemory, error.WorkerUnavailable => runner.Finished{
+                .output = .{ .retry = .operational },
+                .child_cpu = 0,
+            },
+            else => return err,
+        };
+        defer if (result.output == .cursor) receiver.free(result.output.cursor.bytes);
         if (builtin.is_test) {
             self.probe.completed_cursor = result.output == .cursor;
-            self.probe.slice_cost = result.cost;
+            self.probe.slice_cost = result.child_cpu;
             if (self.probe.crash == .verdict) return error.Crash;
         }
-        try self.reconcile(&job, &right, result);
-        self.serve(result.cost);
+        self.serve(try self.reconcile(&job, &right, result));
         return true;
     }
 
-    fn runSlice(self: *Owner, a: std.mem.Allocator, job: Job, right: Slice) !runner.Finished {
+    fn runSlice(
+        self: *Owner,
+        receiver: std.mem.Allocator,
+        job: Job,
+        right: Slice,
+    ) !runner.Finished {
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
         const id = std.mem.asBytes(&job.key);
         const origin_id = Origin.id(job.pair.artifact, job.image);
         const absent: runner.Finished = .{ .output = .{ .verdict = .{ .incomplete = .{
             .key = job.key.toKey(),
             .reason = .origin,
-        } } }, .cost = 0 };
+        } } }, .child_cpu = 0 };
         const encoded = try self.body(.origin, &origin_id, a) orelse return absent;
         const origin = try decode(Origin, encoded);
         const store = &self.namespace.store;
@@ -1603,10 +1619,14 @@ pub const Owner = struct {
         const runtime = store.object(a, code_ref, null) catch |err|
             return if (err == error.MissingArtifact) absent else err;
         const captured = try self.body(.evidence, id, a) orelse
-            return .{ .output = .{ .verdict = null }, .cost = 0 };
+            return .{ .output = .{ .verdict = .{ .incomplete = .{
+                .key = job.key.toKey(),
+                .reason = .capture,
+            } } }, .child_cpu = 0 };
         const cursor = try self.body(.adaptive_cursor, id, a) orelse "";
         if (cursor.len != right.cursor_bytes) return error.CorruptState;
-        return runner.run(a, .{
+        return runner.run(receiver, .{
+            .key = job.key.toKey(),
             .artifact = origin.runtime,
             .runtime = runtime,
             .image = image,
@@ -1618,7 +1638,12 @@ pub const Owner = struct {
         }, right.nanoseconds);
     }
 
-    fn reconcile(self: *Owner, job: *Job, right: *Slice, result: runner.Finished) !void {
+    fn reconcile(
+        self: *Owner,
+        job: *Job,
+        right: *Slice,
+        result: runner.Finished,
+    ) !u64 {
         const store = &self.namespace.store;
         try store.begin();
         defer store.rollback();
@@ -1634,57 +1659,62 @@ pub const Owner = struct {
         const held = try self.refreshAccount(job.task, self.now());
         errdefer _ = self.accounts.remove(job.task);
         const value = &held.ledger;
-        if (!std.meta.eql(value.outstanding, job.key) or result.cost > job.charged or
+        if (!std.meta.eql(value.outstanding, job.key) or result.child_cpu > job.charged or
             job.phase != .running or value.spent < job.charged) return error.CorruptState;
-        value.spent -= job.charged - result.cost;
-        job.spent +|= result.cost;
+        const output: runner.Output = switch (result.output) {
+            .verdict => |verdict| if (matchesAttempt(verdict, job.key.toKey(), job.pair.toPair()))
+                result.output
+            else
+                .{ .retry = .operational },
+            else => result.output,
+        };
+        try self.storeOutput(id, right, output);
+        const cost = result.child_cpu;
+        if (cost > job.charged) return error.ReplayLimitUnavailable;
+        value.spent -= job.charged - cost;
+        job.spent +|= cost;
         job.charged = 0;
         job.phase = .pending;
         var pair = try self.pairState(job.pair.toPair());
-        pair.replay_nanoseconds +|= result.cost;
-        switch (result.output) {
+        pair.replay_nanoseconds +|= cost;
+        switch (output) {
+            .verdict => |verdict| {
+                if (verdict == .mismatch)
+                    try Certification.importFence(self.host, verdict.mismatch.pair);
+                try self.dispose(&pair, job.*, .{ .verdict = verdict, .cost = job.spent });
+                value.outstanding = .{};
+                value.reserved = 0;
+            },
+            .retry, .cursor => {
+                try self.put(.pair, std.mem.asBytes(&pair.pair), pair);
+                try self.put(.job, id, job.*);
+                try self.put(.adaptive_slice, id, right.*);
+            },
+        }
+        try self.putLedger(value.*);
+        try self.namespace.commit("certification.reconcile");
+        return cost;
+    }
+
+    fn storeOutput(self: *Owner, id: []const u8, right: *Slice, output: runner.Output) !void {
+        const store = &self.namespace.store;
+        switch (output) {
             .cursor => |cursor| {
                 right.authorized_cursor = cursor.digest;
                 right.cursor_bytes = cursor.bytes.len;
                 try store.putCertification(@backingInt(Kind.adaptive_cursor), id, cursor.bytes);
                 right.nanoseconds = runner.minimum_charge;
             },
-            .exhausted => right.nanoseconds = std.math.mul(u64, right.nanoseconds, 2) catch
-                (std.math.maxInt(u64) / std.time.ns_per_s * std.time.ns_per_s),
-            .verdict, .failed => {
-                const verdict = if (result.output == .verdict)
-                    boundVerdict(job.*, result.output.verdict)
-                else
-                    null;
-                if (verdict) |known| if (known == .mismatch)
-                    try Certification.importFence(self.host, known.mismatch.pair);
-                try self.dispose(&pair, job.*, .{ .verdict = verdict, .cost = job.spent });
-                value.outstanding = .{};
-                value.reserved = 0;
+            .retry => |reason| switch (reason) {
+                .operational => {},
+                .exhausted => right.nanoseconds = std.math.mul(u64, right.nanoseconds, 2) catch
+                    (std.math.maxInt(u64) / std.time.ns_per_s * std.time.ns_per_s),
+            },
+            .verdict => {
                 for ([_]Kind{ .job, .evidence, .adaptive_cursor, .adaptive_slice }) |kind|
                     try store.deleteCertification(@backingInt(kind), id);
             },
         }
-        if (!value.outstanding.empty()) {
-            try self.put(.pair, std.mem.asBytes(&pair.pair), pair);
-            try self.put(.job, id, job.*);
-            try self.put(.adaptive_slice, id, right.*);
-        }
-        try self.putLedger(value.*);
-        try self.namespace.commit("certification.reconcile");
-    }
-
-    fn boundVerdict(job: Job, result: ?Verdict) ?Verdict {
-        const verdict = result orelse return null;
-        const key = job.key.toKey();
-        const pair = job.pair.toPair();
-        const bound = switch (verdict) {
-            .incomplete => |v| std.meta.eql(v.key, key),
-            .mismatch => |v| std.meta.eql(v.key, key) and std.meta.eql(v.pair, pair),
-            .agreement => |v| std.meta.eql(v.key, key) and v.pair != null and
-                std.meta.eql(v.pair.?, pair),
-        };
-        return if (bound) verdict else .{ .incomplete = .{ .key = key, .reason = .origin } };
     }
 
     fn start(self: *Owner, job: *Job) !void {
