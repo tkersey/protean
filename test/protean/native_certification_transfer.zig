@@ -605,7 +605,6 @@ test "native_certification. placement carries a selection made before settlement
     const selected = (try owner.selection(task)).?;
     try std.testing.expectEqual(certification.Id.of(choice), selected.key);
     try std.testing.expectEqual(10, (try owner.ledger(task)).reserved);
-    try cannotSelect(&destination, task);
     const certifier = owner.certifier();
     try destination.namespace.store.begin();
     defer destination.namespace.store.rollback();

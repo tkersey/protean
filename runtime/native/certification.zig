@@ -532,6 +532,7 @@ pub const Owner = struct {
             .context = self,
             .select = selectAttempt,
             .surrender = surrender,
+            .release = releaseCustody,
             .reserve_refusal = reserveRefusal,
             .refuse = refuseAttempt,
         };
@@ -927,7 +928,11 @@ pub const Owner = struct {
         }
         held.seen_at = instant;
         value.opportunities += 1;
-        if (!value.outstanding.empty()) return null;
+        if (!value.outstanding.empty()) {
+            if (!try self.reclaim(subject.task)) return null;
+            value.outstanding = .{};
+            value.reserved = 0;
+        }
         if (value.target == 0) value.target = value.opportunities + offset(value.*, estimate);
         if (value.opportunities < value.target or value.available() < estimate) return null;
         if (self.namespace.store.fenced) return error.StorageUnavailable;
@@ -956,9 +961,107 @@ pub const Owner = struct {
             .work = subject.work orelse @splat(0),
         });
         try self.putLedger(next);
+        const custody = &self.namespace.custody;
+        try custody.ensureUnusedCapacity(self.namespace.allocator, 1);
         try self.namespace.commit("certification.selection");
+        custody.putAssumeCapacity(custodyId(key), {});
         account_value.ledger.target = 0;
         return key;
+    }
+
+    fn custodyId(key: Key) [2]u64 {
+        return .{ key.issuer, key.sequence };
+    }
+
+    fn releaseCustody(context: *anyopaque, key: Key) void {
+        const self: *Owner = @ptrCast(@alignCast(context));
+        _ = self.namespace.custody.remove(custodyId(key));
+    }
+
+    fn live(self: *Owner, task: state.TaskId, chosen: Selection) !bool {
+        if (self.namespace.custody.contains(custodyId(chosen.key.toKey()))) return true;
+        for (self.namespace.refusals.entries.items) |entry| switch (entry.action) {
+            .refusal => |refusal| if (std.meta.eql(refusal.capture.key, chosen.key.toKey()) and
+                std.meta.eql(entry.subject.task, task)) return true,
+            .surrender => {},
+        };
+        const subject: Subject = .{
+            .task = task,
+            .work = if (chosen.has_work != 0) chosen.work else null,
+        };
+        return self.parked(subject, chosen.key);
+    }
+
+    fn parked(self: *Owner, subject: Subject, key: Id) !bool {
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        const journal = @import("placement_journal.zig");
+        if (try journal.custody(store, a, .{ .task = subject.task, .work = subject.work })) |held| {
+            var custody = held;
+            defer custody.deinit();
+            if (custody.value.phase == .away) return false;
+        }
+        const task = subject.task;
+        const item = subject.work orelse {
+            const id = state.controllerExecutionIdentity(task);
+            const Root = state.RootOperation;
+            const found = try parkRecord(Root, "root_operation", store, a, id, task);
+            var root = found orelse return false;
+            defer root.deinit();
+            return opens(root.value.pending, key);
+        };
+        const Residual = state.ControllerResidual;
+        if (try parkRecord(Residual, "controller_residual", store, a, item, task)) |found| {
+            var residual = found;
+            defer residual.deinit();
+            if (opens(residual.value.outer_operation, key)) return true;
+        }
+        const Work = @import("workspace_state.zig").Work;
+        var held = try parkRecord(Work, "workspace_work", store, a, item, task) orelse return false;
+        defer held.deinit();
+        const guard = held.value.guard orelse return opens(held.value.outer_operation, key);
+        return opens(held.value.outer_operation, key) or opens(guard.reference_operation, key);
+    }
+
+    fn parkRecord(
+        comptime T: type,
+        comptime kind: []const u8,
+        store: *@import("store.zig").Store,
+        a: std.mem.Allocator,
+        id: state.Digest,
+        task: state.TaskId,
+    ) !?@import("protean_contracts").Decoded(T) {
+        const bytes = try store.recordBytes(a, kind, id, task) orelse return null;
+        defer a.free(bytes);
+        return try @import("protean_contracts").decodeOwned(T, a, bytes);
+    }
+
+    fn opens(operation: ?state.OuterOperation, key: Id) bool {
+        const attempt = (operation orelse return false).attempt orelse return false;
+        return attempt.issuer == key.issuer and attempt.sequence == key.sequence;
+    }
+
+    fn reclaim(self: *Owner, task: state.TaskId) !bool {
+        const chosen = (try self.selection(task)) orelse return false;
+        if (try self.live(task, chosen)) return false;
+        if (!self.quiescent()) return false;
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        const current = (try self.selection(task)) orelse return false;
+        if (!std.meta.eql(current, chosen)) return false;
+        try self.forfeit(task, chosen);
+        try self.namespace.commit("certification.reclaim");
+        return true;
+    }
+
+    fn forfeit(self: *Owner, task: state.TaskId, chosen: Selection) !void {
+        var value = try self.loadLedger(task);
+        if (!std.meta.eql(value.outstanding, chosen.key)) return error.CorruptState;
+        try self.namespace.store.deleteCertification(@backingInt(Kind.adaptive_selection), &task);
+        value.outstanding = .{};
+        value.reserved = 0;
+        try self.putLedger(value);
     }
 
     fn offset(value: Ledger, estimate: u64) u64 {
@@ -1030,6 +1133,13 @@ pub const Owner = struct {
         const id = std.mem.asBytes(&value.outstanding);
         if (try self.selection(value.task)) |chosen| {
             if (!std.meta.eql(chosen.key, value.outstanding)) return error.CorruptState;
+            if (try self.live(value.task, chosen)) return;
+            try self.namespace.store.deleteCertification(
+                @backingInt(Kind.adaptive_selection),
+                &value.task,
+            );
+            value.outstanding = .{};
+            value.reserved = 0;
             return;
         }
         const bytes = try self.body(.job, id, self.allocator) orelse return error.CorruptState;
@@ -1927,6 +2037,7 @@ pub const Owner = struct {
         result.suspects = exposed.len;
         return result;
     }
+
 };
 
 fn divCeil(numerator: u64, denominator: u64) u64 {

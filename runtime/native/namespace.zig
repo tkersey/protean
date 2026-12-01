@@ -236,6 +236,7 @@ pub const Namespace = struct {
     attempt_keys: @import("certification.zig").AttemptKeys = .{},
     degraded_durability: bool = false,
     refusals: @import("certification.zig").Refusals = .{},
+    custody: std.AutoHashMapUnmanaged([2]u64, void) = .empty,
     close_status: union(enum) { owned: ?anyerror, released: ?anyerror } = .{ .owned = null },
 
     pub fn audit(
@@ -576,6 +577,7 @@ pub const Namespace = struct {
             try self.database.destroy();
             self.store.deinit();
             self.refusals.deinit(self.allocator);
+            self.custody.deinit(self.allocator);
             _ = c.close(self.lock);
             _ = c.close(self.directory);
             const failure = self.close_status.owned;

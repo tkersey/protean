@@ -720,6 +720,101 @@ test "native_certification. eligible wall credit omits the outage and counts the
 const adaptive_subject: certification.Subject = .{ .task = @splat(7) };
 const slice_charge = 2 * std.time.ns_per_s;
 
+fn reselect(
+    owner: *certification.Owner,
+    subject: certification.Subject,
+    estimate: u64,
+) !?certification.Key {
+    for (0..64) |_| {
+        owner.frozen = owner.now() + 10 * estimate;
+        if (try owner.adaptive(subject, estimate, owner.now())) |key| return key;
+    }
+    return null;
+}
+
+test "native_certification. a selection whose attempt vanished in a crash returns its right" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    const path = try fixture.path("vanished");
+    var chosen: certification.Key = undefined;
+    var estimate: u64 = undefined;
+    var pair: certification.Pair = undefined;
+    {
+        var namespace = try native.Namespace.open(a, std.testing.io, path);
+        defer expectCleanup(namespace.close());
+        var service = try fixture.open(&namespace, false);
+        defer expectCleanup(service.close(fixture.arena.allocator()));
+        const owner = service.certifier.?;
+        try warm(&service, a, certification.probation);
+        _ = try drain(&service);
+        pair = try rewrittenPair(a, owner);
+        estimate = (try owner.pairState(pair)).estimate;
+        owner.frozen = std.time.ns_per_s;
+        const first = try owner.adaptive(adaptive_subject, estimate, owner.now());
+        try std.testing.expectEqual(null, first);
+        chosen = (try reselect(owner, adaptive_subject, estimate)).?;
+    }
+    var namespace = try native.Namespace.open(a, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    const stranded = try owner.ledger(adaptive_subject.task);
+    try std.testing.expectEqual(certification.Id.of(chosen), stranded.outstanding);
+    owner.frozen = 1000 * std.time.ns_per_s;
+    const replacement = (try reselect(owner, adaptive_subject, estimate)) orelse
+        return error.SelectionStranded;
+    try std.testing.expect(!std.meta.eql(chosen, replacement));
+    const balance = try owner.ledger(adaptive_subject.task);
+    try std.testing.expectEqual(certification.Id.of(replacement), balance.outstanding);
+    try std.testing.expectEqual(estimate, balance.reserved);
+    try std.testing.expectEqual(stranded.selections + 1, balance.selections);
+    try std.testing.expectEqual(stranded.spent, balance.spent);
+    try std.testing.expectEqual(
+        certification.Id.of(replacement),
+        (try owner.selection(adaptive_subject.task)).?.key,
+    );
+}
+
+test "native_certification. a selection its driver released returns its right" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("released"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    try warm(&service, a, certification.probation);
+    _ = try drain(&service);
+    const pair = try rewrittenPair(a, owner);
+    const estimate = (try owner.pairState(pair)).estimate;
+    owner.frozen = std.time.ns_per_s;
+    const first = try owner.adaptive(adaptive_subject, estimate, owner.now());
+    try std.testing.expectEqual(null, first);
+    const chosen = (try reselect(owner, adaptive_subject, estimate)).?;
+    try std.testing.expectEqual(null, try reselect(owner, adaptive_subject, estimate));
+    try std.testing.expectEqual(
+        certification.Id.of(chosen),
+        (try owner.ledger(adaptive_subject.task)).outstanding,
+    );
+    const certifier = owner.certifier();
+    certifier.release.?(certifier.context, chosen);
+    try std.testing.expectEqual(
+        certification.Id.of(chosen),
+        (try owner.ledger(adaptive_subject.task)).outstanding,
+    );
+    const replacement = (try reselect(owner, adaptive_subject, estimate)) orelse
+        return error.SelectionStranded;
+    try std.testing.expect(!std.meta.eql(chosen, replacement));
+    const balance = try owner.ledger(adaptive_subject.task);
+    try std.testing.expectEqual(estimate, balance.reserved);
+    try std.testing.expectEqual(2, balance.selections);
+}
+
 test "native_certification. two local services serialize the outstanding adaptive right" {
     const a = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
@@ -2599,20 +2694,13 @@ test "native_certification. a superseding publication surrenders only its own su
     defer fixture.deinit();
     const path = try fixture.path("lost-settlement");
     const subject: certification.Subject = .{ .task = @splat(14), .work = @splat(8) };
-    const choice = choice: {
-        var namespace = try native.Namespace.open(a, std.testing.io, path);
-        defer expectCleanup(namespace.close());
-        var service = try fixture.open(&namespace, false);
-        defer expectCleanup(service.close(a));
-        const owner = service.certifier.?;
-        try std.testing.expectEqual(null, try owner.adaptive(subject, 10, 1));
-        break :choice (try owner.adaptive(subject, 10, 101)).?;
-    };
     var namespace = try native.Namespace.open(a, std.testing.io, path);
     defer expectCleanup(namespace.close());
     var service = try fixture.open(&namespace, false);
     defer expectCleanup(service.close(a));
     const owner = service.certifier.?;
+    try std.testing.expectEqual(null, try owner.adaptive(subject, 10, 1));
+    const choice = (try owner.adaptive(subject, 10, 101)).?;
     const source = service.roots.source();
     const other: certification.Subject = .{ .task = subject.task };
     try std.testing.expectEqual(null, try owner.adaptive(other, 1, 200));

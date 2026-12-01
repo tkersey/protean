@@ -170,6 +170,7 @@ pub const Certifier = struct {
         Source,
     ) anyerror!?Certification.Key,
     surrender: ?*const fn (*anyopaque, Subject, Certification.Key) anyerror!void = null,
+    release: ?*const fn (*anyopaque, Certification.Key) void = null,
     reserve_refusal: *const fn (*anyopaque) anyerror!void,
     refuse: *const fn (*anyopaque, Subject, Attempt, Source) anyerror!void,
 };
@@ -216,6 +217,7 @@ const Storage = struct {
     meter: Meter = .{},
     owned: ?Owned = null,
     armed: ?Armed = null,
+    custody: ?Certification.Key = null,
     evidence: ?[]u8 = null,
     watch: Watch = unwatched,
     counted: Counted = uncounted,
@@ -642,6 +644,7 @@ pub const Driver = opaque {
         const owner = self.storage();
         if (owner.evidence) |record| owner.parent.free(record);
         owner.evidence = null;
+        if (owner.armed == null) self.relinquish();
         if (owner.checkpoint) |previous| owner.parent.free(previous.state);
         owner.checkpoint = null;
         if (owner.capsule) |previous| owner.parent.free(previous.capsule);
@@ -884,6 +887,7 @@ pub const Driver = opaque {
     fn overflowed(self: *Driver, err: anyerror) !bool {
         if (self.storage().armed == null or !physical(err)) return false;
         const discarded = try self.evidence(std.heap.page_allocator);
+        defer self.relinquish();
         if (discarded) |attempt| {
             defer std.heap.page_allocator.free(attempt.record);
             try self.surrender(attempt.key);
@@ -932,11 +936,26 @@ pub const Driver = opaque {
             pair,
             self.source(),
         )) orelse return;
+        self.hold(key);
         Certification.arm(host, owner.resident, key) catch |err| {
+            defer self.relinquish();
             try self.surrender(key);
             return err;
         };
         owner.armed = .{ .key = key, .pair = pair };
+    }
+    fn hold(self: *Driver, key: Certification.Key) void {
+        const owner = self.storage();
+        if (owner.custody) |held| if (std.meta.eql(held, key)) return;
+        self.relinquish();
+        owner.custody = key;
+    }
+    fn relinquish(self: *Driver) void {
+        const owner = self.storage();
+        const key = owner.custody orelse return;
+        owner.custody = null;
+        const owned = owner.owned orelse return;
+        if (owned.certifier.release) |give| give(owned.certifier.context, key);
     }
     fn surrender(self: *Driver, key: Certification.Key) !void {
         const owned = self.storage().owned orelse return;
@@ -950,6 +969,7 @@ pub const Driver = opaque {
         const evidence_bytes = try Certification.evidence(host, owner.resident, output, armed.key);
         owner.armed = null;
         const record = evidence_bytes orelse {
+            defer self.relinquish();
             try self.surrender(armed.key);
             return null;
         };
@@ -971,6 +991,7 @@ pub const Driver = opaque {
         const owned = owner.owned orelse return;
         if (owner.armed == null) return;
         const attempt = (try self.evidence(owner.parent)) orelse return;
+        defer self.relinquish();
         if (physical(err)) {
             defer owner.parent.free(attempt.record);
             return self.surrender(attempt.key);
@@ -988,6 +1009,7 @@ pub const Driver = opaque {
         if (owner.armed != null) return error.InvalidState;
         try Certification.adopt(owner.host(), owner.resident, attempt.record);
         owner.armed = .{ .key = attempt.key, .pair = attempt.pair };
+        self.hold(attempt.key);
     }
     pub fn close(self: *Driver) !void {
         const owner = self.storage();
@@ -1006,6 +1028,7 @@ pub const Driver = opaque {
     }
     fn finish(self: *Driver) !void {
         const owner = self.storage();
+        owner.armed = null;
         self.clearReceipt();
         owner.live = false;
         owner.program.storage().residents -= 1;
