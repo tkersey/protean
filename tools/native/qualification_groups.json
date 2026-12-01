@@ -41,7 +41,7 @@
   ],
   "workspace": [
     ["CTX-01"],
-    ["WORK-C07"],
+    ["WORK-C07", "WORK-C09"],
     ["BUILD-", "WORK-C03", "WORK-06", "WORK-08", "exposure carries", "workspace commands", "deep recursive workspace"],
     ["WORK-01", "AUT-07", "OWN-02"],
     ["collected history", "WORK-14", "delegated model interpretation"]
