@@ -231,6 +231,7 @@ pub const Namespace = struct {
     lock: c_int,
     database: *sqlite.Database,
     store: journal.Store,
+    replay_active: std.atomic.Value(u64) = .init(0),
     identity: [32]u8,
     attempt_keys: @import("certification.zig").AttemptKeys = .{},
     degraded_durability: bool = false,

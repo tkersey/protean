@@ -1,4 +1,7 @@
 #define _DARWIN_C_SOURCE
+#ifndef __APPLE__
+#define _GNU_SOURCE
+#endif
 #include "native_c.h"
 #include <errno.h>
 #include <string.h>
@@ -72,4 +75,119 @@ int protean_native_sync(int fd) {
 #else
     return fsync(fd);
 #endif
+}
+
+#include <errno.h>
+#include <sys/time.h>
+#include <sys/resource.h>
+#include <pthread.h>
+#include <sys/wait.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
+__attribute__((weak, noinline)) int protean_replay_worker(void) { return 126; }
+
+__attribute__((constructor)) static void protean_replay_entry(void) {
+    const char *mode = getenv("PROTEAN_CERTIFICATION_WORKER");
+    if (mode == NULL || strcmp(mode, "replay-v1") != 0) return;
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_CPU, &limit) != 0 ||
+        limit.rlim_cur == RLIM_INFINITY || limit.rlim_cur != limit.rlim_max) _exit(126);
+    _exit(protean_replay_worker());
+}
+
+int protean_replay_launch(uint64_t seconds, struct protean_replay_child *child) {
+    struct rlimit inherited;
+    if (getrlimit(RLIMIT_CPU, &inherited) != 0) return -1;
+    child->restricted = seconds > inherited.rlim_cur;
+    if (child->restricted) seconds = inherited.rlim_cur;
+    const char *path = "/proc/self/exe";
+#ifdef __APPLE__
+    uint32_t size = 0;
+    if (_NSGetExecutablePath(NULL, &size) != -1 || size == 0) return -1;
+    char *allocated = malloc(size);
+    if (!allocated) return -1;
+    if (_NSGetExecutablePath(allocated, &size) != 0) { free(allocated); return -1; }
+    path = allocated;
+#endif
+    int fds[2], status = -1;
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == -1) goto done;
+    if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) == -1 ||
+        fcntl(fds[1], F_SETFD, FD_CLOEXEC) == -1) goto fail;
+#ifdef __APPLE__
+    int yes = 1;
+    if (setsockopt(fds[0], SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)) ||
+        setsockopt(fds[1], SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes))) goto fail;
+#endif
+    sigset_t blocked, previous;
+    sigfillset(&blocked);
+    if (pthread_sigmask(SIG_SETMASK, &blocked, &previous) != 0) goto fail;
+#ifdef __APPLE__
+    pid_t pid = vfork();
+#else
+    pid_t pid = _Fork();
+#endif
+    if (pid != 0) pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    if (pid == -1) goto fail;
+    if (pid == 0) {
+        struct sigaction action = { .sa_handler = SIG_DFL };
+        sigset_t mask;
+        struct rlimit limit = { .rlim_cur = seconds, .rlim_max = seconds };
+        char *args[] = { (char *)path, NULL };
+        char *env[] = { "PROTEAN_CERTIFICATION_WORKER=replay-v1", NULL };
+        if (setrlimit(RLIMIT_CPU, &limit) != 0) _exit(126);
+        close(fds[0]);
+        sigemptyset(&action.sa_mask);
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGXCPU);
+        sigaddset(&mask, SIGPROF);
+        sigaddset(&mask, SIGALRM);
+        if (sigaction(SIGXCPU, &action, NULL) || sigaction(SIGPROF, &action, NULL) ||
+            sigaction(SIGALRM, &action, NULL) ||
+            sigprocmask(SIG_UNBLOCK, &mask, NULL)) _exit(126);
+        struct itimerval timer = { .it_value = { .tv_sec = (time_t)seconds, .tv_usec = 0 } };
+        if (seconds == 0 || setitimer(ITIMER_REAL, &timer, NULL) != 0 ||
+            setitimer(ITIMER_PROF, &timer, NULL) != 0) _exit(126);
+        if (dup2(fds[1], STDIN_FILENO) == -1 ||
+            fcntl(STDIN_FILENO, F_SETFD, 0) == -1) _exit(126);
+        if (fds[1] != STDIN_FILENO) close(fds[1]);
+        execve(path, args, env);
+        _exit(126);
+    }
+    close(fds[1]);
+    child->channel = fds[0];
+    child->pid = pid;
+    status = 0;
+    goto done;
+fail:
+    close(fds[0]);
+    close(fds[1]);
+done:
+#ifdef __APPLE__
+    free(allocated);
+#endif
+    return status;
+}
+
+ssize_t protean_replay_send(int fd, const void *bytes, size_t size) {
+#ifdef MSG_NOSIGNAL
+    return send(fd, bytes, size, MSG_NOSIGNAL);
+#else
+    return send(fd, bytes, size, 0);
+#endif
+}
+
+int protean_replay_wait(int pid, uint64_t *nanoseconds) {
+    struct rusage usage;
+    int status;
+    while (wait4(pid, &status, 0, &usage) < 0) if (errno != EINTR) return -1;
+    uint64_t seconds = (uint64_t)usage.ru_utime.tv_sec + (uint64_t)usage.ru_stime.tv_sec;
+    uint64_t micros = (uint64_t)usage.ru_utime.tv_usec + (uint64_t)usage.ru_stime.tv_usec;
+    *nanoseconds = seconds * 1000000000 + micros * 1000;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
+    if (WIFSIGNALED(status) && (WTERMSIG(status) == SIGPROF || WTERMSIG(status) == SIGALRM ||
+        WTERMSIG(status) == SIGXCPU || WTERMSIG(status) == SIGKILL))
+        return 1;
+    return 2;
 }

@@ -1,0 +1,168 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const c = @import("native_c");
+const kosmos = @import("kosmos");
+const C = kosmos.Diagnostics.Certification;
+
+pub const minimum_charge = 2 * std.time.ns_per_s;
+
+pub const Input = struct {
+    artifact: [32]u8,
+    authorized: [32]u8,
+    runtime: []const u8,
+    image: []const u8,
+    record: []const u8,
+    cursor: []const u8,
+    fuel: u64,
+    burn: bool = false,
+};
+
+const Header = extern struct {
+    artifact: [32]u8,
+    authorized: [32]u8,
+    sizes: [4]u64,
+    fuel: u64,
+    burn: u64,
+};
+
+const Cursor = struct { bytes: []u8, digest: [32]u8 };
+pub const Output = union(enum) { verdict: ?C.Verdict, cursor: Cursor, exhausted, failed };
+pub const Finished = struct { output: Output, cost: u64 };
+const Response = extern struct {
+    cursor_bytes: u64,
+    verdict_bytes: u64,
+    digest: [32]u8 = @splat(0),
+};
+
+fn receive(fd: c_int, bytes: []u8) !void {
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const count = c.read(fd, bytes[offset..].ptr, bytes.len - offset);
+        if (count < 0 and std.c.errno(count) == .INTR) continue;
+        if (count <= 0) return error.WorkerDisconnected;
+        offset += @intCast(count);
+    }
+}
+
+fn send(fd: c_int, bytes: []const u8) !void {
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const count = c.protean_replay_send(fd, bytes[offset..].ptr, bytes.len - offset);
+        if (count < 0 and std.c.errno(count) == .INTR) continue;
+        if (count <= 0) return error.WorkerDisconnected;
+        offset += @intCast(count);
+    }
+}
+
+fn recvAllocated(a: std.mem.Allocator, fd: c_int, size: u64) ![]u8 {
+    const bytes = try a.alloc(u8, std.math.cast(usize, size) orelse return error.Overflow);
+    errdefer a.free(bytes);
+    try receive(fd, bytes);
+    return bytes;
+}
+
+fn transmit(fd: c_int, input: Input) !void {
+    const header: Header = .{
+        .artifact = input.artifact,
+        .authorized = input.authorized,
+        .sizes = .{ input.runtime.len, input.image.len, input.record.len, input.cursor.len },
+        .fuel = input.fuel,
+        .burn = @intFromBool(input.burn),
+    };
+    try send(fd, std.mem.asBytes(&header));
+    for ([4][]const u8{ input.runtime, input.image, input.record, input.cursor }) |part|
+        try send(fd, part);
+}
+
+fn response(a: std.mem.Allocator, fd: c_int) !Output {
+    var sizes: Response = undefined;
+    try receive(fd, std.mem.asBytes(&sizes));
+    if (sizes.cursor_bytes > 0) {
+        if (sizes.verdict_bytes != 0) return error.InvalidResponse;
+        return .{ .cursor = .{
+            .bytes = try recvAllocated(a, fd, sizes.cursor_bytes),
+            .digest = sizes.digest,
+        } };
+    }
+    if (sizes.verdict_bytes == 0) return .{ .verdict = null };
+    const bytes = try recvAllocated(a, fd, sizes.verdict_bytes);
+    defer a.free(bytes);
+    var parsed = try std.json.parseFromSlice(C.Verdict, a, bytes, .{});
+    defer parsed.deinit();
+    return .{ .verdict = parsed.value };
+}
+
+pub fn run(a: std.mem.Allocator, input: Input, charge: u64) !Finished {
+    std.debug.assert(charge >= minimum_charge and charge % std.time.ns_per_s == 0);
+    const seconds = charge / std.time.ns_per_s - 1;
+    var child: c.struct_protean_replay_child = undefined;
+    if (c.protean_replay_launch(seconds, &child) != 0) return error.WorkerUnavailable;
+    var output: Output = output: {
+        transmit(child.channel, input) catch break :output .failed;
+        break :output response(a, child.channel) catch .failed;
+    };
+    _ = c.close(child.channel);
+    var cost: u64 = 0;
+    const status = c.protean_replay_wait(child.pid, &cost);
+    if (status != 0 or cost > charge) {
+        if (output == .cursor) a.free(output.cursor.bytes);
+        if (status < 0 or cost > charge) return error.ReplayLimitUnavailable;
+        output = if (status == 1 and child.restricted == 0) .exhausted else .failed;
+    }
+    return .{ .output = output, .cost = cost };
+}
+
+fn verify(context: *anyopaque, digest: [32]u8) error{UnauthorizedCapsule}!void {
+    const admitted: *const [32]u8 = @ptrCast(@alignCast(context));
+    if (!std.mem.eql(u8, admitted, &digest)) return error.UnauthorizedCapsule;
+}
+
+fn worker() !void {
+    const a = std.heap.c_allocator;
+    var header: Header = undefined;
+    try receive(0, std.mem.asBytes(&header));
+    if (builtin.is_test and header.burn == 1) {
+        var now: std.c.timespec = undefined;
+        while (std.c.clock_gettime(.PROCESS_CPUTIME_ID, &now) == 0) {
+            if (now.sec >= 2 and (now.sec > 2 or now.nsec >= 250_000_000)) break;
+        }
+    }
+    var parts: [4][]u8 = undefined;
+    for (&parts, header.sizes) |*part, size| part.* = try recvAllocated(a, 0, size);
+    const host = try C.createHost(a, .{
+        .prepared = 1,
+        .runtime = 1,
+        .resident = 0,
+    }, 1);
+    const runtime = try host.admitRuntime(a, parts[0], header.artifact);
+    const prepared = try host.prepareWithRuntime(a, parts[1], runtime, .{});
+    const replay = if (parts[3].len == 0)
+        C.openReplay(host, prepared, a, parts[2]) catch return sendVerdict(a, null)
+    else
+        try C.restoreReplay(host, prepared, a, parts[2], parts[3], .{
+            .context = &header.authorized,
+            .verify = verify,
+        });
+    const result = try C.advanceReplay(host, replay, header.fuel);
+    if (result.verdict) |verdict| return sendVerdict(a, verdict);
+    const cursor = try C.saveReplay(host, replay, a);
+    const reply: Response = .{
+        .cursor_bytes = cursor.len,
+        .verdict_bytes = 0,
+        .digest = @import("protean_content").digest(cursor),
+    };
+    try send(0, std.mem.asBytes(&reply));
+    try send(0, cursor);
+}
+
+fn sendVerdict(a: std.mem.Allocator, verdict: ?C.Verdict) !void {
+    const bytes = if (verdict) |v| try std.json.Stringify.valueAlloc(a, v, .{}) else "";
+    const reply: Response = .{ .cursor_bytes = 0, .verdict_bytes = bytes.len };
+    try send(0, std.mem.asBytes(&reply));
+    try send(0, bytes);
+}
+
+export fn protean_replay_worker() callconv(.c) c_int {
+    worker() catch return 1;
+    return 0;
+}

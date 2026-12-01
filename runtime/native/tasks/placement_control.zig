@@ -655,10 +655,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !std.meta.eql(saved.value.owner, try placementSite(self)) or
                 !std.meta.eql(saved.value.intent.?.transfer, transfer))
                 return error.InvalidTransfer;
+            const aborted = saved.value.intent.?;
             saved.value.phase = .local;
             saved.value.intent = null;
             try store(self).begin();
             defer store(self).rollback();
+            if (self.certifier) |owner|
+                try @import("../adaptive_transfer.zig").closeEscrow(owner, aborted, .restore);
             try journal.putCustody(store(self), a, saved.value);
             try self.namespace.commit("placement.withdraw-unsent");
         }

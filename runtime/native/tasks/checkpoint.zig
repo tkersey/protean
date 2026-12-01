@@ -204,17 +204,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try acceptImportedCustody(self, a, value, original_runtime, placement);
             try retireImportedCustody(self, a, value.id, reader.manifest.value.records.items);
             try publishImportedCustody(self, a, &value, placement, accepted_custody);
-            try @import("request_stage.zig").importParked(
-                a,
-                store(self),
-                value.id,
-                reader.manifest.value.records.items,
-            );
-            try @import("../certification_archive.zig").admit(
-                self.certifier orelse return error.InvalidState,
-                value.id,
-                reader.manifest.value.certification,
-            );
+            try restoreCertification(self, a, value.id, &reader, placement);
             return publishCheckpointImport(
                 self,
                 a,
@@ -225,6 +215,32 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 reader.identity,
                 reader.manifest.value.build,
                 placement,
+            );
+        }
+        fn restoreCertification(
+            self: *Self,
+            a: std.mem.Allocator,
+            task: state.TaskId,
+            reader: *const archive_api.Reader,
+            placement: ?PlacementImport,
+        ) !void {
+            const owner = self.certifier orelse return error.InvalidState;
+            try @import("request_stage.zig").importParked(
+                a,
+                store(self),
+                task,
+                reader.manifest.value.records.items,
+            );
+            try @import("../certification_archive.zig").admit(
+                owner,
+                task,
+                reader.manifest.value.certification,
+            );
+            try @import("../adaptive_transfer.zig").accepted(
+                owner,
+                task,
+                if (placement) |p| p.offer.value.intent else null,
+                reader.grant,
             );
         }
         fn validateImportedArchive(
@@ -269,11 +285,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return error.InvalidTransfer;
                 if (transfer.peer.archive_limit) |limit| if (reader.bytes > limit)
                     return error.Capacity;
-                try transfer.peer.disclose(
-                    transfer.peer.context,
-                    transfer.offer.value.intent.subject,
-                    reader.manifest.value.objects.items,
-                );
+                try reader.disclose(a, transfer.peer, transfer.offer.value.intent.subject);
                 const Request = struct {
                     method: state.Method,
                     archive: state.Digest,

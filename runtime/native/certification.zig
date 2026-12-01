@@ -6,6 +6,7 @@ const evaluator = @import("protean_evaluator");
 const state = @import("state.zig");
 const Namespace = @import("namespace.zig").Namespace;
 
+const runner = @import("certification_runner.zig");
 const Certification = kosmos.Diagnostics.Certification;
 pub const Key = Certification.Key;
 pub const Pair = Certification.Pair;
@@ -44,6 +45,10 @@ pub const Kind = enum(u8) {
     policy = 8,
     refusal_overflow = 9,
     request_stage = 16,
+    adaptive_slice = 10,
+    adaptive_cursor = 11,
+    adaptive_transfer = 12,
+    adaptive_authority = 13,
 };
 
 pub const Code = extern struct {
@@ -103,7 +108,7 @@ pub const PairState = extern struct {
 
 pub const Obligation = enum(u64) { probation, adaptive };
 pub const Outcome = enum(u64) { publication, refusal };
-pub const Phase = enum(u64) { pending, running };
+pub const Phase = enum(u64) { pending, running, residual };
 
 pub const Job = extern struct {
     key: Id,
@@ -127,6 +132,17 @@ pub const Job = extern struct {
     pub fn subject(self: Job) Subject {
         return .{ .task = self.task, .work = if (self.has_work != 0) self.work else null };
     }
+};
+
+pub const Slice = extern struct {
+    task: state.TaskId,
+    key: Id,
+    worker_epoch: [16]u8 = @splat(0),
+    number: u64 = 0,
+    fuel: u64 = 1,
+    nanoseconds: u64 = runner.minimum_charge,
+    authorized_cursor: state.Digest = @splat(0),
+    cursor_bytes: u64 = 0,
 };
 
 pub const Exposure = extern struct {
@@ -241,6 +257,7 @@ pub const Statistics = struct {
     suspects: u64 = 0,
     pending: u64 = 0,
     interrupted: u64 = 0,
+    residual: u64 = 0,
     lost: u64 = 0,
 };
 
@@ -273,6 +290,9 @@ const Probe = struct {
     crash: ?Point = null,
     cost: ?u64 = null,
     staged: ?*const fn () anyerror!void = null,
+    burn: bool = false,
+    completed_cursor: bool = false,
+    slice_cost: u64 = 0,
     tamper: ?*const fn ([]u8) void = null,
     verdict: ?*const fn (Verdict) Verdict = null,
 };
@@ -284,7 +304,18 @@ const Program = struct {
     owned: bool,
 };
 const Selection = struct { key: Key, subject: Subject, estimate: u64 };
+pub const Authority = extern struct {
+    epoch: state.Digest = @splat(0),
+    explicit: u64 = 0,
+    admitted: u64 = 1,
+
+    pub fn local(self: Authority) bool {
+        return self.admitted == 1;
+    }
+};
+
 const Account = struct {
+    epoch: state.Digest = @splat(0),
     ledger: Ledger,
     accrued_at: u64 = 0,
     seen_at: u64 = 0,
@@ -577,6 +608,7 @@ pub const Owner = struct {
             if (!held.owned) continue;
             for (rows) |row| {
                 const job = try decode(Job, row);
+                if (job.phase == .residual) continue;
                 if (std.meta.eql(job.pair.artifact, held.artifact) and
                     std.meta.eql(job.image, held.image.digest)) continue :slots;
             }
@@ -704,6 +736,73 @@ pub const Owner = struct {
         return entry.value_ptr;
     }
 
+    pub fn budgetAuthority(self: *Owner, task: state.TaskId) !Authority {
+        const row = try self.body(.adaptive_authority, &task, self.allocator) orelse
+            return self.initialBudgetAuthority(task);
+        defer self.allocator.free(row);
+        const known = try decode(Authority, row);
+        if (known.explicit != 1 or known.admitted > 1) return error.CorruptState;
+        return known;
+    }
+
+    fn initialBudgetAuthority(self: *Owner, task: state.TaskId) !Authority {
+        const store = &self.namespace.store;
+        var source = try store.database.prepare(
+            "SELECT 1 FROM tasks WHERE id=? EXCEPT SELECT 1 FROM local_admissions WHERE task=?",
+            &.{ .{ .blob = &task }, .{ .blob = &task } },
+        );
+        defer source.deinit();
+        if (try source.step() == .row) return .{ .admitted = 0 };
+        const journal = @import("placement_journal.zig");
+        var custody = try journal.custody(store, self.allocator, .{ .task = task }) orelse
+            return .{};
+        defer custody.deinit();
+        return .{ .admitted = @intFromBool(custody.value.phase == .local and
+            std.meta.eql(custody.value.owner.namespace, self.namespace.identity)) };
+    }
+
+    pub fn setBudgetAuthority(
+        self: *Owner,
+        task: state.TaskId,
+        epoch: state.Digest,
+        local: bool,
+    ) !void {
+        _ = self.accounts.remove(task);
+        try self.put(.adaptive_authority, &task, Authority{
+            .epoch = epoch,
+            .admitted = @intFromBool(local),
+            .explicit = 1,
+        });
+    }
+
+    pub fn freezeBalance(self: *Owner, task: state.TaskId) !Ledger {
+        return (try self.refreshAccount(task, self.now())).ledger;
+    }
+
+    fn refreshAccount(self: *Owner, task: state.TaskId, instant: u64) !*Account {
+        const account_value = try self.account(task);
+        const stored = try self.loadLedger(task);
+        const authority = try self.budgetAuthority(task);
+        if (!authority.local() or !std.meta.eql(authority.epoch, account_value.epoch)) {
+            account_value.* = .{ .ledger = stored, .epoch = authority.epoch };
+        }
+        if (authority.local() and stored.closed == 0) accrue(account_value, instant);
+        account_value.ledger = observedLedger(account_value.ledger, stored);
+        return account_value;
+    }
+
+    fn observedLedger(local: Ledger, stored: Ledger) Ledger {
+        if (stored.closed != 0) return stored;
+        var value = local;
+        value.spent = stored.spent;
+        value.lost = stored.lost;
+        value.reserved = stored.reserved;
+        value.outstanding = stored.outstanding;
+        value.earned = @max(value.earned, stored.earned);
+        value.selections = stored.selections;
+        return value;
+    }
+
     fn loadLedger(self: *Owner, task: state.TaskId) !Ledger {
         const bytes = try self.namespace.store.certification(
             self.allocator,
@@ -715,8 +814,13 @@ pub const Owner = struct {
     }
 
     pub fn ledger(self: *Owner, task: state.TaskId) !Ledger {
-        if (self.accounts.get(task)) |held| return held.ledger;
-        return self.loadLedger(task);
+        const stored = try self.loadLedger(task);
+        if (self.accounts.get(task)) |held| {
+            const authority = try self.budgetAuthority(task);
+            if (authority.local() and std.meta.eql(authority.epoch, held.epoch))
+                return observedLedger(held.ledger, stored);
+        }
+        return stored;
     }
 
     fn putLedger(self: *Owner, value: Ledger) !void {
@@ -767,7 +871,8 @@ pub const Owner = struct {
     }
 
     pub fn adaptive(self: *Owner, subject: Subject, estimate: u64, instant: u64) !?Key {
-        const held = try self.account(subject.task);
+        if (!(try self.budgetAuthority(subject.task)).local()) return null;
+        const held = try self.refreshAccount(subject.task, instant);
         const value = &held.ledger;
         if (value.closed != 0) return null;
         if (value.eligible == 0) {
@@ -813,8 +918,9 @@ pub const Owner = struct {
         if (!std.meta.eql(chosen.key, key)) return null;
         held.selection = null;
         const value = &held.ledger;
-        if (!value.outstanding.empty() or value.closed != 0) return null;
-        value.reserved +|= chosen.estimate;
+        if (!value.outstanding.empty() or value.closed != 0 or value.available() < chosen.estimate)
+            return null;
+        value.reserved += chosen.estimate;
         value.outstanding = .of(key);
         value.selections += 1;
         return chosen.estimate;
@@ -837,14 +943,39 @@ pub const Owner = struct {
     }
 
     pub fn close(self: *Owner, task: state.TaskId) !void {
-        var value = if (self.accounts.getPtr(task)) |held| current: {
-            accrue(held, self.now());
-            break :current held.ledger;
-        } else try self.loadLedger(task);
+        if (!(try self.budgetAuthority(task)).local()) return;
+        var value = (try self.refreshAccount(task, self.now())).ledger;
         _ = self.accounts.remove(task);
         if (value.eligible == 0 and value.outstanding.empty()) return;
         value.closed = 1;
+        try self.closeResidual(&value);
         try self.putLedger(value);
+    }
+
+    fn closeResidual(self: *Owner, value: *Ledger) !void {
+        if (value.outstanding.empty()) return;
+        if (self.namespace.replay_active.load(.acquire) == value.outstanding.sequence) return;
+        const id = std.mem.asBytes(&value.outstanding);
+        const bytes = try self.body(.job, id, self.allocator) orelse return error.CorruptState;
+        defer self.allocator.free(bytes);
+        var job = try decode(Job, bytes);
+        const right = try self.slice(job);
+        if (right.nanoseconds <= value.earned -| value.spent) return;
+        interruptCharge(&job, value);
+        job.phase = .residual;
+        try self.put(.job, id, job);
+        try self.put(.adaptive_slice, id, right);
+        value.outstanding = .{};
+        value.reserved = 0;
+    }
+
+    pub fn interruptCharge(job: *Job, value: *Ledger) void {
+        if (job.phase != .running) return;
+        value.lost +|= job.charged;
+        job.spent +|= job.charged;
+        job.lost +|= job.charged;
+        job.phase = .pending;
+        job.charged = 0;
     }
 
     pub fn rejected(self: *Owner, used: ?Certified) !bool {
@@ -997,6 +1128,8 @@ pub const Owner = struct {
         outcome: Outcome,
         held: ?Held,
     ) !bool {
+        if (self.accounts.contains(subject.task))
+            _ = try self.refreshAccount(subject.task, self.now());
         var value = try self.pairState(pair);
         var queued = false;
         const probationary = value.publications < probation;
@@ -1249,40 +1382,38 @@ pub const Owner = struct {
 
     pub fn work(self: *Owner) !bool {
         if (!self.quiescent()) return false;
-        const next = (try self.nextJob()) orelse {
-            self.queued = 0;
-            return false;
-        };
-        const started = self.now();
-        var job = next.job;
-        try self.start(&job);
-        const compared = switch (next.program) {
-            .prepared => |prepared| try self.replayJob(prepared, job),
-            .lost => Compared{ .verdict = .{ .incomplete = .{
-                .key = job.key.toKey(),
-                .reason = .origin,
-            } }, .cost = 0 },
-            .unavailable => unreachable,
-        };
-        try self.finish(job, compared);
-        self.queued -|= 1;
-        self.serve(@max(self.now() -| started, compared.cost));
-        return true;
-    }
-
-    const Next = struct { job: Job, program: Resolved };
-
-    fn nextJob(self: *Owner) !?Next {
         const queued = try self.jobs(self.allocator);
         defer self.allocator.free(queued);
+        self.queued = queued.len;
         std.mem.sort(Job, queued, {}, earlier);
         for (queued) |job| {
-            if (!try self.funded(job)) continue;
+            if (job.phase == .residual) {
+                self.queued -|= 1;
+                continue;
+            }
+            if (job.obligation == .adaptive) {
+                if (try self.advanceAdaptive(job)) return true;
+                continue;
+            }
             const resolved = try self.resolve(job);
             if (resolved == .unavailable) continue;
-            return .{ .job = job, .program = resolved };
+            const started = self.now();
+            var selected = job;
+            try self.start(&selected);
+            const compared = switch (resolved) {
+                .prepared => |prepared| try self.replayJob(prepared, selected),
+                .lost => Compared{ .verdict = .{ .incomplete = .{
+                    .key = job.key.toKey(),
+                    .reason = .origin,
+                } }, .cost = 0 },
+                .unavailable => unreachable,
+            };
+            try self.finish(selected, compared);
+            self.queued -|= 1;
+            self.serve(@max(self.now() -| started, compared.cost));
+            return true;
         }
-        return null;
+        return false;
     }
 
     fn earlier(_: void, job: Job, other: Job) bool {
@@ -1291,11 +1422,196 @@ pub const Owner = struct {
         return job.key.sequence < other.key.sequence;
     }
 
-    fn funded(self: *Owner, job: Job) !bool {
-        if (job.obligation == .probation or job.runs == 0) return true;
-        const held = try self.account(job.task);
-        accrue(held, self.now());
-        return held.ledger.available() >= job.estimate;
+    fn body(self: *Owner, kind: Kind, id: []const u8, a: std.mem.Allocator) !?[]u8 {
+        return self.namespace.store.certification(a, @backingInt(kind), id);
+    }
+
+    pub fn slice(self: *Owner, job: Job) !Slice {
+        const bytes = try self.body(.adaptive_slice, std.mem.asBytes(&job.key), self.allocator);
+        const saved = bytes orelse return .{ .task = job.task, .key = job.key, .number = job.runs };
+        defer self.allocator.free(saved);
+        const value = try decode(Slice, saved);
+        if (!std.meta.eql(value.key, job.key) or !std.meta.eql(value.task, job.task) or
+            value.number != job.runs or value.fuel != 1 or
+            value.nanoseconds < runner.minimum_charge or value.nanoseconds % std.time.ns_per_s != 0)
+            return error.CorruptState;
+        if (job.phase == .running and job.charged != value.nanoseconds) return error.CorruptState;
+        return value;
+    }
+
+    const Reservation = enum { waiting, recorded, issued };
+
+    fn reserve(self: *Owner, job: *Job, right: *Slice) !Reservation {
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        if (!(try self.budgetAuthority(job.task)).local()) return .waiting;
+        const id = std.mem.asBytes(&job.key);
+        const current = try self.body(.job, id, self.allocator) orelse return .waiting;
+        defer self.allocator.free(current);
+        if (!std.mem.eql(u8, current, std.mem.asBytes(job))) return .waiting;
+        const held = try self.refreshAccount(job.task, self.now());
+        errdefer _ = self.accounts.remove(job.task);
+        const value = &held.ledger;
+        if (!std.meta.eql(value.outstanding, job.key)) return error.CorruptState;
+        const interrupted = job.phase == .running;
+        interruptCharge(job, value);
+        if (right.nanoseconds > value.earned -| value.spent) {
+            if (value.closed != 0) {
+                job.phase = .residual;
+                value.outstanding = .{};
+                value.reserved = 0;
+            } else if (!interrupted) return .waiting;
+            try self.put(.job, id, job.*);
+            try self.put(.adaptive_slice, id, right.*);
+            try self.putLedger(value.*);
+            try self.namespace.commit("certification.suspension");
+            return .recorded;
+        }
+        right.number = try std.math.add(u64, right.number, 1);
+        try self.io.randomSecure(&right.worker_epoch);
+        value.reserved -|= right.nanoseconds;
+        value.spent += right.nanoseconds;
+        job.charged = right.nanoseconds;
+        job.runs = right.number;
+        job.phase = .running;
+        try self.put(.job, id, job.*);
+        try self.put(.adaptive_slice, id, right.*);
+        try self.putLedger(value.*);
+        if (builtin.is_test and self.probe.crash == .start) return error.Crash;
+        try self.namespace.commit("certification.slice");
+        return .issued;
+    }
+
+    fn advanceAdaptive(self: *Owner, selected: Job) !bool {
+        const active = &self.namespace.replay_active;
+        const occupied = active.cmpxchgStrong(0, selected.key.sequence, .acq_rel, .acquire);
+        if (occupied != null) return false;
+        defer active.store(0, .release);
+        var job = selected;
+        var right = try self.slice(job);
+        switch (try self.reserve(&job, &right)) {
+            .waiting => return false,
+            .recorded => return true,
+            .issued => {},
+        }
+        if (builtin.is_test and self.probe.crash == .replay) return error.Crash;
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const result = try self.runSlice(a, job, right);
+        if (builtin.is_test) {
+            self.probe.completed_cursor = result.output == .cursor;
+            self.probe.slice_cost = result.cost;
+            if (self.probe.crash == .verdict) return error.Crash;
+        }
+        try self.reconcile(&job, &right, result);
+        self.serve(result.cost);
+        return true;
+    }
+
+    fn runSlice(self: *Owner, a: std.mem.Allocator, job: Job, right: Slice) !runner.Finished {
+        const id = std.mem.asBytes(&job.key);
+        const origin_id = Origin.id(job.pair.artifact, job.image);
+        const absent: runner.Finished = .{ .output = .{ .verdict = .{ .incomplete = .{
+            .key = job.key.toKey(),
+            .reason = .origin,
+        } } }, .cost = 0 };
+        const encoded = try self.body(.origin, &origin_id, a) orelse return absent;
+        const origin = try decode(Origin, encoded);
+        const store = &self.namespace.store;
+        const image_ref: state.Reference = .{ .digest = origin.image, .bytes = origin.image_bytes };
+        const code_ref: state.Reference = .{
+            .digest = origin.runtime,
+            .bytes = origin.runtime_bytes,
+        };
+        const image = store.object(a, image_ref, null) catch |err|
+            return if (err == error.MissingArtifact) absent else err;
+        const runtime = store.object(a, code_ref, null) catch |err|
+            return if (err == error.MissingArtifact) absent else err;
+        const captured = try self.body(.evidence, id, a) orelse
+            return .{ .output = .{ .verdict = null }, .cost = 0 };
+        const cursor = try self.body(.adaptive_cursor, id, a) orelse "";
+        if (cursor.len != right.cursor_bytes) return error.CorruptState;
+        return runner.run(a, .{
+            .artifact = origin.runtime,
+            .runtime = runtime,
+            .image = image,
+            .record = captured,
+            .authorized = right.authorized_cursor,
+            .cursor = cursor,
+            .fuel = right.fuel,
+            .burn = builtin.is_test and self.probe.burn and cursor.len == 0,
+        }, right.nanoseconds);
+    }
+
+    fn reconcile(self: *Owner, job: *Job, right: *Slice, result: runner.Finished) !void {
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        if (!(try self.budgetAuthority(job.task)).local()) return error.StaleSlice;
+        const id = std.mem.asBytes(&job.key);
+        const saved = try self.body(.adaptive_slice, id, self.allocator) orelse
+            return error.StaleSlice;
+        defer self.allocator.free(saved);
+        if (!std.mem.eql(u8, saved, std.mem.asBytes(right))) return error.StaleSlice;
+        const bytes = try self.body(.job, id, self.allocator) orelse return error.StaleSlice;
+        defer self.allocator.free(bytes);
+        if (!std.mem.eql(u8, bytes, std.mem.asBytes(job))) return error.StaleSlice;
+        const held = try self.refreshAccount(job.task, self.now());
+        errdefer _ = self.accounts.remove(job.task);
+        const value = &held.ledger;
+        if (!std.meta.eql(value.outstanding, job.key) or result.cost > job.charged or
+            job.phase != .running or value.spent < job.charged) return error.CorruptState;
+        value.spent -= job.charged - result.cost;
+        job.spent +|= result.cost;
+        job.charged = 0;
+        job.phase = .pending;
+        var pair = try self.pairState(job.pair.toPair());
+        pair.replay_nanoseconds +|= result.cost;
+        switch (result.output) {
+            .cursor => |cursor| {
+                right.authorized_cursor = cursor.digest;
+                right.cursor_bytes = cursor.bytes.len;
+                try store.putCertification(@backingInt(Kind.adaptive_cursor), id, cursor.bytes);
+                right.nanoseconds = runner.minimum_charge;
+            },
+            .exhausted => right.nanoseconds = std.math.mul(u64, right.nanoseconds, 2) catch
+                (std.math.maxInt(u64) / std.time.ns_per_s * std.time.ns_per_s),
+            .verdict, .failed => {
+                const verdict = if (result.output == .verdict)
+                    boundVerdict(job.*, result.output.verdict)
+                else
+                    null;
+                if (verdict) |known| if (known == .mismatch)
+                    try Certification.importFence(self.host, known.mismatch.pair);
+                try self.dispose(&pair, job.*, .{ .verdict = verdict, .cost = job.spent });
+                value.outstanding = .{};
+                value.reserved = 0;
+                for ([_]Kind{ .job, .evidence, .adaptive_cursor, .adaptive_slice }) |kind|
+                    try store.deleteCertification(@backingInt(kind), id);
+            },
+        }
+        if (!value.outstanding.empty()) {
+            try self.put(.pair, std.mem.asBytes(&pair.pair), pair);
+            try self.put(.job, id, job.*);
+            try self.put(.adaptive_slice, id, right.*);
+        }
+        try self.putLedger(value.*);
+        try self.namespace.commit("certification.reconcile");
+    }
+
+    fn boundVerdict(job: Job, result: ?Verdict) ?Verdict {
+        const verdict = result orelse return null;
+        const key = job.key.toKey();
+        const pair = job.pair.toPair();
+        const bound = switch (verdict) {
+            .incomplete => |v| std.meta.eql(v.key, key),
+            .mismatch => |v| std.meta.eql(v.key, key) and std.meta.eql(v.pair, pair),
+            .agreement => |v| std.meta.eql(v.key, key) and v.pair != null and
+                std.meta.eql(v.pair.?, pair),
+        };
+        return if (bound) verdict else .{ .incomplete = .{ .key = key, .reason = .origin } };
     }
 
     fn start(self: *Owner, job: *Job) !void {
@@ -1306,13 +1622,7 @@ pub const Owner = struct {
         const interrupted = if (job.phase == .running) job.charged else 0;
         job.lost +|= interrupted;
         job.spent +|= interrupted;
-        if (job.obligation == .adaptive) {
-            const held = try self.account(job.task);
-            if (job.runs == 0) held.ledger.reserved -|= job.estimate;
-            held.ledger.lost +|= interrupted;
-            held.ledger.spent +|= job.estimate;
-            try self.putLedger(held.ledger);
-        }
+        std.debug.assert(job.obligation == .probation);
         job.charged = job.estimate;
         job.phase = .running;
         job.runs += 1;
@@ -1343,12 +1653,7 @@ pub const Owner = struct {
         var value = try self.pairState(job.pair.toPair());
         value.replay_nanoseconds +|= compared.cost;
         try self.dispose(&value, job, compared);
-        if (job.obligation == .adaptive) {
-            const held = try self.account(job.task);
-            held.ledger.spent = (held.ledger.spent -| job.charged) +| compared.cost;
-            held.ledger.outstanding = .{};
-            try self.putLedger(held.ledger);
-        }
+        std.debug.assert(job.obligation == .probation);
         const id = std.mem.asBytes(&job.key);
         try store.deleteCertification(@backingInt(Kind.job), id);
         try store.deleteCertification(@backingInt(Kind.evidence), id);
@@ -1447,6 +1752,7 @@ pub const Owner = struct {
         for (queued) |job| switch (job.phase) {
             .pending => result.pending += 1,
             .running => result.interrupted += 1,
+            .residual => result.residual += 1,
         };
         const exposed = try self.suspects(a);
         defer a.free(exposed);

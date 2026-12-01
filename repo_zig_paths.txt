@@ -16,9 +16,11 @@ runtime/native/adaptive_consumer.zig
 runtime/native/adaptive_context.zig
 runtime/native/adaptive_history.zig
 runtime/native/adaptive_responses.zig
+runtime/native/adaptive_transfer.zig
 runtime/native/archive.zig
 runtime/native/certification.zig
 runtime/native/certification_archive.zig
+runtime/native/certification_runner.zig
 runtime/native/chatgpt_tests.zig
 runtime/native/client.zig
 runtime/native/configuration.zig

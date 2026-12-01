@@ -409,3 +409,167 @@ test "native_certification. a later source fence reaches a moved subject through
     defer parent.free(fenced);
     try std.testing.expectEqual(@as(usize, 1), fenced.len);
 }
+
+const InFlight = struct {
+    task: [16]u8,
+    job: certification.Job,
+    slice: certification.Slice,
+    balance: certification.Ledger,
+};
+
+fn funded(source: *Site) !InFlight {
+    const a = std.testing.allocator;
+    try base.warm(&source.service, a, certification.probation);
+    _ = try base.drain(&source.service);
+    const task = try base.submit(&source.service, a, "moving", base.text("move"));
+    const job = try base.enqueueTaskSteps(&source.namespace, &source.service, .{ .task = task });
+    try std.testing.expect(try source.service.certify());
+    const slice = try source.owner().slice(try base.onlyJob(source.owner()));
+    try std.testing.expect(slice.cursor_bytes > 0 and slice.number == 1);
+    return .{
+        .task = task,
+        .job = job,
+        .slice = slice,
+        .balance = try source.owner().ledger(task),
+    };
+}
+
+fn cannotSelect(site: *Site, task: [16]u8) !void {
+    const owner = site.owner();
+    for (0..3) |_| {
+        owner.frozen = owner.now() + 100 * std.time.ns_per_s;
+        const selection = try owner.adaptive(.{ .task = task }, 1, owner.now());
+        try std.testing.expectEqual(null, selection);
+    }
+}
+const FrozenAdaptive = struct { before: InFlight, offered: Offered };
+
+fn freezeAdaptiveSource(
+    fixture: *Fixture,
+    placed: *Placed,
+    first: enum { offer, abort_unsent },
+) !FrozenAdaptive {
+    const target = try identity(fixture, "adaptive-destination");
+    var source: Site = undefined;
+    try source.open(fixture, "adaptive-source", false);
+    defer source.close(fixture);
+    const before = try funded(&source);
+    try placed.configure(&source, target, before.task);
+    if (first == .abort_unsent) try abortBeforeOffer(&source, before, fixture.arena.allocator());
+    const offered = try offer(fixture, &source, before.task, "adaptive.bundle");
+    try std.testing.expect(!try source.service.certify());
+    try cannotSelect(&source, before.task);
+    return .{ .before = before, .offered = offered };
+}
+
+fn resumeTransferred(fixture: *Fixture, placed: *Placed, frozen: FrozenAdaptive) !void {
+    var destination: Site = undefined;
+    try destination.open(fixture, "adaptive-destination", false);
+    defer destination.close(fixture);
+    try accept(fixture, placed, &destination, frozen.offered);
+    const owner = destination.owner();
+    const before = frozen.before;
+    const task = before.task;
+    try std.testing.expect((try owner.budgetAuthority(task)).local());
+    const resumed = try base.onlyJob(owner);
+    try std.testing.expectEqual(before.job.key, resumed.key);
+    try std.testing.expectEqual(before.slice, try owner.slice(resumed));
+    const received = try owner.ledger(task);
+    try std.testing.expectEqual(before.balance.spent, received.spent);
+    try std.testing.expectEqual(before.balance.earned, received.earned);
+    try std.testing.expectEqual(before.balance.outstanding, received.outstanding);
+    owner.frozen = std.time.ns_per_s;
+    try std.testing.expect(!try destination.service.certify());
+    for (0..5) |_| {
+        owner.frozen = owner.now() + 20 * std.time.ns_per_s;
+        _ = try base.drain(&destination.service);
+        const current = try owner.ledger(task);
+        try std.testing.expect(current.spent + current.reserved <= current.earned);
+        if (current.outstanding.empty()) break;
+    } else return error.ReplayDidNotFinish;
+    try std.testing.expectEqual(1, (try owner.pairState(before.job.pair.toPair())).agreements);
+}
+
+test "native_certification. controller placement transfers one adaptive right and cursor" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    var placed: Placed = undefined;
+    const frozen = try freezeAdaptiveSource(&fixture, &placed, .offer);
+    try resumeTransferred(&fixture, &placed, frozen);
+    {
+        var source: Site = undefined;
+        try source.open(&fixture, "adaptive-source", false);
+        defer source.close(&fixture);
+        try std.testing.expect(!try source.service.certify());
+        try cannotSelect(&source, frozen.before.task);
+    }
+    var copy: Site = undefined;
+    try copy.open(&fixture, "adaptive-unsigned", false);
+    defer copy.close(&fixture);
+    try importTask(&fixture, &copy, frozen.offered.bundle);
+    try std.testing.expect(!(try copy.owner().budgetAuthority(frozen.before.task)).local());
+    try std.testing.expect(!try copy.service.certify());
+    try cannotSelect(&copy, frozen.before.task);
+}
+
+fn abortBeforeOffer(source: *Site, before: InFlight, a: std.mem.Allocator) !void {
+    const subject: p.Subject = .{ .task = before.task };
+    const cut = try source.service.placementCut(a, subject);
+    const transfer: [32]u8 = @splat(71);
+    _ = try source.service.placementFreeze(a, subject, "destination", cut, transfer);
+    try cannotSelect(source, before.task);
+    try source.service.placementAbortUnsent(a, subject, transfer);
+    const restored = try base.onlyJob(source.owner());
+    try std.testing.expectEqual(before.slice, try source.owner().slice(restored));
+    try std.testing.expectEqual(before.balance, try source.owner().ledger(before.task));
+}
+
+test "native_certification. a signed refusal restores the escrowed adaptive right once" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    var placed: Placed = undefined;
+    const frozen = try freezeAdaptiveSource(&fixture, &placed, .abort_unsent);
+    const before = frozen.before;
+    const frame = fixture.arena.allocator();
+    const decision = decision: {
+        var destination: Site = undefined;
+        try destination.open(&fixture, "adaptive-destination", false);
+        defer destination.close(&fixture);
+        destination.service.profile.placement = &placed.destination_config;
+        break :decision try destination.service.placementRefuse(
+            frame,
+            "source",
+            frozen.offered.offer,
+            .withdrawn,
+        );
+    };
+    var source: Site = undefined;
+    try source.open(&fixture, "adaptive-source", false);
+    defer source.close(&fixture);
+    source.service.profile.placement = &placed.source_config;
+    for (0..2) |_| try source.service.placementApplyDecision(
+        frame,
+        .{ .task = before.task },
+        decision,
+    );
+    const owner = source.owner();
+    const restored = try base.onlyJob(owner);
+    try std.testing.expectEqual(before.job.key, restored.key);
+    try std.testing.expectEqual(before.slice, try owner.slice(restored));
+    try std.testing.expectEqual(before.balance, try owner.ledger(before.task));
+    try std.testing.expect(!try source.service.certify());
+    owner.frozen = owner.now() + 20 * std.time.ns_per_s;
+    try std.testing.expect(try source.service.certify());
+}
+
+test "native_certification. a transfer grant rejects overdrawn spending with zero reserved" {
+    var grant: native.testing.archive.Grant = .{
+        .transfer = @splat(1),
+        .ledger = .{ .task = @splat(2), .earned = 20, .spent = 20 },
+    };
+    try grant.validate();
+    grant.ledger.spent += 1;
+    try std.testing.expectError(error.InvalidTransfer, grant.validate());
+}

@@ -349,6 +349,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             try store(self).begin();
             defer store(self).rollback();
+            if (self.certifier) |owner|
+                try @import("../adaptive_transfer.zig").freeze(owner, intent);
             try retainPlacementDirectory(self, a, subject, site);
             try journal.putCustody(store(self), a, frozen);
             try retainPlacementSnapshot(self, a, parent, subject, frozen, intent);
@@ -497,11 +499,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const frozen_snapshot = snapshot.value.frozen orelse return error.InvalidTransfer;
             if (!std.meta.eql(frozen_snapshot.intent, custody.intent.?))
                 return error.InvalidTransfer;
+            const budget = try @import("../adaptive_transfer.zig").read(
+                a,
+                store(self),
+                frozen_snapshot.intent.transfer,
+            );
             const exported = try archive_api.writePrepared(
                 self.allocator,
                 self.io,
                 store(self),
                 frozen_snapshot.manifest,
+                budget,
                 self.assets.manifest,
                 path,
                 self.namespace.directory,
@@ -511,7 +519,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!std.meta.eql(reader.identity, exported.sha256) or reader.bytes != exported.bytes)
                 return error.InvalidTransfer;
             if (peer.archive_limit) |limit| if (reader.bytes > limit) return error.Capacity;
-            try peer.disclose(peer.context, subject, reader.manifest.value.objects.items);
+            try reader.disclose(a, peer, subject);
             const signed = try p.sign(p.Offer, a, self.profile.placement.?.signing_key, .{
                 .intent = custody.intent.?,
                 .archive_digest = exported.sha256,
@@ -537,7 +545,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!std.meta.eql(retained.identity, prior.value.archive_digest) or
                 retained.bytes != prior.value.archive_bytes) return error.InvalidTransfer;
             if (peer.archive_limit) |limit| if (retained.bytes > limit) return error.Capacity;
-            try peer.disclose(peer.context, subject, retained.manifest.value.objects.items);
+            try retained.disclose(a, peer, subject);
             return prior;
         }
         fn validatePlacementOfferProfile(
@@ -617,6 +625,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return retirePlacementFiles(self, a, signed);
             try store(self).begin();
             defer store(self).rollback();
+            if (self.certifier) |owner| try @import("../adaptive_transfer.zig").closeEscrow(
+                owner,
+                saved.value.intent.?,
+                if (signed.value.verdict == .refused) .restore else .surrender,
+            );
             try journal.putCustody(store(self), a, result);
             try self.namespace.commit("placement.decision");
             try retirePlacementFiles(self, a, signed);

@@ -315,6 +315,29 @@ and obligation classes, original capture byte count and exhausted limit. The
 overflow counter reports evidence omitted from coverage. These entries earn
 no agreement. Rewritten execution can continue publishing.
 
+Adaptive certification earns 100 ms of replay CPU per second of eligible task
+wall time. A selected task holds one right until the job finishes or closes
+with an unfunded residual. Before running one recorded step, the owner seals
+the worker epoch, slice number, fuel, and full nanosecond charge. The worker
+executes in a fresh instance of the native executable with equal soft and hard
+process CPU limits. The first grant reserves two seconds, one for execution and
+one for kernel accounting granularity. Exhaustion retains the preceding cursor
+and doubles the grant required for the same step. The owner reconciles the
+child's user and system CPU from `wait4` and seals the next cursor or the
+verdict. Losing settlement burns the entire grant. Probation and request holds
+draw on separate mandatory allocations.
+
+Freezing controller placement escrows the task ledger and selected replay
+in the source transaction. Its signed offer binds the budget, evidence and
+saved cursor. Acceptance restores that right at the destination. Aborting an
+unsent offer or accepting a signed refusal restores it at the source. Work-only moves, offline copies and legacy
+offers without escrow carry no spending authority. Disconnected time earns
+no credit. The controller owner can continue its selected comparison while
+workspace execution runs on a different site. An older ledger whose recorded
+spend already exceeds its earnings keeps the historical charge. Controller
+freeze refuses that account until earnings cover its spend and reservations.
+A closed overdrawn account remains at the original site.
+
 SQLite uses its system allocator and filesystem capacity; Protean imposes no
 namespace byte quota or fixed SQLite heap. The linked library's actual BLOB
 limit is queried at admission. A storage failure during capture publication
