@@ -250,6 +250,13 @@ pub const Stream = extern struct {
         const code: Code = .of(pair);
         return task ++ std.mem.asBytes(&code).*;
     }
+
+    fn serviceOrder(left: *const Stream, right: *const Stream) std.math.Order {
+        const lhs = @as(u128, left.served) * @max(1, right.eligible);
+        const rhs = @as(u128, right.served) * @max(1, left.eligible);
+        if (lhs != rhs) return std.math.order(lhs, rhs);
+        return std.mem.order(u8, std.mem.asBytes(&left.pair), std.mem.asBytes(&right.pair));
+    }
 };
 
 const Lease = extern struct { high_water: u64 };
@@ -480,9 +487,7 @@ const LiveStream = struct {
         if (self.row.target > self.row.opportunities +| 1) return false;
         const age = now -| self.last.?;
         if (age > self.horizon()) return false;
-        const eligible = self.row.eligible +| age;
-        return @as(u128, self.row.served) * next.row.eligible <
-            @as(u128, next.row.served) * eligible;
+        return self.row.serviceOrder(&next.row) == .lt;
     }
 };
 

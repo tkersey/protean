@@ -1076,6 +1076,141 @@ test "native_certification. a sparse rewritten burst receives its eligible share
     try checkStreamShares(4 * std.time.ns_per_s, 128 * std.time.ns_per_s);
 }
 
+const Arbiter = struct {
+    service: *IdentityFixture.Service,
+    tick: u64 = 0,
+
+    fn pair(stream: u8) certification.Pair {
+        var result = any_pair;
+        result.code[0] = stream;
+        return result;
+    }
+
+    fn fund(self: *Arbiter) !void {
+        const owner = self.service.certifier.?;
+        owner.frozen = 1;
+        const initial = try owner.adaptive(adaptive_subject, pair(255), 1, owner.now());
+        try std.testing.expectEqual(null, initial);
+        self.tick = 1 + 20 * slice_charge;
+    }
+
+    fn offer(self: *Arbiter, stream: u8) !bool {
+        const owner = self.service.certifier.?;
+        owner.frozen = self.tick;
+        self.tick += std.time.ns_per_s;
+        const estimate = std.time.ns_per_ms;
+        const selected = try owner.adaptive(adaptive_subject, pair(stream), estimate, owner.now());
+        const balance = try owner.ledger(adaptive_subject.task);
+        try std.testing.expect(balance.available() > slice_charge);
+        return selected != null;
+    }
+
+    fn finish(self: *Arbiter, stream: u8) !void {
+        const owner = self.service.certifier.?;
+        const source = self.service.roots.source();
+        try surrenderBySettlement(owner.namespace, owner, source, adaptive_subject, pair(stream));
+        try std.testing.expect((try owner.ledger(adaptive_subject.task)).outstanding.empty());
+    }
+};
+
+fn checkPairedOpportunities(first: u8) !void {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var ns = try native.Namespace.open(a, std.testing.io, try fixture.path("paired-arbiter"));
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, false);
+    defer expectCleanup(service.close(a));
+    var arbiter: Arbiter = .{ .service = &service };
+    try arbiter.fund();
+    for ([_]u8{ first, 1 ^ first }) |stream| {
+        try std.testing.expect(try arbiter.offer(stream));
+        try std.testing.expect(!try arbiter.offer(stream));
+        try arbiter.finish(stream);
+    }
+    var missed: usize = 0;
+    for (0..40) |i| {
+        const stream = first ^ @as(u8, @intCast(i / 2 % 2));
+        const selected = try arbiter.offer(stream);
+        if (i == 0) try std.testing.expectEqual(stream == 0, selected);
+        if (selected) {
+            try arbiter.finish(stream);
+            missed = 0;
+        } else missed += 1;
+        try std.testing.expect(missed < 4);
+    }
+}
+
+test "native_certification. alternating pairs of funded opportunities cannot yield forever" {
+    try checkPairedOpportunities(1);
+    try checkPairedOpportunities(0);
+}
+
+test "native_certification. funded shuffled stream rounds always contain a winner" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var ns = try native.Namespace.open(a, std.testing.io, try fixture.path("shuffled-arbiter"));
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, false);
+    defer expectCleanup(service.close(a));
+    var arbiter: Arbiter = .{ .service = &service };
+    try arbiter.fund();
+    var prng = std.Random.DefaultPrng.init(0xd1215ce7);
+    var streams = [_]u8{ 0, 1, 2, 3, 4 };
+    var missed: usize = 0;
+    for (0..16) |_| {
+        prng.random().shuffle(u8, &streams);
+        var wins: usize = 0;
+        for (streams) |stream| {
+            if (try arbiter.offer(stream)) {
+                try arbiter.finish(stream);
+                wins += 1;
+                missed = 0;
+            } else missed += 1;
+            try std.testing.expect(missed < 2 * streams.len - 1);
+        }
+        try std.testing.expect(wins > 0);
+    }
+}
+
+test "native_certification. jittered funded bursts keep both streams selecting" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var prng = std.Random.DefaultPrng.init(0xd1215ce7);
+    try checkRandomBursts(&fixture, prng.random(), .{ 3, 1 });
+}
+
+fn checkRandomBursts(fixture: *IdentityFixture, random: std.Random, streams: [2]u8) !void {
+    const a = std.testing.allocator;
+    var ns = try native.Namespace.open(a, std.testing.io, try fixture.path("jittered-arbiter"));
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, false);
+    defer expectCleanup(service.close(a));
+    var arbiter: Arbiter = .{ .service = &service };
+    try arbiter.fund();
+    for (streams) |stream| {
+        try std.testing.expect(try arbiter.offer(stream));
+        try std.testing.expect(!try arbiter.offer(stream));
+        try arbiter.finish(stream);
+        arbiter.tick -= random.uintLessThan(u64, 400 * std.time.ns_per_ms);
+    }
+    var missed: usize = 0;
+    for (0..32) |i| {
+        const stream = streams[i / 2 % streams.len];
+        if (try arbiter.offer(stream)) {
+            try arbiter.finish(stream);
+            missed = 0;
+        } else missed += 1;
+        try std.testing.expect(missed < 4);
+        if (i % 2 == 1) arbiter.tick -= random.uintLessThan(u64, 400 * std.time.ns_per_ms);
+    }
+}
+
 test "native_certification. an idle expensive stream's window cannot hold back another stream" {
     const a = std.testing.allocator;
     var fixture: IdentityFixture = undefined;

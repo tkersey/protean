@@ -337,7 +337,9 @@ eligible time. A longer pause starts a new cadence. The namespace persists
 eligible time and service at the reserved estimate with stream settlements
 and selections. A funded stream keeps its target and yields to a funded live peer
 that can reach its target at its next opportunity and has received less service
-per eligible nanosecond. Once a peer's horizon expires, the other streams can
+per observed eligible nanosecond. Each stream uses at least one nanosecond as
+its denominator. Equal ratios favor the lexicographically smaller pair identity.
+Once a peer's horizon expires, the other streams can
 use the task's available credit.
 
 The stream seed and selection count determine prospective sample positions
