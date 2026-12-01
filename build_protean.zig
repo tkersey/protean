@@ -1686,6 +1686,7 @@ const BuildGraph = struct {
         crash_module.strip = s.optimize != .debug;
         crash_module.addImport("kosmos", s.checked_kosmos);
         crash_module.addImport("protean_native", s.checked_environment);
+        crash_module.addImport("protean_launch", s.checked_launch);
         // Private history/Worker access stays in the test graph. The Node
         // controller owns process death and independent reopen.
         const crash_probe = s.recovery_probe orelse s.b.addTest(.{
