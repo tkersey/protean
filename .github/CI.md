@@ -657,26 +657,42 @@ Under heavier load a cold lane does not fit: at load averages of 30 to 72 from
 other builds, `native`, `realization-direct` and `realization-lockstep` each
 reached their 600-second deadline while still compiling.
 
-Hosted run 46521774410 at 7ae8d0b completed its first attempt in 554 seconds
-from its trigger. Each job, from its start on the runner to its end:
+Hosted runs 46686563512 and 46688726227 measured the split at 03698ef1. Each
+job is timed from its start on the runner to its end; the longest work is the
+qualification group that dominates it.
 
-| Job | Time | Longest work |
+| Job | Run 46686563512 | Run 46688726227 |
 | --- | --- | --- |
-| TigerStyle | 38 s | |
-| `authoring` | 214 s | `authoring-https` 130 s |
-| `native` | 522 s | LLVM product 435 s |
-| `direct` | 244 s | direct product 153 s |
-| `downstream` | 541 s | `downstream` 463 s |
-| `laws` | 470 s | build 144 s, then the executor transcript law 244 s |
-| `realization-direct` | 317 s | build 149 s, then the executor transcript law 81 s |
-| `realization-lockstep` | 425 s | build 154 s, then the executor transcript law 186 s |
-| terminal `native` gate | 10 s | |
+| `Build / native` | 343 s, `product` 286 s, EPYC 9V45 | 465 s, `product` 379 s, EPYC 9V74 |
+| `Build / downstream` | 364 s, `downstream` 293 s, EPYC 9V45 | 644 s, `downstream` 553 s, EPYC 7763 |
+| `Build / direct` | 168 s, `direct-product` 93 s, EPYC 9V74 | 163 s, `direct-product` 92 s, EPYC 9V74 |
+| `Build / laws` | 121 s, `laws-tests` 63 s, EPYC 9V45 | 167 s, `laws-tests` 87 s, EPYC 9V74 |
+| `Build / realization-direct` | 173 s, tests 91 s, EPYC 9V74 | 208 s, tests 114 s, EPYC 7763 |
+| `Build / realization-lockstep` | 211 s, tests 114 s, EPYC 7763 | 185 s, tests 103 s, Xeon 8370C |
+| `Build / authoring` | 159 s, `authoring-https` 80 s, EPYC 9V45 | 159 s, `authoring-https` 78 s, EPYC 9V45 |
+| `Run / native` | 88 s, smoke and placement 7 s, Xeon 8573C | 82 s, smoke and placement 6 s, Xeon 8370C |
+| `Run / direct` | 80 s, `direct-smoke` 10 s, EPYC 7763 | failed after 129 s, Xeon 8573C |
+| `Run / laws` | 285 s, `laws` 220 s, Xeon 8370C | 318 s, `laws` 245 s, EPYC 7763 |
+| `Run / realization-direct` | 239 s, recovery 25 s, owner groups 149 s, Xeon 8573C | 290 s, recovery 31 s, owner groups 192 s, EPYC 7763 |
+| `Run / realization-lockstep` | 349 s, recovery 39 s, owner groups 241 s, EPYC 7763 | 316 s, recovery 35 s, owner groups 217 s, EPYC 9V74 |
+| Build stage | 367 s of 900 | 648 s of 900 |
+| Run stage | 200 s of 600 | 0 s of 600: every run ended before the last build |
+| Whole run, gate included | 575 s | 657 s |
 
-The dependency archives were not cached yet in that run; `authoring` saved them.
-The jobs ran on AMD EPYC 7763, AMD EPYC 9V74 and Intel Xeon Platinum 8573C
-runners. The LLVM product compile bounds `native` and `downstream`: in earlier
-runs the product group took 367 to 476 s, and on a slower runner the downstream
-consumer build passed 480 s.
+The second run's downstream build on an EPYC 7763 took 553 s, more than the
+480 seconds the consumer build had before the split. Its `direct-smoke` failed
+the same way it has failed before the split, on main at 31db122f and on #80 at
+337e6f7f: about 38 seconds into the smoke, the direct product's `validate`
+exits 74 with nothing on stderr, where a passing smoke takes 7 to 11 seconds.
+Every job now prints whether its CPU reports `sha_ni` and `avx2`, which the
+product's SHA-256 dispatch requires, and the smoke prints the signal, error and
+output of a failing `validate`.
+
+Before the split, hosted run 46521774410 at 7ae8d0b, a single 600-second stage,
+took 554 seconds: `native` 522 s with the LLVM product 435 s, `downstream` 541 s
+with its group 463 s, `laws` 470 s, `realization-direct` 317 s,
+`realization-lockstep` 425 s, `direct` 244 s and `authoring` 214 s, on AMD EPYC
+7763, AMD EPYC 9V74 and Intel Xeon Platinum 8573C runners.
 
 ## Coverage deliberately reduced
 

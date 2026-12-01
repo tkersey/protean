@@ -98,7 +98,7 @@ jobs:
           CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
           ZIG_DEBUG_CMD: '1'
         run: |
-          grep -m 1 '^model name' /proc/cpuinfo || true
+          echo "$(grep -m 1 '^model name' /proc/cpuinfo) $(grep -m 1 -o -w -E 'sha_ni|avx2' /proc/cpuinfo | tr '\n' ' ')"
           stage=()
           if [ -n "${LANE_HANDS_OFF:-}" ]; then stage=(--build-only "$RUNNER_TEMP/artifacts"); fi
           if [ -n "${LANE_IDENTITY:-}" ]; then export "$LANE_IDENTITY=$RUNNER_TEMP/identity.json"; fi
@@ -249,7 +249,7 @@ jobs:
         env:
           ZIG_DEBUG_CMD: '1'
         run: |
-          grep -m 1 '^model name' /proc/cpuinfo || true
+          echo "$(grep -m 1 '^model name' /proc/cpuinfo) $(grep -m 1 -o -w -E 'sha_ni|avx2' /proc/cpuinfo | tr '\n' ' ')"
           export PROTEAN_QUALIFICATION_PROGRESS="$RUNNER_TEMP/qualification-progress.log"
           : > "$PROTEAN_QUALIFICATION_PROGRESS"
           tail -n +1 -f "$PROTEAN_QUALIFICATION_PROGRESS" &
@@ -330,11 +330,10 @@ jobs:
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
           attempt="repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT"
           started=$(gh api "$attempt" --jq '.run_started_at | fromdate')
-          jq -e 'all(.[]; .result == "success")' <<<"$NEEDS" > /dev/null
           read -r inside built ran < <(gh api --paginate "$attempt/jobs?per_page=100" --jq '.jobs[]' | jq -rs \
             --argjson started "$started" --argjson needs "$NEEDS" '
               def stage(prefix): [.[] | select(.name | startswith(prefix))];
-              def done(prefix): [stage(prefix)[] | .completed_at | fromdate] | max;
+              def done(prefix): [stage(prefix)[] | .completed_at // empty | fromdate] | max;
               def expected(key): [$needs | keys[] | select(startswith(key))] | length;
               (stage("Build /") + stage("Run /")) as $jobs
               | [($jobs | length == expected("build-") + expected("run-") and
@@ -344,6 +343,7 @@ jobs:
             echo "BUILD stage, attempt $RUN_ATTEMPT start to last build completion: ${built}s (maximum 900s)"
             echo "RUN stage, last build completion to last run completion: ${ran}s (maximum 600s)"
           } | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -e 'all(.[]; .result == "success")' <<<"$NEEDS" > /dev/null
           if [ "$inside" != true ]; then
             echo "Attempt $RUN_ATTEMPT did not run every build and run job itself; re-run all jobs, not only the failed ones." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1

@@ -47,7 +47,8 @@ try {
     const probe = (...args) => spawnSync(app.command, args, {cwd: app.data, env: {PATH: '/nonexistent', HOME: home}, encoding: 'utf8', timeout: 10000});
     for (const args of [[], ['--chatgpt-account', 'personal', '--siwc-bin', absent], ['--siwc-auth-dir', absent]]) {
       const result = probe('validate', '--config', configPath, ...args);
-      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.status, 0, JSON.stringify({signal: result.signal, error: result.error?.code, stderr: result.stderr,
+        stdout: result.stdout}));
     }
     assert(!existsSync(join(home, '.config')), 'validation does not create a default store');
     assert(!existsSync(absent), 'validation does not create a selected store');
