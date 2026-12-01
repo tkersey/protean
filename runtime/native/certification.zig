@@ -52,6 +52,7 @@ pub const Kind = enum(u8) {
     adaptive_selection = 17,
     adaptive_stream = 18,
     report = 19,
+    adaptive_surrender = 20,
 };
 
 pub const Code = extern struct {
@@ -512,7 +513,7 @@ const Account = struct {
     streams: std.AutoArrayHashMapUnmanaged(Code, LiveStream) = .empty,
 
     fn prefers(self: *const Account, next: *const LiveStream, instant: u64) bool {
-        const available = self.ledger.available();
+        const available = self.ledger.unspent();
         for (self.streams.values()) |*other| {
             if (other.precedes(next, instant, available)) return false;
         }
@@ -1247,16 +1248,12 @@ pub const Owner = struct {
         held.next_expiry = @min(held.next_expiry, window.row.observed_at +| window.horizon());
         if (window.row.target == 0)
             window.row.target = window.row.opportunities +| offset(value.*, window.*, estimate);
-        if (!value.outstanding.empty()) {
-            if (!try self.reclaim(subject.task)) return null;
-            value.outstanding = .{};
-            value.reserved = 0;
-        }
         if (window.row.opportunities < window.row.target) return null;
-        if (value.available() < firstGrant(estimate)) return null;
+        if (value.unspent() < firstGrant(estimate)) return null;
         if (self.namespace.store.fenced) return error.StorageUnavailable;
         if (!self.quiescent()) return null;
         if (!held.prefers(window, instant)) return null;
+        if ((try self.accessRight(held, window.row, estimate)) == .busy) return null;
         const key = (try self.lease()) orelse return null;
         return self.acquire(subject, pair, key, estimate, instant);
     }
@@ -1276,14 +1273,19 @@ pub const Owner = struct {
         if (!(try self.budgetAuthority(subject.task)).local()) return null;
         const account_value = try self.refreshAccount(subject.task, instant) orelse return null;
         const value = account_value.ledger;
-        if (value.closed != 0 or !value.outstanding.empty() or
-            value.available() < firstGrant(estimate)) return null;
+        if (value.unspent() < firstGrant(estimate)) return null;
         var next = value;
         next.outstanding = .of(key);
         next.selections += 1;
-        next.reserved += estimate;
+        next.reserved = estimate;
         const window = try self.stream(account_value, pair);
         if (!account_value.prefers(window, instant)) return null;
+        const access = try self.accessRight(account_value, window.row, estimate);
+        switch (access) {
+            .busy => return null,
+            .exchange => |exchange| try self.surrenderJob(exchange),
+            .free => {},
+        }
         var chosen = window.row;
         chosen.served +|= estimate;
         chosen.target = 0;
@@ -1299,6 +1301,14 @@ pub const Owner = struct {
         try custody.ensureUnusedCapacity(self.namespace.allocator, 1);
         try self.namespace.commit("certification.selection");
         custody.putAssumeCapacity(custodyId(key), {});
+        if (access == .exchange) {
+            const surrendered = access.exchange.stream;
+            if (account_value.streams.getPtr(surrendered.pair)) |former| {
+                former.row = surrendered;
+                former.persisted = store.validationStamp();
+            }
+            self.queued -|= 1;
+        }
         window.row = chosen;
         window.persisted = store.validationStamp();
         return key;
@@ -1377,18 +1387,52 @@ pub const Owner = struct {
         return attempt.issuer == key.issuer and attempt.sequence == key.sequence;
     }
 
-    fn reclaim(self: *Owner, task: state.TaskId) !bool {
-        const chosen = (try self.selection(task)) orelse return false;
-        if (try self.live(task, chosen)) return false;
-        if (!self.quiescent()) return false;
+    const Exchange = struct { job: Job, stream: Stream };
+    const Access = union(enum) { free, busy, exchange: Exchange };
+
+    fn accessRight(
+        self: *Owner,
+        account_value: *const Account,
+        candidate: Stream,
+        estimate: u64,
+    ) !Access {
+        const value = account_value.ledger;
+        if (value.outstanding.empty()) return .free;
+        const id = std.mem.asBytes(&value.outstanding);
+        if (try self.body(.job, id, self.allocator)) |raw| {
+            defer self.allocator.free(raw);
+            const job = try decode(Job, raw);
+            if (!std.meta.eql(job.key, value.outstanding) or !std.meta.eql(job.task, value.task) or
+                job.obligation != .adaptive) return error.CorruptState;
+            if (job.phase != .pending or job.runs != 0 or job.charged != 0 or job.spent != 0 or
+                job.lost != 0 or self.namespace.replay_active.load(.acquire) == job.key.sequence or
+                std.meta.eql(candidate.pair, job.pair) or candidate.eligible == 0) return .busy;
+            const pair = job.pair.toPair();
+            var previous = if (account_value.streams.getPtr(job.pair)) |active|
+                active.row
+            else
+                try self.storedStream(Stream.id(value.task, pair), value.task, pair);
+            if (previous.served < job.estimate or value.reserved != job.estimate) return .busy;
+            previous.served -= job.estimate;
+            const service = if (candidate.served == 0) 0 else candidate.served +| estimate;
+            var bid = candidate;
+            bid.served = service;
+            if (bid.serviceOrder(&previous) != .lt) return .busy;
+            return .{ .exchange = .{ .job = job, .stream = previous } };
+        }
+        const choice = try self.selection(value.task) orelse return error.CorruptState;
+        if (!std.meta.eql(choice.key, value.outstanding)) return error.CorruptState;
+        return if (try self.live(value.task, choice)) .busy else .free;
+    }
+
+    fn surrenderJob(self: *Owner, exchange: Exchange) !void {
+        const job = exchange.job;
+        const id = std.mem.asBytes(&job.key);
+        try self.put(.adaptive_surrender, id, job);
         const store = &self.namespace.store;
-        try store.begin();
-        defer store.rollback();
-        const current = (try self.selection(task)) orelse return false;
-        if (!std.meta.eql(current, chosen)) return false;
-        try self.forfeit(task, chosen);
-        try self.namespace.commit("certification.reclaim");
-        return true;
+        for ([_]Kind{ .job, .evidence, .adaptive_slice, .adaptive_cursor }) |kind|
+            try store.deleteCertification(@backingInt(kind), id);
+        try self.putStream(exchange.stream);
     }
 
     fn reclaimClosed(self: *Owner) !void {
@@ -1424,7 +1468,7 @@ pub const Owner = struct {
     }
 
     fn offset(value: Ledger, window: LiveStream, estimate: u64) u64 {
-        const available = value.available();
+        const available = value.unspent();
         const rate = share(window.row.gap, sampling_permille);
         if (rate == 0) return @intFromBool(available < firstGrant(estimate));
         const threshold = firstGrant(estimate);
@@ -2140,8 +2184,7 @@ pub const Owner = struct {
         defer self.allocator.free(saved);
         const value = try decode(Slice, saved);
         if (!std.meta.eql(value.key, job.key) or !std.meta.eql(value.task, job.task) or
-            value.number != job.runs or value.fuel != 1 or
-            value.nanoseconds < runner.minimum_charge or value.nanoseconds % std.time.ns_per_s != 0)
+            value.number != job.runs or value.fuel != 1 or !runner.validCharge(value.nanoseconds))
             return error.CorruptState;
         if (job.phase == .running and job.charged != value.nanoseconds) return error.CorruptState;
         return value;
@@ -2268,10 +2311,10 @@ pub const Owner = struct {
             .reason = .restore,
         } } }, .child_cpu = 0 };
         if (builtin.is_test) burnSetup(self, started);
-        const setup = (self.cpu() -| started) / std.time.ns_per_s * std.time.ns_per_s;
-        const remaining = right.nanoseconds -| setup;
-        if (remaining < runner.minimum_charge)
-            return .{ .output = .{ .retry = .exhausted }, .child_cpu = 0 };
+        const setup = self.cpu() -| started;
+        const execution_ns = right.nanoseconds -| runner.accounting_margin -| setup;
+        const cpu_us = execution_ns / std.time.ns_per_us;
+        if (cpu_us == 0) return .{ .output = .{ .retry = .exhausted }, .child_cpu = 0 };
         return runner.run(receiver, .{
             .key = job.key.toKey(),
             .artifact = origin.runtime,
@@ -2284,7 +2327,7 @@ pub const Owner = struct {
             .burn = if (builtin.is_test and cursor.len == 0) self.probe.burn else 0,
             .spin = if (builtin.is_test) self.probe.spin else 0,
             .kill = builtin.is_test and self.probe.kill,
-        }, remaining, right.stalls);
+        }, cpu_us, right.stalls);
     }
 
     fn burnSetup(self: *Owner, started: u64) void {
@@ -2376,7 +2419,7 @@ pub const Owner = struct {
                 .operational => {},
                 .hung => right.stalls +|= 1,
                 .exhausted => right.nanoseconds = std.math.mul(u64, right.nanoseconds, 2) catch
-                    (std.math.maxInt(u64) / std.time.ns_per_s * std.time.ns_per_s),
+                    runner.maximum_charge,
             },
             .verdict => {
                 for ([_]Kind{ .job, .evidence, .adaptive_cursor, .adaptive_slice }) |kind|

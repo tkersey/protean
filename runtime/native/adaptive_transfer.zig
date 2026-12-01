@@ -104,8 +104,8 @@ pub const Grant = struct {
             !std.meta.eql(job.task, ledger.task) or job.obligation != .adaptive or
             job.phase != .pending or job.charged != 0 or !std.meta.eql(slice.task, job.task) or
             !std.meta.eql(slice.key, job.key) or job.runs != slice.number or slice.fuel != 1 or
-            slice.nanoseconds < @import("certification_runner.zig").minimum_charge or
-            slice.nanoseconds % std.time.ns_per_s != 0 or job.has_work > 1 or
+            !@import("certification_runner.zig").validCharge(slice.nanoseconds) or
+            job.has_work > 1 or
             job.spent > ledger.consumed() or job.lost > job.spent) return error.InvalidTransfer;
         if (selected.evidence) |ref| if (ref.bytes != job.bytes) return error.InvalidTransfer;
         if (selected.cursor) |ref| {

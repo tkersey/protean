@@ -723,7 +723,7 @@ test "native_certification. eligible wall credit omits the outage and counts the
 }
 
 const adaptive_subject: certification.Subject = .{ .task = @splat(7) };
-const slice_charge = 2 * std.time.ns_per_s;
+const slice_charge = 1500 * std.time.ns_per_ms;
 
 pub const any_pair: certification.Pair = std.mem.zeroes(certification.Pair);
 
@@ -987,6 +987,139 @@ test "native_certification. a retiring stream cannot take an unfundable first sl
     try std.testing.expect((try owner.ledger(work.task)).consumed() > steady_cost);
 }
 
+fn delegateBurst(service: anytype, pair: certification.Pair) !certification.Key {
+    const owner = service.certifier.?;
+    const ns = owner.namespace;
+    const source = service.roots.source();
+    const estimate = 100 * std.time.ns_per_ms;
+    const controller: certification.Subject = .{ .task = omitted_subject.task };
+    const state: certification.PairState = .{
+        .pair = .of(pair),
+        .publications = certification.probation,
+        .ordinal = certification.probation,
+        .mandatory = certification.probation,
+    };
+    try ns.store.begin();
+    try ns.store.putCertification(
+        @backingInt(certification.Kind.pair),
+        std.mem.asBytes(&state.pair),
+        std.mem.asBytes(&state),
+    );
+    try ns.commit("test.post-probation-controller");
+    owner.frozen = 1;
+    _ = try owner.adaptive(controller, pair, estimate, owner.now());
+    owner.frozen = 1 + 10 * slice_charge;
+    const prior = (try owner.adaptive(controller, pair, estimate, owner.now())).?;
+    try settleSelected(ns, owner, source, controller, prior, pair);
+    try std.testing.expect(try owner.work());
+    owner.frozen = owner.now() + 10 * (try owner.ledger(controller.task)).consumed();
+    const chosen = (try owner.adaptive(controller, pair, estimate, owner.now())).?;
+    try settleSelected(ns, owner, source, controller, chosen, pair);
+    return chosen;
+}
+
+fn shortRewriteBurst(service: anytype, guest: *evaluator.Program) !void {
+    const a = std.testing.allocator;
+    const ns = service.namespace;
+    const owner = service.certifier.?;
+    const task = omitted_subject.task;
+    const previous = try delegateBurst(service, any_pair);
+    const id = certification.Id.of(previous);
+    const old = try taskStream(ns, task, any_pair);
+    for (0..certification.probation) |i| {
+        owner.frozen = owner.now() + 100 * std.time.ns_per_ms;
+        try std.testing.expect(try publishUnderPressure(service, guest, i + 1, true));
+    }
+    const start = owner.now();
+    const balance = try owner.ledger(task);
+    var selected: usize = 0;
+    for (0..62) |i| {
+        owner.frozen = owner.now() + 24 * std.time.ns_per_ms;
+        selected += @intFromBool(try publishUnderPressure(service, guest, 33 + i, true));
+    }
+    if (selected == 0) return error.PendingControllerBlockedFundedBurst;
+    try std.testing.expectEqual(1, selected);
+    try std.testing.expect(owner.now() - start < 1500 * std.time.ns_per_ms);
+    try std.testing.expectEqual(balance.spent, (try owner.ledger(task)).spent);
+    try std.testing.expectEqual(null, try owner.evidence(a, id));
+    const kind = @backingInt(certification.Kind.adaptive_surrender);
+    const raw = try ns.store.certification(a, kind, std.mem.asBytes(&id)) orelse
+        return error.MissingSurrenderDisposition;
+    defer a.free(raw);
+    const retired = std.mem.bytesToValue(certification.Job, raw);
+    try std.testing.expectEqual(id, retired.key);
+    try std.testing.expectEqual(0, retired.runs);
+    try std.testing.expectEqual(balance.reserved, retired.estimate);
+    const debited = try taskStream(ns, task, any_pair);
+    try std.testing.expectEqual(old.served - balance.reserved, debited.served);
+    try expectBudget(owner, omitted_subject);
+    const jobs = try owner.jobs(a);
+    defer a.free(jobs);
+    try std.testing.expectEqual(certification.probation + 1, jobs.len);
+    const chosen = for (jobs) |job| {
+        if (job.obligation == .adaptive) break job;
+    } else return error.MissingRewriteJob;
+    const pair = chosen.pair.toPair();
+    try std.testing.expectEqual(omitted_subject.work.?, chosen.work);
+    const history = try owner.pairState(pair);
+    try std.testing.expectEqual(94, history.publications);
+    try std.testing.expectEqual(32, history.mandatory);
+    try std.testing.expectEqual(61, history.unchecked);
+    try std.testing.expectEqual(1, history.selected);
+    const controller: certification.Subject = .{ .task = task };
+    for (0..8) |_| {
+        owner.frozen = owner.now() + 24 * std.time.ns_per_ms;
+        const next = try owner.adaptive(controller, any_pair, retired.estimate, owner.now());
+        try std.testing.expectEqual(null, next);
+    }
+    try std.testing.expect(try owner.work());
+    try std.testing.expectEqual(1, (try owner.pairState(pair)).agreements);
+    try std.testing.expectEqual(chosen.key, (try owner.ledger(task)).outstanding);
+    _ = try drain(service);
+    try std.testing.expect((try owner.ledger(task)).outstanding.empty());
+    try std.testing.expectEqual(33, (try owner.pairState(pair)).agreements);
+}
+
+test "native_certification. a short rewrite burst can acquire the queued controller right" {
+    try withGuestProgram(shortRewriteBurst);
+}
+
+fn firstRewriteBurst(service: anytype, guest: *evaluator.Program) !void {
+    const owner = service.certifier.?;
+    const controller: certification.Subject = .{ .task = omitted_subject.task };
+    const estimate = 100 * std.time.ns_per_ms;
+    owner.frozen = 1;
+    for (0..126) |_| {
+        const key = try owner.adaptive(controller, any_pair, estimate, owner.now());
+        try std.testing.expectEqual(null, key);
+        owner.frozen = owner.now() + 100 * std.time.ns_per_ms;
+    }
+    for (0..certification.probation) |i| {
+        try std.testing.expect(try publishUnderPressure(service, guest, i + 1, true));
+        owner.frozen = owner.now() + 100 * std.time.ns_per_ms;
+    }
+    var selected: usize = 0;
+    for (0..62) |i| {
+        selected += @intFromBool(try publishUnderPressure(service, guest, 33 + i, true));
+        owner.frozen = owner.now() + 24 * std.time.ns_per_ms;
+    }
+    if (selected == 0) return error.UnfundedAtEndOfRewrite;
+    try std.testing.expectEqual(1, selected);
+    const balance = try owner.ledger(controller.task);
+    try std.testing.expect(balance.earned < 2 * std.time.ns_per_s);
+    try std.testing.expectEqual(0, balance.spent);
+    const rewrite = try rewrittenPair(std.testing.allocator, owner);
+    try std.testing.expectEqual(1, (try owner.pairState(rewrite)).selected);
+    try expectBudget(owner, controller);
+    _ = try drain(service);
+    try std.testing.expectEqual(33, (try owner.pairState(rewrite)).agreements);
+    try expectBudget(owner, controller);
+}
+
+test "native_certification. the first rewrite samples before two seconds of credit accrue" {
+    try withGuestProgram(firstRewriteBurst);
+}
+
 fn paidOpportunity(service: *IdentityFixture.Service, pair: certification.Pair, work: bool) !u64 {
     const owner = service.certifier.?;
     const subject: certification.Subject = .{
@@ -1018,8 +1151,16 @@ fn expectStreamShare(steady: u64, rewritten: u64, wall: u64, burst: u64) !void {
 }
 
 fn storedStream(namespace: *native.Namespace, pair: certification.Pair) !certification.Stream {
+    return taskStream(namespace, adaptive_subject.task, pair);
+}
+
+fn taskStream(
+    namespace: *native.Namespace,
+    task: [16]u8,
+    pair: certification.Pair,
+) !certification.Stream {
     const a = std.testing.allocator;
-    const id = certification.Stream.id(adaptive_subject.task, pair);
+    const id = certification.Stream.id(task, pair);
     const kind = @backingInt(certification.Kind.adaptive_stream);
     const raw = (try namespace.store.certification(a, kind, &id)).?;
     defer a.free(raw);
@@ -1494,6 +1635,15 @@ pub fn enqueueTaskSteps(
     service: anytype,
     subject: certification.Subject,
 ) !certification.Job {
+    return fundedSteps(namespace, service, subject, slice_charge);
+}
+
+fn fundedSteps(
+    namespace: *native.Namespace,
+    service: anytype,
+    subject: certification.Subject,
+    credit: u64,
+) !certification.Job {
     var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
@@ -1502,8 +1652,9 @@ pub fn enqueueTaskSteps(
     const estimate = (try owner.pairState(pair)).estimate;
     owner.frozen = std.time.ns_per_s;
     try std.testing.expectEqual(null, try owner.adaptive(subject, pair, estimate, owner.now()));
-    owner.frozen = owner.now() + 10 * slice_charge;
-    const key = (try owner.adaptive(subject, pair, estimate, owner.now())).?;
+    owner.frozen = owner.now() + 10 * credit;
+    const key = try owner.adaptive(subject, pair, estimate, owner.now()) orelse
+        return error.NoFundedFirstSlice;
     const source = service.roots.source();
     const record = try armedRecord(a, owner, source, key);
     try namespace.store.begin();
@@ -1514,6 +1665,30 @@ pub fn enqueueTaskSteps(
     }, source, null);
     try namespace.commit("certification.test-steps");
     return onlyJob(owner);
+}
+
+test "native_certification. fifteen eligible seconds fund a real first replay slice" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var ns = try native.Namespace.open(a, std.testing.io, try fixture.path("early-first-slice"));
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, false);
+    defer expectCleanup(service.close(a));
+    try warm(&service, a, certification.probation);
+    _ = try drain(&service);
+    const owner = service.certifier.?;
+    const credit = 1500 * std.time.ns_per_ms;
+    const job = try fundedSteps(&ns, &service, adaptive_subject, credit);
+    try std.testing.expectEqual(credit, (try owner.ledger(job.task)).earned);
+    try std.testing.expect(try service.certify());
+    const paid = try owner.slice(try onlyJob(owner));
+    try std.testing.expect(paid.cursor_bytes > 0);
+    try std.testing.expect((owner.probe.child_cpu orelse 0) > 0);
+    const balance = try owner.ledger(job.task);
+    try std.testing.expect(balance.spent > 0 and balance.spent <= credit);
+    try expectBudget(owner, adaptive_subject);
 }
 
 pub fn armedRecord(
@@ -1654,7 +1829,7 @@ test "native_certification. the kernel stops an expensive slice and close keeps 
             previous = next;
             grant = issued;
         } else return error.ReplayDidNotAdvance;
-        try std.testing.expect(advanced.spent - previous.spent > slice_charge);
+        try std.testing.expect(advanced.spent - previous.spent > 2 * std.time.ns_per_s);
         try std.testing.expectEqual(slice_charge, (try owner.slice(advanced)).nanoseconds);
         try expectBudget(owner, adaptive_subject);
     }
@@ -1815,7 +1990,7 @@ test "native_certification. a hung slice is charged in full and retries with a w
     defer expectCleanup(service.close(fixture.arena.allocator()));
     const owner = service.certifier.?;
     const selected = try enqueueSteps(&namespace, &service);
-    const watchdog = (slice_charge / std.time.ns_per_s - 1) * native.testing.replay_watchdog_factor;
+    const watchdog = native.testing.replay_watchdog_factor;
     const spin = 300;
     owner.probe.spin = spin;
     owner.probe.burn = watchdog * std.time.ms_per_s + 500;
@@ -1875,11 +2050,11 @@ test "native_certification. a slice's parent setup is charged inside its debit" 
     defer expectCleanup(service.close(fixture.arena.allocator()));
     const owner = service.certifier.?;
     const selected = try enqueueSteps(&namespace, &service);
-    owner.probe.setup = slice_charge + 500 * std.time.ns_per_ms;
+    const burned = 2500 * std.time.ns_per_ms;
+    owner.probe.setup = burned;
     try std.testing.expect(try service.certify());
     owner.probe.setup = 0;
     const charged = try onlyJob(owner);
-    const burned = slice_charge + 500 * std.time.ns_per_ms;
     try std.testing.expect(charged.spent - selected.spent >= burned);
     const issued = try owner.slice(charged);
     try std.testing.expectEqual(2 * slice_charge, issued.nanoseconds);
@@ -2163,6 +2338,11 @@ fn withGuestProgram(comptime run: anytype) !void {
     defer target.deinit();
     var namespace = try native.Namespace.open(a, std.testing.io, try resident.path("turn"));
     defer expectCleanup(namespace.close());
+    try namespace.store.begin();
+    defer namespace.store.rollback();
+    const image = try namespace.store.putObject(target.image);
+    try std.testing.expectEqual(target.application.image.reference.digest, image.digest);
+    try namespace.commit("test.admit-guest-image");
     var service = try resident.open(&namespace, false);
     defer expectCleanup(service.close(a));
     service.certifier.?.frozen = 1;

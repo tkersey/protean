@@ -5,9 +5,16 @@ const kosmos = @import("kosmos");
 const C = kosmos.Diagnostics.Certification;
 const Reason = @FieldType(@FieldType(C.Verdict, "incomplete"), "reason");
 
-pub const minimum_charge = 2 * std.time.ns_per_s;
+const cpu_quantum = std.time.ns_per_s / 2;
+pub const accounting_margin = std.time.ns_per_s;
+pub const minimum_charge = cpu_quantum + accounting_margin;
+pub const maximum_charge = std.math.maxInt(u64) / cpu_quantum * cpu_quantum;
 pub const watchdog_factor: u64 = 4;
 const watchdog_limit: u64 = 100_000_000;
+
+pub fn validCharge(ns: u64) bool {
+    return ns >= minimum_charge and ns % cpu_quantum == 0;
+}
 
 pub const Input = struct {
     key: C.Key,
@@ -105,11 +112,11 @@ fn response(a: std.mem.Allocator, fd: c_int) !Output {
     return .{ .verdict = parsed.value };
 }
 
-pub fn run(a: std.mem.Allocator, input: Input, charge: u64, stalls: u64) !Finished {
-    std.debug.assert(charge >= minimum_charge and charge % std.time.ns_per_s == 0);
-    const seconds = charge / std.time.ns_per_s - 1;
+pub fn run(a: std.mem.Allocator, input: Input, cpu_us: u64, stalls: u64) !Finished {
+    std.debug.assert(cpu_us > 0);
+    const seconds = 1 + (cpu_us - 1) / std.time.us_per_s;
     var child: c.struct_protean_replay_child = undefined;
-    if (c.protean_replay_launch(seconds, watchdog(seconds, stalls), &child) != 0)
+    if (c.protean_replay_launch(cpu_us, watchdog(seconds, stalls), &child) != 0)
         return error.WorkerUnavailable;
     var output: Output = output: {
         transmit(child.channel, input) catch break :output .{ .retry = .operational };
@@ -121,7 +128,7 @@ pub fn run(a: std.mem.Allocator, input: Input, charge: u64, stalls: u64) !Finish
     if (status != 0) {
         if (output == .cursor) a.free(output.cursor.bytes);
         const spent = status == 1 and child.restricted == 0 and
-            cost >= seconds * std.time.ns_per_s / 2;
+            cost >= cpu_us * std.time.ns_per_us / 2;
         output = .{ .retry = if (status == 3) .hung else if (spent) .exhausted else .operational };
     }
     return .{ .output = output, .child_cpu = if (status >= 0) cost else null };

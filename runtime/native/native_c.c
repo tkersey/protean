@@ -312,16 +312,24 @@ __attribute__((constructor)) static void protean_replay_entry(void) {
     const char *mode = getenv("PROTEAN_CERTIFICATION_WORKER");
     if (mode == NULL || strcmp(mode, "replay-v1") != 0) return;
     struct rlimit limit;
+    struct itimerval cpu;
     if (getrlimit(RLIMIT_CPU, &limit) != 0 ||
-        limit.rlim_cur == RLIM_INFINITY || limit.rlim_cur != limit.rlim_max) _exit(126);
+        limit.rlim_cur == RLIM_INFINITY || limit.rlim_cur != limit.rlim_max ||
+        getitimer(ITIMER_PROF, &cpu) != 0 ||
+        (cpu.it_value.tv_sec == 0 && cpu.it_value.tv_usec == 0)) _exit(126);
     _exit(protean_replay_worker());
 }
 
-int protean_replay_launch(uint64_t seconds, uint64_t watchdog, struct protean_replay_child *child) {
+int protean_replay_launch(uint64_t cpu_us, uint64_t watchdog, struct protean_replay_child *child) {
+    if (cpu_us == 0) return -1;
+    uint64_t seconds = 1 + (cpu_us - 1) / 1000000;
     struct rlimit inherited;
     if (getrlimit(RLIMIT_CPU, &inherited) != 0) return -1;
     child->restricted = seconds > inherited.rlim_cur;
-    if (child->restricted) seconds = inherited.rlim_cur;
+    if (child->restricted) {
+        seconds = inherited.rlim_cur;
+        cpu_us = seconds * 1000000;
+    }
     const char *path = "/proc/self/exe";
 #ifdef __APPLE__
     uint32_t size = 0;
@@ -366,7 +374,10 @@ int protean_replay_launch(uint64_t seconds, uint64_t watchdog, struct protean_re
         if (sigaction(SIGXCPU, &action, NULL) || sigaction(SIGPROF, &action, NULL) ||
             sigaction(SIGALRM, &action, NULL) ||
             sigprocmask(SIG_UNBLOCK, &mask, NULL)) _exit(126);
-        struct itimerval cpu = { .it_value = { .tv_sec = (time_t)seconds, .tv_usec = 0 } };
+        struct itimerval cpu = { .it_value = {
+            .tv_sec = (time_t)(cpu_us / 1000000),
+            .tv_usec = (suseconds_t)(cpu_us % 1000000),
+        } };
         struct itimerval wall = { .it_value = { .tv_sec = (time_t)watchdog, .tv_usec = 0 } };
         if (seconds == 0 || watchdog < seconds || setitimer(ITIMER_REAL, &wall, NULL) != 0 ||
             setitimer(ITIMER_PROF, &cpu, NULL) != 0) _exit(126);

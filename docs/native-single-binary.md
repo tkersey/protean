@@ -339,18 +339,31 @@ and selections. A funded stream keeps its target and yields to a funded live pee
 that can reach its target at its next opportunity and has received less service
 per observed eligible nanosecond. Each stream uses at least one nanosecond as
 its denominator. Equal ratios favor the lexicographically smaller pair identity.
-Once a peer's horizon expires, the other streams can
-use the task's available credit.
+When a stream expires, its observation is persisted and removed from the live
+arbiter. Its next observation can recover its cadence within the same account
+lifetime. A new account excludes intervening downtime.
 
 The stream seed and selection count determine prospective sample positions
 before execution. Available credit must cover the greater of the estimate and
 the minimum first slice. Selection seals the attempt key and reserves the
 estimate in the same writer transaction. The task holds that right until surrender, completion,
-or close with an unfunded residual. Before running one recorded step, the owner
+or close with an unfunded residual. A target-ready live stream may replace a
+different stream's queued job before its first slice. Arbitration first refunds
+the holder's service estimate. A previously served challenger must still outrank
+the holder after adding its own estimate. An unserved challenger bids at zero.
+The selection transaction records the surrendered job by key, releases its
+evidence and reservation, and debits the new stream. Selection counts retain
+both prospective positions. Once any slice has been issued the job keeps the
+right through retries. Probation jobs keep their existing service priority.
+
+Before running one recorded step, the owner
 seals the worker epoch, slice number, fuel, and full nanosecond charge. The worker
 executes in a fresh instance of the native executable with equal soft and hard
-process CPU limits. The first grant reserves two seconds, one for execution and
-one for kernel accounting granularity. Exhaustion retains the preceding cursor
+process CPU limits. The first grant reserves 1.5 seconds. The owner keeps one
+second for kernel accounting granularity, deducts measured setup CPU, and arms
+the worker's profiling timer with the remaining execution allowance rounded down
+to microseconds. The hard CPU limit rounds that allowance up to whole seconds.
+Exhaustion retains the preceding cursor
 and doubles the grant required for the same step. The owner reconciles the
 child's user and system CPU from `wait4` together with the parent thread CPU
 used to load the replay inputs, exchange the result and store the cursor. An
