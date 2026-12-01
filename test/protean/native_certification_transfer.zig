@@ -573,6 +573,48 @@ test "native_certification. a transfer grant rejects overdrawn spending with zer
     try std.testing.expectError(error.InvalidTransfer, grant.validate());
 }
 
+test "native_certification. a transfer grant carries a replay whose spending ran into overrun" {
+    const key: certification.Id = .{ .issuer = 3, .sequence = 4 };
+    const task: [16]u8 = @splat(2);
+    var grant: native.testing.archive.Grant = .{
+        .transfer = @splat(1),
+        .ledger = .{
+            .task = task,
+            .earned = 20,
+            .spent = 20,
+            .overrun = 5,
+            .outstanding = key,
+            .eligible = 1,
+            .selections = 1,
+        },
+        .selected = .{
+            .job = .{
+                .key = key,
+                .pair = std.mem.zeroes(certification.Code),
+                .task = task,
+                .has_work = 0,
+                .work = @splat(0),
+                .image = @splat(0),
+                .ordinal = 1,
+                .revision = 0,
+                .obligation = .adaptive,
+                .outcome = .publication,
+                .estimate = 1,
+                .spent = 25,
+                .runs = 1,
+                .bytes = 0,
+            },
+            .slice = .{ .task = task, .key = key, .number = 1 },
+            .evidence = null,
+            .cursor = null,
+            .origin = null,
+        },
+    };
+    try grant.validate();
+    grant.selected.?.job.spent += 1;
+    try std.testing.expectError(error.InvalidTransfer, grant.validate());
+}
+
 test "native_certification. placement carries a selection made before settlement" {
     const a = std.testing.allocator;
     var fixture: Fixture = undefined;

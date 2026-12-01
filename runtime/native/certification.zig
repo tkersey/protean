@@ -184,7 +184,11 @@ pub const Ledger = extern struct {
     }
 
     pub fn unspent(self: Ledger) u64 {
-        return self.earned -| (self.spent +| self.overrun);
+        return self.earned -| self.consumed();
+    }
+
+    pub fn consumed(self: Ledger) u64 {
+        return self.spent +| self.overrun;
     }
 };
 
