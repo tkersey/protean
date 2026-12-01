@@ -138,7 +138,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer store(self).rollback();
             const held = switch (gated) {
                 .release => |held| held,
-                .fenced => return retryRoot(self, a, root, ending),
+                .fenced, .deferred => return retryRoot(self, a, root, ending),
                 else => return rejectRoot(self, a, initial, root, ending, switch (gated) {
                     .mismatch => "CertificationMismatch",
                     .suspect => "CertificationSuspect",

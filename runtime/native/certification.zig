@@ -306,7 +306,7 @@ pub fn matchesAttempt(verdict: Verdict, key: Key, pair: Pair) bool {
         .incomplete => |v| std.meta.eql(key, v.key),
     };
 }
-pub const Gate = union(enum) { release: ?Held, suspect, mismatch, incomplete, fenced };
+pub const Gate = union(enum) { release: ?Held, suspect, mismatch, incomplete, fenced, deferred };
 pub const Point = enum { start, replay, verdict };
 
 const Probe = struct {
@@ -777,9 +777,11 @@ pub const Owner = struct {
         const self: *Owner = @ptrCast(@alignCast(context));
         const value = try self.pairState(pair);
         if (value.fenced != 0) return null;
-        if (!try self.register(pair.artifact, source)) return null;
-        if (value.publications < probation or try self.currentHold(subject.task))
-            return self.lease();
+        const registered = try self.register(pair.artifact, source);
+        if (value.publications < probation and registered) return self.lease();
+        const held = try self.currentHold(subject.task);
+        if (!registered and !held) return null;
+        if (value.publications < probation or held) return self.lease();
         if (value.replay_nanoseconds == 0) return null;
         return self.adaptive(subject, pair, value.estimate, self.now());
     }
@@ -1240,9 +1242,12 @@ pub const Owner = struct {
         if (try Certification.fenced(self.host, certified.pair)) return .fenced;
         if (!holding) return .{ .release = null };
         const attempt = certified.attempt orelse return .incomplete;
-        if (!try self.register(certified.pair.artifact, source)) return .incomplete;
-        const prepared = self.program(certified.pair.artifact, source.image.digest).?;
-        const compared = switch (try self.compare(prepared, attempt.record)) {
+        const artifact = certified.pair.artifact;
+        const replayed = self.foreground(artifact, source, attempt.record) catch |err| {
+            if (retryable(err) or kosmos.Scope.code(err) == error.Busy) return .deferred;
+            return err;
+        };
+        const compared = switch (replayed) {
             .replayed => |result| result,
             .unreplayable => return .incomplete,
         };
@@ -1263,6 +1268,21 @@ pub const Owner = struct {
                 break :mismatch .mismatch;
             },
         };
+    }
+
+    fn foreground(
+        self: *Owner,
+        artifact: state.Digest,
+        source: Source,
+        captured: []const u8,
+    ) !ReplayComparison {
+        if (try self.register(artifact, source))
+            return self.compare(self.program(artifact, source.image.digest).?, captured);
+        const transient = try self.host.derive(source.prepared, .core);
+        defer self.host.releasePrepared(transient) catch |err| {
+            std.log.err("certification program release failed: {s}", .{@errorName(err)});
+        };
+        return self.compare(transient, captured);
     }
 
     pub fn checkRelease(

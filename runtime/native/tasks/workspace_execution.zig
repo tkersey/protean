@@ -1509,12 +1509,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             });
             defer decision.deinit();
             defer store(self).rollback();
-            if (decision == .hold) return holdWorkspace(
+            if (decision == .hold or decision == .retry) return holdWorkspace(
                 self,
                 a,
                 parent,
                 initial,
-                decision.hold,
+                if (decision == .hold) decision.hold else .capacity,
                 operation_id,
                 request,
                 command,

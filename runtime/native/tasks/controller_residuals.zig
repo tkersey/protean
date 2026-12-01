@@ -1000,7 +1000,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try retire(self, a);
             var residual = initial;
             residual.outer_operation = null;
-            if (decision == .restart) {
+            if (decision == .restart or decision == .retry) {
                 _ = try residualResident(self, a, parent, residual);
                 return .progressed;
             }

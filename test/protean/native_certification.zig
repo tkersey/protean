@@ -1323,32 +1323,99 @@ test "native_certification. a root comparison retries after replay allocation fa
     var fixture: FairFixture = undefined;
     try fixture.init(parent, &fairDeclarations());
     defer fixture.deinit();
-    const path = try fixture.path("state");
     const a = fixture.arena.allocator();
-    const task = task: {
-        var namespace = try native.Namespace.open(parent, std.testing.io, path);
-        defer expectCleanup(namespace.close());
-        var service = try fixture.open(&namespace, true);
-        defer expectCleanup(service.close(a));
-        const task = try submit(&service, parent, "retry-held", @as(u32, 1));
-        service.certifier.?.probe.replay_allocator = std.testing.failing_allocator;
-        try std.testing.expectError(error.OutOfMemory, blockedTask(&service, parent, task));
-        break :task task;
-    };
-    var namespace = try native.Namespace.open(parent, std.testing.io, path);
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
     defer expectCleanup(namespace.close());
     var service = try fixture.open(&namespace, true);
     defer expectCleanup(service.close(a));
-    const before = (try service.task(a, task)).value;
-    try std.testing.expect(before.blocker != .denied);
-    try std.testing.expectEqual(null, before.current_occurrence);
-    _ = try service.resumeTask(a, "retry", task, before.revision);
+    const task = try submit(&service, parent, "retry-held", @as(u32, 1));
+    service.certifier.?.probe.replay_allocator = std.testing.failing_allocator;
+    try pendingHold(&service, parent, task);
+    try std.testing.expect(!namespace.store.fenced);
+    service.certifier.?.probe.replay_allocator = null;
     try finish(&service, parent, task);
     try std.testing.expectEqual(.completed, (try service.task(a, task)).value.outcome_kind);
     const after = try service.certifier.?.statistics(a);
     try std.testing.expectEqual(@as(u64, 1), after.holds);
     try std.testing.expectEqual(@as(u64, 1), after.agreements);
     try std.testing.expectEqual(@as(u64, 0), after.incomplete);
+}
+
+fn pendingHold(service: anytype, parent: std.mem.Allocator, task: [16]u8) !void {
+    for (0..16) |_| {
+        var frame = std.heap.ArenaAllocator.init(parent);
+        defer frame.deinit();
+        _ = try service.pump(frame.allocator());
+        var value = try service.task(frame.allocator(), task);
+        defer value.deinit();
+        try std.testing.expect(value.value.blocker != .denied);
+        try std.testing.expectEqual(null, value.value.current_occurrence);
+        try std.testing.expect(!value.value.terminal());
+    }
+}
+
+test "native_certification. a held comparison runs when every program slot is reserved" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("slots"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, true);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    _ = try complete(&service, parent, "slot-pair", text("slot-pair"));
+    const pair = try rewrittenPair(parent, owner);
+    const source = service.roots.source();
+    var reserved: usize = 0;
+    for (0..certification.program_capacity) |index| {
+        var artifact: [32]u8 = @splat(0xee);
+        artifact[0] = @intCast(index);
+        if (!try owner.register(artifact, source)) break;
+        reserved += 1;
+        try occupy(&namespace, artifact, source.image.digest, index);
+    }
+    try std.testing.expect(reserved > 0);
+    const unseen: certification.Source = .{
+        .prepared = source.prepared,
+        .image = .{ .digest = @splat(0xab), .bytes = source.image.bytes },
+    };
+    try std.testing.expect(!try owner.register(pair.artifact, unseen));
+    const key = (try owner.lease()).?;
+    const record = try armedRecord(a, owner, source, key);
+    const certified: certification.Certified = .{
+        .pair = pair,
+        .attempt = .{ .key = key, .pair = pair, .record = record },
+    };
+    const subject: certification.Subject = .{ .task = @splat(21) };
+    const gated = try owner.gate(subject, certified, unseen, true);
+    try std.testing.expect(gated == .release);
+    try std.testing.expectEqual(key, gated.release.?.key);
+}
+
+fn occupy(namespace: *native.Namespace, artifact: [32]u8, image: [32]u8, index: usize) !void {
+    const job: certification.Job = .{
+        .key = .{ .issuer = 1, .sequence = index + 1 },
+        .pair = .{ .artifact = artifact, .compiler = @splat(0), .code = @splat(0) },
+        .task = @splat(3),
+        .has_work = 0,
+        .work = @splat(0),
+        .image = image,
+        .ordinal = index + 1,
+        .revision = 0,
+        .obligation = .probation,
+        .outcome = .publication,
+        .estimate = 1,
+        .bytes = 0,
+    };
+    try namespace.store.begin();
+    try namespace.store.putCertification(
+        @backingInt(certification.Kind.job),
+        std.mem.asBytes(&job.key),
+        std.mem.asBytes(&job),
+    );
+    try namespace.commit("certification.test-occupy");
 }
 
 test "native_certification. a held request with a mismatched comparison is never released" {

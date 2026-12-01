@@ -31,6 +31,7 @@ pub const Decision = union(enum) {
     release: Released,
     hold: state.Blocker,
     restart,
+    retry,
 
     pub fn deinit(self: *Decision) void {
         if (self.* == .release) self.release.deinit();
@@ -154,6 +155,7 @@ fn denied(gate: certification.Gate) Decision {
         .suspect => .{ .hold = .certification_suspect },
         .incomplete => .{ .hold = .certification_incomplete },
         .fenced => .restart,
+        .deferred => .retry,
         .release => unreachable,
     };
 }
