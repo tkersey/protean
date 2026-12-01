@@ -403,9 +403,22 @@ def warm_reopen(probe, shim, directory, target):
     return dict(generation=head["generation"], replayed=reply["replayed"], cold_receipt=True)
 
 
+def refused_full_sync(probe, shim, directory):
+    path = directory / "refused"
+    trace = directory / "refused-trace"
+    invoke(probe, path, "storage-warm-refused", shim, trace)
+    events = list(records(trace))
+    check_trace(events, {}, path)
+    if not any(op == "f" and file == WAL for op, file, _, _ in events):
+        raise ValueError("no refused WAL full sync observed")
+    return replay(events, path, probe, shim, directory)
+
+
 def run_workload(args, directory, name):
     directory.mkdir()
     shim = directory.parent / "power.dylib"
+    if name == "refused":
+        return refused_full_sync(args.probe, shim, directory)
     if name == "warm":
         return {target: warm_reopen(args.probe, shim, directory, target)
                 for target in ("ready", "seal", "identity", "checkpoint", "truncate")}
@@ -434,7 +447,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("probe", type=Path)
     parser.add_argument("--scale", type=Path)
-    parser.add_argument("--workload", choices=("effect", "check", "ask", "warm"))
+    parser.add_argument("--workload", choices=("effect", "check", "ask", "warm", "refused"))
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         parser.error("the full-sync syscall tracer requires native macOS arm64")
@@ -445,7 +458,7 @@ def main():
         subprocess.run(["nice", "-n", "15", "cc", "-Wall", "-Wextra", "-Werror", "-dynamiclib",
                         str(Path(__file__).with_name("power_shim.c")), "-o", str(base / "power.dylib")],
                        check=True)
-        names = ("effect", "warm", "check", "ask") if args.scale else ("effect", "warm")
+        names = ("effect", "warm", "refused", "check", "ask") if args.scale else ("effect", "warm", "refused")
         for name in ([args.workload] if args.workload else names):
             print(json.dumps({name: run_workload(args, base / name, name)}), flush=True)
         if args.scale and not args.workload:

@@ -77,6 +77,226 @@ int protean_native_sync(int fd) {
 #endif
 }
 
+#ifdef __APPLE__
+#include <stddef.h>
+
+struct protean_unix_prefix {
+    const sqlite3_io_methods *methods;
+    sqlite3_vfs *vfs;
+    void *inode;
+    int fd;
+};
+
+struct protean_checked_file {
+    sqlite3_file base;
+    sqlite3_file *inner;
+    int fd;
+};
+
+static sqlite3_vfs protean_checked_vfs;
+static sqlite3_vfs *protean_unix_vfs;
+static protean_native_full_sync_fn protean_checked_full;
+static sqlite3_io_methods protean_checked_methods[4];
+
+static int checked_close(sqlite3_file *file) {
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    return self->inner->pMethods->xClose(self->inner);
+}
+static int checked_read(sqlite3_file *file, void *out, int amount, sqlite3_int64 offset) {
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    return self->inner->pMethods->xRead(self->inner, out, amount, offset);
+}
+static int checked_write(sqlite3_file *file, const void *bytes, int amount, sqlite3_int64 offset) {
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    return self->inner->pMethods->xWrite(self->inner, bytes, amount, offset);
+}
+static int checked_truncate(sqlite3_file *file, sqlite3_int64 size) {
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    return self->inner->pMethods->xTruncate(self->inner, size);
+}
+static int checked_sync(sqlite3_file *file, int flags) {
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    int rc = self->inner->pMethods->xSync(self->inner, (flags & ~0x0F) | SQLITE_SYNC_NORMAL);
+    if (rc != SQLITE_OK) return rc;
+    return protean_checked_full(self->fd) == 0 ? SQLITE_OK : SQLITE_IOERR_FSYNC;
+}
+static int checked_size(sqlite3_file *file, sqlite3_int64 *size) {
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    return self->inner->pMethods->xFileSize(self->inner, size);
+}
+static int checked_lock(sqlite3_file *file, int level) {
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    return self->inner->pMethods->xLock(self->inner, level);
+}
+static int checked_unlock(sqlite3_file *file, int level) {
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    return self->inner->pMethods->xUnlock(self->inner, level);
+}
+static int checked_reserved(sqlite3_file *file, int *out) {
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    return self->inner->pMethods->xCheckReservedLock(self->inner, out);
+}
+static int checked_control(sqlite3_file *file, int op, void *arg) {
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    return self->inner->pMethods->xFileControl(self->inner, op, arg);
+}
+static int checked_sector(sqlite3_file *file) {
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    return self->inner->pMethods->xSectorSize(self->inner);
+}
+static int checked_device(sqlite3_file *file) {
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    return self->inner->pMethods->xDeviceCharacteristics(self->inner);
+}
+static int checked_shm_map(sqlite3_file *file, int page, int size, int extend, void volatile **out) {
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    return self->inner->pMethods->xShmMap(self->inner, page, size, extend, out);
+}
+static int checked_shm_lock(sqlite3_file *file, int offset, int count, int flags) {
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    return self->inner->pMethods->xShmLock(self->inner, offset, count, flags);
+}
+static void checked_shm_barrier(sqlite3_file *file) {
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    self->inner->pMethods->xShmBarrier(self->inner);
+}
+static int checked_shm_unmap(sqlite3_file *file, int remove) {
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    return self->inner->pMethods->xShmUnmap(self->inner, remove);
+}
+static int checked_fetch(sqlite3_file *file, sqlite3_int64 offset, int amount, void **out) {
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    return self->inner->pMethods->xFetch(self->inner, offset, amount, out);
+}
+static int checked_unfetch(sqlite3_file *file, sqlite3_int64 offset, void *page) {
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    return self->inner->pMethods->xUnfetch(self->inner, offset, page);
+}
+
+static int checked_same_file(int fd, const char *name) {
+    struct stat held, named;
+    if (fstat(fd, &held) != 0) return 0;
+    if (name == NULL) return 1;
+    if (stat(name, &named) != 0) return 0;
+    return held.st_dev == named.st_dev && held.st_ino == named.st_ino;
+}
+
+static int checked_open(sqlite3_vfs *vfs, sqlite3_filename name, sqlite3_file *file, int flags,
+                        int *out_flags) {
+    (void)vfs;
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    self->base.pMethods = NULL;
+    self->inner = (sqlite3_file *)(self + 1);
+    int rc = protean_unix_vfs->xOpen(protean_unix_vfs, name, self->inner, flags, out_flags);
+    if (rc != SQLITE_OK) return rc;
+    const struct protean_unix_prefix *prefix = (const struct protean_unix_prefix *)self->inner;
+    int version = self->inner->pMethods->iVersion;
+    if (version < 1 || version > 3 || prefix->methods != self->inner->pMethods ||
+        !checked_same_file(prefix->fd, name)) {
+        self->inner->pMethods->xClose(self->inner);
+        return SQLITE_CANTOPEN;
+    }
+    self->fd = prefix->fd;
+    self->base.pMethods = &protean_checked_methods[version];
+    return SQLITE_OK;
+}
+
+static int checked_delete(sqlite3_vfs *vfs, const char *name, int sync) {
+    (void)vfs;
+    return protean_unix_vfs->xDelete(protean_unix_vfs, name, sync);
+}
+static int checked_access(sqlite3_vfs *vfs, const char *name, int flags, int *out) {
+    (void)vfs;
+    return protean_unix_vfs->xAccess(protean_unix_vfs, name, flags, out);
+}
+static int checked_full_path(sqlite3_vfs *vfs, const char *name, int size, char *out) {
+    (void)vfs;
+    return protean_unix_vfs->xFullPathname(protean_unix_vfs, name, size, out);
+}
+static int checked_random(sqlite3_vfs *vfs, int size, char *out) {
+    (void)vfs;
+    return protean_unix_vfs->xRandomness(protean_unix_vfs, size, out);
+}
+static int checked_sleep(sqlite3_vfs *vfs, int micros) {
+    (void)vfs;
+    return protean_unix_vfs->xSleep(protean_unix_vfs, micros);
+}
+static int checked_time(sqlite3_vfs *vfs, sqlite3_int64 *out) {
+    (void)vfs;
+    return protean_unix_vfs->xCurrentTimeInt64(protean_unix_vfs, out);
+}
+static int checked_last_error(sqlite3_vfs *vfs, int size, char *out) {
+    (void)vfs;
+    return protean_unix_vfs->xGetLastError(protean_unix_vfs, size, out);
+}
+static void *checked_dl_open(sqlite3_vfs *vfs, const char *name) {
+    (void)vfs;
+    return protean_unix_vfs->xDlOpen(protean_unix_vfs, name);
+}
+static void checked_dl_error(sqlite3_vfs *vfs, int size, char *out) {
+    (void)vfs;
+    protean_unix_vfs->xDlError(protean_unix_vfs, size, out);
+}
+static void (*checked_dl_sym(sqlite3_vfs *vfs, void *handle, const char *symbol))(void) {
+    (void)vfs;
+    return protean_unix_vfs->xDlSym(protean_unix_vfs, handle, symbol);
+}
+static void checked_dl_close(sqlite3_vfs *vfs, void *handle) {
+    (void)vfs;
+    protean_unix_vfs->xDlClose(protean_unix_vfs, handle);
+}
+static int checked_current(sqlite3_vfs *vfs, double *out) {
+    (void)vfs;
+    return protean_unix_vfs->xCurrentTime(protean_unix_vfs, out);
+}
+
+int protean_checked_vfs_register(protean_native_full_sync_fn full_sync) {
+    if (sqlite3_vfs_find(PROTEAN_CHECKED_VFS) != NULL) return SQLITE_OK;
+    protean_unix_vfs = sqlite3_vfs_find("unix");
+    if (protean_unix_vfs == NULL || protean_unix_vfs->iVersion < 2) return SQLITE_ERROR;
+    protean_checked_full = full_sync;
+    for (int version = 1; version <= 3; ++version) {
+        sqlite3_io_methods *methods = &protean_checked_methods[version];
+        *methods = (sqlite3_io_methods){
+            .iVersion = version,
+            .xClose = checked_close, .xRead = checked_read, .xWrite = checked_write,
+            .xTruncate = checked_truncate, .xSync = checked_sync, .xFileSize = checked_size,
+            .xLock = checked_lock, .xUnlock = checked_unlock,
+            .xCheckReservedLock = checked_reserved, .xFileControl = checked_control,
+            .xSectorSize = checked_sector, .xDeviceCharacteristics = checked_device,
+        };
+        if (version >= 2) {
+            methods->xShmMap = checked_shm_map;
+            methods->xShmLock = checked_shm_lock;
+            methods->xShmBarrier = checked_shm_barrier;
+            methods->xShmUnmap = checked_shm_unmap;
+        }
+        if (version >= 3) {
+            methods->xFetch = checked_fetch;
+            methods->xUnfetch = checked_unfetch;
+        }
+    }
+    protean_checked_vfs = (sqlite3_vfs){
+        .iVersion = 2,
+        .szOsFile = (int)sizeof(struct protean_checked_file) + protean_unix_vfs->szOsFile,
+        .mxPathname = protean_unix_vfs->mxPathname,
+        .zName = PROTEAN_CHECKED_VFS,
+        .xOpen = checked_open, .xDelete = checked_delete, .xAccess = checked_access,
+        .xFullPathname = checked_full_path, .xRandomness = checked_random,
+        .xDlOpen = checked_dl_open, .xDlError = checked_dl_error, .xDlSym = checked_dl_sym,
+        .xDlClose = checked_dl_close, .xSleep = checked_sleep, .xCurrentTime = checked_current,
+        .xCurrentTimeInt64 = checked_time, .xGetLastError = checked_last_error,
+    };
+    return sqlite3_vfs_register(&protean_checked_vfs, 0);
+}
+
+int protean_native_full_sync(int fd) {
+    int flushed;
+    do { flushed = fcntl(fd, F_FULLFSYNC); } while (flushed < 0 && errno == EINTR);
+    return flushed == 0 ? 0 : -1;
+}
+#endif
+
 #include <errno.h>
 #include <sys/time.h>
 #include <sys/resource.h>

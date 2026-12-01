@@ -321,10 +321,14 @@ pub const Namespace = struct {
         try refusePreviousSeal(dir);
         const fresh = try prepareCreation(dir, lock, &degraded);
         const identity = try acquireIdentity(io, dir, stat, fresh, &degraded);
+        try sync(lock, &degraded);
         _ = try admitDatabase(dir, fresh);
         const name = try std.fmt.allocPrint(a, "{s}/state.sqlite", .{path});
         defer a.free(name);
-        const database = try sqlite.Database.open(a, name, false);
+        const database = if (degraded)
+            try sqlite.Database.open(a, name, false)
+        else
+            try sqlite.Database.openChecked(a, name);
         errdefer {
             database.close() catch |err| {
                 std.log.err("namespace database cleanup failed: {s}", .{@errorName(err)});
@@ -1006,6 +1010,48 @@ test "seal failure invalidates custody after SQL commit and recovery publishes t
     const bytes = try recovered.store.object(a, object, null);
     defer a.free(bytes);
     try std.testing.expectEqualStrings("durable but not yet sealed", bytes);
+}
+
+test "a refused full sync fails the WAL commit before its seal can lead its head" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var buffer: [4096]u8 = undefined;
+    const length = try temporary.dir.realPath(io, &buffer);
+    const path = try std.fmt.allocPrint(a, "{s}/refused-full-sync", .{buffer[0..length]});
+    defer a.free(path);
+    var owner = try Namespace.open(a, io, path);
+    var live = true;
+    defer if (live) owner.close() catch |err| {
+        std.debug.panic("test namespace cleanup failed: {s}", .{@errorName(err)});
+    };
+    try std.testing.expect(!owner.degraded_durability);
+    try owner.store.begin();
+    _ = try owner.store.putObject("sealed before the refusal");
+    try owner.commit("before-refusal");
+    const sealed = owner.store.head;
+    try owner.store.begin();
+    _ = try owner.store.putObject("refused full sync");
+    sqlite.Database.testing.refused_full_syncs = 1;
+    defer sqlite.Database.testing.refused_full_syncs = 0;
+    try std.testing.expectError(error.StorageUnavailable, owner.commit("refused"));
+    try std.testing.expectEqual(@as(u32, 0), sqlite.Database.testing.refused_full_syncs);
+    try std.testing.expect(owner.store.fenced);
+    const seal = try openFile(owner.directory, "seal", c.O_RDONLY);
+    defer _ = c.close(seal);
+    const current = try Namespace.readSlot(seal, sealed.generation % 2);
+    try std.testing.expectEqualDeep(sealed, current.?);
+    if (try Namespace.readSlot(seal, (sealed.generation + 1) % 2)) |other|
+        try std.testing.expect(other.generation < sealed.generation);
+    try owner.close();
+    live = false;
+    var recovered = try Namespace.open(a, io, path);
+    defer recovered.close() catch |err| {
+        std.debug.panic("test namespace cleanup failed: {s}", .{@errorName(err)});
+    };
+    try std.testing.expect(recovered.store.head.generation >= sealed.generation);
 }
 
 test "staged transitions recover their sealed prefix on a fencing failure" {

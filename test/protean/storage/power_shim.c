@@ -22,7 +22,7 @@ static const char *const names[] = {
     "state.sqlite-journal", "state.sqlite-wal", "seal", "seal.next"
 };
 static int trace_fd = -1;
-static int fail_file = -1, failed = 0, armed = 0;
+static int fail_file = -1, failed = 0, armed = 0, refuse = 0;
 static char root[PATH_MAX], parent[PATH_MAX];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -35,6 +35,7 @@ __attribute__((constructor)) static void start(void) {
     if (phase && !strcmp(phase, "storage-warm-identity")) fail_file = 4;
     if (phase && !strcmp(phase, "storage-warm-checkpoint")) fail_file = 5;
     if (phase && !strcmp(phase, "storage-warm-truncate")) fail_file = 7;
+    if (phase && !strcmp(phase, "storage-warm-refused")) fail_file = 7, refuse = 1;
     if (path[0] != '/' || strlcpy(root, path, sizeof root) >= sizeof root) _exit(180);
     strlcpy(parent, root, sizeof parent);
     *strrchr(parent, '/') = 0;
@@ -147,7 +148,7 @@ INTERPOSE(trace_truncate, ftruncate);
 
 static int fail_sync(int file) {
     return fail_file >= 0 && file == fail_file && !failed &&
-           (file == 8 ? getenv("PROTEAN_POWER_ARM") != NULL : armed);
+           (file == 8 || refuse ? getenv("PROTEAN_POWER_ARM") != NULL : armed);
 }
 
 static int writeback_error(int file) {
@@ -160,7 +161,7 @@ static int writeback_error(int file) {
 static int trace_sync(int fd) {
     int file = index_fd(fd);
     event('s', file, 0, NULL, 0);
-    if (fail_sync(file)) return writeback_error(file);
+    if (!refuse && fail_sync(file)) return writeback_error(file);
     int rc = fsync(fd);
     if (!rc) event('S', file, 0, NULL, 0);
     return rc;
@@ -171,6 +172,11 @@ __attribute__((used)) int protean_trace_full(int fd) {
     int file = index_fd(fd);
     event('f', file, 0, NULL, 0);
     if (fail_sync(file)) {
+        if (refuse) {
+            failed = 1;
+            errno = ENOTSUP;
+            return -1;
+        }
         if (file == 8 || file == 4 || file == 7) return writeback_error(file);
         errno = ENOTSUP;
         return -1;

@@ -62,7 +62,25 @@ pub const Database = opaque {
         return openFlags(a, path, c.SQLITE_OPEN_READWRITE | (if (create) @as(
             c_int,
             c.SQLITE_OPEN_CREATE,
-        ) else 0));
+        ) else 0), null);
+    }
+
+    pub fn openChecked(a: std.mem.Allocator, path: []const u8) Error!*Database {
+        if (@import("builtin").os.tag != .macos) return open(a, path, false);
+        try result(c.protean_checked_vfs_register(fullSync));
+        return openFlags(a, path, c.SQLITE_OPEN_READWRITE, c.PROTEAN_CHECKED_VFS);
+    }
+
+    pub const testing = if (@import("builtin").is_test) struct {
+        pub var refused_full_syncs: u32 = 0;
+    } else struct {};
+
+    fn fullSync(fd: c_int) callconv(.c) c_int {
+        if (@import("builtin").is_test and testing.refused_full_syncs > 0) {
+            testing.refused_full_syncs -= 1;
+            return -1;
+        }
+        return c.protean_native_full_sync(fd);
     }
 
     pub fn openCheckpointed(a: std.mem.Allocator, path: []const u8) Error!*Database {
@@ -77,7 +95,7 @@ pub const Database = opaque {
             } else try uri.appendSlice(a, &.{ '%', hex[byte >> 4], hex[byte & 15] });
         }
         try uri.appendSlice(a, "?immutable=1");
-        return openFlags(a, uri.items, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_URI);
+        return openFlags(a, uri.items, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_URI, null);
     }
 
     pub fn configureNamespace(self: *Database, audit: bool) Error!void {
@@ -122,7 +140,12 @@ pub const Database = opaque {
             try result_row.step() != .done) return error.StorageUnavailable;
     }
 
-    fn openFlags(a: std.mem.Allocator, path: []const u8, mode: c_int) Error!*Database {
+    fn openFlags(
+        a: std.mem.Allocator,
+        path: []const u8,
+        mode: c_int,
+        vfs: ?[*:0]const u8,
+    ) Error!*Database {
         if (std.mem.indexOfScalar(u8, path, 0) != null) return error.StorageUnavailable;
         if (in_use.cmpxchgStrong(
             false,
@@ -140,7 +163,7 @@ pub const Database = opaque {
         defer a.free(name);
         var db: ?*c.sqlite3 = null;
         const flags: c_int = mode | c.SQLITE_OPEN_FULLMUTEX;
-        const opened = c.sqlite3_open_v2(name.ptr, &db, flags, null);
+        const opened = c.sqlite3_open_v2(name.ptr, &db, flags, vfs);
         errdefer if (db) |ptr| {
             _ = c.sqlite3_close(ptr);
         };
