@@ -200,7 +200,7 @@ const MissingView = struct {
         request: []const u8,
         prepared: []const u8,
         captured: []const u8,
-    ) !native.registry.Projection {
+    ) !native.registry.CaptureVerdict {
         const self = active orelse return error.MissingFaultFixture;
         const hidden = try self.hide(ctx, request);
         defer if (hidden) self.restore();
@@ -310,18 +310,18 @@ const PreparationModes = struct {
         const full_capture = try self.replay(ctx, full_input, full);
         const compact_capture = try self.replay(ctx, bytes, compact);
         if (!self.capacity) {
-            try std.testing.expectError(error.InvalidCapture, self.original.interpret(
+            try std.testing.expect((try self.original.interpret(
                 ctx,
                 bytes,
                 full,
                 full_capture,
-            ));
-            try std.testing.expectError(error.InvalidCapture, self.original.interpret(
+            )) == .refused);
+            try std.testing.expect((try self.original.interpret(
                 ctx,
                 full_input,
                 compact,
                 compact_capture,
-            ));
+            )) == .refused);
         }
     }
 
@@ -376,7 +376,12 @@ const PreparationModes = struct {
             .environment = f.profile.environment,
         }, prepared);
         try std.testing.expect(acquired == .captured);
-        const projected = try self.original.interpret(ctx, input, prepared, acquired.captured);
+        const projected = (try self.original.interpret(
+            ctx,
+            input,
+            prepared,
+            acquired.captured,
+        )).accepted;
         var product = try contracts.decodeOwned(t.PreparationProduct, ctx.allocator, prepared);
         defer product.deinit();
         try std.testing.expectEqualSlices(

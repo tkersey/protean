@@ -393,24 +393,28 @@ fn interpret(
     _: []const u8,
     rendered: []const u8,
     response: []const u8,
-) !registry.Projection {
+) !registry.CaptureVerdict {
     const a = ctx.allocator;
     var prepared = try c.decodeOwned(Prepared, a, rendered);
     defer prepared.deinit();
     if (prepared.value.model == null) {
-        if (!std.mem.eql(u8, prepared.value.body.bytes, response)) return error.InvalidCapture;
-        return .{ .reply = try a.dupe(u8, response) };
+        if (!std.mem.eql(u8, prepared.value.body.bytes, response)) return .refused;
+        return .{ .accepted = .{ .reply = try a.dupe(u8, response) } };
     }
-    var raw = try c.decodeOwned(responses.Raw, a, response);
+    var raw = c.decodeOwned(
+        responses.Raw,
+        a,
+        response,
+    ) catch |err| return registry.CaptureVerdict.decodingFailure(err);
     defer raw.deinit();
     const contract = prepared.value.model.?.settings.contract;
     const plan = contract.route == .chatgpt_plan_sse;
     if (!plan and (raw.value.status < 200 or raw.value.status >= 300 or
         !raw.value.identity_encoding))
-        return error.InvalidCapture;
+        return .refused;
     const decoded = try responses.decode(a, contract, raw.value);
     if (!plan and (decoded.failure != null or decoded.unsupported == .status))
-        return error.InvalidCapture;
+        return .refused;
     const result = try interpretedAnswer(a, prepared.value.schema.bytes, plan, decoded);
     var output_tokens: ?u64 = null;
     if (json.get(decoded.body, "usage")) |usage| if (json.get(usage, "output_tokens")) |tokens| {
@@ -419,7 +423,12 @@ fn interpret(
             tokens.number_string,
         ) catch null;
     };
-    return .{ .reply = try c.encodeOwned(Output, a, result), .output_tokens = output_tokens };
+    return .{
+        .accepted = .{
+            .reply = try c.encodeOwned(Output, a, result),
+            .output_tokens = output_tokens,
+        },
+    };
 }
 
 fn interpretedAnswer(

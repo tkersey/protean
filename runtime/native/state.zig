@@ -701,7 +701,16 @@ pub const Artifact = struct {
     schema_id: ?Name,
 };
 
-pub const CaptureDisposition = enum { complete, definitely_not_sent, unknown };
+pub const CaptureDisposition = enum {
+    complete,
+    definitely_not_sent,
+    unknown,
+    operator_disposed,
+
+    pub fn hasResponse(self: CaptureDisposition) bool {
+        return self == .complete or self == .operator_disposed;
+    }
+};
 pub const AttemptOperation = enum { environment, workspace_build };
 pub const ControllerContext = struct {
     epoch: u64,

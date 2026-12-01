@@ -405,6 +405,12 @@ fn Fixture(comptime P: type) type {
                 }
             }{ .payload = payload });
         }
+        fn accepted(verdict: native.registry.CaptureVerdict) !native.registry.Projection {
+            return switch (verdict) {
+                .accepted => |projection| projection,
+                .refused => error.InvalidCapture,
+            };
+        }
         fn interpret(
             ns: ?*native.Namespace,
             ctx: native.registry.ProjectionContext,
@@ -412,7 +418,9 @@ fn Fixture(comptime P: type) type {
             prepared: []const u8,
             raw: []const u8,
         ) !native.registry.Projection {
-            const owner = ns orelse return Adapter.interpret(ctx, payload, prepared, raw);
+            const owner = ns orelse return accepted(
+                try Adapter.interpret(ctx, payload, prepared, raw),
+            );
             var handlers = try native.Registry.init(ctx.allocator, &.{Adapter.declaration()});
             defer handlers.deinit();
             return owner.store.project(native.registry.Projection, ctx.allocator, handlers, .{
@@ -428,7 +436,9 @@ fn Fixture(comptime P: type) type {
                     this: @This(),
                     view: native.registry.ProjectionContext,
                 ) !native.registry.Projection {
-                    return Adapter.interpret(view, this.payload, this.prepared, this.raw);
+                    return accepted(
+                        try Adapter.interpret(view, this.payload, this.prepared, this.raw),
+                    );
                 }
             }{ .payload = payload, .prepared = prepared, .raw = raw });
         }

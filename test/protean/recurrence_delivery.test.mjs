@@ -569,7 +569,7 @@ test('provider accounting distinguishes not-sent, rearmed, cancelled, and unknow
   const states = [
     [{tag: 0, value: null}, false],
     [{tag: 6, value: [id]}, false],
-    ...[1, 2, 3, 4, 7].flatMap(tag => [[{tag, value: [id]}, true], [{tag, value: [other]}, false]]),
+    ...[1, 2, 3, 4, 7, 8].flatMap(tag => [[{tag, value: [id]}, true], [{tag, value: [other]}, false]]),
     [{tag: 5, value: {tag: 1, value: null}}, false],
     [{tag: 5, value: {tag: 0, value: [id]}}, true],
     [{tag: 5, value: {tag: 0, value: [other]}}, false],
@@ -580,6 +580,7 @@ test('provider accounting distinguishes not-sent, rearmed, cancelled, and unknow
     assert.equal(physicalProviderAttempt(id, 1, state), false);
     assert.equal(physicalProviderAttempt(id, 0, state), true);
     assert.equal(physicalProviderAttempt(id, 2, state), true);
+    assert.equal(physicalProviderAttempt(id, 3, state), true);
     const trace = new RecurrenceTrace({packets: []}, {});
     trace.dispatched({step: 'dispatched', attempt: id, capability: 'agent.model.invoke.v13', epoch: 1}, 10);
     trace.observeAttempt({attempt: {id, capability: 'agent.model.invoke.v13'}, occurrence: {state},

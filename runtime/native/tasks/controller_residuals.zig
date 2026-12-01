@@ -25,6 +25,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const controllerBinding = ControllerState.controllerBinding;
         const controllerRuntime = ControllerState.controllerRuntime;
         const controllerRuntimeAt = Realization.controllerRuntimeAt;
+        const Root = @import("root_execution.zig").Operations(Types, Self);
+        const blockedOccurrence = Root.blockedOccurrence;
         const dispatch = Worker.dispatch;
         const ensureOwnershipCapacity = Scheduling.ensureOwnershipCapacity;
         const interpretCapture = Worker.interpretCapture;
@@ -354,7 +356,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             id: state.Digest,
             execution: u64,
             control: u64,
-            command: workspace.Command,
+            command: workspace.ResidualCommand,
         ) !Admission {
             const request = try operation(workspace.ResidualControlRequest, a, .{
                 .task = task_id,
@@ -395,13 +397,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             task_id: state.TaskId,
             value: state.ControllerResidual,
-            command: workspace.Command,
+            command: workspace.ResidualCommand,
         ) !?occurrence.Occurrence {
             var rearmed: ?occurrence.Occurrence = null;
+            if (command == .dispose and
+                (!value.cancellation_applied or value.current_occurrence == null))
+                return error.InvalidControl;
             if (value.current_occurrence) |current| {
                 var pending =
                     try record(self, occurrence.Occurrence, a, "occurrence", current, task_id);
                 defer pending.deinit();
+                if (command == .dispose) return try disposedCleanup(
+                    self,
+                    a,
+                    value,
+                    pending.value,
+                    command.dispose,
+                );
+                if (pending.value.state == .refused) return pending.value;
                 if (pending.value.state == .unknown or pending.value.state == .dispatching)
                     return error.UnsettledOccurrence;
                 if (command != .park and
@@ -418,6 +431,87 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
             return rearmed;
         }
+        pub fn disposedCleanup(
+            self: *Self,
+            a: std.mem.Allocator,
+            residual: anytype,
+            pending: occurrence.Occurrence,
+            disposition: workspace.ResidualDisposition,
+        ) !occurrence.Occurrence {
+            if (!residual.cancellation_applied or !std.meta.eql(
+                residual.current_occurrence,
+                disposition.occurrence,
+            ) or !std.meta.eql(pending.residual, residual.id) or
+                !std.meta.eql(pending.task, residual.task) or pending.work != null or
+                !std.meta.eql(pending.id, disposition.occurrence)) return error.StaleOccurrence;
+            if (pending.state != .refused or
+                !std.meta.eql(pending.state.refused.id, disposition.attempt))
+                return error.UnsettledOccurrence;
+            const encoded = try store(self).object(a, pending.request_object, null);
+            defer a.free(encoded);
+            var request = try data.invocation.decode(data.invocation.Request, a, encoded);
+            defer request.deinit();
+            if (!std.meta.eql(request.value.request_identity, pending.request))
+                return error.CorruptState;
+            var parent = try self.task(a, pending.task);
+            defer parent.deinit();
+            const image = try Root.occurrenceImage(self, a, parent.value, pending);
+            const entry = try self.handlers.resolve(request.value, image);
+            if (entry.declaration.kind != .leaf or entry.declaration.inference or
+                entry.declaration.capture == null) return error.InvalidControl;
+            var schema = try data.schema.decode(a, entry.resume_schema);
+            defer schema.deinit();
+            try data.schema.validateValue(a, schema.descriptor, disposition.value.bytes);
+            const bound = try data.invocation.encodeOwned(data.invocation.Result, a, .{
+                .request_identity = pending.request,
+                .value = disposition.value.bytes,
+            });
+            defer a.free(bound);
+            var next = pending;
+            next.state = .{ .settled_reply = .{
+                .attempt = disposition.attempt,
+                .reply = storage.digest(bound),
+            } };
+            return next;
+        }
+
+        fn retainDisposition(
+            self: *Self,
+            a: std.mem.Allocator,
+            next: occurrence.Occurrence,
+            disposition: workspace.ResidualDisposition,
+        ) !void {
+            const bound = try data.invocation.encodeOwned(data.invocation.Result, a, .{
+                .request_identity = next.request,
+                .value = disposition.value.bytes,
+            });
+            defer a.free(bound);
+            const reply = try store(self).putObject(bound);
+            if (!std.meta.eql(next.state.settled_reply.reply, reply.digest))
+                return error.CorruptState;
+            var saved = try record(
+                self,
+                state.Capture,
+                a,
+                "capture",
+                disposition.attempt,
+                next.task,
+            );
+            defer saved.deinit();
+            var capture = saved.value;
+            if (capture.disposition != .complete or capture.projection != null or
+                capture.response == null or !std.meta.eql(capture.occurrence, next.id))
+                return error.CorruptState;
+            capture.disposition = .operator_disposed;
+            try store(self).putRecord(
+                state.Capture,
+                "capture",
+                disposition.attempt,
+                next.task,
+                capture,
+            );
+        }
+
         fn commitResidualControl(
             self: *Self,
             a: std.mem.Allocator,
@@ -425,7 +519,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_id: []const u8,
             request: state.Digest,
             initial: state.ControllerResidual,
-            command: workspace.Command,
+            command: workspace.ResidualCommand,
             rearmed: ?occurrence.Occurrence,
         ) !Admission {
             var value = initial;
@@ -436,10 +530,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try ensureOwnershipCapacity(self, task_id);
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             value.control_revision = try std.math.add(u64, value.control_revision, 1);
-            value.schedule = if (command == .park) .parked else .queued;
-            value.blocker = null;
+            const refused = if (rearmed) |pending| pending.state == .refused else false;
+            value.schedule = if (command == .park or refused) .parked else .queued;
+            value.blocker = if (refused) .unavailable_environment else null;
             try store(self).begin();
             defer store(self).rollback();
+            if (command == .dispose) try retainDisposition(self, a, rearmed.?, command.dispose);
             if (rearmed) |pending| try store(self).putRecord(
                 occurrence.Occurrence,
                 "occurrence",
@@ -477,7 +573,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 } },
             );
             const subject: workspace.Subject = .{ .task = task_id, .residual = id };
-            if (command == .park) subjectRemove(self, subject) else {
+            if (value.schedule == .parked) subjectRemove(self, subject) else {
                 Scheduling.claim(self, task_id);
             }
             return admitted;
@@ -660,6 +756,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             } else if (current) |item| switch (item.value.state) {
                 .ready => return try dispatch(self, a, parent, item.value),
                 .captured => return try interpretCapture(self, a, parent, item.value),
+                .refused => return try blockedOccurrence(
+                    self,
+                    a,
+                    parent,
+                    item.value,
+                    .unavailable_environment,
+                ),
                 .settled_reply => |reply| control = .{
                     .reply = try store(self).acquiredObject(a, reply.reply, null),
                 },

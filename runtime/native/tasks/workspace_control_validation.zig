@@ -616,7 +616,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         // A dispatch/interpretation rejection records an actual
                         // environmental diagnostic, not an execution result.
                         if (ctx.actual.delivery != .ready and ctx.actual.delivery != .captured and
-                            ctx.actual.delivery != .unknown)
+                            ctx.actual.delivery != .unknown and ctx.actual.delivery != .refused)
                             return error.InvalidArchive;
                         ctx.expected.blocker = ctx.actual.blocker;
                         ctx.expected.schedule = .parked;
@@ -624,6 +624,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .dispatching => {
                             ctx.expected.schedule = .active;
                             ctx.expected.blocker = null;
+                        },
+                        .refused => {
+                            if (before.control.delivery != .captured) return error.InvalidArchive;
+                            const cancel = ctx.actual.cancellation != null and
+                                !ctx.actual.cancellation_applied;
+                            ctx.expected.schedule =
+                                if (cancel and before.control.schedule != .parked)
+                                    .queued
+                                else
+                                    .parked;
+                            ctx.expected.blocker = if (cancel) null else .unavailable_environment;
                         },
                         .captured, .settled_reply => {
                             ctx.expected.schedule =

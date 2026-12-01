@@ -75,7 +75,7 @@ fn interpret(
     payload: []const u8,
     prepared: []const u8,
     raw: []const u8,
-) !native.registry.Projection {
+) !native.registry.CaptureVerdict {
     const result = try fixtures.LookupFixture.interpret(ctx, payload, prepared, raw);
     // The projection exists, but no owner transaction has published it yet.
     try stopAt(if (witness.recovery == null) "original-interpreted" else "lookup-interpreted");

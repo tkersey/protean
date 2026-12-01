@@ -598,9 +598,9 @@ fn capturedInitialContext(service: *Service, a: Allocator, task: [16]u8, view: [
         .settled_reply => |v| v.attempt,
         .admitted => |v| switch (v) {
             .reply => |reply| reply.attempt,
-            .cancelled => return .failed,
+            .cancelled, .disposed => return .failed,
         },
-        .awaiting => return .failed,
+        .awaiting, .refused => return .failed,
     };
     const bytes = (try store.recordBytes(a, "attempt", id, task)) orelse
         return error.InvalidBootstrapReceipt;

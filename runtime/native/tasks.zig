@@ -293,6 +293,28 @@ pub fn Service(comptime Types: type) type {
             const domain = @import("tasks/cancellation.zig").Operations(Types, Self);
             return domain.requestCancel(self, a, id, task_id, reason);
         }
+        pub fn disposeCapture(
+            self: *Self,
+            a: std.mem.Allocator,
+            operation_id: []const u8,
+            task_id: state.TaskId,
+            residual: state.Digest,
+            execution_revision: u64,
+            control: u64,
+            disposition: workspace.ResidualDisposition,
+        ) !Admission {
+            const owner = @import("tasks/controller_residuals.zig").Operations(Types, Self);
+            return owner.controllerResidualControl(
+                self,
+                a,
+                operation_id,
+                task_id,
+                residual,
+                execution_revision,
+                control,
+                .{ .dispose = disposition },
+            );
+        }
         pub fn resumeTask(
             self: *Self,
             a: std.mem.Allocator,

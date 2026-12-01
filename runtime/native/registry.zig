@@ -186,6 +186,24 @@ pub const ProjectionReferences = struct {
 pub fn opaqueProjection(_: std.mem.Allocator, _: []const []const u8) ![]Dependency {
     return &.{};
 }
+pub const CaptureVerdict = union(enum) {
+    accepted: Projection,
+    refused,
+
+    pub fn decodingFailure(err: contracts.Error) contracts.Error!CaptureVerdict {
+        return switch (err) {
+            error.Truncated,
+            error.InvalidLength,
+            error.InvalidValue,
+            error.InvalidUtf8,
+            error.InvalidTag,
+            error.NonCanonical,
+            => .refused,
+            else => err,
+        };
+    }
+};
+
 pub const CaptureAdapter = struct {
     dependencies: DependencyDecoder,
     prepare: *const fn (ProjectionContext, []const u8) anyerror![]u8,
@@ -196,7 +214,7 @@ pub const CaptureAdapter = struct {
         []const u8,
         []const u8,
         []const u8,
-    ) anyerror!Projection,
+    ) anyerror!CaptureVerdict,
 };
 pub const Acquisition = union(enum) {
     captured: []const u8,

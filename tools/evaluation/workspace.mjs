@@ -138,7 +138,7 @@ export function physicalProviderAttempt(id, disposition, state) {
   if (disposition !== undefined) return disposition !== 1;
   if (!state) return true;
   if ([0, 6].includes(state.tag)) return false;
-  if ([1, 2, 3, 4, 7].includes(state.tag)) return digestHex(state.value[0]) === id;
+  if ([1, 2, 3, 4, 7, 8].includes(state.tag)) return digestHex(state.value[0]) === id;
   if (state.tag === 5) return state.value.tag !== 1 && digestHex(state.value.value[0]) === id;
   throw new Error('Unknown occurrence state');
 }
@@ -718,7 +718,7 @@ export function decodeRecurrenceObservation(observation, schemas) {
   const attempts = observation.attempts.map(row => {
     const attempt = decode('attempt', row.attempt_b64), occurrence = decode('occurrence', row.occurrence_b64);
     assert.equal(attempt.length, 13); assert.equal(occurrence.length, 7);
-    const states = ['ready', 'dispatching', 'awaiting', 'unknown', 'settled_reply', 'admitted', 'not_sent', 'captured'];
+    const states = ['ready', 'dispatching', 'awaiting', 'unknown', 'settled_reply', 'admitted', 'not_sent', 'captured', 'refused'];
     const state = occurrence[3];
     const capture = row.capture_b64 ? decode('capture', row.capture_b64) : null;
     if (capture) assert.equal(capture.length, 8);
@@ -727,11 +727,11 @@ export function decodeRecurrenceObservation(observation, schemas) {
       request: reference(attempt[3]), profile: reference(attempt[4]), capability: attempt[5], inference: attempt[6],
       prepared: reference(optional(attempt[7])), controller_context: optional(attempt[9]),
       preparation_cut: optional(attempt[12])},
-      occurrence: {id: occurrence[0], state: {[states[state.tag]]: [1, 3, 6, 7].includes(state.tag) ?
+      occurrence: {id: occurrence[0], state: {[states[state.tag]]: [1, 3, 6, 7, 8].includes(state.tag) ?
         {id: state.value[0]} : state.value}},
       capture: capture ? {task: capture[0], occurrence: capture[1], attempt: capture[2],
         request: reference(capture[3]), response: reference(optional(capture[4])),
-        disposition: ['complete', 'definitely_not_sent', 'unknown'][capture[5]],
+        disposition: ['complete', 'definitely_not_sent', 'unknown', 'operator_disposed'][capture[5]],
         projection: optional(capture[6])} : undefined};
   });
   const records = (observation.records ?? []).map(row => {

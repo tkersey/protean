@@ -786,7 +786,7 @@ pub fn Adapter(comptime P: type) type {
             request_bytes: []const u8,
             prepared_bytes: []const u8,
             captured: []const u8,
-        ) !registry.Projection {
+        ) !registry.CaptureVerdict {
             var request = try contracts.decodeOwned(
                 P.AdaptiveRequest,
                 ctx.allocator,
@@ -799,10 +799,14 @@ pub fn Adapter(comptime P: type) type {
             const selected = try A.bind(ctx, policy, request.value, catalog.value);
             const projection = try project(ctx, request.value, policy, selected, catalog.value);
             defer ctx.allocator.free(projection.prepared);
-            if (!equal(projection.prepared, prepared_bytes)) return error.InvalidCapture;
-            var raw = try contracts.decodeOwned(responses.Raw, ctx.allocator, captured);
+            if (!equal(projection.prepared, prepared_bytes)) return .refused;
+            var raw = contracts.decodeOwned(
+                responses.Raw,
+                ctx.allocator,
+                captured,
+            ) catch |err| return registry.CaptureVerdict.decodingFailure(err);
             defer raw.deinit();
-            return interpretRaw(ctx, .{
+            return .{ .accepted = try interpretRaw(ctx, .{
                 .request = request.value,
                 .policy = policy,
                 .catalog = catalog.value,
@@ -810,7 +814,7 @@ pub fn Adapter(comptime P: type) type {
                 .projected = projection.context,
                 .prepared = prepared_bytes,
                 .captured = captured,
-            }, raw.value);
+            }, raw.value) };
         }
 
         const Interpretation = struct {

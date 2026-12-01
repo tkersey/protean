@@ -8099,25 +8099,27 @@ fn delegatedAnswerOwner(fixture: anytype) !void {
     });
 }
 
+const DelegatedAnswerScenario = enum {
+    model,
+    snapshot,
+    snapshot_empty,
+    model_unavailable,
+    revoked,
+    unknown,
+    unknown_wait,
+    not_sent_wait,
+    cancel_capture,
+    cancel_not_sent,
+    cancel_park_not_sent,
+    park_cancel_not_sent,
+    invalid_capture,
+    cancel_invalid_capture,
+    response_failed,
+    response_incomplete,
+    response_error,
+};
+
 fn delegatedAnswerPlacement(fixture: anytype) !void {
-    const Scenario = enum {
-        model,
-        snapshot,
-        snapshot_empty,
-        model_unavailable,
-        revoked,
-        unknown,
-        unknown_wait,
-        not_sent_wait,
-        cancel_capture,
-        cancel_not_sent,
-        cancel_park_not_sent,
-        park_cancel_not_sent,
-        invalid_capture,
-        response_failed,
-        response_incomplete,
-        response_error,
-    };
     const source_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(73));
     const destination_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(74));
     const Disclosure = struct {
@@ -8170,7 +8172,7 @@ fn delegatedAnswerPlacement(fixture: anytype) !void {
         .service = fixture.service,
         .service_open = fixture.service_open,
         .scratch = fixture.scratch,
-        .Scenario = Scenario,
+        .Scenario = DelegatedAnswerScenario,
         .peers = &peers,
     });
 }
@@ -8684,7 +8686,7 @@ fn delegatedAnswerDispatch(
         !std.meta.eql(root.value.current_occurrence, step.work.occurrence),
     );
     const wait_for_failure = switch (scenario) {
-        .unknown_wait, .not_sent_wait, .cancel_capture => true,
+        .unknown_wait, .not_sent_wait, .cancel_capture, .cancel_invalid_capture => true,
         else => false,
     };
     var waiting_revision: u64 = 0;
@@ -8783,7 +8785,9 @@ fn delegatedAnswerCancellation(
             .park,
         );
     }
-    if (scenario == .unknown or scenario == .cancel_capture or cancel_not_sent) {
+    if (scenario == .unknown or scenario == .cancel_capture or
+        scenario == .cancel_invalid_capture or cancel_not_sent)
+    {
         try delegatedAnswerCancelPending(fixture, scenario, suffix, parent, instrument_id, step);
     }
     if (scenario == .cancel_park_not_sent) {
@@ -8876,7 +8880,31 @@ fn delegatedAnswerSettlement(
         }
     } else {
         try delegatedAnswerModelCapture(fixture, scenario, step);
+        if (scenario == .cancel_invalid_capture) try delegatedAnswerDisposed(fixture, parent, step);
     }
+}
+fn delegatedAnswerDisposed(fixture: anytype, parent: anytype, step: anytype) !void {
+    for (0..32) |_| {
+        const root_step = try fixture.service.*.pump(fixture.scratch);
+        try std.testing.expect(root_step != .work);
+        if (root_step == .idle) break;
+    }
+    var pending = try contracts.decodeOwned(
+        native.testing.occurrence.Occurrence,
+        fixture.scratch,
+        (try fixture.namespace.*.store.recordBytes(
+            fixture.scratch,
+            "occurrence",
+            step.work.occurrence,
+            parent.receipt.task,
+        )).?,
+    );
+    defer pending.deinit();
+    try std.testing.expectEqualDeep(
+        native.testing.occurrence.Admitted{ .disposed = .{ .id = step.work.attempt } },
+        pending.value.state.admitted,
+    );
+    try fixture.service.*.validateWorkspace(fixture.scratch, parent.receipt.task);
 }
 fn delegatedAnswerModelCapture(fixture: anytype, scenario: anytype, step: anytype) !void {
     const raw = try contracts.encodeOwned(
@@ -8918,7 +8946,10 @@ fn delegatedAnswerModelCapture(fixture: anytype, scenario: anytype, step: anytyp
     try fixture.service.*.acquire(
         fixture.scratch,
         step.work,
-        if (scenario == .invalid_capture) "malformed controlled capture" else captured,
+        if (scenario == .invalid_capture or scenario == .cancel_invalid_capture)
+            "malformed controlled capture"
+        else
+            captured,
     );
 }
 
@@ -9253,7 +9284,7 @@ fn delegatedAnswerFailedResult(
         !try fixture.service.*.associatedWorkDisposed(fixture.scratch, parent.receipt.task),
     );
     if (scenario == .cancel_capture or scenario == .cancel_not_sent or
-        scenario == .park_cancel_not_sent)
+        scenario == .park_cancel_not_sent or scenario == .cancel_invalid_capture)
     {
         try std.testing.expectEqual(.cancelled, child.value.outcome_kind);
         try std.testing.expect(child.value.cancellation_applied);
@@ -9302,8 +9333,9 @@ fn delegatedAnswerPendingFailure(
                 child.value.cancellation != null and !child.value.cancellation_applied,
             );
         },
-        .invalid_capture, .response_failed, .response_incomplete, .response_error => {
-            try std.testing.expect(pending.value.state == .captured);
+        .invalid_capture => try std.testing.expect(pending.value.state == .refused),
+        .response_failed, .response_incomplete, .response_error => {
+            try std.testing.expect(pending.value.state == .refused);
         },
         else => unreachable,
     }
@@ -12622,11 +12654,11 @@ const ReconstructionModel = struct {
         payload: []const u8,
         prepared: []const u8,
         response: []const u8,
-    ) !native.registry.Projection {
+    ) !native.registry.CaptureVerdict {
         const expected = try prepare(ctx, payload);
         defer ctx.allocator.free(expected);
-        if (!std.mem.eql(u8, prepared, expected)) return error.InvalidProjection;
-        return .{ .reply = try ctx.allocator.dupe(u8, response) };
+        if (!std.mem.eql(u8, prepared, expected)) return .refused;
+        return .{ .accepted = .{ .reply = try ctx.allocator.dupe(u8, response) } };
     }
     fn declaration() native.Declaration {
         var model = native.registry.controllerImport(
@@ -14363,6 +14395,7 @@ pub const ReconstructionCase = enum {
     cancellation,
     held_cleanup,
     recovery_cleanup,
+    refused_cleanup,
     residual_read,
     residual_history,
     residual_wait,
@@ -15376,7 +15409,7 @@ fn expectModelAllocationCase(
     );
     var counted: OneShotAllocator = .{ .backing = a };
     context.allocator = counted.allocator();
-    const baseline = try adapter.interpret(context, "", prepared, raw);
+    const baseline = (try adapter.interpret(context, "", prepared, raw)).accepted;
     var decoded = try contracts.decodeOwned(
         native.workspace_instrument.Output,
         a,
@@ -15397,7 +15430,7 @@ fn expectModelAllocationCase(
             try std.testing.expectEqual(error.OutOfMemory, err);
             continue;
         };
-        try std.testing.expectEqualStrings(baseline.reply, actual.reply);
+        try std.testing.expectEqualStrings(baseline.reply, actual.accepted.reply);
     }
 }
 
@@ -16714,7 +16747,8 @@ pub fn reconstructionContinuity(
         operator_failure or
         operator_unrearmed or
         scenario == .operator_cancel;
-    const held_cleanup = scenario == .held_cleanup or scenario == .recovery_cleanup;
+    const held_cleanup = scenario == .held_cleanup or scenario == .recovery_cleanup or
+        scenario == .refused_cleanup;
     const residual_wait = scenario == .residual_wait or
         scenario == .residual_wait_park or
         scenario == .residual_wait_complete;
@@ -16750,6 +16784,30 @@ pub fn reconstructionContinuity(
     });
 }
 
+test "WORK-C09 operator disposes the refused cleanup attempt and resumes its owner" {
+    try reconstructionContinuity(null, .refused_cleanup);
+}
+
+const RefusingCleanup = struct {
+    var interpretations: usize = 0;
+    fn prepare(ctx: native.registry.ProjectionContext, payload: []const u8) ![]u8 {
+        return ctx.allocator.dupe(u8, payload);
+    }
+    fn acquire(_: native.Context, _: []const u8) !native.registry.Acquisition {
+        return error.UnexpectedAcquisition;
+    }
+    fn interpret(
+        ctx: native.registry.ProjectionContext,
+        _: []const u8,
+        _: []const u8,
+        raw: []const u8,
+    ) !native.registry.CaptureVerdict {
+        interpretations += 1;
+        if (raw.len != 0) return .refused;
+        return .{ .accepted = .{ .reply = try contracts.encodeOwned(void, ctx.allocator, {}) } };
+    }
+};
+
 fn reconstructionRegistry(a: std.mem.Allocator, scenario: ReconstructionCase) !native.Registry {
     var cleanup_declaration = native.registry.controllerImport(
         .snapshot,
@@ -16760,6 +16818,16 @@ fn reconstructionRegistry(a: std.mem.Allocator, scenario: ReconstructionCase) !n
             ReconstructionModel.cleanup,
         ),
     );
+    if (scenario == .refused_cleanup) {
+        cleanup_declaration.invoke = null;
+        cleanup_declaration.background = true;
+        cleanup_declaration.capture = .{
+            .prepare = RefusingCleanup.prepare,
+            .acquire = RefusingCleanup.acquire,
+            .interpret = RefusingCleanup.interpret,
+            .dependencies = native.registry.opaqueProjection,
+        };
+    }
     if (scenario == .recovery_cleanup) cleanup_declaration.recovery = .{
         .identity = "fixture.cleanup.recovery",
         .version = 1,
@@ -17318,7 +17386,10 @@ fn reconstructionAcquisition(
             fixture.progress.held_residual == null)
         {
             fixture.progress.held_residual = work.subject_residual;
-            try fixture.service.unknown(frame, work);
+            if (fixture.scenario == .refused_cleanup)
+                try fixture.service.acquire(frame, work, "refused capture")
+            else
+                try fixture.service.unknown(frame, work);
         } else try fixture.service.acquire(frame, work, &.{});
         fixture.progress.cleanups += 1;
     }
@@ -18543,17 +18614,16 @@ fn reconstructionHistoricalResidual(fixture: anytype, final_task: anytype) !void
 
 fn reconstructionHeldRecovery(fixture: anytype) !void {
     if (fixture.progress.held_residual) |id| {
+        if (fixture.scenario == .refused_cleanup)
+            return reconstructionRefusedDisposition(fixture, id);
         try reconstructionForeignRecovery(fixture);
-        const residual = (try contracts.decodeOwned(
+        const residual = try reconstructionRecord(
             native.testing.state.ControllerResidual,
+            fixture,
             fixture.scratch,
-            (try fixture.namespace.store.recordBytes(
-                fixture.scratch,
-                "controller_residual",
-                id,
-                fixture.task,
-            )).?,
-        )).value;
+            "controller_residual",
+            id,
+        );
         try reconstructionRejectUnknownAdvance(fixture, id, residual);
         var client: native.client.Client(Reconstruction.Types) = .{ .service = fixture.service };
         var params = native.json.object();
@@ -18613,7 +18683,7 @@ fn reconstructionHeldRecovery(fixture: anytype) !void {
 }
 
 fn reconstructionHistoryReopen(fixture: anytype) !void {
-    if (fixture.scenario == .residual_history) {
+    if (fixture.scenario == .residual_history or fixture.scenario == .refused_cleanup) {
         fixture.stage.* = "residual history reopen";
         try fixture.service.close(fixture.a);
         fixture.service_open.* = false;
@@ -19381,6 +19451,168 @@ fn reconstructionRejectUnknownAdvance(fixture: anytype, id: [32]u8, residual: an
     try std.testing.expect(
         std.mem.indexOf(u8, refused.observation_json.bytes, "UnsettledOccurrence") != null,
     );
+}
+
+fn reconstructionRefusedDisposition(fixture: anytype, id: [32]u8) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    for (0..32) |_| {
+        const step = try service.pump(a);
+        try std.testing.expect(step != .work);
+        if (step == .idle) break;
+    } else return error.CleanupDidNotPark;
+    const residual = try reconstructionRecord(
+        native.testing.state.ControllerResidual,
+        fixture,
+        a,
+        "controller_residual",
+        id,
+    );
+    try std.testing.expect(residual.cancellation_applied and residual.schedule == .parked);
+    const occurrence_id = residual.current_occurrence.?;
+    const pending = try reconstructionRecord(
+        native.testing.occurrence.Occurrence,
+        fixture,
+        a,
+        "occurrence",
+        occurrence_id,
+    );
+    try std.testing.expect(pending.state == .refused);
+    const calls = RefusingCleanup.interpretations;
+    const ref = try workspaceRef(a, .residual, id);
+    const receipt = try service.workspaceCommand(
+        a,
+        "requeue-refused",
+        fixture.task,
+        .{
+            .work = .{
+                .advance = .{
+                    .work = ref,
+                    .execution_revision = residual.execution_revision,
+                    .control_revision = residual.control_revision,
+                },
+            },
+        },
+    );
+    try std.testing.expectEqual(.observed, receipt.disposition);
+    for (0..16) |_| try std.testing.expect((try service.pump(a)) != .work);
+    try std.testing.expectEqual(calls, RefusingCleanup.interpretations);
+    const before = try reconstructionRecord(
+        native.testing.state.ControllerResidual,
+        fixture,
+        a,
+        "controller_residual",
+        id,
+    );
+    try std.testing.expect(before.schedule == .parked);
+    try authorizeRefusedCleanup(fixture, before, pending);
+    for (0..32) |_| {
+        var task = try service.task(a, fixture.task);
+        defer task.deinit();
+        if (try service.taskCleanupComplete(a, task.value)) break;
+        try std.testing.expect((try service.pump(a)) != .work);
+    } else return error.CleanupDidNotFinish;
+    const final = try reconstructionRecord(
+        native.testing.state.ControllerResidual,
+        fixture,
+        a,
+        "controller_residual",
+        id,
+    );
+    try std.testing.expect(std.meta.eql(before.controller, final.controller));
+    try std.testing.expect(final.execution_revision > before.execution_revision);
+    try service.validateWorkspace(a, fixture.task);
+}
+
+fn authorizeRefusedCleanup(fixture: anytype, before: anytype, pending: anytype) !void {
+    const id = before.id;
+    const occurrence_id = pending.id;
+    const a = fixture.scratch;
+    const service = fixture.service;
+    var choice: native.workspace.ResidualDisposition = .{
+        .occurrence = occurrence_id,
+        .attempt = @splat(0),
+        .value = .{ .bytes = &.{} },
+    };
+    try std.testing.expectError(
+        error.UnsettledOccurrence,
+        service.disposeCapture(
+            a,
+            "wrong-attempt",
+            fixture.task,
+            id,
+            before.execution_revision,
+            before.control_revision,
+            choice,
+        ),
+    );
+    choice.attempt = pending.state.refused.id;
+    choice.occurrence = @splat(0);
+    try std.testing.expectError(
+        error.StaleOccurrence,
+        service.disposeCapture(
+            a,
+            "wrong-occurrence",
+            fixture.task,
+            id,
+            before.execution_revision,
+            before.control_revision,
+            choice,
+        ),
+    );
+    choice.occurrence = occurrence_id;
+    try issueCleanupDisposition(fixture, before, choice);
+    try std.testing.expect(
+        (try service.disposeCapture(
+            a,
+            "authorize-cleanup",
+            fixture.task,
+            id,
+            before.execution_revision,
+            before.control_revision,
+            choice,
+        )).replayed,
+    );
+}
+
+fn issueCleanupDisposition(
+    fixture: anytype,
+    before: anytype,
+    choice: native.workspace.ResidualDisposition,
+) !void {
+    const a = fixture.scratch;
+    var client: native.client.Client(Reconstruction.Types) = .{ .service = fixture.service };
+    var params = native.json.object();
+    inline for (.{
+        .{ "task_id", before.task },
+        .{ "residual_id", before.id },
+        .{ "occurrence_id", choice.occurrence },
+        .{ "attempt_id", choice.attempt },
+    }) |field| {
+        const encoded = try a.dupe(u8, &std.fmt.bytesToHex(field[1], .lower));
+        try native.json.put(a, &params, field[0], native.json.string(encoded));
+    }
+    try native.json.put(a, &params, "client_operation_id", native.json.string("authorize-cleanup"));
+    try native.json.put(
+        a,
+        &params,
+        "execution_revision",
+        native.json.string(try std.fmt.allocPrint(a, "{d}", .{before.execution_revision})),
+    );
+    try native.json.put(
+        a,
+        &params,
+        "control_revision",
+        native.json.string(try std.fmt.allocPrint(a, "{d}", .{before.control_revision})),
+    );
+    try native.json.put(
+        a,
+        &params,
+        "reply",
+        try native.values.toJson(contracts.Bytes(null), a, choice.value),
+    );
+    const receipt = try client.call(a, .@"task.dispose", params);
+    try std.testing.expect(!receipt.object.get("replayed").?.bool);
 }
 
 fn reconstructionCleanupRecovery(

@@ -97,6 +97,7 @@ pub fn Connection(comptime Types: type) type {
                     request.method == .@"task.respond" or
                     request.method == .@"task.reconcile" or
                     request.method == .@"task.adopt" or
+                    request.method == .@"task.dispose" or
                     request.method == .placement))
                 return protocol.failure(
                     a,

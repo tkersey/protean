@@ -81,6 +81,7 @@ pub fn acknowledgesAdmission(method: protocol.Method) bool {
         .@"task.respond",
         .@"task.resume",
         .@"task.adopt",
+        .@"task.dispose",
         .@"task.reconcile",
         => true,
         else => false,
@@ -824,6 +825,27 @@ pub fn Client(comptime Types: type) type {
             );
         }
 
+        fn dispatchTaskDisposition(
+            self: *Self,
+            a: std.mem.Allocator,
+            params: json.Value,
+        ) !json.Value {
+            const encoded = try field(params, "reply");
+            try inlineValue(a, encoded);
+            return self.admission(a, try self.service.disposeCapture(
+                a,
+                try operationId(params),
+                try identifier(16, try field(params, "task_id")),
+                try identifier(32, try field(params, "residual_id")),
+                try json.decimal(u64, try field(params, "execution_revision")),
+                try json.decimal(u64, try field(params, "control_revision")),
+                .{
+                    .occurrence = try identifier(32, try field(params, "occurrence_id")),
+                    .attempt = try identifier(32, try field(params, "attempt_id")),
+                    .value = try values.fromJson(contracts.Bytes(null), a, encoded),
+                },
+            ));
+        }
         fn dispatchTaskResume(self: *Self, a: std.mem.Allocator, params: json.Value) !json.Value {
             return self.admission(
                 a,
@@ -973,6 +995,7 @@ pub fn Client(comptime Types: type) type {
                 .@"task.message" => return self.dispatchTaskMessage(a, params),
                 .@"task.respond" => return self.dispatchTaskRespond(a, params),
                 .@"task.cancel" => return self.dispatchTaskCancel(a, params),
+                .@"task.dispose" => return self.dispatchTaskDisposition(a, params),
                 .@"task.resume" => return self.dispatchTaskResume(a, params),
                 .@"task.adopt" => return self.dispatchTaskAdopt(a, params),
                 .@"task.reconcile" => return self.dispatchTaskReconcile(a, params),

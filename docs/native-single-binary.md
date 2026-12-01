@@ -283,6 +283,17 @@ label's byte length are little-endian u64s. Each length precedes its label.
 Placement reports identify the sealed generation at which work was observed.
 Task revisions and event sequences still advance with their logical transitions.
 A sealed capture is interpreted from its original bytes after restart.
+A capture adapter returns CaptureVerdict.accepted with its projection or
+CaptureVerdict.refused for a semantic refusal of the frozen bytes. On refusal
+the owner records the refused attempt. A pending cancellation can then dispose
+that attempt and the raw bytes remain retained. Adapter errors, unavailable
+context, stale consumers, and invalid projected reply schemas park the original
+capture for retry. A refused cleanup remains with its controller residual.
+The operator can issue task.dispose with the task, residual, current execution
+and control revisions, occurrence, attempt, client operation ID and an encoded
+reply in the leaf's resume schema. The owner records this operator-supplied
+answer and resumes the original guest cleanup at its pending request. Repeating
+the operation ID returns its receipt. An ordinary advance preserves the refusal.
 Task status and owner-backed ping expose `degraded_durability` if a macOS
 full sync was refused at open or while syncing Protean's seal. A full-sync
 writeback error fails the operation. SQLite silently
@@ -568,7 +579,8 @@ Unknown delivery and uninterpreted captures can be archived, including captures
 whose response framing fails interpretation. Import keeps these tasks parked,
 preserves recovery receipts and the original private evidence, and does not
 invoke an adapter. A captured response still needs its original interpretation
-before reply settlement; an unknown attempt still needs explicit reconciliation.
+before reply settlement, or a cancellation that disposes it after its adapter
+refuses it; an unknown attempt still needs explicit reconciliation.
 Export refuses an occurrence with an active environmental dispatch.
 
 Authenticated placement transfers work and controller custody through signed

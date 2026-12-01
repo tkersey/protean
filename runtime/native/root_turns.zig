@@ -235,8 +235,8 @@ fn dueControl(
         .settled_reply => |acquired| .{
             .reply = try store.acquiredObject(a, acquired.reply, null),
         },
-        .ready, .awaiting, .not_sent => if (cancelling) cancel else null,
-        .dispatching, .unknown, .admitted, .captured => null,
+        .ready, .awaiting, .not_sent, .refused => if (cancelling) cancel else null,
+        .captured, .dispatching, .unknown, .admitted => null,
     };
 }
 

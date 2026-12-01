@@ -848,7 +848,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: Occurrence,
         ) !registry.ProjectionBinding {
             const attempt_id: ?state.Digest = switch (pending.state) {
-                .dispatching, .unknown, .not_sent, .captured => |item| item.id,
+                .dispatching, .unknown, .not_sent, .captured, .refused => |item| item.id,
                 .settled_reply => |item| item.attempt,
                 .admitted => |item| if (item == .reply) item.reply.attempt else null,
                 else => null,
@@ -1079,9 +1079,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             payload: []const u8,
             prepared: []const u8,
             response: []const u8,
-        ) !registry.Projection {
+        ) !registry.CaptureVerdict {
             return store(self).project(
-                registry.Projection,
+                registry.CaptureVerdict,
                 a,
                 self.handlers,
                 try occurrenceProjectionBinding(self, a, value, pending),
@@ -1093,7 +1093,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     pub fn run(
                         this: @This(),
                         context: registry.ProjectionContext,
-                    ) !registry.Projection {
+                    ) !registry.CaptureVerdict {
                         return this.adapter.interpret(
                             context,
                             this.payload,
@@ -1155,6 +1155,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try effectSchedule(self, a, &value, saved.value, .queued, null);
             try persistOccurrence(self, a, value, previous, .capture, saved.value, true);
         }
+        const Interpretation = union(enum) {
+            workspace_build: struct { attempt: state.Attempt, raw: state.Capture },
+            accepted: struct {
+                raw: state.Capture,
+                entry: registry.Entry,
+                adapter: registry.CaptureAdapter,
+                projection: registry.Projection,
+            },
+            refused: OccurrenceSubject,
+        };
         pub fn interpretCapture(
             self: *Self,
             a: std.mem.Allocator,
@@ -1162,67 +1172,155 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: Occurrence,
         ) !Step {
             try requireCustody(self, a, initial.id, pending.work);
-            const attempt_id = pending.state.captured.id;
-            var attempt =
-                try record(self, state.Attempt, a, "attempt", attempt_id, initial.id);
-            defer attempt.deinit();
-            var raw = try record(self, state.Capture, a, "capture", attempt_id, initial.id);
-            defer raw.deinit();
-            try validateCapturedAttempt(initial, pending, attempt.value, raw.value);
-            const encoded = try store(self).object(a, attempt.value.request, null);
-            defer a.free(encoded);
-            var request = try data.invocation.decode(data.invocation.Request, a, encoded);
-            defer request.deinit();
-            if (!same(&request.value.request_identity, &pending.request)) return error.CorruptState;
-            // Resolve the original schemas without acquiring another I/O grant.
-            const entry = try self.handlers.resolve(
-                request.value,
-                (try occurrenceSubject(self, a, initial, pending)).image,
-            );
-            if (attempt.value.operation == .workspace_build) return interpretWorkspaceBuild(
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const decision = interpretCapturedBytes(
                 self,
-                a,
+                arena.allocator(),
                 initial,
                 pending,
-                attempt.value,
-                raw.value,
-            );
+            ) catch return parkedCapture(self, a, initial, pending);
+            return switch (decision) {
+                .workspace_build => |build| interpretWorkspaceBuild(
+                    self,
+                    a,
+                    initial,
+                    pending,
+                    build.attempt,
+                    build.raw,
+                ),
+                .accepted => |accepted| publishInterpretedCapture(
+                    self,
+                    a,
+                    initial,
+                    pending,
+                    pending.state.captured.id,
+                    accepted.raw,
+                    accepted.entry,
+                    accepted.adapter,
+                    accepted.projection,
+                ) catch |err| if (store(self).fenced) return err else parkedCapture(
+                    self,
+                    a,
+                    initial,
+                    pending,
+                ),
+                .refused => |subject| refusedCapture(self, a, initial, pending, subject),
+            };
+        }
+        fn interpretCapturedBytes(
+            self: *Self,
+            arena: std.mem.Allocator,
+            initial: state.Task,
+            pending: Occurrence,
+        ) !Interpretation {
+            const id = pending.state.captured.id;
+            const attempt = (try record(
+                self,
+                state.Attempt,
+                arena,
+                "attempt",
+                id,
+                initial.id,
+            )).value;
+            const raw = (try record(self, state.Capture, arena, "capture", id, initial.id)).value;
+            try validateCapturedAttempt(initial, pending, attempt, raw);
+            const encoded = try store(self).object(arena, attempt.request, null);
+            const request = (try data.invocation.decode(
+                data.invocation.Request,
+                arena,
+                encoded,
+            )).value;
+            if (!same(&request.request_identity, &pending.request)) return error.CorruptState;
+            const subject = try occurrenceSubject(self, arena, initial, pending);
+            const entry = try self.handlers.resolve(request, subject.image);
+            if (attempt.operation == .workspace_build)
+                return .{ .workspace_build = .{ .attempt = attempt, .raw = raw } };
             const adapter = entry.declaration.capture orelse return error.IncompatibleProfile;
-            const rendered = try store(self).object(a, raw.value.request, null);
-            defer a.free(rendered);
-            const response = try store(self).object(a, raw.value.response.?, null);
-            defer a.free(response);
-            var projection_arena = std.heap.ArenaAllocator.init(a);
-            defer projection_arena.deinit();
-            const result = interpretProjection(
+            const verdict = try interpretProjection(
                 self,
-                projection_arena.allocator(),
+                arena,
                 initial,
                 pending,
                 adapter,
-                try entry.payload(projection_arena.allocator(), request.value.binding.payload),
-                rendered,
-                response,
-            ) catch
-                return blockedOccurrence(self, a, initial, pending, .unavailable_environment);
-            var schema = try data.schema.decode(a, entry.resume_schema);
-            defer schema.deinit();
-            data.schema.validateValue(
-                a,
-                schema.descriptor,
-                result.reply,
-            ) catch return blockedOccurrence(self, a, initial, pending, .unavailable_environment);
-            return publishInterpretedCapture(
-                self,
-                a,
-                initial,
-                pending,
-                attempt_id,
-                raw.value,
-                entry,
-                adapter,
-                result,
+                try entry.payload(
+                    arena,
+                    request.binding.payload,
+                ),
+                try store(self).object(arena, raw.request, null),
+                try store(self).object(arena, raw.response.?, null),
             );
+            const result = switch (verdict) {
+                .accepted => |projection| projection,
+                .refused => return .{ .refused = subject },
+            };
+            const schema = try data.schema.decode(arena, entry.resume_schema);
+            try data.schema.validateValue(arena, schema.descriptor, result.reply);
+            return .{ .accepted = .{
+                .raw = raw,
+                .entry = entry,
+                .adapter = adapter,
+                .projection = result,
+            } };
+        }
+        fn refusedCapture(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            pending: Occurrence,
+            subject: OccurrenceSubject,
+        ) !Step {
+            const next = try occurrence.refused(pending, .{
+                .id = pending.id,
+                .task = initial.id,
+                .work = pending.work,
+                .residual = pending.residual,
+                .request = pending.request,
+            }, pending.state.captured.id);
+            var value = initial;
+            value.revision = try std.math.add(u64, value.revision, 1);
+            const cancel = subject.cancelling and !subject.cleanup;
+            try store(self).begin();
+            defer store(self).rollback();
+            try store(self).putRecord(Occurrence, "occurrence", pending.id, value.id, next);
+            const root = pending.work == null and pending.residual == null;
+            if (!cancel and root) {
+                value.blocker = .unavailable_environment;
+                value.schedule = .parked;
+                try event(self, &value, .blocked, "{}");
+            }
+            try effectSchedule(
+                self,
+                a,
+                &value,
+                pending,
+                if (cancel) .queued else .parked,
+                if (cancel) null else .unavailable_environment,
+            );
+            try persistOccurrence(
+                self,
+                a,
+                value,
+                initial.revision,
+                .{ .durable = "effect.refused" },
+                pending,
+                cancel,
+            );
+            if (cancel) return .progressed;
+            subjectRemove(
+                self,
+                .{ .task = value.id, .work = pending.work, .residual = pending.residual },
+            );
+            if (root) try retire(self, a);
+            return .waiting;
+        }
+        fn parkedCapture(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            pending: Occurrence,
+        ) !Step {
+            return blockedOccurrence(self, a, initial, pending, .unavailable_environment);
         }
         fn validateCapturedAttempt(
             initial: state.Task,

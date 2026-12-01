@@ -180,6 +180,9 @@ fn present(ctx: native.Context, input: u32) !native.json.Value {
 }
 const CapturingIncrement = struct {
     var interpretations: usize = 0;
+    var fault: ?HostFault = null;
+    var dependency_pending = false;
+    const HostFault = enum { allocation, read, independent, schema, dependencies };
     fn prepare(ctx: native.registry.ProjectionContext, payload: []const u8) ![]u8 {
         var value = try protean.contracts.decodeOwned(u32, ctx.allocator, payload);
         defer value.deinit();
@@ -194,22 +197,56 @@ const CapturingIncrement = struct {
         payload: []const u8,
         rendered: []const u8,
         raw: []const u8,
-    ) !native.registry.Projection {
+    ) !native.registry.CaptureVerdict {
         interpretations += 1;
         const expected_request = std.mem.eql(u8, rendered, "increment:20");
         const expected_response = std.mem.eql(u8, raw, "raw-response:21");
-        if (!expected_request or !expected_response) return error.InvalidCapture;
+        if (!expected_request or !expected_response) return .refused;
         var value = try protean.contracts.decodeOwned(u32, ctx.allocator, payload);
         defer value.deinit();
-        if (value.value != 20) return error.InvalidCapture;
+        if (value.value != 20) return .refused;
+        if (fault) |kind| try hostFault(ctx, kind);
         const replay = try ctx.allocator.alloc(u8, 2 * 1024 * 1024);
         @memset(replay, 'R');
         const objects = try ctx.allocator.alloc([]const u8, 1);
         objects[0] = replay;
-        return .{
-            .reply = try protean.contracts.encodeOwned(u32, ctx.allocator, 21),
+        const reply = try protean.contracts.encodeOwned(u32, ctx.allocator, 21);
+        dependency_pending = fault == .dependencies;
+        return .{ .accepted = .{
+            .reply = if (fault == .schema) reply[0..0] else reply,
             .objects = objects,
-        };
+        } };
+    }
+    fn hostFault(
+        ctx: native.registry.ProjectionContext,
+        kind: HostFault,
+    ) error{InvalidCapture}!void {
+        switch (kind) {
+            .schema, .dependencies => return,
+            .independent => {
+                var failing = std.heap.FixedBufferAllocator.init(&.{});
+                _ = failing.allocator().alloc(u8, 2 * 1024 * 1024) catch
+                    return error.InvalidCapture;
+            },
+            .allocation => {
+                _ = ctx.allocator.alloc(u8, 1 << 52) catch return error.InvalidCapture;
+            },
+            .read => {
+                _ = ctx.object(.{ .digest = @splat(0), .bytes = 2 }, 1) catch
+                    return error.InvalidCapture;
+            },
+        }
+        return error.InvalidCapture;
+    }
+    fn dependencies(
+        a: std.mem.Allocator,
+        objects: []const []const u8,
+    ) ![]native.registry.Dependency {
+        if (dependency_pending) {
+            dependency_pending = false;
+            return error.InvalidCapture;
+        }
+        return native.registry.opaqueProjection(a, objects);
     }
 };
 
@@ -932,7 +969,7 @@ const OwnerRecoveryFixture = struct {
                 .prepare = CapturingIncrement.prepare,
                 .acquire = CapturingIncrement.invoke,
                 .interpret = CapturingIncrement.interpret,
-                .dependencies = native.registry.opaqueProjection,
+                .dependencies = CapturingIncrement.dependencies,
             };
             increment_declaration.invoke = null;
         }
@@ -1730,16 +1767,18 @@ const OwnerRecoveryFixture = struct {
 
     fn captureFailures(self: *OwnerRecoveryFixture) !void {
         if (!self.captured) return;
-        try self.uninterpretableCapture();
+        try self.disposeRefusedCapture(try self.uninterpretableCapture());
+        try self.interpretBeforeCancellation();
+        for (std.enums.values(CapturingIncrement.HostFault)) |kind| {
+            try self.transientInterpretation(kind);
+        }
         try self.failedCapturePublication();
     }
 
-    fn uninterpretableCapture(self: *OwnerRecoveryFixture) !void {
-        const uninterpretable = try self.service.submit(
-            self.frame,
-            "uninterpretable-capture",
-            20,
-        );
+    const RefusedCapture = struct { task: [16]u8, occurrence: [32]u8, attempt: [32]u8 };
+
+    fn uninterpretableCapture(self: *OwnerRecoveryFixture) !RefusedCapture {
+        const uninterpretable = try self.service.submit(self.frame, "uninterpretable-capture", 20);
         var captured_work: ?native.tasks.Work = null;
         for (0..32) |_| {
             const step = try self.service.pump(self.frame);
@@ -1801,6 +1840,237 @@ const OwnerRecoveryFixture = struct {
             self.handlers,
             self.application.image_identity,
         );
+        try std.testing.expect(!self.namespace.store.fenced);
+        return .{
+            .task = uninterpretable.receipt.task,
+            .occurrence = pending_capture.value.current_occurrence.?,
+            .attempt = capture_id,
+        };
+    }
+
+    fn occurrenceRecord(
+        self: *OwnerRecoveryFixture,
+        task: [16]u8,
+        id: [32]u8,
+    ) !native.testing.occurrence.Occurrence {
+        const bytes = (try self.namespace.store.recordBytes(
+            self.frame,
+            "occurrence",
+            id,
+            task,
+        )) orelse return error.MissingOccurrence;
+        return (try protean.contracts.decodeOwned(
+            native.testing.occurrence.Occurrence,
+            self.frame,
+            bytes,
+        )).value;
+    }
+
+    fn disposeRefusedCapture(self: *OwnerRecoveryFixture, refused: RefusedCapture) !void {
+        try std.testing.expect(
+            (try self.occurrenceRecord(refused.task, refused.occurrence)).state == .refused,
+        );
+        const interpretations = CapturingIncrement.interpretations;
+        _ = try self.service.requestCancel(
+            self.frame,
+            "dispose-refused-capture",
+            refused.task,
+            "dispose the refused capture",
+        );
+        for (0..32) |_| {
+            const step = try self.service.pump(self.frame);
+            try std.testing.expect(step != .work);
+            if (step == .idle) break;
+        }
+        try std.testing.expectEqual(interpretations, CapturingIncrement.interpretations);
+        var disposed = try self.service.task(self.frame, refused.task);
+        defer disposed.deinit();
+        try std.testing.expectEqual(.cancelled, disposed.value.outcome_kind);
+        try std.testing.expectEqualDeep(
+            native.testing.occurrence.Admitted{ .disposed = .{ .id = refused.attempt } },
+            (try self.occurrenceRecord(refused.task, refused.occurrence)).state.admitted,
+        );
+        _ = try self.namespace.store.auditRetention(
+            self.handlers,
+            self.application.image_identity,
+        );
+        try std.testing.expect(!self.namespace.store.fenced);
+        try self.importDisposedCapture(refused.task);
+    }
+
+    fn importDisposedCapture(self: *OwnerRecoveryFixture, task: [16]u8) !void {
+        const root = self.path_buffer[0..self.length];
+        const bundle = try std.fmt.allocPrint(self.frame, "{s}/disposed.bundle", .{root});
+        _ = try self.service.exportCheckpoint(self.frame, task, bundle);
+        try self.closeOwner();
+        {
+            const target = try std.fmt.allocPrint(self.frame, "{s}/disposed-import", .{root});
+            var destination = try native.Namespace.open(self.a, self.io, target);
+            defer expectCleanup(destination.close());
+            var imported = try native.tasks.Service(T).init(
+                self.a,
+                self.io,
+                &destination,
+                self.assets,
+                &self.application,
+                self.handlers,
+                self.profile,
+            );
+            defer expectCleanup(imported.close(self.frame));
+            const admitted =
+                try imported.importCheckpoint(self.frame, "import-disposed", bundle);
+            try std.testing.expectEqualSlices(u8, &task, &admitted.receipt.task);
+        }
+        try self.openOwner();
+    }
+
+    fn interpretBeforeCancellation(self: *OwnerRecoveryFixture) !void {
+        const launched = try evaluator.launch(self.a, self.application.image, null);
+        defer expectCleanup(launched.close());
+        var profile = self.profile;
+        profile.roots = launched.roots;
+        var service = try native.tasks.Service(T).init(
+            self.a,
+            self.io,
+            &self.namespace,
+            self.assets,
+            &self.application,
+            self.handlers,
+            profile,
+        );
+        defer expectCleanup(service.close(self.frame));
+        const interpretable = try service.submit(self.frame, "cancelled-capture", 20);
+        var captured_work: ?native.tasks.Work = null;
+        for (0..32) |_| {
+            const step = try service.pump(self.frame);
+            if (step == .work) {
+                captured_work = step.work;
+                break;
+            }
+        }
+        try std.testing.expect(captured_work != null);
+        try service.acquire(self.frame, captured_work.?, "raw-response:21");
+        var pending = try service.task(self.frame, interpretable.receipt.task);
+        defer pending.deinit();
+        const occurrence_id = pending.value.current_occurrence.?;
+        _ = try service.requestCancel(
+            self.frame,
+            "cancel-interpretable-capture",
+            interpretable.receipt.task,
+            "interpretation precedes cancellation",
+        );
+        try self.expectSkippedInterpretationRejected(interpretable.receipt.task);
+        var recorder: native.testing.root_turns.Recorder = .{
+            .allocator = self.a,
+            .store = &self.namespace.store,
+        };
+        defer recorder.deinit();
+        launched.witness.observe(recorder.observer());
+        defer launched.witness.observe(null);
+        for (0..32) |_| {
+            try self.namespace.barrier();
+            const step = try service.pump(self.frame);
+            if (recorder.failure) |err| return err;
+            for (recorder.underived.items) |turn|
+                if (turn.omission == .no_turn_due) return error.CancellationWithoutRefusal;
+            try std.testing.expect(step != .work);
+            if (step == .idle) break;
+        } else return error.PumpDidNotSettle;
+        const settled = try self.occurrenceRecord(interpretable.receipt.task, occurrence_id);
+        try std.testing.expect(settled.state == .admitted and settled.state.admitted == .reply);
+        try std.testing.expectEqualSlices(
+            u8,
+            &captured_work.?.attempt,
+            &settled.state.admitted.reply.attempt,
+        );
+    }
+
+    fn expectSkippedInterpretationRejected(self: *OwnerRecoveryFixture, task: [16]u8) !void {
+        try self.namespace.barrier();
+        var recorder: native.testing.root_turns.Recorder = .{
+            .allocator = self.a,
+            .store = &self.namespace.store,
+        };
+        defer recorder.deinit();
+        const observer = recorder.observer();
+        observer.handoff(observer.context, task, .{ .advance = .{
+            .control = .{ .cancel = .{ .text = "interpretation precedes cancellation" } },
+            .quantum = 0,
+        } });
+        if (recorder.failure) |err| return err;
+        try std.testing.expectEqual(1, recorder.underived.items.len);
+        try std.testing.expectEqual(.no_turn_due, recorder.underived.items[0].omission);
+    }
+
+    fn pumpUntilIdle(self: *OwnerRecoveryFixture) !void {
+        for (0..32) |_| {
+            const step = try self.service.pump(self.frame);
+            try std.testing.expect(step != .work);
+            if (step == .idle) return;
+        }
+        return error.PumpDidNotSettle;
+    }
+
+    fn transientInterpretation(
+        self: *OwnerRecoveryFixture,
+        kind: CapturingIncrement.HostFault,
+    ) !void {
+        const label = @tagName(kind);
+        const submitted = try self.service.submit(
+            self.frame,
+            try std.fmt.allocPrint(self.frame, "transient-{s}-capture", .{label}),
+            20,
+        );
+        const task = submitted.receipt.task;
+        var captured_work: ?native.tasks.Work = null;
+        for (0..32) |_| {
+            const step = try self.service.pump(self.frame);
+            if (step == .work) {
+                captured_work = step.work;
+                break;
+            }
+        }
+        try std.testing.expect(captured_work != null);
+        try self.service.acquire(self.frame, captured_work.?, "raw-response:21");
+        const occurrence_id = captured_work.?.occurrence;
+        CapturingIncrement.fault = kind;
+        defer CapturingIncrement.fault = null;
+        _ = try self.service.requestCancel(
+            self.frame,
+            try std.fmt.allocPrint(self.frame, "cancel-transient-{s}", .{label}),
+            task,
+            "a host fault is not a refusal",
+        );
+        const interpretations = CapturingIncrement.interpretations;
+        try self.pumpUntilIdle();
+        try std.testing.expectEqual(interpretations + 1, CapturingIncrement.interpretations);
+        try std.testing.expect((try self.occurrenceRecord(task, occurrence_id)).state == .captured);
+        var parked = try self.service.task(self.frame, task);
+        defer parked.deinit();
+        try std.testing.expect(!parked.value.terminal());
+        CapturingIncrement.fault = null;
+        _ = try self.service.resumeTask(
+            self.frame,
+            try std.fmt.allocPrint(self.frame, "resume-transient-{s}", .{label}),
+            task,
+            parked.value.revision,
+        );
+        try self.pumpUntilIdle();
+        const settled = try self.occurrenceRecord(task, occurrence_id);
+        try std.testing.expect(settled.state == .admitted and settled.state.admitted == .reply);
+        var result = try horos.data.invocation.decode(
+            horos.data.invocation.Result,
+            self.frame,
+            try self.namespace.store.acquiredObject(
+                self.frame,
+                settled.state.admitted.reply.reply,
+                null,
+            ),
+        );
+        defer result.deinit();
+        var reply = try protean.contracts.decodeOwned(u32, self.frame, result.value.value);
+        defer reply.deinit();
+        try std.testing.expectEqual(21, reply.value);
         try std.testing.expect(!self.namespace.store.fenced);
     }
 
@@ -4275,8 +4545,8 @@ const FairCapture = struct {
         _: []const u8,
         _: []const u8,
         raw: []const u8,
-    ) !native.registry.Projection {
-        return .{ .reply = try ctx.allocator.dupe(u8, raw) };
+    ) !native.registry.CaptureVerdict {
+        return .{ .accepted = .{ .reply = try ctx.allocator.dupe(u8, raw) } };
     }
     fn present(ctx: native.Context, input: u32) !native.json.Value {
         return native.json.number(ctx.allocator, input);
@@ -5881,11 +6151,11 @@ pub const LookupFixture = struct {
         _: []const u8,
         _: []const u8,
         raw: []const u8,
-    ) !native.registry.Projection {
+    ) !native.registry.CaptureVerdict {
         var value = try C.decodeOwned(u32, ctx.allocator, raw);
         defer value.deinit();
-        if (value.value != 99) return error.InvalidCapture;
-        return .{ .reply = try ctx.allocator.dupe(u8, raw), .output_tokens = 7 };
+        if (value.value != 99) return .refused;
+        return .{ .accepted = .{ .reply = try ctx.allocator.dupe(u8, raw), .output_tokens = 7 } };
     }
 };
 

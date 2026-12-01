@@ -222,7 +222,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     1,
                 ),
                 .unknown => try includeUncapturedNotification(self, a, history, attempt),
-                .complete => {
+                .complete, .operator_disposed => {
                     history.complete_captures = try std.math.add(u64, history.complete_captures, 1);
                     history.captured = if (history.complete_captures == 1) .{
                         .attempt = attempt.id,
@@ -498,7 +498,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try record(self, occurrence.Occurrence, a, "occurrence", current, child.task);
                 defer pending.deinit();
                 switch (pending.value.state) {
-                    .dispatching, .unknown, .captured, .settled_reply => return false,
+                    .dispatching, .unknown, .captured, .refused, .settled_reply => return false,
                     else => {},
                 }
             }

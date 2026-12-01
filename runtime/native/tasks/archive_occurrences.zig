@@ -423,9 +423,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const acquired: ?occurrence.Acquired = switch (validation.pending.state) {
                         .ready => null,
                         .settled_reply => |reply| reply,
-                        .admitted => |admitted| if (admitted ==
-                            .reply) admitted.reply else if (admitted.cancelled ==
-                            null) null else return error.InvalidArchive,
+                        .admitted => |admitted| switch (admitted) {
+                            .reply => |reply| reply,
+                            .cancelled => |waiting| if (waiting == null)
+                                null
+                            else
+                                return error.InvalidArchive,
+                            .disposed => return error.InvalidArchive,
+                        },
                         else => return error.InvalidArchive,
                     };
                     if (acquired) |reply| try validation.validateReply(port, work.value, reply);
@@ -909,6 +914,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                     pending.question
                                 else
                                     null,
+                                .disposed => null,
                             },
                             else => null,
                         };
@@ -962,7 +968,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const acquired: ?occurrence.Acquired = switch (evidence.saved.state) {
                         .settled_reply => |reply| reply,
                         .admitted => |admitted| if (admitted == .reply) admitted.reply else null,
-                        .awaiting, .not_sent, .unknown, .captured => null,
+                        .awaiting, .not_sent, .unknown, .captured, .refused => null,
                         else => return error.UnsettledOccurrence,
                     };
                     const reply_value = try evidence.replyValue(entry, acquired);
@@ -1195,11 +1201,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     entry: registry.Entry,
                     acquired: ?occurrence.Acquired,
                 ) !void {
+                    const captured = occurrence.uninterpretedCapture(evidence.saved.state);
                     const attempt_id =
                         if (acquired) |reply|
                             reply.attempt
+                        else if (captured) |attempt|
+                            attempt
                         else switch (evidence.saved.state) {
-                            .not_sent, .unknown, .captured => |attempt| attempt.id,
+                            .not_sent, .unknown => |attempt| attempt.id,
                             else => return error.InvalidArchive,
                         };
                     if (acquired) |reply| if (reply.answer != null) return error.InvalidArchive;
@@ -1217,10 +1226,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         attempt.value.request,
                         evidence.saved.request_object,
                     )) return error.InvalidArchive;
-                    if (evidence.saved.state == .captured and entry.declaration.capture == null)
+                    if (captured != null and entry.declaration.capture == null)
                         return error.InvalidArchive;
                     if ((acquired != null and entry.declaration.capture != null) or
-                        evidence.saved.state == .captured)
+                        captured != null)
                     {
                         try requireArchiveRecord(evidence.proof.records, .capture, attempt_id);
                         var raw_capture = try Records.record(
@@ -1243,8 +1252,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     reply_value: ?[]const u8,
                 ) !void {
                     if (acquired == null) {
-                        const attempt_id = switch (evidence.saved.state) {
-                            .captured, .unknown, .not_sent => |attempt| attempt.id,
+                        const captured = occurrence.uninterpretedCapture(evidence.saved.state);
+                        const attempt_id = captured orelse switch (evidence.saved.state) {
+                            .unknown, .not_sent => |attempt| attempt.id,
                             else => return error.InvalidArchive,
                         };
                         try requireArchiveRecord(evidence.proof.records, .attempt, attempt_id);
@@ -1261,7 +1271,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             attempt.value.request,
                             evidence.saved.request_object,
                         )) return error.InvalidArchive;
-                        if (evidence.saved.state == .captured)
+                        if (captured != null)
                             try requireArchiveRecord(evidence.proof.records, .capture, attempt_id);
                         return;
                     }

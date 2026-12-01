@@ -193,7 +193,14 @@ fn parameter(
         return reference(a, "digest");
     if (std.mem.eql(u8, key, "recovery"))
         return shape(a, &.{.{ "mechanism", try enumSchema(state.RecoveryRequest, a) }}, &.{});
-    if (std.mem.eql(u8, key, "question_revision") or
+    if (std.mem.eql(u8, key, "reply")) {
+        const T = @import("protean_contracts").Bytes(null);
+        const bytes = try @import("values.zig").schemas.ClientSchema(T).alloc(a);
+        defer a.free(bytes);
+        return (try json.parseAsset(a, bytes, bytes.len)).value;
+    }
+    if (std.mem.eql(u8, key, "execution_revision") or std.mem.eql(u8, key, "control_revision") or
+        std.mem.eql(u8, key, "question_revision") or
         std.mem.eql(u8, key, "expected_revision") or
         std.mem.eql(u8, key, "after_seq") or
         std.mem.eql(u8, key, "offset"))
@@ -640,6 +647,7 @@ fn addReceiptDefinitions(ctx: SchemaContext, definitions: *json.Value, snapshot:
         "task.resume",
         "task.reconcile",
         "task.adopt",
+        "task.dispose",
     }) |name| {
         var admitted = try extend(
             a,

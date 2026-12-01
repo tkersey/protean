@@ -67,16 +67,16 @@ const Sender = struct {
         payload: []const u8,
         prepared: []const u8,
         captured: []const u8,
-    ) !native.registry.Projection {
+    ) !native.registry.CaptureVerdict {
         try std.testing.expectEqualSlices(u8, payload, prepared);
         try std.testing.expectEqualStrings("delivered:42", captured);
         var request = try contracts.decodeOwned(Request, ctx.allocator, payload);
         defer request.deinit();
         try expectRequest(request.value);
-        return .{ .reply = try contracts.encodeOwned(Reply, ctx.allocator, .{
+        return .{ .accepted = .{ .reply = try contracts.encodeOwned(Reply, ctx.allocator, .{
             .key = request.value.key,
             .receipt = 42,
-        }) };
+        }) } };
     }
 
     fn lookup(

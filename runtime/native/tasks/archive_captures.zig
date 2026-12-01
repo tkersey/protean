@@ -396,7 +396,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer raw.deinit();
             const capture_value = raw.value;
             if (!same(&capture_value.attempt, &row.id) or
-                (capture_value.disposition == .complete) != (capture_value.response != null))
+                capture_value.disposition.hasResponse() != (capture_value.response != null))
                 return error.CorruptState;
             try requireArchiveRecord(records, .attempt, row.id);
             var attempt =
@@ -465,29 +465,83 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         );
                         if (validation.capture.projection != null) return null;
                     }
+                    if (validation.capture.disposition == .operator_disposed) {
+                        try validation.operatorDisposition();
+                        return validation.project(null);
+                    }
                     const projection = validation.capture.projection orelse {
-                        const original_attempt = switch (validation.saved.state) {
-                            .captured => |pending| if (validation.capture.disposition ==
-                                .complete) pending.id else return error.CorruptState,
+                        const captured = occurrence.uninterpretedCapture(validation.saved.state);
+                        const original_attempt = if (captured) |attempt|
+                            if (validation.capture.disposition ==
+                                .complete) attempt else return error.CorruptState
+                        else switch (validation.saved.state) {
                             .unknown => |pending| if (validation.capture.disposition ==
                                 .unknown) pending.id else return error.CorruptState,
                             else => return error.CorruptState,
                         };
                         if (!same(&original_attempt, &validation.row.id)) return error.CorruptState;
+                        if (validation.saved.state == .refused or
+                            (validation.saved.state == .admitted and
+                                validation.saved.state.admitted == .disposed))
+                            return validation.project(null);
                         return null;
                     };
                     return validation.project(projection);
                 }
-                fn project(validation: *@This(), projection: anytype) !?u64 {
-                    if (validation.capture.disposition != .complete) return error.CorruptState;
-                    const acquired = switch (validation.saved.state) {
-                        .settled_reply => |reply| reply,
-                        .admitted => |admitted| if (admitted ==
-                            .reply) admitted.reply else return error.CorruptState,
-                        else => return error.UnsettledOccurrence,
-                    };
-                    if (!same(&acquired.attempt, &validation.row.id) or
-                        !same(&acquired.reply, &projection.reply.digest)) return error.CorruptState;
+                fn operatorDisposition(validation: *@This()) !void {
+                    const cleanup = validation.saved.residual orelse return error.InvalidArchive;
+                    const settled = occurrence.settled(validation.saved.state) orelse
+                        return error.InvalidArchive;
+                    if (validation.capture.projection != null or validation.attempt.inference or
+                        !std.meta.eql(settled.attempt, validation.capture.attempt))
+                        return error.InvalidArchive;
+                    var query = try store(validation.service).database.prepare(
+                        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body " ++
+                            "WHERE e.task=?",
+                        &.{.{ .blob = &validation.value.id }},
+                    );
+                    defer query.deinit();
+                    while (try query.step() == .row) {
+                        var arena = std.heap.ArenaAllocator.init(validation.service.allocator);
+                        defer arena.deinit();
+                        const a = arena.allocator();
+                        const event = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
+                        const command = event.value.workspace_command orelse continue;
+                        const action = try contracts.decodeOwned(
+                            workspace.PublicationCommand,
+                            a,
+                            try store(validation.service).object(a, command, null),
+                        );
+                        if (action.value != .residual or action.value.residual.command != .dispose)
+                            continue;
+                        const disposition = action.value.residual.command.dispose;
+                        if (!std.meta.eql(disposition.occurrence, validation.saved.id) or
+                            !std.meta.eql(disposition.attempt, settled.attempt)) continue;
+                        if (event.value.residual_publications.items.len != 1)
+                            return error.InvalidArchive;
+                        const item = event.value.residual_publications.items[0];
+                        const pending = item.occurrence orelse return error.InvalidArchive;
+                        if (!std.meta.eql(item.value.id, cleanup) or
+                            pending.state != .settled_reply or
+                            !std.meta.eql(pending.state.settled_reply, settled))
+                            return error.InvalidArchive;
+                        return;
+                    }
+                    return error.InvalidArchive;
+                }
+
+                fn project(
+                    validation: *@This(),
+                    projection: @FieldType(state.Capture, "projection"),
+                ) !?u64 {
+                    if (projection) |expected| {
+                        if (validation.capture.disposition != .complete) return error.CorruptState;
+                        const acquired = occurrence.settled(validation.saved.state) orelse
+                            return error.UnsettledOccurrence;
+                        if (!same(&acquired.attempt, &validation.row.id) or
+                            !same(&acquired.reply, &expected.reply.digest))
+                            return error.CorruptState;
+                    }
                     const encoded = try store(validation.service).object(
                         validation.a,
                         validation.attempt.request,
@@ -525,7 +579,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     var interpretation_arena =
                         std.heap.ArenaAllocator.init(validation.service.allocator);
                     defer interpretation_arena.deinit();
-                    const result = try interpretProjection(
+                    const result = switch (try interpretProjection(
                         validation.service,
                         interpretation_arena.allocator(),
                         validation.value,
@@ -534,8 +588,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         try entry.payload(validation.a, request.value.binding.payload),
                         rendered,
                         response,
+                    )) {
+                        .accepted => |value| value,
+                        .refused => return if (projection == null) null else error.InvalidArchive,
+                    };
+                    return validation.verifyProjection(
+                        projection orelse return error.InvalidArchive,
+                        entry,
+                        adapter,
+                        result,
                     );
-                    return validation.verifyProjection(projection, entry, adapter, result);
                 }
 
                 fn verifyProjection(

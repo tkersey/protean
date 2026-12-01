@@ -925,7 +925,7 @@ const Inspection = struct {
                 );
             }
         } else if (comptime same(kind, "capture")) {
-            if ((item.disposition == .complete) != (item.response != null) or
+            if (item.disposition.hasResponse() != (item.response != null) or
                 (item.projection != null and
                     item.disposition != .complete))
                 return error.CorruptState;

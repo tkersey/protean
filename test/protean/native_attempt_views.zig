@@ -56,9 +56,11 @@ const Capture = struct {
         _: []const u8,
         prepared: []const u8,
         captured: []const u8,
-    ) !native.registry.Projection {
+    ) !native.registry.CaptureVerdict {
         try std.testing.expectEqualSlices(u8, prepared, captured);
-        return .{ .reply = try context.allocator.dupe(u8, captured), .output_tokens = 7 };
+        return .{
+            .accepted = .{ .reply = try context.allocator.dupe(u8, captured), .output_tokens = 7 },
+        };
     }
 
     fn declaration() native.Declaration {

@@ -386,7 +386,7 @@ const Audit = struct {
             if (entry.declaration.kind != .workspace or
                 attempt.value.inference or
                 saved.value.work != null or
-                (capture.disposition == .complete) != (capture.response != null))
+                capture.disposition.hasResponse() != (capture.response != null))
             {
                 return error.CorruptState;
             }
@@ -395,7 +395,7 @@ const Audit = struct {
             return;
         }
         const adapter = entry.declaration.capture orelse return error.CorruptState;
-        if ((capture.disposition == .complete) != (capture.response != null)) {
+        if (capture.disposition.hasResponse() != (capture.response != null)) {
             return error.CorruptState;
         }
         // Raw capture is durable before interpretation, including a response
@@ -585,13 +585,13 @@ const Audit = struct {
         saved: occurrence.Occurrence,
         ref: Ref,
     ) !void {
-        const pending = saved.state;
-        if (pending != .captured or !std.meta.eql(
-            pending.captured.id,
-            item.attempt,
-        )) return error.CorruptState;
         var capture = try self.record(.capture, key.task, item.attempt);
         defer capture.deinit();
+        const attempt = if (capture.value.disposition == .operator_disposed)
+            (occurrence.settled(saved.state) orelse return error.CorruptState).attempt
+        else
+            occurrence.uninterpretedCapture(saved.state) orelse return error.CorruptState;
+        if (!std.meta.eql(attempt, item.attempt)) return error.CorruptState;
         if (capture.value.reconciliation == null or !std.meta.eql(
             capture.value.reconciliation.?,
             key.id,

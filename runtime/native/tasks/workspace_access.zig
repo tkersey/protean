@@ -339,7 +339,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 before.trial)) after.delivery = .ready;
             const cancel_ready = before.cancellation != null and !before.cancellation_applied and
                 (after.delivery == .ready or after.delivery == .awaiting or
-                    after.delivery == .not_sent);
+                    after.delivery == .not_sent or after.delivery == .refused);
             const runnable = has_outer or
                 after.delivery == null or
                 after.delivery == .settled_reply or

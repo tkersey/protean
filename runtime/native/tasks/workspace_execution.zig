@@ -809,6 +809,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             return .progressed;
         }
+        fn workspaceCancel(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            value: workspace.Work,
+        ) !Step {
+            _ = try workspaceAdvance(
+                self,
+                a,
+                parent,
+                value,
+                .{ .cancel = .{ .text = value.cancellation.?.bytes } },
+                null,
+                @splat(0),
+                null,
+            );
+            return .progressed;
+        }
         fn pumpWorkspaceDelivery(
             self: *Self,
             a: std.mem.Allocator,
@@ -816,8 +834,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value: workspace.Work,
             pending: occurrence.Occurrence,
         ) !?Step {
-            if (pending.state == .captured)
-                return try interpretCapture(self, a, parent, pending);
+            if (pending.state == .captured) return try interpretCapture(self, a, parent, pending);
+            if (pending.state == .refused) return try blockedOccurrence(
+                self,
+                a,
+                parent,
+                pending,
+                .unavailable_environment,
+            );
             if (pending.state == .ready and value.trial != null)
                 return try settleControllerTrial(self, a, parent, value, pending);
             if (pending.state == .ready and value.delegation != null) {
@@ -841,20 +865,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer pending.deinit();
             if (value.cancellation != null and !value.cancellation_applied and
                 (pending.value.state == .ready or pending.value.state == .awaiting or
-                    pending.value.state == .not_sent))
-            {
-                _ = try workspaceAdvance(
-                    self,
-                    a,
-                    parent,
-                    value,
-                    .{ .cancel = .{ .text = value.cancellation.?.bytes } },
-                    null,
-                    @splat(0),
-                    null,
-                );
-                return .progressed;
-            }
+                    pending.value.state == .not_sent or pending.value.state == .refused))
+                return workspaceCancel(self, a, parent, value);
             if (try pumpWorkspaceDelivery(
                 self,
                 a,

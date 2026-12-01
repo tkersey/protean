@@ -1827,13 +1827,13 @@ fn assertPlanAnswerAccounting(f: *Fixture, prepared: []const u8, mode: PlanAnswe
     };
     const adapter = native.workspace_instrument.declaration(.model).capture.?;
     for ([_]?u64{ null, 0, 7 }) |tokens| {
-        const projection = try adapter.interpret(.{
+        const projection = (try adapter.interpret(.{
             .allocator = f.permanent,
             .task = f.task,
             .tenant = "fixture",
             .profile = "fixture",
             .objects = .validating(f, reader.read),
-        }, &.{}, prepared, try planAnswerCapture(f, mode, tokens));
+        }, &.{}, prepared, try planAnswerCapture(f, mode, tokens))).accepted;
         try std.testing.expectEqual(tokens, projection.output_tokens);
         var output = try contracts.decodeOwned(
             native.workspace_instrument.Output,

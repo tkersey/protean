@@ -400,7 +400,7 @@ test "native Responses v1 independently specified capture corpus" {
             .bytes = "http_429",
         }, .body = .{ .bytes = "{}" } },
     );
-    const failure = try Adapter.interpret(ctx, req, rendered, throttled);
+    const failure = (try Adapter.interpret(ctx, req, rendered, throttled)).accepted;
     var http = try contracts.decodeOwned(P.AdaptiveResult, a, failure.reply);
     defer http.deinit();
     try std.testing.expectEqual(.http_status, http.value.result.provider_failure.kind);
@@ -424,7 +424,7 @@ fn captureCase(
             .bytes = case.object.get("body").?.string,
         } },
     );
-    const projection = try Adapter.interpret(ctx, req, rendered, raw);
+    const projection = (try Adapter.interpret(ctx, req, rendered, raw)).accepted;
     var result = try contracts.decodeOwned(P.AdaptiveResult, a, projection.reply);
     defer result.deinit();
     try std.testing.expectEqualStrings(

@@ -59,6 +59,26 @@ pub const Operation = enum {
 };
 pub const Command = union(enum) { advance, park, delegate: RunPolicy, cancel: state.Reason };
 
+pub const ResidualDisposition = struct {
+    occurrence: state.Digest,
+    attempt: state.Digest,
+    value: contracts.Bytes(null),
+};
+
+pub const ResidualCommand = union(enum) {
+    advance,
+    park,
+    delegate: RunPolicy,
+    cancel: state.Reason,
+    dispose: ResidualDisposition,
+
+    pub fn from(command: Command) ResidualCommand {
+        return switch (command) {
+            inline else => |payload, tag| @unionInit(ResidualCommand, @tagName(tag), payload),
+        };
+    }
+};
+
 pub const RunPolicy = contracts.workspace.Policy;
 
 /// Content identity excludes task custody. Interfaces are canonical Horos
@@ -446,7 +466,7 @@ pub const ResidualControlRequest = struct {
     residual: state.Digest,
     execution: u64,
     control: u64,
-    command: Command,
+    command: ResidualCommand,
 };
 pub const ControlRequest = struct {
     method: state.Method = .workspace,
@@ -504,7 +524,7 @@ pub const ControllerRealization = struct {
 pub const PublicationCommand = union(enum) {
     realize_controller: ControllerRealization,
     stop_observing: contracts.workspace.Expected,
-    residual: struct { execution: u64, control: u64, command: Command },
+    residual: struct { execution: u64, control: u64, command: ResidualCommand },
     build,
     specialize: struct { program: state.Digest, hooks: contracts.workspace.RuntimeHooks = .{} },
     semantic: struct {

@@ -635,12 +635,17 @@ fn interpret(
     request: []const u8,
     prepared: []const u8,
     captured: []const u8,
-) !native.registry.Projection {
-    var observation = try contracts.decodeOwned(t.PreparationCapture, ctx.allocator, captured);
+) !native.registry.CaptureVerdict {
+    var observation = contracts.decodeOwned(
+        t.PreparationCapture,
+        ctx.allocator,
+        captured,
+    ) catch |err|
+        return native.registry.CaptureVerdict.decodingFailure(err);
     defer observation.deinit();
     if (!equal(&observation.value.prepared, &digest(prepared)) or
         !equal(try prepare(ctx, request), prepared))
-        return error.InvalidCapture;
+        return .refused;
     var product = try contracts.decodeOwned(Product, ctx.allocator, prepared);
     defer product.deinit();
     const objects = try ctx.allocator.alloc(
@@ -648,12 +653,12 @@ fn interpret(
         @intFromBool(product.value.receipt != null),
     );
     if (product.value.receipt) |receipt| objects[0] = try ctx.allocator.dupe(u8, receipt.bytes);
-    return .{
+    return .{ .accepted = .{
         .reply = try contracts.encodeOwned(
             t.PreparationResult,
             ctx.allocator,
             product.value.result,
         ),
         .objects = objects,
-    };
+    } };
 }

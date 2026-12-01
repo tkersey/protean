@@ -204,6 +204,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const question_id: ?state.Digest = switch (prior.state.admitted) {
                 .reply => |acquired| if (acquired.answer) |answer| answer.question else null,
                 .cancelled => |waiting| if (waiting) |question| question.question else null,
+                .disposed => null,
             };
             if (question_id) |id| {
                 var saved = try record(self, state.Question, a, "question", id, value.id);
