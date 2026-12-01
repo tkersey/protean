@@ -310,6 +310,34 @@ test "native_certification. publications settle first and certify in the backgro
     try std.testing.expectEqual(@as(u64, 0), (try owner.statistics(parent)).suspects);
 }
 
+test "native_certification. a probation comparison retries with its retained evidence" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    const a = fixture.arena.allocator();
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    _ = try submit(&service, a, "probation-retry", text("probation-retry"));
+    const key = (try onlyJob(owner)).key;
+    const before = (try owner.evidence(a, key)).?;
+    {
+        owner.probe.replay_allocator = std.testing.failing_allocator;
+        defer owner.probe.replay_allocator = null;
+        try std.testing.expectError(error.OutOfMemory, service.certify());
+    }
+    try std.testing.expectEqual(key, (try onlyJob(owner)).key);
+    try std.testing.expectEqualSlices(u8, before, (try owner.evidence(a, key)).?);
+    try std.testing.expect(try service.certify());
+    try std.testing.expect(!try hasEvidence(owner, key));
+    const after = try owner.statistics(a);
+    try std.testing.expectEqual(@as(u64, 1), after.agreements);
+    try std.testing.expectEqual(@as(u64, 0), after.incomplete);
+}
+
 test "native_certification. a background mismatch fences the pair and marks exposed subjects" {
     const parent = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
@@ -1082,6 +1110,39 @@ test "native_certification. a held request is released only after its own compar
     try std.testing.expectEqual(released.pending, try drain(&service));
     const certified = try owner.statistics(parent);
     try std.testing.expectEqual(certified.publications, certified.agreements);
+}
+
+test "native_certification. a root comparison retries after replay allocation failure" {
+    const parent = std.testing.allocator;
+    var fixture: FairFixture = undefined;
+    try fixture.init(parent, &fairDeclarations());
+    defer fixture.deinit();
+    const path = try fixture.path("state");
+    const a = fixture.arena.allocator();
+    const task = task: {
+        var namespace = try native.Namespace.open(parent, std.testing.io, path);
+        defer expectCleanup(namespace.close());
+        var service = try fixture.open(&namespace, true);
+        defer expectCleanup(service.close(a));
+        const task = try submit(&service, parent, "retry-held", @as(u32, 1));
+        service.certifier.?.probe.replay_allocator = std.testing.failing_allocator;
+        try std.testing.expectError(error.OutOfMemory, blockedTask(&service, parent, task));
+        break :task task;
+    };
+    var namespace = try native.Namespace.open(parent, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, true);
+    defer expectCleanup(service.close(a));
+    const before = (try service.task(a, task)).value;
+    try std.testing.expect(before.blocker != .denied);
+    try std.testing.expectEqual(null, before.current_occurrence);
+    _ = try service.resumeTask(a, "retry", task, before.revision);
+    try finish(&service, parent, task);
+    try std.testing.expectEqual(.completed, (try service.task(a, task)).value.outcome_kind);
+    const after = try service.certifier.?.statistics(a);
+    try std.testing.expectEqual(@as(u64, 1), after.holds);
+    try std.testing.expectEqual(@as(u64, 1), after.agreements);
+    try std.testing.expectEqual(@as(u64, 0), after.incomplete);
 }
 
 test "native_certification. a held request with a mismatched comparison is never released" {

@@ -288,6 +288,7 @@ pub const Gate = union(enum) { release: ?Held, suspect, mismatch, incomplete, fe
 pub const Point = enum { start, replay, verdict };
 
 const Probe = struct {
+    replay_allocator: ?std.mem.Allocator = null,
     crash: ?Point = null,
     cost: ?u64 = null,
     staged: ?*const fn () anyerror!void = null,
@@ -442,6 +443,7 @@ pub const Refusals = struct {
     }
 };
 const Compared = struct { verdict: ?Verdict, cost: u64 };
+const ReplayComparison = union(enum) { replayed: Compared, invalid_input: u64 };
 const Floor = struct { at: u64 = 0, owed: u64 = 0, overrun: u64 = 0 };
 
 pub const Owner = struct {
@@ -1067,7 +1069,10 @@ pub const Owner = struct {
         const attempt = certified.attempt orelse return .incomplete;
         if (!try self.register(certified.pair.artifact, source)) return .incomplete;
         const prepared = self.program(certified.pair.artifact, source.image.digest).?;
-        const compared = try self.compare(prepared, attempt.record);
+        const compared = switch (try self.compare(prepared, attempt.record)) {
+            .replayed => |result| result,
+            .invalid_input => return error.InvalidInput,
+        };
         const verdict = compared.verdict orelse return .incomplete;
         if (!std.meta.eql(attempt.pair, certified.pair) or
             !matchesAttempt(verdict, attempt.key, certified.pair)) return .incomplete;
@@ -1121,7 +1126,7 @@ pub const Owner = struct {
         return true;
     }
 
-    fn compare(self: *Owner, prepared: kosmos.Prepared, captured: []const u8) !Compared {
+    fn compare(self: *Owner, prepared: kosmos.Prepared, captured: []const u8) !ReplayComparison {
         var bytes = captured;
         var tampered: ?[]u8 = null;
         defer if (tampered) |copy| self.allocator.free(copy);
@@ -1132,20 +1137,23 @@ pub const Owner = struct {
             bytes = copy;
         };
         const started = self.cpu();
+        const allocator = if (builtin.is_test) self.probe.replay_allocator else null;
         const replayed = Certification.replay(
             self.host,
             prepared,
-            self.allocator,
+            allocator orelse self.allocator,
             bytes,
             std.math.maxInt(u64),
-        ) catch |err| {
-            std.log.warn("certification replay incomplete: {s}", .{@errorName(err)});
-            return .{ .verdict = null, .cost = self.measured(started) };
+        ) catch |err| switch (err) {
+            error.InvalidInput => return .{ .invalid_input = self.measured(started) },
+            else => return err,
         };
         const cost = self.measured(started);
-        if (builtin.is_test) if (self.probe.verdict) |change| if (replayed.verdict) |known|
-            return .{ .verdict = change(known), .cost = cost };
-        return .{ .verdict = replayed.verdict, .cost = cost };
+        var verdict = replayed.verdict;
+        if (builtin.is_test) if (self.probe.verdict) |change| {
+            if (verdict) |known| verdict = change(known);
+        };
+        return .{ .replayed = .{ .verdict = verdict, .cost = cost } };
     }
 
     fn measured(self: *Owner, started: u64) u64 {
@@ -1775,7 +1783,13 @@ pub const Owner = struct {
             std.mem.asBytes(&job.key),
         ) orelse return .{ .verdict = null, .cost = 0 };
         defer self.allocator.free(bytes);
-        return try self.compare(prepared, bytes);
+        return switch (try self.compare(prepared, bytes)) {
+            .replayed => |result| result,
+            .invalid_input => |cost| .{
+                .verdict = .{ .incomplete = .{ .key = job.key.toKey(), .reason = .capture } },
+                .cost = cost,
+            },
+        };
     }
 
     fn finish(self: *Owner, job: Job, compared: Compared) !void {
