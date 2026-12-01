@@ -672,23 +672,30 @@ test "native_certification. two local services serialize the outstanding adaptiv
     const pair = try rewrittenPair(a, owners[0]);
     const estimate = (try owners[0].pairState(pair)).estimate;
     try std.testing.expect(estimate < slice_charge);
-    var choices: [2]certification.Key = undefined;
-    for (owners, &choices) |owner, *choice| {
+    for (owners) |owner| {
         owner.frozen = std.time.ns_per_s;
         const initial = try owner.adaptive(adaptive_subject, estimate, owner.now());
         try std.testing.expectEqual(null, initial);
         owner.frozen = owner.now() + 10 * estimate;
-        choice.* = (try owner.adaptive(adaptive_subject, estimate, owner.now())).?;
     }
-    try std.testing.expect(!std.meta.eql(choices[0], choices[1]));
-    const sources = [_]certification.Source{ first.roots.source(), second.roots.source() };
-    for (owners, choices, sources) |owner, choice, source|
-        try settleSelected(&namespace, owner, source, adaptive_subject, choice, pair);
+    const chosen = (try owners[0].adaptive(adaptive_subject, estimate, owners[0].now())).?;
+    owners[1].frozen = owners[1].now() + 10 * estimate;
+    const competing = try owners[1].adaptive(adaptive_subject, estimate, owners[1].now());
+    try std.testing.expect((try owners[1].ledger(adaptive_subject.task)).available() >= estimate);
+    try std.testing.expectEqual(null, competing);
+    for (owners) |owner| {
+        const balance = try owner.ledger(adaptive_subject.task);
+        try std.testing.expectEqual(certification.Id.of(chosen), balance.outstanding);
+        try std.testing.expectEqual(estimate, balance.reserved);
+        try std.testing.expectEqual(1, balance.selections);
+    }
+    const source = first.roots.source();
+    try settleSelected(&namespace, owners[0], source, adaptive_subject, chosen, pair);
     for (owners) |owner| {
         try std.testing.expect(!try owner.work());
         const outstanding = try onlyJob(owner);
         try std.testing.expectEqual(0, outstanding.runs);
-        try std.testing.expectEqual(choices[0], outstanding.key.toKey());
+        try std.testing.expectEqual(chosen, outstanding.key.toKey());
         const balance = try owner.ledger(adaptive_subject.task);
         try std.testing.expectEqual(outstanding.key, balance.outstanding);
         try std.testing.expectEqual(estimate, balance.reserved);
@@ -696,7 +703,7 @@ test "native_certification. two local services serialize the outstanding adaptiv
         try expectBudget(owner, adaptive_subject);
     }
     try checkLegacyCharge(&namespace, owners[0], try onlyJob(owners[0]));
-    try checkSharedWall(&namespace, owners, sources[0], pair, estimate);
+    try checkSharedWall(&namespace, owners, source, pair, estimate);
 }
 
 fn checkLegacyCharge(
@@ -2221,4 +2228,49 @@ test "native_certification. a private staged workspace request parked incomplete
         const pending = try namespace.store.certifications(a, kind);
         try std.testing.expectEqual(@as(usize, 0), pending.len);
     }
+}
+
+test "native_certification. a superseding publication surrenders only its own subject right" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    const path = try fixture.path("lost-settlement");
+    const subject: certification.Subject = .{ .task = @splat(14), .work = @splat(8) };
+    const choice = choice: {
+        var namespace = try native.Namespace.open(a, std.testing.io, path);
+        defer expectCleanup(namespace.close());
+        var service = try fixture.open(&namespace, false);
+        defer expectCleanup(service.close(a));
+        const owner = service.certifier.?;
+        try std.testing.expectEqual(null, try owner.adaptive(subject, 10, 1));
+        break :choice (try owner.adaptive(subject, 10, 101)).?;
+    };
+    var namespace = try native.Namespace.open(a, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const source = service.roots.source();
+    const other: certification.Subject = .{ .task = subject.task };
+    try std.testing.expectEqual(null, try owner.adaptive(other, 1, 200));
+    try namespace.store.begin();
+    defer namespace.store.rollback();
+    try owner.settle(other, 1, null, source, null);
+    try namespace.commit("test.other-subject");
+    const reserved = try owner.ledger(subject.task);
+    try std.testing.expectEqual(certification.Id.of(choice), reserved.outstanding);
+    try std.testing.expectEqual(10, reserved.reserved);
+    try namespace.store.begin();
+    try owner.settle(subject, 1, null, source, null);
+    namespace.store.rollback();
+    try std.testing.expectEqual(reserved.outstanding, (try owner.ledger(subject.task)).outstanding);
+    try namespace.store.begin();
+    try owner.settle(subject, 1, null, source, null);
+    try namespace.commit("test.superseded-selection");
+    const returned = try owner.ledger(subject.task);
+    try std.testing.expect(returned.outstanding.empty());
+    try std.testing.expectEqual(0, returned.reserved);
+    try std.testing.expectEqual(0, returned.spent);
+    try std.testing.expectEqual(reserved.selections, returned.selections);
 }

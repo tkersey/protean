@@ -338,24 +338,32 @@ fn decodeGrant(a: std.mem.Allocator, wire: []const u8) !Frame {
     if (wire.len < 4) return error.InvalidArchive;
     const length = std.mem.readInt(u32, wire[0..4], .little);
     if (length > wire.len - 4) return error.InvalidArchive;
-    const schema = try values.schemaBytes(Grant, a);
-    defer a.free(schema);
-    if (!same(wire[4..][0..length], schema)) return error.NonPortable;
+    const schema = wire[4..][0..length];
+    const legacy = try values.schemaBytes(Grant.Settled, a);
+    defer a.free(legacy);
+    const pending = !same(schema, legacy);
+    if (pending) {
+        const current = try values.schemaBytes(Grant, a);
+        defer a.free(current);
+        if (!same(schema, current)) return error.NonPortable;
+    }
     const payload = wire[4..][length..];
-    var decoded = contracts.decodeOwned(Grant, a, payload) catch |err|
+    const grant = Grant.decode(a, payload) catch |err|
         return if (err == error.OutOfMemory) err else error.InvalidArchive;
-    defer decoded.deinit();
-    try decoded.value.validate();
+    if (pending != (grant.pending != null)) return error.InvalidArchive;
     return .{
-        .grant = decoded.value,
+        .grant = grant,
         .ref = .{ .digest = storage.digest(payload), .bytes = payload.len },
     };
 }
 
 fn encodeGrant(a: std.mem.Allocator, grant: ?Grant) ![]const u8 {
     const value = grant orelse return "";
-    const schema = try values.schemaBytes(Grant, a);
-    const payload = try contracts.encodeOwned(Grant, a, value);
+    const schema = if (value.pending != null)
+        try values.schemaBytes(Grant, a)
+    else
+        try values.schemaBytes(Grant.Settled, a);
+    const payload = try value.encode(a);
     var size: [4]u8 = undefined;
     std.mem.writeInt(u32, &size, @intCast(schema.len), .little);
     return std.mem.concat(a, u8, &.{ &size, schema, payload });

@@ -169,6 +169,7 @@ pub const Certifier = struct {
         Certification.Pair,
         Source,
     ) anyerror!?Certification.Key,
+    surrender: ?*const fn (*anyopaque, Subject, Certification.Key) anyerror!void = null,
     reserve_refusal: *const fn (*anyopaque) anyerror!void,
     refuse: *const fn (*anyopaque, Subject, Attempt, Source) anyerror!void,
 };
@@ -658,7 +659,7 @@ pub const Driver = opaque {
         owner.segment_origin = null;
         try self.arm();
         self.advanceMetered(control, guest_quantum) catch |err| {
-            if (!self.overflowed(err)) {
+            if (!try self.overflowed(err)) {
                 try self.refuse(err);
                 return err;
             }
@@ -813,7 +814,7 @@ pub const Driver = opaque {
         } else null;
         try self.arm();
         const published = self.publishMetered(output, control, quantum) catch |err| retried: {
-            if (!self.overflowed(err)) {
+            if (!try self.overflowed(err)) {
                 try self.refuse(err);
                 return err;
             }
@@ -880,10 +881,13 @@ pub const Driver = opaque {
             owner.meter.remaining,
         ));
     }
-    fn overflowed(self: *Driver, err: anyerror) bool {
+    fn overflowed(self: *Driver, err: anyerror) !bool {
         if (self.storage().armed == null or !physical(err)) return false;
-        const discarded = self.evidence(std.heap.page_allocator) catch return false;
-        if (discarded) |attempt| std.heap.page_allocator.free(attempt.record);
+        const discarded = try self.evidence(std.heap.page_allocator);
+        if (discarded) |attempt| {
+            defer std.heap.page_allocator.free(attempt.record);
+            try self.surrender(attempt.key);
+        }
         return true;
     }
     pub fn rewritten(self: *Driver) !bool {
@@ -928,8 +932,16 @@ pub const Driver = opaque {
             pair,
             self.source(),
         )) orelse return;
-        try Certification.arm(host, owner.resident, key);
+        Certification.arm(host, owner.resident, key) catch |err| {
+            try self.surrender(key);
+            return err;
+        };
         owner.armed = .{ .key = key, .pair = pair };
+    }
+    fn surrender(self: *Driver, key: Certification.Key) !void {
+        const owned = self.storage().owned orelse return;
+        if (owned.certifier.surrender) |give_back|
+            try give_back(owned.certifier.context, owned.subject, key);
     }
     fn evidence(self: *Driver, output: std.mem.Allocator) !?Attempt {
         const owner = self.storage();
@@ -937,7 +949,10 @@ pub const Driver = opaque {
         const host = owner.host();
         const evidence_bytes = try Certification.evidence(host, owner.resident, output, armed.key);
         owner.armed = null;
-        const record = evidence_bytes orelse return null;
+        const record = evidence_bytes orelse {
+            try self.surrender(armed.key);
+            return null;
+        };
         return .{ .key = armed.key, .pair = armed.pair, .record = record };
     }
     fn certified(self: *Driver) !?Certified {
@@ -956,7 +971,10 @@ pub const Driver = opaque {
         const owned = owner.owned orelse return;
         if (owner.armed == null) return;
         const attempt = (try self.evidence(owner.parent)) orelse return;
-        if (physical(err)) return owner.parent.free(attempt.record);
+        if (physical(err)) {
+            defer owner.parent.free(attempt.record);
+            return self.surrender(attempt.key);
+        }
         try owned.certifier.refuse(owned.certifier.context, owned.subject, attempt, self.source());
     }
     pub fn openAttempt(self: *Driver, output: std.mem.Allocator) !?Attempt {

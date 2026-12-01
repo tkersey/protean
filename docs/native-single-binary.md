@@ -322,9 +322,10 @@ overflow counter reports evidence omitted from coverage. These entries earn
 no agreement. Rewritten execution can continue publishing.
 
 Adaptive certification earns 100 ms of replay CPU per second of eligible task
-wall time. A selected task holds one right until the job finishes or closes
-with an unfunded residual. Before running one recorded step, the owner seals
-the worker epoch, slice number, fuel, and full nanosecond charge. The worker
+wall time. Selection seals the attempt key and reserves its estimate in the
+same writer transaction. The task holds that right until surrender, completion,
+or close with an unfunded residual. Before running one recorded step, the owner
+seals the worker epoch, slice number, fuel, and full nanosecond charge. The worker
 executes in a fresh instance of the native executable with equal soft and hard
 process CPU limits. The first grant reserves two seconds, one for execution and
 one for kernel accounting granularity. Exhaustion retains the preceding cursor

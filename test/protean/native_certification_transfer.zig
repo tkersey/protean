@@ -573,3 +573,55 @@ test "native_certification. a transfer grant rejects overdrawn spending with zer
     grant.ledger.spent += 1;
     try std.testing.expectError(error.InvalidTransfer, grant.validate());
 }
+
+test "native_certification. placement carries a selection made before settlement" {
+    const a = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    const target = try identity(&fixture, "pending-destination");
+    var placed: Placed = undefined;
+    var task: [16]u8 = undefined;
+    var choice: certification.Key = undefined;
+    const offered = offered: {
+        var source: Site = undefined;
+        try source.open(&fixture, "pending-source", false);
+        defer source.close(&fixture);
+        task = try base.submit(&source.service, a, "pending", base.text("move"));
+        const owner = source.owner();
+        const subject: certification.Subject = .{ .task = task };
+        owner.frozen = std.time.ns_per_s;
+        try std.testing.expectEqual(null, try owner.adaptive(subject, 10, owner.now()));
+        owner.frozen = owner.now() + std.time.ns_per_s;
+        choice = (try owner.adaptive(subject, 10, owner.now())).?;
+        try placed.configure(&source, target, task);
+        const offered = try offer(&fixture, &source, task, "pending.bundle");
+        try cannotSelect(&source, task);
+        break :offered offered;
+    };
+    var destination: Site = undefined;
+    try destination.open(&fixture, "pending-destination", false);
+    defer destination.close(&fixture);
+    try accept(&fixture, &placed, &destination, offered);
+    const owner = destination.owner();
+    const selected = (try owner.selection(task)).?;
+    try std.testing.expectEqual(certification.Id.of(choice), selected.key);
+    try std.testing.expectEqual(10, (try owner.ledger(task)).reserved);
+    try cannotSelect(&destination, task);
+    const certifier = owner.certifier();
+    try destination.namespace.store.begin();
+    defer destination.namespace.store.rollback();
+    try certifier.surrender.?(certifier.context, .{ .task = task }, choice);
+    try destination.namespace.refusals.flush(&destination.namespace);
+    try std.testing.expect((try owner.ledger(task)).outstanding.empty());
+    destination.namespace.store.rollback();
+    try std.testing.expectEqual(selected.key, (try owner.ledger(task)).outstanding);
+    try destination.namespace.barrier();
+    try std.testing.expect((try owner.ledger(task)).outstanding.empty());
+    try certifier.surrender.?(certifier.context, .{ .task = task }, choice);
+    const returned = try owner.ledger(task);
+    try std.testing.expect(returned.outstanding.empty());
+    try std.testing.expectEqual(0, returned.reserved);
+    try std.testing.expectEqual(0, returned.spent);
+    try std.testing.expectEqual(null, try owner.selection(task));
+}

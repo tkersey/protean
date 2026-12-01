@@ -8,13 +8,48 @@ const placement = @import("placement.zig");
 pub const Grant = struct {
     transfer: state.Digest,
     ledger: cert.Ledger,
-    selected: ?struct {
+    selected: ?Replay = null,
+    pending: ?cert.Selection = null,
+
+    const Replay = struct {
         job: cert.Job,
         slice: cert.Slice,
         evidence: ?state.Reference,
         cursor: ?state.Reference,
         origin: ?cert.Origin,
-    } = null,
+    };
+    pub const Settled = struct {
+        transfer: state.Digest,
+        ledger: cert.Ledger,
+        selected: ?Replay,
+    };
+
+    pub fn encode(self: Grant, a: std.mem.Allocator) ![]u8 {
+        if (self.pending != null) return contracts.encodeOwned(Grant, a, self);
+        return contracts.encodeOwned(Settled, a, .{
+            .transfer = self.transfer,
+            .ledger = self.ledger,
+            .selected = self.selected,
+        });
+    }
+
+    pub fn decode(a: std.mem.Allocator, wire: []const u8) !Grant {
+        var consumed: usize = undefined;
+        var base = try contracts.decodePrefixOwned(Settled, a, wire, &consumed);
+        defer base.deinit();
+        var grant: Grant = .{
+            .transfer = base.value.transfer,
+            .ledger = base.value.ledger,
+            .selected = base.value.selected,
+        };
+        if (consumed != wire.len) {
+            var suffix = try contracts.decodeOwned(?cert.Selection, a, wire[consumed..]);
+            defer suffix.deinit();
+            grant.pending = suffix.value orelse return error.InvalidTransfer;
+        }
+        try grant.validate();
+        return grant;
+    }
 
     pub fn references(
         self: Grant,
@@ -52,6 +87,13 @@ pub const Grant = struct {
         if (ledger.spent > ledger.earned or ledger.reserved > ledger.earned - ledger.spent or
             ledger.lost > ledger.spent or
             ledger.eligible > 1 or ledger.closed > 1) return error.InvalidTransfer;
+        if (self.pending) |choice| {
+            if (self.selected != null or choice.key.empty() or choice.key.issuer == 0 or
+                ledger.eligible == 0 or ledger.selections == 0 or choice.has_work > 1 or
+                (choice.has_work == 0 and !std.mem.allEqual(u8, &choice.work, 0)) or
+                !std.meta.eql(choice.key, ledger.outstanding)) return error.InvalidTransfer;
+            return;
+        }
         const selected = self.selected orelse {
             if (!ledger.outstanding.empty() or ledger.reserved != 0) return error.InvalidTransfer;
             return;
@@ -132,7 +174,10 @@ pub fn freeze(owner: *cert.Owner, intent: placement.Intent) !void {
     const a = owner.allocator;
     const store = &owner.namespace.store;
     var grant: Grant = .{ .transfer = intent.transfer, .ledger = try owner.freezeBalance(task) };
-    if (!grant.ledger.outstanding.empty()) {
+    grant.pending = try owner.selection(task);
+    if (grant.pending != null) {
+        try store.deleteCertification(@backingInt(cert.Kind.adaptive_selection), &task);
+    } else if (!grant.ledger.outstanding.empty()) {
         const id = std.mem.asBytes(&grant.ledger.outstanding);
         var job = try fixed(cert.Job, a, store, .job, id) orelse return error.CorruptState;
         if (owner.namespace.replay_active.load(.acquire) == job.key.sequence) return error.Busy;
@@ -150,7 +195,7 @@ pub fn freeze(owner: *cert.Owner, intent: placement.Intent) !void {
             try store.deleteCertification(@backingInt(k), id);
     }
     try grant.validate();
-    const wire = try contracts.encodeOwned(Grant, a, grant);
+    const wire = try grant.encode(a);
     defer a.free(wire);
     _ = try store.putObject(wire);
     try store.putCertification(@backingInt(cert.Kind.adaptive_transfer), &intent.transfer, wire);
@@ -161,16 +206,21 @@ pub fn freeze(owner: *cert.Owner, intent: placement.Intent) !void {
 pub fn read(a: std.mem.Allocator, store: *storage.Store, transfer: state.Digest) !?Grant {
     const data = try bytes(a, store, .adaptive_transfer, &transfer) orelse return null;
     defer a.free(data);
-    var decoded = try contracts.decodeOwned(Grant, a, data);
-    defer decoded.deinit();
-    try decoded.value.validate();
-    return decoded.value;
+    return try Grant.decode(a, data);
 }
 
 fn restore(owner: *cert.Owner, grant: Grant) !void {
     const a = owner.allocator;
     const store = &owner.namespace.store;
     const task = grant.ledger.task;
+    if (!(try owner.ledger(task)).outstanding.empty()) return error.InvalidTransfer;
+    if (grant.pending) |choice| {
+        try store.putCertification(
+            @backingInt(cert.Kind.adaptive_selection),
+            &task,
+            std.mem.asBytes(&choice),
+        );
+    }
     if (grant.selected) |selected| {
         const id = std.mem.asBytes(&selected.job.key);
         if (try bytes(a, store, .job, id)) |already| {

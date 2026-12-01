@@ -49,6 +49,7 @@ pub const Kind = enum(u8) {
     adaptive_cursor = 11,
     adaptive_transfer = 12,
     adaptive_authority = 13,
+    adaptive_selection = 17,
 };
 
 pub const Code = extern struct {
@@ -304,7 +305,16 @@ const Program = struct {
     prepared: kosmos.Prepared,
     owned: bool,
 };
-const Selection = struct { key: Key, subject: Subject, estimate: u64 };
+pub const Selection = extern struct {
+    key: Id,
+    has_work: u64,
+    work: state.Digest,
+
+    fn forSubject(self: Selection, subject: Subject) bool {
+        return self.has_work == @intFromBool(subject.work != null) and
+            std.meta.eql(self.work, subject.work orelse @as(state.Digest, @splat(0)));
+    }
+};
 pub const Authority = extern struct {
     epoch: state.Digest = @splat(0),
     explicit: u64 = 0,
@@ -320,15 +330,12 @@ const Account = struct {
     ledger: Ledger,
     accrued_at: u64 = 0,
     seen_at: u64 = 0,
-    selection: ?Selection = null,
 };
 const Capture = struct {
     key: Key,
     pair: Pair,
     bytes: u64,
     record: ?[]const u8,
-    selected_estimate: ?u64 = null,
-    retrying: bool = false,
 
     fn of(attempt: Attempt) Capture {
         return .{
@@ -354,22 +361,52 @@ pub const Overflow = extern struct {
 
 const Pending = struct {
     owner: *Owner,
-    allocator: std.mem.Allocator,
     subject: Subject,
-    capture: Capture,
-    image: state.Digest,
+    action: union(enum) {
+        surrender: Key,
+        refusal: struct { allocator: std.mem.Allocator, capture: Capture, image: state.Digest },
+    },
     queued: bool = false,
+
+    fn releaseCapture(self: *Pending) bool {
+        if (self.action != .refusal) return false;
+        const refusal = &self.action.refusal;
+        const record = refusal.capture.record orelse return false;
+        refusal.allocator.free(record);
+        refusal.capture.record = null;
+        return true;
+    }
+
+    fn flush(self: *Pending) !void {
+        switch (self.action) {
+            .surrender => |key| {
+                _ = try self.owner.takeSelection(self.subject, key, .attempt, .surrender);
+            },
+            .refusal => |refusal| {
+                self.queued = try self.owner.record(
+                    self.subject,
+                    0,
+                    refusal.capture.pair,
+                    refusal.capture,
+                    refusal.image,
+                    .refusal,
+                    null,
+                );
+            },
+        }
+    }
 };
 
 pub const Refusals = struct {
     entries: std.ArrayList(Pending) = .empty,
+    retained: usize = 0,
     flushed: usize = 0,
     staged: usize = 0,
     epoch: u64 = 0,
 
     pub fn clear(self: *Refusals) void {
-        for (self.entries.items) |entry| if (entry.capture.record) |bytes|
-            entry.allocator.free(bytes);
+        for (self.entries.items) |*entry| _ = entry.releaseCapture();
+        self.retained = 0;
         self.entries.clearRetainingCapacity();
         self.staged = 0;
         self.flushed = 0;
@@ -396,17 +433,7 @@ pub const Refusals = struct {
         }
         errdefer namespace.store.rollback();
         for (self.entries.items[self.flushed..]) |*entry| {
-            const capture = entry.capture;
-            entry.capture.retrying = true;
-            entry.queued = try entry.owner.record(
-                entry.subject,
-                0,
-                capture.pair,
-                capture,
-                entry.image,
-                .refusal,
-                null,
-            );
+            try entry.flush();
             self.flushed += 1;
         }
     }
@@ -492,6 +519,7 @@ pub const Owner = struct {
         return .{
             .context = self,
             .select = selectAttempt,
+            .surrender = surrender,
             .reserve_refusal = reserveRefusal,
             .refuse = refuseAttempt,
         };
@@ -889,16 +917,37 @@ pub const Owner = struct {
         }
         held.seen_at = instant;
         value.opportunities += 1;
-        if (held.selection) |chosen| if (std.meta.eql(chosen.subject, subject)) {
-            held.selection = null;
-        };
-        if (held.selection != null or !value.outstanding.empty()) return null;
-        const available = value.available();
+        if (!value.outstanding.empty()) return null;
         if (value.target == 0) value.target = value.opportunities + offset(value.*, estimate);
-        if (value.opportunities < value.target or available < estimate) return null;
+        if (value.opportunities < value.target or value.available() < estimate) return null;
+        if (self.namespace.store.fenced) return error.StorageUnavailable;
+        if (!self.quiescent()) return null;
         const key = (try self.lease()) orelse return null;
-        value.target = 0;
-        held.selection = .{ .key = key, .subject = subject, .estimate = estimate };
+        return self.acquire(subject, key, estimate, instant);
+    }
+
+    fn acquire(self: *Owner, subject: Subject, key: Key, estimate: u64, instant: u64) !?Key {
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        if (!(try self.budgetAuthority(subject.task)).local()) return null;
+        const account_value = try self.refreshAccount(subject.task, instant);
+        const value = account_value.ledger;
+        if (value.closed != 0 or !value.outstanding.empty() or value.available() < estimate)
+            return null;
+        var next = value;
+        next.target = 0;
+        next.outstanding = .of(key);
+        next.selections += 1;
+        next.reserved += estimate;
+        try self.put(.adaptive_selection, &subject.task, Selection{
+            .key = next.outstanding,
+            .has_work = @intFromBool(subject.work != null),
+            .work = subject.work orelse @splat(0),
+        });
+        try self.putLedger(next);
+        try self.namespace.commit("certification.selection");
+        account_value.ledger.target = 0;
         return key;
     }
 
@@ -913,34 +962,46 @@ pub const Owner = struct {
         return delay + random.next() % span;
     }
 
-    fn claim(self: *Owner, subject: Subject, key: Key) !?u64 {
-        const held = self.accounts.getPtr(subject.task) orelse return null;
-        const chosen = held.selection orelse return null;
-        if (!std.meta.eql(chosen.key, key)) return null;
-        held.selection = null;
-        const value = &held.ledger;
-        if (!value.outstanding.empty() or value.closed != 0 or value.available() < chosen.estimate)
-            return null;
-        value.reserved += chosen.estimate;
-        value.outstanding = .of(key);
-        value.selections += 1;
-        return chosen.estimate;
+    pub fn selection(self: *Owner, task: state.TaskId) !?Selection {
+        const bytes = try self.body(.adaptive_selection, &task, self.allocator) orelse return null;
+        defer self.allocator.free(bytes);
+        return try decode(Selection, bytes);
     }
 
-    fn claimCapture(self: *Owner, subject: Subject, attempt: Capture) !?u64 {
-        if (attempt.retrying) if (attempt.selected_estimate) |estimate| {
-            const held = try self.account(subject.task);
-            if (std.meta.eql(held.ledger.outstanding, Id.of(attempt.key))) return estimate;
-            if (held.selection == null and held.ledger.outstanding.empty())
-                held.selection = .{ .key = attempt.key, .subject = subject, .estimate = estimate };
-        };
-        return self.claim(subject, attempt.key);
+    fn takeSelection(
+        self: *Owner,
+        subject: Subject,
+        key: ?Key,
+        boundary: enum { attempt, publication },
+        disposition: enum { queue, surrender },
+    ) !?u64 {
+        const chosen = (try self.selection(subject.task)) orelse return null;
+        if (!chosen.forSubject(subject)) return null;
+        const matches = if (key) |k| std.meta.eql(chosen.key, Id.of(k)) else false;
+        if (!matches and boundary == .attempt) return null;
+        var value = try self.loadLedger(subject.task);
+        if (!std.meta.eql(value.outstanding, chosen.key)) return error.CorruptState;
+        const store = &self.namespace.store;
+        try store.deleteCertification(@backingInt(Kind.adaptive_selection), &subject.task);
+        const estimate = value.reserved;
+        if (!matches or disposition == .surrender) {
+            value.reserved = 0;
+            value.outstanding = .{};
+            try self.putLedger(value);
+        }
+        return if (matches) estimate else null;
     }
 
-    fn release(self: *Owner, task: state.TaskId, key: Key) void {
-        const held = self.accounts.getPtr(task) orelse return;
-        const chosen = held.selection orelse return;
-        if (std.meta.eql(chosen.key, key)) held.selection = null;
+    fn surrender(context: *anyopaque, subject: Subject, key: Key) !void {
+        const self: *Owner = @ptrCast(@alignCast(context));
+        const chosen = (try self.selection(subject.task)) orelse return;
+        if (!chosen.forSubject(subject) or !std.meta.eql(chosen.key, Id.of(key))) return;
+        try self.namespace.refusals.entries.append(self.namespace.allocator, .{
+            .owner = self,
+            .subject = subject,
+            .action = .{ .surrender = key },
+        });
+        if (self.quiescent()) try self.namespace.barrier();
     }
 
     pub fn close(self: *Owner, task: state.TaskId) !void {
@@ -957,6 +1018,10 @@ pub const Owner = struct {
         if (value.outstanding.empty()) return;
         if (self.namespace.replay_active.load(.acquire) == value.outstanding.sequence) return;
         const id = std.mem.asBytes(&value.outstanding);
+        if (try self.selection(value.task)) |chosen| {
+            if (!std.meta.eql(chosen.key, value.outstanding)) return error.CorruptState;
+            return;
+        }
         const bytes = try self.body(.job, id, self.allocator) orelse return error.CorruptState;
         defer self.allocator.free(bytes);
         var job = try decode(Job, bytes);
@@ -1106,7 +1171,10 @@ pub const Owner = struct {
         held: ?Held,
     ) !void {
         try self.namespace.refusals.flush(self.namespace);
-        const certified = used orelse return;
+        const certified = used orelse {
+            _ = try self.takeSelection(subject, null, .publication, .surrender);
+            return;
+        };
         if (certified.attempt != null) _ = try self.register(certified.pair.artifact, source);
         if (try self.record(
             subject,
@@ -1129,11 +1197,23 @@ pub const Owner = struct {
         outcome: Outcome,
         held: ?Held,
     ) !bool {
-        if (self.accounts.contains(subject.task))
-            _ = try self.refreshAccount(subject.task, self.now());
+        if (self.accounts.contains(subject.task)) {
+            const account_value = try self.refreshAccount(subject.task, self.now());
+            if (account_value.ledger.eligible != 0) try self.putLedger(account_value.ledger);
+        }
         var value = try self.pairState(pair);
         var queued = false;
         const probationary = value.publications < probation;
+        const adaptive_capture = if (capture) |attempt|
+            !probationary and held == null and attempt.record != null
+        else
+            false;
+        const selected = try self.takeSelection(
+            subject,
+            if (capture) |attempt| attempt.key else null,
+            if (outcome == .publication) .publication else .attempt,
+            if (adaptive_capture) .queue else .surrender,
+        );
         value.ordinal += 1;
         switch (outcome) {
             .publication => value.publications += 1,
@@ -1143,7 +1223,6 @@ pub const Owner = struct {
             value.holds += 1;
             value.hold_nanoseconds +|= compared.cost;
             value.agreements += 1;
-            if (capture) |attempt| self.release(subject.task, attempt.key);
         } else if (capture) |attempt| {
             queued = try self.oblige(
                 &value,
@@ -1153,13 +1232,12 @@ pub const Owner = struct {
                 image,
                 outcome,
                 probationary,
+                if (adaptive_capture) selected else null,
             );
         } else if (probationary) {
             value.overflow += 1;
         } else value.unchecked += 1;
         try self.put(.pair, std.mem.asBytes(&value.pair), value);
-        if (self.accounts.getPtr(subject.task)) |account_value|
-            if (account_value.ledger.eligible != 0) try self.putLedger(account_value.ledger);
         if (outcome == .publication)
             try self.expose(subject, revision, pair, held != null, value.fenced != 0);
         return queued;
@@ -1174,6 +1252,7 @@ pub const Owner = struct {
         image: state.Digest,
         outcome: Outcome,
         probationary: bool,
+        selected: ?u64,
     ) !bool {
         const job: Job = .{
             .key = .of(attempt.key),
@@ -1186,7 +1265,7 @@ pub const Owner = struct {
             .revision = revision,
             .obligation = if (probationary) .probation else .adaptive,
             .outcome = outcome,
-            .estimate = value.estimate,
+            .estimate = selected orelse value.estimate,
             .bytes = attempt.bytes,
         };
         if (attempt.record == null or (probationary and outcome == .refusal and
@@ -1205,22 +1284,18 @@ pub const Owner = struct {
             };
             try self.put(.refusal_overflow, std.mem.asBytes(&job.key), overflow);
             value.overflow += 1;
-            self.release(subject.task, attempt.key);
             return false;
         }
         if (probationary) {
             if (outcome == .refusal) value.probation_refusals += 1;
             value.mandatory += 1;
-            try self.queue(job, attempt.record.?);
-            return true;
-        }
-        var selected = job;
-        selected.estimate = (try self.claimCapture(subject, attempt)) orelse {
+        } else if (selected != null) {
+            value.selected += 1;
+        } else {
             value.unchecked += 1;
             return false;
-        };
-        value.selected += 1;
-        try self.queue(selected, attempt.record.?);
+        }
+        try self.queue(job, attempt.record.?);
         return true;
     }
 
@@ -1359,23 +1434,20 @@ pub const Owner = struct {
         source: Source,
     ) !void {
         const self: *Owner = @ptrCast(@alignCast(context));
-        const arrivals = &self.namespace.refusals.entries;
+        const arrivals = &self.namespace.refusals;
         var capture = Capture.of(attempt);
-        if (self.accounts.get(subject.task)) |held| {
-            if (held.selection) |chosen| if (std.meta.eql(chosen.key, attempt.key)) {
-                capture.selected_estimate = chosen.estimate;
-            };
-        }
-        if (arrivals.items.len >= pending_capacity) {
+        if (arrivals.retained >= pending_capacity) {
             self.allocator.free(attempt.record);
             capture.record = null;
-        }
-        arrivals.appendAssumeCapacity(.{
+        } else arrivals.retained += 1;
+        arrivals.entries.appendAssumeCapacity(.{
             .owner = self,
-            .allocator = self.allocator,
             .subject = subject,
-            .capture = capture,
-            .image = source.image.digest,
+            .action = .{ .refusal = .{
+                .allocator = self.allocator,
+                .capture = capture,
+                .image = source.image.digest,
+            } },
         });
         if (capture.record != null) _ = try self.register(attempt.pair.artifact, source);
         if (self.quiescent()) try self.namespace.barrier();
