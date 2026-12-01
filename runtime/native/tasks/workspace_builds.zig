@@ -1159,15 +1159,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
             attempt: state.Attempt,
             raw: state.Capture,
+            response: []const u8,
+            output: build_job.DecodedOutput,
         ) !Step {
             const rendered = try store(self).object(a, raw.request, null);
             defer a.free(rendered);
             var input = try contracts.decodeOwned(build_job.Input, a, rendered);
             defer input.deinit();
-            const response = try store(self).object(a, raw.response.?, null);
-            defer a.free(response);
-            var output = try build_job.decodeOutput(a, response);
-            defer output.deinit();
             if (input.value != .program) return interpretWorkspaceSemantic(
                 self,
                 a,

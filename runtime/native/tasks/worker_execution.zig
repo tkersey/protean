@@ -1156,7 +1156,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try persistOccurrence(self, a, value, previous, .capture, saved.value, true);
         }
         const Interpretation = union(enum) {
-            workspace_build: struct { attempt: state.Attempt, raw: state.Capture },
+            workspace_build: struct {
+                attempt: state.Attempt,
+                raw: state.Capture,
+                response: []const u8,
+                output: build_job.DecodedOutput,
+            },
             accepted: struct {
                 raw: state.Capture,
                 entry: registry.Entry,
@@ -1188,6 +1193,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     pending,
                     build.attempt,
                     build.raw,
+                    build.response,
+                    build.output,
                 ),
                 .accepted => |accepted| publishInterpretedCapture(
                     self,
@@ -1234,8 +1241,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!same(&request.request_identity, &pending.request)) return error.CorruptState;
             const subject = try occurrenceSubject(self, arena, initial, pending);
             const entry = try self.handlers.resolve(request, subject.image);
-            if (attempt.operation == .workspace_build)
-                return .{ .workspace_build = .{ .attempt = attempt, .raw = raw } };
+            if (attempt.operation == .workspace_build) {
+                const response = try store(self).object(arena, raw.response.?, null);
+                const output = build_job.decodeOutput(arena, response) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    return .{ .refused = subject };
+                };
+                return .{ .workspace_build = .{
+                    .attempt = attempt,
+                    .raw = raw,
+                    .response = response,
+                    .output = output,
+                } };
+            }
             const adapter = entry.declaration.capture orelse return error.IncompatibleProfile;
             const verdict = try interpretProjection(
                 self,

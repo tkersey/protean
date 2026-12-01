@@ -712,8 +712,13 @@ test "adaptive workspace reconstructed controller cannot publish invalid output"
     }) |check| try workspaceRecovery(false, false, check);
 }
 
+test "adaptive workspace build output that fails to decode is refused" {
+    try workspaceRecovery(false, false, .truncated_build);
+}
+
 const OutputCheck = enum {
     none,
+    truncated_build,
     origin,
     citation,
     foreign_value,
@@ -929,7 +934,7 @@ fn workspaceRecovery(
         assets,
         temporary.dir,
         directory,
-        output_check != .none,
+        output_check != .none and output_check != .truncated_build,
     );
     var grants: [environment.handlers.len]native.registry.Grant = undefined;
     const profile = try recoveryProfile(a, configured, handlers, &application, &grants);
@@ -1010,13 +1015,15 @@ fn workspaceRecoveryLoop(
         if (step != .work) continue;
         const work = step.work;
         if (work.operation == .workspace_build) {
+            if (output_check == .truncated_build)
+                return refuseTruncatedBuild(fixture, frame, task, work);
             try workspaceBuild(interrupted, reframing, fixture, state, frame, task, work);
             continue;
         }
         if (work.entry.declaration.inference) {
             var prepared = try c.decodeOwned(t.P.AdaptivePrepared, frame, work.prepared.?);
             defer prepared.deinit();
-            if (output_check != .none) {
+            if (output_check != .none and output_check != .truncated_build) {
                 try invalidWorkspaceOutput(
                     fixture,
                     frame,
@@ -3073,6 +3080,30 @@ fn acquireWorkspaceEffect(
         break :blk acquired.captured;
     } else try work.entry.declaration.invoke.?(ctx, request.value.binding.payload);
     try fixture.service.acquire(frame, work, reply);
+}
+
+fn refuseTruncatedBuild(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    task: [16]u8,
+    work: anytype,
+) !void {
+    const worker = try native.testing.Worker.init(fixture.a, fixture.io);
+    defer expectCleanup("worker.deinit", worker.deinit(fixture.a));
+    try worker.start(work, fixture.profile.authority, null);
+    while (!worker.finished()) try fixture.io.sleep(.fromMilliseconds(1), .awake);
+    try worker.join();
+    defer expectCleanup("worker.release", worker.release());
+    const complete = worker.result.?.acquired;
+    try std.testing.expect(complete.len > 1);
+    try fixture.service.completeWork(frame, work, .{ .acquired = complete[0 .. complete.len / 2] });
+    for (0..8) |_| _ = try fixture.service.pump(frame);
+    const store = &fixture.namespace.store;
+    const bytes = (try store.recordBytes(frame, "occurrence", work.occurrence, task)).?;
+    const Occurrence = native.testing.occurrence.Occurrence;
+    var settled = try protean.contracts.decodeOwned(Occurrence, frame, bytes);
+    defer settled.deinit();
+    try std.testing.expect(settled.value.state == .refused);
 }
 
 fn captureWorkspaceBuild(

@@ -90,7 +90,7 @@ pub const Output = union(enum) {
     }
 };
 
-const DecodedOutput = struct {
+pub const DecodedOutput = struct {
     arena: std.heap.ArenaAllocator,
     value: Output,
     reason: ?c.Utf8,
