@@ -42,11 +42,19 @@ try {
       const beforeInvocation = phase === 'control-submitted' || /-(ready|admitted|dispatched)$/.test(phase);
       assert.deepEqual(invocations, beforeInvocation || phase === 'lease-issued' || phase.startsWith('controller-') ? [] : [phase.split('-')[0]]);
       // Reopening twice also detects duplicate charges or recovery execution.
+      let previousSequence;
       for (let reopen = 0; reopen < 2; reopen++) {
         const expected = reopen === 1 && phase.startsWith('controller-') ? 'controller-activated' : reopen === 1 && /-(captured|interpreted|settled|driven)$/.test(phase) ? `${phase.split('-')[0]}-completed` : phase;
         const result = spawnSync(executable, [], {env: {...env, PROTEAN_CRASH_MODE: 'verify', PROTEAN_CRASH_PHASE: expected, PROTEAN_CRASH_WITNESS: JSON.stringify(witness)}, encoding: 'utf8', timeout: 20_000});
         assert.equal(result.status, 0, `${phase} reopen ${reopen}: ${result.error ?? result.stderr}`);
-        assert.deepEqual(JSON.parse(result.stdout), {verified: expected});
+        const {sequence, ...report} = JSON.parse(result.stdout);
+        assert.deepEqual(report, {verified: expected});
+        if (phase === 'lease-issued') {
+          const issued = BigInt(sequence);
+          const lowerBound = previousSequence ?? BigInt(witness.lease_end);
+          assert(issued > lowerBound, `reopen ${reopen + 1} issued ${issued} after ${lowerBound}`);
+          previousSequence = issued;
+        } else assert.equal(sequence, undefined);
       }
     } finally {
       clearTimeout(deadline);
