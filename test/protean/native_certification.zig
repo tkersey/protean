@@ -1173,6 +1173,29 @@ test "native_certification. a held request with a mismatched comparison is never
     try std.testing.expectEqual(.completed, successor.value.outcome_kind);
 }
 
+fn breakEncoding(record: []u8) void {
+    record[0] ^= 0xff;
+}
+
+test "native_certification. a held request with undecodable evidence stays held without a fence" {
+    const parent = std.testing.allocator;
+    var fixture: FairFixture = undefined;
+    try fixture.init(parent, &fairDeclarations());
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, true);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    const task = try submit(&service, parent, "undecodable", @as(u32, 1));
+    owner.probe.tamper = breakEncoding;
+    defer owner.probe.tamper = null;
+    try blockedTask(&service, parent, task);
+    const pair = try rewrittenPair(parent, owner);
+    try std.testing.expect(!try Certification.fenced(owner.host, pair));
+    try std.testing.expect(!namespace.store.fenced);
+}
+
 test "native_certification. a suspect start holds its request without replay and base releases" {
     const parent = std.testing.allocator;
     var fixture: FairFixture = undefined;

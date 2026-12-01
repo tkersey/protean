@@ -1071,7 +1071,7 @@ pub const Owner = struct {
         const prepared = self.program(certified.pair.artifact, source.image.digest).?;
         const compared = switch (try self.compare(prepared, attempt.record)) {
             .replayed => |result| result,
-            .invalid_input => return error.InvalidInput,
+            .invalid_input => return .incomplete,
         };
         const verdict = compared.verdict orelse return .incomplete;
         if (!std.meta.eql(attempt.pair, certified.pair) or
