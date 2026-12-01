@@ -1570,11 +1570,12 @@ pub const Owner = struct {
             .issued => {},
         }
         if (builtin.is_test and self.probe.crash == .replay) return error.Crash;
+        const started = self.cpu();
         const receiver = if (builtin.is_test)
             self.probe.response_allocator orelse self.allocator
         else
             self.allocator;
-        const result = self.runSlice(receiver, job, right) catch |err| switch (err) {
+        const result = self.runSlice(receiver, job, right, started) catch |err| switch (err) {
             error.OutOfMemory, error.WorkerUnavailable => runner.Finished{
                 .output = .{ .retry = .operational },
                 .child_cpu = 0,
@@ -1584,10 +1585,10 @@ pub const Owner = struct {
         defer if (result.output == .cursor) receiver.free(result.output.cursor.bytes);
         if (builtin.is_test) {
             self.probe.completed_cursor = result.output == .cursor;
-            self.probe.slice_cost = result.child_cpu;
+            self.probe.slice_cost = result.child_cpu +| (self.cpu() -| started);
             if (self.probe.crash == .verdict) return error.Crash;
         }
-        self.serve(try self.reconcile(&job, &right, result));
+        self.serve(try self.reconcile(&job, &right, result, started));
         return true;
     }
 
@@ -1596,6 +1597,7 @@ pub const Owner = struct {
         receiver: std.mem.Allocator,
         job: Job,
         right: Slice,
+        started: u64,
     ) !runner.Finished {
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
@@ -1625,6 +1627,10 @@ pub const Owner = struct {
             } } }, .child_cpu = 0 };
         const cursor = try self.body(.adaptive_cursor, id, a) orelse "";
         if (cursor.len != right.cursor_bytes) return error.CorruptState;
+        const setup = self.cpu() -| started;
+        const remaining = right.nanoseconds -| setup / std.time.ns_per_s * std.time.ns_per_s;
+        if (remaining < runner.minimum_charge)
+            return .{ .output = .{ .retry = .exhausted }, .child_cpu = 0 };
         return runner.run(receiver, .{
             .key = job.key.toKey(),
             .artifact = origin.runtime,
@@ -1635,7 +1641,7 @@ pub const Owner = struct {
             .cursor = cursor,
             .fuel = right.fuel,
             .burn = builtin.is_test and self.probe.burn and cursor.len == 0,
-        }, right.nanoseconds);
+        }, remaining);
     }
 
     fn reconcile(
@@ -1643,6 +1649,7 @@ pub const Owner = struct {
         job: *Job,
         right: *Slice,
         result: runner.Finished,
+        started: u64,
     ) !u64 {
         const store = &self.namespace.store;
         try store.begin();
@@ -1669,7 +1676,7 @@ pub const Owner = struct {
             else => result.output,
         };
         try self.storeOutput(id, right, output);
-        const cost = result.child_cpu;
+        const cost = result.child_cpu +| (self.cpu() -| started);
         if (cost > job.charged) return error.ReplayLimitUnavailable;
         value.spent -= job.charged - cost;
         job.spent +|= cost;

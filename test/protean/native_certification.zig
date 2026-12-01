@@ -2230,6 +2230,36 @@ test "native_certification. a private staged workspace request parked incomplete
     }
 }
 
+fn childCpu() u64 {
+    const usage = std.posix.getrusage(std.posix.rusage.CHILDREN);
+    const seconds: u64 = @intCast(usage.utime.sec + usage.stime.sec);
+    const micros: u64 = @intCast(usage.utime.usec + usage.stime.usec);
+    return seconds * std.time.ns_per_s + micros * std.time.ns_per_us;
+}
+
+test "native_certification. a replay slice charges both parent and child CPU" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("meter"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const job = try enqueueSteps(&namespace, &service);
+    const before = childCpu();
+    try std.testing.expect(try service.certify());
+    const child = childCpu() - before;
+    const spent = (try owner.ledger(job.task)).spent;
+    try std.testing.expect(child > 0);
+    if (spent <= child + 2 * std.time.ns_per_us) {
+        std.debug.print("replay ledger {d} ns, reaped child {d} ns\n", .{ spent, child });
+        return error.ParentCpuUncharged;
+    }
+    try std.testing.expectEqual(spent, (try onlyJob(owner)).spent);
+}
+
 test "native_certification. a failed successor allocation retains the settled replay cursor" {
     const a = std.testing.allocator;
     var fixture: IdentityFixture = undefined;

@@ -330,9 +330,10 @@ executes in a fresh instance of the native executable with equal soft and hard
 process CPU limits. The first grant reserves two seconds, one for execution and
 one for kernel accounting granularity. Exhaustion retains the preceding cursor
 and doubles the grant required for the same step. The owner reconciles the
-child's user and system CPU from `wait4` and seals the next cursor or the
-verdict. An operational failure keeps the evidence and last settled cursor for
-another slice. Losing settlement burns the entire grant. Probation and request holds
+child's user and system CPU from `wait4` together with the parent thread CPU
+used to load the replay inputs, exchange the result and store the cursor. An
+operational failure keeps the evidence and last settled cursor for another
+slice. Losing settlement burns the entire grant. Probation and request holds
 draw on separate mandatory allocations.
 
 Freezing controller placement escrows the task ledger and selected replay
