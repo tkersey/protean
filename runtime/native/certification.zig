@@ -519,6 +519,7 @@ pub const Owner = struct {
     floor: Floor = .{},
     accounts: std.AutoHashMapUnmanaged(state.TaskId, Account) = .empty,
     streams: std.AutoHashMapUnmanaged(Stream.Address, Stream) = .empty,
+    closing: std.AutoArrayHashMapUnmanaged(state.TaskId, void) = .empty,
     held: std.AutoHashMapUnmanaged(state.TaskId, void) = .empty,
     programs: [program_capacity]?Program = @splat(null),
     probe: if (builtin.is_test) Probe else void = if (builtin.is_test) .{} else {},
@@ -543,8 +544,10 @@ pub const Owner = struct {
             .hold = hold,
         };
         errdefer self.held.deinit(a);
+        errdefer self.closing.deinit(a);
         try self.importFences();
         try self.importPolicies();
+        try self.importClosing();
         _ = try AttemptKeys.highWater(namespace);
         self.queued = try self.count(.job);
         return self;
@@ -572,6 +575,7 @@ pub const Owner = struct {
     fn releaseResources(self: *Owner) void {
         self.accounts.deinit(self.allocator);
         self.streams.deinit(self.allocator);
+        self.closing.deinit(self.allocator);
         self.held.deinit(self.allocator);
         for (&self.programs) |*slot| if (slot.*) |held| {
             if (held.owned) self.host.releasePrepared(held.prepared) catch |err| {
@@ -602,6 +606,17 @@ pub const Owner = struct {
         for (rows) |row| {
             const value = try decode(PairState, row);
             if (value.fenced != 0) try Certification.importFence(self.host, value.pair.toPair());
+        }
+    }
+
+    fn importClosing(self: *Owner) !void {
+        const store = &self.namespace.store;
+        const rows = try store.certifications(self.allocator, @backingInt(Kind.ledger));
+        defer free(self.allocator, rows);
+        for (rows) |row| {
+            const value = try decode(Ledger, row);
+            if (value.closed != 0 and !value.outstanding.empty())
+                try self.closing.put(self.allocator, value.task, {});
         }
     }
 
@@ -1155,6 +1170,29 @@ pub const Owner = struct {
         return true;
     }
 
+    fn reclaimClosed(self: *Owner) !void {
+        var index: usize = 0;
+        while (index < self.closing.count()) {
+            if (try self.reclaimClosedTask(self.closing.keys()[index])) {
+                self.closing.swapRemoveAt(index);
+            } else index += 1;
+        }
+    }
+
+    fn reclaimClosedTask(self: *Owner, task: state.TaskId) !bool {
+        const chosen = (try self.selection(task)) orelse return true;
+        if (try self.live(task, chosen)) return false;
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        const current = (try self.selection(task)) orelse return true;
+        if (!std.meta.eql(current, chosen)) return false;
+        if ((try self.loadLedger(task)).closed == 0) return true;
+        try self.forfeit(task, chosen);
+        try self.namespace.commit("certification.reclaim");
+        return true;
+    }
+
     fn forfeit(self: *Owner, task: state.TaskId, chosen: Selection) !void {
         var value = try self.loadLedger(task);
         if (!std.meta.eql(value.outstanding, chosen.key)) return error.CorruptState;
@@ -1234,7 +1272,8 @@ pub const Owner = struct {
         const id = std.mem.asBytes(&value.outstanding);
         if (try self.selection(value.task)) |chosen| {
             if (!std.meta.eql(chosen.key, value.outstanding)) return error.CorruptState;
-            if (try self.live(value.task, chosen)) return;
+            if (try self.live(value.task, chosen))
+                return self.closing.put(self.allocator, value.task, {});
             try self.namespace.store.deleteCertification(
                 @backingInt(Kind.adaptive_selection),
                 &value.task,
@@ -1743,6 +1782,7 @@ pub const Owner = struct {
 
     pub fn work(self: *Owner) !bool {
         if (!self.quiescent()) return false;
+        try self.reclaimClosed();
         const queued = try self.jobs(self.allocator);
         defer self.allocator.free(queued);
         self.queued = queued.len;

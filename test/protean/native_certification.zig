@@ -818,6 +818,59 @@ test "native_certification. a selection its driver released returns its right" {
     try std.testing.expectEqual(2, balance.selections);
 }
 
+fn expectReclaimed(owner: *certification.Owner, task: [16]u8) !void {
+    try std.testing.expectEqual(null, try owner.selection(task));
+    const value = try owner.ledger(task);
+    try std.testing.expect(value.outstanding.empty());
+    try std.testing.expectEqual(0, value.reserved);
+    try std.testing.expectEqual(1, value.closed);
+}
+
+test "native_certification. a closed task's selection returns its right once its driver is gone" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    const path = try fixture.path("closed-live");
+    const subjects = [_]certification.Subject{ .{ .task = @splat(41) }, .{ .task = @splat(42) } };
+    {
+        var namespace = try native.Namespace.open(a, std.testing.io, path);
+        defer expectCleanup(namespace.close());
+        var service = try fixture.open(&namespace, false);
+        defer expectCleanup(service.close(fixture.arena.allocator()));
+        const owner = service.certifier.?;
+        try warm(&service, a, certification.probation);
+        _ = try drain(&service);
+        const pair = try rewrittenPair(a, owner);
+        const estimate = (try owner.pairState(pair)).estimate;
+        owner.frozen = std.time.ns_per_s;
+        var keys: [subjects.len]certification.Key = undefined;
+        for (subjects, &keys) |subject, *key| {
+            _ = try owner.adaptive(subject, pair, estimate, owner.now());
+            key.* = (try reselect(owner, subject, pair, estimate)).?;
+            try namespace.store.begin();
+            try owner.close(subject.task);
+            try namespace.commit("certification.test-close-live");
+            try std.testing.expect(try owner.selection(subject.task) != null);
+            try std.testing.expectEqual(1, (try owner.ledger(subject.task)).closed);
+        }
+        _ = try service.certify();
+        try std.testing.expect(try owner.selection(subjects[0].task) != null);
+        const certifier = owner.certifier();
+        certifier.release.?(certifier.context, keys[0]);
+        _ = try service.certify();
+        try expectReclaimed(owner, subjects[0].task);
+        try std.testing.expect(try owner.selection(subjects[1].task) != null);
+    }
+    var namespace = try native.Namespace.open(a, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    _ = try service.certify();
+    for (subjects) |subject| try expectReclaimed(owner, subject.task);
+}
+
 fn surrenderBySettlement(
     namespace: *native.Namespace,
     owner: *certification.Owner,
