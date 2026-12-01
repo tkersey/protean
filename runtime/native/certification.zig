@@ -340,6 +340,10 @@ pub fn retryable(err: anyerror) bool {
     };
 }
 
+pub fn deferrable(err: anyerror) bool {
+    return retryable(err) or kosmos.Scope.code(err) == error.Busy;
+}
+
 pub fn matchesAttempt(verdict: Verdict, key: Key, pair: Pair) bool {
     return switch (verdict) {
         .agreement => |v| std.meta.eql(key, v.key) and std.meta.eql(@as(?Pair, pair), v.pair),
@@ -360,6 +364,8 @@ const Probe = struct {
     setup: u64 = 0,
     completed_cursor: bool = false,
     slice_cost: u64 = 0,
+    child_cpu: ?u64 = null,
+    read_allocator: ?std.mem.Allocator = null,
     response_allocator: ?std.mem.Allocator = null,
     tamper: ?*const fn ([]u8) void = null,
     verdict: ?*const fn (Verdict) Verdict = null,
@@ -1325,23 +1331,17 @@ pub const Owner = struct {
         source: Source,
         requested: bool,
     ) !Gate {
-        const holding = requested and try self.currentHold(subject.task);
-        if (holding and try self.suspected(subject)) return .suspect;
-        const certified = used orelse return .{ .release = null };
-        if (try Certification.fenced(self.host, certified.pair)) return .fenced;
-        if (!holding) return .{ .release = null };
-        const attempt = certified.attempt orelse return .incomplete;
-        const wall_started = self.now();
-        const artifact = certified.pair.artifact;
-        const replayed = self.foreground(artifact, source, attempt.record) catch |err| {
-            if (retryable(err) or kosmos.Scope.code(err) == error.Busy) return .deferred;
+        const outcome = self.foregroundOutcome(subject, used, source, requested) catch |err| {
+            if (deferrable(err)) return .deferred;
             return err;
         };
-        const compared = switch (replayed) {
-            .replayed => |result| result,
-            .unreplayable => return .incomplete,
+        const done = switch (outcome) {
+            .decided => |decided| return decided,
+            .compared => |done| done,
         };
-        const verdict = compared.verdict orelse return .incomplete;
+        const certified = done.certified;
+        const attempt = certified.attempt.?;
+        const verdict = done.compared.verdict orelse return .incomplete;
         if (!std.meta.eql(attempt.pair, certified.pair) or
             !matchesAttempt(verdict, attempt.key, certified.pair)) return .incomplete;
         return switch (verdict) {
@@ -1359,6 +1359,37 @@ pub const Owner = struct {
                 break :mismatch .mismatch;
             },
         };
+    }
+
+    const Foreground = union(enum) {
+        decided: Gate,
+        compared: struct { certified: Certified, compared: Compared, wall: u64 },
+    };
+
+    fn foregroundOutcome(
+        self: *Owner,
+        subject: Subject,
+        used: ?Certified,
+        source: Source,
+        requested: bool,
+    ) !Foreground {
+        const holding = requested and try self.currentHold(subject.task);
+        if (holding and try self.suspected(subject)) return .{ .decided = .suspect };
+        const certified = used orelse return .{ .decided = .{ .release = null } };
+        if (try Certification.fenced(self.host, certified.pair)) return .{ .decided = .fenced };
+        if (!holding) return .{ .decided = .{ .release = null } };
+        const attempt = certified.attempt orelse return .{ .decided = .incomplete };
+        const wall_started = self.now();
+        const replayed = try self.foreground(certified.pair.artifact, source, attempt.record);
+        const compared = switch (replayed) {
+            .replayed => |result| result,
+            .unreplayable => return .{ .decided = .incomplete },
+        };
+        return .{ .compared = .{
+            .certified = certified,
+            .compared = compared,
+            .wall = self.now() -| wall_started,
+        } };
     }
 
     fn foreground(
@@ -1429,7 +1460,7 @@ pub const Owner = struct {
             bytes,
             std.math.maxInt(u64),
         ) catch |err| {
-            if (retryable(err) or kosmos.Scope.code(err) == error.Busy) return err;
+            if (deferrable(err)) return err;
             return .{ .unreplayable = self.measured(started) };
         };
         const cost = self.measured(started);
@@ -2212,8 +2243,10 @@ pub const Owner = struct {
     }
 
     pub fn suspected(self: *Owner, subject: Subject) !bool {
-        const exposed = try self.suspects(self.allocator);
-        defer self.allocator.free(exposed);
+        const injected = if (builtin.is_test) self.probe.read_allocator else null;
+        const a = injected orelse self.allocator;
+        const exposed = try self.suspects(a);
+        defer a.free(exposed);
         for (exposed) |value| {
             if (!std.meta.eql(value.task, subject.task)) continue;
             const work_id = if (value.has_work != 0) @as(?state.Digest, value.work) else null;

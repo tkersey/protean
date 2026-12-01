@@ -1514,7 +1514,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 parent,
                 initial,
-                if (decision == .hold) decision.hold else .capacity,
+                if (decision == .hold) decision.hold else .certification_deferred,
                 operation_id,
                 request,
                 command,

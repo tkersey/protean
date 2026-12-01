@@ -171,9 +171,18 @@ fn worker() !void {
     try send(0, cursor);
 }
 
+fn spinCpu(milliseconds: u64) void {
+    var now: std.c.timespec = undefined;
+    const limit = milliseconds * std.time.ns_per_ms;
+    while (std.c.clock_gettime(.PROCESS_CPUTIME_ID, &now) == 0) {
+        const seconds: u64 = @intCast(now.sec);
+        const spent = seconds * std.time.ns_per_s + @as(u64, @intCast(now.nsec));
+        if (spent >= limit) break;
+    }
+}
+
 fn settle(a: std.mem.Allocator, key: C.Key, err: anyerror, reason: Reason) !void {
-    if (@import("certification.zig").retryable(err) or kosmos.Scope.code(err) == error.Busy)
-        return err;
+    if (@import("certification.zig").deferrable(err)) return err;
     return sendVerdict(a, .{ .incomplete = .{ .key = key, .reason = reason } });
 }
 

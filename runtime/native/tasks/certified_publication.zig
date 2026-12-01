@@ -137,7 +137,12 @@ pub fn beginGate(
             const Lifecycle = @import("lifecycle.zig").Operations(Types, @TypeOf(service.*));
             try Lifecycle.requireCustody(service, a, subject.task, custody);
             if (owner) |o| {
-                const fresh = try o.checkRelease(subject, certified, requested, comparison);
+                const rechecked = o.checkRelease(subject, certified, requested, comparison);
+                const fresh = rechecked catch |err| {
+                    if (!certification.deferrable(err)) return err;
+                    store.rollback();
+                    return .deferred;
+                };
                 if (fresh != .release and !(guarded and !requested and fresh == .fenced)) {
                     store.rollback();
                     return fresh;

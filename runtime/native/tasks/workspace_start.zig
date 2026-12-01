@@ -554,6 +554,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             return predecessor;
         }
+        fn initialBlocker(decision: cuts.Decision) ?state.Blocker {
+            return switch (decision) {
+                .hold => |reason| reason,
+                .retry => .certification_deferred,
+                else => null,
+            };
+        }
         fn restartForInitialCut(
             self: *Self,
             a: std.mem.Allocator,
@@ -595,7 +602,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer store(self).rollback();
             var blocker: ?state.Blocker = null;
             if (decision != .release) {
-                blocker = if (decision == .hold) decision.hold else null;
+                blocker = initialBlocker(decision);
                 const restored = try restartForInitialCut(self, a, start, id, image, blocker);
                 a.free(publication.outcome);
                 publication = restored;

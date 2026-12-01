@@ -1521,6 +1521,36 @@ test "native_certification. a root comparison retries after replay allocation fa
     try std.testing.expectEqual(@as(u64, 0), after.incomplete);
 }
 
+test "native_certification. a root defers when reading its suspects runs out of memory" {
+    const parent = std.testing.allocator;
+    var fixture: FairFixture = undefined;
+    try fixture.init(parent, &fairDeclarations());
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, true);
+    defer expectCleanup(service.close(a));
+    const task = try submit(&service, parent, "suspect-read", @as(u32, 1));
+    const other: certification.Subject = .{ .task = @splat(61) };
+    try namespace.store.begin();
+    try service.certifier.?.putExposure(other, any_pair, .{
+        .task = other.task,
+        .pair = .of(any_pair),
+        .suspect = 1,
+    });
+    try namespace.commit("certification.test-other-suspect");
+    service.certifier.?.probe.read_allocator = std.testing.failing_allocator;
+    try pendingHold(&service, parent, task);
+    try std.testing.expect(!namespace.store.fenced);
+    service.certifier.?.probe.read_allocator = null;
+    try finish(&service, parent, task);
+    try std.testing.expectEqual(.completed, (try service.task(a, task)).value.outcome_kind);
+    const after = try service.certifier.?.statistics(a);
+    try std.testing.expectEqual(@as(u64, 1), after.holds);
+    try std.testing.expectEqual(@as(u64, 1), after.agreements);
+}
+
 fn pendingHold(service: anytype, parent: std.mem.Allocator, task: [16]u8) !void {
     for (0..16) |_| {
         var frame = std.heap.ArenaAllocator.init(parent);
@@ -2443,7 +2473,7 @@ fn workspaceQuestion(
     return workspace_support.nativeIdentity(result.program orelse return error.NoQuestionProgram);
 }
 
-const HoldCase = enum { agreement, mismatch, suspect, base, incomplete, foreign };
+const HoldCase = enum { agreement, mismatch, suspect, base, incomplete, foreign, deferred };
 
 var hold_comparisons: u64 = 0;
 
@@ -2496,6 +2526,7 @@ fn exportHeldArchive(owned: *Owned, a: std.mem.Allocator, comptime check: HoldCa
     if (check == .mismatch) owner.probe.verdict = mismatched;
     if (check == .incomplete) owner.probe.verdict = incompleteComparison;
     if (check == .foreign) owner.probe.verdict = foreignComparison;
+    if (check == .deferred) owner.probe.replay_allocator = std.testing.failing_allocator;
     hold_comparisons = 0;
     if (check == .base or check == .suspect) owner.probe.verdict = countComparison;
     if (check == .base) {
@@ -2510,6 +2541,8 @@ fn exportHeldArchive(owned: *Owned, a: std.mem.Allocator, comptime check: HoldCa
         .continuation = .owner_scheduled,
     };
     const started = try service.workspaceStart(a, "start", task, program, &.{}, policy);
+    owner.probe.replay_allocator = null;
+    try std.testing.expect(!namespace.store.fenced);
     const id = started.receipt.workspace.?;
     if (check == .suspect) {
         try fenceAfterYield(&service, a, task, id);
@@ -2523,6 +2556,8 @@ fn exportHeldArchive(owned: *Owned, a: std.mem.Allocator, comptime check: HoldCa
         try std.testing.expectEqual(null, first.current_occurrence);
         try std.testing.expectEqual(.parked, first.schedule);
         try std.testing.expect(first.blocker != null);
+        if (check == .deferred)
+            try std.testing.expectEqual(.certification_deferred, first.blocker.?);
         if (check == .suspect or check == .incomplete)
             try std.testing.expectEqual(before.replay_nanoseconds, after.replay_nanoseconds);
         for (service.runnable.items) |subject| {
@@ -2687,6 +2722,10 @@ test "native_certification. incomplete workspace comparisons retain the unadvanc
 
 test "native_certification. a foreign workspace request agreement cannot release this segment" {
     try checkWorkspaceHold(.foreign);
+}
+
+test "native_certification. a workspace start that cannot compare now parks without a fence" {
+    try checkWorkspaceHold(.deferred);
 }
 
 const StagedQuestion = struct {
@@ -2854,6 +2893,37 @@ test "native_certification. a private staged workspace request parked incomplete
         const pending = try namespace.store.certifications(a, kind);
         try std.testing.expectEqual(@as(usize, 0), pending.len);
     }
+}
+
+test "native_certification. a deferred workspace start agrees once capacity returns" {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const held = try exportHeldArchive(&owned, a, .deferred);
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    const owner = service.certifier.?;
+    for (0..2) |attempt| {
+        const admission = try service.workspaceControl(
+            a,
+            "retry-deferred",
+            held.task,
+            held.work,
+            held.first.execution_revision,
+            held.first.control_revision,
+            .advance,
+        );
+        try std.testing.expectEqual(attempt == 1, admission.replayed);
+        const work = (try service.workspaceWork(a, held.task, held.work)).value;
+        try std.testing.expect(work.current_occurrence != null);
+        try std.testing.expectEqual(@as(u64, 1), (try owner.statistics(a)).holds);
+    }
+    try std.testing.expect(!namespace.store.fenced);
 }
 
 fn childCpu() u64 {
