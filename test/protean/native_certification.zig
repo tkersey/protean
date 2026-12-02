@@ -3147,9 +3147,18 @@ const Started = struct { task: [16]u8, work: [32]u8 };
 fn startWorkspace(service: *OwnerService, owned: *Owned, scratch: std.mem.Allocator) !Started {
     const submitted = try service.submit(scratch, "parent", .{ 25, 5 });
     const task = submitted.receipt.task;
+    return startListWorkspace(service, &owned.builder, scratch, task);
+}
+
+pub fn startListWorkspace(
+    service: anytype,
+    builder: *horos.source.Builder,
+    scratch: std.mem.Allocator,
+    task: [16]u8,
+) !Started {
     const document = try native.source_records.encode(
         scratch,
-        try workspace_sources.listLength(&owned.builder),
+        try workspace_sources.listLength(builder),
     );
     var diagnostic: native.program_construction.Diagnostic = .{};
     const program = try service.workspaceBuild(scratch, "build", task, document, &diagnostic);
@@ -3176,9 +3185,14 @@ fn parkWorkspaceTurn(service: *OwnerService, owned: *Owned) !Parked {
     defer arena.deinit();
     const scratch = arena.allocator();
     const started = try startWorkspace(service, owned, scratch);
+    try advanceListWork(service, scratch, started);
+    return parkStartedWorkspaceTurn(service, scratch, started);
+}
+
+pub fn advanceListWork(service: anytype, scratch: std.mem.Allocator, started: Started) !void {
     const task = started.task;
     const id = started.work;
-    var before = try service.workspaceWork(scratch, task, id);
+    const before = try service.workspaceWork(scratch, task, id);
     _ = try service.workspaceControl(
         scratch,
         "advance",
@@ -3188,7 +3202,16 @@ fn parkWorkspaceTurn(service: *OwnerService, owned: *Owned) !Parked {
         before.value.control_revision,
         .advance,
     );
-    before = try service.workspaceWork(scratch, task, id);
+}
+
+pub fn parkStartedWorkspaceTurn(
+    service: anytype,
+    scratch: std.mem.Allocator,
+    started: Started,
+) !Parked {
+    const task = started.task;
+    const id = started.work;
+    const before = try service.workspaceWork(scratch, task, id);
     _ = try service.workspacePump(scratch, "bounded", task, .{
         .expected = .{
             .work = try workspace_support.workspaceRef(scratch, .work, id),

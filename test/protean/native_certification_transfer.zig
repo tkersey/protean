@@ -666,3 +666,182 @@ test "native_certification. placement carries a selection made before settlement
     try std.testing.expectEqual(0, returned.spent);
     try std.testing.expectEqual(null, try owner.selection(task));
 }
+
+const Moving = struct { subject: p.Subject, key: certification.Id, pair: certification.Pair };
+const Wire = @import("protean").contracts;
+
+fn selectedWork(
+    source: *Site,
+    a: std.mem.Allocator,
+    task: [16]u8,
+) !Moving {
+    const owner = source.owner();
+    var builder = @import("horos").source.Builder.init(a);
+    defer builder.deinit();
+    const started = try base.startListWorkspace(&source.service, &builder, a, task);
+    try base.advanceListWork(&source.service, a, started);
+    const subject: certification.Subject = .{ .task = task, .work = started.work };
+    const prepared = source.service.active.?.driver.work.source().prepared;
+    const pair = (try Certification.planned(owner.host, prepared)).?;
+    _ = try base.drain(&source.service);
+    var state = try owner.pairState(pair);
+    try std.testing.expect(state.compared_publications > 0);
+    const more = certification.probation - state.compared_publications;
+    state.compared_publications += more;
+    state.publications += more;
+    state.ordinal += more;
+    state.mandatory += more;
+    state.agreements += more;
+    state.first32_publications_compared += more;
+    state.first32_end_ordinal = state.ordinal;
+    try source.namespace.store.begin();
+    try source.namespace.store.putCertification(
+        @backingInt(certification.Kind.pair),
+        std.mem.asBytes(&state.pair),
+        std.mem.asBytes(&state),
+    );
+    try source.namespace.commit("test.checked-workspace-pair");
+    owner.frozen = owner.now();
+    const initial = try owner.adaptive(subject, pair, state.estimate, owner.now());
+    try std.testing.expectEqual(null, initial);
+    owner.frozen = owner.now() + 100 * std.time.ns_per_s;
+    const parked = try base.parkStartedWorkspaceTurn(&source.service, a, started);
+    const selected = (try owner.selection(task)) orelse return error.MissingSelection;
+    try std.testing.expectEqual(parked.attempt.sequence, selected.key.sequence);
+    try std.testing.expectEqual(parked.attempt.issuer, selected.key.issuer);
+    return .{
+        .subject = .{ .task = task, .work = started.work },
+        .key = selected.key,
+        .pair = pair,
+    };
+}
+
+const WorkTransfer = struct { moving: Moving, offer: Offered };
+
+fn offerWork(fixture: *Fixture, placed: *Placed) !WorkTransfer {
+    const target = try identity(fixture, "moving-destination");
+    const a = fixture.arena.allocator();
+    var source: Site = undefined;
+    try source.open(fixture, "moving-source", false);
+    defer source.close(fixture);
+    const task = try base.submit(&source.service, a, "moving", base.text("moving"));
+    const moving = try selectedWork(&source, a, task);
+    try placed.configure(&source, target, task);
+    const cut = try source.service.placementCut(a, moving.subject);
+    _ = try source.service.placementFreeze(a, moving.subject, "destination", cut, @splat(53));
+    const bundle = try fixture.path("work.bundle");
+    const signed = try source.service.placementOffer(a, moving.subject, "destination", bundle);
+    return .{ .moving = moving, .offer = .{ .offer = signed, .bundle = bundle } };
+}
+
+fn acceptWork(fixture: *Fixture, placed: *Placed, transfer: WorkTransfer) !p.Signed(p.Decision) {
+    const a = fixture.arena.allocator();
+    var destination: Site = undefined;
+    try reopen(fixture, &destination, "moving-destination", &placed.destination_config);
+    defer destination.close(fixture);
+    const decision = try destination.service.placementAccept(
+        a,
+        "accept-work",
+        "source",
+        transfer.offer.offer,
+        transfer.offer.bundle,
+    );
+    try std.testing.expectEqual(.accepted, decision.value.verdict);
+    return decision;
+}
+
+fn issueInspections(
+    fixture: *Fixture,
+    placed: *Placed,
+    moving: Moving,
+    decision: p.Signed(p.Decision),
+) ![2]p.Signed(p.Control) {
+    const a = fixture.arena.allocator();
+    var source: Site = undefined;
+    try reopen(fixture, &source, "moving-source", &placed.source_config);
+    defer source.close(fixture);
+    const subject = moving.subject;
+    try source.service.placementApplyDecision(a, subject, decision);
+    try std.testing.expectEqual(.away, (try source.service.placementStatus(a, subject)).?.phase);
+    try cannotSelect(&source, subject.task);
+    try std.testing.expectEqual(moving.key, (try source.owner().ledger(subject.task)).outstanding);
+    const support = @import("workspace_test_support.zig");
+    const reference = try support.workspaceRef(a, .work, subject.work.?);
+    var commands: [2]p.Signed(p.Control) = undefined;
+    for (&commands, [_][]const u8{ "open-inspection", "settled-inspection" }) |*command, name| {
+        const wire = try source.service.placementControl(a, name, subject.task, .{
+            .inspect = .{ .work = reference },
+        });
+        command.* = (try Wire.decodeOwned(p.Signed(p.Control), a, wire)).value;
+    }
+    return commands;
+}
+
+fn settleMovedWork(
+    fixture: *Fixture,
+    placed: *Placed,
+    moving: Moving,
+    commands: [2]p.Signed(p.Control),
+) ![2]p.Signed(p.Report) {
+    const a = fixture.arena.allocator();
+    var destination: Site = undefined;
+    try reopen(fixture, &destination, "moving-destination", &placed.destination_config);
+    defer destination.close(fixture);
+    const task = moving.subject.task;
+    const work = moving.subject.work.?;
+    const support = @import("workspace_test_support.zig");
+    var reports: [2]p.Signed(p.Report) = undefined;
+    for (commands, &reports, 0..) |control, *report, index| {
+        if (index == 1) {
+            const remote = try destination.service.workspaceWork(a, task, work);
+            _ = try destination.service.workspacePump(a, "finish", task, .{ .expected = .{
+                .work = try support.workspaceRef(a, .work, work),
+                .execution_revision = remote.value.execution_revision,
+                .control_revision = remote.value.control_revision,
+            }, .base_quantum = 1048576 });
+            const jobs = try destination.owner().jobs(a);
+            try std.testing.expectEqual(1, jobs.len);
+            try std.testing.expectEqual(moving.key, jobs[0].key);
+            try std.testing.expectEqual(1, try base.drain(&destination.service));
+            const coverage = try destination.owner().pairState(moving.pair);
+            try std.testing.expectEqual(1, coverage.agreements);
+        }
+        const wire = try destination.service.placementExecuteControl(a, "source", control);
+        report.* = (try Wire.decodeOwned(p.Signed(p.Report), a, wire)).value;
+    }
+    try std.testing.expect(reports[1].value.work_state.?.execution_revision >
+        reports[0].value.work_state.?.execution_revision);
+    return reports;
+}
+
+test "native_certification. moved work keeps its selection until its signed settlement" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var placed: Placed = undefined;
+    const transfer = try offerWork(&fixture, &placed);
+    const decision = try acceptWork(&fixture, &placed, transfer);
+    const moving = transfer.moving;
+    const task = moving.subject.task;
+    const commands = try issueInspections(&fixture, &placed, moving, decision);
+    const reports = try settleMovedWork(&fixture, &placed, moving, commands);
+    var source: Site = undefined;
+    try reopen(&fixture, &source, "moving-source", &placed.source_config);
+    defer source.close(&fixture);
+    const owner = source.owner();
+    try source.service.placementApplyReport(a, task, p.controlId(commands[0].value), reports[0]);
+    try cannotSelect(&source, task);
+    const reserved = try owner.ledger(task);
+    try std.testing.expectEqual(moving.key, reserved.outstanding);
+    const id = p.controlId(commands[1].value);
+    for (0..2) |_| try source.service.placementApplyReport(a, task, id, reports[1]);
+    const returned = try owner.ledger(task);
+    try std.testing.expectEqual(null, try owner.selection(task));
+    try std.testing.expect(returned.outstanding.empty());
+    try std.testing.expectEqual(0, returned.reserved);
+    try std.testing.expectEqual(reserved.selections, returned.selections);
+    try std.testing.expectEqual(reserved.spent, returned.spent);
+    owner.frozen = owner.now() + 100 * std.time.ns_per_s;
+    try std.testing.expect(try owner.adaptive(.{ .task = task }, any_pair, 1, owner.now()) != null);
+}

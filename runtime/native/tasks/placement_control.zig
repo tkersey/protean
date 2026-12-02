@@ -524,6 +524,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             try journal.putControl(store(self), a, saved.value);
+            if (self.certifier) |owner| try owner.reconcileRemoteSelection(.{
+                .task = task_id,
+                .work = control.subject.work,
+            });
             try self.namespace.commit("placement.acknowledge-control");
             if (wake) {
                 claim(self, task_id);

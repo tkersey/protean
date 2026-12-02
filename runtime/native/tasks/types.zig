@@ -528,14 +528,7 @@ pub const SemanticRendering = union(enum) {
 
 pub const SemanticReadSubject = struct { runtime: ?state.Reference, guest: state.Reference };
 
-pub const RemoteWorkState = struct {
-    latest: ?contracts.Decoded(@import("../placement.zig").ControlRecord) = null,
-    pending: bool = false,
-    retry_pending: ?state.Digest = null,
-    pub fn deinit(self: *@This()) void {
-        if (self.latest) |*saved| saved.deinit();
-    }
-};
+pub const RemoteWorkState = @import("../placement_journal.zig").RemoteWorkState;
 
 pub const Ownership = enum { preserve, acquire };
 

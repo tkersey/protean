@@ -1624,12 +1624,6 @@ pub const Owner = struct {
     fn parked(self: *Owner, subject: Subject, key: Id) !bool {
         const store = &self.namespace.store;
         const a = self.allocator;
-        const journal = @import("placement_journal.zig");
-        if (try journal.custody(store, a, .{ .task = subject.task, .work = subject.work })) |held| {
-            var custody = held;
-            defer custody.deinit();
-            if (custody.value.phase == .away) return false;
-        }
         const task = subject.task;
         const item = subject.work orelse {
             const id = state.controllerExecutionIdentity(task);
@@ -1648,8 +1642,30 @@ pub const Owner = struct {
         const Work = @import("workspace_state.zig").Work;
         var held = try parkRecord(Work, "workspace_work", store, a, item, task) orelse return false;
         defer held.deinit();
-        const guard = held.value.guard orelse return opens(held.value.outer_operation, key);
-        return opens(held.value.outer_operation, key) or opens(guard.reference_operation, key);
+        const guard = held.value.guard;
+        if (!opens(held.value.outer_operation, key) and
+            !(guard != null and opens(guard.?.reference_operation, key)) and
+            !try self.stagedSelection(subject, key)) return false;
+        var remote = try @import("placement_journal.zig").remoteWorkState(store, a, task, item);
+        defer remote.deinit();
+        const latest = remote.latest orelse return true;
+        const observed = latest.value.report.?.value.work_state.?;
+        return observed.execution_revision <= held.value.execution_revision;
+    }
+
+    fn stagedSelection(self: *Owner, subject: Subject, key: Id) !bool {
+        const stages = @import("tasks/request_stage.zig");
+        const stage = stages.load(self.allocator, &self.namespace.store, subject) catch |err|
+            return if (err == error.PrivateStageUnavailable) true else err;
+        var held = stage orelse return false;
+        defer held.deinit();
+        return std.meta.eql(held.value.key, @as(?Id, key));
+    }
+
+    pub fn reconcileRemoteSelection(self: *Owner, subject: Subject) !void {
+        const chosen = try self.selection(subject.task) orelse return;
+        if (!chosen.forSubject(subject) or try self.live(subject.task, chosen)) return;
+        try self.forfeit(subject.task, chosen);
     }
 
     fn parkRecord(
