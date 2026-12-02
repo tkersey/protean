@@ -160,9 +160,40 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         self.allocator,
                     );
             }
+            if (try preparedRuntime(self, image, instrumentation)) |bytes| return bytes;
             return kosmos.Compiler.compile(self.allocator, image, .{
                 .hooks = instrumentation,
             });
+        }
+        fn preparedRuntime(
+            self: *Self,
+            image: []const u8,
+            hooks: kosmos.Instrumentation.Hooks,
+        ) !?[]u8 {
+            const Key = struct {
+                contract: contracts.Utf8,
+                image: state.Reference,
+                control: bool,
+                storage: bool,
+            };
+            const key_bytes = try contracts.encodeOwned(Key, self.allocator, .{
+                .contract = .{ .bytes = "protean-runtime-compile/1" },
+                .image = compilerReference(image),
+                .control = hooks.control,
+                .storage = hooks.storage,
+            });
+            defer self.allocator.free(key_bytes);
+            const key = storage.digest(key_bytes);
+            if (self.preparations.lookup(key)) |outcome| return switch (outcome) {
+                .bytes => |bytes| try self.allocator.dupe(u8, bytes),
+                .failed => null,
+            };
+            if (!self.preparations.deferring()) return null;
+            try self.preparations.request(key, .{ .compile = .{
+                .image = image,
+                .hooks = hooks,
+            } });
+            return error.PreparationPending;
         }
         pub fn runtimeCompilerFact(
             a: std.mem.Allocator,

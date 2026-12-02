@@ -5181,6 +5181,133 @@ test "public session refuses a worker start on an unsealed head" {
     try std.testing.expectEqualDeep(fixture.namespace.store.head, sealed.head);
 }
 
+const PreparationGate = struct {
+    var released: std.atomic.Value(bool) = .init(true);
+    var entered: std.atomic.Value(u32) = .init(0);
+
+    fn hold(_: [32]u8) void {
+        _ = entered.fetchAdd(1, .acq_rel);
+        for (0..1 << 36) |_| {
+            if (released.load(.acquire)) return;
+            std.atomic.spinLoopHint();
+        }
+    }
+};
+
+fn preparationUntilReady(
+    pool: *native.testing.preparation.Preparations,
+    io: std.Io,
+    key: [32]u8,
+) !void {
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 300_000;
+    while (std.Io.Clock.awake.now(io).toMilliseconds() < deadline) {
+        _ = try pool.advance();
+        if (pool.lookup(key) != null) return;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.PreparationDidNotFinish;
+}
+
+test "public session preparation defers each waiting subject until one shared job finishes" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    const preparation = native.testing.preparation;
+    var pool = preparation.Preparations.init(fixture.a);
+    defer pool.close();
+    PreparationGate.released.store(false, .release);
+    PreparationGate.entered.store(0, .release);
+    preparation.gate = PreparationGate.hold;
+    defer preparation.gate = null;
+    defer PreparationGate.released.store(true, .release);
+    const key: [32]u8 = @splat(7);
+    const first: native.workspace.Subject = .{ .task = @splat(1) };
+    const second: native.workspace.Subject = .{ .task = @splat(2) };
+    for ([_]native.workspace.Subject{ first, second }) |subject| {
+        pool.current = subject;
+        try pool.request(key, .{ .compile = .{ .image = "not an image", .hooks = .{} } });
+    }
+    pool.current = null;
+    try std.testing.expect(pool.blocks(first) and pool.blocks(second));
+    try std.testing.expect(try pool.advance());
+    const deadline = std.Io.Clock.awake.now(fixture.io).toMilliseconds() + 10_000;
+    while (PreparationGate.entered.load(.acquire) == 0) {
+        if (std.Io.Clock.awake.now(fixture.io).toMilliseconds() >= deadline)
+            return error.PreparationDidNotStart;
+        try fixture.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    _ = try pool.advance();
+    try std.testing.expect(pool.lookup(key) == null and pool.blocks(first));
+    PreparationGate.released.store(true, .release);
+    try preparationUntilReady(&pool, fixture.io, key);
+    try std.testing.expect(!pool.blocks(first) and !pool.blocks(second));
+    try std.testing.expectEqual(1, pool.started);
+    try std.testing.expect(pool.lookup(key).? == .failed);
+}
+
+test "public session preparation close abandons a held job without joining it" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    const preparation = native.testing.preparation;
+    var pool = preparation.Preparations.init(fixture.a);
+    var open = true;
+    defer if (open) pool.close();
+    PreparationGate.released.store(false, .release);
+    PreparationGate.entered.store(0, .release);
+    preparation.gate = PreparationGate.hold;
+    defer preparation.gate = null;
+    defer PreparationGate.released.store(true, .release);
+    pool.current = .{ .task = @splat(3) };
+    try pool.request(@splat(9), .{ .compile = .{ .image = "not an image", .hooks = .{} } });
+    pool.current = null;
+    try std.testing.expect(try pool.advance());
+    const deadline = std.Io.Clock.awake.now(fixture.io).toMilliseconds() + 10_000;
+    while (PreparationGate.entered.load(.acquire) == 0) {
+        if (std.Io.Clock.awake.now(fixture.io).toMilliseconds() >= deadline)
+            return error.PreparationDidNotStart;
+        try fixture.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    const started = std.Io.Clock.awake.now(fixture.io);
+    open = false;
+    pool.close();
+    const elapsed = started.durationTo(std.Io.Clock.awake.now(fixture.io));
+    try std.testing.expect(elapsed.toMilliseconds() < 1_000);
+    try std.testing.expect(!PreparationGate.released.load(.acquire));
+}
+
+test "public session prepared source sections page identically to streamed rendering" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const records = native.source_records;
+    const document: records.Document = .{
+        .version = 1,
+        .module = try native.kosmos.Programs.exampleGuestAnalysis(a),
+    };
+    const text = try records.serializeRecord(records.Document, a, document);
+    try std.testing.expect(text.len > 48 * 1024);
+    const offsets = [_]u64{
+        0, 1, text.len / 3, text.len / 2, text.len - 1, text.len, text.len + 1,
+    };
+    for (offsets) |offset| {
+        for ([_]u32{ 1, 7, 4096, 48 * 1024 }) |maximum| {
+            const page: protean.contracts.workspace.Page = .{
+                .offset = offset,
+                .maximum = maximum,
+            };
+            const streamed = records.pageRecord(records.Document, a, document, page);
+            const prepared = native.testing.workspace_projection.page(a, text, page);
+            if (streamed) |value| {
+                try std.testing.expectEqualStrings(
+                    try native.json.canonical(a, value),
+                    try native.json.canonical(a, try prepared),
+                );
+            } else |err| try std.testing.expectError(err, prepared);
+        }
+    }
+}
+
 test "read-only namespace task audit preserves retained bindings and callback order" {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();

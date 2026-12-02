@@ -2698,6 +2698,8 @@ fn runtimeSelectionSpecializeProgram(capture: anytype) !void {
     const specialization_request_memory = try a.alloc(u8, 1024 * 1024);
     defer a.free(specialization_request_memory);
     var specialization_request = std.heap.FixedBufferAllocator.init(specialization_request_memory);
+    fixture.phase.* = "deferred runtime specialization";
+    try deferredSpecialization(fixture, program.receipt.workspace.?);
     fixture.phase.* = "runtime specialization";
     const prior_admissions = service.execution_runtime_admissions;
     var facts: @TypeOf(service.*).CompilerFacts = .{ .allocator = a };
@@ -2747,6 +2749,36 @@ fn runtimeSelectionSpecializeProgram(capture: anytype) !void {
         .runtime_fact = &runtime_fact,
         .facts = &facts,
     });
+}
+
+fn deferredSpecialization(fixture: anytype, program: [32]u8) !void {
+    const service = fixture.service;
+    const io = fixture.io.*;
+    const task = fixture.parent.*.receipt.task;
+    const head = fixture.namespace.*.store.head;
+    const admissions = service.execution_runtime_admissions;
+    const subject: native.workspace.Subject = .{ .task = task };
+    service.preparations.current = subject;
+    defer service.preparations.current = null;
+    try std.testing.expectError(error.PreparationPending, service.workspaceSpecializeWithHooks(
+        fixture.scratch.*,
+        "specialize",
+        task,
+        program,
+        .{ .control = true, .storage = true },
+    ));
+    try std.testing.expect(service.preparations.blocks(subject));
+    try std.testing.expectEqualDeep(head, fixture.namespace.*.store.head);
+    try std.testing.expectEqual(admissions, service.execution_runtime_admissions);
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 120_000;
+    while (service.preparations.blocks(subject)) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline)
+            return error.PreparationDidNotFinish;
+        _ = try service.preparations.advance();
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectEqualDeep(head, fixture.namespace.*.store.head);
+    try std.testing.expectEqual(1, service.preparations.started);
 }
 
 fn specializeWithFacts(

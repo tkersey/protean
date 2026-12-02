@@ -168,7 +168,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 observers,
             }) catch |err| {
                 if (store(self).fenced or err == error.OutOfMemory or
-                    err == error.StorageUnavailable)
+                    err == error.StorageUnavailable or err == error.PreparationPending)
                     return err;
                 const failure = refusal.caught(err);
                 return workspaceRejection(a, failure.name(), failure.reason);

@@ -67,6 +67,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .profile_objects = profile_objects,
                 .roots = roots,
                 .owns_roots = profile.roots == null,
+                .preparations = .init(a),
             };
             errdefer if (self.owns_roots) self.roots.close() catch |err| {
                 std.log.err("unpublished program cleanup failed: {s}", .{@errorName(err)});
@@ -340,12 +341,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.checked_workspace_programs.deinit(self.allocator);
             self.checked_workspace_runtimes.deinit(self.allocator);
             self.attempts.deinit(self.allocator);
+            self.preparations.close();
             self.allocator.free(self.profile_objects.resources);
             self.* = undefined;
         }
         pub fn park(self: *Self, a: std.mem.Allocator) !void {
             try self.namespace.barrier();
             if (!self.attempts.idle()) return error.Busy;
+            self.preparations.abandon();
             if (self.placement_job) |job| {
                 job.job.deinit();
                 self.placement_job = null;

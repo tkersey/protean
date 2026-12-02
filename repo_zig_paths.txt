@@ -52,6 +52,7 @@ runtime/native/placement_job.zig
 runtime/native/placement_journal.zig
 runtime/native/placement_stage.zig
 runtime/native/placement_transport.zig
+runtime/native/preparation.zig
 runtime/native/program_construction.zig
 runtime/native/projection_proposal.zig
 runtime/native/protected_roots.zig

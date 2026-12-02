@@ -87,13 +87,49 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 });
             };
             if (store(self).transaction) return error.CompilerPreparationRequired;
-            const result = try construction.semanticSource(a, runtime, guest, section, page);
+            const result = if (try preparedSection(self, a, runtime, guest, section)) |text|
+                try wp.page(a, text, page)
+            else
+                try construction.semanticSource(a, runtime, guest, section, page);
             if (self.compiler_facts) |facts| {
                 const bytes = try json.canonical(facts.allocator, result);
                 errdefer facts.allocator.free(bytes);
                 try facts.sources.put(facts.allocator, key, bytes);
             }
             return result;
+        }
+        fn preparedSection(
+            self: *Self,
+            a: std.mem.Allocator,
+            runtime: []const u8,
+            guest: state.Reference,
+            section: wc.SemanticSection,
+        ) !?[]const u8 {
+            const Key = struct {
+                contract: contracts.Utf8,
+                runtime: state.Reference,
+                guest: state.Reference,
+                section: wc.SemanticSection,
+            };
+            const key_bytes = try contracts.encodeOwned(Key, a, .{
+                .contract = .{ .bytes = "protean-semantic-section/1" },
+                .runtime = compilerReference(runtime),
+                .guest = guest,
+                .section = section,
+            });
+            defer a.free(key_bytes);
+            const key = storage.digest(key_bytes);
+            if (self.preparations.lookup(key)) |outcome| return switch (outcome) {
+                .bytes => |text| text,
+                .failed => null,
+            };
+            if (!self.preparations.deferring()) return null;
+            try self.preparations.request(key, .{ .render = .{
+                .runtime = runtime,
+                .guest = guest,
+                .section = section,
+            } });
+            return error.PreparationPending;
         }
         pub fn renderConsumer(
             self: *Self,

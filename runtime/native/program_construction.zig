@@ -213,6 +213,47 @@ pub fn semanticSource(
     };
 }
 
+pub fn semanticSourceText(
+    a: std.mem.Allocator,
+    runtime: []const u8,
+    guest: @import("state.zig").Reference,
+    section: contracts.workspace.SemanticSection,
+) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const exported = try exportSource(arena.allocator(), runtime);
+    const bundle = exported.source.lowering;
+    return switch (section) {
+        .summary => semanticSummary(a, bundle, exported.approved_root, guest),
+        .generic => semanticModuleText(a, bundle.generic.module),
+        .selected => semanticModuleText(a, bundle.selected.module),
+        .helper => |index| blk: {
+            if (index >= bundle.helpers.len) return error.InvalidReference;
+            break :blk semanticModuleText(a, bundle.helpers[index].source.module);
+        },
+        .evidence => blk: {
+            const evidence = .{
+                .builtin = bundle.evidence,
+                .construction = bundle.construction,
+                .lineage = bundle.lineage,
+            };
+            break :blk records.serializeRecord(@TypeOf(evidence), a, evidence);
+        },
+        .slice => |selection| blk: {
+            var extracted = try horos.source.slice.extract(a, bundle.generic.module, .{
+                .entry = selection.function,
+                .require_pure = true,
+            });
+            defer extracted.deinit();
+            break :blk semanticModuleText(a, extracted.module());
+        },
+    };
+}
+
+fn semanticModuleText(a: std.mem.Allocator, module: horos.source.Module) ![]u8 {
+    return records.serializeRecord(records.Document, a, .{ .version = 1, .module = module });
+}
+
 fn exportSource(arena: std.mem.Allocator, runtime: []const u8) !kosmos.Compiler.ExportedSource {
     const identity = @import("store.zig").digest(runtime);
     const exported = try kosmos.Compiler.exportSource(arena, runtime, identity, .{});

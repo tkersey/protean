@@ -189,9 +189,26 @@ pub fn pageRecord(
     return range.finish(a);
 }
 
+pub fn serializeRecord(comptime T: type, a: std.mem.Allocator, value: T) ![]u8 {
+    @setEvalBranchQuota(100_000);
+    var sink: Collector = .{ .allocator = a };
+    errdefer sink.bytes.deinit(a);
+    try appendRecord(T, &sink, value);
+    return sink.bytes.toOwnedSlice(a);
+}
+
+const Collector = struct {
+    allocator: std.mem.Allocator,
+    bytes: std.ArrayList(u8) = .empty,
+
+    pub fn append(self: *Collector, value: []const u8) !void {
+        try self.bytes.appendSlice(self.allocator, value);
+    }
+};
+
 inline fn appendRecord(
     comptime T: type,
-    range: *@import("workspace_projection.zig").Range,
+    range: anytype,
     value: T,
 ) anyerror!void {
     switch (@typeInfo(T)) {
@@ -221,7 +238,7 @@ inline fn appendRecord(
 
 fn appendProduct(
     comptime T: type,
-    range: *@import("workspace_projection.zig").Range,
+    range: anytype,
     value: T,
 ) anyerror!void {
     @setEvalBranchQuota(100_000);
@@ -237,7 +254,7 @@ fn appendProduct(
 
 fn appendSum(
     comptime T: type,
-    range: *@import("workspace_projection.zig").Range,
+    range: anytype,
     value: T,
 ) anyerror!void {
     @setEvalBranchQuota(100_000);
@@ -265,7 +282,7 @@ fn sortedNames(comptime T: type) [@typeInfo(T).@"struct".field_names.len][]const
     return names;
 }
 
-fn appendName(range: *@import("workspace_projection.zig").Range, name: []const u8) !void {
+fn appendName(range: anytype, name: []const u8) !void {
     try range.append("\"");
     for (name) |byte| {
         if (byte == '"' or byte == '\\') try range.append("\\");
@@ -276,7 +293,7 @@ fn appendName(range: *@import("workspace_projection.zig").Range, name: []const u
 
 fn appendSequence(
     comptime T: type,
-    range: *@import("workspace_projection.zig").Range,
+    range: anytype,
     value: []const T,
 ) !void {
     try range.append("[");
@@ -287,7 +304,7 @@ fn appendSequence(
     try range.append("]");
 }
 
-fn appendBytes(range: *@import("workspace_projection.zig").Range, value: []const u8) !void {
+fn appendBytes(range: anytype, value: []const u8) !void {
     try range.append("\"");
     var offset: usize = 0;
     var buffer: [4096]u8 = undefined;

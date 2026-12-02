@@ -125,6 +125,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const id = self.runnable.items[self.runnable_cursor];
                 self.runnable_cursor += 1;
                 if (self.runnable_cursor == self.runnable.items.len) self.runnable_cursor = 0;
+                if (self.preparations.blocks(id)) continue;
                 const step = (if (id.residual) |residual_id|
                     pumpControllerResidual(self, a, id.task, residual_id)
                 else if (id.work) |work_id|
@@ -134,6 +135,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     error.ObservationBlocked,
                     error.SemanticPolicyDenied,
                     error.GuardPolicyDenied,
+                    error.PreparationPending,
                     => .idle,
                     else => return err,
                 };

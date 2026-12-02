@@ -278,6 +278,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer a.free(bytes);
                 basis = try contracts.decodeOwned(workspace.ReadObservation, a, bytes);
             }
+            if (self.session_attached) self.preparations.current = .{
+                .task = initial.id,
+                .work = pending.work,
+                .residual = pending.residual,
+            };
+            defer self.preparations.current = null;
             const observation = try workspaceCommandFrom(
                 self,
                 a,

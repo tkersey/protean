@@ -125,12 +125,13 @@ pub fn Session(comptime Types: type) type {
         }
 
         pub fn advance(self: *Self, frame: std.mem.Allocator) !Progress {
+            const prepared = try self.service.preparations.advance();
             const progress = self.advanceRunnable(frame) catch |err| {
                 if (!self.service.namespace.store.fenced) try self.barrier();
                 return err;
             };
             if (progress != .progressed) try self.barrier();
-            return progress;
+            return if (prepared and progress == .idle) .progressed else progress;
         }
 
         fn advanceRunnable(self: *Self, frame: std.mem.Allocator) !Progress {
