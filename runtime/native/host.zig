@@ -2250,6 +2250,11 @@ fn schedulingReport(a: std.mem.Allocator, service: anytype) !json.Value {
     var result = json.object();
     const scheduling = &service.scheduling;
     try json.put(a, &result, "attempts", try decimal(a, service.attempts.items.items.len));
+    var builds: usize = 0;
+    for (service.attempts.items.items) |work| {
+        if (work.operation == .workspace_build) builds += 1;
+    }
+    try json.put(a, &result, "builds", try decimal(a, builds));
     try json.put(a, &result, "resident_releases", try decimal(a, scheduling.resident_releases));
     try json.put(a, &result, "owner_step_ns_max", try decimal(a, scheduling.owner_step_ns_max));
     scheduling.owner_step_ns_max = 0;

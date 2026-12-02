@@ -776,6 +776,7 @@ fn addControlResults(
             .{ "certification", try certificationSchema(ctx) },
             .{ "scheduling", try shape(a, &.{
                 .{ "attempts", ctx.count },
+                .{ "builds", ctx.count },
                 .{ "resident_releases", ctx.count },
                 .{ "owner_step_ns_max", ctx.count },
             }, &.{}) },
