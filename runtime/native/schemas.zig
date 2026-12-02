@@ -774,7 +774,12 @@ fn addControlResults(
             .{ "realization_fallbacks", try nullable(a, ctx.count) },
             .{ "degraded_durability", ctx.boolean },
             .{ "certification", try certificationSchema(ctx) },
-        }, &.{ "degraded_durability", "certification" }),
+            .{ "scheduling", try shape(a, &.{
+                .{ "attempts", ctx.count },
+                .{ "resident_releases", ctx.count },
+                .{ "owner_step_ns_max", ctx.count },
+            }, &.{}) },
+        }, &.{ "degraded_durability", "certification", "scheduling" }),
     );
     try json.put(
         a,

@@ -74,6 +74,7 @@ pub fn Service(comptime Types: type) type {
         remote_stopped_parent: ?state.TaskId = null,
         owner_epoch: state.Digest = undefined,
         work: ?Work = null,
+        scheduling: task_types.Scheduling = .{},
         session_attached: bool = false,
         dispatch_gate: DispatchGate = .unrestricted,
         placement_pending: std.ArrayList(PlacementPending) = .empty,

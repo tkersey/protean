@@ -148,6 +148,10 @@ pub const Work = struct {
     cancel_requested: bool = false,
     recovery: ?struct { id: state.Digest, body: []const u8 } = null,
 };
+pub const Scheduling = struct {
+    resident_releases: u64 = 0,
+    owner_step_ns_max: u64 = 0,
+};
 pub const WorkResult = union(enum) {
     acquired: []const u8,
     rederived: registry.RederivationFinding,

@@ -194,6 +194,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn release(self: *Self, a: std.mem.Allocator, ending: task_types.Release) !void {
             if (ending == .retire and !store(self).fenced) try retainRootOperation(self, a);
             const active = self.active.?;
+            self.scheduling.resident_releases +|= 1;
             switch (ending) {
                 .retire => try active.driver.retire(),
                 .close => try active.driver.close(),

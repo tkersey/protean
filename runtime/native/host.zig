@@ -159,6 +159,8 @@ pub fn Connection(comptime Types: type) type {
             });
             if (self.client) |client| if (client.service.certifier) |owner|
                 try json.put(a, &result, "certification", try certificationReport(a, owner));
+            if (self.client) |client|
+                try json.put(a, &result, "scheduling", try schedulingReport(a, client.service));
             try json.put(a, &result, "realization_fallbacks", try self.realizationFallbacks(a));
             return protocol.response(a, request.id, result);
         }
@@ -1576,6 +1578,7 @@ fn HostLoop(comptime Types: type) type {
         fn tick(self: *@This(), frame: std.mem.Allocator) !?u8 {
             self.progressed = false;
             const time = self.transport.now();
+            const started = std.Io.Clock.awake.now(self.transport.io);
             try self.prepare(frame, time);
             try self.receive(frame, time);
             if (self.transport.eof or
@@ -1594,6 +1597,7 @@ fn HostLoop(comptime Types: type) type {
             if (!self.progressed) if (self.worker) |slot| {
                 if (!slot.service.namespace.store.fenced) try slot.barrier();
             };
+            self.observeStep(started);
             self.transport.wait(
                 !self.parked and !self.connection.closing and self.transport.canAdmit(),
                 if (self.progressed) 0 else 20,
@@ -1603,6 +1607,14 @@ fn HostLoop(comptime Types: type) type {
                 if (self.shutdown_at == null) self.shutdown_at = self.transport.now();
             };
             return null;
+        }
+        fn observeStep(self: *@This(), started: std.Io.Timestamp) void {
+            const client = self.connection.client orelse return;
+            const elapsed = started.durationTo(std.Io.Clock.awake.now(self.transport.io));
+            const nanoseconds = std.math.cast(u64, @max(elapsed.nanoseconds, 0)) orelse
+                std.math.maxInt(u64);
+            const scheduling = &client.service.scheduling;
+            scheduling.owner_step_ns_max = @max(scheduling.owner_step_ns_max, nanoseconds);
         }
         fn prepare(self: *@This(), frame: std.mem.Allocator, time: i64) !void {
             const signals = interrupts.load(.acquire);
@@ -2231,6 +2243,17 @@ fn namespaceCode(err: anyerror) !u8 {
 
 fn decimal(a: std.mem.Allocator, value: u64) !json.Value {
     return json.string(try std.fmt.allocPrint(a, "{d}", .{value}));
+}
+
+fn schedulingReport(a: std.mem.Allocator, service: anytype) !json.Value {
+    var result = json.object();
+    const scheduling = &service.scheduling;
+    const attempts: u64 = @intFromBool(service.work != null);
+    try json.put(a, &result, "attempts", try decimal(a, attempts));
+    try json.put(a, &result, "resident_releases", try decimal(a, scheduling.resident_releases));
+    try json.put(a, &result, "owner_step_ns_max", try decimal(a, scheduling.owner_step_ns_max));
+    scheduling.owner_step_ns_max = 0;
+    return result;
 }
 
 fn hexadecimal(a: std.mem.Allocator, bytes: anytype) !json.Value {
