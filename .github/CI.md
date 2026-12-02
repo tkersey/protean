@@ -34,7 +34,7 @@ exact Zig 0.17.1 and safe optimization.
 The [TigerStyle gate](../docs/tiger-style.md) runs alongside the qualification
 lanes. It checks every tracked Zig file at the exact committed PR head, main
 push head, or manual-run head, including unchanged code. It runs the pinned
-auditor's tests and launcher integration probes.
+auditor's tests and launcher integration probes, then `tools/check-python-types.sh`.
 
 Every build and run job runs `zig build qualify` with its lane's groups against
 a private checkout of the commit, the same command and groups as local
@@ -752,11 +752,12 @@ zig build check-storage-power -Dnative=true -- --scale /absolute/path/to/paredro
 uv run --no-project python -B test/protean/storage/test_power_loss.py
 ```
 
-Before the controller runs, `check-python-types` type-checks every Python file
-in the repository that git does not ignore with ty 1.0.0 (`uv tool run
-ty@1.0.0`, every rule an error, warnings fatal, Python 3.14, once for Linux and
-once for macOS, configured by the root `ty.toml`); any diagnostic fails
-`check-storage-power`.
+Before the controller runs, `check-python-types` runs `tools/check-python-types.sh`,
+which type-checks every Python file in the repository that git does not ignore
+with ty 1.0.0 (`uv tool run ty@1.0.0`, every rule an error, warnings fatal,
+Python 3.14, once for Linux and once for macOS, configured by the root
+`ty.toml`); any diagnostic fails `check-storage-power` and the hosted TigerStyle
+gate.
 
 The test shim records the bundled SQLite Unix VFS and namespace system calls.
 The controller replays each sync boundary with omitted writes, torn prefixes

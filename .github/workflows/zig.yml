@@ -39,6 +39,10 @@ jobs:
         run: bash tools/tiger-style.sh --all "$TIGER_HEAD"
       - name: Verify TigerStyle selection and failure behavior
         run: bash tools/test-tiger-style.sh
+      - name: Install uv for the Python type check
+        run: command -v uv >/dev/null || pipx install uv==0.13.11
+      - name: Type-check every Python file with ty
+        run: bash tools/check-python-types.sh
   build-authoring:
     name: Build / authoring / linux-x86_64
     runs-on: ubuntu-22.04

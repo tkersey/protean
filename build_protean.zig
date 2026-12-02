@@ -120,6 +120,7 @@ pub fn build(b: *std.Build) void {
     }
     var graph: BuildGraph = .{ .b = b };
     graph.configure();
+    graph.python_types = pythonTypes(b);
     if (graph.native_enabled) graph.host_kosmos = graph.kosmosDependency(b.graph.host);
     graph.hostModules();
     graph.hostTool();
@@ -187,6 +188,7 @@ const BuildGraph = struct {
     mobility_peer: *std.Build.Step.Compile = undefined,
     source_guard: *std.Build.Step.Run = undefined,
     native_guard: *std.Build.Step.Run = undefined,
+    python_types: *std.Build.Step = undefined,
     g: Graph = undefined,
     native_graph: Graph = undefined,
     fast: *std.Build.Step = undefined,
@@ -1713,7 +1715,7 @@ const BuildGraph = struct {
             power.addFileArg2(s.b.path("test/protean/storage/power_loss.py"), .{});
             power.addFileArg2(crash_probe.getEmittedBin(), .{ .make_absolute = true });
             power.addPassthruArgs();
-            power.step.dependOn(pythonTypes(s.b));
+            power.step.dependOn(s.python_types);
             s.b.step("check-storage-power", "Reopen native storage at simulated power cuts")
                 .dependOn(&power.step);
         }
@@ -1954,18 +1956,11 @@ fn pythonTypes(b: *std.Build) *std.Build.Step {
         "check-python-types",
         "Type-check every Protean Python file with ty, every rule an error",
     );
-    for ([_][]const u8{ "linux", "darwin" }) |platform| {
-        const ty = b.addSystemCommand(&.{
-            "uv",            "tool",               "run",               "ty@1.0.0", "check",
-            "--no-progress", "--error-on-warning", "--python-platform", platform,   "--config-file",
-        });
-        ty.addFileArg(b.path("ty.toml"));
-        ty.addArg("--project");
-        ty.addDirectoryArg(b.path("."));
-        ty.has_side_effects = true;
-        ty.expectExitCode(0);
-        step.dependOn(&ty.step);
-    }
+    const ty = b.addSystemCommand(&.{"bash"});
+    ty.addFileArg(b.path("tools/check-python-types.sh"));
+    ty.has_side_effects = true;
+    ty.expectExitCode(0);
+    step.dependOn(&ty.step);
     return step;
 }
 
