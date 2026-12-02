@@ -1427,8 +1427,14 @@ pub const Owner = struct {
 
     fn surrenderJob(self: *Owner, exchange: Exchange) !void {
         const job = exchange.job;
+        std.debug.assert(job.obligation == .adaptive);
         const id = std.mem.asBytes(&job.key);
         try self.put(.adaptive_surrender, id, job);
+        var value = try self.pairState(job.pair.toPair());
+        std.debug.assert(value.selected > 0);
+        value.selected -= 1;
+        value.unchecked += 1;
+        try self.put(.pair, std.mem.asBytes(&value.pair), value);
         const store = &self.namespace.store;
         for ([_]Kind{ .job, .evidence, .adaptive_slice, .adaptive_cursor }) |kind|
             try store.deleteCertification(@backingInt(kind), id);

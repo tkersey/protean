@@ -1054,6 +1054,7 @@ fn shortRewriteBurst(service: anytype, guest: *evaluator.Program) !void {
     const previous = try delegateBurst(service, any_pair);
     const id = certification.Id.of(previous);
     const old = try taskStream(ns, task, any_pair);
+    const delegated = try owner.pairState(any_pair);
     for (0..certification.probation) |i| {
         owner.frozen = owner.now() + 100 * std.time.ns_per_ms;
         try std.testing.expect(try publishUnderPressure(service, guest, i + 1, true));
@@ -1078,6 +1079,9 @@ fn shortRewriteBurst(service: anytype, guest: *evaluator.Program) !void {
     try std.testing.expectEqual(id, retired.key);
     try std.testing.expectEqual(0, retired.runs);
     try std.testing.expectEqual(balance.reserved, retired.estimate);
+    const surrendered = try owner.pairState(any_pair);
+    try std.testing.expectEqual(delegated.selected - 1, surrendered.selected);
+    try std.testing.expectEqual(delegated.unchecked + 1, surrendered.unchecked);
     const debited = try taskStream(ns, task, any_pair);
     try std.testing.expectEqual(old.served - balance.reserved, debited.served);
     try expectBudget(owner, omitted_subject);
