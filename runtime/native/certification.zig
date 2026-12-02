@@ -1,6 +1,7 @@
 //! Owner of rewritten-execution certification for one native namespace.
 const std = @import("std");
 const builtin = @import("builtin");
+const c = @import("native_c");
 const kosmos = @import("kosmos");
 const evaluator = @import("protean_evaluator");
 const state = @import("state.zig");
@@ -25,6 +26,7 @@ pub const refusal_envelope: u64 = 64;
 pub const window_max: u64 = 1024;
 pub const program_capacity = 16;
 pub const pending_capacity = 16;
+pub const arrival_capacity = 64;
 pub const lease_block: u64 = 64;
 pub const report_limit = 64;
 pub const floor_permille: u64 = sampling_permille;
@@ -574,14 +576,24 @@ const Capture = struct {
     key: Key,
     pair: Pair,
     bytes: u64,
-    record: ?[]const u8,
+    record: union(enum) {
+        retained: []const u8,
+        saving: []const u8,
+        stored: u64,
+        stored_retained: u64,
+        omitted,
+    },
+
+    fn adaptive(self: Capture) bool {
+        return self.record == .retained or self.record == .stored_retained;
+    }
 
     fn of(attempt: Attempt) Capture {
         return .{
             .key = attempt.key,
             .pair = attempt.pair,
             .bytes = attempt.record.len,
-            .record = attempt.record,
+            .record = .{ .retained = attempt.record },
         };
     }
 };
@@ -628,15 +640,16 @@ const Pending = struct {
             image: state.Digest,
         },
     },
-    queued: bool = false,
-
     fn releaseCapture(self: *Pending) bool {
         if (self.action != .refusal) return false;
         const refusal = &self.action.refusal;
         if (refusal.arrival != .capture) return false;
-        const record = refusal.arrival.capture.record orelse return false;
-        refusal.allocator.free(record);
-        refusal.arrival.capture.record = null;
+        const capture = &refusal.arrival.capture;
+        switch (capture.record) {
+            .retained, .saving => |bytes| refusal.allocator.free(bytes),
+            .stored_retained, .stored, .omitted => return false,
+        }
+        capture.record = .omitted;
         return true;
     }
 
@@ -646,7 +659,7 @@ const Pending = struct {
                 _ = try self.owner.takeSelection(self.subject, key, .attempt, .surrender);
             },
             .refusal => |refusal| {
-                self.queued = try self.owner.record(
+                if (try self.owner.record(
                     self.subject,
                     0,
                     refusal.pair,
@@ -654,33 +667,266 @@ const Pending = struct {
                     refusal.image,
                     .refusal,
                     null,
-                );
+                )) self.owner.arrivals.provisional += 1;
             },
         }
     }
 };
 
+const CaptureSpool = struct {
+    stream: ?*c.FILE = null,
+    end: u64 = 0,
+
+    fn close(self: *CaptureSpool) void {
+        if (self.stream) |stream| _ = c.fclose(stream);
+        self.* = .{};
+    }
+
+    fn file(self: *CaptureSpool) std.Io.File {
+        return .{ .handle = c.fileno(self.stream.?), .flags = .{ .nonblocking = false } };
+    }
+
+    fn append(self: *CaptureSpool, io: std.Io, bytes: []const u8) !u64 {
+        if (self.stream == null) {
+            const stream = c.tmpfile() orelse return error.StorageUnavailable;
+            errdefer _ = c.fclose(stream);
+            if (c.fcntl(c.fileno(stream), c.F_SETFD, c.FD_CLOEXEC) < 0)
+                return error.StorageUnavailable;
+            self.stream = stream;
+        }
+        const offset = self.end;
+        const end = try std.math.add(u64, offset, bytes.len);
+        try self.file().writePositionalAll(io, bytes, offset);
+        self.end = end;
+        return offset;
+    }
+
+    fn read(self: *CaptureSpool, io: std.Io, bytes: []u8, offset: u64) !void {
+        if (self.stream == null or bytes.len > self.end -| offset) return error.CorruptState;
+        if (try self.file().readPositionalAll(io, bytes, offset) != bytes.len)
+            return error.CorruptState;
+    }
+};
+
+const ArrivalOwners = struct {
+    id: u64 = 0,
+    next: ?*Owner = null,
+    provisional: u64 = 0,
+};
+
+const ArrivalRow = extern struct {
+    owner: u64,
+    task: state.TaskId,
+    work: state.Digest,
+    has_work: u64,
+    kind: enum(u64) { surrender, no_program, no_key, no_evidence, retained, stored, omitted, _ },
+    key: Id = .{},
+    pair: Code = std.mem.zeroes(Code),
+    bytes: u64 = 0,
+    position: u64 = 0,
+    image: state.Digest = @splat(0),
+
+    fn encode(entry: *Pending, spool: *CaptureSpool) !ArrivalRow {
+        var row: ArrivalRow = .{
+            .owner = entry.owner.arrivals.id,
+            .task = entry.subject.task,
+            .has_work = @intFromBool(entry.subject.work != null),
+            .work = entry.subject.work orelse @splat(0),
+            .kind = .surrender,
+        };
+        switch (entry.action) {
+            .surrender => |key| row.key = .of(key),
+            .refusal => |*refusal| {
+                row.image = refusal.image;
+                row.pair = .of(refusal.pair);
+                switch (refusal.arrival) {
+                    .missing => |reason| row.kind = switch (reason) {
+                        .no_program_slot => .no_program,
+                        .key_lease_unavailable => .no_key,
+                        .evidence_unavailable => .no_evidence,
+                    },
+                    .capture => |*capture| {
+                        row.key = .of(capture.key);
+                        row.bytes = capture.bytes;
+                        if (capture.record == .retained) {
+                            const bytes = capture.record.retained;
+                            const saved = try spool.append(entry.owner.io, bytes);
+                            refusal.allocator.free(bytes);
+                            capture.record = .{ .stored_retained = saved };
+                        }
+                        switch (capture.record) {
+                            .stored_retained, .stored => |offset| {
+                                row.kind = if (capture.record == .stored_retained)
+                                    .retained
+                                else
+                                    .stored;
+                                row.position = offset;
+                            },
+                            .omitted => row.kind = .omitted,
+                            .retained, .saving => unreachable,
+                        }
+                    },
+                }
+            },
+        }
+        return row;
+    }
+
+    fn decodeEntry(row: ArrivalRow, owner: *Owner) !Pending {
+        if (row.has_work > 1 or owner.arrivals.id != row.owner) return error.CorruptState;
+        const subject: Subject = .{
+            .task = row.task,
+            .work = if (row.has_work == 1) row.work else null,
+        };
+        if (row.kind == .surrender) return .{
+            .owner = owner,
+            .subject = subject,
+            .action = .{ .surrender = row.key.toKey() },
+        };
+        const pair = row.pair.toPair();
+        const arrival: Arrival = switch (row.kind) {
+            .no_program => .{ .missing = .no_program_slot },
+            .no_key => .{ .missing = .key_lease_unavailable },
+            .no_evidence => .{ .missing = .evidence_unavailable },
+            .retained, .stored, .omitted => .{ .capture = .{
+                .key = row.key.toKey(),
+                .pair = pair,
+                .bytes = row.bytes,
+                .record = switch (row.kind) {
+                    .retained => .{ .stored_retained = row.position },
+                    .stored => .{ .stored = row.position },
+                    .omitted => .omitted,
+                    else => unreachable,
+                },
+            } },
+            else => return error.CorruptState,
+        };
+        return .{ .owner = owner, .subject = subject, .action = .{ .refusal = .{
+            .allocator = owner.allocator,
+            .pair = pair,
+            .image = row.image,
+            .arrival = arrival,
+        } } };
+    }
+};
+
 pub const Refusals = struct {
     entries: std.ArrayList(Pending) = .empty,
+    count: usize = 0,
     retained: usize = 0,
+    spool: CaptureSpool = .{},
+    rows: CaptureSpool = .{},
+    owners: ?*Owner = null,
+    saving: ?usize = null,
+    reserve_end: usize = 0,
     flushed: usize = 0,
-    staged: usize = 0,
     epoch: u64 = 0,
 
-    pub fn clear(self: *Refusals) void {
+    fn append(self: *Refusals, entry: Pending) void {
+        const owner = entry.owner;
+        if (owner.arrivals.id == 0) {
+            const id = if (self.owners) |prior| prior.arrivals.id + 1 else 1;
+            owner.arrivals = .{ .id = id, .next = self.owners };
+            self.owners = owner;
+        }
+        self.entries.appendAssumeCapacity(entry);
+        self.count += 1;
+    }
+
+    fn clearEntries(self: *Refusals) void {
         for (self.entries.items) |*entry| _ = entry.releaseCapture();
         self.retained = 0;
+        self.spool.close();
+        self.rows.close();
+        self.saving = null;
         self.entries.clearRetainingCapacity();
-        self.staged = 0;
+        self.count = 0;
         self.flushed = 0;
     }
 
-    pub fn acceptStage(self: *Refusals) void {
-        for (self.entries.items[self.staged..self.flushed]) |*entry| {
-            if (entry.queued) entry.owner.queued +|= 1;
-            if (entry.releaseCapture()) self.retained -= 1;
+    pub fn clear(self: *Refusals) void {
+        if (self.owners == null) return;
+        self.clearEntries();
+        while (self.owners) |owner| {
+            self.owners = owner.arrivals.next;
+            owner.arrivals = .{};
         }
-        self.staged = self.flushed;
+    }
+
+    pub fn acceptStage(self: *Refusals) void {
+        if (self.count == 0) return;
+        std.debug.assert(self.flushed == self.count);
+        self.finishCounts(true);
+        self.clearEntries();
+    }
+
+    fn finishCounts(self: *Refusals, accept: bool) void {
+        var next = self.owners;
+        while (next) |owner| : (next = owner.arrivals.next) {
+            if (accept) owner.queued +|= owner.arrivals.provisional;
+            owner.arrivals.provisional = 0;
+        }
+    }
+
+    fn reserve(self: *Refusals, a: std.mem.Allocator) !void {
+        if (self.entries.items.len < self.reserve_end) return;
+        try self.saveExcess();
+        if (self.entries.items.len + 2 > arrival_capacity) try self.spill();
+        const needed = self.entries.items.len + 2;
+        if (needed > self.entries.capacity) {
+            const grown = @min(arrival_capacity, @max(needed, self.entries.capacity * 2));
+            try self.entries.ensureTotalCapacityPrecise(a, grown);
+        }
+        self.reserve_end = self.entries.capacity - 1;
+    }
+
+    fn spill(self: *Refusals) !void {
+        var written: usize = 0;
+        defer {
+            const tail = self.entries.items[written..];
+            @memmove(self.entries.items[0..tail.len], tail);
+            self.entries.items.len = tail.len;
+        }
+        for (self.entries.items) |*entry| {
+            const row = try ArrivalRow.encode(entry, &self.spool);
+            _ = try self.rows.append(entry.owner.io, std.mem.asBytes(&row));
+            written += 1;
+        }
+    }
+
+    fn entryAt(self: *Refusals, io: std.Io, index: usize) !Pending {
+        std.debug.assert(index < self.count);
+        const prefix = self.count - self.entries.items.len;
+        if (index >= prefix) return self.entries.items[index - prefix];
+        var row: ArrivalRow = undefined;
+        const offset = try std.math.mul(u64, index, @sizeOf(ArrivalRow));
+        try self.rows.read(io, std.mem.asBytes(&row), offset);
+        var next = self.owners;
+        while (next) |owner| : (next = owner.arrivals.next) {
+            if (owner.arrivals.id == row.owner) return row.decodeEntry(owner);
+        }
+        return error.CorruptState;
+    }
+
+    fn saveExcess(self: *Refusals) !void {
+        const index = self.saving orelse return;
+        const entry = &self.entries.items[index];
+        const refusal = &entry.action.refusal;
+        const capture = &refusal.arrival.capture;
+        std.debug.assert(self.retained == pending_capacity + 1 and capture.record == .saving);
+        errdefer self.reserve_end = 0;
+        const store = &entry.owner.namespace.store;
+        const stable = store.batch == null and store.sealed_generation == store.head.generation and
+            !store.fenced and (!store.transaction or store.read_only);
+        const record: @FieldType(Capture, "record") =
+            if (stable and !(try entry.owner.pairState(refusal.pair)).probationary())
+                .omitted
+            else
+                .{ .stored = try self.spool.append(entry.owner.io, capture.record.saving) };
+        refusal.allocator.free(capture.record.saving);
+        capture.record = record;
+        self.retained -= 1;
+        self.saving = null;
     }
 
     pub fn deinit(self: *Refusals, allocator: std.mem.Allocator) void {
@@ -689,16 +935,18 @@ pub const Refusals = struct {
     }
 
     pub fn flush(self: *Refusals, namespace: *Namespace) !void {
-        if (self.entries.items.len == 0) return;
+        if (self.count == 0) return;
         try namespace.store.writing();
         if (self.epoch != namespace.store.transition_epoch) {
-            self.flushed = self.staged;
+            self.finishCounts(false);
+            self.flushed = 0;
             self.epoch = namespace.store.transition_epoch;
         }
         errdefer namespace.store.rollback();
-        for (self.entries.items[self.flushed..]) |*entry| {
+        const owner = self.owners.?;
+        while (self.flushed < self.count) : (self.flushed += 1) {
+            var entry = try self.entryAt(owner.io, self.flushed);
             try entry.flush();
-            self.flushed += 1;
         }
     }
 };
@@ -714,6 +962,7 @@ pub const Owner = struct {
     hold: bool,
     frozen: ?u64 = null,
     queued: u64 = 0,
+    arrivals: ArrivalOwners = .{},
     floor: Floor = .{},
     closing: std.AutoArrayHashMapUnmanaged(state.TaskId, void) = .empty,
     programs: [program_capacity]?Program = @splat(null),
@@ -750,10 +999,7 @@ pub const Owner = struct {
     pub fn deinit(self: *Owner) !void {
         if (self.namespace.store.fenced) {
             self.namespace.refusals.clear();
-        } else for (self.namespace.refusals.entries.items) |entry| if (entry.owner == self) {
-            try self.namespace.barrier();
-            break;
-        };
+        } else if (self.arrivals.id != 0) try self.namespace.barrier();
         self.releaseResources();
     }
 
@@ -1360,12 +1606,14 @@ pub const Owner = struct {
 
     fn live(self: *Owner, task: state.TaskId, chosen: Selection) !bool {
         if (self.namespace.custody.contains(custodyId(chosen.key.toKey()))) return true;
-        for (self.namespace.refusals.entries.items) |entry| switch (entry.action) {
-            .refusal => |refusal| if (refusal.arrival == .capture and
-                std.meta.eql(refusal.arrival.capture.key, chosen.key.toKey()) and
-                std.meta.eql(entry.subject.task, task)) return true,
-            .surrender => {},
-        };
+        const arrivals = &self.namespace.refusals;
+        for (0..arrivals.count) |index| {
+            const entry = try arrivals.entryAt(self.io, index);
+            if (entry.action != .refusal or !std.meta.eql(entry.subject.task, task)) continue;
+            const arrival = entry.action.refusal.arrival;
+            if (arrival == .capture and std.meta.eql(arrival.capture.key, chosen.key.toKey()))
+                return true;
+        }
         const subject: Subject = .{
             .task = task,
             .work = if (chosen.has_work != 0) chosen.work else null,
@@ -1555,7 +1803,9 @@ pub const Owner = struct {
         const self: *Owner = @ptrCast(@alignCast(context));
         const chosen = (try self.selection(subject.task)) orelse return;
         if (!chosen.forSubject(subject) or !std.meta.eql(chosen.key, Id.of(key))) return;
-        try self.namespace.refusals.entries.append(self.namespace.allocator, .{
+        const arrivals = &self.namespace.refusals;
+        try arrivals.reserve(self.namespace.allocator);
+        arrivals.append(.{
             .owner = self,
             .subject = subject,
             .action = .{ .surrender = key },
@@ -1903,7 +2153,7 @@ pub const Owner = struct {
         };
         const capture = if (arrival == .capture) arrival.capture else null;
         const adaptive_capture = if (capture) |attempt|
-            !probationary and held == null and attempt.record != null
+            !probationary and held == null and attempt.adaptive()
         else
             false;
         const selected = try self.takeSelection(
@@ -1958,13 +2208,12 @@ pub const Owner = struct {
     ) !bool {
         const obligation: Obligation = if (probationary) .probation else .adaptive;
         const estimate = selected orelse value.estimate;
-        if (attempt.record == null or (probationary and outcome == .refusal and
-            try self.refusalFull(value.*)))
-        {
-            const boundary: @FieldType(Overflow, "boundary") = if (attempt.record == null)
-                .pending_capture_capacity
+        const full = probationary and outcome == .refusal and try self.refusalFull(value.*);
+        if (full or (!probationary and !attempt.adaptive())) {
+            const boundary: @FieldType(Overflow, "boundary") = if (full)
+                .probation_refusal_envelope
             else
-                .probation_refusal_envelope;
+                .pending_capture_capacity;
             try self.omit(
                 value,
                 subject,
@@ -2004,7 +2253,16 @@ pub const Owner = struct {
             value.unchecked += 1;
             return false;
         }
-        try self.queue(job, attempt.record.?);
+        switch (attempt.record) {
+            .retained, .saving => |bytes| try self.queue(job, bytes),
+            .stored, .stored_retained => |position| {
+                const bytes = try self.allocator.alloc(u8, attempt.bytes);
+                defer self.allocator.free(bytes);
+                try self.namespace.refusals.spool.read(self.io, bytes, position);
+                try self.queue(job, bytes);
+            },
+            .omitted => return error.CorruptState,
+        }
         return true;
     }
 
@@ -2202,7 +2460,7 @@ pub const Owner = struct {
 
     fn reserveRefusal(context: *anyopaque) !void {
         const self: *Owner = @ptrCast(@alignCast(context));
-        try self.namespace.refusals.entries.ensureUnusedCapacity(self.namespace.allocator, 2);
+        try self.namespace.refusals.reserve(self.namespace.allocator);
     }
 
     fn refuseAttempt(
@@ -2218,16 +2476,9 @@ pub const Owner = struct {
         };
         const arrival: Arrival = switch (refused) {
             .missing => |omitted| .{ .missing = omitted.reason },
-            .captured => |attempt| kept: {
-                var capture = Capture.of(attempt);
-                if (arrivals.retained >= pending_capacity) {
-                    self.allocator.free(attempt.record);
-                    capture.record = null;
-                } else arrivals.retained += 1;
-                break :kept .{ .capture = capture };
-            },
+            .captured => |attempt| .{ .capture = Capture.of(attempt) },
         };
-        arrivals.entries.appendAssumeCapacity(.{
+        arrivals.append(.{
             .owner = self,
             .subject = subject,
             .action = .{ .refusal = .{
@@ -2237,8 +2488,20 @@ pub const Owner = struct {
                 .image = source.image.digest,
             } },
         });
-        if (arrival == .capture and arrival.capture.record != null)
-            _ = try self.register(pair.artifact, source);
+        if (arrival == .capture) {
+            const index = arrivals.entries.items.len - 1;
+            const capture = &arrivals.entries.items[index].action.refusal.arrival.capture;
+            arrivals.retained += 1;
+            if (arrivals.retained > pending_capacity) {
+                capture.record = .{ .saving = arrival.capture.record.retained };
+                arrivals.saving = index;
+                arrivals.saveExcess() catch |err| {
+                    _ = try self.register(pair.artifact, source);
+                    return err;
+                };
+            }
+            if (capture.record != .omitted) _ = try self.register(pair.artifact, source);
+        }
         if (self.quiescent()) try self.namespace.barrier();
     }
 

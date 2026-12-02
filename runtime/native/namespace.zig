@@ -562,7 +562,7 @@ pub const Namespace = struct {
     pub fn barrier(self: *Namespace) !void {
         if (self.store.fenced) return error.StorageUnavailable;
         if (self.store.transaction or self.store.projecting) return error.Busy;
-        if (self.refusals.entries.items.len > self.refusals.staged) {
+        if (self.refusals.count != 0) {
             try self.store.begin();
             errdefer self.store.rollback();
             try self.stage("certification.refusal");

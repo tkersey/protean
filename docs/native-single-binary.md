@@ -317,8 +317,11 @@ comparison. Pending mandatory publications reserve slots until their comparisons
 finish. Publications continue
 when all prepared program slots are pinned. The next available capture resumes
 probation immediately, even while earlier jobs await comparison. Certification
-retains the first 16 refusal captures awaiting writable settlement per namespace
-and up to 64 queued refusal captures per pair during probation. Completing a
+buffers at most 64 arrival records and 16 refusal payloads per namespace, plus
+the payload being written or read. Private temporary files hold larger batches
+until settlement. During probation up to 64 queued refusals per pair retain
+evidence. Outside probation the first 16 captures awaiting writable settlement
+remain eligible. Completing a
 refusal job frees its slot. Refusals take pair ordinals and have a separate
 retention allowance.
 
