@@ -482,7 +482,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             try self.namespace.commit("placement.executor-succession");
             self.placement_pending.appendAssumeCapacity(.{
-                .task = task_id,
+                .subject = control.subject,
                 .id = control_id,
                 .kind = .control,
             });
@@ -729,12 +729,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             try store(self).putRecord(p.Move, "placement_move", transfer, task_id, saved.value);
             try self.namespace.commit("placement.withdraw-requested");
-            if (offered and saved.value.decision == null) placementQueue(
-                self,
-                task_id,
-                transfer,
-                .move,
-            );
+            if (offered and saved.value.decision == null) placementQueue(self, .{
+                .subject = saved.value.subject,
+                .id = transfer,
+                .kind = .move,
+            });
         }
     };
 }

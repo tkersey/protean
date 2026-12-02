@@ -410,21 +410,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 };
             return result;
         }
-        pub fn placementQueue(
-            self: *Self,
-            task_id: state.TaskId,
-            id: state.Digest,
-            kind: PlacementKind,
-        ) void {
-            if (self.placement_job) |running| if (std.meta.eql(running.id, id) and
-                running.kind == kind) return;
-            for (self.placement_pending.items) |pending| if (std.meta.eql(pending.id, id) and
-                pending.kind == kind) return;
-            self.placement_pending.appendAssumeCapacity(.{
-                .task = task_id,
-                .id = id,
-                .kind = kind,
-            });
+        pub fn placementQueue(self: *Self, request: task_types.PlacementPending) void {
+            if (self.placement_job) |running| if (std.meta.eql(running.id, request.id) and
+                running.kind == request.kind) return;
+            for (self.placement_pending.items) |pending| {
+                if (std.meta.eql(pending.id, request.id) and pending.kind == request.kind) return;
+            }
+            self.placement_pending.appendAssumeCapacity(request);
         }
         fn placementFailure(
             self: *Self,
@@ -650,11 +642,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             if (self.placement_pending.items.len == 0) return false;
             for (self.placement_pending.items, 0..) |pending, index| {
-                if (self.attempts.holdsTask(pending.task)) continue;
+                if (self.attempts.holdsPlacement(pending.subject)) continue;
+                const task = pending.subject.task;
                 const result = placementStartJob(
                     self,
                     a,
-                    pending.task,
+                    task,
                     pending.id,
                     pending.kind,
                 ) catch |err| {
@@ -662,7 +655,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         err == error.StorageUnavailable)
                         return err;
                     _ = self.placement_pending.orderedRemove(index);
-                    try placementFailure(self, a, pending.task, pending.id, pending.kind, err);
+                    try placementFailure(self, a, task, pending.id, pending.kind, err);
                     return true;
                 };
                 switch (result) {
@@ -670,7 +663,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .gate_error => |err| return err,
                     .complete => {},
                     .started => |job| self.placement_job = .{
-                        .task = pending.task,
+                        .task = task,
                         .id = pending.id,
                         .kind = pending.kind,
                         .job = job,
@@ -795,7 +788,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 id: state.Digest,
                 operation_id: []const u8,
                 request: wc.Placement,
-                queued: ?struct { id: state.Digest, kind: PlacementKind } = null,
+                queued: ?task_types.PlacementPending = null,
                 new_move: ?@import("../placement.zig").Move = null,
                 observation: json.Value = json.object(),
                 fn observe(placement: *@This()) !void {
@@ -958,7 +951,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         "status",
                         json.string("queued"),
                     );
-                    placement.queued = .{ .id = move_id, .kind = .move };
+                    placement.queued = .{ .id = move_id, .kind = .move, .subject = subject };
                 }
                 fn observeMove(
                     placement: *@This(),
@@ -999,6 +992,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             !prior.value.cancelled) placement.queued = .{
                             .id = move_id,
                             .kind = .move,
+                            .subject = prior.value.subject,
                         };
                     } else {
                         try placement.newMove(selected, move_id);
@@ -1039,6 +1033,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         !prior.value.cancelled) placement.queued = .{
                         .id = move_id,
                         .kind = .move,
+                        .subject = prior.value.subject,
                     };
                 }
                 fn observeControl(placement: *@This()) !void {
@@ -1126,7 +1121,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             "reason",
                             json.string(try placement.a.dupe(u8, text.bytes)),
                         );
-                        placement.queued = .{ .id = control_id, .kind = .control };
+                        placement.queued = .{
+                            .id = control_id,
+                            .kind = .control,
+                            .subject = saved.control.value.subject,
+                        };
                     }
                 }
 
@@ -1192,12 +1191,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         );
                     }
                     try placement.service.namespace.commit("placement.model-action");
-                    if (placement.queued) |pending| placementQueue(
-                        placement.service,
-                        placement.task_id,
-                        pending.id,
-                        pending.kind,
-                    );
+                    if (placement.queued) |pending| placementQueue(placement.service, pending);
                     return reply;
                 }
             };

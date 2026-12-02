@@ -71,7 +71,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (observed.pending) {
                 if (observed.retry_pending) |id| {
                     try self.placement_pending.ensureUnusedCapacity(self.allocator, 1);
-                    placementQueue(self, parent.id, id, .control);
+                    placementQueue(self, .{
+                        .subject = .{ .task = parent.id, .work = work_id },
+                        .id = id,
+                        .kind = .control,
+                    });
                 }
                 return false;
             }
@@ -217,7 +221,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try record(self, p.ControlRecord, a, "placement_control", id, parent.id);
             defer saved.deinit();
             if (saved.value.report != null) return false;
-            placementQueue(self, parent.id, id, .control);
+            placementQueue(self, .{
+                .subject = saved.value.control.value.subject,
+                .id = id,
+                .kind = .control,
+            });
             return true;
         }
         fn parentCancellationRevision(

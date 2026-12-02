@@ -239,6 +239,7 @@ test/protean/runtime_mobility_peer.zig
 test/protean/runtime_mobility_source.zig
 test/protean/skill_unknown_field.zig
 test/protean/values.zig
+test/protean/workspace_placement_attempts.zig
 test/protean/workspace_programs.zig
 test/protean/workspace_projection_tests.zig
 test/protean/workspace_runtime.zig

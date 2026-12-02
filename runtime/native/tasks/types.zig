@@ -11,6 +11,7 @@ const json = @import("../json.zig");
 const workspace = @import("../workspace_state.zig");
 const Sha256 = @import("protean_content").Sha256;
 const wc = contracts.workspace;
+const PlacementSubject = @import("../placement.zig").Subject;
 
 /// Terminal execution and settled cleanup are distinct Kosmos observations.
 pub fn cleanupComplete(outcome: data.invocation.Outcome) bool {
@@ -229,6 +230,14 @@ pub const Attempts = struct {
 
     pub fn holds(self: *const Attempts, work: Work) bool {
         for (self.items.items) |item| if (item.sameAttempt(work)) return true;
+        return false;
+    }
+
+    pub fn holdsPlacement(self: *const Attempts, subject: PlacementSubject) bool {
+        for (self.items.items) |work| {
+            if (std.meta.eql(work.task, subject.task) and
+                std.meta.eql(work.subject_work, subject.work)) return true;
+        }
         return false;
     }
 
@@ -737,7 +746,7 @@ pub const GuardRetention = struct {
 };
 
 pub const PlacementPending = struct {
-    task: state.TaskId,
+    subject: PlacementSubject,
     id: state.Digest,
     kind: PlacementKind,
 };

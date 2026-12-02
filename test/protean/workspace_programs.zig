@@ -20859,3 +20859,7 @@ fn reconstructionOuterResidual(fixture: anytype, frame: std.mem.Allocator) !void
         };
     };
 }
+
+test "OWN-02 sibling control reaches the peer while a model call holds its move and task archive" {
+    try delegatedAnswerFixture(@import("workspace_placement_attempts.zig"));
+}

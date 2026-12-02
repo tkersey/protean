@@ -187,11 +187,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try compatible(self, parent.value);
             if (!std.meta.eql(expected, try placementCut(self, a, subject)))
                 return error.StaleRevision;
-            for (self.attempts.items.items) |running| {
-                if (std.meta.eql(running.task, subject.task) and
-                    std.meta.eql(running.subject_work, subject.work))
-                    return error.UnsettledOccurrence;
-            }
+            if (self.attempts.holdsPlacement(subject)) return error.UnsettledOccurrence;
             try @import("request_stage.zig").requireParked(a, store(self), subject.task);
             try requireSettledPlacementDelegations(self, a, parent.value, subject);
             try requireSettledPlacementOccurrences(self, a, subject);
