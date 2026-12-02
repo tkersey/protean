@@ -172,6 +172,9 @@ const Job = struct {
     result: error{OutOfMemory}!Outcome = error.OutOfMemory,
     budget: *Budget,
     bytes_max: u64,
+    reader: std.atomic.Value(bool) = .init(false),
+    direct: ?Outcome = null,
+    thread: ?std.Thread = null,
     phase: std.atomic.Value(Phase) = .init(.running),
 
     fn run(job: *Job) void {
@@ -192,7 +195,9 @@ const Job = struct {
         job.budget.give(input_bytes);
         job.result = if (result) |outcome| blk: {
             if (job.budget.take(outcome.size(), job.bytes_max)) break :blk outcome;
-            release(outcome);
+            if (job.reader.load(.acquire)) {
+                job.direct = outcome;
+            } else release(outcome);
             break :blk error.OutOfMemory;
         } else |err| err;
     }
@@ -202,6 +207,7 @@ const Job = struct {
             release(outcome);
             job.budget.give(outcome.size());
         } else |_| {}
+        assert(job.direct == null);
         job.budget.drop();
         job_allocator.destroy(job);
     }
@@ -244,6 +250,7 @@ pub const Preparations = struct {
 
     pub fn close(self: *Preparations) void {
         for (self.running.items) |job| {
+            if (job.thread) |thread| thread.detach();
             if (job.phase.cmpxchgStrong(.running, .abandoned, .acq_rel, .acquire)) |prior| {
                 assert(prior == .finished);
                 job.destroy();
@@ -348,7 +355,7 @@ pub const Preparations = struct {
         assert(self.find(key) == null);
         try self.waiting.ensureUnusedCapacity(self.allocator, 1);
         self.supersede(subject);
-        if (!self.pending(key)) {
+        if (self.pending(key) == null) {
             try self.queued.ensureUnusedCapacity(self.allocator, 1);
             if (!try self.claim(borrowed.size())) return error.PreparationCapacity;
             errdefer self.budget.?.give(borrowed.size());
@@ -359,7 +366,8 @@ pub const Preparations = struct {
     }
 
     pub fn prepare(self: *Preparations, key: state.Digest, borrowed: Request) !Prepared {
-        assert(self.find(key) == null);
+        if (self.lookup(key)) |outcome| return .{ .value = outcome };
+        if (self.pending(key)) |pending_job| return self.readPending(key, pending_job);
         self.started += 1;
         const outcome = borrowed.execute(job_allocator) catch |err| {
             self.shed();
@@ -373,10 +381,48 @@ pub const Preparations = struct {
         return .{ .value = outcome, .owned = !stored };
     }
 
-    fn pending(self: *const Preparations, key: state.Digest) bool {
-        for (self.queued.items) |item| if (std.meta.eql(item.key, key)) return true;
-        for (self.running.items) |job| if (std.meta.eql(job.key, key)) return true;
-        return false;
+    const Pending = union(enum) { queued: usize, running: usize };
+
+    fn pending(self: *const Preparations, key: state.Digest) ?Pending {
+        for (self.queued.items, 0..) |item, i| {
+            if (std.meta.eql(item.key, key)) return .{ .queued = i };
+        }
+        for (self.running.items, 0..) |job, i| {
+            if (std.meta.eql(job.key, key)) return .{ .running = i };
+        }
+        return null;
+    }
+
+    fn readPending(self: *Preparations, key: state.Digest, selected: Pending) !Prepared {
+        switch (selected) {
+            .running => |index| {
+                const job = self.running.items[index];
+                const reservation = self.reserveDeliveries(key);
+                if (reservation) |_| job.reader.store(true, .release) else |_| {}
+                if (job.thread) |thread| {
+                    thread.join();
+                    job.thread = null;
+                }
+                reservation catch {
+                    return .{ .value = job.result catch .failed };
+                };
+                return self.takeFinished(index);
+            },
+            .queued => |index| {
+                try self.reserveDeliveries(key);
+                const item = self.queued.orderedRemove(index);
+                var job: Job = .{
+                    .request = item.request,
+                    .key = key,
+                    .budget = self.budget.?,
+                    .bytes_max = self.bytes_max,
+                    .reader = .init(true),
+                };
+                self.started += 1;
+                job.execute();
+                return self.consume(&job);
+            },
+        }
     }
 
     pub fn advance(self: *Preparations) !bool {
@@ -404,7 +450,7 @@ pub const Preparations = struct {
         self.started += 1;
         if (comptime builtin.single_threaded) return unstarted(job);
         const thread = std.Thread.spawn(.{}, Job.run, .{job}) catch return unstarted(job);
-        thread.detach();
+        job.thread = thread;
     }
 
     fn unstarted(job: *Job) void {
@@ -421,17 +467,35 @@ pub const Preparations = struct {
                 index += 1;
                 continue;
             }
-            try self.deliveries.ensureUnusedCapacity(self.allocator, self.waiters(job.key));
-            try self.ready.ensureUnusedCapacity(self.allocator, 1);
-            _ = self.running.orderedRemove(index);
-            const key = job.key;
-            const result = job.result;
-            job.budget.drop();
-            job_allocator.destroy(job);
-            self.settle(key, result);
+            try self.reserveDeliveries(job.key);
+            const prepared = self.takeFinished(index);
+            prepared.deinit();
             progressed = true;
         }
         return progressed;
+    }
+
+    fn reserveDeliveries(self: *Preparations, key: state.Digest) !void {
+        try self.deliveries.ensureUnusedCapacity(self.allocator, self.waiters(key));
+        try self.ready.ensureUnusedCapacity(self.allocator, 1);
+    }
+
+    fn takeFinished(self: *Preparations, index: usize) Prepared {
+        const job = self.running.orderedRemove(index);
+        assert(job.phase.load(.acquire) == .finished);
+        if (job.thread) |thread| thread.detach();
+        defer job_allocator.destroy(job);
+        defer job.budget.drop();
+        return self.consume(job);
+    }
+
+    fn consume(self: *Preparations, job: *Job) Prepared {
+        const prepared = self.settle(job.key, job.result);
+        if (job.direct) |outcome| {
+            assert(prepared.value == .failed);
+            return .{ .value = outcome, .owned = true };
+        }
+        return prepared;
     }
 
     fn waiters(self: *const Preparations, key: state.Digest) usize {
@@ -440,24 +504,28 @@ pub const Preparations = struct {
         return count;
     }
 
-    fn settle(self: *Preparations, key: state.Digest, result: error{OutOfMemory}!Outcome) void {
+    fn settle(
+        self: *Preparations,
+        key: state.Digest,
+        result: error{OutOfMemory}!Outcome,
+    ) Prepared {
         const count: u32 = @intCast(self.waiters(key));
-        const failed = if (result) |outcome| blk: {
+        const prepared: Prepared = if (result) |outcome| blk: {
             if (self.find(key)) |index| {
                 release(outcome);
                 self.budget.?.give(outcome.size());
                 self.ready.items[index].held += count;
-            } else if (self.entryAvailable()) {
-                self.place(key, outcome, count);
-            } else {
-                release(outcome);
-                self.budget.?.give(outcome.size());
-                break :blk true;
+                break :blk .{ .value = self.ready.items[index].outcome };
             }
-            break :blk false;
+            if (self.entryAvailable()) {
+                self.place(key, outcome, count);
+                break :blk .{ .value = outcome };
+            }
+            self.budget.?.give(outcome.size());
+            break :blk .{ .value = outcome, .owned = true };
         } else |_| blk: {
             self.shed();
-            break :blk true;
+            break :blk .{ .value = .failed };
         };
         var index: usize = 0;
         while (index < self.waiting.items.len) {
@@ -470,9 +538,10 @@ pub const Preparations = struct {
             self.deliveries.appendAssumeCapacity(.{
                 .subject = item.subject,
                 .key = key,
-                .failed = failed,
+                .failed = prepared.owned or prepared.value == .failed,
             });
         }
+        return prepared;
     }
 
     fn insert(self: *Preparations, key: state.Digest, outcome: Outcome, held: u32) !bool {
@@ -629,7 +698,8 @@ test "preparations keep the first result of a key and release a duplicate" {
     try readyText(&pool, 1, 10, 0);
     const duplicate = try job_allocator.alloc(u8, 20);
     try std.testing.expect(try pool.claim(duplicate.len));
-    pool.settle(@splat(1), .{ .bytes = duplicate });
+    const kept = pool.settle(@splat(1), .{ .bytes = duplicate });
+    defer kept.deinit();
     try std.testing.expectEqual(@as(usize, 10), pool.lookup(@splat(1)).?.bytes.len);
     try std.testing.expectEqual(@as(usize, 1), pool.ready.items.len);
 }

@@ -5489,6 +5489,84 @@ fn checkPreparationText(
     try std.testing.expectEqualSlices(u8, reference.bytes, bytes);
 }
 
+fn inspectedSection(
+    fixture: *FairSchedulingFixture,
+    task: native.testing.state.Task,
+) ![]const u8 {
+    const reply = try fixture.service.workspaceCommand(fixture.frame, "read-shared", task.id, .{
+        .program = .{ .inspect = .{
+            .target = .{ .semantic_source = .{
+                .subject = .{ .controller = .{ .cut = .{
+                    .epoch = task.controller_epoch,
+                    .execution_revision = task.execution_revision,
+                } } },
+                .section = .{ .summary = .{} },
+            } },
+            .page = .{ .maximum = 97, .offset = 11 },
+        } },
+    });
+    try std.testing.expectEqual(.observed, reply.disposition);
+    return reply.observation_json.bytes;
+}
+
+fn releaseRenderForReader(
+    io: std.Io,
+    reader: *const std.atomic.Value(bool),
+    done: *const std.atomic.Value(bool),
+) void {
+    defer PreparationGate.released.store(true, .release);
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 60_000;
+    while (std.Io.Clock.awake.now(io).toMilliseconds() < deadline) {
+        if (reader.load(.acquire) or done.load(.acquire)) return;
+        io.sleep(.fromMilliseconds(1), .awake) catch return;
+    }
+}
+
+test "a synchronous section read shares the pending render and its page bytes" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const task = (try fixture.service.submit(fixture.frame, "shared-render", 0)).receipt.task;
+    var record = try fixture.service.task(fixture.frame, task);
+    defer record.deinit();
+    const pool = &fixture.service.preparations;
+    const expected = try inspectedSection(&fixture, record.value);
+    pool.abandon();
+    const started = pool.started;
+    pool.current = .{ .task = task };
+    try std.testing.expectError(error.PreparationPending, inspectedSection(&fixture, record.value));
+    pool.current = null;
+    PreparationGate.released.store(false, .release);
+    PreparationGate.entered.store(0, .release);
+    native.testing.preparation.gate = PreparationGate.hold;
+    defer native.testing.preparation.gate = null;
+    defer PreparationGate.released.store(true, .release);
+    try std.testing.expect(try pool.advance());
+    const deadline = std.Io.Clock.awake.now(fixture.io).toMilliseconds() + 10_000;
+    while (PreparationGate.entered.load(.acquire) == 0) {
+        if (std.Io.Clock.awake.now(fixture.io).toMilliseconds() >= deadline) return error.Timeout;
+        try fixture.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    var done: std.atomic.Value(bool) = .init(false);
+    const release = try std.Thread.spawn(.{}, releaseRenderForReader, .{
+        fixture.io, &pool.running.items[0].reader, &done,
+    });
+    const actual = read: {
+        defer release.join();
+        defer done.store(true, .release);
+        break :read try inspectedSection(&fixture, record.value);
+    };
+    try std.testing.expectEqualStrings(expected, actual);
+    try std.testing.expectEqual(started + 1, pool.started);
+    pool.current = .{ .task = task };
+    try std.testing.expectEqualStrings(expected, try inspectedSection(&fixture, record.value));
+    try std.testing.expectEqual(0, pool.deliveries.items.len);
+    try std.testing.expectEqual(started + 1, pool.started);
+    pool.current = null;
+}
+
 test "queued preparation inputs share the byte limit with results held for readers" {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
