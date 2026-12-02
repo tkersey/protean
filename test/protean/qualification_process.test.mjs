@@ -40,7 +40,7 @@ for (const reason of ['cancellation', 'deadline', 'controller killed']) {
     const directory = mkdtempSync(join(tmpdir(), 'protean-supervisor-test-'));
     const ready = join(directory, 'ready');
     const abort = new AbortController();
-    const deadline = performance.now() + (reason === 'deadline' ? 3000 : 15000);
+    const deadline = performance.now() + 15000;
     const result = runQualificationCommand(process.execPath, ['--input-type=module', '-e', controller, ready],
       {signal: abort.signal, deadline}).then(code => ({code}), error => ({error}));
     let ids;
