@@ -5035,6 +5035,70 @@ fn submitHeld(fixture: *FairSchedulingFixture, slot: usize) ![16]u8 {
     return id;
 }
 
+fn cancelShutdown(fixture: *FairSchedulingFixture, session: *native.Session(FairTypes)) !u8 {
+    var client: native.client.Client(FairTypes) = .{ .service = &fixture.service };
+    var connection: native.testing.Connection(FairTypes) = .{
+        .application = &fixture.application,
+        .artifact_identity = fixture.application.image_identity,
+        .instance = "cancel-shutdown",
+        .client = &client,
+        .shutdown = .cancel,
+    };
+    var transport = try native.testing.Transport.init(fixture.a, fixture.io, connection.limits);
+    defer transport.deinit();
+    var loop: native.testing.HostLoop(FairTypes) = .{
+        .connection = &connection,
+        .transport = &transport,
+        .worker = session,
+        .shutdown_at = transport.now(),
+    };
+    for (0..128) |_| {
+        try loop.progress(fixture.frame, transport.now(), .cancel);
+        if (loop.parked) return loop.code;
+    }
+    return error.ShutdownDidNotSettle;
+}
+
+test "cancel shutdown settles the ready task when another delivery is unknown" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    var first: [16]u8 = undefined;
+    var second: [16]u8 = undefined;
+    {
+        var session = try native.Session(FairTypes).init(&fixture.service);
+        defer expectCleanup(session.deinit());
+        defer sessionDrain(&fixture, &session);
+        FairCapture.gate = .{};
+        first = try submitHeld(&fixture, 0);
+        try sessionUntilHeld(&fixture, &session, 1);
+        second = (try fixture.service.submit(fixture.frame, "ready-to-cancel", 1)).receipt.task;
+        fixture.service.dispatch_gate = .held;
+        _ = try session.advance(fixture.frame);
+        try std.testing.expect((try fairOccurrence(&fixture, second)).state == .ready);
+        const worker = session.slots[0].worker.?;
+        worker.cancel();
+        const deadline = std.Io.Clock.awake.now(fixture.io).toMilliseconds() + 5000;
+        while (!worker.finished()) {
+            if (std.Io.Clock.awake.now(fixture.io).toMilliseconds() >= deadline)
+                return error.WorkerDidNotFinish;
+            try session.idleWait(.fromMilliseconds(1));
+        }
+        try std.testing.expectEqual(@as(u8, 2), try cancelShutdown(&fixture, &session));
+    }
+    try sessionPublicationReopen(&fixture);
+    try std.testing.expect((try fairOccurrence(&fixture, first)).state == .unknown);
+    var a = try fixture.service.task(fixture.frame, first);
+    defer a.deinit();
+    try std.testing.expect(!a.value.terminal());
+    var b = try fixture.service.task(fixture.frame, second);
+    defer b.deinit();
+    try std.testing.expectEqual(.cancelled, b.value.outcome_kind);
+    try std.testing.expectEqual(1, FairCapture.acquisitions);
+}
+
 test "public session completes another agent while held acquisitions are outstanding" {
     for ([_]u32{ 1, 2 }) |held_count| {
         var fixture: FairSchedulingFixture = .{};

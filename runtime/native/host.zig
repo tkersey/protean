@@ -1255,8 +1255,13 @@ fn shutdownDisposition(code: u8, settled: bool, delivery_pending: bool) u8 {
     if (delivery_pending) return 74;
     return if (code == 0 and !settled) 2 else code;
 }
-fn shutdownCanPark(mode: Shutdown, code: u8, pump_idle: bool, placement_active: bool) bool {
-    return mode == .park or code != 0 or (pump_idle and !placement_active);
+fn shutdownCanPark(
+    mode: Shutdown,
+    pump_failed: bool,
+    pump_idle: bool,
+    placement_active: bool,
+) bool {
+    return mode == .park or pump_failed or (pump_idle and !placement_active);
 }
 fn humanCanPark(worker_live: bool, runnable: bool, placement_active: bool) bool {
     return !worker_live and !runnable and !placement_active;
@@ -1266,10 +1271,10 @@ test "cancel shutdown retains placement activity until quiescence or failure" {
         for ([_]bool{ false, true }) |placement_active| {
             try std.testing.expectEqual(
                 idle and !placement_active,
-                shutdownCanPark(.cancel, 0, idle, placement_active),
+                shutdownCanPark(.cancel, false, idle, placement_active),
             );
-            try std.testing.expect(shutdownCanPark(.park, 0, idle, placement_active));
-            try std.testing.expect(shutdownCanPark(.cancel, 74, idle, placement_active));
+            try std.testing.expect(shutdownCanPark(.park, false, idle, placement_active));
+            try std.testing.expect(shutdownCanPark(.cancel, true, idle, placement_active));
             for ([_]bool{ false, true }) |worker_live| {
                 try std.testing.expectEqual(
                     !worker_live and idle and !placement_active,
@@ -1563,7 +1568,7 @@ fn serve(
         if (try host.tick(arena.allocator())) |code| return code;
     }
 }
-fn HostLoop(comptime Types: type) type {
+pub fn HostLoop(comptime Types: type) type {
     return struct {
         transport: *transport_api.Transport,
         connection: *Connection(Types),
@@ -1572,6 +1577,7 @@ fn HostLoop(comptime Types: type) type {
         code: u8 = 0,
         writable: bool = true,
         cancelled_owned: bool = false,
+        pump_failed: bool = false,
         parked: bool = false,
         closed_notice: bool = false,
         progressed: bool = false,
@@ -1748,7 +1754,7 @@ fn HostLoop(comptime Types: type) type {
                 self.progressed = true;
             }
         }
-        fn progress(self: *@This(), frame: std.mem.Allocator, time: i64, mode: Shutdown) !void {
+        pub fn progress(self: *@This(), frame: std.mem.Allocator, time: i64, mode: Shutdown) !void {
             if (self.connection.client) |client| {
                 const service = client.service;
                 const slot = self.worker.?;
@@ -1777,7 +1783,7 @@ fn HostLoop(comptime Types: type) type {
                     !slot.busy() and
                     shutdownCanPark(
                         mode,
-                        self.code,
+                        self.pump_failed,
                         pump_idle,
                         service.placementActive(),
                     ))
@@ -1814,11 +1820,12 @@ fn HostLoop(comptime Types: type) type {
             mode: Shutdown,
             slot: *Session(Types),
         ) !bool {
-            if (self.parked or (self.shutdown_at != null and
-                (mode != .cancel or self.code != 0))) return true;
+            if (self.parked or self.pump_failed or
+                (self.shutdown_at != null and mode == .park)) return true;
             const step = slot.advance(frame) catch |err| {
                 if (self.shutdown_at == null) self.shutdown_at = time;
                 _ = reportFailure(err);
+                self.pump_failed = true;
                 self.code = if (err == error.Denied) 2 else 74;
                 return true;
             };
