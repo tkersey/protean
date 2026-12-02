@@ -118,8 +118,36 @@ pub const PairState = extern struct {
     first32_publications_compared: u64 = 0,
     first32_refusals_compared: u64 = 0,
 
+    pending_publications: u64 = 0,
+
     fn probationary(self: *const PairState) bool {
-        return self.publications - self.omitted_publications < probation;
+        return self.compared_publications < probation;
+    }
+
+    fn needsPublication(self: *const PairState) bool {
+        return self.pending_publications < probation -| self.compared_publications;
+    }
+
+    pub fn fromRow(
+        a: std.mem.Allocator,
+        store: *@import("store.zig").Store,
+        bytes: []const u8,
+    ) !PairState {
+        if (bytes.len == @sizeOf(PairState)) return std.mem.bytesToValue(PairState, bytes);
+        const legacy_size = @offsetOf(PairState, "pending_publications");
+        if (bytes.len != legacy_size) return error.CorruptState;
+        var value: PairState = undefined;
+        @memcpy(std.mem.asBytes(&value)[0..legacy_size], bytes);
+        value.pending_publications = 0;
+        if (value.mandatory == 0) return value;
+        const jobs = try store.certifications(a, @backingInt(Kind.job));
+        defer free(a, jobs);
+        for (jobs) |raw| {
+            const job = try decode(Job, raw);
+            if (job.obligation == .probation and job.outcome == .publication and
+                std.meta.eql(job.pair, value.pair)) value.pending_publications += 1;
+        }
+        return value;
     }
 
     fn advance(self: *PairState, outcome: Outcome) bool {
@@ -764,7 +792,7 @@ pub const Owner = struct {
         const rows = try store.certifications(self.allocator, @backingInt(Kind.pair));
         defer free(self.allocator, rows);
         for (rows) |row| {
-            const value = try decode(PairState, row);
+            const value = try PairState.fromRow(self.allocator, store, row);
             if (value.fenced != 0) try Certification.importFence(self.host, value.pair.toPair());
         }
     }
@@ -808,7 +836,7 @@ pub const Owner = struct {
             std.mem.asBytes(&code),
         ) orelse return .{ .pair = code };
         defer self.allocator.free(bytes);
-        return decode(PairState, bytes);
+        return PairState.fromRow(self.allocator, &self.namespace.store, bytes);
     }
 
     fn put(self: *Owner, kind: Kind, id: []const u8, value: anytype) !void {
@@ -993,7 +1021,7 @@ pub const Owner = struct {
         const value = try self.pairState(pair);
         if (value.fenced != 0) return .skipped;
         const registered = try self.register(pair.artifact, source);
-        if (value.probationary() and registered) return self.selectMandatory();
+        if (value.needsPublication() and registered) return self.selectMandatory();
         const held = try self.currentHold(subject.task);
         if (!registered and !held) return .{ .omitted = .no_program_slot };
         if (held) return self.selectMandatory();
@@ -1798,7 +1826,10 @@ pub const Owner = struct {
         try self.persistObservation(subject.task, pair);
         var value = try self.pairState(pair);
         var queued = false;
-        const probationary = value.probationary();
+        const probationary = switch (outcome) {
+            .publication => value.needsPublication(),
+            .refusal => value.probationary(),
+        };
         const capture = if (arrival == .capture) arrival.capture else null;
         const adaptive_capture = if (capture) |attempt|
             !probationary and held == null and attempt.record != null
@@ -1816,7 +1847,7 @@ pub const Owner = struct {
             value.hold_nanoseconds +|= compared.cost;
             value.hold_wall_nanoseconds +|= compared.wall;
             value.agreements += 1;
-            if (probationary) value.compared(outcome, @intFromBool(first32));
+            if (value.probationary()) value.compared(outcome, @intFromBool(first32));
         } else if (capture) |attempt| {
             queued = try self.oblige(
                 &value,
@@ -1891,7 +1922,10 @@ pub const Owner = struct {
             .queued_at = self.wall(),
         };
         if (probationary) {
-            if (outcome == .refusal) value.probation_refusals += 1;
+            switch (outcome) {
+                .publication => value.pending_publications += 1,
+                .refusal => value.probation_refusals += 1,
+            }
             value.mandatory += 1;
         } else if (selected != null) {
             value.selected += 1;
@@ -2502,6 +2536,10 @@ pub const Owner = struct {
             .reason = .capture,
         } };
         if (job.obligation == .probation) {
+            if (job.outcome == .publication) {
+                std.debug.assert(value.pending_publications > 0);
+                value.pending_publications -= 1;
+            }
             if (verdict == .incomplete) switch (job.outcome) {
                 .publication => value.omitted_publications += 1,
                 .refusal => value.omitted_refusals += 1,
@@ -2547,7 +2585,8 @@ pub const Owner = struct {
         defer free(a, rows);
         const list = try a.alloc(PairState, rows.len);
         errdefer a.free(list);
-        for (rows, list) |row, *value| value.* = try decode(PairState, row);
+        for (rows, list) |row, *value|
+            value.* = try PairState.fromRow(a, &self.namespace.store, row);
         return list;
     }
 

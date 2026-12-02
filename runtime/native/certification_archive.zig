@@ -17,7 +17,7 @@ pub fn collect(
     try @import("tasks/request_stage.zig").requireParked(a, store, task);
     var fenced: std.ArrayList(state.ArchiveFence) = .empty;
     for (try rows(a, store, .pair)) |row| {
-        const value = try decode(PairState, row);
+        const value = try PairState.fromRow(a, store, row);
         if (value.fenced == 0) continue;
         try fenced.append(a, .{ .pair = pairOf(value.pair), .witness = witnessOf(value.witness) });
     }

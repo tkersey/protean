@@ -311,8 +311,10 @@ needs before disposing of a held request. Unknown
 external delivery cannot be automatically retried or declared cancelled. Cleanup failure and incomplete
 shutdown remain distinct from application failure.
 
-Each rewritten pair stays in probation until 32 publications have queued a
-mandatory capture or received a matching hold comparison. Publications continue
+Each rewritten pair stays in probation until 32 publications have completed a
+mandatory comparison with agreement or mismatch, or received a matching hold
+comparison. Pending mandatory publications reserve slots until their comparisons
+finish. Publications continue
 when all prepared program slots are pinned. The next available capture resumes
 probation immediately, even while earlier jobs await comparison. Certification
 retains the first 16 refusal captures awaiting writable settlement per namespace

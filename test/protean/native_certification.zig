@@ -1026,6 +1026,7 @@ fn delegateBurst(service: anytype, pair: certification.Pair) !certification.Key 
         .publications = certification.probation,
         .ordinal = certification.probation,
         .mandatory = certification.probation,
+        .compared_publications = certification.probation,
     };
     try ns.store.begin();
     try ns.store.putCertification(
@@ -1930,7 +1931,7 @@ test "native_certification. final funded replays release closed task accounts" {
     }
 }
 
-fn overlapLastProbationTurn(service: anytype, guest: *evaluator.Program) !void {
+fn overlapProbation(service: anytype, guest: *evaluator.Program) !certification.Pair {
     const a = std.testing.allocator;
     const owner = service.certifier.?;
     for (1..certification.probation) |revision|
@@ -1961,13 +1962,54 @@ fn overlapLastProbationTurn(service: anytype, guest: *evaluator.Program) !void {
     try std.testing.expectEqual(32, row.mandatory);
     try std.testing.expectEqual(1, row.unchecked);
     try std.testing.expectEqual(0, row.overflow);
+    return used.pair;
+}
+
+fn overlapLastProbationTurn(service: anytype, guest: *evaluator.Program) !void {
+    const pair = try overlapProbation(service, guest);
     try std.testing.expect(!try publishUnderPressure(service, guest, 33, true));
     try std.testing.expectEqual(32, try drain(service));
-    try std.testing.expectEqual(32, (try owner.pairState(used.pair)).first32_publications_compared);
+    const row = try service.certifier.?.pairState(pair);
+    try std.testing.expectEqual(32, row.first32_publications_compared);
 }
 
 test "native_certification. the last probation slot follows settlement order under overlap" {
     try withGuestProgram(overlapLastProbationTurn);
+}
+
+fn drainIncompleteOverlap(service: anytype, guest: *evaluator.Program) !void {
+    const pair = try overlapProbation(service, guest);
+    const owner = service.certifier.?;
+    owner.probe.verdict = incompleteComparison;
+    try std.testing.expect(try service.certify());
+    owner.probe.verdict = null;
+    try std.testing.expectEqual(31, try drain(service));
+    const state = try owner.pairState(pair);
+    try std.testing.expectEqual(31, state.compared_publications);
+    try std.testing.expectEqual(1, state.omitted_publications);
+}
+
+fn replaceIncompletePublication(service: anytype, guest: *evaluator.Program) !void {
+    try std.testing.expect(try publishUnderPressure(service, guest, 34, true));
+    const owner = service.certifier.?;
+    const job = try onlyJob(owner);
+    try std.testing.expectEqual(.probation, job.obligation);
+    try std.testing.expectEqual(.publication, job.outcome);
+    try std.testing.expectEqual(1, try drain(service));
+    try std.testing.expectEqual(32, (try owner.pairState(job.pair.toPair())).compared_publications);
+    try std.testing.expect(!try publishUnderPressure(service, guest, 35, true));
+}
+
+test "native_certification. an incomplete comparison reopens a mandatory publication slot" {
+    const a = std.testing.allocator;
+    var resident: FairFixture = undefined;
+    try resident.init(a, &fairDeclarations());
+    defer resident.deinit();
+    var target: IdentityFixture = undefined;
+    try target.init(a, &.{});
+    defer target.deinit();
+    try guestSession(&resident, &target, drainIncompleteOverlap);
+    try guestSession(&resident, &target, replaceIncompletePublication);
 }
 
 fn stopBurningSlice(
@@ -2368,6 +2410,11 @@ fn withGuestProgram(comptime run: anytype) !void {
     var target: IdentityFixture = undefined;
     try target.init(a, &.{});
     defer target.deinit();
+    try guestSession(&resident, &target, run);
+}
+
+fn guestSession(resident: *FairFixture, target: *IdentityFixture, comptime run: anytype) !void {
+    const a = std.testing.allocator;
     var namespace = try native.Namespace.open(a, std.testing.io, try resident.path("turn"));
     defer expectCleanup(namespace.close());
     try namespace.store.begin();
