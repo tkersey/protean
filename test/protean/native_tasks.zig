@@ -5237,12 +5237,94 @@ test "public session refuses a worker start on an unsealed head" {
     try fixture.initAssets();
     try fixture.initHandlers();
     try fixture.initOwner();
-    _ = try fixture.namespace.sealedHead();
+    const a = fixture.frame;
+    const service = &fixture.service;
+    const accepted = try service.submit(a, "unsealed-worker", 1);
+    {
+        var session = try native.Session(FairTypes).init(service);
+        defer expectCleanup(session.deinit());
+        service.dispatch_gate = .held;
+        for (0..8) |_| _ = try session.tick(a);
+        service.dispatch_gate = .unrestricted;
+        try fixture.temporary.dir.hardLink(
+            "state/seal",
+            fixture.temporary.dir,
+            "state/seal.link",
+            fixture.io,
+            .{},
+        );
+        defer expectCleanup(fixture.temporary.dir.deleteFile(fixture.io, "state/seal.link"));
+        try std.testing.expectError(error.UnsafeStatePath, session.advance(a));
+        try std.testing.expectError(error.Unsealed, fixture.namespace.sealedHead());
+        try std.testing.expect(!session.busy() and service.attempts.idle());
+        try std.testing.expectEqual(0, FairCapture.acquisitions);
+    }
+    try sessionPublicationReopen(&fixture);
+    var task = try service.task(a, accepted.receipt.task);
+    defer task.deinit();
+    const id = task.value.current_occurrence orelse return error.MissingOccurrence;
+    const bytes = (try fixture.namespace.store.recordBytes(a, "occurrence", id, task.value.id)).?;
+    var saved = try protean.contracts.decodeOwned(native.testing.occurrence.Occurrence, a, bytes);
+    defer saved.deinit();
+    try std.testing.expect(saved.value.state == .not_sent);
+    var page = try service.attemptPage(a, task.value.id, task.value.revision, null, 1);
+    defer page.deinit();
+    try std.testing.expectEqual(1, page.attempts.len);
+    try std.testing.expectEqualDeep(saved.value.state.not_sent.id, page.attempts[0].id);
+    try std.testing.expectEqual(.definitely_not_sent, page.attempts[0].capture.?.disposition);
+    try std.testing.expectEqual(1, try fixture.namespace.store.capabilityAttempts(
+        task.value.id,
+        "fair.leaf.v1",
+    ));
+    try std.testing.expectEqual(0, FairCapture.acquisitions);
+    const head = try fixture.namespace.sealedHead();
+    try std.testing.expectEqualDeep(fixture.namespace.store.head, head.head);
+}
+
+test "worker start rejects unsealed and stale attempts and executes the retained dispatch" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const service = &fixture.service;
+    _ = try service.submit(fixture.frame, "retained-dispatch", 1);
+    const work = for (0..8) |_| {
+        const step = try service.pump(fixture.frame);
+        if (step == .work) break step.work;
+    } else return error.DispatchNotReached;
+    const worker = try native.testing.Worker.init(fixture.a, fixture.io);
+    defer expectCleanup(worker.deinit(fixture.a));
+    {
+        var forged = work;
+        forged.task[0] ^= 1;
+        forged.attempt[0] ^= 1;
+        forged.sealed_at = fixture.namespace.store.sealed_generation.?;
+        _ = try service.attempts.insert(forged);
+        defer service.attempts.discard(forged);
+        try std.testing.expectError(
+            error.Unsealed,
+            worker.start(forged, service, null),
+        );
+    }
     _ = try stageBoundaryFixture(&fixture);
-    try std.testing.expectError(error.Unsealed, fixture.namespace.sealedHead());
+    try std.testing.expectError(error.Unsealed, worker.start(work, service, null));
+    try std.testing.expect(worker.future == null);
     try fixture.namespace.barrier();
-    const sealed = try fixture.namespace.sealedHead();
-    try std.testing.expectEqualDeep(fixture.namespace.store.head, sealed.head);
+    var swapped = work;
+    swapped.attempt[0] ^= 1;
+    try std.testing.expectError(
+        error.StaleOccurrence,
+        worker.start(swapped, service, null),
+    );
+    try std.testing.expect(worker.future == null);
+    swapped = work;
+    swapped.request = "";
+    try worker.start(swapped, service, null);
+    try awaitLookup(fixture.io, worker);
+    defer expectCleanup(worker.release());
+    try service.completeWork(fixture.frame, work, worker.result.?);
+    try std.testing.expectEqual(1, FairCapture.acquisitions);
 }
 
 const PreparationGate = struct {
@@ -6931,7 +7013,7 @@ fn retainedCaptureGeneration(
     defer expectCleanup(service.close(frame));
     var client: native.client.Client(FairTypes) = .{ .service = &service };
     if (generation == 0) {
-        try produceRetainedCapture(a, io, frame, &service, &client, profile, scenario, observed);
+        try produceRetainedCapture(a, io, frame, &service, &client, scenario, observed);
     } else {
         try checkRetainedCapture(frame, &service, &client, &namespace, observed);
     }
@@ -6943,7 +7025,6 @@ fn produceRetainedCapture(
     frame: std.mem.Allocator,
     service: *native.tasks.Service(FairTypes),
     client: *native.client.Client(FairTypes),
-    profile: native.tasks.Profile,
     scenario: RetainedCaptureCase,
     observed: *RetainedCaptureObservation,
 ) !void {
@@ -6958,7 +7039,6 @@ fn produceRetainedCapture(
             io,
             frame,
             service,
-            profile,
             scenario,
             observed.task_id,
             work,
@@ -6989,7 +7069,6 @@ fn recoverRetainedCapture(
     io: std.Io,
     frame: std.mem.Allocator,
     service: *native.tasks.Service(FairTypes),
-    profile: native.tasks.Profile,
     scenario: RetainedCaptureCase,
     task_id: [16]u8,
     work: native.tasks.Work,
@@ -7006,7 +7085,7 @@ fn recoverRetainedCapture(
         work.attempt,
         if (scenario == .pure_reply) .rederive else .lookup,
     );
-    if (scenario == .pure_reply) try finishRetainedPure(a, io, frame, service, profile);
+    if (scenario == .pure_reply) try finishRetainedPure(a, io, frame, service);
     if (scenario == .verified_capture) try finishRetainedCapture(frame, service);
 }
 
@@ -7015,13 +7094,11 @@ fn finishRetainedPure(
     io: std.Io,
     frame: std.mem.Allocator,
     service: *native.tasks.Service(FairTypes),
-    profile: native.tasks.Profile,
 ) !void {
     const computation = (try service.pump(frame)).work;
     const worker = try native.testing.Worker.init(a, io);
     defer expectCleanup(worker.deinit(a));
-    const sealed = try service.namespace.sealedHead();
-    try worker.start(computation, profile.authority, null, sealed, null);
+    try worker.start(computation, service, null);
     try awaitLookup(io, worker);
     defer expectCleanup(worker.release());
     try service.completeWork(frame, computation, worker.result.?);
@@ -7597,13 +7674,7 @@ const PureRecoveryFixture = struct {
         self.work = (try self.service.pump(self.frame)).work;
         self.worker = try native.testing.Worker.init(self.a, self.io);
         self.worker_live = true;
-        try self.worker.start(
-            self.work,
-            self.profile.authority,
-            null,
-            try self.namespace.sealedHead(),
-            null,
-        );
+        try self.worker.start(self.work, &self.service, null);
         self.worker_started = true;
         try std.testing.expect(!try self.service.shouldCancelWork(self.work));
     }
@@ -8323,13 +8394,7 @@ const ReceiptLookupHarness = struct {
         const work = (try h.service.pump(h.frame)).work;
         h.worker = try native.testing.Worker.init(h.a, h.io);
         h.original_work = work;
-        try h.worker.?.start(
-            work,
-            h.service.profile.authority,
-            &h.fixture,
-            try h.service.namespace.sealedHead(),
-            null,
-        );
+        try h.worker.?.start(work, &h.service, null);
         const deadline = std.Io.Clock.awake.now(h.io).toMilliseconds() + 5000;
         while (!h.fixture.started.load(.acquire)) {
             if (std.Io.Clock.awake.now(h.io).toMilliseconds() >= deadline) return error.TestTimeout;
@@ -8732,13 +8797,7 @@ const ReceiptLookupHarness = struct {
         );
         const proof_work = (try h.service.pump(h.frame)).work;
         h.fixture.kind = .not_sent;
-        try h.worker.?.start(
-            proof_work,
-            h.service.profile.authority,
-            &h.fixture,
-            try h.service.namespace.sealedHead(),
-            null,
-        );
+        try h.worker.?.start(proof_work, &h.service, null);
         try awaitLookup(h.io, h.worker.?);
         try h.service.completeWork(h.frame, proof_work, h.worker.?.result.?);
         try h.worker.?.release();

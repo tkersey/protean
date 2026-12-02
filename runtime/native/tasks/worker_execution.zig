@@ -798,15 +798,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 compiler_input.?,
             );
             try effectSchedule(self, a, value, pending, .active, null);
-            try self.attempts.insert(work);
+            const issued = try self.attempts.insert(work);
             errdefer self.attempts.discard(work);
+            const journal = store(self);
+            std.debug.assert(journal.dispatching == null);
+            journal.dispatching = .{ .id = attempt, .sealed_at = &issued.sealed_at };
+            defer journal.dispatching = null;
             try persist(self, a, value.*, initial.revision, "effect.dispatch", .preserve);
-            subjectRemove(self, .{
-                .task = value.id,
-                .work = pending.work,
-                .residual = pending.residual,
-            });
-            return .{ .work = work };
+            subjectRemove(self, work.subject());
+            return .{ .work = issued.* };
         }
         fn publishPreparation(
             self: *Self,
@@ -1521,10 +1521,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn currentWork(self: *Self, work: Work) !*Work {
             if (!same(&self.owner_epoch, &work.owner_epoch)) return error.StaleOccurrence;
-            const current = self.attempts.find(work.subject()) orelse
-                return error.StaleOccurrence;
-            if (!current.sameAttempt(work)) return error.StaleOccurrence;
-            return current;
+            return self.attempts.retained(work);
         }
         fn releaseWork(self: *Self, work: Work) void {
             const released = self.attempts.take(work) orelse return;
@@ -1806,14 +1803,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn retainNonTransmission(self: *Self, work: Work) !void {
             if (work.entry.declaration.capture == null) return;
             const prepared = work.prepared orelse return error.InvalidPreparedRequest;
-            try store(self).createRecord(state.Capture, "capture", work.attempt, work.task, .{
-                .task = work.task,
-                .occurrence = work.occurrence,
-                .attempt = work.attempt,
-                .request = try store(self).putObject(prepared),
-                .response = null,
-                .disposition = .definitely_not_sent,
-            });
+            try store(self).recordNotSent(
+                work.task,
+                work.occurrence,
+                work.attempt,
+                try store(self).putObject(prepared),
+            );
         }
     };
 }

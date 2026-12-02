@@ -156,14 +156,7 @@ pub fn Session(comptime Types: type) type {
         fn start(self: *Self, slot: *Slot, work: tasks.Work) !void {
             const held = slot.worker.?;
             held.work = work;
-            const sealed = try self.service.namespace.sealedHead();
-            try held.start(
-                work,
-                self.service.profile.authority,
-                self.service.profile.environment,
-                sealed,
-                &self.mailbox,
-            );
+            try held.start(work, self.service, &self.mailbox);
         }
 
         pub fn tick(self: *Self, frame: std.mem.Allocator) !Progress {

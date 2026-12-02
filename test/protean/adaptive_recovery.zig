@@ -465,6 +465,15 @@ fn checkCatalogReuse(
     );
     var registry = try native.Registry.init(a, &.{declaration});
     defer registry.deinit();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var buffer: [4096]u8 = undefined;
+    const directory = buffer[0..try temporary.dir.realPath(std.testing.io, &buffer)];
+    const path = try std.fmt.allocPrint(a, "{s}/worker", .{directory});
+    var namespace = try native.Namespace.open(a, std.testing.io, path);
+    defer expectCleanup("tool namespace.close", namespace.close());
+    var service = try ToolOwner.open(a, &namespace, registry, &tool);
+    defer expectCleanup("tool service.close", service.close(a));
     var memory: AllocationBudget = .{
         .parent = std.testing.allocator,
         .limit = std.math.maxInt(usize),
@@ -475,7 +484,7 @@ fn checkCatalogReuse(
         try std.testing.expect(worker.tools.host == null);
         var held: ?*kosmos.Host = null;
         for ([_]bool{ false, true, false }, 1..) |fail_output, serial| {
-            try checkToolOccurrence(a, worker, registry.entries[0], &tool, fail_output, serial);
+            try checkToolOccurrence(a, worker, &service, fail_output, serial);
             const host = worker.tools.host orelse return error.MissingWorkerHost;
             if (held) |previous| try std.testing.expect(previous == host);
             held = host;
@@ -498,40 +507,106 @@ fn checkCatalogReuse(
     try std.testing.expectEqual(0, memory.live);
 }
 
+const ToolOwner = struct {
+    pub const Input = bool;
+    pub const Output = u64;
+    pub const Failure = void;
+    pub const Message = void;
+    pub const application_id = "worker-tool-test";
+    pub const input_schema_id = "worker-tool.input";
+    pub const output_schema_id = "worker-tool.output";
+    pub const failure_schema_id = "worker-tool.failure";
+    pub const message_schema_id = "worker-tool.message";
+
+    pub fn emit(ctx: protean.Context) !horos.source.Module {
+        const b = ctx.builder;
+        const tool = try ctx.external(
+            "test.tool.run",
+            try ctx.schema(bool),
+            try ctx.schema(u64),
+            .read,
+        );
+        const effect = try horos.authoring.interop.operationId(ctx.author, tool);
+        const entry = try b.declare(&.{try b.scalar(bool)}, try b.scalar(u64), &.{effect}, &.{});
+        try b.define(entry, try b.term(.{ .perform = .{
+            .effect = effect,
+            .payload = try b.reference(b.parameter(entry, 0)),
+        } }));
+        return b.module(entry, try b.scalar(void));
+    }
+
+    fn open(
+        a: std.mem.Allocator,
+        namespace: *native.Namespace,
+        registry: native.Registry,
+        tool: *ReusedTool,
+    ) !native.tasks.Service(ToolOwner) {
+        var compiled = try protean.compile(a, protean.system(.{
+            .InitialArgs = Input,
+            .Result = Output,
+            .Failure = Failure,
+            .application = ToolOwner,
+        }));
+        defer compiled.deinit();
+        const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.image()));
+        _ = try horos.data.program_image.encode(a, compiled.image(), image);
+        var admitted = try horos.data.program_image.Admitted.decode(a, image);
+        defer admitted.deinit();
+        const manifest = try @import("native_test_support.zig").ownerManifest(
+            a,
+            image,
+            admitted.identity(),
+            application_id,
+        );
+        const app = try a.create(native.discovery.Application);
+        app.* = .{
+            .arena = .init(a),
+            .metadata = .null,
+            .manifest = (try native.json.parse(a, manifest, .{})).value,
+            .manifest_id = "unit",
+            .image = .of(image),
+            .image_identity = admitted.identity(),
+        };
+        var profile: native.tasks.Profile = .{
+            .id = "tool-policy",
+            .bytes = "frozen-policy",
+            .runtime_identity = @splat(1),
+            .environment = tool,
+            .authority = .{ .grants = &.{}, .principal = "test", .tenant = "test" },
+        };
+        const grant = try a.alloc(native.registry.Grant, 1);
+        grant[0] = .{
+            .identity = "test.tool.run",
+            .resource_role = "catalog",
+            .resource_identity = try profile.resourceIdentity(a, admitted.identity()),
+        };
+        profile.authority.grants = grant;
+        return native.tasks.Service(ToolOwner).init(a, std.testing.io, namespace, .{
+            .image = image,
+            .application = application_id,
+            .manifest = manifest,
+        }, app, registry, profile);
+    }
+};
+
 fn checkToolOccurrence(
     a: std.mem.Allocator,
     worker: *native.testing.Worker,
-    entry: native.registry.Entry,
-    tool: *ReusedTool,
+    service: *native.tasks.Service(ToolOwner),
     fail_output: bool,
     serial: usize,
 ) !void {
-    const request = try protocol.request(.{
-        .program_identity = @splat(1),
-        .pending_state_digest = @splat(@intCast(serial)),
-        .effect = 0,
-        .semantic_identity = entry.declaration.identity,
-        .payload_schema = entry.payload_schema,
-        .resume_schema = entry.resume_schema,
-        .payload = try protean.contracts.encodeOwned(bool, a, fail_output),
-    });
-    try worker.start(.{
-        .owner_epoch = @splat(3),
-        .task = catalog_task,
-        .occurrence = request.request_identity,
-        .attempt = @splat(@intCast(serial)),
-        .request = try protocol.encodeOwned(protocol.Request, a, request),
-        .profile = "frozen-policy",
-        .entry = entry,
-        .cleanup = false,
-    }, .{ .principal = "test", .tenant = "test", .grants = &.{} }, tool, .{ .head = .{
-        .generation = 0,
-        .parent = @splat(0),
-        .digest = @splat(0),
-    } }, null);
+    const operation = try std.fmt.allocPrint(a, "tool-{d}", .{serial});
+    _ = try service.submit(a, operation, fail_output);
+    const work = for (0..32) |_| {
+        const step = try service.pump(a);
+        if (step == .work) break step.work;
+    } else return error.MissingToolWork;
+    try worker.start(work, service, null);
     while (!worker.finished()) try worker.io.sleep(.fromMilliseconds(1), .awake);
     try worker.join();
     defer expectCleanup("tool worker release", worker.release());
+    try service.completeWork(a, work, worker.result.?);
     if (fail_output) {
         try std.testing.expectEqual(error.OutOfMemory, worker.failure.?);
         try std.testing.expect(worker.result.? == .unknown);
@@ -2342,13 +2417,7 @@ fn runRecoveryDerivation(comptime _: RecoveryProbe, context: anytype) !void {
     const computation = (try fixture.service.pump(frame)).work;
     const worker = try native.testing.Worker.init(fixture.a, fixture.io);
     defer expectCleanup("worker.deinit", worker.deinit(fixture.a));
-    try worker.start(
-        computation,
-        fixture.profile.authority,
-        null,
-        try fixture.service.namespace.sealedHead(),
-        null,
-    );
+    try worker.start(computation, fixture.service, null);
     const deadline = std.Io.Clock.awake.now(fixture.io).toMilliseconds() + 5000;
     while (!worker.finished()) {
         if (std.Io.Clock.awake.now(
@@ -3100,13 +3169,7 @@ fn refuseTruncatedBuild(
 ) !void {
     const worker = try native.testing.Worker.init(fixture.a, fixture.io);
     defer expectCleanup("worker.deinit", worker.deinit(fixture.a));
-    try worker.start(
-        work,
-        fixture.profile.authority,
-        null,
-        try fixture.service.namespace.sealedHead(),
-        null,
-    );
+    try worker.start(work, fixture.service, null);
     while (!worker.finished()) try fixture.io.sleep(.fromMilliseconds(1), .awake);
     try worker.join();
     defer expectCleanup("worker.release", worker.release());
@@ -3151,13 +3214,7 @@ fn captureWorkspaceBuild(
     const c = protean.contracts;
     const worker = try native.testing.Worker.init(fixture.a, fixture.io);
     defer expectCleanup("worker.deinit", worker.deinit(fixture.a));
-    try worker.start(
-        work,
-        fixture.profile.authority,
-        null,
-        try fixture.service.namespace.sealedHead(),
-        null,
-    );
+    try worker.start(work, fixture.service, null);
     while (!worker.finished()) try fixture.io.sleep(.fromMilliseconds(1), .awake);
     try worker.join();
     defer expectCleanup("worker.release", worker.release());

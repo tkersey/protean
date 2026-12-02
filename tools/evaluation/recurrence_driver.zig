@@ -610,17 +610,7 @@ const Driver = struct {
                 try self.service.notSent(a, next.work);
                 return error.ScriptedFixtureOnly;
             }
-            const sealed = self.service.namespace.sealedHead() catch |err| {
-                try self.service.notSent(a, next.work);
-                return err;
-            };
-            self.worker.start(
-                next.work,
-                self.service.profile.authority,
-                self.service.profile.environment,
-                sealed,
-                null,
-            ) catch |err| {
+            self.worker.start(next.work, self.service, null) catch |err| {
                 try self.service.notSent(a, next.work);
                 return err;
             };

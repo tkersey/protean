@@ -60,17 +60,7 @@ fn performWork(
     slot: *Worker,
     work: tasks.Work,
 ) !void {
-    const sealed = service.namespace.sealedHead() catch |err| {
-        try service.notSent(frame, work);
-        return err;
-    };
-    slot.start(
-        work,
-        service.profile.authority,
-        service.profile.environment,
-        sealed,
-        null,
-    ) catch |err| {
+    slot.start(work, service, null) catch |err| {
         try service.notSent(frame, work);
         return err;
     };

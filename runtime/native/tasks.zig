@@ -49,6 +49,7 @@ const RuntimeCache = task_types.RuntimeCache;
 pub fn Service(comptime Types: type) type {
     return struct {
         const Self = @This();
+        pub const ApplicationTypes = Types;
         allocator: std.mem.Allocator,
         io: std.Io,
         namespace: *Namespace,

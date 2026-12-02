@@ -161,6 +161,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var parent = try self.task(a, task_id);
             defer parent.deinit();
             if (pending.value.state == .dispatching) {
+                if (try recoverUnstarted(self, a, parent.value, pending.value)) return;
                 try recoverDispatchedResidual(
                     self,
                     a,
@@ -197,6 +198,47 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .interrupted,
                 );
             }
+        }
+        fn recoverUnstarted(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            pending: occurrence.Occurrence,
+        ) !bool {
+            const attempt = pending.state.dispatching.id;
+            if (!try store(self).dispatchWasUnsealed(attempt)) return false;
+            const lost = try occurrence.notSent(pending, .{
+                .task = parent.id,
+                .id = pending.id,
+                .work = pending.work,
+                .residual = pending.residual,
+                .request = pending.request,
+            }, attempt);
+            var value = parent;
+            value.revision = try std.math.add(u64, parent.revision, 1);
+            try store(self).begin();
+            defer store(self).rollback();
+            const database = store(self);
+            try database.putRecord(occurrence.Occurrence, "occurrence", lost.id, parent.id, lost);
+            var saved = try record(self, state.Attempt, a, "attempt", attempt, parent.id);
+            defer saved.deinit();
+            if (saved.value.operation != .workspace_build) {
+                if (saved.value.prepared) |prepared| try database.recordNotSent(
+                    parent.id,
+                    lost.id,
+                    attempt,
+                    prepared,
+                );
+            }
+            try database.consumeUnsealedDispatch(attempt);
+            try effectSchedule(self, a, &value, pending, .parked, .unavailable_environment);
+            if (pending.work == null and pending.residual == null) {
+                value.schedule = .parked;
+                value.blocker = .unavailable_environment;
+                try event(self, &value, .blocked, "{}");
+            }
+            try persist(self, a, value, parent.revision, "effect.recover-not-sent", .preserve);
+            return true;
         }
         fn recoverDispatchedResidual(
             self: *Self,
@@ -247,6 +289,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         try record(self, occurrence.Occurrence, a, "occurrence", current, task_id);
                     defer pending.deinit();
                     if (pending.value.state != .dispatching) continue;
+                    if (try recoverUnstarted(self, a, parent.value, pending.value)) continue;
                     const lost = try occurrence.unknown(
                         pending.value,
                         .{
@@ -560,6 +603,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try record(self, occurrence.Occurrence, a, "occurrence", current, id);
             defer saved.deinit();
             if (saved.value.state != .dispatching) return;
+            if (try recoverUnstarted(self, a, value, saved.value)) return;
             const binding: occurrence.Binding = .{
                 .id = current,
                 .task = id,

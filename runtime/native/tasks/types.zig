@@ -132,6 +132,9 @@ pub const Status = state.Status;
 pub const Work = struct {
     owner_epoch: state.Digest,
     content_stamp: ?u64 = null,
+    dispatch_index: usize = 0,
+    sealed_at: u64 = 0,
+    started: bool = false,
     task: state.TaskId,
     subject_work: ?state.Digest = null,
     subject_residual: ?state.Digest = null,
@@ -213,6 +216,17 @@ pub const Attempts = struct {
         return null;
     }
 
+    pub fn retained(self: *Attempts, work: Work) !*Work {
+        const entries = self.items.items;
+        if (work.dispatch_index < entries.len) {
+            const item = &entries[work.dispatch_index];
+            if (item.sameAttempt(work)) return item;
+        }
+        const item = self.find(work.subject()) orelse return error.StaleOccurrence;
+        if (!item.sameAttempt(work)) return error.StaleOccurrence;
+        return item;
+    }
+
     pub fn holds(self: *const Attempts, work: Work) bool {
         for (self.items.items) |item| if (item.sameAttempt(work)) return true;
         return false;
@@ -223,11 +237,17 @@ pub const Attempts = struct {
         return false;
     }
 
-    pub fn insert(self: *Attempts, work: Work) !void {
+    pub fn insert(self: *Attempts, work: Work) !*Work {
         if (!self.admits(work.subject())) return error.Busy;
         if (self.items.items.len >= self.items.capacity) return error.InvalidState;
+        const index = self.items.items.len;
         self.items.appendAssumeCapacity(work);
+        const issued = &self.items.items[index];
+        issued.dispatch_index = index;
+        issued.sealed_at = 0;
+        issued.started = false;
         self.bytes += work.retainedBytes();
+        return issued;
     }
 
     pub fn take(self: *Attempts, work: Work) ?Work {

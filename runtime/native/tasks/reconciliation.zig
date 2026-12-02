@@ -559,8 +559,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .cleanup = pending.residual != null,
                 .recovery = .{ .id = id, .body = body },
             };
-            try self.attempts.insert(work);
-            return .{ .work = work };
+            const issued = try self.attempts.insert(work);
+            issued.sealed_at = self.namespace.store.sealed_generation.?;
+            return .{ .work = issued.* };
         }
         fn recoveryFinding(
             self: *Self,

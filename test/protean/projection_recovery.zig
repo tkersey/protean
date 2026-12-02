@@ -179,13 +179,7 @@ pub const Fixture = struct {
         if (work.operation == .workspace_build) {
             const worker = try native.testing.Worker.init(self.a, self.io);
             defer cleanup("projection worker.deinit", worker.deinit(self.a));
-            try worker.start(
-                work,
-                self.profile.authority,
-                null,
-                try self.service.namespace.sealedHead(),
-                null,
-            );
+            try worker.start(work, &self.service, null);
             while (!worker.finished()) try self.io.sleep(.fromMilliseconds(1), .awake);
             try worker.join();
             defer cleanup("projection worker.release", worker.release());

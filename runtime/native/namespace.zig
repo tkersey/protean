@@ -587,9 +587,22 @@ pub const Namespace = struct {
         if (self.store.batch == null) return;
         _ = try self.store.flush();
         errdefer self.store.fence();
+        self.publishSeal() catch |err| {
+            if (self.store.dispatching) |dispatch| try self.store.rememberUnsealedDispatch(
+                dispatch.id,
+            );
+            return err;
+        };
+        if (self.store.dispatching) |dispatch| {
+            std.debug.assert(dispatch.sealed_at.* == 0);
+            dispatch.sealed_at.* = self.store.sealed_generation.?;
+        }
+        self.refusals.clear();
+    }
+
+    fn publishSeal(self: *Namespace) !void {
         try self.seal();
         try self.store.confirmSealed(self.store.head);
-        self.refusals.clear();
     }
 
     pub fn fence(self: *Namespace) void {

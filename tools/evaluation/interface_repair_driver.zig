@@ -898,17 +898,7 @@ fn stepSetup(
         try service.notSent(a, work);
         return error.FixtureCut;
     }
-    const sealed = service.namespace.sealedHead() catch |err| {
-        try service.notSent(a, work);
-        return err;
-    };
-    worker.start(
-        work,
-        service.profile.authority,
-        service.profile.environment,
-        sealed,
-        null,
-    ) catch |err| {
+    worker.start(work, service, null) catch |err| {
         try service.notSent(a, work);
         return err;
     };

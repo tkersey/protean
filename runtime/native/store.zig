@@ -176,6 +176,7 @@ pub const Store = struct {
     allocator: std.mem.Allocator,
     database: *sqlite.Database,
     head: Head,
+    dispatching: ?struct { id: Digest, sealed_at: *u64 } = null,
     transaction: bool = false,
     read_only: bool = false,
     batch: ?Sha256 = null,
@@ -216,6 +217,7 @@ pub const Store = struct {
         if (create) try createDatabase(database, namespace);
         var self = try initReadOnly(a, database, namespace);
         errdefer self.deinit();
+        try self.installDispatchCustody();
         if (create) {
             self.root_stages.known = true;
         } else try self.root_stages.load(&self);
@@ -247,6 +249,55 @@ pub const Store = struct {
         } };
         store.data_version = try store.scalar("PRAGMA data_version");
         return store;
+    }
+
+    fn installDispatchCustody(self: *Store) !void {
+        try self.database.exec(
+            "CREATE TABLE IF NOT EXISTS unsealed_dispatches(" ++
+                "attempt BLOB PRIMARY KEY CHECK(length(attempt)=32)) WITHOUT ROWID",
+        );
+    }
+
+    pub fn rememberUnsealedDispatch(self: *Store, attempt: Digest) !void {
+        std.debug.assert(!self.database.inTransaction() and self.sealed_generation == null);
+        try self.database.run(
+            "INSERT INTO unsealed_dispatches(attempt) VALUES(?)",
+            &.{.{ .blob = &attempt }},
+        );
+    }
+
+    pub fn consumeUnsealedDispatch(self: *Store, attempt: Digest) !void {
+        try self.writing();
+        try self.database.run("DELETE FROM unsealed_dispatches WHERE attempt=?", &.{.{
+            .blob = &attempt,
+        }});
+        if (try self.database.changes() != 1) return error.CorruptState;
+    }
+
+    pub fn recordNotSent(
+        self: *Store,
+        task: state.TaskId,
+        occurrence_id: Digest,
+        attempt: Digest,
+        prepared: state.Reference,
+    ) !void {
+        try self.createRecord(state.Capture, "capture", attempt, task, .{
+            .task = task,
+            .occurrence = occurrence_id,
+            .attempt = attempt,
+            .request = prepared,
+            .response = null,
+            .disposition = .definitely_not_sent,
+        });
+    }
+
+    pub fn dispatchWasUnsealed(self: *Store, attempt: Digest) !bool {
+        var row = try self.database.prepare(
+            "SELECT 1 FROM unsealed_dispatches WHERE attempt=?",
+            &.{.{ .blob = &attempt }},
+        );
+        defer row.deinit();
+        return try row.step() == .row;
     }
 
     fn createDatabase(database: *sqlite.Database, namespace: Digest) !void {

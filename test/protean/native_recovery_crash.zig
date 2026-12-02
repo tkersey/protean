@@ -191,7 +191,7 @@ fn crashPass(a: std.mem.Allocator, io: std.Io, path: []const u8) !void {
         return;
     }
     const work = try dispatchCrash(a, &service);
-    return executeCrash(a, io, &service, work, profile);
+    return executeCrash(a, io, &service, work);
 }
 
 fn configureCrash(a: std.mem.Allocator) ![]const u8 {
@@ -384,10 +384,9 @@ fn executeCrash(
     io: std.Io,
     service: *Service,
     work: native.tasks.Work,
-    profile: native.tasks.Profile,
 ) !void {
     const worker = try native.testing.Worker.init(a, io);
-    try worker.start(work, profile.authority, null, try service.namespace.sealedHead(), null);
+    try worker.start(work, service, null);
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5000;
     while (!worker.finished()) {
         if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.WorkerTimeout;

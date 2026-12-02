@@ -6,7 +6,6 @@ const data = @import("horos_data");
 const tasks = @import("tasks.zig");
 const registry = @import("registry.zig");
 const tools = @import("tool_construction.zig");
-const Sealed = @import("namespace.zig").Namespace.Sealed;
 
 pub const Mailbox = struct {
     read_fd: c_int,
@@ -63,7 +62,6 @@ pub const Worker = struct {
     authority: registry.Authority = undefined,
     environment: ?*anyopaque = null,
     mailbox: ?*const Mailbox = null,
-    dispatched: ?Sealed = null,
     future: ?std.Io.Future(void) = null,
     cancel_future: ?std.Io.Future(void) = null,
     done: std.Io.Event = .unset,
@@ -89,18 +87,21 @@ pub const Worker = struct {
     pub fn start(
         self: *Worker,
         work: tasks.Work,
-        authority: registry.Authority,
-        environment: ?*anyopaque,
-        sealed: Sealed,
+        service: anytype,
         mailbox: ?*const Mailbox,
     ) !void {
         if (self.future != null) return error.Busy;
+        const owner: *tasks.Service(@TypeOf(service.*).ApplicationTypes) = service;
+        const head = try owner.namespace.sealedHead();
+        const issued = try owner.attempts.retained(work);
+        if (issued.sealed_at == 0 or issued.sealed_at > head.head.generation)
+            return error.Unsealed;
+        if (issued.started) return error.Busy;
         self.arena = .init(self.allocator);
-        self.work = work;
-        self.authority = authority;
-        self.environment = environment;
+        self.work = issued.*;
+        self.authority = owner.profile.authority;
+        self.environment = owner.profile.environment;
         self.mailbox = mailbox;
-        self.dispatched = sealed;
         self.result = null;
         self.failure = null;
         self.invoked = false;
@@ -112,6 +113,7 @@ pub const Worker = struct {
             self.arena.deinit();
             return err;
         };
+        issued.started = true;
     }
     fn rederiveWork(
         self: *Worker,
