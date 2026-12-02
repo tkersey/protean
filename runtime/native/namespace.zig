@@ -360,6 +360,7 @@ pub const Namespace = struct {
             .identity = identity,
         };
         errdefer self.store.deinit();
+        self.store.send_gate.io = io;
         try self.recover(fresh);
         return self;
     }
@@ -606,6 +607,7 @@ pub const Namespace = struct {
     }
 
     pub fn fence(self: *Namespace) void {
+        self.store.send_gate.close();
         self.store.rollback();
         if (!self.store.fenced) self.barrier() catch |err| {
             std.log.warn("fence could not seal the preceding batch: {s}", .{@errorName(err)});

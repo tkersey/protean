@@ -204,6 +204,104 @@ pub const CaptureVerdict = union(enum) {
     }
 };
 
+pub const SendGate = struct {
+    const staged = 0;
+    const fenced = std.math.maxInt(u64);
+    const Signal = enum(u32) { held, waiting, released };
+    handoff: std.Io.RwLock = .init,
+    generation: u64 = staged,
+    signal: std.atomic.Value(Signal) = .init(.held),
+    io: ?std.Io = null,
+
+    pub fn hold(self: *SendGate) void {
+        self.publish(staged);
+    }
+
+    fn publish(self: *SendGate, next: u64) void {
+        if (self.generation == fenced or self.generation == next) return;
+        if (self.io) |io| self.handoff.lockUncancelable(io);
+        defer if (self.io) |io| self.handoff.unlock(io);
+        self.generation = next;
+        if (self.signal.swap(if (next == staged) .held else .released, .release) == .waiting)
+            self.io.?.futexWake(Signal, &self.signal.raw, std.math.maxInt(u32));
+    }
+
+    pub fn close(self: *SendGate) void {
+        self.publish(fenced);
+    }
+
+    pub fn seal(self: *SendGate, generation: u64) void {
+        std.debug.assert(generation <= std.math.maxInt(i64));
+        self.publish(generation + 1);
+    }
+
+    pub fn deliver(
+        self: *SendGate,
+        call: OriginalCall,
+        ctx: Context,
+        sealed_at: u64,
+        invoked: *bool,
+        observed_hold: ?*std.Io.Event,
+    ) !Acquisition {
+        std.debug.assert(sealed_at > 0);
+        const io = ctx.io;
+        while (true) { // tiger: event-loop
+            try self.handoff.lockShared(io);
+            const value = self.generation;
+            if (value != staged and value != fenced and value - 1 >= sealed_at)
+                return call.receive(ctx, &self.handoff, invoked);
+            if (value == staged) self.signal.store(.waiting, .release);
+            self.handoff.unlockShared(io);
+            if (value == fenced) return error.StorageUnavailable;
+            if (value != staged) return error.Unsealed;
+            if (observed_hold) |event| event.set(io);
+            try io.futexWait(Signal, &self.signal.raw, .waiting);
+        }
+    }
+};
+
+pub const OriginalCall = struct {
+    adapter: union(enum) {
+        capture: @TypeOf(@as(CaptureAdapter, undefined).acquire),
+        invoke: *const fn (Context, []const u8) anyerror![]u8,
+    },
+    bytes: []const u8,
+
+    pub fn init(
+        decl: *const Declaration,
+        prepared: ?[]const u8,
+        payload: []const u8,
+    ) !OriginalCall {
+        if (decl.capture) |capture| return .{
+            .adapter = .{ .capture = capture.acquire },
+            .bytes = prepared orelse return error.InvalidPreparedRequest,
+        };
+        return .{ .adapter = .{ .invoke = decl.invoke.? }, .bytes = prepared orelse payload };
+    }
+
+    fn receive(
+        call: OriginalCall,
+        ctx: Context,
+        handoff: *std.Io.RwLock,
+        invoked: *bool,
+    ) !Acquisition {
+        return switch (call.adapter) {
+            .capture => |capture| capture(accept(ctx, handoff, invoked), call.bytes),
+            .invoke => |invoke| .{ .captured = try invoke(
+                accept(ctx, handoff, invoked),
+                call.bytes,
+            ) },
+        };
+    }
+
+    fn accept(ctx: Context, handoff: *std.Io.RwLock, invoked: *bool) Context {
+        std.debug.assert(!invoked.*);
+        invoked.* = true;
+        handoff.unlockShared(ctx.io);
+        return ctx;
+    }
+};
+
 pub const CaptureAdapter = struct {
     dependencies: DependencyDecoder,
     prepare: *const fn (ProjectionContext, []const u8) anyerror![]u8,

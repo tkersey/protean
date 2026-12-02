@@ -5281,6 +5281,162 @@ test "public session refuses a worker start on an unsealed head" {
     try std.testing.expectEqualDeep(fixture.namespace.store.head, head.head);
 }
 
+const SendHandoff = struct {
+    const Session = native.Session(FairTypes);
+    const Worker = native.testing.Worker;
+    const timeout: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(30) } };
+
+    fn start(
+        fixture: *FairSchedulingFixture,
+        session: *Session,
+        probe: *Worker.SendProbe,
+    ) ![16]u8 {
+        const worker = session.slots[0].worker.?;
+        worker.send_probe = probe;
+        const admission = try fixture.service.submit(fixture.frame, "outbound", 1);
+        for (0..16) |_| {
+            _ = try session.advance(fixture.frame);
+            if (worker.future != null) break;
+        } else return error.WorkerLaunchNotReached;
+        try probe.before.waitTimeout(fixture.io, timeout);
+        const head = try fixture.namespace.sealedHead();
+        const issued = try fixture.service.attempts.retained(worker.work);
+        try std.testing.expect(issued.started and issued.sealed_at > 0);
+        try std.testing.expect(issued.sealed_at <= head.head.generation);
+        try std.testing.expectEqual(0, @atomicLoad(usize, &FairCapture.acquisitions, .acquire));
+        return admission.receipt.task;
+    }
+
+    fn expectHeld(io: std.Io, worker: *Worker, probe: *Worker.SendProbe) !void {
+        const Wait = std.Io.Event.WaitTimeoutError!void;
+        const Observation = union(enum) { held: Wait, finished: Wait };
+        var buffer: [2]Observation = undefined;
+        var first = std.Io.Select(Observation).init(io, &buffer);
+        defer first.cancelDiscard();
+        try first.concurrent(.held, std.Io.Event.waitTimeout, .{ &probe.held, io, timeout });
+        try first.concurrent(.finished, std.Io.Event.waitTimeout, .{ &worker.done, io, timeout });
+        switch (try first.await()) {
+            .held => |ready| try ready,
+            .finished => |ready| {
+                try ready;
+                return error.WorkerFinishedBeforeSeal;
+            },
+        }
+    }
+
+    fn close(fixture: *FairSchedulingFixture, session: *Session, probe: *Worker.SendProbe) void {
+        probe.proceed.set(fixture.io);
+        if (!fixture.namespace.store.fenced) expectCleanup(session.barrier());
+        const worker = session.slots[0].worker.?;
+        if (worker.future != null) {
+            if (!worker.finished()) worker.cancel();
+            expectCleanup(worker.completion().waitTimeout(fixture.io, timeout));
+        }
+        if (session.busy()) {
+            _ = session.collect(fixture.frame, false) catch |err| switch (err) {
+                error.StorageUnavailable => blk: {
+                    std.debug.assert(fixture.namespace.store.fenced);
+                    break :blk .none;
+                },
+                else => std.debug.panic("worker cleanup failed: {t}", .{err}),
+            };
+        }
+        expectCleanup(session.deinit());
+    }
+};
+
+test "public session holds an authorized send until staged work seals" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    var probe: native.testing.Worker.SendProbe = .{};
+    var session = try SendHandoff.Session.init(&fixture.service);
+    defer SendHandoff.close(&fixture, &session, &probe);
+    const task = try SendHandoff.start(&fixture, &session, &probe);
+    _ = try fixture.service.submit(fixture.frame, "independent-question", 2);
+    for (0..16) |_| {
+        try std.testing.expect(try fixture.service.pump(fixture.frame) == .progressed);
+        if (fixture.namespace.store.batch != null) break;
+    } else return error.PeerDidNotStage;
+    try std.testing.expectError(error.Unsealed, fixture.namespace.sealedHead());
+    const worker = session.slots[0].worker.?;
+    probe.proceed.set(fixture.io);
+    try SendHandoff.expectHeld(fixture.io, worker, &probe);
+    try std.testing.expect(!worker.finished());
+    try std.testing.expectEqual(0, @atomicLoad(usize, &FairCapture.acquisitions, .acquire));
+    try session.barrier();
+    try worker.completion().waitTimeout(fixture.io, SendHandoff.timeout);
+    try std.testing.expectEqual(.completed, try session.collect(fixture.frame, false));
+    try std.testing.expectEqual(1, FairCapture.acquisitions);
+    try std.testing.expectEqual(1, try fairCaptures(&fixture, task));
+}
+
+const FencedAttempt = struct { task: [16]u8, occurrence: [32]u8, attempt: [32]u8 };
+
+fn fenceAuthorizedSend(fixture: *FairSchedulingFixture) !FencedAttempt {
+    var probe: native.testing.Worker.SendProbe = .{};
+    var session = try SendHandoff.Session.init(&fixture.service);
+    defer SendHandoff.close(fixture, &session, &probe);
+    const task = try SendHandoff.start(fixture, &session, &probe);
+    _ = try fixture.service.submit(fixture.frame, "denied-peer", 0);
+    try fixture.namespace.store.database.exec("PRAGMA query_only=ON;");
+    errdefer if (!fixture.namespace.store.fenced) {
+        expectCleanup(fixture.namespace.store.database.exec("PRAGMA query_only=OFF;"));
+    };
+    for (0..16) |_| {
+        const step = fixture.service.pump(fixture.frame) catch |err| {
+            try std.testing.expectEqual(error.StorageUnavailable, err);
+            break;
+        };
+        try std.testing.expect(step == .progressed);
+    } else return error.MissingStorageFault;
+    try std.testing.expect(fixture.namespace.store.fenced);
+    const worker = session.slots[0].worker.?;
+    const pending: FencedAttempt = .{
+        .task = task,
+        .occurrence = worker.work.occurrence,
+        .attempt = worker.work.attempt,
+    };
+    probe.proceed.set(fixture.io);
+    try worker.completion().waitTimeout(fixture.io, SendHandoff.timeout);
+    try std.testing.expectEqual(0, FairCapture.acquisitions);
+    try std.testing.expectEqual(.not_sent, worker.result.?);
+    if (session.collect(fixture.frame, false)) |result| {
+        try std.testing.expectEqual(.completed, result);
+    } else |err| try std.testing.expectEqual(error.StorageUnavailable, err);
+    try std.testing.expect(!session.busy());
+    return pending;
+}
+
+test "public session prevents an authorized send after a storage fence" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    _ = try fenceAuthorizedSend(&fixture);
+}
+
+test "public session reopens a fenced unsent attempt as unknown without sending it" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const pending = try fenceAuthorizedSend(&fixture);
+    try sessionPublicationReopen(&fixture);
+    const a = fixture.frame;
+    var task = try fixture.service.task(a, pending.task);
+    defer task.deinit();
+    try std.testing.expectEqual(pending.occurrence, task.value.current_occurrence.?);
+    const saved = try fairOccurrenceRecord(&fixture, pending.task, pending.occurrence);
+    try std.testing.expectEqual(.unknown, std.meta.activeTag(saved.state));
+    try std.testing.expectEqual(pending.attempt, saved.state.unknown.id);
+    try std.testing.expectEqual(0, FairCapture.acquisitions);
+}
+
 test "worker start rejects unsealed and stale attempts and executes the retained dispatch" {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();

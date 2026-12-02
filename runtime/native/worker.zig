@@ -59,6 +59,9 @@ pub const Worker = struct {
     tools: tools.WorkerTools,
     arena: std.heap.ArenaAllocator = undefined,
     work: tasks.Work = undefined,
+    send_gate: *registry.SendGate = undefined,
+    send_probe: if (@import("builtin").is_test) ?*SendProbe else void =
+        if (@import("builtin").is_test) null else {},
     authority: registry.Authority = undefined,
     environment: ?*anyopaque = null,
     mailbox: ?*const Mailbox = null,
@@ -72,6 +75,12 @@ pub const Worker = struct {
     /// Diagnostic detail for an ordinary acquisition classified as unknown or
     /// not sent. The tagged result alone controls durable publication.
     failure: ?anyerror = null,
+
+    pub const SendProbe = struct {
+        before: std.Io.Event = .unset,
+        proceed: std.Io.Event = .unset,
+        held: std.Io.Event = .unset,
+    };
 
     pub fn init(a: std.mem.Allocator, io: std.Io) !*Worker {
         const self = try a.create(Worker);
@@ -99,6 +108,7 @@ pub const Worker = struct {
         if (issued.started) return error.Busy;
         self.arena = .init(self.allocator);
         self.work = issued.*;
+        self.send_gate = &owner.namespace.store.send_gate;
         self.authority = owner.profile.authority;
         self.environment = owner.profile.environment;
         self.mailbox = mailbox;
@@ -221,27 +231,38 @@ pub const Worker = struct {
                 self.work.prepared orelse return error.InvalidPreparedRequest,
             ),
         };
-        self.invoked = true;
-        if (self.work.recovery) |item|
+        if (self.work.recovery) |item| {
+            self.invoked = true;
             return self.lookupWork(ctx, request.value, payload, item.body);
-        if (self.work.entry.declaration.capture) |adapter| {
-            return switch (try adapter.acquire(
-                ctx,
-                self.work.prepared orelse return error.InvalidPreparedRequest,
-            )) {
-                .captured => |bytes| .{ .acquired = bytes },
-                .definitely_not_sent => |err| blk: {
-                    self.invoked = false;
-                    break :blk err;
-                },
-                .unknown => |err| err,
-            };
         }
-        return .{
-            .acquired = try self.work.entry.declaration.invoke.?(
-                ctx,
-                self.work.prepared orelse payload,
-            ),
+        return self.original(ctx, payload);
+    }
+
+    fn original(self: *Worker, ctx: registry.Context, payload: []const u8) !tasks.WorkResult {
+        const probe: ?*SendProbe = if (@import("builtin").is_test) self.send_probe else null;
+        if (probe) |control| {
+            control.before.set(self.io);
+            try control.proceed.wait(self.io);
+        }
+        const send = try registry.OriginalCall.init(
+            &self.work.entry.declaration,
+            self.work.prepared,
+            payload,
+        );
+        const acquired = try self.send_gate.deliver(
+            send,
+            ctx,
+            self.work.sealed_at,
+            &self.invoked,
+            if (probe) |control| &control.held else null,
+        );
+        return switch (acquired) {
+            .captured => |bytes| .{ .acquired = bytes },
+            .definitely_not_sent => |err| blk: {
+                self.invoked = false;
+                break :blk err;
+            },
+            .unknown => |err| err,
         };
     }
     fn execute(self: *Worker) void {

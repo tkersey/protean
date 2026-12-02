@@ -173,6 +173,8 @@ pub fn Record(comptime kind: []const u8) type {
     };
 }
 pub const Store = struct {
+    send_gate: @import("registry.zig").SendGate = .{},
+
     allocator: std.mem.Allocator,
     database: *sqlite.Database,
     head: Head,
@@ -345,6 +347,7 @@ pub const Store = struct {
     /// Supported replacement/corruption hooks must call this before mutation.
     /// Invalidating custody never grants validation authority for the new epoch.
     pub fn invalidateIntegrity(self: *Store) void {
+        self.send_gate.hold();
         self.sealed_generation = null;
         self.invalidateArchiveIndex();
     }
@@ -358,11 +361,13 @@ pub const Store = struct {
         self.retention_epoch = null;
         self.retention_image = null;
         self.integrity_epoch = std.math.add(u64, self.integrity_epoch, 1) catch {
+            self.send_gate.close();
             self.fenced = true;
             return;
         };
     }
     pub fn fence(self: *Store) void {
+        self.send_gate.close();
         if (!self.fenced) self.invalidateIntegrity();
         self.fenced = true;
     }
@@ -373,6 +378,7 @@ pub const Store = struct {
 
     fn nextValidationEpoch(self: *Store) u64 {
         return std.math.add(u64, @max(self.transition_epoch, self.validation_epoch), 1) catch {
+            self.send_gate.close();
             self.fenced = true;
             return 0;
         };
@@ -417,6 +423,7 @@ pub const Store = struct {
         if (self.transaction or self.batch != null or !std.meta.eql(head, self.head))
             return error.InvalidState;
         self.sealed_generation = head.generation;
+        self.send_gate.seal(head.generation);
     }
     /// Publication custody only; callers must separately validate the complete
     /// dependency closure before retaining any semantic validation facts.
@@ -991,11 +998,19 @@ pub const Store = struct {
             return err;
         };
         self.transaction = false;
+        self.restoreSendGate();
+    }
+
+    fn restoreSendGate(self: *Store) void {
+        if (self.fenced or self.transaction or self.batch != null) return;
+        if (self.sealed_generation) |generation| self.send_gate.seal(generation);
     }
 
     pub fn begin(self: *Store) !void {
         if (self.fenced) return error.StorageUnavailable;
         if (self.transaction or self.projecting) return error.Busy;
+        self.send_gate.hold();
+        errdefer self.restoreSendGate();
         if (self.batch != null) {
             if (!self.database.inTransaction()) {
                 self.fence();
@@ -1040,6 +1055,7 @@ pub const Store = struct {
         }
         self.transaction = false;
         self.read_only = false;
+        self.restoreSendGate();
     }
 
     pub fn discardBatch(self: *Store) void {
