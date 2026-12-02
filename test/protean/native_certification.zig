@@ -2257,6 +2257,191 @@ test "native_certification. a held request is released only after its own compar
     try std.testing.expectEqual(certified.publications, certified.agreements);
 }
 
+var root_compared: ?certification.Id = null;
+
+fn inspectSealedRoot(
+    owner: *certification.Owner,
+    subject: certification.Subject,
+    candidate: certification.Certified,
+) anyerror!void {
+    try std.testing.expectEqual(null, subject.work);
+    _ = try owner.namespace.sealedHead();
+    var saved = try certification.request_stage.load(
+        owner.allocator,
+        &owner.namespace.store,
+        subject,
+    ) orelse return error.MissingSealedRootRequest;
+    defer saved.deinit();
+    const attempt = candidate.attempt.?;
+    try std.testing.expectEqual(certification.Id.of(attempt.key), saved.value.key.?);
+    try std.testing.expectEqualDeep(certification.Code.of(attempt.pair), saved.value.pair);
+    try std.testing.expectEqualSlices(u8, attempt.record, saved.value.record.bytes);
+    var root = try owner.namespace.store.decodedTask(owner.allocator, subject.task);
+    defer root.deinit();
+    try std.testing.expectEqual(root.value.execution_revision, saved.value.revision);
+    try std.testing.expectEqual(null, root.value.current_occurrence);
+    root_compared = saved.value.key;
+}
+
+test "native_certification. clean held roots avoid request stage reads" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    var ns = try native.Namespace.open(parent, std.testing.io, try fixture.path("clean"));
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, true);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const task = try complete(&service, parent, "no-request", text("no-request"));
+    const owner = service.certifier.?;
+    const subject: certification.Subject = .{ .task = task };
+    const source = service.roots.source();
+    const gate = try owner.gate(subject, null, source, true, null);
+    try std.testing.expect(gate == .release);
+    try ns.store.begin();
+    defer ns.store.rollback();
+    const rechecked = try owner.checkRelease(subject, null, true, null, source.image.digest, null);
+    try std.testing.expect(rechecked == .release);
+    try std.testing.expectEqual(0, ns.store.root_stages.reads);
+}
+
+test "native_certification. a rolled back stage deletion keeps another owner's root held" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var ns = try native.Namespace.open(parent, std.testing.io, try fixture.path("shared-stage"));
+    defer expectCleanup(ns.close());
+    var reader = try fixture.open(&ns, false);
+    defer expectCleanup(reader.close(a));
+    var writer = try fixture.open(&ns, true);
+    defer expectCleanup(writer.close(a));
+    const task = try submit(&reader, parent, "shared-stage", text("shared-stage"));
+    const subject: certification.Subject = .{ .task = task };
+    try std.testing.expect(!reader.certifier.?.holds(task));
+    try certification.request_stage.save(writer.certifier.?, subject, .{
+        .revision = 0,
+        .control = @splat(23),
+    }, reader.roots.source().image.digest, .{
+        .checkpoint = "held checkpoint",
+        .outcome = try a.dupe(u8, "held request"),
+        .certified = .{ .pair = any_pair, .attempt = null },
+    }, null);
+    try std.testing.expect(reader.certifier.?.holds(task));
+    try ns.store.begin();
+    defer ns.store.rollback();
+    try certification.request_stage.consume(&ns.store, subject);
+    try std.testing.expect(!try ns.store.root_stages.contains(&ns.store, task));
+    ns.store.rollback();
+    try blockedTask(&reader, parent, task);
+    try std.testing.expect(ns.store.root_stages.reads > 0);
+}
+
+test "native_certification. a root compares a sealed request and consumes its stage" {
+    const parent = std.testing.allocator;
+    var fixture: FairFixture = undefined;
+    try fixture.init(parent, &fairDeclarations());
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, true);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    root_compared = null;
+    service.certifier.?.probe.comparing = inspectSealedRoot;
+    const task = try complete(&service, parent, "sealed-root", @as(u32, 1));
+    try std.testing.expect(root_compared != null);
+    const remaining = try certification.request_stage.bytes(
+        parent,
+        &namespace.store,
+        .{ .task = task },
+    );
+    defer if (remaining) |bytes| parent.free(bytes);
+    try std.testing.expectEqual(null, remaining);
+    try std.testing.expectEqual(@as(u64, 1), (try service.certifier.?.statistics(parent)).holds);
+}
+
+test "native_certification. a reopened root compares its original staged attempt" {
+    const parent = std.testing.allocator;
+    var fixture: FairFixture = undefined;
+    try fixture.init(parent, &fairDeclarations());
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const path = try fixture.path("state");
+    var task: [16]u8 = undefined;
+    {
+        var ns = try native.Namespace.open(parent, std.testing.io, path);
+        defer expectCleanup(ns.close());
+        var service = try fixture.open(&ns, true);
+        defer expectCleanup(service.close(a));
+        task = try submit(&service, parent, "staged-root", @as(u32, 1));
+        service.certifier.?.probe.staged = failDrive;
+        try std.testing.expectError(error.InjectedOwnerFailure, finish(&service, parent, task));
+    }
+    var ns = try native.Namespace.open(parent, std.testing.io, path);
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, false);
+    defer expectCleanup(service.close(a));
+    var saved = try certification.request_stage.load(a, &ns.store, .{ .task = task }) orelse
+        return error.MissingSealedRootRequest;
+    defer saved.deinit();
+    const key = saved.value.key.?;
+    root_compared = null;
+    service.certifier.?.probe.comparing = inspectSealedRoot;
+    var initial = try service.task(a, task);
+    defer initial.deinit();
+    _ = try service.resumeTask(a, "resume-staged-root", task, initial.value.revision);
+    try finish(&service, parent, task);
+    try std.testing.expectEqual(@as(?certification.Id, key), root_compared);
+    const remaining = try certification.request_stage.bytes(a, &ns.store, .{ .task = task });
+    try std.testing.expectEqual(null, remaining);
+}
+
+test "native_certification. an imported root keeps a private request held" {
+    const parent = std.testing.allocator;
+    var fixture: FairFixture = undefined;
+    try fixture.init(parent, &fairDeclarations());
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const archive = try fixture.path("held.par");
+    var task: [16]u8 = undefined;
+    {
+        var ns = try native.Namespace.open(parent, std.testing.io, try fixture.path("source"));
+        defer expectCleanup(ns.close());
+        var service = try fixture.open(&ns, true);
+        defer expectCleanup(service.close(a));
+        task = try submit(&service, parent, "export-held-root", @as(u32, 1));
+        service.certifier.?.probe.verdict = incompleteComparison;
+        try blockedTask(&service, parent, task);
+        const raw = (try certification.request_stage.bytes(a, &ns.store, .{ .task = task })).?;
+        try std.testing.expect(raw.len > 0);
+        _ = try service.exportCheckpoint(a, task, archive);
+    }
+    var ns = try native.Namespace.open(parent, std.testing.io, try fixture.path("destination"));
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, false);
+    defer expectCleanup(service.close(a));
+    _ = try service.importCheckpoint(a, "import-held-root", archive);
+    const subject: certification.Subject = .{ .task = task };
+    const private = certification.request_stage.load(a, &ns.store, subject);
+    try std.testing.expectError(error.PrivateStageUnavailable, private);
+    var initial = try service.task(a, task);
+    defer initial.deinit();
+    try std.testing.expectError(
+        error.CustodyNotLocal,
+        service.resumeTask(a, "resume-imported-root", task, initial.value.revision),
+    );
+    try std.testing.expectEqual(.parked, initial.value.schedule);
+    try std.testing.expectEqual(null, initial.value.current_occurrence);
+    root_compared = null;
+    const owner = service.certifier.?;
+    owner.probe.comparing = inspectSealedRoot;
+    const gate = try owner.gate(subject, null, service.roots.source(), true, null);
+    try std.testing.expect(gate == .incomplete);
+    try std.testing.expectEqual(null, root_compared);
+    try std.testing.expectEqual(@as(u64, 0), (try owner.statistics(a)).holds);
+}
+
 test "native_certification. a root comparison retries after replay allocation failure" {
     const parent = std.testing.allocator;
     var fixture: FairFixture = undefined;
@@ -2357,10 +2542,79 @@ test "native_certification. a held comparison runs when every program slot is re
         .pair = pair,
         .attempt = .{ .key = key, .pair = pair, .record = record },
     };
-    const subject: certification.Subject = .{ .task = @splat(21) };
-    const gated = try owner.gate(subject, certified, unseen, true);
+    const task = try submit(&service, parent, "slot-stage", text("slot-stage"));
+    const subject: certification.Subject = .{ .task = task };
+    const head: certification.request_stage.Head = .{ .revision = 0, .control = @splat(23) };
+    const missing = try owner.gate(subject, certified, unseen, true, head);
+    try std.testing.expect(missing == .incomplete);
+    try certification.request_stage.save(owner, subject, .{
+        .revision = head.revision,
+        .control = head.control,
+    }, unseen.image.digest, .{
+        .checkpoint = "cut",
+        .outcome = &.{},
+        .certified = certified,
+    }, null);
+    owner.probe.comparing = changeProvisionalRecord;
+    const gated = try owner.gate(subject, certified, unseen, true, head);
+    owner.probe.comparing = null;
     try std.testing.expect(gated == .release);
+    const changed = try owner.checkRelease(
+        subject,
+        certified,
+        true,
+        gated.release,
+        unseen.image.digest,
+        head,
+    );
+    try std.testing.expect(changed == .incomplete);
+    record[0] ^= 0xff;
     try std.testing.expectEqual(key, gated.release.?.key);
+    try checkStageChanges(owner, subject, certified, unseen, head, gated.release.?);
+}
+
+fn changeProvisionalRecord(
+    _: *certification.Owner,
+    _: certification.Subject,
+    candidate: certification.Certified,
+) anyerror!void {
+    candidate.attempt.?.record[0] ^= 0xff;
+}
+
+fn checkStageChanges(
+    owner: *certification.Owner,
+    subject: certification.Subject,
+    candidate: certification.Certified,
+    source: certification.Source,
+    head: certification.request_stage.Head,
+    agreed: certification.Held,
+) !void {
+    const ns = owner.namespace;
+    const store = &ns.store;
+    const raw = (try certification.request_stage.bytes(owner.allocator, store, subject)).?;
+    defer owner.allocator.free(raw);
+    try store.begin();
+    defer store.rollback();
+    try certification.request_stage.consume(store, subject);
+    const consumed = try owner.checkRelease(
+        subject,
+        candidate,
+        true,
+        agreed,
+        source.image.digest,
+        head,
+    );
+    try std.testing.expect(consumed == .incomplete);
+    try ns.commit("test.remove-stage");
+    try store.begin();
+    try store.putCertification(@backingInt(certification.Kind.request_stage), &subject.task, raw);
+    const provisional = try owner.gate(subject, candidate, source, true, head);
+    try std.testing.expect(provisional == .incomplete);
+    try ns.commit("test.restore-stage");
+    var other = head;
+    other.revision += 1;
+    const stale = try owner.gate(subject, candidate, source, true, other);
+    try std.testing.expect(stale == .incomplete);
 }
 
 const omitted_subject: certification.Subject = .{ .task = @splat(47), .work = @splat(92) };

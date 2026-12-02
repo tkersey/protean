@@ -234,6 +234,7 @@ pub const Namespace = struct {
     replay_active: std.atomic.Value(u64) = .init(0),
     identity: [32]u8,
     accounts: @import("certification.zig").Accounts = .{},
+    held_tasks: std.AutoHashMapUnmanaged([16]u8, void) = .empty,
     attempt_keys: @import("certification.zig").AttemptKeys = .{},
     degraded_durability: bool = false,
     refusals: @import("certification.zig").Refusals = .{},
@@ -594,6 +595,7 @@ pub const Namespace = struct {
             self.store.deinit();
             self.refusals.deinit(self.allocator);
             self.accounts.deinit(self.allocator);
+            self.held_tasks.deinit(self.allocator);
             self.custody.deinit(self.allocator);
             _ = c.close(self.lock);
             _ = c.close(self.directory);

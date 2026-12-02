@@ -15,7 +15,8 @@ pub const Subject = evaluator.Subject;
 pub const Attempt = evaluator.Attempt;
 pub const Certified = evaluator.Certified;
 pub const Source = evaluator.Source;
-pub const RequestStage = @import("tasks/request_stage.zig").Stage;
+pub const request_stage = @import("tasks/request_stage.zig");
+pub const RequestStage = request_stage.Stage;
 
 pub const probation: u64 = 32;
 pub const sampling_permille: u64 = 100;
@@ -405,6 +406,8 @@ pub const Statistics = struct {
     overrun_nanoseconds: u64 = 0,
 };
 
+const StageBinding = struct { digest: state.Digest, revision: u64 };
+
 pub const Held = struct {
     cost: u64,
     wall: u64 = 0,
@@ -412,6 +415,8 @@ pub const Held = struct {
     key: Key,
     pair: Pair,
     record: state.Digest,
+
+    stage: StageBinding,
 
     fn authorizes(self: Held, subject: Subject, candidate: Certified) bool {
         const attempt = candidate.attempt orelse return false;
@@ -447,6 +452,7 @@ const Probe = struct {
     crash: ?Point = null,
     cost: ?u64 = null,
     staged: ?*const fn () anyerror!void = null,
+    comparing: ?*const fn (*Owner, Subject, Certified) anyerror!void = null,
     agreed: ?*const fn (*Owner, Held) anyerror!void = null,
     burn: u64 = 0,
     spin: u64 = 0,
@@ -710,7 +716,6 @@ pub const Owner = struct {
     queued: u64 = 0,
     floor: Floor = .{},
     closing: std.AutoArrayHashMapUnmanaged(state.TaskId, void) = .empty,
-    held: std.AutoHashMapUnmanaged(state.TaskId, void) = .empty,
     programs: [program_capacity]?Program = @splat(null),
     probe: if (builtin.is_test) Probe else void = if (builtin.is_test) .{} else {},
 
@@ -733,7 +738,6 @@ pub const Owner = struct {
             .io = io,
             .hold = hold,
         };
-        errdefer self.held.deinit(a);
         errdefer self.closing.deinit(a);
         try self.importFences();
         try self.importPolicies();
@@ -764,7 +768,6 @@ pub const Owner = struct {
 
     fn releaseResources(self: *Owner) void {
         self.closing.deinit(self.allocator);
-        self.held.deinit(self.allocator);
         for (&self.programs) |*slot| if (slot.*) |held| {
             if (held.owned) self.host.releasePrepared(held.prepared) catch |err| {
                 std.log.err("certification program release failed: {s}", .{@errorName(err)});
@@ -812,20 +815,24 @@ pub const Owner = struct {
         const store = &self.namespace.store;
         const rows = try store.certifications(self.allocator, @backingInt(Kind.policy));
         defer free(self.allocator, rows);
-        for (rows) |row| try self.held.put(self.allocator, (try decode(Policy, row)).task, {});
+        for (rows) |row| try self.rememberHold((try decode(Policy, row)).task);
+    }
+
+    fn rememberHold(self: *Owner, task: state.TaskId) !void {
+        try self.namespace.held_tasks.put(self.namespace.allocator, task, {});
     }
 
     pub fn holds(self: *const Owner, task: state.TaskId) bool {
-        return self.hold or self.held.contains(task);
+        return self.hold or self.namespace.held_tasks.contains(task);
     }
 
     pub fn adoptHold(self: *Owner, task: state.TaskId) !void {
         try self.put(.policy, &task, Policy{ .task = task });
-        try self.held.put(self.allocator, task, {});
+        try self.rememberHold(task);
     }
 
     pub fn admit(self: *Owner, task: state.TaskId) !void {
-        if (self.hold) try self.put(.policy, &task, Policy{ .task = task });
+        if (self.hold) try self.adoptHold(task);
     }
 
     pub fn pairState(self: *Owner, pair: Pair) !PairState {
@@ -839,7 +846,7 @@ pub const Owner = struct {
         return PairState.fromRow(self.allocator, &self.namespace.store, bytes);
     }
 
-    fn put(self: *Owner, kind: Kind, id: []const u8, value: anytype) !void {
+    fn put(self: *Owner, comptime kind: Kind, id: []const u8, value: anytype) !void {
         try self.namespace.store.putCertification(@backingInt(kind), id, std.mem.asBytes(&value));
     }
 
@@ -1615,8 +1622,9 @@ pub const Owner = struct {
         used: ?Certified,
         source: Source,
         requested: bool,
+        head: ?request_stage.Head,
     ) !Gate {
-        const outcome = self.foregroundOutcome(subject, used, source, requested) catch |err| {
+        const outcome = self.foregroundOutcome(subject, used, source, requested, head) catch |err| {
             if (deferrable(err)) return .deferred;
             return err;
         };
@@ -1624,20 +1632,11 @@ pub const Owner = struct {
             .decided => |decided| return decided,
             .compared => |done| done,
         };
-        const certified = done.certified;
-        const attempt = certified.attempt.?;
-        const verdict = done.compared.verdict orelse return .incomplete;
-        if (!std.meta.eql(attempt.pair, certified.pair) or
-            !matchesAttempt(verdict, attempt.key, certified.pair)) return .incomplete;
+        const held = done.held;
+        const verdict = done.verdict orelse return .incomplete;
+        if (!matchesAttempt(verdict, held.key, held.pair)) return .incomplete;
         return switch (verdict) {
-            .agreement => .{ .release = .{
-                .cost = done.compared.cost,
-                .wall = done.wall,
-                .subject = subject,
-                .key = attempt.key,
-                .pair = certified.pair,
-                .record = @import("protean_content").digest(attempt.record),
-            } },
+            .agreement => .{ .release = held },
             .incomplete => .incomplete,
             .mismatch => mismatch: {
                 try self.reject(verdict);
@@ -1648,7 +1647,7 @@ pub const Owner = struct {
 
     const Foreground = union(enum) {
         decided: Gate,
-        compared: struct { certified: Certified, compared: Compared, wall: u64 },
+        compared: struct { held: Held, verdict: ?Verdict },
     };
 
     fn foregroundOutcome(
@@ -1657,24 +1656,90 @@ pub const Owner = struct {
         used: ?Certified,
         source: Source,
         requested: bool,
+        head: ?request_stage.Head,
     ) !Foreground {
         const holding = requested and try self.currentHold(subject.task);
         if (holding and try self.suspected(subject)) return .{ .decided = .suspect };
-        const certified = used orelse return .{ .decided = .{ .release = null } };
+        const certified = used orelse return .{ .decided = try self.baseGate(subject, holding) };
         if (try Certification.fenced(self.host, certified.pair)) return .{ .decided = .fenced };
         if (!holding) return .{ .decided = .{ .release = null } };
-        const attempt = certified.attempt orelse return .{ .decided = .incomplete };
+        _ = self.namespace.sealedHead() catch return .{ .decided = .incomplete };
+        const stage = try self.matchingStage(subject, certified, source.image.digest, head) orelse
+            return .{ .decided = .incomplete };
+        defer self.allocator.free(stage.bytes);
+        if (builtin.is_test) if (self.probe.comparing) |probe| try probe(self, subject, certified);
+        const attempt = stage.attempt;
         const wall_started = self.now();
-        const replayed = try self.foreground(certified.pair.artifact, source, attempt.record);
+        const replayed = try self.foreground(attempt.pair.artifact, source, attempt.record);
         const compared = switch (replayed) {
             .replayed => |result| result,
             .unreplayable => return .{ .decided = .incomplete },
         };
         return .{ .compared = .{
-            .certified = certified,
-            .compared = compared,
-            .wall = self.now() -| wall_started,
+            .held = .{
+                .subject = subject,
+                .key = attempt.key,
+                .pair = attempt.pair,
+                .record = @import("protean_content").digest(attempt.record),
+                .cost = compared.cost,
+                .wall = self.now() -| wall_started,
+                .stage = stage.binding,
+            },
+            .verdict = compared.verdict,
         } };
+    }
+
+    fn baseGate(self: *Owner, subject: Subject, holding: bool) !Gate {
+        const store = &self.namespace.store;
+        if (!holding) return .{ .release = null };
+        if (subject.work == null and !try store.root_stages.contains(store, subject.task))
+            return .{ .release = null };
+        if (try request_stage.bytes(self.allocator, store, subject)) |saved| {
+            self.allocator.free(saved);
+            return .incomplete;
+        }
+        return .{ .release = null };
+    }
+
+    const StagedAttempt = struct { bytes: []u8, attempt: Attempt, binding: StageBinding };
+
+    fn matchingStage(
+        self: *Owner,
+        subject: Subject,
+        candidate: Certified,
+        image: state.Digest,
+        expected: ?request_stage.Head,
+    ) !?StagedAttempt {
+        const head = expected orelse return null;
+        const attempt = candidate.attempt orelse return null;
+        const a = self.allocator;
+        var owned = try request_stage.bytes(a, &self.namespace.store, subject);
+        defer if (owned) |bytes| a.free(bytes);
+        const raw = owned orelse return null;
+        if (raw.len == 0) return null;
+        var decoded = try @import("protean_contracts").decodeBorrowed(RequestStage, a, raw);
+        defer decoded.deinit();
+        const saved = decoded.value;
+        if (!std.meta.eql(saved.task, subject.task) or
+            !std.meta.eql(saved.work, subject.work orelse @as(state.Digest, @splat(0))) or
+            saved.revision != head.revision or !std.meta.eql(saved.control, head.control) or
+            !std.meta.eql(saved.image, image) or
+            !std.meta.eql(saved.key, @as(?Id, .of(attempt.key))) or
+            !std.meta.eql(saved.pair, Code.of(candidate.pair)) or
+            !std.meta.eql(candidate.pair, attempt.pair) or
+            !std.mem.eql(u8, saved.record.bytes, attempt.record)) return null;
+        const current = try request_stage.currentRevision(
+            a,
+            &self.namespace.store,
+            subject,
+            head.revision,
+        ) orelse return null;
+        owned = null;
+        return .{
+            .bytes = raw,
+            .attempt = saved.certified().attempt.?,
+            .binding = .{ .digest = @import("protean_content").digest(raw), .revision = current },
+        };
     }
 
     fn foreground(
@@ -1698,10 +1763,12 @@ pub const Owner = struct {
         used: ?Certified,
         requested: bool,
         compared: ?Held,
+        image: state.Digest,
+        head: ?request_stage.Head,
     ) !Gate {
         const holding = requested and try self.currentHold(subject.task);
         if (holding and try self.suspected(subject)) return .suspect;
-        const candidate = used orelse return .{ .release = null };
+        const candidate = used orelse return self.baseGate(subject, holding);
         if (try self.rejected(used)) return .fenced;
         if (requested and (try self.pairState(candidate.pair)).fenced != 0) {
             try Certification.importFence(self.host, candidate.pair);
@@ -1709,6 +1776,10 @@ pub const Owner = struct {
         }
         if (compared) |held| {
             if (!held.authorizes(subject, candidate)) return .incomplete;
+            const stage = try self.matchingStage(subject, candidate, image, head) orelse
+                return .incomplete;
+            defer self.allocator.free(stage.bytes);
+            if (!std.meta.eql(held.stage, stage.binding)) return .incomplete;
         } else if (holding) return .incomplete;
         return .{ .release = compared };
     }
@@ -1722,7 +1793,7 @@ pub const Owner = struct {
         ) orelse return false;
         defer self.allocator.free(stored);
         if (!std.meta.eql((try decode(Policy, stored)).task, task)) return error.CorruptState;
-        try self.held.put(self.allocator, task, {});
+        try self.rememberHold(task);
         return true;
     }
 

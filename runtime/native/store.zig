@@ -192,6 +192,7 @@ pub const Store = struct {
     data_version: u64 = 0,
     sealed_generation: ?u64 = null,
     projecting: bool = false,
+    root_stages: @import("tasks/request_stage.zig").Roots = .{},
     object_cache: ObjectCache = .{},
     auditing_objects: bool = false,
     context_cache: @import("adaptive_context.zig").Cache = .{},
@@ -213,7 +214,12 @@ pub const Store = struct {
         );
         try database.exec("PRAGMA page_size=4096;");
         if (create) try createDatabase(database, namespace);
-        return initReadOnly(a, database, namespace);
+        var self = try initReadOnly(a, database, namespace);
+        errdefer self.deinit();
+        if (create) {
+            self.root_stages.known = true;
+        } else try self.root_stages.load(&self);
+        return self;
     }
 
     pub fn initReadOnly(
@@ -289,6 +295,7 @@ pub const Store = struct {
     /// Invalidating custody never grants validation authority for the new epoch.
     pub fn invalidateIntegrity(self: *Store) void {
         self.invalidateTransition();
+        self.root_stages.known = false;
         self.validation_epoch = self.nextValidationEpoch();
         self.context_cache.deinit(self.allocator);
         self.projection_cache.deinit(self.allocator);
@@ -388,6 +395,7 @@ pub const Store = struct {
     }
 
     pub fn deinit(self: *Store) void {
+        self.root_stages.ids.deinit(self.allocator);
         self.object_cache.clear();
         self.context_cache.deinit(self.allocator);
         self.projection_cache.deinit(self.allocator);
@@ -971,7 +979,10 @@ pub const Store = struct {
         if (self.batch != null and !self.fenced) {
             self.database.exec("ROLLBACK TO transition; RELEASE transition;") catch self.fence();
         } else self.database.exec("ROLLBACK;") catch self.fence();
-        if (!self.read_only and !self.fenced) self.invalidateTransition();
+        if (!self.read_only and !self.fenced) {
+            self.invalidateTransition();
+            if (self.root_stages.changed_at == self.head.generation) self.root_stages.known = false;
+        }
         self.transaction = false;
         self.read_only = false;
     }
@@ -1604,14 +1615,29 @@ pub const Store = struct {
         if (try query.step() != .row) return null;
         return try a.dupe(u8, try query.bytes(0));
     }
-    pub fn putCertification(self: *Store, kind: u8, id: []const u8, body: []const u8) !void {
+    pub inline fn putCertification(
+        self: *Store,
+        kind: u8,
+        id: []const u8,
+        body: []const u8,
+    ) !void {
+        if (kind == @backingInt(@import("certification.zig").Kind.request_stage) and id.len == 16)
+            try self.root_stages.put(self, id[0..16].*);
+        return self.putCertificationRow(kind, id, body);
+    }
+    fn putCertificationRow(self: *Store, kind: u8, id: []const u8, body: []const u8) !void {
         try self.writing();
         try self.database.run(
             "INSERT OR REPLACE INTO certification VALUES(?,?,?)",
             &.{ .{ .integer = kind }, .{ .blob = id }, .{ .blob = body } },
         );
     }
-    pub fn deleteCertification(self: *Store, kind: u8, id: []const u8) !void {
+    pub inline fn deleteCertification(self: *Store, kind: u8, id: []const u8) !void {
+        try self.deleteCertificationRow(kind, id);
+        if (kind == @backingInt(@import("certification.zig").Kind.request_stage) and id.len == 16)
+            self.root_stages.remove(self, id[0..16].*);
+    }
+    fn deleteCertificationRow(self: *Store, kind: u8, id: []const u8) !void {
         try self.writing();
         try self.database.run(
             "DELETE FROM certification WHERE kind=? AND id=?",

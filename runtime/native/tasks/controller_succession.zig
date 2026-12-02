@@ -6,6 +6,7 @@ const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
 const evaluator = @import("protean_evaluator");
+const cuts = @import("certified_publication.zig");
 const json = @import("../json.zig");
 const values = @import("../values.zig");
 const workspace = @import("../workspace_state.zig");
@@ -76,6 +77,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (parked) value.schedule = .parked;
             try store(self).begin();
             defer store(self).rollback();
+            if (operation_value.diagnostic != null and self.certifier != null and
+                self.certifier.?.holds(value.id))
+                try @import("request_stage.zig").consume(store(self), .{
+                    .task = value.id,
+                    .work = operation_value.id,
+                });
             try store(self).putRecord(
                 state.ControllerSuccession,
                 "controller_succession",
@@ -320,7 +327,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             initial: state.ControllerSuccession,
             private_ref: state.Reference,
-            publication: anytype,
+            publication: evaluator.Driver.Publication,
             source: evaluator.Source,
         ) !Step {
             var operation_value = initial;
@@ -329,8 +336,29 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_value.phase = .ready;
             var value = parent;
             value.revision = try std.math.add(u64, value.revision, 1);
-            try store(self).begin();
+            const held = if (self.certifier) |owner| owner.holds(parent.id) else false;
+            var decision = try cuts.beginCut(
+                Types,
+                self,
+                a,
+                .{ .task = parent.id, .work = id },
+                null,
+                publication,
+                false,
+                if (held) .{ .revision = parent.execution_revision, .control = id } else null,
+                source,
+                true,
+            );
+            defer decision.deinit();
             defer store(self).rollback();
+            const released = switch (decision) {
+                .release => |cut| cut,
+                .restart, .retry => {
+                    try retire(self, a);
+                    return .progressed;
+                },
+                .hold => |blocker| return parkControllerBoot(self, a, parent, blocker),
+            };
             operation_value.boot = .{
                 .checkpoint = try store(self).putObject(publication.checkpoint),
                 .outcome = try store(self).putObject(publication.outcome),
@@ -345,13 +373,31 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (self.certifier) |owner| try owner.settle(
                 .{ .task = parent.id, .work = id },
                 value.revision,
-                publication.certified,
+                released.publication.certified,
                 source,
-                null,
+                released.comparison,
             );
             try persist(self, a, value, parent.revision, "controller.boot-ready", .preserve);
             try retire(self, a);
             return .progressed;
+        }
+        fn parkControllerBoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            blocker: state.Blocker,
+        ) !Step {
+            try retire(self, a);
+            var value = parent;
+            value.revision = try std.math.add(u64, parent.revision, 1);
+            value.schedule = .parked;
+            value.blocker = blocker;
+            try store(self).begin();
+            defer store(self).rollback();
+            try requireCustody(self, a, value.id, null);
+            try persist(self, a, value, parent.revision, "controller.boot-held", .preserve);
+            runnableRemove(self, value.id);
+            return .waiting;
         }
         fn driveControllerBoot(
             self: *Self,

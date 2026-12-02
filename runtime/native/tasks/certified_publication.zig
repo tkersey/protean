@@ -50,12 +50,77 @@ pub fn begin(
 ) !Decision {
     var outcome = try data.invocation.decode(data.invocation.Outcome, a, publication.outcome);
     defer outcome.deinit();
-    const requested = outcome.value == .requested;
-    const driver = service.active.?.driver.work;
-    const source = driver.source();
+    return beginCut(
+        Types,
+        service,
+        a,
+        subject,
+        custody,
+        publication,
+        guarded,
+        basis,
+        service.active.?.driver.work.source(),
+        outcome.value == .requested,
+    );
+}
+
+pub fn beginCut(
+    comptime Types: type,
+    service: anytype,
+    a: std.mem.Allocator,
+    subject: certification.Subject,
+    custody: ?state.Digest,
+    publication: evaluator.Driver.Publication,
+    guarded: bool,
+    basis: ?stage.Basis,
+    source: evaluator.Source,
+    requested: bool,
+) !Decision {
     const store = &service.namespace.store;
     var cut: Released = .{ .publication = publication };
     defer cut.deinit();
+    const prepared = if (basis) |b|
+        prepare(service, a, subject, &cut, b, source, requested) catch |err| {
+            if (certification.deferrable(err)) return .retry;
+            return err;
+        }
+    else
+        Staging.absent;
+    if (prepared == .hold) return .{ .hold = prepared.hold };
+    const staged = prepared == .staged;
+    const gate = try beginGate(
+        Types,
+        service,
+        a,
+        subject,
+        custody,
+        cut.publication.certified,
+        source,
+        requested,
+        guarded,
+        if (basis) |b| .{ .revision = b.revision, .control = b.control } else null,
+    );
+    if (gate != .release) {
+        if (staged and gate == .fenced) return .{ .hold = .certification_mismatch };
+        return denied(gate);
+    }
+    errdefer store.rollback();
+    if (staged) try stage.consume(store, subject);
+    return cut.take(gate.release);
+}
+
+const Staging = union(enum) { absent, staged, hold: state.Blocker };
+
+fn prepare(
+    service: anytype,
+    a: std.mem.Allocator,
+    subject: certification.Subject,
+    cut: *Released,
+    basis: stage.Basis,
+    source: evaluator.Source,
+    requested: bool,
+) !Staging {
+    const store = &service.namespace.store;
     var missing = false;
     cut.recovered = if (basis.foundation) null else stage.load(a, store, subject) catch |err| blk: {
         if (err != error.PrivateStageUnavailable) return err;
@@ -68,40 +133,36 @@ pub fn begin(
     if (service.certifier) |owner| if (!basis.foundation and !dispose) {
         if (cut.recovered) |saved| {
             if (try owner.suspected(subject)) return .{ .hold = .certification_suspect };
-            if (requested) cut.outer = try stage.Outer.capture(a, driver, subject, publication);
+            if (store.batch != null) try owner.namespace.barrier();
+            if (requested and cut.publication.trace != null)
+                cut.outer = try stage.Outer.capture(
+                    a,
+                    service.active.?.driver.work,
+                    subject,
+                    cut.publication,
+                );
             const image = source.image.digest;
-            if (!requested or !saved.value.matches(basis, image, publication, cut.outer))
+            if (!requested or !saved.value.matches(basis, image, cut.publication, cut.outer))
                 return .{ .hold = .certification_incomplete };
             cut.publication.certified = saved.value.certified();
         } else if (state.Blocker.certification(basis.blocker)) {
             return .{ .hold = basis.blocker.? };
-        } else if (requested and publication.certified != null and
+        } else if (requested and cut.publication.certified != null and
             try owner.currentHold(subject.task))
         {
-            cut.outer = try stage.Outer.capture(a, driver, subject, publication);
-            try stage.save(owner, subject, basis, source.image.digest, publication, cut.outer);
+            if (cut.publication.trace != null)
+                cut.outer = try stage.Outer.capture(
+                    a,
+                    service.active.?.driver.work,
+                    subject,
+                    cut.publication,
+                );
+            try stage.save(owner, subject, basis, source.image.digest, cut.publication, cut.outer);
             if (@import("builtin").is_test) if (owner.probe.staged) |interrupt| try interrupt();
             staged = true;
         }
     };
-    const gate = try beginGate(
-        Types,
-        service,
-        a,
-        subject,
-        custody,
-        cut.publication.certified,
-        source,
-        requested,
-        guarded,
-    );
-    if (gate != .release) {
-        if (staged and gate == .fenced) return .{ .hold = .certification_mismatch };
-        return denied(gate);
-    }
-    errdefer store.rollback();
-    if (staged) try stage.consume(store, subject);
-    return cut.take(gate.release);
+    return if (staged) .staged else .absent;
 }
 
 pub fn beginGate(
@@ -114,6 +175,7 @@ pub fn beginGate(
     source: evaluator.Source,
     requested: bool,
     guarded: bool,
+    head: ?stage.Head,
 ) !certification.Gate {
     const owner = service.certifier;
     const gate: certification.Gate = if (owner) |o| try o.gate(
@@ -121,6 +183,7 @@ pub fn beginGate(
         certified,
         source,
         requested,
+        head,
     ) else .{ .release = null };
     const checked = if (gate == .fenced and guarded and !requested)
         certification.Gate{ .release = null }
@@ -137,7 +200,14 @@ pub fn beginGate(
             const Lifecycle = @import("lifecycle.zig").Operations(Types, @TypeOf(service.*));
             try Lifecycle.requireCustody(service, a, subject.task, custody);
             if (owner) |o| {
-                const rechecked = o.checkRelease(subject, certified, requested, comparison);
+                const rechecked = o.checkRelease(
+                    subject,
+                    certified,
+                    requested,
+                    comparison,
+                    source.image.digest,
+                    head,
+                );
                 const fresh = rechecked catch |err| {
                     if (!certification.deferrable(err)) return err;
                     store.rollback();

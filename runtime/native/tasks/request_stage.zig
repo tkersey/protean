@@ -14,6 +14,72 @@ pub const Basis = struct {
     foundation: bool = false,
 };
 
+pub const Head = struct {
+    revision: u64,
+    control: state.Digest,
+};
+
+pub const Roots = struct {
+    ids: std.AutoHashMapUnmanaged(state.TaskId, void) = .empty,
+    known: bool = false,
+    changed_at: ?u64 = null,
+    reads: if (@import("builtin").is_test) usize else void =
+        if (@import("builtin").is_test) 0 else {},
+
+    pub fn load(self: *Roots, store: *storage.Store) !void {
+        self.known = false;
+        self.ids.clearRetainingCapacity();
+        var rows = try store.database.prepare(
+            "SELECT id FROM certification WHERE kind=? AND length(id)=16",
+            &.{.{ .integer = @backingInt(cert.Kind.request_stage) }},
+        );
+        defer rows.deinit();
+        while (try rows.step() == .row) {
+            const id = try rows.bytes(0);
+            if (id.len != 16) return error.CorruptState;
+            try self.ids.put(store.allocator, id[0..16].*, {});
+        }
+        self.changed_at = if (store.transaction or store.batch != null)
+            store.head.generation
+        else
+            null;
+        self.known = true;
+    }
+
+    pub fn contains(self: *Roots, store: *storage.Store, task: state.TaskId) !bool {
+        if (!self.known) try self.load(store);
+        return self.ids.contains(task);
+    }
+
+    pub fn put(self: *Roots, store: *storage.Store, task: state.TaskId) !void {
+        if (!self.known) return;
+        self.changed_at = store.head.generation;
+        try self.ids.put(store.allocator, task, {});
+    }
+
+    pub fn remove(self: *Roots, store: *storage.Store, task: state.TaskId) void {
+        if (!self.known) return;
+        self.changed_at = store.head.generation;
+        _ = self.ids.remove(task);
+    }
+};
+
+const Address = struct {
+    bytes: [48]u8,
+    len: usize,
+
+    fn of(subject: cert.Subject) Address {
+        return .{
+            .bytes = subject.task ++ (subject.work orelse @as(state.Digest, @splat(0))),
+            .len = if (subject.work == null) 16 else 48,
+        };
+    }
+
+    fn slice(self: *const Address) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
 pub const Outer = struct {
     allocator: std.mem.Allocator,
     bytes: []u8,
@@ -70,7 +136,7 @@ pub const Stage = struct {
         const used = value.certified.?;
         return .{
             .task = subject.task,
-            .work = subject.work.?,
+            .work = subject.work orelse @splat(0),
             .revision = basis.revision,
             .control = basis.control,
             .image = image,
@@ -103,11 +169,11 @@ pub const Stage = struct {
             std.mem.eql(u8, self.outcome.bytes, value.outcome);
     }
 
-    fn put(self: Stage, a: std.mem.Allocator, store: *storage.Store) !void {
+    fn put(self: Stage, a: std.mem.Allocator, store: *storage.Store, subject: cert.Subject) !void {
         const raw = try contracts.encodeOwned(Stage, a, self);
         defer a.free(raw);
-        const id = self.task ++ self.work;
-        try store.putCertification(@backingInt(cert.Kind.request_stage), &id, raw);
+        const id = Address.of(subject);
+        try store.putCertification(@backingInt(cert.Kind.request_stage), id.slice(), raw);
     }
 
     pub fn certified(self: Stage) cert.Certified {
@@ -123,16 +189,22 @@ pub const Stage = struct {
 pub fn load(a: std.mem.Allocator, store: *storage.Store, subject: cert.Subject) !?contracts.Decoded(
     Stage,
 ) {
-    const id = subject.task ++ subject.work.?;
-    const raw = try store.certification(a, @backingInt(cert.Kind.request_stage), &id) orelse
+    const raw = try bytes(a, store, subject) orelse
         return null;
     defer a.free(raw);
     if (raw.len == 0) return error.PrivateStageUnavailable;
     var decoded = try contracts.decodeOwned(Stage, a, raw);
     errdefer decoded.deinit();
     if (!std.meta.eql(decoded.value.task, subject.task) or
-        !std.meta.eql(decoded.value.work, subject.work.?)) return error.CorruptState;
+        !std.meta.eql(decoded.value.work, subject.work orelse @as(state.Digest, @splat(0))))
+        return error.CorruptState;
     return decoded;
+}
+
+pub fn bytes(a: std.mem.Allocator, store: *storage.Store, subject: cert.Subject) !?[]u8 {
+    if (@import("builtin").is_test and subject.work == null) store.root_stages.reads += 1;
+    const id = Address.of(subject);
+    return store.certification(a, @backingInt(cert.Kind.request_stage), id.slice());
 }
 
 pub fn save(
@@ -148,7 +220,7 @@ pub fn save(
     try namespace.store.begin();
     defer namespace.store.rollback();
     try owner.adoptHold(subject.task);
-    try capture.put(owner.allocator, &namespace.store);
+    try capture.put(owner.allocator, &namespace.store, subject);
     try namespace.commit("certification.request-staged");
 }
 
@@ -176,12 +248,74 @@ pub fn bindInitialCheckpoint(
         segment.initial = false;
         segment.input = .{ .digest = work.checkpoint.digest, .bytes = work.checkpoint.bytes };
     }
-    try value.put(a, store);
+    try value.put(a, store, .{ .task = work.task, .work = work.id });
 }
 
 pub fn consume(store: *storage.Store, subject: cert.Subject) !void {
-    const id = subject.task ++ subject.work.?;
-    try store.deleteCertification(@backingInt(cert.Kind.request_stage), &id);
+    const id = Address.of(subject);
+    try store.deleteCertification(@backingInt(cert.Kind.request_stage), id.slice());
+}
+
+fn parkedRoot(a: std.mem.Allocator, store: *storage.Store, task: state.TaskId) !bool {
+    var root = try store.decodedTask(a, task);
+    defer root.deinit();
+    if (root.value.schedule != .parked or root.value.blocker != .denied) return false;
+    var query = try store.database.prepare(
+        "SELECT o.body FROM events e JOIN objects o ON e.body=o.digest " ++
+            "WHERE e.task=? ORDER BY e.seq DESC",
+        &.{.{ .blob = &task }},
+    );
+    defer query.deinit();
+    while (try query.step() == .row) {
+        var row = try contracts.decodeBorrowed(state.Event, a, try query.bytes(0));
+        defer row.deinit();
+        if (row.value.root_publication != null or row.value.kind == .resumed) return false;
+        if (row.value.kind != .blocked) continue;
+        const reasons = .{
+            "CertificationIncomplete", "CertificationMismatch", "CertificationSuspect",
+        };
+        inline for (reasons) |reason| {
+            const detail = "{\"reason\":\"" ++ reason ++ "\"}";
+            if (std.mem.eql(u8, row.value.data.bytes, detail)) return true;
+        }
+    }
+    return false;
+}
+
+fn parkedBoot(
+    a: std.mem.Allocator,
+    store: *storage.Store,
+    task: state.TaskId,
+    id: state.Digest,
+) !bool {
+    var root = try store.decodedTask(a, task);
+    defer root.deinit();
+    return root.value.schedule == .parked and state.Blocker.certification(root.value.blocker) and
+        std.meta.eql(root.value.controller_succession, @as(?state.Digest, id));
+}
+
+pub fn currentRevision(
+    a: std.mem.Allocator,
+    store: *storage.Store,
+    subject: cert.Subject,
+    revision: u64,
+) !?u64 {
+    var parent = try store.decodedTask(a, subject.task);
+    defer parent.deinit();
+    const root = parent.value;
+    if (subject.work) |work| {
+        inline for (.{ "workspace_work", "controller_residual" }) |kind| {
+            if (try store.recordBytes(a, kind, work, subject.task)) |raw| {
+                defer a.free(raw);
+                var row = try contracts.decodeBorrowed(storage.Record(kind), a, raw);
+                defer row.deinit();
+                return if (row.value.execution_revision == revision) root.revision else null;
+            }
+        }
+        if (!std.meta.eql(root.controller_succession, subject.work))
+            return if (revision == 0) root.revision else null;
+    }
+    return if (root.execution_revision == revision) root.revision else null;
 }
 
 fn parked(
@@ -206,10 +340,15 @@ pub fn requireParked(a: std.mem.Allocator, store: *storage.Store, task: state.Ta
     defer query.deinit();
     while (try query.step() == .row) {
         const id = try query.bytes(0);
+        if (id.len == 16) {
+            if (!try parkedRoot(a, store, task)) return error.UnsettledOccurrence;
+            continue;
+        }
         if (id.len != 48) return error.CorruptState;
         const work = id[16..48].*;
         if (!try parked(a, store, task, work, "workspace_work") and
-            !try parked(a, store, task, work, "controller_residual"))
+            !try parked(a, store, task, work, "controller_residual") and
+            !try parkedBoot(a, store, task, work))
             return error.UnsettledOccurrence;
     }
 }
@@ -220,8 +359,11 @@ pub fn importParked(
     task: state.TaskId,
     records: []const state.ArchiveRecord,
 ) !void {
+    if (try parkedRoot(a, store, task))
+        try store.putCertification(@backingInt(cert.Kind.request_stage), &task, &.{});
     for (records) |row| {
         const held = switch (row.kind) {
+            .controller_succession => try parkedBoot(a, store, task, row.id),
             .workspace_work => try parked(a, store, task, row.id, "workspace_work"),
             .controller_residual => try parked(a, store, task, row.id, "controller_residual"),
             else => continue,

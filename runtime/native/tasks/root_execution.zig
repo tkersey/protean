@@ -16,6 +16,7 @@ const name = task_types.name;
 const same = task_types.same;
 const root_turns = @import("../root_turns.zig");
 const certification = @import("../certification.zig");
+const cuts = @import("certified_publication.zig");
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -102,18 +103,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             root: *evaluator.Root,
             publication: evaluator.Turned,
             outcome: data.invocation.Outcome,
-        ) !certification.Gate {
-            return @import("certified_publication.zig").beginGate(
-                Types,
-                self,
-                a,
-                .{ .task = initial.id },
-                null,
-                publication.certified,
-                root.source(),
-                outcome == .requested,
-                false,
-            );
+            control: data.invocation.Control,
+        ) !cuts.Decision {
+            const requested = outcome == .requested;
+            const journal = store(self);
+            const inspect = try journal.root_stages.contains(journal, initial.id) or
+                (requested and publication.certified != null and self.certifier != null and
+                    self.certifier.?.holds(initial.id));
+            return cuts.beginCut(Types, self, a, .{ .task = initial.id }, null, .{
+                .checkpoint = publication.checkpoint,
+                .outcome = publication.outcome,
+                .certified = publication.certified,
+            }, false, if (inspect) .{
+                .revision = initial.execution_revision,
+                .control = evaluator.recordDigest(data.invocation.Control, control),
+                .cancel = control == .cancel,
+            } else null, root.source(), requested);
         }
         fn finishRoot(
             self: *Self,
@@ -136,16 +141,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer outcome.deinit();
             if (outcome.value == .needs_capacity) return error.Capacity;
             const ending = endingOf(outcome.value);
-            const gated = try gateRoot(self, a, initial, root, publication, outcome.value);
+            var gated = try gateRoot(self, a, initial, root, publication, outcome.value, control);
+            defer gated.deinit();
             defer store(self).rollback();
-            const held = switch (gated) {
-                .release => |held| held,
-                .fenced, .deferred => return retryRoot(self, a, root, ending),
-                else => return rejectRoot(self, a, initial, root, ending, switch (gated) {
-                    .mismatch => "CertificationMismatch",
-                    .suspect => "CertificationSuspect",
-                    else => "CertificationIncomplete",
-                }),
+            const cut = switch (gated) {
+                .release => |released| released,
+                .restart, .retry => return retryRoot(self, a, root, ending),
+                .hold => |b| return rejectRoot(self, a, initial, root, ending, holdReason(b)),
             };
             var checked_output: ?Decoded(Types.Output) = null;
             defer if (checked_output) |*checked| checked.deinit();
@@ -178,8 +180,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 outcome.value,
                 checked_output,
                 checked_failure,
-                .{ .certified = publication.certified, .source = root.source(), .held = held },
+                .{
+                    .certified = cut.publication.certified,
+                    .source = root.source(),
+                    .held = cut.comparison,
+                },
             );
+        }
+        fn holdReason(blocker: state.Blocker) []const u8 {
+            return switch (blocker) {
+                .certification_mismatch => "CertificationMismatch",
+                .certification_suspect => "CertificationSuspect",
+                else => "CertificationIncomplete",
+            };
         }
         fn probeRootDrive(self: *Self) !void {
             if (comptime @import("builtin").is_test) if (self.root_drive_probe) |probe| try probe();
