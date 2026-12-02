@@ -27,6 +27,7 @@ pub const Admission = task_types.Admission;
 pub const RecoveryAvailability = task_types.RecoveryAvailability;
 pub const Status = task_types.Status;
 pub const Work = task_types.Work;
+pub const Attempts = task_types.Attempts;
 pub const WorkResult = task_types.WorkResult;
 pub const Step = task_types.Step;
 pub const DispatchGate = task_types.DispatchGate;
@@ -73,7 +74,7 @@ pub fn Service(comptime Types: type) type {
         shutdown_cancel_requested: bool = false,
         remote_stopped_parent: ?state.TaskId = null,
         owner_epoch: state.Digest = undefined,
-        work: ?Work = null,
+        attempts: Attempts = .{},
         scheduling: task_types.Scheduling = .{},
         session_attached: bool = false,
         dispatch_gate: DispatchGate = .unrestricted,
@@ -457,6 +458,9 @@ pub fn Service(comptime Types: type) type {
         pub fn shouldCancelWork(self: *Self, work: Work) !bool {
             const domain = @import("tasks/worker_execution.zig").Operations(Types, Self);
             return domain.shouldCancelWork(self, work);
+        }
+        pub fn holdsAttempt(self: *const Self, work: Work) bool {
+            return self.attempts.holds(work);
         }
         pub fn completeWork(
             self: *Self,

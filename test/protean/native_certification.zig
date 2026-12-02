@@ -216,7 +216,8 @@ fn perform(
     const io = std.testing.io;
     const worker = try native.testing.Worker.init(parent, io);
     defer expectCleanup(worker.deinit(parent));
-    try worker.start(work, service.profile.authority, null);
+    const sealed = try service.namespace.sealedHead();
+    try worker.start(work, service.profile.authority, null, sealed, null);
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5000;
     while (!worker.finished()) {
         if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TestTimeout;

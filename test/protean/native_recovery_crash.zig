@@ -387,7 +387,7 @@ fn executeCrash(
     profile: native.tasks.Profile,
 ) !void {
     const worker = try native.testing.Worker.init(a, io);
-    try worker.start(work, profile.authority, null);
+    try worker.start(work, profile.authority, null, try service.namespace.sealedHead(), null);
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5000;
     while (!worker.finished()) {
         if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.WorkerTimeout;

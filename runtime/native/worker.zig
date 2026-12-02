@@ -1,10 +1,58 @@
 //! One environmental or pure recovery slot. Its private region and immutable
 //! request outlive join; it never holds a Store or a Resident pointer.
 const std = @import("std");
+const c = @import("native_c");
 const data = @import("horos_data");
 const tasks = @import("tasks.zig");
 const registry = @import("registry.zig");
 const tools = @import("tool_construction.zig");
+const Sealed = @import("namespace.zig").Namespace.Sealed;
+
+pub const Mailbox = struct {
+    read_fd: c_int,
+    write_fd: c_int,
+
+    pub fn init() !Mailbox {
+        var fds: [2]c_int = undefined;
+        if (c.pipe(&fds) != 0) return error.IoUnavailable;
+        errdefer {
+            _ = c.close(fds[0]);
+            _ = c.close(fds[1]);
+        }
+        for (fds) |fd| {
+            const flags = c.fcntl(fd, c.F_GETFL);
+            if (flags < 0 or c.fcntl(fd, c.F_SETFL, flags | c.O_NONBLOCK) < 0)
+                return error.IoUnavailable;
+            if (c.fcntl(fd, c.F_SETFD, c.FD_CLOEXEC) < 0) return error.IoUnavailable;
+        }
+        return .{ .read_fd = fds[0], .write_fd = fds[1] };
+    }
+
+    pub fn deinit(self: *Mailbox) void {
+        _ = c.close(self.read_fd);
+        _ = c.close(self.write_fd);
+        self.* = undefined;
+    }
+
+    pub fn signal(self: *const Mailbox) void {
+        const byte = [1]u8{1};
+        for (0..8) |_| {
+            const written = c.write(self.write_fd, &byte, byte.len);
+            if (written >= 0 or std.c.errno(written) != .INTR) return;
+        }
+    }
+
+    pub fn drain(self: *const Mailbox) void {
+        var bytes: [64]u8 = undefined;
+        while (c.read(self.read_fd, &bytes, bytes.len) > 0) {}
+    }
+
+    pub fn wait(self: *const Mailbox, milliseconds: c_int) !void {
+        var fds = [_]c.struct_pollfd{.{ .fd = self.read_fd, .events = c.POLLIN, .revents = 0 }};
+        const count = c.poll(&fds, fds.len, milliseconds);
+        if (count < 0 and std.c.errno(count) != .INTR) return error.IoUnavailable;
+    }
+};
 
 pub const Worker = struct {
     io: std.Io,
@@ -14,6 +62,8 @@ pub const Worker = struct {
     work: tasks.Work = undefined,
     authority: registry.Authority = undefined,
     environment: ?*anyopaque = null,
+    mailbox: ?*const Mailbox = null,
+    dispatched: ?Sealed = null,
     future: ?std.Io.Future(void) = null,
     cancel_future: ?std.Io.Future(void) = null,
     done: std.Io.Event = .unset,
@@ -41,12 +91,16 @@ pub const Worker = struct {
         work: tasks.Work,
         authority: registry.Authority,
         environment: ?*anyopaque,
+        sealed: Sealed,
+        mailbox: ?*const Mailbox,
     ) !void {
         if (self.future != null) return error.Busy;
         self.arena = .init(self.allocator);
         self.work = work;
         self.authority = authority;
         self.environment = environment;
+        self.mailbox = mailbox;
+        self.dispatched = sealed;
         self.result = null;
         self.failure = null;
         self.invoked = false;
@@ -183,7 +237,7 @@ pub const Worker = struct {
         };
     }
     fn execute(self: *Worker) void {
-        defer self.done.set(self.io);
+        defer self.notify(&self.done);
         self.result = self.invoke() catch |err| blk: {
             self.failure = err;
             // Failure decoding retained recovery inputs is operational, not
@@ -198,9 +252,13 @@ pub const Worker = struct {
             break :blk .not_sent;
         };
     }
+    fn notify(self: *Worker, event: *std.Io.Event) void {
+        event.set(self.io);
+        if (self.mailbox) |mailbox| mailbox.signal();
+    }
     fn cancelJoin(self: *Worker) void {
         self.future.?.cancel(self.io);
-        self.joined.set(self.io);
+        self.notify(&self.joined);
     }
     /// Cancellation itself may wait for an I/O cancellation point, so joining
     /// runs outside the control-plane loop. The host retains its hard deadline.

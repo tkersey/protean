@@ -648,8 +648,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try placementJoinNotice(self, a, running.job);
                 return true;
             }
-            if (self.placement_pending.items.len == 0 or self.work != null) return false;
+            if (self.placement_pending.items.len == 0) return false;
             for (self.placement_pending.items, 0..) |pending, index| {
+                if (self.attempts.holdsTask(pending.task)) continue;
                 const result = placementStartJob(
                     self,
                     a,

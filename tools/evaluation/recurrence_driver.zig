@@ -374,7 +374,8 @@ const Driver = struct {
             try emit(io, reply);
         }
         if (self.worker.future == null and self.worker.result != null) _ = try self.finishWorker(a);
-        if (self.worker.future != null or self.service.work != null) return error.WorkerOutstanding;
+        if (self.worker.future != null or !self.service.attempts.idle())
+            return error.WorkerOutstanding;
     }
 
     fn call(self: *Driver, a: std.mem.Allocator, request: Json.Value) !Json.Value {
@@ -410,7 +411,7 @@ const Driver = struct {
             if (self.repair_session.expected != null) return error.OfflineFixtureRequired;
             if (self.service.application.execution_mode != .offline)
                 return error.OfflineFixtureRequired;
-            if (self.worker.future != null or self.service.work != null)
+            if (self.worker.future != null or !self.service.attempts.idle())
                 return error.WorkerOutstanding;
             const task = try native.client.identifier(16, try field(params, "task_id"));
             return @import("recurrence_fixture.zig").run(
@@ -469,7 +470,7 @@ const Driver = struct {
     ) !Json.Value {
         if (!self.fixture_workspace or self.service.application.execution_mode != .offline)
             return error.OfflineFixtureRequired;
-        if (self.worker.future != null or self.service.work != null)
+        if (self.worker.future != null or !self.service.attempts.idle())
             return error.WorkerOutstanding;
         const controlled = @import("interface_repair_fixture.zig");
         if (!self.repair_session.ready) return error.BootstrapRequired;
@@ -559,7 +560,7 @@ const Driver = struct {
         const head = self.service.namespace.store.head;
         var result = try jsonValue(a, .{
             .step = name,
-            .worker_active = self.service.work != null,
+            .worker_active = !self.service.attempts.idle(),
             .epoch = head.generation,
         });
         var publication = Json.object();
@@ -576,7 +577,7 @@ const Driver = struct {
             if (!self.worker.finished()) return false;
             try self.worker.join();
         } else if (self.worker.result == null) {
-            if (self.service.work != null) return error.MissingWorkerResult;
+            if (!self.service.attempts.idle()) return error.MissingWorkerResult;
             return false;
         }
         const work = self.worker.work;
@@ -609,10 +610,16 @@ const Driver = struct {
                 try self.service.notSent(a, next.work);
                 return error.ScriptedFixtureOnly;
             }
+            const sealed = self.service.namespace.sealedHead() catch |err| {
+                try self.service.notSent(a, next.work);
+                return err;
+            };
             self.worker.start(
                 next.work,
                 self.service.profile.authority,
                 self.service.profile.environment,
+                sealed,
+                null,
             ) catch |err| {
                 try self.service.notSent(a, next.work);
                 return err;
@@ -848,7 +855,8 @@ const Driver = struct {
         try self.service.namespace.barrier();
         _ = try self.service.namespace.store.publicationEpoch();
         if (expected != self.service.namespace.store.head.generation) return error.StaleBoundary;
-        if (self.worker.future != null or self.service.work != null) return error.WorkerOutstanding;
+        if (self.worker.future != null or !self.service.attempts.idle())
+            return error.WorkerOutstanding;
         var query = try self.service.namespace.store.database.prepare(
             "SELECT r.id,r.task FROM records r WHERE r.kind='occurrence'",
             &.{},

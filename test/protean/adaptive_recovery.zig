@@ -524,7 +524,11 @@ fn checkToolOccurrence(
         .profile = "frozen-policy",
         .entry = entry,
         .cleanup = false,
-    }, .{ .principal = "test", .tenant = "test", .grants = &.{} }, tool);
+    }, .{ .principal = "test", .tenant = "test", .grants = &.{} }, tool, .{ .head = .{
+        .generation = 0,
+        .parent = @splat(0),
+        .digest = @splat(0),
+    } }, null);
     while (!worker.finished()) try worker.io.sleep(.fromMilliseconds(1), .awake);
     try worker.join();
     defer expectCleanup("tool worker release", worker.release());
@@ -2338,7 +2342,13 @@ fn runRecoveryDerivation(comptime _: RecoveryProbe, context: anytype) !void {
     const computation = (try fixture.service.pump(frame)).work;
     const worker = try native.testing.Worker.init(fixture.a, fixture.io);
     defer expectCleanup("worker.deinit", worker.deinit(fixture.a));
-    try worker.start(computation, fixture.profile.authority, null);
+    try worker.start(
+        computation,
+        fixture.profile.authority,
+        null,
+        try fixture.service.namespace.sealedHead(),
+        null,
+    );
     const deadline = std.Io.Clock.awake.now(fixture.io).toMilliseconds() + 5000;
     while (!worker.finished()) {
         if (std.Io.Clock.awake.now(
@@ -3090,7 +3100,13 @@ fn refuseTruncatedBuild(
 ) !void {
     const worker = try native.testing.Worker.init(fixture.a, fixture.io);
     defer expectCleanup("worker.deinit", worker.deinit(fixture.a));
-    try worker.start(work, fixture.profile.authority, null);
+    try worker.start(
+        work,
+        fixture.profile.authority,
+        null,
+        try fixture.service.namespace.sealedHead(),
+        null,
+    );
     while (!worker.finished()) try fixture.io.sleep(.fromMilliseconds(1), .awake);
     try worker.join();
     defer expectCleanup("worker.release", worker.release());
@@ -3135,7 +3151,13 @@ fn captureWorkspaceBuild(
     const c = protean.contracts;
     const worker = try native.testing.Worker.init(fixture.a, fixture.io);
     defer expectCleanup("worker.deinit", worker.deinit(fixture.a));
-    try worker.start(work, fixture.profile.authority, null);
+    try worker.start(
+        work,
+        fixture.profile.authority,
+        null,
+        try fixture.service.namespace.sealedHead(),
+        null,
+    );
     while (!worker.finished()) try fixture.io.sleep(.fromMilliseconds(1), .awake);
     try worker.join();
     defer expectCleanup("worker.release", worker.release());

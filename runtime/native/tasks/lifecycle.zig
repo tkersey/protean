@@ -90,6 +90,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try recoverControllerResiduals(&self, a, null);
             try recoverPlacementFiles(&self, a);
             try store(&self).installAttemptIndex();
+            try self.attempts.reserve(self.allocator);
             return self;
         }
         pub fn store(self: *Self) *storage.Store {
@@ -316,7 +317,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return try owner.reopen(a, open);
         }
         pub fn close(self: *Self, a: std.mem.Allocator) !void {
-            if (self.work != null or self.session_attached) return error.Busy;
+            if (!self.attempts.idle() or self.session_attached) return error.Busy;
             if (!store(self).fenced) try self.namespace.barrier();
             if (self.placement_job) |job| {
                 job.job.deinit();
@@ -338,12 +339,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.owned.deinit(self.allocator);
             self.checked_workspace_programs.deinit(self.allocator);
             self.checked_workspace_runtimes.deinit(self.allocator);
+            self.attempts.deinit(self.allocator);
             self.allocator.free(self.profile_objects.resources);
             self.* = undefined;
         }
         pub fn park(self: *Self, a: std.mem.Allocator) !void {
             try self.namespace.barrier();
-            if (self.work != null) return error.Busy;
+            if (!self.attempts.idle()) return error.Busy;
             if (self.placement_job) |job| {
                 job.job.deinit();
                 self.placement_job = null;

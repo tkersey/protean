@@ -59,7 +59,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             path: []const u8,
         ) !archive_api.Exported {
-            try archiveAccess(self);
+            try archiveAccess(self, task_id);
             try self.namespace.barrier();
             try retire(self, a);
             var compiler_facts: Compiler.CompilerFacts = .{ .allocator = self.allocator };
@@ -164,7 +164,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             path: []const u8,
             placement: ?PlacementImport,
         ) !Admission {
-            try archiveAccess(self);
+            try archiveAccess(self, null);
             var reader = try archive_api.Reader.open(self.allocator, path);
             defer reader.deinit();
             const request = try importCheckpointRequest(self, a, &reader, placement);

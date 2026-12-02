@@ -543,7 +543,7 @@ fn runProjectedLookup(f: *Fixture, lookup: *ProjectedLookup) !void {
     try std.testing.expectEqualSlices(u8, lookup.prepared, work.prepared.?);
     const worker = try native.testing.Worker.init(f.a, f.io);
     defer cleanup("projected lookup worker.deinit", worker.deinit(f.a));
-    try worker.start(work, f.profile.authority, lookup);
+    try worker.start(work, f.profile.authority, lookup, try f.service.namespace.sealedHead(), null);
     while (!worker.finished()) try f.io.sleep(.fromMilliseconds(1), .awake);
     try worker.join();
     defer cleanup("projected lookup worker.release", worker.release());

@@ -547,6 +547,17 @@ pub const Namespace = struct {
         self.refusals.acceptStage();
     }
 
+    pub const Sealed = struct { head: journal.Head };
+
+    pub fn sealedHead(self: *const Namespace) error{Unsealed}!Sealed {
+        const store = &self.store;
+        if (store.fenced or store.transaction or store.projecting or store.batch != null)
+            return error.Unsealed;
+        const generation = store.sealed_generation orelse return error.Unsealed;
+        if (generation != store.head.generation) return error.Unsealed;
+        return .{ .head = store.head };
+    }
+
     pub fn barrier(self: *Namespace) !void {
         if (self.store.fenced) return error.StorageUnavailable;
         if (self.store.transaction or self.store.projecting) return error.Busy;

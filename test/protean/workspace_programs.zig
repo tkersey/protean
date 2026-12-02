@@ -4083,7 +4083,13 @@ fn observeDeriveDispatch(
         );
         const worker = try native.testing.Worker.init(allocator, service.io);
         defer support.expectCleanup(worker.deinit(allocator));
-        try worker.start(step.work, service.profile.authority, null);
+        try worker.start(
+            step.work,
+            service.profile.authority,
+            null,
+            try service.namespace.sealedHead(),
+            null,
+        );
         try advanceDeriveDispatchSource(service, a, task, work_id, worker, step);
         const captured = (try contracts.decodeOwned(
             native.testing.state.Capture,
@@ -4262,7 +4268,13 @@ fn captureSemanticSuccess(
         try std.testing.expectEqualDeep(task, step.work.task);
         const worker = try native.testing.Worker.init(a, service.io);
         defer support.expectCleanup(worker.deinit(a));
-        try worker.start(step.work, service.profile.authority, null);
+        try worker.start(
+            step.work,
+            service.profile.authority,
+            null,
+            try service.namespace.sealedHead(),
+            null,
+        );
         while (!worker.finished()) try service.io.sleep(.fromMilliseconds(1), .awake);
         try worker.join();
         try service.completeWork(a, step.work, worker.result.?);
@@ -5871,7 +5883,13 @@ fn snapshotContextBuildCapture(fixture: anytype, step: anytype, compilation_seen
     compilation_seen.* = true;
     const worker = try native.testing.Worker.init(fixture.a, fixture.io);
     defer support.expectCleanup(worker.deinit(fixture.a));
-    try worker.start(step.work, fixture.profile.authority, null);
+    try worker.start(
+        step.work,
+        fixture.profile.authority,
+        null,
+        try fixture.service.*.namespace.sealedHead(),
+        null,
+    );
     // Control admission remains available while source compilation owns
     // the worker, and does not invalidate the in-flight attempt.
     var compiling = try fixture.service.*.task(
@@ -6041,7 +6059,13 @@ fn snapshotContextDeriveProgress(fixture: anytype) !void {
             derivation_seen = true;
             const worker = try native.testing.Worker.init(fixture.a, fixture.io);
             defer support.expectCleanup(worker.deinit(fixture.a));
-            try worker.start(step.work, fixture.profile.authority, null);
+            try worker.start(
+                step.work,
+                fixture.profile.authority,
+                null,
+                try fixture.service.*.namespace.sealedHead(),
+                null,
+            );
             while (!worker.finished()) try fixture.io.sleep(.fromMilliseconds(1), .awake);
             try worker.join();
             try fixture.service.*.completeWork(fixture.scratch, step.work, worker.result.?);
@@ -9031,7 +9055,13 @@ fn delegatedAnswerSettlement(
     } else if (snapshot_mode) {
         const worker = try native.testing.Worker.init(fixture.a, fixture.io);
         defer support.expectCleanup(worker.deinit(fixture.a));
-        try worker.start(step.work, fixture.profile.*.authority, null);
+        try worker.start(
+            step.work,
+            fixture.profile.*.authority,
+            null,
+            try fixture.service.*.namespace.sealedHead(),
+            null,
+        );
         while (!worker.finished()) try fixture.io.sleep(.fromMilliseconds(1), .awake);
         try worker.join();
         try fixture.service.*.completeWork(fixture.scratch, step.work, worker.result.?);
@@ -13520,7 +13550,7 @@ fn capturedCleanupController(b: *source.Builder) !source.Module {
 fn reconstructionPostterminalCleanup(owner: anytype) !void {
     const service = owner.service;
     const a = owner.scratch.*;
-    errdefer if (owner.service_open.*) if (service.work) |pending_work|
+    errdefer if (owner.service_open.*) if (service.attempts.first()) |pending_work|
         support.expectCleanup(service.notSent(a, pending_work));
     const task = (try service.submit(a, "cleanup-trial-parent", .{ .items = &.{} })).receipt.task;
     try service.park(a);
@@ -20191,7 +20221,13 @@ fn reconstructionRederiveCleanup(fixture: anytype, id: [32]u8, progress: anytype
     try std.testing.expect(computation.recovery != null and computation.cleanup);
     const worker = try native.testing.Worker.init(fixture.a, fixture.io);
     defer support.expectCleanup(worker.deinit(fixture.a));
-    try worker.start(computation, fixture.profile.authority, null);
+    try worker.start(
+        computation,
+        fixture.profile.authority,
+        null,
+        try fixture.service.namespace.sealedHead(),
+        null,
+    );
     while (!worker.finished()) try fixture.io.sleep(.fromMilliseconds(1), .awake);
     try worker.join();
     defer support.expectCleanup(worker.release());

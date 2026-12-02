@@ -75,11 +75,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try snapshotRecord(self, workspace.Work, a, "workspace_work", value.id, value.task),
                 command,
             );
-            if (self.work) |*active| if (std.meta.eql(active.subject_work, value.id) and
-                std.meta.eql(active.task, value.task))
-            {
+            if (self.attempts.find(.{ .task = value.task, .work = value.id })) |active|
                 active.cancel_requested = true;
-            };
             return admitted;
         }
         fn workspaceCancelPending(
@@ -124,11 +121,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ),
                     publication_command,
                 );
-                if (self.work) |*active| if (std.meta.eql(active.subject_work, value.id) and
-                    std.meta.eql(active.task, value.task))
-                {
+                if (self.attempts.find(.{ .task = value.task, .work = value.id })) |active|
                     active.cancel_requested = true;
-                };
                 return admitted;
             }
             return null;

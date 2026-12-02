@@ -379,9 +379,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .dispatching => |attempt| {
                     // This worker still owns the attempt even when another
                     // task now owns the sole physical Kosmos resident.
-                    if (self.work) |work| if (same(&work.task, &id) and
-                        same(&work.occurrence, &pending.id) and same(&work.attempt, &attempt.id))
-                        return .idle;
+                    if (self.attempts.find(.{ .task = id })) |work| {
+                        if (same(&work.occurrence, &pending.id) and
+                            same(&work.attempt, &attempt.id)) return .idle;
+                    }
                     return blocked(self, a, value, .unavailable_environment);
                 },
                 .settled_reply => |acquired| {
@@ -417,7 +418,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
             attempt: anytype,
         ) !Step {
-            if (self.work) |work| if (work.recovery != null and same(&work.task, &value.id) and
+            if (self.attempts.find(.{ .task = value.id })) |work| if (work.recovery != null and
                 same(&work.occurrence, &pending.id) and same(&work.attempt, &attempt.id))
                 return .idle;
             if (try pendingRecovery(

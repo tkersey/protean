@@ -47,9 +47,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Replay = @import("workspace_replay.zig").Operations(Types, Self);
         const Snapshots = @import("workspace_snapshots.zig").Operations(Types, Self);
         const Worker = @import("worker_execution.zig").Operations(Types, Self);
-        pub fn archiveAccess(self: *Self) !void {
+        pub fn archiveAccess(self: *Self, task_id: ?state.TaskId) !void {
             try allowed(self);
-            if (self.work != null) return error.UnsettledOccurrence;
+            if (task_id) |id| {
+                if (self.attempts.holdsTask(id)) return error.UnsettledOccurrence;
+            } else if (!self.attempts.idle()) return error.UnsettledOccurrence;
         }
         pub fn requireArchiveRecord(
             records: []const state.ArchiveRecord,

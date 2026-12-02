@@ -61,10 +61,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const previous = value.revision;
             const needs_cancellation =
                 !value.terminal() or !try associatedWorkDisposed(self, a, task_id);
-            const queue_root = self.work == null or
-                self.work.?.subject_work != null or
-                self.work.?.subject_residual != null or
-                !same(&self.work.?.task, &task_id);
+            const queue_root = self.attempts.find(.{ .task = task_id }) == null;
             const executable = compatible: {
                 compatible(self, value) catch |err| switch (err) {
                     error.IncompatibleProfile => break :compatible false,
@@ -125,7 +122,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 claim(self, task_id);
                 return admitted;
             }
-            if (self.work) |*work| if (same(&work.task, &task_id)) {
+            for (self.attempts.items.items) |*work| if (same(&work.task, &task_id)) {
                 work.cancel_requested = true;
             };
             // A new cancellation can also interrupt admitted recovery before
@@ -182,6 +179,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (!value.*.terminal() and queue_root) value.*.schedule = .queued;
             }
         }
+        fn recoveryInFlight(self: *const Self, task_id: state.TaskId, id: state.Digest) bool {
+            for (self.attempts.items.items) |work| if (same(&work.task, &task_id)) {
+                if (work.recovery) |recovery| if (same(&recovery.id, &id)) return true;
+            };
+            return false;
+        }
         fn interruptQueuedRecoveries(
             self: *Self,
             a: std.mem.Allocator,
@@ -199,13 +202,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var item = try decodeOwned(state.Reconciliation, a, try query.bytes(0));
                 defer item.deinit();
                 if (item.value.outcome != .pending) continue;
-                if (self.work) |work| if (std.meta.eql(
-                    work.task,
-                    task_id,
-                )) if (work.recovery) |recovery| if (std.meta.eql(
-                    recovery.id,
-                    item.value.id,
-                )) continue;
+                if (recoveryInFlight(self, task_id, item.value.id)) continue;
                 try pending_ids.append(a, item.value.id);
             }
             for (pending_ids.items) |id| {

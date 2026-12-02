@@ -136,7 +136,7 @@ pub const Session = struct {
         if (params != .object or params.object.count() != fields)
             return error.InvalidParams;
         if (!completed_only and self.started) return error.InitialCutRequired;
-        if (worker.future != null or service.work != null) return error.WorkerOutstanding;
+        if (worker.future != null or !service.attempts.idle()) return error.WorkerOutstanding;
         const task = try native.client.identifier(16, try field(params, "task_id"));
         const descriptor = try Json.text(try field(params, "descriptor"));
         if (!std.meta.eql(expected, native.testing.digest(descriptor))) return error.ChangedPlan;
@@ -898,7 +898,17 @@ fn stepSetup(
         try service.notSent(a, work);
         return error.FixtureCut;
     }
-    worker.start(work, service.profile.authority, service.profile.environment) catch |err| {
+    const sealed = service.namespace.sealedHead() catch |err| {
+        try service.notSent(a, work);
+        return err;
+    };
+    worker.start(
+        work,
+        service.profile.authority,
+        service.profile.environment,
+        sealed,
+        null,
+    ) catch |err| {
         try service.notSent(a, work);
         return err;
     };
@@ -929,7 +939,7 @@ pub fn publishJoined(
     else
         service.completeWork(a, worker.work, result);
     saved catch |err| {
-        if (service.work == null) try worker.release();
+        if (service.attempts.idle()) try worker.release();
         return err;
     };
     try worker.release();

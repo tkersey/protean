@@ -367,6 +367,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             return try record(self, state.Question, a, "question", question_id, id);
         }
+        fn occurrenceInFlight(self: *const Self, task_id: state.TaskId, id: state.Digest) bool {
+            for (self.attempts.items.items) |work| if (same(&work.task, &task_id) and
+                same(&work.occurrence, &id)) return true;
+            return false;
+        }
         pub fn status(self: *Self, a: std.mem.Allocator, value: state.Task) !Status {
             switch (value.outcome_kind) {
                 .completed => return .completed,
@@ -379,7 +384,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try record(self, occurrence.Occurrence, a, "occurrence", id, value.id);
                 defer saved.deinit();
                 if (saved.value.state == .unknown or (saved.value.state == .dispatching and
-                    (self.work == null or !same(&self.work.?.occurrence, &id)))) return .unknown;
+                    !occurrenceInFlight(self, value.id, id))) return .unknown;
                 if (saved.value.state == .awaiting and
                     (value.cancellation == null or value.cancellation_applied))
                     return .waiting_input;
@@ -387,7 +392,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (value.blocker != null) return .blocked;
             if (value.cancellation != null) return .cancelling;
             // Worker-owned execution is active while ineligible for another turn.
-            if (self.work) |work| if (same(&work.task, &value.id)) return .running;
+            if (self.attempts.holdsTask(value.id)) return .running;
             for (self.runnable.items) |subject| if (subject.work == null and same(
                 &subject.task,
                 &value.id,

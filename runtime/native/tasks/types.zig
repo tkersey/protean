@@ -147,10 +147,101 @@ pub const Work = struct {
     /// A new cancellation request for this physical work, not prior task intent.
     cancel_requested: bool = false,
     recovery: ?struct { id: state.Digest, body: []const u8 } = null,
+
+    pub fn subject(self: Work) workspace.Subject {
+        return .{ .task = self.task, .work = self.subject_work, .residual = self.subject_residual };
+    }
+
+    pub fn retainedBytes(self: Work) u64 {
+        const prepared: u64 = if (self.prepared) |body| body.len else 0;
+        const recovery: u64 = if (self.recovery) |item| item.body.len else 0;
+        return self.request.len + prepared + self.profile.len + recovery;
+    }
+
+    pub fn sameAttempt(self: Work, other: Work) bool {
+        if (!same(&self.owner_epoch, &other.owner_epoch) or
+            !std.meta.eql(self.subject(), other.subject()) or
+            self.operation != other.operation or
+            !same(&self.occurrence, &other.occurrence) or
+            !same(&self.attempt, &other.attempt)) return false;
+        if ((self.recovery != null) != (other.recovery != null)) return false;
+        if (self.recovery) |item| return same(&item.id, &other.recovery.?.id);
+        return true;
+    }
 };
 pub const Scheduling = struct {
     resident_releases: u64 = 0,
     owner_step_ns_max: u64 = 0,
+};
+pub const attempts_count_default: u32 = 32;
+pub const attempts_bytes_default: u64 = 512 * 1024 * 1024;
+pub const Attempts = struct {
+    items: std.ArrayList(Work) = .empty,
+    bytes: u64 = 0,
+    count_max: u32 = attempts_count_default,
+    bytes_max: u64 = attempts_bytes_default,
+
+    pub fn reserve(self: *Attempts, a: std.mem.Allocator) !void {
+        if (self.count_max == 0) return error.InvalidState;
+        try self.items.ensureTotalCapacityPrecise(a, self.count_max);
+    }
+
+    pub fn deinit(self: *Attempts, a: std.mem.Allocator) void {
+        std.debug.assert(self.items.items.len == 0);
+        self.items.deinit(a);
+        self.* = undefined;
+    }
+
+    pub fn admits(self: *const Attempts, subject: workspace.Subject) bool {
+        if (self.items.items.len >= self.count_max) return false;
+        if (self.bytes >= self.bytes_max) return false;
+        for (self.items.items) |item| if (std.meta.eql(item.subject(), subject)) return false;
+        return true;
+    }
+
+    pub fn idle(self: *const Attempts) bool {
+        return self.items.items.len == 0;
+    }
+
+    pub fn first(self: *const Attempts) ?Work {
+        if (self.items.items.len == 0) return null;
+        return self.items.items[0];
+    }
+
+    pub fn find(self: *Attempts, subject: workspace.Subject) ?*Work {
+        for (self.items.items) |*item| if (std.meta.eql(item.subject(), subject)) return item;
+        return null;
+    }
+
+    pub fn holds(self: *const Attempts, work: Work) bool {
+        for (self.items.items) |item| if (item.sameAttempt(work)) return true;
+        return false;
+    }
+
+    pub fn holdsTask(self: *const Attempts, task: state.TaskId) bool {
+        for (self.items.items) |item| if (same(&item.task, &task)) return true;
+        return false;
+    }
+
+    pub fn insert(self: *Attempts, work: Work) !void {
+        if (!self.admits(work.subject())) return error.Busy;
+        if (self.items.items.len >= self.items.capacity) return error.InvalidState;
+        self.items.appendAssumeCapacity(work);
+        self.bytes += work.retainedBytes();
+    }
+
+    pub fn take(self: *Attempts, work: Work) ?Work {
+        for (self.items.items, 0..) |item, index| if (item.sameAttempt(work)) {
+            const removed = self.items.swapRemove(index);
+            self.bytes -= removed.retainedBytes();
+            return removed;
+        };
+        return null;
+    }
+
+    pub fn discard(self: *Attempts, work: Work) void {
+        _ = self.take(work);
+    }
 };
 pub const WorkResult = union(enum) {
     acquired: []const u8,

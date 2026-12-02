@@ -68,6 +68,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const task = Tasks.task;
         const validateSemanticReadPosition = Builds.validateSemanticReadPosition;
         const workspaceWork = Programs.workspaceWork;
+        fn occurrenceAttemptSubject(pending: Occurrence) workspace.Subject {
+            return .{ .task = pending.task, .work = pending.work, .residual = pending.residual };
+        }
         pub fn dispatch(
             self: *Self,
             a: std.mem.Allocator,
@@ -109,7 +112,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return blockedOccurrence(self, a, initial, pending, .missing_capability);
             if (pending.residual != null and entry.declaration.inference)
                 return blockedOccurrence(self, a, initial, pending, .denied);
-            if (entry.declaration.kind == .leaf and self.work != null) return .idle;
+            if (entry.declaration.kind == .leaf and
+                !self.attempts.admits(occurrenceAttemptSubject(pending))) return .idle;
             return dispatchAdmitted(
                 self,
                 a,
@@ -574,7 +578,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             controller_read: ?state.ControllerReadCut,
         ) !Step {
             try requireCustody(self, a, initial.id, pending.work);
-            if (self.work != null) return .idle;
+            if (!self.attempts.admits(occurrenceAttemptSubject(pending))) return .idle;
             if (operation_kind == .environment and
                 !try acquisitionPermitted(self, a, pending, entry)) return .idle;
             const subject = try occurrenceSubject(self, a, initial, pending);
@@ -794,8 +798,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 compiler_input.?,
             );
             try effectSchedule(self, a, value, pending, .active, null);
+            try self.attempts.insert(work);
+            errdefer self.attempts.discard(work);
             try persist(self, a, value.*, initial.revision, "effect.dispatch", .preserve);
-            self.work = work;
             subjectRemove(self, .{
                 .task = value.id,
                 .work = pending.work,
@@ -1116,7 +1121,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             work: Work,
             raw: []const u8,
         ) !void {
-            defer releaseWork(self);
+            defer releaseWork(self, work);
             errdefer self.namespace.fence();
             // Publication failure fences this owner. The durable dispatched
             // occurrence then recovers as unknown, never as permission to retry.
@@ -1160,10 +1165,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             try effectSchedule(self, a, &value, saved.value, .queued, null);
             try persistOccurrence(self, a, value, previous, .capture, saved.value, true);
-            const held = self.work.?;
-            if (held.operation == .workspace_build and held.recovery == null and
-                held.content_stamp == store(self).contentStamp())
-                Programs.rememberWorkerValidation(self, a, held.prepared.?, raw);
+            if (work.operation == .workspace_build and work.recovery == null and
+                work.content_stamp == store(self).contentStamp())
+                Programs.rememberWorkerValidation(self, a, work.prepared.?, raw);
         }
         const Interpretation = union(enum) {
             workspace_build: struct {
@@ -1515,36 +1519,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 digest(bound),
             );
         }
-        fn currentWork(self: *Self, work: Work) !void {
-            const current = self.work orelse return error.StaleOccurrence;
-            if (!same(&self.owner_epoch, &work.owner_epoch) or
-                !same(&current.owner_epoch, &work.owner_epoch) or
-                !same(&current.task, &work.task) or !std.meta.eql(
-                current.subject_work,
-                work.subject_work,
-            ) or !std.meta.eql(
-                current.subject_residual,
-                work.subject_residual,
-            ) or current.operation != work.operation or !same(
-                &current.occurrence,
-                &work.occurrence,
-            ) or !same(&current.attempt, &work.attempt)) return error.StaleOccurrence;
-            if ((current.recovery != null) != (work.recovery != null)) return error.StaleOccurrence;
-            if (current.recovery) |item| if (!same(
-                &item.id,
-                &work.recovery.?.id,
-            )) return error.StaleOccurrence;
+        fn currentWork(self: *Self, work: Work) !*Work {
+            if (!same(&self.owner_epoch, &work.owner_epoch)) return error.StaleOccurrence;
+            const current = self.attempts.find(work.subject()) orelse
+                return error.StaleOccurrence;
+            if (!current.sameAttempt(work)) return error.StaleOccurrence;
+            return current;
         }
-        fn releaseWork(self: *Self) void {
-            self.allocator.free(self.work.?.request);
-            if (self.work.?.prepared) |body| self.allocator.free(body);
-            self.allocator.free(self.work.?.profile);
-            if (self.work.?.recovery) |item| self.allocator.free(item.body);
-            self.work = null;
+        fn releaseWork(self: *Self, work: Work) void {
+            const released = self.attempts.take(work) orelse return;
+            self.allocator.free(released.request);
+            if (released.prepared) |body| self.allocator.free(body);
+            self.allocator.free(released.profile);
+            if (released.recovery) |item| self.allocator.free(item.body);
         }
         pub fn shouldCancelWork(self: *Self, work: Work) !bool {
-            try currentWork(self, work);
-            return (work.recovery != null or !work.cleanup) and self.work.?.cancel_requested;
+            const current = try currentWork(self, work);
+            return (work.recovery != null or !work.cleanup) and current.cancel_requested;
         }
         pub fn completeWork(
             self: *Self,
@@ -1553,7 +1544,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             result: WorkResult,
         ) !void {
             // All front ends publish a joined worker through this same owner.
-            try currentWork(self, work);
+            _ = try currentWork(self, work);
             try requireCustody(self, a, work.task, work.subject_work);
             switch (result) {
                 .acquired => |bytes| return acquire(self, a, work, bytes),
@@ -1566,13 +1557,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ),
                 .unknown => return unknown(self, a, work),
                 .rederived => |finding| {
-                    try currentWork(self, work);
+                    _ = try currentWork(self, work);
                     if (work.recovery == null) return error.InvalidRecovery;
                     return completeRecoveryWork(self, a, work, .{ .rederived = finding });
                 },
                 .failure => |err| {
-                    try currentWork(self, work);
-                    releaseWork(self);
+                    _ = try currentWork(self, work);
+                    releaseWork(self, work);
                     self.namespace.fence();
                     return err;
                 },
@@ -1584,8 +1575,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             work: Work,
             completion: ?RecoveryCompletion,
         ) !void {
-            try currentWork(self, work);
-            defer releaseWork(self);
+            _ = try currentWork(self, work);
+            defer releaseWork(self, work);
             errdefer self.namespace.fence();
             var value = try task(self, a, work.task);
             defer value.deinit();
@@ -1627,14 +1618,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn acquire(self: *Self, a: std.mem.Allocator, work: Work, reply: []const u8) !void {
             // A worker has returned and will no longer access this work item.
             // Acquisition is published before any subsequent Kosmos consumption.
-            try currentWork(self, work);
+            _ = try currentWork(self, work);
             try requireCustody(self, a, work.task, work.subject_work);
             if (work.recovery != null) return completeRecoveryWork(self, a, work, .{
                 .evidence = reply,
             });
             if (work.operation == .workspace_build or work.entry.declaration.capture != null)
                 return capture(self, a, work, reply);
-            defer releaseWork(self);
+            defer releaseWork(self, work);
             errdefer self.namespace.fence();
             var schema = try data.schema.decode(a, work.entry.resume_schema);
             defer schema.deinit();
@@ -1684,10 +1675,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
         }
         pub fn unknown(self: *Self, a: std.mem.Allocator, work: Work) !void {
-            try currentWork(self, work);
+            _ = try currentWork(self, work);
             try requireCustody(self, a, work.task, work.subject_work);
             if (work.recovery != null) return completeRecoveryWork(self, a, work, null);
-            defer releaseWork(self);
+            defer releaseWork(self, work);
             errdefer self.namespace.fence();
             var decoded = try task(self, a, work.task);
             defer decoded.deinit();
@@ -1758,10 +1749,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             work: Work,
             blocker: state.Blocker,
         ) !void {
-            try currentWork(self, work);
+            _ = try currentWork(self, work);
             try requireCustody(self, a, work.task, work.subject_work);
             if (work.recovery != null) return completeRecoveryWork(self, a, work, null);
-            defer releaseWork(self);
+            defer releaseWork(self, work);
             errdefer self.namespace.fence();
             var decoded = try task(self, a, work.task);
             defer decoded.deinit();

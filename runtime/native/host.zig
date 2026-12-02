@@ -1600,6 +1600,7 @@ fn HostLoop(comptime Types: type) type {
             self.observeStep(started);
             self.transport.wait(
                 !self.parked and !self.connection.closing and self.transport.canAdmit(),
+                if (self.worker) |slot| slot.wakeHandle() else -1,
                 if (self.progressed) 0 else 20,
             ) catch {
                 self.writable = false;
@@ -2248,8 +2249,7 @@ fn decimal(a: std.mem.Allocator, value: u64) !json.Value {
 fn schedulingReport(a: std.mem.Allocator, service: anytype) !json.Value {
     var result = json.object();
     const scheduling = &service.scheduling;
-    const attempts: u64 = @intFromBool(service.work != null);
-    try json.put(a, &result, "attempts", try decimal(a, attempts));
+    try json.put(a, &result, "attempts", try decimal(a, service.attempts.items.items.len));
     try json.put(a, &result, "resident_releases", try decimal(a, scheduling.resident_releases));
     try json.put(a, &result, "owner_step_ns_max", try decimal(a, scheduling.owner_step_ns_max));
     scheduling.owner_step_ns_max = 0;

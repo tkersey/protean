@@ -131,7 +131,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             entry: registry.Entry,
             command: workspace.Authorized,
         ) !Step {
-            if (self.work != null) return .idle;
+            if (!self.attempts.admits(.{
+                .task = pending.task,
+                .work = pending.work,
+                .residual = pending.residual,
+            })) return .idle;
             var refusal: RefusalScope = .{};
             const prepared = refusal.run(workspacePrepareBuild, .{
                 self, a, initial, command,

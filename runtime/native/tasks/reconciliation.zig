@@ -10,6 +10,8 @@ const Recovered = task_types.Recovered;
 const RecoveryAvailability = task_types.RecoveryAvailability;
 const RecoveryCompletion = task_types.RecoveryCompletion;
 const Step = task_types.Step;
+const Work = task_types.Work;
+const workspace = @import("../workspace_state.zig");
 const name = task_types.name;
 const reconcileDigest = task_types.reconcileDigest;
 const same = task_types.same;
@@ -498,7 +500,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
             id: state.Digest,
         ) !Step {
-            if (self.work != null) return .idle;
+            const subject: workspace.Subject =
+                .{ .task = value.id, .work = pending.work, .residual = pending.residual };
+            if (!self.attempts.admits(subject)) return .idle;
             var saved =
                 try record(self, state.Reconciliation, a, "reconciliation", id, value.id);
             defer saved.deinit();
@@ -532,7 +536,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.allocator.free(request);
                 return .idle;
             }
-            if (item.selection != .rederive) try self.namespace.barrier();
+            try self.namespace.barrier();
             const prepared = if (item.prepared) |ref| try store(self).object(
                 self.allocator,
                 ref,
@@ -542,7 +546,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const profile = try store(self).object(self.allocator, value.profile, null);
             errdefer self.allocator.free(profile);
             const body = try contracts.encodeOwned(state.Reconciliation, self.allocator, item);
-            self.work = .{
+            errdefer self.allocator.free(body);
+            const work: Work = .{
                 .owner_epoch = self.owner_epoch,
                 .task = value.id,
                 .subject_work = pending.work,
@@ -556,7 +561,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .cleanup = pending.residual != null,
                 .recovery = .{ .id = id, .body = body },
             };
-            return .{ .work = self.work.? };
+            try self.attempts.insert(work);
+            return .{ .work = work };
         }
         fn recoveryFinding(
             self: *Self,

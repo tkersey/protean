@@ -219,5 +219,5 @@ fn expectWaitingTasks(
             try namespace.store.capabilityAttempts(id, "fair.leaf.v1"),
         );
     }
-    try std.testing.expectEqualSlices(u8, &held.attempt, &service.work.?.attempt);
+    try std.testing.expectEqualSlices(u8, &held.attempt, &service.attempts.first().?.attempt);
 }

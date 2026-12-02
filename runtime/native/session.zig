@@ -1,6 +1,8 @@
 const std = @import("std");
 const tasks = @import("tasks.zig");
-const Worker = @import("worker.zig").Worker;
+const worker_api = @import("worker.zig");
+const Worker = worker_api.Worker;
+const Mailbox = worker_api.Mailbox;
 
 pub const Progress = enum { idle, progressed, waiting };
 pub const Completion = enum { none, completed, unknown };
@@ -8,32 +10,60 @@ pub const Completion = enum { none, completed, unknown };
 pub fn Session(comptime Types: type) type {
     return struct {
         const Self = @This();
-        const Publication = enum { none, joined, unstarted };
+        pub const Publication = enum { none, joined, unstarted };
+        pub const Slot = struct {
+            worker: ?*Worker = null,
+            publication: Publication = .none,
+
+            fn occupied(slot: *const Slot) bool {
+                const held = slot.worker orelse return false;
+                return held.future != null or slot.publication != .none;
+            }
+
+            fn ready(slot: *const Slot) bool {
+                const held = slot.worker orelse return false;
+                if (slot.publication != .none) return true;
+                return held.future != null and held.finished();
+            }
+        };
 
         service: *tasks.Service(Types),
-        slot: *Worker,
-        publication: Publication = .none,
+        slots: []Slot,
+        mailbox: Mailbox,
+        cursor: usize = 0,
 
         pub fn init(service: *tasks.Service(Types)) !Self {
-            if (service.work != null or service.session_attached) return error.Busy;
-            const slot = try Worker.init(service.allocator, service.io);
+            if (!service.attempts.idle() or service.session_attached) return error.Busy;
+            const slots = try service.allocator.alloc(Slot, service.attempts.count_max);
+            errdefer service.allocator.free(slots);
+            @memset(slots, .{});
+            var mailbox = try Mailbox.init();
+            errdefer mailbox.deinit();
+            _ = try reserveSlot(service, slots);
             service.session_attached = true;
-            return .{
-                .service = service,
-                .slot = slot,
-            };
+            return .{ .service = service, .slots = slots, .mailbox = mailbox };
         }
 
         pub fn deinit(self: *Self) !void {
             if (self.busy()) return error.Busy;
             if (!self.service.namespace.store.fenced) try self.barrier();
-            try self.slot.deinit(self.service.allocator);
+            for (self.slots) |*slot| if (slot.worker) |held| {
+                try held.deinit(self.service.allocator);
+                slot.worker = null;
+            };
+            self.service.allocator.free(self.slots);
+            self.mailbox.deinit();
             self.service.session_attached = false;
             self.* = undefined;
         }
 
         pub fn busy(self: *const Self) bool {
-            return self.slot.future != null or self.publication != .none;
+            for (self.slots) |*slot| if (slot.occupied()) return true;
+            return false;
+        }
+
+        pub fn wakeHandle(self: *const Self) c_int {
+            return self.mailbox.read_fd;
         }
 
         pub fn barrier(self: *Self) !void {
@@ -42,37 +72,56 @@ pub fn Session(comptime Types: type) type {
 
         pub fn idleWait(self: *Self, duration: std.Io.Duration) !void {
             try self.barrier();
-            if (self.publication != .none) return;
-            const io = self.service.io;
-            if (self.slot.future == null) return io.sleep(duration, .awake);
-            self.slot.completion().waitTimeout(io, .{
-                .duration = .{ .raw = duration, .clock = .awake },
-            }) catch |err| switch (err) {
-                error.Timeout => {},
-                else => return err,
-            };
+            for (self.slots) |*slot| if (slot.ready()) return;
+            const milliseconds = std.math.cast(c_int, duration.toMilliseconds()) orelse
+                std.math.maxInt(c_int);
+            if (!self.busy()) return self.service.io.sleep(duration, .awake);
+            try self.mailbox.wait(milliseconds);
         }
 
         pub fn collect(self: *Self, frame: std.mem.Allocator, cancel: bool) !Completion {
-            if (self.slot.future != null) {
-                if (cancel or try self.service.shouldCancelWork(self.slot.work))
-                    self.slot.cancel();
-                if (!self.slot.finished()) return .none;
-                try self.slot.join();
-                self.publication = .joined;
+            self.mailbox.drain();
+            for (self.slots) |*slot| {
+                const held = slot.worker orelse continue;
+                if (held.future == null or slot.publication != .none) continue;
+                if (cancel or try self.service.shouldCancelWork(held.work)) held.cancel();
             }
-            if (self.publication == .none) return .none;
-            const result = if (self.publication == .unstarted)
+            for (0..self.slots.len) |offset| {
+                const index = (self.cursor + offset) % self.slots.len;
+                const slot = &self.slots[index];
+                if (!slot.ready()) continue;
+                self.cursor = (index + 1) % self.slots.len;
+                return self.publish(frame, slot);
+            }
+            return .none;
+        }
+
+        fn publish(self: *Self, frame: std.mem.Allocator, slot: *Slot) !Completion {
+            const held = slot.worker.?;
+            if (held.future != null) {
+                try held.join();
+                slot.publication = .joined;
+            }
+            const result = if (slot.publication == .unstarted)
                 tasks.WorkResult.not_sent
             else
-                self.slot.result orelse tasks.WorkResult.not_sent;
-            const publication = self.service.completeWork(frame, self.slot.work, result);
-            if (self.service.work == null) {
-                if (self.publication == .joined) try self.slot.release();
-                self.publication = .none;
+                held.result orelse tasks.WorkResult.not_sent;
+            const publication = self.service.completeWork(frame, held.work, result);
+            if (!self.service.holdsAttempt(held.work)) {
+                if (slot.publication == .joined) try held.release();
+                slot.publication = .none;
             }
             try publication;
             return if (result == .unknown) .unknown else .completed;
+        }
+
+        fn reserveSlot(service: *tasks.Service(Types), slots: []Slot) !?*Slot {
+            for (slots) |*slot| if (!slot.occupied()) {
+                if (slot.worker == null)
+                    slot.worker = try Worker.init(service.allocator, service.io);
+                return slot;
+            };
+            return null;
         }
 
         pub fn advance(self: *Self, frame: std.mem.Allocator) !Progress {
@@ -85,24 +134,35 @@ pub fn Session(comptime Types: type) type {
         }
 
         fn advanceRunnable(self: *Self, frame: std.mem.Allocator) !Progress {
-            if (self.publication != .none) return error.Busy;
+            for (self.slots) |*slot| if (slot.publication != .none) return error.Busy;
             if (try self.service.certifyDue()) return .progressed;
+            const reserved = try reserveSlot(self.service, self.slots);
             return switch (try self.service.pump(frame)) {
                 .idle => if (try self.service.certify()) .progressed else .idle,
                 .waiting => .waiting,
                 .progressed => .progressed,
                 .work => |work| blk: {
-                    self.slot.start(
-                        work,
-                        self.service.profile.authority,
-                        self.service.profile.environment,
-                    ) catch {
-                        self.publication = .unstarted;
-                        _ = try self.collect(frame, false);
+                    const slot = reserved orelse return error.InvalidState;
+                    self.start(slot, work) catch {
+                        slot.publication = .unstarted;
+                        _ = try self.publish(frame, slot);
                     };
                     break :blk .progressed;
                 },
             };
+        }
+
+        fn start(self: *Self, slot: *Slot, work: tasks.Work) !void {
+            const held = slot.worker.?;
+            held.work = work;
+            const sealed = try self.service.namespace.sealedHead();
+            try held.start(
+                work,
+                self.service.profile.authority,
+                self.service.profile.environment,
+                sealed,
+                &self.mailbox,
+            );
         }
 
         pub fn tick(self: *Self, frame: std.mem.Allocator) !Progress {
