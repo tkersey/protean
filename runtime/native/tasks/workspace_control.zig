@@ -463,7 +463,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             if (command != .park and command != .cancel and
                 workspaceParentStopped(self, parent.value)) return error.InvalidState;
-            return workspaceControlAdmitted(
+            const admitted = try workspaceControlAdmitted(
                 self,
                 a,
                 parent.value,
@@ -473,6 +473,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 request,
                 publication_command,
             );
+            if (command == .cancel)
+                self.preparations.cancelWait(.{ .task = task_id, .work = work_id });
+            return admitted;
         }
         pub fn parkWorkspaceOnClose(
             self: *Self,

@@ -227,6 +227,7 @@ const Ready = struct { key: state.Digest, outcome: Outcome, used: u64, held: u32
 const Queued = struct { key: state.Digest, request: Request };
 const Waiter = struct { subject: workspace.Subject, key: state.Digest };
 const Delivery = struct { subject: workspace.Subject, key: state.Digest, failed: bool };
+const LastHold = enum { retain, discard };
 
 pub const Preparations = struct {
     allocator: std.mem.Allocator,
@@ -267,11 +268,7 @@ pub const Preparations = struct {
     }
 
     pub fn abandon(self: *Preparations) void {
-        for (self.queued.items) |item| {
-            const size = item.request.size();
-            item.request.deinit();
-            self.budget.?.give(size);
-        }
+        for (self.queued.items) |item| self.discardQueued(item);
         self.queued.clearRetainingCapacity();
         for (self.ready.items) |item| self.forget(item);
         self.ready.clearRetainingCapacity();
@@ -295,16 +292,18 @@ pub const Preparations = struct {
         for (self.deliveries.items, 0..) |item, index| {
             if (!std.meta.eql(item.subject, subject) or !std.meta.eql(item.key, key)) continue;
             _ = self.deliveries.swapRemove(index);
-            if (!item.failed) self.unhold(key);
+            if (!item.failed) self.releaseHold(key, .retain);
             return item.failed;
         }
         return null;
     }
 
-    fn unhold(self: *Preparations, key: state.Digest) void {
+    fn releaseHold(self: *Preparations, key: state.Digest, last: LastHold) void {
         const index = self.find(key).?;
         assert(self.ready.items[index].held > 0);
         self.ready.items[index].held -= 1;
+        if (last == .discard and self.ready.items[index].held == 0)
+            self.forget(self.ready.swapRemove(index));
     }
 
     fn find(self: *const Preparations, key: state.Digest) ?usize {
@@ -332,29 +331,52 @@ pub const Preparations = struct {
                 index += 1;
                 continue;
             }
-            self.undeliver(index);
+            self.undeliver(index, .retain);
         }
     }
 
-    fn undeliver(self: *Preparations, index: usize) void {
+    fn undeliver(self: *Preparations, index: usize, last: LastHold) void {
         const item = self.deliveries.swapRemove(index);
-        if (!item.failed) self.unhold(item.key);
+        if (!item.failed) self.releaseHold(item.key, last);
     }
 
-    fn supersede(self: *Preparations, subject: workspace.Subject) void {
+    fn supersede(self: *Preparations, subject: workspace.Subject, last: LastHold) void {
         var index: usize = 0;
         while (index < self.deliveries.items.len) {
             if (std.meta.eql(self.deliveries.items[index].subject, subject)) {
-                self.undeliver(index);
+                self.undeliver(index, last);
             } else index += 1;
         }
+    }
+
+    pub fn cancelWait(self: *Preparations, subject: workspace.Subject) void {
+        var index: usize = 0;
+        while (index < self.waiting.items.len) {
+            if (std.meta.eql(self.waiting.items[index].subject, subject)) {
+                const item = self.waiting.swapRemove(index);
+                if (self.waiters(item.key) == 0) {
+                    for (self.queued.items, 0..) |queued, i| {
+                        if (!std.meta.eql(queued.key, item.key)) continue;
+                        self.discardQueued(self.queued.orderedRemove(i));
+                        break;
+                    }
+                }
+            } else index += 1;
+        }
+        self.supersede(subject, .discard);
+    }
+
+    fn discardQueued(self: *Preparations, item: Queued) void {
+        const size = item.request.size();
+        item.request.deinit();
+        self.budget.?.give(size);
     }
 
     pub fn request(self: *Preparations, key: state.Digest, borrowed: Request) !void {
         const subject = self.current orelse return error.InvalidState;
         assert(self.find(key) == null);
         try self.waiting.ensureUnusedCapacity(self.allocator, 1);
-        self.supersede(subject);
+        self.supersede(subject, .retain);
         if (self.pending(key) == null) {
             try self.queued.ensureUnusedCapacity(self.allocator, 1);
             if (!try self.claim(borrowed.size())) return error.PreparationCapacity;
@@ -397,7 +419,7 @@ pub const Preparations = struct {
         switch (selected) {
             .running => |index| {
                 const job = self.running.items[index];
-                const reservation = self.reserveDeliveries(key);
+                const reservation = self.reserveDeliveries(self.waiters(key));
                 if (reservation) |_| job.reader.store(true, .release) else |_| {}
                 if (job.thread) |thread| {
                     thread.join();
@@ -409,7 +431,7 @@ pub const Preparations = struct {
                 return self.takeFinished(index);
             },
             .queued => |index| {
-                try self.reserveDeliveries(key);
+                try self.reserveDeliveries(self.waiters(key));
                 const item = self.queued.orderedRemove(index);
                 var job: Job = .{
                     .request = item.request,
@@ -467,23 +489,32 @@ pub const Preparations = struct {
                 index += 1;
                 continue;
             }
-            try self.reserveDeliveries(job.key);
-            const prepared = self.takeFinished(index);
-            prepared.deinit();
+            const count = self.waiters(job.key);
+            if (count == 0) {
+                self.removeFinished(index).destroy();
+            } else {
+                try self.reserveDeliveries(count);
+                self.takeFinished(index).deinit();
+            }
             progressed = true;
         }
         return progressed;
     }
 
-    fn reserveDeliveries(self: *Preparations, key: state.Digest) !void {
-        try self.deliveries.ensureUnusedCapacity(self.allocator, self.waiters(key));
+    fn reserveDeliveries(self: *Preparations, count: usize) !void {
+        try self.deliveries.ensureUnusedCapacity(self.allocator, count);
         try self.ready.ensureUnusedCapacity(self.allocator, 1);
     }
 
-    fn takeFinished(self: *Preparations, index: usize) Prepared {
+    fn removeFinished(self: *Preparations, index: usize) *Job {
         const job = self.running.orderedRemove(index);
         assert(job.phase.load(.acquire) == .finished);
         if (job.thread) |thread| thread.detach();
+        return job;
+    }
+
+    fn takeFinished(self: *Preparations, index: usize) Prepared {
+        const job = self.removeFinished(index);
         defer job_allocator.destroy(job);
         defer job.budget.drop();
         return self.consume(job);
@@ -687,7 +718,7 @@ test "a finished preparation stays with each waiting subject until that subject 
     try std.testing.expect(pool.lookup(@splat(9)) == null);
     try deliver(&pool, reader, 4, false);
     pool.ready.items[pool.find(@splat(4)).?].held = 1;
-    pool.supersede(reader);
+    pool.supersede(reader, .retain);
     try std.testing.expectEqual(@as(usize, 0), pool.deliveries.items.len);
     try std.testing.expectEqual(@as(u32, 0), pool.ready.items[pool.find(@splat(4)).?].held);
 }

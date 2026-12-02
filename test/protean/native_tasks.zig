@@ -5422,6 +5422,153 @@ test "public session preparation close abandons a held job without joining it" {
     try std.testing.expect(!PreparationGate.released.load(.acquire));
 }
 
+const ColdSection = struct {
+    const Reply = protean.contracts.workspace.Reply;
+
+    pub fn emit(c: protean.Context) !horos.source.Module {
+        const b = c.builder;
+        const number = try b.scalar(u32);
+        const effect = try horos_authoring.interop.operationId(c.author, try c.external(
+            "cold-section",
+            try c.schema(u32),
+            try c.schema(Reply),
+            .read,
+        ));
+        const entry = try b.declare(&.{number}, number, &.{effect}, &.{});
+        const input = try b.reference(b.parameter(entry, 0));
+        const reply = try horos_authoring.interop.schemaId(c.author, try c.schema(Reply));
+        try b.define(entry, try b.bind(
+            try b.variable(reply),
+            try b.term(.{ .perform = .{ .effect = effect, .payload = input } }),
+            try b.pure(input),
+        ));
+        return b.module(entry, try b.scalar(void));
+    }
+
+    fn authorize(ctx: native.registry.ProjectionContext, _: []const u8) ![]u8 {
+        return protean.contracts.encodeOwned(native.workspace.Authorized, ctx.allocator, .{
+            .command = .{ .program = .{ .inspect = .{
+                .target = .{ .semantic_source = .{
+                    .subject = .{ .controller = .{ .cut = .{
+                        .epoch = 0,
+                        .execution_revision = 1,
+                    } } },
+                    .section = .{ .selected = .{} },
+                } },
+                .page = .{ .maximum = 32 },
+            } } },
+        });
+    }
+
+    fn payload(a: std.mem.Allocator) ![]u8 {
+        return native.values.schemaBytes(u32, a);
+    }
+
+    fn replySchema(a: std.mem.Allocator) ![]u8 {
+        return native.values.schemaBytes(Reply, a);
+    }
+};
+
+test "cancel shutdown settles a task waiting for a held source render before reopen" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssetsWith(ColdSection);
+    try fixture.initHandlersWith(.{
+        .identity = "cold-section",
+        .resource_role = "workspace",
+        .kind = .workspace,
+        .payload_schema = ColdSection.payload,
+        .resume_schema = ColdSection.replySchema,
+        .workspace = ColdSection.authorize,
+    });
+    try fixture.initOwner();
+    const root = (try fixture.service.submit(fixture.frame, "read-cold-section", 0)).receipt.task;
+    PreparationGate.released.store(false, .release);
+    PreparationGate.entered.store(0, .release);
+    native.testing.preparation.gate = PreparationGate.hold;
+    defer native.testing.preparation.gate = null;
+    defer PreparationGate.released.store(true, .release);
+    const code = shutdown: {
+        var session = try native.Session(FairTypes).init(&fixture.service);
+        defer expectCleanup(session.deinit());
+        for (0..8) |_| {
+            _ = try session.advance(fixture.frame);
+            if (fixture.service.preparations.running.items.len != 0) break;
+        }
+        try std.testing.expect(fixture.service.preparations.blocks(.{ .task = root }));
+        const deadline = std.Io.Clock.awake.now(fixture.io).toMilliseconds() + 10_000;
+        while (PreparationGate.entered.load(.acquire) == 0) {
+            if (std.Io.Clock.awake.now(fixture.io).toMilliseconds() >= deadline)
+                return error.PreparationDidNotStart;
+            try fixture.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        break :shutdown try cancelShutdown(&fixture, &session);
+    };
+    try sessionPublicationReopen(&fixture);
+    var saved = try fixture.service.task(fixture.frame, root);
+    defer saved.deinit();
+    try std.testing.expectEqual(.cancelled, saved.value.outcome_kind);
+    try std.testing.expectEqual(0, code);
+    try std.testing.expect(!PreparationGate.released.load(.acquire));
+}
+
+fn collectPreparationJobs(pool: *native.testing.preparation.Preparations) !void {
+    const io = std.testing.io;
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 10_000;
+    while (pool.running.items.len != 0) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.Timeout;
+        _ = try pool.advance();
+        if (pool.running.items.len != 0) try io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
+test "last preparation cancellation drops queued input and unclaimed results" {
+    var pool = native.testing.preparation.Preparations.init(std.testing.allocator);
+    defer pool.close();
+    const first: native.workspace.Subject = .{ .task = @splat(1) };
+    const second: native.workspace.Subject = .{ .task = @splat(2) };
+    const key: [32]u8 = @splat(3);
+    const request: native.testing.preparation.Request = .{ .compile = .{
+        .image = "invalid image",
+        .hooks = .{},
+    } };
+    for ([_]native.workspace.Subject{ first, second }) |subject| {
+        pool.current = subject;
+        try pool.request(key, request);
+    }
+    pool.cancelWait(first);
+    try std.testing.expect(pool.blocks(second));
+    try std.testing.expectEqual(1, pool.queued.items.len);
+    pool.cancelWait(second);
+    try std.testing.expectEqual(0, pool.budget.?.used.load(.monotonic));
+    try std.testing.expect(!try pool.advance());
+    try std.testing.expectEqual(0, pool.started);
+    for (0..3) |i| {
+        pool.current = first;
+        try pool.request(key, request);
+        try std.testing.expect(try pool.advance());
+        pool.cancelWait(first);
+        pool.current = null;
+        if (i == 1) {
+            pool.current = second;
+            try pool.request(key, request);
+        }
+        if (i == 2) {
+            const reclaimed = try pool.prepare(key, request);
+            defer reclaimed.deinit();
+            try std.testing.expect(reclaimed.value == .refused);
+        }
+        try collectPreparationJobs(&pool);
+        if (i == 1) {
+            try std.testing.expectEqual(1, pool.deliveries.items.len);
+            pool.cancelWait(second);
+            try std.testing.expectEqual(0, pool.deliveries.items.len);
+        }
+        if (i != 2) try std.testing.expect(pool.lookup(key) == null);
+        try std.testing.expectEqual(i + 1, pool.started);
+    }
+}
+
 test "public session prepared source sections page identically to streamed rendering" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -6294,8 +6441,12 @@ const FairSchedulingFixture = struct {
         };
         self.leaf.invoke = null;
         self.leaf.background = true;
+        try self.initHandlersWith(self.leaf);
+    }
+
+    fn initHandlersWith(self: *@This(), first: native.Declaration) !void {
         self.handlers = try native.Registry.init(self.a, &.{
-            self.leaf,
+            first,
             native.question(
                 u32,
                 u32,
