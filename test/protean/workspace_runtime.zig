@@ -2758,6 +2758,7 @@ fn deferredSpecialization(fixture: anytype, program: [32]u8) !void {
     const head = fixture.namespace.*.store.head;
     const admissions = service.execution_runtime_admissions;
     const subject: native.workspace.Subject = .{ .task = task };
+    const started = service.preparations.started;
     service.preparations.current = subject;
     defer service.preparations.current = null;
     try std.testing.expectError(error.PreparationPending, service.workspaceSpecializeWithHooks(
@@ -2778,7 +2779,7 @@ fn deferredSpecialization(fixture: anytype, program: [32]u8) !void {
         try io.sleep(.fromMilliseconds(1), .awake);
     }
     try std.testing.expectEqualDeep(head, fixture.namespace.*.store.head);
-    try std.testing.expectEqual(1, service.preparations.started);
+    try std.testing.expectEqual(started + 1, service.preparations.started);
 }
 
 fn specializeWithFacts(
@@ -14411,4 +14412,357 @@ fn logicalSourceUnchanged(
     )).?;
     defer a.free(pending);
     try std.testing.expectEqualSlices(u8, occurrence, pending);
+}
+
+test "runtime selection serves every semantic source page from one rendering per runtime" {
+    try withWorkspaceFixture("semantic-pages", "semantic-pages-test", exerciseSemanticPages);
+}
+
+const SemanticPages = struct {
+    a: std.mem.Allocator,
+    service: *native.tasks.Service(OwnerTypes),
+    task: native.testing.state.TaskId,
+};
+
+const SemanticRuntime = struct { selector: [32]u8, bytes: []const u8 };
+
+fn exerciseSemanticPages(
+    owner: std.mem.Allocator,
+    io: std.Io,
+    assets: native.discovery.Assets,
+    application: *native.discovery.Application,
+    handlers: native.Registry,
+    initial_profile: native.tasks.Profile,
+) !void {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var directory: [4096]u8 = undefined;
+    const length = try temp.dir.realPath(io, &directory);
+    var arena = std.heap.ArenaAllocator.init(owner);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try std.fmt.allocPrint(a, "{s}/owner", .{directory[0..length]});
+    var roots: [2][32]u8 = .{ @splat(0), @splat(0) };
+    var profile = initial_profile;
+    profile.semantic_construction = .{
+        .roots = &roots,
+        .checkers = &.{kosmos.Compiler.checker_identity},
+    };
+    var ns = try native.Namespace.open(owner, io, path);
+    defer support.expectCleanup(ns.close());
+    var service = try native.tasks.Service(OwnerTypes).init(
+        owner,
+        io,
+        &ns,
+        assets,
+        application,
+        handlers,
+        profile,
+    );
+    defer support.expectCleanup(service.close(owner));
+    const packaged_bytes = try support.packagedRuntime(service.roots, a);
+    roots[0] = try support.packagedRoot(service.roots);
+    roots[1] = native.testing.digest(packaged_bytes);
+    const fixture: SemanticPages = .{
+        .a = a,
+        .service = &service,
+        .task = (try service.submit(a, "parent", .{ 25, 5 })).receipt.task,
+    };
+    const program = try boundGuestProgram(a, &service, fixture.task, 17);
+    const installed = try service.workspaceInstallRoot(
+        a,
+        fixture.task,
+        program,
+        packaged_bytes,
+        roots[1],
+    );
+    const packaged: SemanticRuntime = .{ .selector = installed.digest, .bytes = packaged_bytes };
+    const edited = try editedSemanticRuntime(fixture, program, packaged_bytes);
+    try exerciseSemanticRuntimes(fixture, packaged, edited);
+}
+
+fn exerciseSemanticRuntimes(
+    fixture: SemanticPages,
+    packaged: SemanticRuntime,
+    edited: SemanticRuntime,
+) !void {
+    const pool = &fixture.service.preparations;
+    const prior = pool.started;
+    const packaged_sections = try expectSemanticRuntimePages(fixture, packaged);
+    try std.testing.expectEqual(prior + packaged_sections, pool.started);
+    const edited_sections = try expectSemanticRuntimePages(fixture, edited);
+    try std.testing.expectEqual(prior + packaged_sections + edited_sections, pool.started);
+    try std.testing.expect(pool.bytes <= pool.bytes_max);
+    _ = try expectSemanticRuntimePages(fixture, packaged);
+    try std.testing.expectEqual(prior + packaged_sections + edited_sections, pool.started);
+    try expectSemanticDeferral(fixture, packaged, edited);
+}
+
+fn editedSemanticRuntime(
+    fixture: SemanticPages,
+    program: [32]u8,
+    packaged: []const u8,
+) !SemanticRuntime {
+    const a = fixture.a;
+    const service = fixture.service;
+    const input = try contracts.encodeOwned(u64, a, 1);
+    const started =
+        try service.workspaceStart(a, "pages-start", fixture.task, program, input, .{});
+    var work = try service.workspaceWork(a, fixture.task, started.receipt.workspace.?);
+    defer work.deinit();
+    const candidate = try identityCandidate(a, service, work.value, packaged);
+    var derived = try service.workspaceCandidate(a, fixture.task, try nativeIdentity(candidate));
+    defer derived.deinit();
+    const validated = try service.workspaceCommand(a, "pages-validate", fixture.task, .{
+        .program = .{ .validate = .{ .candidate = candidate } },
+    });
+    const runtime = try semanticReference(a, validated, "runtime");
+    return .{
+        .selector = try nativeIdentity(runtime),
+        .bytes = try service.namespace.store.object(a, derived.value.description.code, null),
+    };
+}
+
+fn identityCandidate(
+    a: std.mem.Allocator,
+    service: anytype,
+    work: native.workspace.Work,
+    packaged: []const u8,
+) !contracts.workspace.Ref {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const exported = (try kosmos.Compiler.exportSource(
+        arena.allocator(),
+        packaged,
+        native.testing.digest(packaged),
+        .{},
+    )).source.lowering;
+    const proposal = try native.source_records.encodeRecord(
+        native.program_construction.CandidateDocument,
+        a,
+        .{ .version = 1, .proposal = .{ .selected = exported.selected.module, .steps = &.{} } },
+    );
+    const response = try service.workspaceCommand(a, "pages-derive", work.task, .{
+        .program = .{ .derive = .{
+            .ancestor = .{ .work = .{
+                .expected = .{
+                    .work = try workspaceRef(a, .work, work.id),
+                    .execution_revision = work.execution_revision,
+                    .control_revision = work.control_revision,
+                },
+                .realization_revision = work.realization_revision,
+            } },
+            .program = try workspaceRef(a, .program, work.program),
+            .proposal = .{ .json_text = .{ .bytes = proposal } },
+        } },
+    });
+    return semanticReference(a, response, "candidate");
+}
+
+fn expectSemanticRuntimePages(fixture: SemanticPages, runtime: SemanticRuntime) !u64 {
+    var arena = std.heap.ArenaAllocator.init(fixture.a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const exported = (try kosmos.Compiler.exportSource(
+        scratch,
+        runtime.bytes,
+        native.testing.digest(runtime.bytes),
+        .{},
+    )).source.lowering;
+    const encode = native.source_records.encode;
+    try expectSemanticSectionPages(fixture, runtime, .{ .summary = .{} }, null);
+    try expectSemanticSectionPages(fixture, runtime, .{ .generic = .{} }, try encode(
+        scratch,
+        exported.generic.module,
+    ));
+    try expectSemanticSectionPages(fixture, runtime, .{ .selected = .{} }, try encode(
+        scratch,
+        exported.selected.module,
+    ));
+    for (exported.helpers, 0..) |helper, index| {
+        const text = try encode(scratch, helper.source.module);
+        try expectSemanticSectionPages(fixture, runtime, .{ .helper = @intCast(index) }, text);
+    }
+    const evidence = .{
+        .builtin = exported.evidence,
+        .construction = exported.construction,
+        .lineage = exported.lineage,
+    };
+    const records = native.source_records;
+    const evidence_text = try records.encodeRecord(@TypeOf(evidence), scratch, evidence);
+    try expectSemanticSectionPages(fixture, runtime, .{ .evidence = .{} }, evidence_text);
+    const entry = exported.generic_pure_entries[0].function;
+    var extracted = try source.slice.extract(scratch, exported.generic.module, .{
+        .entry = entry,
+        .require_pure = true,
+    });
+    defer extracted.deinit();
+    const slice = try encode(scratch, extracted.module());
+    try expectSemanticSectionPages(fixture, runtime, .{ .slice = .{ .function = entry } }, slice);
+    return exported.helpers.len + 5;
+}
+
+fn expectSemanticSectionPages(
+    fixture: SemanticPages,
+    runtime: SemanticRuntime,
+    section: contracts.workspace.SemanticSection,
+    expected: ?[]const u8,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(fixture.a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var offset: u64 = 0;
+    for (0..1 << 16) |pages| {
+        const page: contracts.workspace.Page = .{ .offset = offset, .maximum = 48 * 1024 };
+        const observed = try semanticSourcePage(fixture, scratch, runtime.selector, section, page);
+        const projected = try semanticPageWindow(scratch, observed);
+        const window = try native.json.canonical(scratch, projected);
+        const fields = observed.object;
+        const text = fields.get("text").?.string;
+        const total = try std.fmt.parseInt(u64, fields.get("total_bytes").?.number_string, 10);
+        const eof = fields.get("eof").?.bool;
+        if (expected) |bytes| {
+            try std.testing.expectEqual(bytes.len, total);
+            try std.testing.expectEqualStrings(bytes[@intCast(offset)..][0..text.len], text);
+        }
+        if (expected == null or pages == 0 or eof) {
+            const guest = try native.values.fromJson(
+                native.testing.state.Reference,
+                scratch,
+                fields.get("guest_image").?,
+            );
+            const today = try native.program_construction.semanticSource(
+                scratch,
+                runtime.bytes,
+                guest,
+                section,
+                page,
+            );
+            try std.testing.expectEqualStrings(try native.json.canonical(scratch, today), window);
+        }
+        offset += text.len;
+        if (eof) return std.testing.expectEqual(total, offset);
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn semanticPageWindow(a: std.mem.Allocator, observed: native.json.Value) !native.json.Value {
+    var window = native.json.object();
+    inline for (.{ "text", "offset", "next_offset", "total_bytes", "complete", "eof" }) |field|
+        try native.json.put(a, &window, field, observed.object.get(field).?);
+    return window;
+}
+
+fn semanticSourcePage(
+    fixture: SemanticPages,
+    a: std.mem.Allocator,
+    selector: [32]u8,
+    section: contracts.workspace.SemanticSection,
+    page: contracts.workspace.Page,
+) !native.json.Value {
+    const reply = try fixture.service.workspaceCommand(a, "pages-read", fixture.task, .{
+        .program = .{ .inspect = .{
+            .target = .{ .semantic_source = .{
+                .subject = .{ .runtime = try workspaceRef(a, .runtime, selector) },
+                .section = section,
+            } },
+            .page = page,
+        } },
+    });
+    if (reply.disposition != .observed)
+        std.debug.print("semantic page: {s}\n", .{reply.observation_json.bytes});
+    try std.testing.expectEqual(.observed, reply.disposition);
+    const text = reply.observation_json.bytes;
+    return (try native.json.parseAsset(a, text, text.len)).value;
+}
+
+fn expectSemanticDeferral(
+    fixture: SemanticPages,
+    packaged: SemanticRuntime,
+    edited: SemanticRuntime,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(fixture.a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const pool = &fixture.service.preparations;
+    const missing: contracts.workspace.SemanticSection = .{ .helper = std.math.maxInt(u32) };
+    const evidence: contracts.workspace.SemanticSection = .{ .evidence = .{} };
+    const page: contracts.workspace.Page = .{ .maximum = 4096 };
+    const immediate = try semanticRejection(fixture, scratch, edited.selector, missing);
+    try coldPreparations(fixture, packaged);
+    const started = pool.started;
+    const reader: native.workspace.Subject = .{ .task = fixture.task };
+    const other: native.workspace.Subject = .{ .task = fixture.task, .work = @splat(5) };
+    pool.current = reader;
+    defer pool.current = null;
+    try std.testing.expectError(
+        error.PreparationPending,
+        semanticSourcePage(fixture, scratch, edited.selector, evidence, page),
+    );
+    try std.testing.expect(pool.blocks(reader));
+    try std.testing.expect(try pool.advance());
+    try std.testing.expectEqual(started + 1, pool.started);
+    pool.current = other;
+    _ = try semanticSourcePage(fixture, scratch, packaged.selector, .{ .selected = .{} }, page);
+    try std.testing.expectEqual(started + 1, pool.started);
+    try awaitPreparation(fixture, reader);
+    pool.current = reader;
+    const served = try semanticSourcePage(fixture, scratch, edited.selector, evidence, page);
+    try std.testing.expectEqual(@as(usize, 0), pool.deliveries.items.len);
+    pool.current = null;
+    const cached = try semanticSourcePage(fixture, scratch, edited.selector, evidence, page);
+    try std.testing.expectEqualStrings(
+        try native.json.canonical(scratch, served),
+        try native.json.canonical(scratch, cached),
+    );
+    try std.testing.expectEqual(started + 1, pool.started);
+    pool.current = reader;
+    try std.testing.expectError(error.PreparationPending, semanticRejection(
+        fixture,
+        scratch,
+        edited.selector,
+        missing,
+    ));
+    _ = try pool.advance();
+    try awaitPreparation(fixture, reader);
+    const deferred = try semanticRejection(fixture, scratch, edited.selector, missing);
+    try std.testing.expectEqualStrings(immediate, deferred);
+    try std.testing.expectEqual(started + 2, pool.started);
+}
+
+fn coldPreparations(fixture: SemanticPages, retained: SemanticRuntime) !void {
+    const pool = &fixture.service.preparations;
+    pool.abandon();
+    const page: contracts.workspace.Page = .{ .maximum = 1 };
+    _ = try semanticSourcePage(fixture, fixture.a, retained.selector, .{ .selected = .{} }, page);
+    try std.testing.expectEqual(@as(usize, 1), pool.ready.items.len);
+}
+
+fn awaitPreparation(fixture: SemanticPages, subject: native.workspace.Subject) !void {
+    const pool = &fixture.service.preparations;
+    for (0..600_000) |_| {
+        _ = try pool.advance();
+        if (!pool.blocks(subject)) return;
+        try fixture.service.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.Timeout;
+}
+
+fn semanticRejection(
+    fixture: SemanticPages,
+    a: std.mem.Allocator,
+    selector: [32]u8,
+    section: contracts.workspace.SemanticSection,
+) ![]const u8 {
+    const reply = try fixture.service.workspaceCommand(a, "pages-reject", fixture.task, .{
+        .program = .{ .inspect = .{
+            .target = .{ .semantic_source = .{
+                .subject = .{ .runtime = try workspaceRef(a, .runtime, selector) },
+                .section = section,
+            } },
+            .page = .{},
+        } },
+    });
+    try std.testing.expectEqual(.rejected, reply.disposition);
+    return a.dupe(u8, reply.observation_json.bytes);
 }

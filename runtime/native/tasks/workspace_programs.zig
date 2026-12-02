@@ -186,6 +186,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const key = storage.digest(key_bytes);
             if (self.preparations.lookup(key)) |outcome| return switch (outcome) {
                 .bytes => |bytes| try self.allocator.dupe(u8, bytes),
+                .refused => |refusal| refusal.raise(),
                 .failed => null,
             };
             if (!self.preparations.deferring()) return null;
@@ -355,6 +356,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 derived,
                 store(self),
             );
+            if (store(self).transaction) return;
             try store(self).rememberValidation(
                 self.allocator,
                 &self.checked_workspace_runtimes,

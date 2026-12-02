@@ -41,6 +41,13 @@ pub const Scope = struct {
         };
     }
 
+    pub fn reraise(failure: raw.Error, reason: ?[]const u8) Failure {
+        const scope = active orelse return failure;
+        scope.failure = failure;
+        scope.reason = reason;
+        return error.CapturedWorkspaceRefusal;
+    }
+
     pub fn exchange(scope: ?*Scope) ?*Scope {
         const previous = active;
         active = scope;

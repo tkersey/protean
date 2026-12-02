@@ -119,6 +119,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn pumpRunnable(self: *Self, a: std.mem.Allocator) !Step {
             // Scan one round, without charging or preparing blocked leaves.
             // Each actual transition yields back to the host control channel.
+            self.preparations.retain(self.runnable.items);
             const count = self.runnable.items.len;
             for (0..count) |_| {
                 if (self.runnable.items.len == 0) break;

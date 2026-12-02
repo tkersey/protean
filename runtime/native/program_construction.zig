@@ -213,7 +213,7 @@ pub fn semanticSource(
     };
 }
 
-pub fn semanticSourceText(
+pub fn semanticText(
     a: std.mem.Allocator,
     runtime: []const u8,
     guest: @import("state.zig").Reference,
@@ -221,10 +221,11 @@ pub fn semanticSourceText(
 ) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const exported = try exportSource(arena.allocator(), runtime);
+    const scratch = arena.allocator();
+    const exported = try exportSource(scratch, runtime);
     const bundle = exported.source.lowering;
     return switch (section) {
-        .summary => semanticSummary(a, bundle, exported.approved_root, guest),
+        .summary => a.dupe(u8, try semanticSummary(scratch, bundle, exported.approved_root, guest)),
         .generic => semanticModuleText(a, bundle.generic.module),
         .selected => semanticModuleText(a, bundle.selected.module),
         .helper => |index| blk: {
@@ -240,7 +241,7 @@ pub fn semanticSourceText(
             break :blk records.serializeRecord(@TypeOf(evidence), a, evidence);
         },
         .slice => |selection| blk: {
-            var extracted = try horos.source.slice.extract(a, bundle.generic.module, .{
+            var extracted = try horos.source.slice.extract(scratch, bundle.generic.module, .{
                 .entry = selection.function,
                 .require_pure = true,
             });

@@ -152,9 +152,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 task_id,
                 command.placement,
             }) catch |err| {
-                if (store(self).fenced or err == error.OutOfMemory or
-                    err == error.StorageUnavailable)
-                    return err;
+                if (propagated(self, err)) return err;
                 const failure = refusal.caught(err);
                 return workspaceRejection(a, failure.name(), failure.reason);
             };
@@ -167,9 +165,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 basis,
                 observers,
             }) catch |err| {
-                if (store(self).fenced or err == error.OutOfMemory or
-                    err == error.StorageUnavailable or err == error.PreparationPending)
-                    return err;
+                if (propagated(self, err)) return err;
                 const failure = refusal.caught(err);
                 return workspaceRejection(a, failure.name(), failure.reason);
             };
@@ -185,6 +181,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ),
             };
             return workspaceObservedReply(a, command, observation);
+        }
+        fn propagated(self: *Self, err: anyerror) bool {
+            return store(self).fenced or err == error.OutOfMemory or
+                err == error.StorageUnavailable or err == error.PreparationPending;
         }
         fn workspaceObservedReply(
             a: std.mem.Allocator,

@@ -10,6 +10,7 @@ const assert = std.debug.assert;
 
 pub const jobs_default: u32 = 3;
 pub const bytes_default: u64 = 256 * 1024 * 1024;
+pub const entries_default: u32 = 256;
 
 const job_allocator = std.heap.smp_allocator;
 
@@ -42,18 +43,27 @@ pub const Request = union(enum) {
         }
     }
 
-    fn execute(self: Request) ![]u8 {
+    fn produce(self: Request, a: std.mem.Allocator) ![]u8 {
         return switch (self) {
-            .compile => |item| kosmos.Compiler.compile(job_allocator, item.image, .{
-                .hooks = item.hooks,
-            }),
-            .render => |item| construction.semanticSourceText(
-                job_allocator,
-                item.runtime,
-                item.guest,
-                item.section,
-            ),
+            .compile => |item| kosmos.Compiler.compile(a, item.image, .{ .hooks = item.hooks }),
+            .render => |item| construction.semanticText(a, item.runtime, item.guest, item.section),
         };
+    }
+
+    pub fn execute(self: Request, a: std.mem.Allocator) error{OutOfMemory}!Outcome {
+        var scope: kosmos.Scope = .{};
+        const prior = kosmos.Scope.exchange(&scope);
+        defer _ = kosmos.Scope.exchange(prior);
+        const bytes = self.produce(a) catch |err| {
+            const failure: anyerror = err;
+            if (failure == error.OutOfMemory or failure == error.WriteFailed)
+                return error.OutOfMemory;
+            if (failure == error.CapturedWorkspaceRefusal) return .{ .refused = .{
+                .captured = .{ .failure = scope.failure.?, .reason = scope.reason },
+            } };
+            return .{ .refused = .{ .plain = failure } };
+        };
+        return .{ .bytes = bytes };
     }
 };
 
@@ -87,21 +97,44 @@ fn ownedBytesOnly(comptime Root: type) void {
     }
 }
 
-pub const Outcome = union(enum) { bytes: []const u8, failed };
+pub const Refusal = union(enum) {
+    captured: struct { failure: kosmos.Error, reason: ?[]const u8 },
+    plain: anyerror,
+
+    pub fn raise(self: Refusal) anyerror {
+        return switch (self) {
+            .captured => |captured| kosmos.Scope.reraise(captured.failure, captured.reason),
+            .plain => |failure| failure,
+        };
+    }
+};
+
+pub const Outcome = union(enum) {
+    bytes: []const u8,
+    refused: Refusal,
+    failed,
+
+    fn size(self: Outcome) u64 {
+        return switch (self) {
+            .bytes => |bytes| bytes.len,
+            .refused, .failed => 0,
+        };
+    }
+};
 
 const Phase = enum(u8) { running, finished, abandoned };
 
 const Job = struct {
     key: state.Digest,
     request: Request,
-    result: anyerror![]u8 = error.Pending,
+    result: error{OutOfMemory}!Outcome = error.OutOfMemory,
     phase: std.atomic.Value(Phase) = .init(.running),
 
     fn run(job: *Job) void {
         if (comptime builtin.is_test) {
             if (gate) |hook| hook(job.key);
         }
-        job.result = job.request.execute();
+        job.result = job.request.execute(job_allocator);
         const prior = job.phase.cmpxchgStrong(.running, .finished, .acq_rel, .acquire) orelse
             return;
         assert(prior == .abandoned);
@@ -109,29 +142,40 @@ const Job = struct {
     }
 
     fn destroy(job: *Job) void {
-        if (job.result) |bytes| job_allocator.free(bytes) else |_| {}
+        if (job.result) |outcome| release(outcome) else |_| {}
         job.request.deinit();
         job_allocator.destroy(job);
     }
 };
 
+fn release(outcome: Outcome) void {
+    switch (outcome) {
+        .bytes => |bytes| job_allocator.free(bytes),
+        .refused, .failed => {},
+    }
+}
+
 pub var gate: if (builtin.is_test) ?*const fn (state.Digest) void else void =
     if (builtin.is_test) null else {};
 
-const Ready = struct { key: state.Digest, outcome: Outcome };
+const Ready = struct { key: state.Digest, outcome: Outcome, used: u64, held: u32 };
 const Queued = struct { key: state.Digest, request: Request };
 const Waiter = struct { subject: workspace.Subject, key: state.Digest };
+const Delivery = struct { subject: workspace.Subject, key: state.Digest, failed: bool };
 
 pub const Preparations = struct {
     allocator: std.mem.Allocator,
     jobs_max: u32 = jobs_default,
     bytes_max: u64 = bytes_default,
+    entries_max: u32 = entries_default,
     current: ?workspace.Subject = null,
     running: std.ArrayList(*Job) = .empty,
     queued: std.ArrayList(Queued) = .empty,
     ready: std.ArrayList(Ready) = .empty,
     waiting: std.ArrayList(Waiter) = .empty,
+    deliveries: std.ArrayList(Delivery) = .empty,
     bytes: u64 = 0,
+    clock: u64 = 0,
     started: u64 = 0,
 
     pub fn init(a: std.mem.Allocator) Preparations {
@@ -150,6 +194,7 @@ pub const Preparations = struct {
         self.queued.deinit(self.allocator);
         self.ready.deinit(self.allocator);
         self.waiting.deinit(self.allocator);
+        self.deliveries.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -159,11 +204,39 @@ pub const Preparations = struct {
         for (self.ready.items) |item| self.forget(item);
         self.ready.clearRetainingCapacity();
         self.waiting.clearRetainingCapacity();
+        self.deliveries.clearRetainingCapacity();
         assert(self.bytes == 0);
     }
 
-    pub fn lookup(self: *const Preparations, key: state.Digest) ?Outcome {
-        for (self.ready.items) |item| if (std.meta.eql(item.key, key)) return item.outcome;
+    pub fn lookup(self: *Preparations, key: state.Digest) ?Outcome {
+        if (self.current) |subject| if (self.delivered(subject, key)) |failed| {
+            if (failed) return .failed;
+        };
+        const index = self.find(key) orelse return null;
+        const item = &self.ready.items[index];
+        self.clock += 1;
+        item.used = self.clock;
+        return item.outcome;
+    }
+
+    fn delivered(self: *Preparations, subject: workspace.Subject, key: state.Digest) ?bool {
+        for (self.deliveries.items, 0..) |item, index| {
+            if (!std.meta.eql(item.subject, subject) or !std.meta.eql(item.key, key)) continue;
+            _ = self.deliveries.swapRemove(index);
+            if (!item.failed) self.unhold(key);
+            return item.failed;
+        }
+        return null;
+    }
+
+    fn unhold(self: *Preparations, key: state.Digest) void {
+        const index = self.find(key).?;
+        assert(self.ready.items[index].held > 0);
+        self.ready.items[index].held -= 1;
+    }
+
+    fn find(self: *const Preparations, key: state.Digest) ?usize {
+        for (self.ready.items, 0..) |item, index| if (std.meta.eql(item.key, key)) return index;
         return null;
     }
 
@@ -176,11 +249,41 @@ pub const Preparations = struct {
         return false;
     }
 
+    pub fn retain(self: *Preparations, live: []const workspace.Subject) void {
+        var index: usize = 0;
+        while (index < self.deliveries.items.len) {
+            const item = self.deliveries.items[index];
+            const alive = for (live) |subject| {
+                if (std.meta.eql(subject, item.subject)) break true;
+            } else false;
+            if (alive) {
+                index += 1;
+                continue;
+            }
+            self.undeliver(index);
+        }
+    }
+
+    fn undeliver(self: *Preparations, index: usize) void {
+        const item = self.deliveries.swapRemove(index);
+        if (!item.failed) self.unhold(item.key);
+    }
+
+    fn supersede(self: *Preparations, subject: workspace.Subject) void {
+        var index: usize = 0;
+        while (index < self.deliveries.items.len) {
+            if (std.meta.eql(self.deliveries.items[index].subject, subject)) {
+                self.undeliver(index);
+            } else index += 1;
+        }
+    }
+
     pub fn request(self: *Preparations, key: state.Digest, borrowed: Request) !void {
         const subject = self.current orelse return error.InvalidState;
-        assert(self.lookup(key) == null);
+        assert(self.find(key) == null);
         try self.waiting.ensureUnusedCapacity(self.allocator, 1);
-        if (!self.known(key)) {
+        self.supersede(subject);
+        if (!self.pending(key)) {
             try self.queued.ensureUnusedCapacity(self.allocator, 1);
             const owned = try borrowed.owned();
             self.queued.appendAssumeCapacity(.{ .key = key, .request = owned });
@@ -188,10 +291,25 @@ pub const Preparations = struct {
         self.waiting.appendAssumeCapacity(.{ .subject = subject, .key = key });
     }
 
-    fn known(self: *const Preparations, key: state.Digest) bool {
+    pub fn prepare(self: *Preparations, key: state.Digest, borrowed: Request) !Outcome {
+        assert(self.find(key) == null);
+        self.started += 1;
+        const outcome = borrowed.execute(job_allocator) catch |err| {
+            self.shed();
+            return err;
+        };
+        self.insert(key, outcome, 0) catch |err| {
+            release(outcome);
+            self.shed();
+            return err;
+        };
+        return outcome;
+    }
+
+    fn pending(self: *const Preparations, key: state.Digest) bool {
         for (self.queued.items) |item| if (std.meta.eql(item.key, key)) return true;
         for (self.running.items) |job| if (std.meta.eql(job.key, key)) return true;
-        return self.lookup(key) != null;
+        return false;
     }
 
     pub fn advance(self: *Preparations) !bool {
@@ -209,14 +327,14 @@ pub const Preparations = struct {
         const item = self.queued.orderedRemove(0);
         job.* = .{ .key = item.key, .request = item.request };
         self.running.appendAssumeCapacity(job);
+        self.started += 1;
         if (comptime builtin.single_threaded) return unstarted(job);
         const thread = std.Thread.spawn(.{}, Job.run, .{job}) catch return unstarted(job);
         thread.detach();
-        self.started += 1;
     }
 
     fn unstarted(job: *Job) void {
-        job.result = error.ConcurrencyUnavailable;
+        job.result = job.request.execute(job_allocator);
         job.phase.store(.finished, .release);
     }
 
@@ -229,51 +347,185 @@ pub const Preparations = struct {
                 index += 1;
                 continue;
             }
+            try self.deliveries.ensureUnusedCapacity(self.allocator, self.waiters(job.key));
             try self.ready.ensureUnusedCapacity(self.allocator, 1);
             _ = self.running.orderedRemove(index);
-            const outcome: Outcome = if (job.result) |bytes| .{ .bytes = bytes } else |_| .failed;
             const key = job.key;
+            const result = job.result;
             job.request.deinit();
             job_allocator.destroy(job);
-            self.ready.appendAssumeCapacity(.{ .key = key, .outcome = outcome });
-            if (outcome == .bytes) self.bytes += outcome.bytes.len;
-            self.settle(key);
+            self.settle(key, result);
             progressed = true;
         }
-        self.evict();
         return progressed;
     }
 
-    fn settle(self: *Preparations, key: state.Digest) void {
-        var index: usize = 0;
-        while (index < self.waiting.items.len) {
-            if (std.meta.eql(self.waiting.items[index].key, key)) {
-                _ = self.waiting.swapRemove(index);
-            } else index += 1;
-        }
+    fn waiters(self: *const Preparations, key: state.Digest) usize {
+        var count: usize = 0;
+        for (self.waiting.items) |item| count += @intFromBool(std.meta.eql(item.key, key));
+        return count;
     }
 
-    fn evict(self: *Preparations) void {
+    fn settle(self: *Preparations, key: state.Digest, result: error{OutOfMemory}!Outcome) void {
+        const count: u32 = @intCast(self.waiters(key));
+        const failed = if (result) |outcome| blk: {
+            if (self.find(key)) |index| {
+                release(outcome);
+                self.ready.items[index].held += count;
+            } else self.place(key, outcome, count);
+            break :blk false;
+        } else |_| blk: {
+            self.shed();
+            break :blk true;
+        };
         var index: usize = 0;
-        while (self.bytes > self.bytes_max and index + 1 < self.ready.items.len) {
-            const item = self.ready.items[index];
-            if (item.outcome == .failed) {
+        while (index < self.waiting.items.len) {
+            const item = self.waiting.items[index];
+            if (!std.meta.eql(item.key, key)) {
                 index += 1;
                 continue;
             }
-            _ = self.ready.orderedRemove(index);
-            self.forget(item);
+            _ = self.waiting.swapRemove(index);
+            self.deliveries.appendAssumeCapacity(.{
+                .subject = item.subject,
+                .key = key,
+                .failed = failed,
+            });
+        }
+    }
+
+    fn insert(self: *Preparations, key: state.Digest, outcome: Outcome, held: u32) !void {
+        try self.ready.ensureUnusedCapacity(self.allocator, 1);
+        self.place(key, outcome, held);
+    }
+
+    fn place(self: *Preparations, key: state.Digest, outcome: Outcome, held: u32) void {
+        assert(self.ready.unusedCapacitySlice().len != 0);
+        self.evict(outcome.size());
+        self.clock += 1;
+        self.ready.appendAssumeCapacity(.{
+            .key = key,
+            .outcome = outcome,
+            .used = self.clock,
+            .held = held,
+        });
+        self.bytes += outcome.size();
+    }
+
+    fn evict(self: *Preparations, incoming: u64) void {
+        while (self.ready.items.len >= self.entries_max or
+            self.bytes + incoming > self.bytes_max)
+        {
+            const index = self.victim() orelse return;
+            self.forget(self.ready.swapRemove(index));
+        }
+    }
+
+    fn victim(self: *const Preparations) ?usize {
+        var oldest: ?usize = null;
+        for (self.ready.items, 0..) |item, index| {
+            if (item.held != 0) continue;
+            if (oldest == null or item.used < self.ready.items[oldest.?].used) oldest = index;
+        }
+        return oldest;
+    }
+
+    pub fn shed(self: *Preparations) void {
+        var index: usize = 0;
+        while (index < self.ready.items.len) {
+            if (self.ready.items[index].held != 0) {
+                index += 1;
+                continue;
+            }
+            self.forget(self.ready.swapRemove(index));
         }
     }
 
     fn forget(self: *Preparations, item: Ready) void {
-        switch (item.outcome) {
-            .bytes => |bytes| {
-                assert(self.bytes >= bytes.len);
-                self.bytes -= bytes.len;
-                job_allocator.free(bytes);
-            },
-            .failed => {},
-        }
+        const size = item.outcome.size();
+        assert(self.bytes >= size);
+        self.bytes -= size;
+        release(item.outcome);
     }
 };
+
+fn readyText(pool: *Preparations, key: u8, length: usize, held: u32) !void {
+    const text = try job_allocator.alloc(u8, length);
+    @memset(text, key);
+    pool.insert(@splat(key), .{ .bytes = text }, held) catch |err| {
+        job_allocator.free(text);
+        return err;
+    };
+}
+
+fn deliver(pool: *Preparations, subject: workspace.Subject, key: u8, failed: bool) !void {
+    try pool.deliveries.append(pool.allocator, .{
+        .subject = subject,
+        .key = @splat(key),
+        .failed = failed,
+    });
+}
+
+test "preparations keep recently used results within their byte and entry bounds" {
+    var pool: Preparations = .init(std.testing.allocator);
+    defer pool.close();
+    pool.bytes_max = 300;
+    pool.entries_max = 3;
+    for (0..3) |key| try readyText(&pool, @intCast(key), 100, 0);
+    try std.testing.expect(pool.lookup(@splat(0)) != null);
+    try readyText(&pool, 3, 100, 0);
+    try std.testing.expect(pool.lookup(@splat(1)) == null);
+    for ([_]u8{ 0, 2, 3 }) |key| try std.testing.expect(pool.lookup(@splat(key)) != null);
+    try std.testing.expect(pool.bytes <= pool.bytes_max);
+    try pool.insert(@splat(4), .{ .refused = .{ .plain = error.InvalidReference } }, 0);
+    try std.testing.expectEqual(@as(usize, 3), pool.ready.items.len);
+    try readyText(&pool, 5, 4 * pool.bytes_max, 0);
+    try std.testing.expectEqual(@as(usize, 1), pool.ready.items.len);
+    try std.testing.expectEqual(4 * pool.bytes_max, pool.bytes);
+    try readyText(&pool, 6, 100, 0);
+    try std.testing.expectEqual(@as(usize, 1), pool.ready.items.len);
+    try std.testing.expect(pool.lookup(@splat(5)) == null);
+}
+
+test "a finished preparation stays with each waiting subject until that subject reads it" {
+    var pool: Preparations = .init(std.testing.allocator);
+    defer pool.close();
+    pool.bytes_max = 100;
+    const reader: workspace.Subject = .{ .task = @splat(1) };
+    const other: workspace.Subject = .{ .task = @splat(2) };
+    try deliver(&pool, reader, 0, false);
+    try readyText(&pool, 0, 100, 1);
+    for (1..4) |key| try readyText(&pool, @intCast(key), 100, 0);
+    try std.testing.expect(pool.find(@splat(0)) != null);
+    pool.current = other;
+    try std.testing.expect(pool.lookup(@splat(0)) != null);
+    try std.testing.expectEqual(@as(u32, 1), pool.ready.items[pool.find(@splat(0)).?].held);
+    pool.current = reader;
+    try std.testing.expect(pool.lookup(@splat(0)) != null);
+    try std.testing.expectEqual(@as(usize, 0), pool.deliveries.items.len);
+    try readyText(&pool, 4, 100, 0);
+    try std.testing.expect(pool.find(@splat(0)) == null);
+    try deliver(&pool, other, 4, false);
+    pool.ready.items[pool.find(@splat(4)).?].held = 1;
+    pool.retain(&.{reader});
+    try std.testing.expectEqual(@as(usize, 0), pool.deliveries.items.len);
+    try std.testing.expectEqual(@as(u32, 0), pool.ready.items[pool.find(@splat(4)).?].held);
+    try deliver(&pool, reader, 9, true);
+    try std.testing.expect(pool.lookup(@splat(9)).? == .failed);
+    try std.testing.expect(pool.lookup(@splat(9)) == null);
+    try deliver(&pool, reader, 4, false);
+    pool.ready.items[pool.find(@splat(4)).?].held = 1;
+    pool.supersede(reader);
+    try std.testing.expectEqual(@as(usize, 0), pool.deliveries.items.len);
+    try std.testing.expectEqual(@as(u32, 0), pool.ready.items[pool.find(@splat(4)).?].held);
+}
+
+test "preparations keep the first result of a key and release a duplicate" {
+    var pool: Preparations = .init(std.testing.allocator);
+    defer pool.close();
+    try readyText(&pool, 1, 10, 0);
+    const duplicate = try job_allocator.alloc(u8, 20);
+    pool.settle(@splat(1), .{ .bytes = duplicate });
+    try std.testing.expectEqual(@as(usize, 10), pool.lookup(@splat(1)).?.bytes.len);
+    try std.testing.expectEqual(@as(usize, 1), pool.ready.items.len);
+}

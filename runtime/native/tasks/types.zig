@@ -521,7 +521,8 @@ pub const CompilerFact = struct {
 };
 
 pub const SemanticRendering = union(enum) {
-    source: struct { guest: state.Reference, section: wc.SemanticSection, page: wc.Page },
+    source: struct { guest: ?state.Reference, section: wc.SemanticSection },
+    page: struct { guest: state.Reference, section: wc.SemanticSection, page: wc.Page },
     value: struct { module: wc.SemanticModule, references: bool },
 };
 

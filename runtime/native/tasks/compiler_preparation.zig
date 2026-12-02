@@ -56,12 +56,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn semanticRenderingKey(
             a: std.mem.Allocator,
-            runtime: []const u8,
+            runtime: state.Reference,
             selection: SemanticRendering,
         ) !state.Digest {
             const Key = struct { runtime: state.Reference, selection: SemanticRendering };
             const bytes = try contracts.encodeOwned(Key, a, .{
-                .runtime = compilerReference(runtime),
+                .runtime = runtime,
                 .selection = selection,
             });
             defer a.free(bytes);
@@ -75,60 +75,68 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             section: wc.SemanticSection,
             page: wc.Page,
         ) !json.Value {
-            const key = try semanticRenderingKey(a, runtime, .{ .source = .{
-                .guest = guest,
-                .section = section,
-                .page = page,
-            } });
-            if (self.compiler_facts) |facts| if (facts.sources.get(key)) |bytes| {
+            const reference = compilerReference(runtime);
+            const pinned = if (self.compiler_facts == null) null else try semanticRenderingKey(
+                a,
+                reference,
+                .{ .page = .{ .guest = guest, .section = section, .page = page } },
+            );
+            if (self.compiler_facts) |facts| if (facts.sources.get(pinned.?)) |bytes| {
                 return std.json.parseFromSliceLeaky(json.Value, a, bytes, .{
                     .allocate = .alloc_always,
                     .parse_numbers = false,
                 });
             };
             if (store(self).transaction) return error.CompilerPreparationRequired;
-            const result = if (try preparedSection(self, a, runtime, guest, section)) |text|
-                try wp.page(a, text, page)
-            else
-                try construction.semanticSource(a, runtime, guest, section, page);
+            const result = try semanticPage(self, a, runtime, reference, guest, section, page);
             if (self.compiler_facts) |facts| {
                 const bytes = try json.canonical(facts.allocator, result);
                 errdefer facts.allocator.free(bytes);
-                try facts.sources.put(facts.allocator, key, bytes);
+                try facts.sources.put(facts.allocator, pinned.?, bytes);
             }
             return result;
         }
-        fn preparedSection(
+        fn semanticPage(
             self: *Self,
             a: std.mem.Allocator,
             runtime: []const u8,
+            reference: state.Reference,
             guest: state.Reference,
             section: wc.SemanticSection,
-        ) !?[]const u8 {
-            const Key = struct {
-                contract: contracts.Utf8,
-                runtime: state.Reference,
-                guest: state.Reference,
-                section: wc.SemanticSection,
-            };
-            const key_bytes = try contracts.encodeOwned(Key, a, .{
-                .contract = .{ .bytes = "protean-semantic-section/1" },
-                .runtime = compilerReference(runtime),
-                .guest = guest,
+            page: wc.Page,
+        ) !json.Value {
+            const key = try semanticRenderingKey(a, reference, .{ .source = .{
+                .guest = if (section == .summary) guest else null,
                 .section = section,
-            });
-            defer a.free(key_bytes);
-            const key = storage.digest(key_bytes);
-            if (self.preparations.lookup(key)) |outcome| return switch (outcome) {
-                .bytes => |text| text,
-                .failed => null,
-            };
-            if (!self.preparations.deferring()) return null;
-            try self.preparations.request(key, .{ .render = .{
+            } });
+            const outcome = sectionOutcome(self, key, .{ .render = .{
                 .runtime = runtime,
                 .guest = guest,
                 .section = section,
-            } });
+            } }) catch |err| switch (err) {
+                error.OutOfMemory => return construction.semanticSource(
+                    a,
+                    runtime,
+                    guest,
+                    section,
+                    page,
+                ),
+                else => return err,
+            };
+            return switch (outcome) {
+                .bytes => |text| wp.page(a, text, page),
+                .refused => |refusal| refusal.raise(),
+                .failed => construction.semanticSource(a, runtime, guest, section, page),
+            };
+        }
+        fn sectionOutcome(
+            self: *Self,
+            key: state.Digest,
+            request: @import("../preparation.zig").Request,
+        ) !@import("../preparation.zig").Outcome {
+            if (self.preparations.lookup(key)) |outcome| return outcome;
+            if (!self.preparations.deferring()) return self.preparations.prepare(key, request);
+            try self.preparations.request(key, request);
             return error.PreparationPending;
         }
         pub fn renderConsumer(
@@ -176,7 +184,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             module: wc.SemanticModule,
             references: bool,
         ) !construction.SemanticValue {
-            const key = try semanticRenderingKey(a, runtime, .{ .value = .{
+            const key = try semanticRenderingKey(a, compilerReference(runtime), .{ .value = .{
                 .module = module,
                 .references = references,
             } });

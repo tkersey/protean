@@ -5242,7 +5242,7 @@ test "public session preparation defers each waiting subject until one shared jo
     try preparationUntilReady(&pool, fixture.io, key);
     try std.testing.expect(!pool.blocks(first) and !pool.blocks(second));
     try std.testing.expectEqual(1, pool.started);
-    try std.testing.expect(pool.lookup(key).? == .failed);
+    try std.testing.expect(pool.lookup(key).? == .refused);
 }
 
 test "public session preparation close abandons a held job without joining it" {

@@ -540,6 +540,9 @@ test "source-record projection owns decoded memory and derives its schema from t
     const expected = try encode(a, original);
     defer a.free(expected);
     try std.testing.expectEqualStrings(expected, again);
+    const serialized = try serializeRecord(Document, a, .{ .version = 1, .module = original });
+    defer a.free(serialized);
+    try std.testing.expectEqualStrings(expected, serialized);
     try checkRecordPages(a, original, expected);
     const description = try describe(a);
     defer a.free(description);

@@ -69,6 +69,7 @@ test {
     _ = @import("host.zig");
     _ = @import("workspace_build.zig");
     _ = @import("guest_segment_proofs.zig");
+    _ = @import("preparation.zig");
 }
 
 // Private history internals are exposed only to the repository's test graph.
