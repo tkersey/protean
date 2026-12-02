@@ -345,6 +345,11 @@ pub const Store = struct {
     /// Supported replacement/corruption hooks must call this before mutation.
     /// Invalidating custody never grants validation authority for the new epoch.
     pub fn invalidateIntegrity(self: *Store) void {
+        self.sealed_generation = null;
+        self.invalidateArchiveIndex();
+    }
+
+    pub fn invalidateArchiveIndex(self: *Store) void {
         self.invalidateTransition();
         self.root_stages.known = false;
         self.validation_epoch = self.nextValidationEpoch();
@@ -352,7 +357,6 @@ pub const Store = struct {
         self.projection_cache.deinit(self.allocator);
         self.retention_epoch = null;
         self.retention_image = null;
-        self.sealed_generation = null;
         self.integrity_epoch = std.math.add(u64, self.integrity_epoch, 1) catch {
             self.fenced = true;
             return;
@@ -1929,7 +1933,7 @@ pub const Store = struct {
     ) !void {
         try self.writing();
         errdefer self.rollback();
-        self.invalidateIntegrity();
+        self.invalidateArchiveIndex();
         if (task.revision == 0 or
             task.revision > std.math.maxInt(i64) or
             try self.scalar("SELECT count(*) FROM tasks") != 0)

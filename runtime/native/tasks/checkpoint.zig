@@ -169,7 +169,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer reader.deinit();
             const request = try importCheckpointRequest(self, a, &reader, placement);
             if (try replay(self, a, id, request)) |prior| return prior;
-            try requireImportNamespace(self, a, placement);
             var compiler_facts: Compiler.CompilerFacts = .{ .allocator = self.allocator };
             defer compiler_facts.deinit();
             const prior_compiler_facts = self.compiler_facts;
@@ -178,6 +177,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try prepareCompilerFacts(self, reader.manifest.value, &reader);
             try store(self).begin();
             defer store(self).rollback();
+            switch (try importNamespace(self, a, placement, &reader)) {
+                .empty => {},
+                .departed => |task| try replaceDepartedTask(store(self), task),
+            }
             try reader.acquire(store(self));
             var inspected = inspected: {
                 var arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -200,6 +203,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try validateImportedBuild(self, a, reader.manifest.value.build);
             try validateImportedArchive(self, a, value, reader.manifest.value);
             try validateImportedState(self, a, value, inspected.current);
+            if (placement) |transfer| if (transfer.offer.value.intent.subject.work == null)
+                try PlacementCustody.requireSettledPlacementOccurrences(self, a, .{
+                    .task = value.id,
+                });
             const accepted_custody =
                 try acceptImportedCustody(self, a, value, original_runtime, placement);
             try retireImportedCustody(self, a, value.id, reader.manifest.value.records.items);
@@ -260,18 +267,160 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // rollback failures retain their own fencing behavior.
             _ = try @import("../retention.zig").verify(store(self), self.handlers);
         }
-        fn requireImportNamespace(
+        const ImportNamespace = union(enum) { empty, departed: state.TaskId };
+        fn importNamespace(
             self: *Self,
-            _: std.mem.Allocator,
+            a: std.mem.Allocator,
             placement: ?PlacementImport,
-        ) !void {
-            if ((placement == null and store(self).head.generation != 0) or
-                self.active != null or self.runnable.items.len != 0)
+            reader: *archive_api.Reader,
+        ) !ImportNamespace {
+            const db = store(self);
+            try db.writing();
+            if ((placement == null and db.head.generation != 0) or
+                self.active != null or self.runnable.items.len != 0) return error.NonEmptyNamespace;
+            var rows = try db.database.prepare("SELECT id FROM tasks LIMIT 2", &.{});
+            defer rows.deinit();
+            if (try rows.step() == .done) return .empty;
+            const transfer = placement orelse return error.NonEmptyNamespace;
+            const intent = transfer.offer.value.intent;
+            if (intent.subject.work != null or !same(try rows.bytes(0), &intent.subject.task) or
+                try rows.step() == .row) return error.NonEmptyNamespace;
+            var local = try db.decodedTask(a, intent.subject.task);
+            defer local.deinit();
+            const manifest = reader.manifest.value;
+            const body = try reader.object(a, manifest.task, null);
+            defer a.free(body);
+            var incoming = try contracts.decodeBorrowed(state.Task, a, body);
+            defer incoming.deinit();
+            if (!std.meta.eql(local.value.id, incoming.value.id) or
+                !same(local.value.principal.bytes, incoming.value.principal.bytes) or
+                !same(local.value.tenant.bytes, incoming.value.tenant.bytes))
                 return error.NonEmptyNamespace;
-            var tasks_present =
-                try store(self).database.prepare("SELECT 1 FROM tasks LIMIT 1", &.{});
-            defer tasks_present.deinit();
-            if (try tasks_present.step() == .row) return error.NonEmptyNamespace;
+            const journal = @import("../placement_journal.zig");
+            var custody = try journal.custody(db, a, intent.subject) orelse
+                return error.NonEmptyNamespace;
+            defer custody.deinit();
+            const departed = custody.value.decision orelse return error.NonEmptyNamespace;
+            if (custody.value.phase != .away or departed.value.verdict != .accepted or
+                !std.meta.eql(departed.value.source, try placementSite(self)) or
+                !std.meta.eql(departed.value.destination, custody.value.owner) or
+                custody.value.epoch != departed.value.epoch or intent.epoch < custody.value.epoch)
+                return error.NonEmptyNamespace;
+            const children = try workspaceIds(self, a, intent.subject.task);
+            defer a.free(children);
+            for (children) |work| {
+                var child = try journal.custody(db, a, .{
+                    .task = intent.subject.task,
+                    .work = work,
+                });
+                defer if (child) |*c| c.deinit();
+                const held = if (child) |c|
+                    c.value.phase != .away and std.meta.eql(c.value.owner, departed.value.source)
+                else
+                    try db.locallyAdmitted(intent.subject.task);
+                if (held) return error.NonEmptyNamespace;
+            }
+            var saved = try journal.decision(db, a, departed.value.transfer) orelse
+                return error.NonEmptyNamespace;
+            defer saved.deinit();
+            if (!std.meta.eql(saved.value, departed) or
+                !try continuesDeparture(a, reader, departed, intent))
+                return error.NonEmptyNamespace;
+            return .{ .departed = intent.subject.task };
+        }
+        fn continuesDeparture(
+            a: std.mem.Allocator,
+            reader: *archive_api.Reader,
+            departed: @import("../placement.zig").Signed(@import("../placement.zig").Decision),
+            intent: @import("../placement.zig").Intent,
+        ) !bool {
+            const p = @import("../placement.zig");
+            const Edge = struct { source: p.Site, destination: p.Site };
+            var path: std.AutoHashMapUnmanaged(u64, Edge) = .empty;
+            defer path.deinit(a);
+            var anchored = false;
+            for (reader.manifest.value.records.items) |row| {
+                if (row.kind != .placement_succession and row.kind != .placement_behavior) continue;
+                const raw = try reader.object(a, row.body, null);
+                defer a.free(raw);
+                const epoch, const edge: Edge = switch (row.kind) {
+                    .placement_succession => blk: {
+                        var move = try contracts.decodeBorrowed(p.Succession, a, raw);
+                        defer move.deinit();
+                        if (!std.meta.eql(intent.subject, move.value.offer.value.intent.subject))
+                            continue;
+                        const decision = move.value.decision;
+                        if (std.meta.eql(departed, decision)) anchored = true;
+                        break :blk .{ decision.value.epoch, .{
+                            .source = decision.value.source,
+                            .destination = decision.value.destination,
+                        } };
+                    },
+                    .placement_behavior => blk: {
+                        var change = try contracts.decodeBorrowed(p.BehaviorRecord, a, raw);
+                        defer change.deinit();
+                        const value = change.value.decision.value;
+                        break :blk .{ value.epoch, .{
+                            .source = value.owner,
+                            .destination = value.owner,
+                        } };
+                    },
+                    else => unreachable,
+                };
+                if (epoch < departed.value.epoch) continue;
+                if (epoch > intent.epoch) return false;
+                const entry = try path.getOrPut(a, epoch);
+                if (entry.found_existing) return false;
+                entry.value_ptr.* = edge;
+            }
+            if (!anchored or path.count() - 1 != intent.epoch - departed.value.epoch) return false;
+            var current = departed.value.destination;
+            var epoch = departed.value.epoch;
+            while (epoch < intent.epoch) {
+                epoch += 1;
+                const edge = path.get(epoch) orelse return false;
+                if (!std.meta.eql(edge.source, current)) return false;
+                current = edge.destination;
+            }
+            return std.meta.eql(current, intent.source);
+        }
+        fn replaceDepartedTask(db: *storage.Store, task: state.TaskId) !void {
+            const cert = @import("../certification.zig");
+            try db.writing();
+            db.invalidateArchiveIndex();
+            try db.database.run(
+                "DELETE FROM unsealed_dispatches WHERE attempt IN " ++
+                    "(SELECT id FROM records WHERE task=? AND kind='attempt')",
+                &.{.{ .blob = &task }},
+            );
+            inline for (.{ "records", "events", "operations" }) |table|
+                try db.database.run("DELETE FROM " ++ table ++ " WHERE task=?", &.{.{
+                    .blob = &task,
+                }});
+            try db.database.run("DELETE FROM tasks WHERE id=?", &.{.{ .blob = &task }});
+            std.debug.assert(try db.database.changes() == 1);
+            try db.database.exec("DELETE FROM dependencies");
+            try db.database.run(
+                "DELETE FROM objects WHERE digest NOT IN (" ++
+                    "SELECT substr(body,?,32) FROM certification WHERE kind=? UNION " ++
+                    "SELECT substr(body,?,32) FROM certification WHERE kind=?)",
+                &.{
+                    .{ .integer = @offsetOf(cert.Origin, "image") + 1 },
+                    .{ .integer = @backingInt(cert.Kind.origin) },
+                    .{ .integer = @offsetOf(cert.Origin, "runtime") + 1 },
+                    .{ .integer = @backingInt(cert.Kind.origin) },
+                },
+            );
+            const scoped = [_]cert.Kind{
+                .exposure,           .suspect,         .policy,             .request_stage, .ledger,
+                .adaptive_selection, .adaptive_stream, .adaptive_authority,
+            };
+            for (scoped) |kind| {
+                try db.database.run(
+                    "DELETE FROM certification WHERE kind=? AND substr(id,1,16)=?",
+                    &.{ .{ .integer = @backingInt(kind) }, .{ .blob = &task } },
+                );
+            }
         }
         fn importCheckpointRequest(
             _: *Self,
@@ -513,8 +662,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try persist(self, a, value, previous, "checkpoint.import", .preserve);
             // Imported pending lookups have no live worker in this owner.
             // A crash before this ordinary transition is handled on reopen.
-            try recover(self, a, value.id);
-            try recoverControllerResiduals(self, a, value.id);
+            if (placement == null or placement.?.offer.value.intent.subject.work != null) {
+                try recover(self, a, value.id);
+                try recoverControllerResiduals(self, a, value.id);
+            }
             return admitted;
         }
         fn validatePendingMessages(self: *Self, a: std.mem.Allocator, value: state.Task) !void {

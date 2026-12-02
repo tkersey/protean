@@ -75,9 +75,11 @@ fn expectInherited(
     try std.testing.expectEqual(source.len, carried.len);
     for (source, carried) |sent, received| {
         try std.testing.expectEqual(sent.pair, received.pair);
+        try std.testing.expectEqual(sent.uses, received.uses);
         try std.testing.expectEqual(sent.unchecked, received.unchecked);
         try std.testing.expectEqual(sent.unchecked, received.inherited);
         try std.testing.expectEqual(sent.suspect, received.suspect);
+        try std.testing.expectEqual(sent.witness, received.witness);
         try std.testing.expectEqual(sent.first, received.first);
         try std.testing.expectEqual(sent.last, received.last);
     }
@@ -352,6 +354,325 @@ fn noticed(
 ) !p.Signed(p.Notice) {
     const answer = try destination.service.placementRequest(a, .{ .notice = notice });
     return native.values.fromJson(p.Signed(p.Notice), a, answer);
+}
+
+const Route = struct {
+    fixture: *Fixture,
+    site: Site,
+    current: ?usize,
+    peers: [3]p.Peer,
+    configs: [3]p.Configuration,
+
+    const names = [3][]const u8{ "home", "away", "third" };
+
+    fn start(self: *Route, fixture: *Fixture) ![16]u8 {
+        const a = fixture.arena.allocator();
+        self.fixture = fixture;
+        self.current = null;
+        var namespaces: [3]p.Digest = undefined;
+        for (&namespaces, names) |*id, name| id.* = try identity(fixture, name);
+        try self.site.open(fixture, names[0], false);
+        self.current = 0;
+        errdefer self.close();
+        const owner = &self.site.service;
+        const task = try base.submit(owner, a, "outbound", base.text("carried"));
+        const compatible = try owner.placementCompatibility(a, .{ .task = task });
+        const resources = try owner.resourceIdentity(a);
+        for (namespaces, 0..) |namespace, i| {
+            const key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(
+                @splat(@intCast(31 + i)),
+            );
+            self.peers[i] = .{
+                .name = names[i],
+                .site = .{ .key = key.public_key.bytes, .namespace = namespace },
+                .native_build = owner.profile.runtime_identity,
+                .compatibility = compatible,
+                .resource_binding = resources,
+                .disclosure_policy = @splat(33),
+                .context = self,
+                .disclose = Placed.allow,
+            };
+            self.configs[i] = .{ .signing_key = key, .peers = &self.peers };
+        }
+        owner.profile.placement = &self.configs[0];
+        return task;
+    }
+
+    fn close(self: *Route) void {
+        if (self.current == null) return;
+        self.site.close(self.fixture);
+        const launches = &self.fixture.launches;
+        std.debug.assert(launches.count == 1);
+        launches.count -= 1;
+        expectCleanup(launches.held[launches.count].close());
+        self.current = null;
+    }
+
+    fn at(self: *Route, index: usize) !*Site {
+        if (self.current != index) {
+            self.close();
+            try reopen(self.fixture, &self.site, names[index], &self.configs[index]);
+            self.current = index;
+        }
+        return &self.site;
+    }
+
+    fn propose(self: *Route, from: usize, to: usize, task: [16]u8, leg: u8) !Offered {
+        const a = self.fixture.arena.allocator();
+        const source = &(try self.at(from)).service;
+        const subject: p.Subject = .{ .task = task };
+        const cut = try source.placementCut(a, subject);
+        _ = try source.placementFreeze(a, subject, names[to], cut, @splat(leg));
+        const id = try std.fmt.allocPrint(a, "transfer-{d}", .{leg});
+        const bundle = try self.fixture.path(id);
+        return .{
+            .offer = try source.placementOffer(a, subject, names[to], bundle),
+            .bundle = bundle,
+        };
+    }
+
+    fn move(self: *Route, from: usize, to: usize, task: [16]u8, leg: u8) !void {
+        const offered = try self.propose(from, to, task, leg);
+        try self.complete(from, to, offered, leg);
+    }
+
+    fn receive(
+        self: *Route,
+        from: usize,
+        to: usize,
+        packet: Offered,
+        leg: u8,
+    ) !p.Signed(p.Decision) {
+        const a = self.fixture.arena.allocator();
+        const receiver = &(try self.at(to)).service;
+        const id = try std.fmt.allocPrint(a, "accept-{d}", .{leg});
+        const signed = receiver.placementAccept(
+            a,
+            id,
+            names[from],
+            packet.offer,
+            packet.bundle,
+        ) catch |err| {
+            std.debug.print("placement {s} to {s}, epoch {d}: {t}\n", .{
+                names[from], names[to], leg, err,
+            });
+            return err;
+        };
+        try std.testing.expectEqual(.accepted, signed.value.verdict);
+        try std.testing.expectEqual(@as(u64, leg), signed.value.epoch);
+        const local = (try receiver.placementStatus(a, packet.offer.value.intent.subject)).?;
+        try local.requireLocal(self.peers[to].site);
+        try std.testing.expectEqual(signed.value.epoch, local.epoch);
+        try std.testing.expectEqualDeep(signed, try receiver.placementAccept(
+            a,
+            id,
+            names[from],
+            packet.offer,
+            packet.bundle,
+        ));
+        return signed;
+    }
+
+    fn complete(self: *Route, from: usize, to: usize, packet: Offered, leg: u8) !void {
+        const signed = try self.receive(from, to, packet, leg);
+        const source = &(try self.at(from)).service;
+        try source.placementApplyDecision(
+            self.fixture.arena.allocator(),
+            packet.offer.value.intent.subject,
+            signed,
+        );
+    }
+};
+
+fn earnedAway(site: *Site, task: [16]u8) !certification.Ledger {
+    const owner = site.owner();
+    owner.frozen = std.time.ns_per_s;
+    const selection = try owner.adaptive(.{ .task = task }, any_pair, 1, owner.now());
+    try std.testing.expectEqual(null, selection);
+    owner.frozen = owner.now() + std.time.ns_per_s;
+    const balance = try owner.freezeBalance(task);
+    try std.testing.expect(balance.earned > 0);
+    return balance;
+}
+
+test "native_certification. a returned task finishes at home and carries its exposure onward" {
+    const parent = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const pair = try base.rewrittenPair(a, (try route.at(0)).owner());
+    try route.move(0, 1, task, 1);
+    const witness: certification.Witness = .{ .issuer = 5, .sequence = 7 };
+    const departed = try route.at(0);
+    try departed.fence(pair, witness);
+    const notice = try departed.service.placementNotice(a);
+    const away = try route.at(1);
+    _ = try noticed(a, away, notice);
+    const sent = try exposures(a, away, task);
+    try std.testing.expectEqual(1, sent.len);
+    try std.testing.expect(sent[0].unchecked > 0 and sent[0].suspect == 1);
+    const balance = try earnedAway(away, task);
+    try route.move(1, 0, task, 2);
+    const home = try route.at(0);
+    try std.testing.expectEqual(balance, try home.owner().ledger(task));
+    try expectInherited(a, sent, home, task);
+    var returned = try home.service.task(a, task);
+    defer returned.deinit();
+    try std.testing.expect(!returned.value.terminal());
+    _ = try home.service.resumeTask(a, "resume-return", task, returned.value.revision);
+    try base.finish(&home.service, parent, task);
+    var finished = try home.service.task(a, task);
+    defer finished.deinit();
+    try std.testing.expectEqual(.completed, finished.value.outcome_kind);
+    try std.testing.expect(finished.value.execution_revision > returned.value.execution_revision);
+    const closed = try home.owner().ledger(task);
+    try route.move(0, 2, task, 3);
+    const third = try route.at(2);
+    try std.testing.expectEqual(closed, try third.owner().ledger(task));
+    try expectInherited(a, sent, third, task);
+    try std.testing.expectEqual(witness, (try third.owner().pairState(pair)).witness);
+    try std.testing.expect(try Certification.fenced(third.owner().host, pair));
+}
+
+test "native_certification. rejected returns preserve the departure until a later site returns it" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const subject: p.Subject = .{ .task = task };
+    try route.move(0, 1, task, 1);
+    try route.move(1, 2, task, 2);
+    const returning = try route.propose(2, 0, task, 3);
+    const home = try route.at(0);
+    const before = (try home.service.placementStatus(a, subject)).?;
+    try std.testing.expectEqual(.away, before.phase);
+    try std.testing.expectEqual(.accepted, before.decision.?.value.verdict);
+    try std.testing.expectEqual(1, before.epoch);
+    const head = try home.namespace.sealedHead();
+    var original = try home.service.task(a, task);
+    defer original.deinit();
+    const exposure = try exposures(a, home, task);
+    try std.testing.expectEqual(1, exposure.len);
+    const Change = enum { stale_epoch, wrong_cut };
+    for ([_]Change{ .stale_epoch, .wrong_cut }) |change| {
+        var changed = returning.offer.value;
+        const rejection = switch (change) {
+            .stale_epoch => blk: {
+                changed.intent.epoch = 0;
+                break :blk error.NonEmptyNamespace;
+            },
+            .wrong_cut => blk: {
+                changed.intent.cut.control += 1;
+                break :blk error.InvalidTransfer;
+            },
+        };
+        const signed = try p.sign(p.Offer, a, route.configs[2].signing_key, changed);
+        try std.testing.expectError(rejection, home.service.placementAccept(
+            a,
+            "accept-3",
+            Route.names[2],
+            signed,
+            returning.bundle,
+        ));
+        try std.testing.expectEqual(head, try home.namespace.sealedHead());
+        const custody = (try home.service.placementStatus(a, subject)).?;
+        try std.testing.expectEqualDeep(before, custody);
+        var kept = try home.service.task(a, task);
+        defer kept.deinit();
+        try std.testing.expectEqualDeep(original.value, kept.value);
+        try std.testing.expectEqualDeep(exposure, try exposures(a, home, task));
+    }
+    try route.complete(2, 0, returning, 3);
+}
+
+fn submitFixed(site: *Site, a: std.mem.Allocator, comptime byte: u8) ![16]u8 {
+    const io = site.service.io;
+    var table = io.vtable.*;
+    table.randomSecure = struct {
+        fn taskId(_: ?*anyopaque, buffer: []u8) std.Io.RandomSecureError!void {
+            if (buffer.len != 16) return std.testing.io.randomSecure(buffer);
+            @memset(buffer, byte);
+        }
+    }.taskId;
+    site.service.io.vtable = &table;
+    defer site.service.io = io;
+    return base.submit(&site.service, a, "local", base.text("local"));
+}
+
+fn refuseOccupied(comptime occupant: u8) !void {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const target = try identity(&fixture, "destination");
+    var placed: Placed = undefined;
+    const offered = offered: {
+        var source: Site = undefined;
+        try source.open(&fixture, "source", false);
+        defer source.close(&fixture);
+        const incoming = try submitFixed(&source, a, 1);
+        try placed.configure(&source, target, incoming);
+        break :offered try offer(&fixture, &source, incoming, "incoming.bundle");
+    };
+    var destination: Site = undefined;
+    try destination.open(&fixture, "destination", false);
+    defer destination.close(&fixture);
+    destination.service.profile.placement = &placed.destination_config;
+    const existing = try submitFixed(&destination, a, occupant);
+    try destination.service.park(a);
+    const subject: p.Subject = .{ .task = existing };
+    const before = (try destination.service.placementStatus(a, subject)).?;
+    try before.requireLocal(placed.destination_peers[0].site);
+    const head = destination.namespace.store.head;
+    try std.testing.expectError(error.NonEmptyNamespace, accept(
+        &fixture,
+        &placed,
+        &destination,
+        offered,
+    ));
+    try std.testing.expectEqual(head, destination.namespace.store.head);
+    const after = (try destination.service.placementStatus(a, subject)).?;
+    try std.testing.expectEqualDeep(before, after);
+}
+
+test "native_certification. placement refuses a different task or the same task still local" {
+    try refuseOccupied(2);
+    try refuseOccupied(1);
+}
+
+test "native_certification. a return is refused while the outbound decision is pending" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const subject: p.Subject = .{ .task = task };
+    const outbound = try route.propose(0, 1, task, 1);
+    _ = try route.receive(0, 1, outbound, 1);
+    const returning = try route.propose(1, 0, task, 2);
+    const home = try route.at(0);
+    const prior = (try home.service.placementStatus(a, subject)).?;
+    try std.testing.expectEqual(.frozen, prior.phase);
+    try std.testing.expectEqual(null, prior.decision);
+    const head = home.namespace.store.head;
+    try std.testing.expectError(error.NonEmptyNamespace, home.service.placementAccept(
+        a,
+        "return",
+        Route.names[1],
+        returning.offer,
+        returning.bundle,
+    ));
+    try std.testing.expectEqual(head, home.namespace.store.head);
+    try std.testing.expectEqualDeep(prior, (try home.service.placementStatus(a, subject)).?);
 }
 
 test "native_certification. a later source fence reaches a moved subject through a notice" {

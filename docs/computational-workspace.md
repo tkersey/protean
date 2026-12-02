@@ -657,8 +657,10 @@ resumes when an abort or refusal restores local custody. Cancel-mode shutdown
 drains active placement transport within its existing deadline and reports
 unresolved cleanup as incomplete.
 
-Destination admission currently requires an empty task namespace. Placement
-does not merge independently advancing task archives. Acceptance retains the
+Placement admits a returning controller into an occupied namespace when its signed
+lineage continues that namespace's recorded departure, the task is its only task,
+and it retains no child custody. Placement does not merge independently advancing
+task archives. Acceptance retains the
 continuation without automatically resuming it; an explicit native resume or
 remote work command selects subsequent execution. The subprocess channel closes
 after the signed response, so long-running remote execution needs a continuing

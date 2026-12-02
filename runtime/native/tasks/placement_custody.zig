@@ -271,7 +271,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
             }
         }
-        fn requireSettledPlacementOccurrences(
+        pub fn requireSettledPlacementOccurrences(
             self: *Self,
             a: std.mem.Allocator,
             subject: @import("../placement.zig").Subject,
