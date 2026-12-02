@@ -2495,9 +2495,14 @@ pub const Owner = struct {
             .key = job.key.toKey(),
             .reason = .capture,
         } };
-        if (job.obligation == .probation and verdict != .incomplete) {
-            const end = value.first32_end_ordinal;
-            value.compared(job.outcome, @intFromBool(end == 0 or job.ordinal <= end));
+        if (job.obligation == .probation) {
+            if (verdict == .incomplete) switch (job.outcome) {
+                .publication => value.omitted_publications += 1,
+                .refusal => value.omitted_refusals += 1,
+            } else {
+                const end = value.first32_end_ordinal;
+                value.compared(job.outcome, @intFromBool(end == 0 or job.ordinal <= end));
+            }
         }
         switch (verdict) {
             .agreement => {

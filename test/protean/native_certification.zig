@@ -362,6 +362,33 @@ test "native_certification. a probation agreement for another attempt counts as 
     try std.testing.expectEqual(@as(u64, 1), after.incomplete);
 }
 
+test "native_certification. an incomplete probation comparison stays in probation" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    const a = fixture.arena.allocator();
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    _ = try submit(&service, a, "incomplete-probation", text("incomplete-probation"));
+    const job = try onlyJob(owner);
+    try std.testing.expect(job.outcome == .publication);
+    const before = try owner.pairState(job.pair.toPair());
+    owner.probe.verdict = foreignVerdict;
+    defer owner.probe.verdict = null;
+    try std.testing.expect(try service.certify());
+    const after = try owner.pairState(job.pair.toPair());
+    try std.testing.expectEqual(before.incomplete + 1, after.incomplete);
+    try std.testing.expectEqual(before.omitted_publications + 1, after.omitted_publications);
+    try std.testing.expectEqual(
+        before.first32_publications_compared,
+        after.first32_publications_compared,
+    );
+}
+
 test "native_certification. resource exhaustion stays retryable through a refusal scope" {
     try std.testing.expect(certification.retryable(error.RegistryFull));
     try std.testing.expect(certification.retryable(error.Capacity));
