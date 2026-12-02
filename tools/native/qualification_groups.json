@@ -16,7 +16,8 @@
     ["durable owner replays", "large completed and failed", "dense short results", "completed result beyond",
       "public session", "read-only namespace", "retained captures and recovery", "native_notification.",
       "native_attempt_views.", "native_responses.", "a service refuses image", "recursive_participant.",
-      "participant.test.c"]
+      "participant.test.c", "cancel shutdown settles", "worker start rejects", "last preparation cancellation",
+      "a synchronous section read shares", "queued preparation inputs share"]
   ],
   "realization_owner": [3, 4],
   "laws": [
