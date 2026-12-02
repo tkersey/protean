@@ -87,16 +87,26 @@ struct protean_unix_prefix {
     int fd;
 };
 
+struct protean_fallback {
+    protean_fallback_sync_fn sync;
+    void *device;
+    int directory;
+    int witness;
+};
+
 struct protean_checked_file {
     sqlite3_file base;
     sqlite3_file *inner;
     int fd;
+    int sync_entry;
+    struct protean_fallback fallback;
 };
 
 static sqlite3_vfs protean_checked_vfs;
 static sqlite3_vfs *protean_unix_vfs;
 static protean_native_full_sync_fn protean_checked_full;
 static sqlite3_io_methods protean_checked_methods[4];
+static sqlite3_io_methods protean_fallback_methods[4];
 
 static int checked_close(sqlite3_file *file) {
     struct protean_checked_file *self = (struct protean_checked_file *)file;
@@ -119,6 +129,16 @@ static int checked_sync(sqlite3_file *file, int flags) {
     int rc = self->inner->pMethods->xSync(self->inner, (flags & ~0x0F) | SQLITE_SYNC_NORMAL);
     if (rc != SQLITE_OK) return rc;
     return protean_checked_full(self->fd) == 0 ? SQLITE_OK : SQLITE_IOERR_FSYNC;
+}
+static int fallback_sync(sqlite3_file *file, int flags) {
+    (void)flags;
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    if (self->sync_entry) {
+        if (fsync(self->fallback.directory) != 0) return SQLITE_IOERR_DIR_FSYNC;
+        self->sync_entry = 0;
+    }
+    int rc = self->fallback.sync(self->fd, self->fallback.witness, self->fallback.device);
+    return rc == 0 ? SQLITE_OK : SQLITE_IOERR_FSYNC;
 }
 static int checked_size(sqlite3_file *file, sqlite3_int64 *size) {
     struct protean_checked_file *self = (struct protean_checked_file *)file;
@@ -198,6 +218,16 @@ static int checked_open(sqlite3_vfs *vfs, sqlite3_filename name, sqlite3_file *f
     }
     self->fd = prefix->fd;
     self->base.pMethods = &protean_checked_methods[version];
+    if (flags & (SQLITE_OPEN_MAIN_JOURNAL | SQLITE_OPEN_WAL)) {
+        sqlite3_file *database = sqlite3_database_file_object(name);
+        int db_version = database && database->pMethods ? database->pMethods->iVersion : 0;
+        if (db_version >= 1 && db_version <= 3 &&
+            database->pMethods == &protean_fallback_methods[db_version]) {
+            self->fallback = ((struct protean_checked_file *)database)->fallback;
+            self->sync_entry = (flags & SQLITE_OPEN_CREATE) != 0;
+            self->base.pMethods = &protean_fallback_methods[version];
+        }
+    }
     return SQLITE_OK;
 }
 
@@ -254,6 +284,7 @@ int protean_checked_vfs_register(protean_native_full_sync_fn full_sync) {
     if (sqlite3_vfs_find(PROTEAN_CHECKED_VFS) != NULL) return SQLITE_OK;
     protean_unix_vfs = sqlite3_vfs_find("unix");
     if (protean_unix_vfs == NULL || protean_unix_vfs->iVersion < 2) return SQLITE_ERROR;
+
     protean_checked_full = full_sync;
     for (int version = 1; version <= 3; ++version) {
         sqlite3_io_methods *methods = &protean_checked_methods[version];
@@ -275,6 +306,8 @@ int protean_checked_vfs_register(protean_native_full_sync_fn full_sync) {
             methods->xFetch = checked_fetch;
             methods->xUnfetch = checked_unfetch;
         }
+        protean_fallback_methods[version] = *methods;
+        protean_fallback_methods[version].xSync = fallback_sync;
     }
     protean_checked_vfs = (sqlite3_vfs){
         .iVersion = 2,
@@ -288,6 +321,22 @@ int protean_checked_vfs_register(protean_native_full_sync_fn full_sync) {
         .xCurrentTimeInt64 = checked_time, .xGetLastError = checked_last_error,
     };
     return sqlite3_vfs_register(&protean_checked_vfs, 0);
+}
+
+int protean_checked_vfs_fallback(sqlite3 *db, int directory, int witness,
+                                 protean_fallback_sync_fn sync, void *device) {
+    sqlite3_file *file = NULL;
+    int rc = sqlite3_file_control(db, "main", SQLITE_FCNTL_FILE_POINTER, &file);
+    if (rc != SQLITE_OK) return rc;
+    if (!file || !file->pMethods) return SQLITE_ERROR;
+    int version = file->pMethods->iVersion;
+    if (version < 1 || version > 3 || file->pMethods != &protean_checked_methods[version])
+        return SQLITE_ERROR;
+    struct protean_checked_file *self = (struct protean_checked_file *)file;
+    self->fallback = (struct protean_fallback){ sync, device, directory, witness };
+    self->sync_entry = 0;
+    file->pMethods = &protean_fallback_methods[version];
+    return SQLITE_OK;
 }
 
 int protean_native_full_sync(int fd) {

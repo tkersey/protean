@@ -31,6 +31,9 @@ int protean_native_sync(int fd);
 typedef int (*protean_native_full_sync_fn)(int fd);
 #ifdef __APPLE__
 int protean_checked_vfs_register(protean_native_full_sync_fn full_sync);
+typedef int (*protean_fallback_sync_fn)(int fd, int witness, void *device);
+int protean_checked_vfs_fallback(sqlite3 *db, int directory, int witness,
+                                 protean_fallback_sync_fn, void *device);
 int protean_native_full_sync(int fd);
 #endif
 struct protean_replay_child { int pid; int channel; int restricted; };

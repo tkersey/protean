@@ -302,8 +302,12 @@ answer and resumes the original guest cleanup at its pending request. Repeating
 the operation ID returns its receipt. An ordinary advance preserves the refusal.
 Task status and owner-backed ping expose `degraded_durability` if a macOS
 full sync was refused at open or while syncing Protean's seal. A full-sync
-writeback error fails the operation. SQLite silently
-falls back on an individual full-sync refusal after a successful probe. Owner-backed ping also
+writeback error fails the operation. When all opening probes accept full syncs,
+a refused SQLite full sync fails the operation. When an opening probe falls back,
+SQLite uses the namespace fallback, which attempts a device flush after the
+plain sync. If both full syncs are refused, the write fails on a device that
+previously accepted a full sync and otherwise proceeds with declared degraded
+durability. Owner-backed ping also
 reports `certification`: the rewritten-execution counters as decimal strings,
 up to 64 fenced pairs with their mismatch witness, and up to 64 suspect
 subjects with the pair, unchecked revision range and witness that an operator

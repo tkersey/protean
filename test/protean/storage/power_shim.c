@@ -23,6 +23,7 @@ static const char *const names[] = {
 };
 static int trace_fd = -1;
 static int fail_file = -1, failed = 0, armed = 0, refuse = 0;
+static int order_target = -1, wrote_seal, wrote_ready, degraded_probe, removed_marker;
 static char root[PATH_MAX], parent[PATH_MAX];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -30,6 +31,10 @@ __attribute__((constructor)) static void start(void) {
     const char *trace = getenv("PROTEAN_POWER_TRACE"), *path = getenv("PROTEAN_POWER_PATH");
     if (!trace || !path) return;
     const char *phase = getenv("PROTEAN_CRASH_PHASE");
+    const char *ordering = getenv("PROTEAN_POWER_ORDERING");
+    if (ordering && !strcmp(ordering, "entry")) order_target = 1;
+    if (ordering && !strcmp(ordering, "ready")) order_target = 2;
+    if (ordering && !strcmp(ordering, "wal")) order_target = 7;
     if (phase && !strcmp(phase, "storage-warm-seal")) fail_file = 8;
     if (phase && !strcmp(phase, "storage-warm-ready")) fail_file = 2;
     if (phase && !strcmp(phase, "storage-warm-identity")) fail_file = 4;
@@ -98,6 +103,8 @@ static ssize_t trace_pwrite(int fd, const void *bytes, size_t size, off_t offset
     if (n > 0) {
         int file = index_fd(fd);
         event('w', file, offset, bytes, (size_t)n);
+        if (file == 8 && n == 112 && !memcmp(bytes, "AGNHD002", 8)) wrote_seal = 1;
+        if (file == 2 && n == 8 && !memcmp(bytes, "AGNREADY", 8)) wrote_ready = 1;
         if (fail_file == 2 && file == 2 && n == 8 && !memcmp(bytes, "AGNREADY", 8))
             armed = 1;
         if (file == fail_file && (file == 4 || file == 5)) armed = 1;
@@ -171,6 +178,15 @@ INTERPOSE(trace_sync, fsync);
 __attribute__((used)) int protean_trace_full(int fd) {
     int file = index_fd(fd);
     event('f', file, 0, NULL, 0);
+    int probe = order_target == 7 && !degraded_probe && file == 2 && !wrote_ready;
+    int ordered = order_target == file && ((file == 1 && wrote_seal && !wrote_ready) ||
+                  (file == 2 && wrote_ready && !removed_marker) || (file == 7 && removed_marker));
+    if (probe || ordered) {
+        if (probe) degraded_probe = 1;
+        event('R', file, 0, NULL, 0);
+        errno = ENOTSUP;
+        return -1;
+    }
     if (fail_sync(file)) {
         if (refuse) {
             failed = 1;
@@ -229,6 +245,7 @@ INTERPOSE(trace_unlink, unlink);
 static int trace_unlinkat(int dir, const char *name, int flags) {
     int file = index_at(dir, name);
     int rc = unlinkat(dir, name, flags);
+    if (!rc && file == 3) removed_marker = 1;
     if (!rc) event('u', file, 0, NULL, 0);
     return rc;
 }

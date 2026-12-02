@@ -48,7 +48,7 @@ class Volume:
         self.dirty = {}
 
     def apply(self, op, file, offset, data):
-        if op in "sf":
+        if op in "sfR":
             return
         if op == "e":
             self.dirty.pop(("inode", self.names[file]), None)
@@ -180,8 +180,10 @@ def sealed(data):
     return None
 
 
-def invoke(probe, path, phase, shim=None, trace=None):
+def invoke(probe, path, phase, shim=None, trace=None, ordering=None):
     env = dict(os.environ, PROTEAN_CRASH_PATH=str(path), PROTEAN_CRASH_MODE="crash", PROTEAN_CRASH_PHASE=phase)
+    if ordering:
+        env["PROTEAN_POWER_ORDERING"] = ordering
     if shim:
         env.update(DYLD_INSERT_LIBRARIES=str(shim), PROTEAN_POWER_TRACE=str(trace), PROTEAN_POWER_PATH=str(path))
     return subprocess.run([probe], env=env, capture_output=True, timeout=20, check=True).stdout
@@ -403,6 +405,52 @@ def warm_reopen(probe, shim, directory, target):
     return dict(generation=head["generation"], replayed=reply["replayed"], cold_receipt=True)
 
 
+def stable_head(image, directory):
+    with tempfile.TemporaryDirectory(dir=directory) as snapshot:
+        path = Path(snapshot)
+        materialize(image, path)
+        with closing(sqlite3.connect(path / NAMES[FILE])) as db:
+            return db.execute("SELECT generation,parent,head FROM meta").fetchone()
+
+
+def refused_ordering(probe, shim, directory, target):
+    path = directory / ("order-" + target)
+    trace = directory / ("order-trace-" + target)
+    phase = "storage-effect" if target == "wal" else "storage-open"
+    invoke(probe, path, phase, shim, trace, ordering=target)
+    events = list(records(trace))
+    check_trace(events, {}, path)
+    wanted = {"entry": 1, "ready": 2, "wal": WAL}[target]
+    volume = Volume({})
+    refused = cached = drained = witnessed = False
+    for op, file, offset, data in events:
+        if op == "R" and file == wanted:
+            refused, cached, drained = True, False, False
+        if op == "S" and file == wanted and refused:
+            cached = True
+        if op == "F" and cached:
+            drained = True
+        dependent = ((target == "entry" and op == "w" and file == 2 and data == b"AGNREADY") or
+                     (target == "ready" and op == "u" and file == 3) or
+                     (target == "wal" and op == "w" and file == SEAL and data[:8] == b"AGNHD002"))
+        if dependent and refused:
+            stable = volume.image(lambda *_: 0)
+            if not drained:
+                raise ValueError(f"{target} dependent write preceded a stable predecessor")
+            if target == "entry" and sealed(stable.get(SEAL, b"")) != stable_head(stable, directory):
+                raise ValueError("ready write preceded a durable seal")
+            if target == "ready" and stable.get(2) != b"AGNREADY":
+                raise ValueError("creation unlink preceded a durable ready marker")
+            if target == "wal" and sealed(data) != stable_head(stable, directory):
+                raise ValueError("seal write preceded its durable database head")
+            witnessed, refused = True, False
+        if op != "o":
+            volume.apply(op, file, offset, data)
+    if not witnessed:
+        raise ValueError(f"missing {target} refusal and dependent write")
+    return witnessed
+
+
 def refused_full_sync(probe, shim, directory):
     path = directory / "refused"
     trace = directory / "refused-trace"
@@ -411,7 +459,10 @@ def refused_full_sync(probe, shim, directory):
     check_trace(events, {}, path)
     if not any(op == "f" and file == WAL for op, file, _, _ in events):
         raise ValueError("no refused WAL full sync observed")
-    return replay(events, path, probe, shim, directory)
+    result = replay(events, path, probe, shim, directory)
+    result["ordered_refusals"] = {kind: refused_ordering(probe, shim, directory, kind)
+                                  for kind in ("entry", "ready", "wal")}
+    return result
 
 
 def run_workload(args, directory, name):

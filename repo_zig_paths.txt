@@ -30,6 +30,7 @@ runtime/native/crypto.zig
 runtime/native/demo.zig
 runtime/native/discovery.zig
 runtime/native/driver.zig
+runtime/native/durability.zig
 runtime/native/dynamic_values.zig
 runtime/native/entry.zig
 runtime/native/executor.zig

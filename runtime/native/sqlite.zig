@@ -1,6 +1,7 @@
 //! Private storage primitive for the standalone task owner. SQL is authored
 //! here/in the store, never accepted from client or model data.
 const std = @import("std");
+const durability = @import("durability.zig");
 const c = @import("native_c");
 var in_use: std.atomic.Value(bool) = .init(false);
 pub const Error = error{
@@ -37,6 +38,7 @@ const Storage = struct {
     released: bool = false,
     statements: std.StringHashMapUnmanaged(?*c.sqlite3_stmt) = .empty,
     leases: usize = 0,
+    device: durability.Device = .{},
 
     fn clearStatements(self: *Storage) void {
         var values = self.statements.valueIterator();
@@ -65,9 +67,18 @@ pub const Database = opaque {
         ) else 0), null);
     }
 
-    pub fn openChecked(a: std.mem.Allocator, path: []const u8) Error!*Database {
+    pub const Fallback = struct { directory: c_int, witness: c_int };
+    pub fn openChecked(
+        a: std.mem.Allocator,
+        path: []const u8,
+        fallback: ?Fallback,
+        witnessed_device: durability.Device,
+    ) Error!*Database {
         if (@import("builtin").os.tag != .macos) return open(a, path, false);
-        return openFlags(a, path, c.SQLITE_OPEN_READWRITE, c.PROTEAN_CHECKED_VFS);
+        return openFlags(a, path, c.SQLITE_OPEN_READWRITE, .{
+            .fallback = fallback,
+            .device = witnessed_device,
+        });
     }
 
     pub const testing = if (@import("builtin").is_test) struct {
@@ -80,6 +91,19 @@ pub const Database = opaque {
             return -1;
         }
         return c.protean_native_full_sync(fd);
+    }
+
+    const Checked = struct { fallback: ?Fallback, device: durability.Device };
+
+    pub fn device(self: *Database) *durability.Device {
+        return &self.owner().device;
+    }
+
+    fn degradedSync(fd: c_int, witness: c_int, context: ?*anyopaque) callconv(.c) c_int {
+        var degraded = true;
+        const ordered: *durability.Device = @ptrCast(@alignCast(context.?));
+        ordered.stabilize(fd, witness, &degraded, .sqlite) catch return -1;
+        return 0;
     }
 
     pub fn openCheckpointed(a: std.mem.Allocator, path: []const u8) Error!*Database {
@@ -143,7 +167,7 @@ pub const Database = opaque {
         a: std.mem.Allocator,
         path: []const u8,
         mode: c_int,
-        vfs: ?[*:0]const u8,
+        checked: ?Checked,
     ) Error!*Database {
         if (std.mem.indexOfScalar(u8, path, 0) != null) return error.StorageUnavailable;
         if (in_use.cmpxchgStrong(
@@ -158,8 +182,9 @@ pub const Database = opaque {
         errdefer _ = c.sqlite3_shutdown();
         try result(c.sqlite3_initialize());
         if (c.sqlite3_libversion_number() != 3053004) return error.StorageUnavailable;
-        if (@import("builtin").os.tag == .macos) if (vfs != null)
+        if (@import("builtin").os.tag == .macos and checked != null)
             try result(c.protean_checked_vfs_register(fullSync));
+        const vfs: ?[*:0]const u8 = if (checked != null) c.PROTEAN_CHECKED_VFS else null;
         const name = try a.dupeSentinel(u8, path, 0);
         defer a.free(name);
         var db: ?*c.sqlite3 = null;
@@ -170,11 +195,21 @@ pub const Database = opaque {
         };
         try result(opened);
         const ptr = db orelse return error.StorageUnavailable;
+        storage.* = .{ .allocator = a, .handle = ptr };
+        if (@import("builtin").os.tag == .macos) if (checked) |selection| {
+            storage.device = selection.device;
+            if (selection.fallback) |bound| try result(c.protean_checked_vfs_fallback(
+                ptr,
+                bound.directory,
+                bound.witness,
+                degradedSync,
+                &storage.device,
+            ));
+        };
         _ = c.sqlite3_extended_result_codes(ptr, 1);
         // Namespace authority excludes attaching other databases. Size and
         // allocation failures otherwise come from the actual SQLite/OS limits.
         _ = c.sqlite3_limit(ptr, c.SQLITE_LIMIT_ATTACHED, 0);
-        storage.* = .{ .allocator = a, .handle = ptr };
         return @ptrCast(storage);
     }
 

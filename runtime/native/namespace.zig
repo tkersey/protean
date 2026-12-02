@@ -2,6 +2,7 @@
 //! custody: an archive import needs new admission; copying this directory is
 //! rejected by its bound directory device/inode and OS principal.
 const std = @import("std");
+const durability = @import("durability.zig");
 const sqlite = @import("sqlite.zig");
 const journal = @import("store.zig");
 const c = @import("native_c");
@@ -38,7 +39,7 @@ fn openFile(dir: c_int, name: [:0]const u8, flags: c_int) !c_int {
     _ = try regular(fd);
     return fd;
 }
-fn trustedParent(fd: c_int) !void {
+fn trustedParent(fd: c_int) !c.struct_protean_native_stat {
     var stat: c.struct_protean_native_stat = undefined;
     if (c.protean_native_fstat(fd, &stat) != 0) return error.StorageUnavailable;
     // SQLite opens a pathname after descriptor-based namespace admission.
@@ -47,6 +48,7 @@ fn trustedParent(fd: c_int) !void {
     // sticky /tmp is allowed, ordinary shared writable parents are not.
     if (stat.st_uid != 0 and stat.st_uid != c.geteuid()) return error.UnsafeStatePath;
     if (stat.st_mode & 0o022 != 0 and stat.st_mode & c.S_ISVTX == 0) return error.UnsafeStatePath;
+    return stat;
 }
 const entries = [_][:0]const u8{
     "state.sqlite",
@@ -101,12 +103,6 @@ fn refusePreviousSeal(dir: c_int) !void {
     if (std.mem.eql(u8, &magic, "AGNHD001")) return error.UnsupportedStateFormat;
 }
 
-fn sync(fd: c_int, degraded: *bool) !void {
-    const result = c.protean_native_sync(fd);
-    degraded.* = degraded.* or result == 1 or result == -2;
-    if (result < 0) return error.StorageUnavailable;
-}
-
 fn readExact(fd: c_int, out: []u8) !void {
     const stat = try regular(fd);
     if (stat.st_size != out.len) return error.CorruptState;
@@ -139,9 +135,7 @@ fn trustedAncestry(start: c_int) !void {
     if (current < 0) return error.StorageUnavailable;
     defer _ = c.close(current);
     for (0..4096) |_| {
-        try trustedParent(current);
-        var stat: c.struct_protean_native_stat = undefined;
-        if (c.protean_native_fstat(current, &stat) != 0) return error.StorageUnavailable;
+        const stat = try trustedParent(current);
         const parent = c.openat(current, "..", c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC);
         if (parent < 0) return error.StorageUnavailable;
         var parent_stat: c.struct_protean_native_stat = undefined;
@@ -159,6 +153,15 @@ fn trustedAncestry(start: c_int) !void {
     return error.UnsafeStatePath;
 }
 
+const Opening = struct {
+    device: durability.Device = .{},
+    degraded: bool = false,
+
+    fn stabilize(self: *Opening, fd: c_int, witness: c_int, point: durability.Point) !void {
+        try self.device.stabilize(fd, witness, &self.degraded, point);
+    }
+};
+
 /// Descriptor-based path admission shared by state namespaces and archives.
 /// The caller owns the returned descriptor. Only namespaces create a final dir.
 pub fn openDirectory(
@@ -167,8 +170,8 @@ pub fn openDirectory(
     create_final: bool,
     private_final: bool,
 ) !c_int {
-    var degraded = false;
-    return walkDirectory(a, path, create_final, private_final, &degraded);
+    var opening: Opening = .{};
+    return walkDirectory(a, path, create_final, private_final, &opening);
 }
 
 fn walkDirectory(
@@ -176,7 +179,7 @@ fn walkDirectory(
     path: []const u8,
     create_final: bool,
     private_final: bool,
-    degraded: *bool,
+    opening: *Opening,
 ) !c_int {
     if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return error.UnsafeStatePath;
     // Walk every component without following symlinks. Only the selected
@@ -186,9 +189,10 @@ fn walkDirectory(
     if (dir < 0) return error.StorageUnavailable;
     errdefer _ = c.close(dir);
     try trustedAncestry(dir);
+    var flushed_device: ?u64 = null;
     var component = components.next();
     while (component) |part| {
-        try trustedParent(dir);
+        const parent = try trustedParent(dir);
         if (std.mem.eql(u8, part, "..")) return error.UnsafeStatePath;
         const next = components.next();
         if (!std.mem.eql(u8, part, ".")) {
@@ -209,7 +213,10 @@ fn walkDirectory(
             }
             if (child < 0) return error.UnsafeStatePath;
             errdefer _ = c.close(child);
-            if (create_final and next == null) try sync(dir, degraded);
+            if (create_final and next == null) {
+                try opening.stabilize(dir, dir, .opening);
+                flushed_device = parent.st_dev;
+            }
             _ = c.close(dir);
             dir = child;
         }
@@ -217,9 +224,10 @@ fn walkDirectory(
     }
     var stat: c.struct_protean_native_stat = undefined;
     if (c.protean_native_fstat(dir, &stat) != 0) return error.StorageUnavailable;
+    if (flushed_device != stat.st_dev) opening.device = .{};
     if (private_final) {
         if (stat.st_mode & 0o077 != 0 or stat.st_uid != c.geteuid()) return error.UnsafeStatePath;
-    } else try trustedParent(dir);
+    } else _ = try trustedParent(dir);
     return dir;
 }
 
@@ -310,8 +318,8 @@ pub const Namespace = struct {
     }
 
     pub fn open(a: std.mem.Allocator, io: std.Io, path: []const u8) !Namespace {
-        var degraded = false;
-        const dir = try walkDirectory(a, path, true, true, &degraded);
+        var opening: Opening = .{};
+        const dir = try walkDirectory(a, path, true, true, &opening);
         errdefer _ = c.close(dir);
         var stat: c.struct_protean_native_stat = undefined;
         if (c.protean_native_fstat(dir, &stat) != 0) return error.StorageUnavailable;
@@ -321,16 +329,18 @@ pub const Namespace = struct {
         if (c.flock(lock, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
         _ = try inspectDirectory(a, io, dir, true);
         try refusePreviousSeal(dir);
-        const fresh = try prepareCreation(dir, lock, &degraded);
-        const identity = try acquireIdentity(io, dir, stat, fresh, &degraded);
-        if (@import("builtin").os.tag == .macos) try sync(lock, &degraded);
+        const fresh = try prepareCreation(dir, lock, &opening);
+        const identity = try acquireIdentity(io, dir, stat, fresh, &opening);
+        if (@import("builtin").os.tag == .macos)
+            try opening.stabilize(lock, dir, .probe);
         _ = try admitDatabase(dir, fresh);
         const name = try std.fmt.allocPrint(a, "{s}/state.sqlite", .{path});
         defer a.free(name);
-        const database = if (degraded)
-            try sqlite.Database.open(a, name, false)
+        const fallback: ?sqlite.Database.Fallback = if (opening.degraded)
+            .{ .directory = dir, .witness = lock }
         else
-            try sqlite.Database.openChecked(a, name);
+            null;
+        const database = try sqlite.Database.openChecked(a, name, fallback, opening.device);
         errdefer {
             database.close() catch |err| {
                 std.log.err("namespace database cleanup failed: {s}", .{@errorName(err)});
@@ -345,7 +355,7 @@ pub const Namespace = struct {
             .directory = dir,
             .lock = lock,
             .database = database,
-            .degraded_durability = degraded,
+            .degraded_durability = opening.degraded,
             .store = try openStore(a, database, dir, fresh, identity),
             .identity = identity,
         };
@@ -387,7 +397,7 @@ pub const Namespace = struct {
         return std.mem.eql(u8, &versions, &.{ 2, 2 });
     }
 
-    fn prepareCreation(dir: c_int, lock: c_int, degraded: *bool) !bool {
+    fn prepareCreation(dir: c_int, lock: c_int, opening: *Opening) !bool {
         const lock_size = (try regular(lock)).st_size;
         if (lock_size == 8) {
             var marker: [8]u8 = undefined;
@@ -412,7 +422,7 @@ pub const Namespace = struct {
             const marker = try openFile(dir, "creating", c.O_WRONLY | c.O_CREAT | c.O_EXCL);
             _ = c.close(marker);
         }
-        try sync(dir, degraded);
+        try opening.stabilize(dir, lock, .opening);
         return true;
     }
 
@@ -421,7 +431,7 @@ pub const Namespace = struct {
         dir: c_int,
         stat: c.struct_protean_native_stat,
         fresh: bool,
-        degraded: *bool,
+        opening: *Opening,
     ) ![32]u8 {
         const identity_file = try openFile(dir, "identity", if (fresh)
             @as(c_int, c.O_RDWR | c.O_CREAT | c.O_EXCL)
@@ -436,7 +446,7 @@ pub const Namespace = struct {
             std.mem.writeInt(u64, identity_bytes[48..56], @intCast(stat.st_ino), .little);
             std.mem.writeInt(u64, identity_bytes[56..64], @intCast(stat.st_uid), .little);
             try writeAt(identity_file, &identity_bytes, 0);
-            try sync(identity_file, degraded);
+            try opening.stabilize(identity_file, dir, .opening);
         } else {
             try readExact(identity_file, &identity_bytes);
             _ = try validateIdentity(identity_bytes, stat);
@@ -459,26 +469,32 @@ pub const Namespace = struct {
     const seal_size = 2 * slot_stride;
     const Slot = [112]u8;
 
+    fn stabilize(self: *Namespace, fd: c_int, witness: c_int, point: durability.Point) !void {
+        try self.database.device().stabilize(fd, witness, &self.degraded_durability, point);
+    }
+
     fn recover(self: *Namespace, fresh: bool) !void {
         const dir = self.directory;
         try self.database.checkpoint();
         const wal = try openFile(dir, "state.sqlite-wal", c.O_RDWR);
         defer _ = c.close(wal);
-        try sync(wal, &self.degraded_durability);
-        try sync(dir, &self.degraded_durability);
+        try self.stabilize(wal, self.lock, .head);
+        try self.stabilize(dir, self.lock, .head);
         if (fresh) {
             const fd = try openFile(self.directory, "seal", c.O_WRONLY | c.O_CREAT | c.O_EXCL);
             defer _ = c.close(fd);
             const page: [4096]u8 = @splat(0);
             for (0..seal_size / page.len) |index| try writeAt(fd, &page, index * page.len);
             try self.writeSlot(fd);
-            try sync(dir, &self.degraded_durability);
+            try self.stabilize(dir, fd, .seal_entry);
         } else try self.seal();
+        durability.observe(.ready, .write);
         try writeAt(self.lock, "AGNREADY", 0);
-        try sync(self.lock, &self.degraded_durability);
+        try self.stabilize(self.lock, wal, .ready);
+        durability.observe(.removal, .write);
         if (c.unlinkat(dir, "creating", 0) != 0 and std.c.errno(-1) != .NOENT)
             return error.StorageUnavailable;
-        try sync(dir, &self.degraded_durability);
+        try self.stabilize(dir, self.lock, .removal);
         try self.store.confirmSealed(self.store.head);
     }
 
@@ -526,8 +542,9 @@ pub const Namespace = struct {
         @memcpy(bytes[16..48], &head.parent);
         @memcpy(bytes[48..80], &head.digest);
         Sha256.hash(bytes[0..80], bytes[80..112], .{});
+        durability.observe(.seal, .write);
         try writeAt(fd, &bytes, @as(usize, @intCast(head.generation % 2)) * slot_stride);
-        try sync(fd, &self.degraded_durability);
+        try self.stabilize(fd, self.lock, .seal);
     }
 
     fn seal(self: *Namespace) !void {
@@ -1025,6 +1042,108 @@ test "seal failure invalidates custody after SQL commit and recovery publishes t
     const bytes = try recovered.store.object(a, object, null);
     defer a.free(bytes);
     try std.testing.expectEqualStrings("durable but not yet sealed", bytes);
+}
+
+fn requireOrdering(
+    trace: *const durability.Testing,
+    cached: durability.Point,
+    next: durability.Point,
+) !void {
+    const events = trace.events[0..trace.count];
+    for (events, 0..) |event, index| {
+        if (event.point != cached or event.action != .declared) continue;
+        const sequence = events[index..];
+        try std.testing.expect(sequence.len >= 4);
+        const fallback: durability.Event = .{ .point = cached, .action = .cached };
+        try std.testing.expectEqualDeep(fallback, sequence[1]);
+        const witness: durability.Event = .{
+            .point = .witness,
+            .action = if (trace.always) .cached else .stable,
+        };
+        try std.testing.expectEqualDeep(witness, sequence[2]);
+        for (sequence[3..]) |later| {
+            if (later.action == .write) return std.testing.expectEqual(next, later.point);
+        }
+    }
+    return error.MissingOrderingPoint;
+}
+
+fn checkCreationOrder(path: []const u8, everywhere: bool) !void {
+    var trace: durability.Testing = .{
+        .refuse = .initMany(&.{ .seal_entry, .ready }),
+        .always = everywhere,
+    };
+    durability.Testing.active = &trace;
+    defer durability.Testing.active = null;
+    var owner = try Namespace.open(std.testing.allocator, std.testing.io, path);
+    defer owner.close() catch |err| std.debug.panic("close: {s}", .{@errorName(err)});
+    try std.testing.expect(owner.degraded_durability);
+    if (everywhere) try requireOrdering(&trace, .sqlite, .seal);
+    try requireOrdering(&trace, .seal_entry, .ready);
+    try requireOrdering(&trace, .ready, .removal);
+}
+
+test "the ready write and creation unlink follow the seal entry and ready syncs" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var buffer: [4096]u8 = undefined;
+    const length = try temporary.dir.realPath(std.testing.io, &buffer);
+    for ([_]bool{ false, true }) |everywhere| {
+        const a = std.testing.allocator;
+        const path = try std.fmt.allocPrint(a, "{s}/refusal-{}", .{
+            buffer[0..length],
+            everywhere,
+        });
+        defer a.free(path);
+        try checkCreationOrder(path, everywhere);
+    }
+}
+
+test "a known full-sync device with two refusals stops before the ready write" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var buffer: [4096]u8 = undefined;
+    const length = try temporary.dir.realPath(std.testing.io, &buffer);
+    const path = try std.fmt.allocPrint(a, "{s}/double-refusal", .{buffer[0..length]});
+    defer a.free(path);
+    var trace: durability.Testing = .{ .refuse = .initMany(&.{ .seal_entry, .witness }) };
+    durability.Testing.active = &trace;
+    defer durability.Testing.active = null;
+    if (Namespace.open(a, std.testing.io, path)) |opened| {
+        var owner = opened;
+        try owner.close();
+        return error.TestExpectedError;
+    } else |err| try std.testing.expectEqual(error.StorageUnavailable, err);
+    try std.testing.expectEqual(@as(usize, 0), trace.refuse.count());
+    for (trace.events[0..trace.count]) |event| {
+        try std.testing.expect(event.point != .ready or event.action != .write);
+    }
+}
+
+test "a degraded namespace drains a refused SQLite sync before writing the seal" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var buffer: [4096]u8 = undefined;
+    const length = try temporary.dir.realPath(std.testing.io, &buffer);
+    const path = try std.fmt.allocPrint(a, "{s}/degraded-wal", .{buffer[0..length]});
+    defer a.free(path);
+    var trace: durability.Testing = .{ .refuse = .initMany(&.{.probe}) };
+    durability.Testing.active = &trace;
+    defer durability.Testing.active = null;
+    var owner = try Namespace.open(a, std.testing.io, path);
+    defer owner.close() catch |err| std.debug.panic("close: {s}", .{@errorName(err)});
+    try std.testing.expect(owner.degraded_durability);
+    try owner.store.begin();
+    _ = try owner.store.putObject("degraded WAL");
+    trace.count = 0;
+    trace.refuse.insert(.sqlite);
+    try owner.commit("refused");
+    try requireOrdering(&trace, .sqlite, .seal);
 }
 
 test "a refused full sync fails the WAL commit before its seal can lead its head" {
