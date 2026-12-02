@@ -9053,19 +9053,7 @@ fn delegatedAnswerSettlement(
         defer awakened.deinit();
         try std.testing.expect(awakened.value.execution_revision > waiting_revision.*);
     } else if (snapshot_mode) {
-        const worker = try native.testing.Worker.init(fixture.a, fixture.io);
-        defer support.expectCleanup(worker.deinit(fixture.a));
-        try worker.start(
-            step.work,
-            fixture.profile.*.authority,
-            null,
-            try fixture.service.*.namespace.sealedHead(),
-            null,
-        );
-        while (!worker.finished()) try fixture.io.sleep(.fromMilliseconds(1), .awake);
-        try worker.join();
-        try fixture.service.*.completeWork(fixture.scratch, step.work, worker.result.?);
-        try worker.release();
+        try delegatedAnswerWorker(fixture, step);
         if (scenario == .snapshot_empty) {
             var parked = try fixture.service.*.workspaceWork(
                 fixture.scratch,
@@ -9089,6 +9077,21 @@ fn delegatedAnswerSettlement(
         try delegatedAnswerModelCapture(fixture, scenario, step);
         if (cancelsInvalidCapture(scenario)) try delegatedAnswerDisposed(fixture, parent, step);
     }
+}
+fn delegatedAnswerWorker(fixture: anytype, step: anytype) !void {
+    const worker = try native.testing.Worker.init(fixture.a, fixture.io);
+    defer support.expectCleanup(worker.deinit(fixture.a));
+    try worker.start(
+        step.work,
+        fixture.profile.*.authority,
+        null,
+        try fixture.service.*.namespace.sealedHead(),
+        null,
+    );
+    while (!worker.finished()) try fixture.io.sleep(.fromMilliseconds(1), .awake);
+    try worker.join();
+    try fixture.service.*.completeWork(fixture.scratch, step.work, worker.result.?);
+    try worker.release();
 }
 fn cancelsInvalidCapture(scenario: DelegatedAnswerScenario) bool {
     return scenario == .cancel_invalid_capture or scenario == .cancel_malformed_json;

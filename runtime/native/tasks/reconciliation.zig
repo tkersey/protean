@@ -503,8 +503,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const subject: workspace.Subject =
                 .{ .task = value.id, .work = pending.work, .residual = pending.residual };
             if (!self.attempts.admits(subject)) return .idle;
-            var saved =
-                try record(self, state.Reconciliation, a, "reconciliation", id, value.id);
+            var saved = try record(self, state.Reconciliation, a, "reconciliation", id, value.id);
             defer saved.deinit();
             const item = saved.value;
             if (item.outcome != .pending or item.owner_epoch == null or
@@ -537,11 +536,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return .idle;
             }
             try self.namespace.barrier();
-            const prepared = if (item.prepared) |ref| try store(self).object(
-                self.allocator,
-                ref,
-                null,
-            ) else null;
+            const prepared = if (item.prepared) |ref|
+                try store(self).object(self.allocator, ref, null)
+            else
+                null;
             errdefer if (prepared) |bytes| self.allocator.free(bytes);
             const profile = try store(self).object(self.allocator, value.profile, null);
             errdefer self.allocator.free(profile);

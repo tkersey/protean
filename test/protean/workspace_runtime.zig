@@ -2721,11 +2721,8 @@ fn runtimeSelectionSpecializeProgram(capture: anytype) !void {
     );
     defer specialized_observation.deinit();
     try std.testing.expect(specialized_observation.value.validation == null);
-    const validation_bytes = try contracts.encodeOwned(
-        ?native.workspace.ValidationFact,
-        scratch,
-        null,
-    );
+    const validation_bytes =
+        try contracts.encodeOwned(?native.workspace.ValidationFact, scratch, null);
     var validation_context: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(validation_bytes, &validation_context, .{});
     const RuntimeFact = @FieldType(@TypeOf(service.checked_workspace_runtimes).KV, "key");
