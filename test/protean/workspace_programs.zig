@@ -8123,6 +8123,10 @@ fn expectDelegationMoveAvailable(
     try std.testing.expectEqualDeep(cut, try service.placementCut(a, subject));
 }
 test "OWN-02 OWN-05 OWN-10 typed answers preserve occurrence and root message independence" {
+    return delegatedAnswerFixture(struct {});
+}
+
+pub fn delegatedAnswerFixture(comptime Harness: type) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var compiled = try @import("protean").compile(
@@ -8172,11 +8176,15 @@ test "OWN-02 OWN-05 OWN-10 typed answers preserve occurrence and root message in
             .resume_schema = WaitApplication.result,
         },
         native.workspace_instrument.declaration(.model),
-        native.workspace_instrument.declaration(.snapshot),
+        if (@hasDecl(Harness, "snapshotDeclaration"))
+            Harness.snapshotDeclaration()
+        else
+            native.workspace_instrument.declaration(.snapshot),
     };
     var handlers = try native.Registry.init(a, &declarations);
     defer handlers.deinit();
     try delegatedAnswerResources(.{
+        .Harness = Harness,
         .a = a,
         .io = io,
         .application = &application,
@@ -8217,6 +8225,7 @@ fn delegatedAnswerResources(fixture: anytype) !void {
         ),
     };
     try delegatedAnswerOwner(.{
+        .Harness = fixture.Harness,
         .a = fixture.a,
         .io = fixture.io,
         .application = fixture.application,
@@ -8234,8 +8243,9 @@ fn delegatedAnswerOwner(fixture: anytype) !void {
     defer temp.cleanup();
     var path_buffer: [4096]u8 = undefined;
     const length = try temp.dir.realPath(fixture.io, &path_buffer);
-    const path = try std.fmt.allocPrint(fixture.a, "{s}/state", .{path_buffer[0..length]});
-    defer fixture.a.free(path);
+    const default_path = try std.fmt.allocPrint(fixture.a, "{s}/state", .{path_buffer[0..length]});
+    defer fixture.a.free(default_path);
+    const path = if (@hasDecl(fixture.Harness, "path")) fixture.Harness.path() else default_path;
     var namespace = try native.Namespace.open(fixture.a, fixture.io, path);
     var namespace_open = true;
     defer if (namespace_open) support.expectCleanup(namespace.close());
@@ -8254,6 +8264,7 @@ fn delegatedAnswerOwner(fixture: anytype) !void {
     defer arena.deinit();
     const scratch = arena.allocator();
     try delegatedAnswerPlacement(.{
+        .Harness = fixture.Harness,
         .a = fixture.a,
         .io = fixture.io,
         .application = fixture.application,
@@ -8332,6 +8343,7 @@ fn delegatedAnswerPlacement(fixture: anytype) !void {
     fixture.profile.*.placement = &placement;
     fixture.service.*.profile.placement = &placement;
     try delegatedAnswerCases(.{
+        .Harness = fixture.Harness,
         .a = fixture.a,
         .io = fixture.io,
         .application = fixture.application,
@@ -8354,6 +8366,7 @@ fn delegatedAnswerPlacement(fixture: anytype) !void {
 }
 
 fn delegatedAnswerCases(fixture: anytype) !void {
+    if (@hasDecl(fixture.Harness, "run")) return fixture.Harness.run(fixture);
     for (std.enums.values(fixture.Scenario)) |scenario| {
         try delegatedAnswerCase(fixture, scenario);
     }
@@ -8374,7 +8387,7 @@ fn delegatedAnswerCases(fixture: anytype) !void {
         .scratch = fixture.scratch,
     });
 }
-fn delegatedAnswerCase(fixture: anytype, scenario: anytype) !void {
+pub fn delegatedAnswerCase(fixture: anytype, scenario: anytype) !void {
     const snapshot_mode = scenario == .snapshot or scenario == .snapshot_empty;
     const successful = scenario == .model or snapshot_mode;
     const cancel_not_sent = switch (scenario) {
@@ -8423,6 +8436,8 @@ fn delegatedAnswerCase(fixture: anytype, scenario: anytype) !void {
         fixture.scratch,
         .{ .task = parent.receipt.task, .work = target_id },
     );
+    if (@hasDecl(fixture.Harness, "beforeInterpretation"))
+        try fixture.Harness.beforeInterpretation(fixture, parent, built_reply, target_id);
     try delegatedAnswerInterpretation(
         fixture,
         scenario,
@@ -8532,6 +8547,8 @@ fn delegatedAnswerDrive(
         );
         const step = try fixture.service.*.pump(fixture.scratch);
         if (step == .work) {
+            if (@hasDecl(fixture.Harness, "afterDispatch"))
+                return fixture.Harness.afterDispatch(fixture, parent, target_id, step);
             try delegatedAnswerDispatch(
                 fixture,
                 scenario,

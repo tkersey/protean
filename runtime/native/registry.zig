@@ -215,6 +215,13 @@ pub const CaptureAdapter = struct {
         []const u8,
         []const u8,
     ) anyerror!CaptureVerdict,
+
+    pub fn operation(self: CaptureAdapter) state.AttemptOperation {
+        return if (self.acquire == @import("workspace_instrument.zig").acquireFrozen)
+            .frozen_capture
+        else
+            .environment;
+    }
 };
 pub const Acquisition = union(enum) {
     captured: []const u8,

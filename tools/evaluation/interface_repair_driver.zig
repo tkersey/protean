@@ -598,7 +598,7 @@ fn capturedInitialContext(service: *Service, a: Allocator, task: [16]u8, view: [
         .settled_reply => |v| v.attempt,
         .admitted => |v| switch (v) {
             .reply => |reply| reply.attempt,
-            .cancelled, .disposed => return .failed,
+            .cancelled, .disposed, .cancelled_unknown => return .failed,
         },
         .awaiting, .refused => return .failed,
     };

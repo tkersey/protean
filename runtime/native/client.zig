@@ -812,17 +812,32 @@ pub fn Client(comptime Types: type) type {
         }
 
         fn dispatchTaskCancel(self: *Self, a: std.mem.Allocator, params: json.Value) !json.Value {
-            return self.admission(
-                a,
-                try self.service.requestCancel(
+            const operation = try operationId(params);
+            const task = try identifier(16, try field(params, "task_id"));
+            const reason = if (json.get(params, "reason")) |value|
+                try json.text(value)
+            else
+                "client requested cancellation";
+            if (json.get(params, "unknown_child")) |selected| {
+                try protocol.closed(selected, .{ .required = &.{
+                    "work_id",            "occurrence_id",    "attempt_id",
+                    "execution_revision", "control_revision",
+                } });
+                return self.admission(a, try self.service.workspaceControl(
                     a,
-                    try operationId(params),
-                    try identifier(16, try field(params, "task_id")),
-                    if (json.get(params, "reason")) |reason| try json.text(
-                        reason,
-                    ) else "client requested cancellation",
-                ),
-            );
+                    operation,
+                    task,
+                    try identifier(32, try field(selected, "work_id")),
+                    try json.decimal(u64, try field(selected, "execution_revision")),
+                    try json.decimal(u64, try field(selected, "control_revision")),
+                    .{ .cancel_unknown = .{
+                        .occurrence = try identifier(32, try field(selected, "occurrence_id")),
+                        .attempt = try identifier(32, try field(selected, "attempt_id")),
+                        .reason = .{ .bytes = reason },
+                    } },
+                ));
+            }
+            return self.admission(a, try self.service.requestCancel(a, operation, task, reason));
         }
 
         fn dispatchTaskDisposition(

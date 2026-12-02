@@ -17,7 +17,13 @@ pub const Attempt = struct { id: Digest };
 pub const Waiting = struct { attempt: Digest, question: Digest, pending_digest: Digest };
 pub const Answer = struct { question: Digest, pending_digest: Digest, digest: Digest };
 pub const Acquired = struct { attempt: Digest, reply: Digest, answer: ?Answer = null };
-pub const Admitted = union(enum) { reply: Acquired, cancelled: ?Waiting, disposed: Attempt };
+pub const UnknownCancellation = struct { id: Digest, publication: u64 };
+pub const Admitted = union(enum) {
+    reply: Acquired,
+    cancelled: ?Waiting,
+    disposed: Attempt,
+    cancelled_unknown: UnknownCancellation,
+};
 pub const State = union(enum) {
     ready,
     dispatching: Attempt,
@@ -137,6 +143,7 @@ pub fn nonTransmissionConsistent(value: State, attempt: Digest) bool {
             else
                 true,
             .disposed => |disposed| !equal(disposed.id, attempt),
+            .cancelled_unknown => |cancel| !equal(cancel.id, attempt),
         },
     };
 }
@@ -177,6 +184,17 @@ pub fn settled(value: State) ?Acquired {
     return switch (value) {
         .settled_reply => |reply| reply,
         .admitted => |admitted| if (admitted == .reply) admitted.reply else null,
+        else => null,
+    };
+}
+
+pub fn unknownAttempt(value: State) ?Digest {
+    return switch (value) {
+        .unknown => |attempt| attempt.id,
+        .admitted => |admitted| if (admitted == .cancelled_unknown)
+            admitted.cancelled_unknown.id
+        else
+            null,
         else => null,
     };
 }
@@ -287,7 +305,7 @@ pub fn answered(
     return next;
 }
 
-pub const Control = union(enum) { reply: Digest, cancel };
+pub const Control = union(enum) { reply: Digest, cancel, cancel_unknown: UnknownCancellation };
 
 /// A received client message is not a Control. Only a durably acquired bound
 /// reply or an admitted cancellation can retire an external occurrence.
@@ -306,6 +324,13 @@ pub fn consumed(
                 reply,
             )) return error.UnsettledOccurrence;
             next.state = .{ .admitted = .{ .reply = value.state.settled_reply } };
+        },
+        .cancel_unknown => |selected| {
+            if (!cancellation_pending or value.work == null) return error.InvalidControl;
+            if (value.state != .unknown) return error.UnsettledOccurrence;
+            if (selected.publication == 0 or !equal(value.state.unknown.id, selected.id))
+                return error.StaleOccurrence;
+            next.state = .{ .admitted = .{ .cancelled_unknown = selected } };
         },
         .cancel => {
             if (!cancellation_pending) return error.InvalidControl;

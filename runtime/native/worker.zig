@@ -215,6 +215,12 @@ pub const Worker = struct {
                 ),
             };
         }
+        if (self.work.operation == .frozen_capture and self.work.recovery == null) return .{
+            .acquired = try @import("workspace_instrument.zig").frozenCapture(
+                a,
+                self.work.prepared orelse return error.InvalidPreparedRequest,
+            ),
+        };
         self.invoked = true;
         if (self.work.recovery) |item|
             return self.lookupWork(ctx, request.value, payload, item.body);

@@ -141,6 +141,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             return error.InvalidArchive;
                 }
 
+                fn authorizeUnknownCancellation(
+                    ctx: *@This(),
+                    prior: workspace.WorkObservation,
+                ) !void {
+                    const command = ctx.command orelse return error.InvalidArchive;
+                    if (command != .control or command.control.command != .cancel_unknown)
+                        return error.InvalidArchive;
+                    const selected = command.control.command.cancel_unknown;
+                    const pending = prior.occurrence orelse return error.InvalidArchive;
+                    if (pending.state != .unknown or
+                        !std.meta.eql(selected.occurrence, pending.id) or
+                        !std.meta.eql(selected.attempt, pending.state.unknown.id))
+                        return error.InvalidArchive;
+                }
+
                 fn initialControl(ctx: *@This(), before: state.WorkPublication) !void {
                     ctx.initial_checkpoint = try store(ctx.self).object(
                         ctx.a,
@@ -160,9 +175,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         try workPublication(ctx.a, initial.value),
                     ))
                         return error.InvalidArchive;
+                    if (before.control.delivery == .unknown)
+                        try ctx.authorizeUnknownCancellation(initial.value);
                     const cancellation = ctx.item.control.cancellation;
                     const cancel_requested = if (ctx.command) |selected|
-                        selected == .control and selected.control.command == .cancel
+                        selected == .control and (selected.control.command == .cancel or
+                            selected.control.command == .cancel_unknown)
                     else
                         false;
                     if (before.control.delivery == .settled_reply) {

@@ -216,6 +216,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     )) return error.InvalidArchive;
                 }
                 fn leaf(validation: *@This()) !void {
+                    if (validation.attempt.operation == .frozen_capture and
+                        (validation.entry.declaration.capture == null or
+                            validation.entry.declaration.capture.?.operation() != .frozen_capture))
+                        return error.InvalidArchive;
                     if (validation.attempt.controller_read != null or
                         validation.entry.declaration.kind != .leaf or
                         !same(&validation.request.request_identity, &validation.saved.request) or
@@ -291,7 +295,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             attempt: state.Attempt,
         ) !void {
-            const required = attempt.operation == .environment and attempt.prepared != null;
+            const required = attempt.operation != .workspace_build and attempt.prepared != null;
             if (required != (attempt.preparation_cut != null)) return error.InvalidArchive;
             const cut = attempt.preparation_cut orelse return;
             const sequence = std.math.add(u64, cut, 1) catch return error.InvalidArchive;
@@ -343,7 +347,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const bytes = try store(self).object(a, reference, null);
                 const attempt = try contracts.decodeOwned(state.Attempt, a, bytes);
                 if (!std.meta.eql(attempt.value.task, parent.id) or
-                    attempt.value.operation != .environment or attempt.value.prepared == null or
+                    attempt.value.operation == .workspace_build or attempt.value.prepared == null or
                     attempt.value.preparation_cut != sequence - 1 or
                     !std.meta.eql(reference, try preparationReference(a, attempt.value)))
                     return error.InvalidArchive;
@@ -474,11 +478,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         const original_attempt = if (captured) |attempt|
                             if (validation.capture.disposition ==
                                 .complete) attempt else return error.CorruptState
-                        else switch (validation.saved.state) {
-                            .unknown => |pending| if (validation.capture.disposition ==
-                                .unknown) pending.id else return error.CorruptState,
-                            else => return error.CorruptState,
-                        };
+                        else if (validation.capture.disposition == .unknown)
+                            occurrence.unknownAttempt(validation.saved.state) orelse
+                                return error.CorruptState
+                        else
+                            return error.CorruptState;
                         if (!same(&original_attempt, &validation.row.id)) return error.CorruptState;
                         if (validation.saved.state == .refused or
                             (validation.saved.state == .admitted and

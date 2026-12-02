@@ -431,7 +431,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 null
                             else
                                 return error.InvalidArchive,
-                            .disposed => return error.InvalidArchive,
+                            .disposed, .cancelled_unknown => return error.InvalidArchive,
                         },
                         else => return error.InvalidArchive,
                     };
@@ -916,7 +916,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                     pending.question
                                 else
                                     null,
-                                .disposed => null,
+                                .disposed, .cancelled_unknown => null,
                             },
                             else => null,
                         };
@@ -950,6 +950,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return;
                     }
                     try evidence.delegation();
+                    if (evidence.saved.state == .admitted and
+                        evidence.saved.state.admitted == .cancelled_unknown)
+                        try evidence.unknownCancellation(
+                            evidence.saved.state.admitted.cancelled_unknown,
+                        );
                     // Cancellation can retire READY before a handler is available.
                     // Neither that state nor READY claims any acquisition.
                     if (evidence.saved.state == .ready or
@@ -1053,6 +1058,46 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     a.free(prepared);
                     return error.InvalidArchive;
                 }
+                fn unknownCancellation(
+                    evidence: *@This(),
+                    disposition: occurrence.UnknownCancellation,
+                ) !void {
+                    const saved = evidence.saved;
+                    const work = saved.work orelse return error.InvalidArchive;
+                    const owner = store(evidence.proof.service);
+                    var query = try owner.database.prepare(
+                        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body " ++
+                            "WHERE e.task=? AND e.seq=?",
+                        &.{ .{ .blob = &saved.task }, .{
+                            .integer = std.math.cast(i64, disposition.publication) orelse
+                                return error.InvalidArchive,
+                        } },
+                    );
+                    defer query.deinit();
+                    if (try query.step() != .row) return error.InvalidArchive;
+                    const a = evidence.temporary;
+                    var event = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
+                    defer event.deinit();
+                    const value = event.value;
+                    if (value.kind != .workspace or value.workspace_publications.items.len != 1 or
+                        !std.meta.eql(value.workspace_publications.items[0].work, work))
+                        return error.InvalidArchive;
+                    const ref = value.workspace_command orelse return error.InvalidArchive;
+                    var command = try contracts.decodeOwned(
+                        workspace.PublicationCommand,
+                        a,
+                        try owner.object(a, ref, null),
+                    );
+                    defer command.deinit();
+                    if (command.value != .control or
+                        command.value.control.command != .cancel_unknown)
+                        return error.InvalidArchive;
+                    const selected = command.value.control.command.cancel_unknown;
+                    if (!std.meta.eql(selected.occurrence, saved.id) or
+                        !std.meta.eql(selected.attempt, disposition.id))
+                        return error.InvalidArchive;
+                }
+
                 fn delegation(evidence: *@This()) !void {
                     if (evidence.saved.work) |id| {
                         var work = try workspaceWork(
@@ -1210,7 +1255,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         else if (captured) |attempt|
                             attempt
                         else switch (evidence.saved.state) {
-                            .not_sent, .unknown => |attempt| attempt.id,
+                            .not_sent => |attempt| attempt.id,
+                            .unknown => |unknown| unknown.id,
+                            .admitted => |done| if (done == .cancelled_unknown)
+                                done.cancelled_unknown.id
+                            else
+                                return error.InvalidArchive,
                             else => return error.InvalidArchive,
                         };
                     if (acquired) |reply| if (reply.answer != null) return error.InvalidArchive;

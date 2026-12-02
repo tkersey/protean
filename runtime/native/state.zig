@@ -760,7 +760,7 @@ pub const CaptureDisposition = enum {
         return self == .complete or self == .operator_disposed;
     }
 };
-pub const AttemptOperation = enum { environment, workspace_build };
+pub const AttemptOperation = enum { environment, workspace_build, frozen_capture };
 pub const ControllerContext = struct {
     epoch: u64,
     event_cut: u64,

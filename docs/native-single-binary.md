@@ -289,6 +289,14 @@ label's byte length are little-endian u64s. Each length precedes its label.
 Placement reports identify the sealed generation at which work was observed.
 Task revisions and event sequences still advance with their logical transitions.
 A sealed capture is interpreted from its original bytes after restart.
+On reopen, a child dispatch recorded as a frozen capture recovers the snapshot
+answer from valid prepared bytes and records a malformed preparation as definitely
+not sent.
+For an unknown child delivery, an operator can send `task.cancel` with an
+`unknown_child` object containing `work_id`, `occurrence_id`, `attempt_id`,
+`execution_revision`, and `control_revision`.
+This cancels the child at that occurrence and retains the attempt's unknown
+delivery status.
 A capture adapter returns CaptureVerdict.accepted with its projection or
 CaptureVerdict.refused for a semantic refusal of the frozen bytes. On refusal
 the owner records the refused attempt. A pending cancellation can then dispose

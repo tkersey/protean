@@ -74,7 +74,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceWork = Programs.workspaceWork;
         const writeWorkspaceWork = publication_ops.writeWorkspaceWork;
         const equal = std.meta.eql;
-        const freezeWorkspaceWork = Access.freezeWorkspaceWork;
         pub fn pumpRoot(self: *Self, a: std.mem.Allocator, initial: state.Task) anyerror!Step {
             if (initial.cancellation == null) try Observations.requireRuntimePolicy(
                 self,
@@ -225,7 +224,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const question_id: ?state.Digest = switch (prior.state.admitted) {
                 .reply => |acquired| if (acquired.answer) |answer| answer.question else null,
                 .cancelled => |waiting| if (waiting) |question| question.question else null,
-                .disposed => null,
+                .disposed, .cancelled_unknown => null,
             };
             if (question_id) |id| {
                 var saved = try record(self, state.Question, a, "question", id, value.id);
@@ -831,8 +830,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 std.fmt.bytesToHex(id, .lower),
             });
             defer a.free(event_data);
-            const observed =
-                try freezeWorkspaceWork(self, a, parent.id, try wp.reference(a, .work, id), true);
+            var published =
+                try record(self, occurrence.Occurrence, a, "occurrence", pending.id, parent.id);
+            defer published.deinit();
+            const observed: workspace.WorkObservation = .{
+                .work = work.value,
+                .occurrence = published.value,
+            };
             const snapshot = try contracts.encodeOwned(workspace.WorkObservation, a, observed);
             defer a.free(snapshot);
             _ = try store(self).putObject(snapshot);

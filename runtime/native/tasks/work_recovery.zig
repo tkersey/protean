@@ -290,45 +290,79 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     defer pending.deinit();
                     if (pending.value.state != .dispatching) continue;
                     if (try recoverUnstarted(self, a, parent.value, pending.value)) continue;
-                    const lost = try occurrence.unknown(
-                        pending.value,
-                        .{
-                            .id = current,
-                            .task = task_id,
-                            .work = id,
-                            .request = pending.value.request,
-                        },
-                        pending.value.state.dispatching.id,
-                    );
-                    var value = parent.value;
-                    value.revision = try std.math.add(u64, value.revision, 1);
-                    try store(self).begin();
-                    defer store(self).rollback();
-                    try store(self).putRecord(
-                        occurrence.Occurrence,
-                        "occurrence",
-                        current,
-                        task_id,
-                        lost,
-                    );
-                    try effectSchedule(
-                        self,
-                        a,
-                        &value,
-                        pending.value,
-                        .parked,
-                        .unavailable_environment,
-                    );
-                    try persist(
-                        self,
-                        a,
-                        value,
-                        parent.value.revision,
-                        "work.recover-unknown",
-                        .preserve,
-                    );
+                    try recoverDispatchedChild(self, a, parent.value, child.value, pending.value);
                 }
             }
+        }
+        fn recoverDispatchedChild(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            child: workspace.Work,
+            pending: occurrence.Occurrence,
+        ) !void {
+            const binding: occurrence.Binding = .{
+                .id = child.current_occurrence.?,
+                .task = parent.id,
+                .work = child.id,
+                .request = pending.request,
+            };
+            const attempt_id = pending.state.dispatching.id;
+            var saved = try record(self, state.Attempt, a, "attempt", attempt_id, parent.id);
+            defer saved.deinit();
+            const frozen = saved.value.operation == .frozen_capture;
+            var value = parent;
+            value.revision = try std.math.add(u64, value.revision, 1);
+            try store(self).begin();
+            defer store(self).rollback();
+            const next = if (frozen)
+                try recoverFrozenCapture(self, a, pending, binding, saved.value)
+            else
+                try occurrence.unknown(pending, binding, attempt_id);
+            try store(self).putRecord(occurrence.Occurrence, "occurrence", next.id, value.id, next);
+            try effectSchedule(
+                self,
+                a,
+                &value,
+                pending,
+                if (next.state == .captured) .queued else .parked,
+                if (next.state == .captured) null else .unavailable_environment,
+            );
+            try persist(self, a, value, parent.revision, "work.recover-dispatch", .preserve);
+        }
+        fn recoverFrozenCapture(
+            self: *Self,
+            a: std.mem.Allocator,
+            pending: occurrence.Occurrence,
+            binding: occurrence.Binding,
+            attempt: state.Attempt,
+        ) !occurrence.Occurrence {
+            const id = pending.state.dispatching.id;
+            if (!std.meta.eql(attempt.id, id) or !std.meta.eql(attempt.task, pending.task) or
+                !std.meta.eql(attempt.occurrence, pending.id) or
+                !std.meta.eql(attempt.request, pending.request_object) or
+                attempt.operation != .frozen_capture) return error.CorruptState;
+            const request = attempt.prepared orelse return error.CorruptState;
+            const bytes = try store(self).object(a, request, null);
+            defer a.free(bytes);
+            const instrument = @import("../workspace_instrument.zig");
+            const raw = instrument.frozenCapture(a, bytes) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                error.InvalidPreparedRequest => {
+                    try store(self).recordNotSent(pending.task, pending.id, id, request);
+                    return occurrence.notSent(pending, binding, id);
+                },
+            };
+            defer a.free(raw);
+            try store(self).createRecord(state.Capture, "capture", id, pending.task, .{
+                .task = pending.task,
+                .occurrence = pending.id,
+                .attempt = id,
+                .request = request,
+                .response = try store(self).putObject(raw),
+                .disposition = .complete,
+            });
+            return occurrence.captured(pending, binding, id);
         }
         pub fn retainsController(
             self: *Self,

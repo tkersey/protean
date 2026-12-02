@@ -1243,7 +1243,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try wp.identity(expected.work, .residual),
                     expected.execution_revision,
                     expected.control_revision,
-                    .from(control),
+                    try workspace.ResidualCommand.from(control),
                 ),
             };
             const admitted = try self.workspaceControl(

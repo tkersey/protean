@@ -1290,7 +1290,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 control = decoded.?.value;
             } else {
                 control_bytes = try contracts.encodeOwned(data.invocation.Control, a, control);
-                _ = try workspaceConsumed(self, a, initial, control);
+                _ = try workspaceConsumed(self, a, parent, initial, control, command);
                 try driver.beginAdvance(control, guest_quantum);
             }
             return workspacePumpDriver(
@@ -1314,8 +1314,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn workspaceConsumed(
             self: *Self,
             a: std.mem.Allocator,
+            parent: state.Task,
             work: workspace.Work,
             control: data.invocation.Control,
+            command: ?workspace.PublicationCommand,
         ) !?occurrence.Occurrence {
             if (control == .cancel or control == .reply) if (work.current_occurrence) |id| {
                 var pending =
@@ -1329,7 +1331,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .work = work.id,
                         .request = pending.value.request,
                     },
-                    if (control == .cancel) .cancel else .{
+                    if (control == .cancel) blk: {
+                        const issued = command orelse break :blk .cancel;
+                        if (issued != .control or issued.control.command != .cancel_unknown)
+                            break :blk .cancel;
+                        const selected = issued.control.command.cancel_unknown;
+                        if (!std.meta.eql(id, selected.occurrence)) return error.StaleOccurrence;
+                        break :blk .{ .cancel_unknown = .{
+                            .id = selected.attempt,
+                            .publication = try std.math.add(u64, parent.event_high, 1),
+                        } };
+                    } else .{
                         .reply = storage.digest(control.reply),
                     },
                     work.cancellation != null,
@@ -1376,7 +1388,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             const driver = try workspaceResident(self, a, initial);
-            _ = try workspaceConsumed(self, a, initial, control);
+            _ = try workspaceConsumed(self, a, parent, initial, control, command);
             const native_started = std.Io.Clock.awake.now(self.io);
             const publication = try driver.drive(
                 a,
@@ -1556,7 +1568,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: state.Digest,
             command: ?workspace.PublicationCommand,
         ) !Admission {
-            const consumed = try workspaceConsumed(self, a, initial, control);
+            const consumed = try workspaceConsumed(self, a, parent, initial, control, command);
             var value = initial;
             if (value.cancellation != null) value.guard = null;
             value.native_publication_nanoseconds +|= elapsed;

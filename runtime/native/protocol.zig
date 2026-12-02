@@ -183,7 +183,7 @@ pub fn fields(method: Method) Fields {
         .@"task.cancel" => .{ .required = &.{
             "client_operation_id",
             "task_id",
-        }, .optional = &.{"reason"} },
+        }, .optional = &.{ "reason", "unknown_child" } },
         .@"task.dispose" => .{
             .required = &.{
                 "client_operation_id",

@@ -372,7 +372,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 entry,
                 request_bytes,
                 prepared,
-                .environment,
+                if (entry.declaration.capture) |adapter| adapter.operation() else .environment,
                 null,
             );
         }
@@ -579,7 +579,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Step {
             try requireCustody(self, a, initial.id, pending.work);
             if (!self.attempts.admits(occurrenceAttemptSubject(pending))) return .idle;
-            if (operation_kind == .environment and
+            if (operation_kind != .workspace_build and
                 !try acquisitionPermitted(self, a, pending, entry)) return .idle;
             const subject = try occurrenceSubject(self, a, initial, pending);
             // Consume the already-authorized transition. Preparation and
@@ -780,7 +780,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .controller_context = controller_context,
                 .controller_read = controller_read,
                 .dispatch_checkpoint = if (reads_mutable) initial.checkpoint else null,
-                .preparation_cut = if (operation_kind == .environment and prepared != null)
+                .preparation_cut = if (operation_kind != .workspace_build and prepared != null)
                     initial.event_high
                 else
                     null,

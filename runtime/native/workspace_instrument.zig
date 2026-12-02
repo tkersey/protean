@@ -97,6 +97,11 @@ pub const Prepared = struct {
     body: c.Bytes(null),
     model: ?workspace.ModelBinding = null,
     selected_view: ?state.Reference = null,
+
+    fn frozenAnswer(self: Prepared, a: std.mem.Allocator) ![]u8 {
+        if (self.model != null) return error.InvalidPreparedRequest;
+        return a.dupe(u8, self.body.bytes);
+    }
 };
 const AnswerAction = union(enum) { answer: struct { json_value: c.Utf8 } };
 const P = protean.model_invocation.Profile(AnswerAction, .{.{
@@ -134,7 +139,7 @@ pub fn declaration(comptime kind: Kind) registry.Declaration {
         }.schema,
         .capture = .{
             .prepare = if (kind == .model) prepareModel else prepareSnapshot,
-            .acquire = acquire,
+            .acquire = if (kind == .snapshot) acquireFrozen else acquire,
             .interpret = interpret,
             .dependencies = registry.opaqueProjection,
         },
@@ -376,6 +381,23 @@ fn prepareSnapshot(ctx: registry.ProjectionContext, payload: []const u8) ![]u8 {
     return error.ArtifactUnavailable;
 }
 
+pub fn acquireFrozen(ctx: registry.Context, bytes: []const u8) !registry.Acquisition {
+    ctx.checkCancellation() catch |err| return .{ .definitely_not_sent = err };
+    return .{ .captured = try frozenCapture(ctx.allocator, bytes) };
+}
+
+pub fn frozenCapture(
+    a: std.mem.Allocator,
+    bytes: []const u8,
+) error{ InvalidPreparedRequest, OutOfMemory }![]u8 {
+    var prepared = c.decodeOwned(Prepared, a, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidPreparedRequest,
+    };
+    defer prepared.deinit();
+    return prepared.value.frozenAnswer(a);
+}
+
 pub fn acquire(ctx: registry.Context, bytes: []const u8) !registry.Acquisition {
     var prepared = try c.decodeOwned(Prepared, ctx.allocator, bytes);
     defer prepared.deinit();
@@ -385,7 +407,7 @@ pub fn acquire(ctx: registry.Context, bytes: []const u8) !registry.Acquisition {
         prepared.value.body.bytes,
     );
     ctx.checkCancellation() catch |err| return .{ .definitely_not_sent = err };
-    return .{ .captured = try ctx.allocator.dupe(u8, prepared.value.body.bytes) };
+    return .{ .captured = try prepared.value.frozenAnswer(ctx.allocator) };
 }
 
 fn interpret(

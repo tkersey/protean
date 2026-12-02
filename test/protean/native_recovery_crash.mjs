@@ -11,6 +11,7 @@ import {once} from 'node:events';
 const executable = process.argv[2];
 const phases = [
   'control-submitted', 'lease-issued', 'original-unpublished',
+  'child-snapshot-dispatched', 'child-model-dispatched', 'child-malformed-dispatched',
   ...['ready', 'dispatched', 'invoked', 'acquired', 'captured', 'interpreted', 'settled', 'driven', 'completed'].map(cut => `original-${cut}`),
   ...['admitted', 'dispatched', 'invoked', 'acquired', 'captured', 'interpreted', 'settled', 'driven', 'completed'].map(cut => `lookup-${cut}`),
   ...['ready', 'commit', 'seal', 'activated'].map(cut => `controller-${cut}`),

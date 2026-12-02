@@ -1154,6 +1154,17 @@ fn parameterControl(
     // configured value. Task submission still checks exact profile membership.
     if (std.mem.eql(u8, key, "profile_id")) return text(a, 1, 128);
     if (std.mem.eql(u8, key, "client_operation_id")) return text(a, 1, 128);
+    if (std.mem.eql(u8, key, "unknown_child")) {
+        const digest = try reference(a, "digest");
+        const count = try reference(a, "counter");
+        return shape(a, &.{
+            .{ "work_id", digest },
+            .{ "occurrence_id", digest },
+            .{ "attempt_id", digest },
+            .{ "execution_revision", count },
+            .{ "control_revision", count },
+        }, &.{});
+    }
     if (std.mem.eql(u8, key, "reason")) {
         var result = try text(a, 0, 256);
         try json.put(a, &result, "default", json.string("client requested cancellation"));

@@ -57,7 +57,17 @@ pub const Operation = enum {
     observe,
     stop_observing,
 };
-pub const Command = union(enum) { advance, park, delegate: RunPolicy, cancel: state.Reason };
+pub const Command = union(enum) {
+    advance,
+    park,
+    delegate: RunPolicy,
+    cancel: state.Reason,
+    cancel_unknown: struct {
+        occurrence: state.Digest,
+        attempt: state.Digest,
+        reason: state.Reason,
+    },
+};
 
 pub const ResidualDisposition = struct {
     occurrence: state.Digest,
@@ -72,8 +82,9 @@ pub const ResidualCommand = union(enum) {
     cancel: state.Reason,
     dispose: ResidualDisposition,
 
-    pub fn from(command: Command) ResidualCommand {
+    pub fn from(command: Command) !ResidualCommand {
         return switch (command) {
+            .cancel_unknown => error.InvalidControl,
             inline else => |payload, tag| @unionInit(ResidualCommand, @tagName(tag), payload),
         };
     }

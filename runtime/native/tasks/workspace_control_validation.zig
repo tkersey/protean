@@ -591,6 +591,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             ctx.expected.delivery = delegated.delivery;
                             ctx.expected.schedule = delegated.schedule;
                         },
+                        .cancel_unknown => |selected| {
+                            if (before.control.delivery != .unknown) return error.InvalidArchive;
+                            if (ctx.expected.cancellation == null)
+                                ctx.expected.cancellation = selected.reason;
+                            if (ctx.held(before)) return;
+                            if (!advanced) return error.InvalidArchive;
+                            ctx.expected.schedule = publicationSchedule(ctx.expected);
+                        },
                         .cancel => |reason| {
                             if (ctx.expected.cancellation == null)
                                 ctx.expected.cancellation = reason;

@@ -635,7 +635,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (!std.meta.eql(owned.digest, storage.digest(bytes)) or owned.bytes != bytes.len)
                     return error.GuardControlMismatch;
             } else guard.guest_quantum = quantum;
-            _ = try workspaceConsumed(self, a, initial, control);
+            _ = try workspaceConsumed(self, a, parent, initial, control, command);
             if (guard.candidate_segment != null)
                 return workspaceGuardReference(
                     self,
