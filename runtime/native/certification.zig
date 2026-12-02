@@ -2638,6 +2638,8 @@ pub const Owner = struct {
         const instant = self.wall();
         var oldest: u64 = instant;
         for (queued) |job| {
+            if (job.obligation == .probation and job.outcome == .refusal)
+                result.probation_refusals +|= 1;
             switch (job.phase) {
                 .pending => result.pending += 1,
                 .running => result.interrupted += 1,
@@ -2670,7 +2672,7 @@ pub const Owner = struct {
         result.probation_publications +|= @min(value.publications, window);
         result.probation_publications_omitted +|= value.omitted_publications;
         result.probation_publications_compared +|= value.compared_publications;
-        result.probation_refusals +|= value.probation_refusals +| value.omitted_refusals;
+        result.probation_refusals +|= value.compared_refusals +| value.omitted_refusals;
         result.probation_refusals_omitted +|= value.omitted_refusals;
         result.probation_refusals_compared +|= value.compared_refusals;
         result.hold_wall_nanoseconds +|= value.hold_wall_nanoseconds;

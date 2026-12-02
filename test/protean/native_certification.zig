@@ -2144,7 +2144,19 @@ test "native_certification. refusals before probation are mandatory within their
     var fixture: IdentityFixture = undefined;
     try fixture.init(parent, &.{});
     defer fixture.deinit();
-    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    const path = try fixture.path("state");
+    try drainProbationRefusals(&fixture, path);
+    var namespace = try native.Namespace.open(parent, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(parent));
+    const reopened = try service.certifier.?.statistics(parent);
+    try std.testing.expectEqual(certification.refusal_envelope + 6, reopened.probation_refusals);
+}
+
+fn drainProbationRefusals(fixture: *IdentityFixture, path: []const u8) !void {
+    const parent = std.testing.allocator;
+    var namespace = try native.Namespace.open(parent, std.testing.io, path);
     defer expectCleanup(namespace.close());
     var service = try fixture.open(&namespace, false);
     defer expectCleanup(service.close(fixture.arena.allocator()));
@@ -2167,6 +2179,7 @@ test "native_certification. refusals before probation are mandatory within their
     }
     const refused = try owner.statistics(parent);
     try std.testing.expectEqual(refusals, refused.refusals);
+    try std.testing.expectEqual(refusals, refused.probation_refusals);
     try std.testing.expectEqual(certification.refusal_envelope, refused.mandatory);
     try std.testing.expectEqual(@as(u64, 6), refused.overflow);
     try std.testing.expectEqual(@as(u64, 0), refused.publications);
@@ -2182,6 +2195,7 @@ test "native_certification. refusals before probation are mandatory within their
     try std.testing.expectEqual(refusals + after.publications, (try owner.pairState(pair)).ordinal);
     try std.testing.expectEqual(after.pending, try drain(&service));
     const drained = try owner.statistics(parent);
+    try std.testing.expectEqual(refusals, drained.probation_refusals);
     try std.testing.expectEqual(certification.refusal_envelope, drained.incomplete);
     try std.testing.expectEqual(certification.probation + drained.selected, drained.agreements);
 }
