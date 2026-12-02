@@ -5372,6 +5372,91 @@ test "public session prepared source sections page identically to streamed rende
     }
 }
 
+const PreparationPool = native.testing.preparation.Preparations;
+const PreparationRequest = native.testing.preparation.Request;
+
+fn sourceRequest(runtime: []const u8, key: u8) PreparationRequest {
+    return .{ .render = .{
+        .runtime = runtime,
+        .guest = .{ .bytes = key, .digest = @splat(key) },
+        .section = .{ .summary = .{} },
+    } };
+}
+
+fn expectPreparationBytes(pool: *PreparationPool) !void {
+    var queued: u64 = 0;
+    for (pool.queued.items) |entry| queued += entry.request.size();
+    var retained: u64 = 0;
+    for (pool.ready.items) |entry| {
+        if (entry.outcome == .bytes) retained += entry.outcome.bytes.len;
+    }
+    try std.testing.expectEqual(retained, pool.bytes);
+    try std.testing.expect(queued + retained <= pool.bytes_max);
+    if (pool.budget) |budget|
+        try std.testing.expect(budget.used.load(.monotonic) <= pool.bytes_max);
+}
+
+fn checkPreparationText(
+    a: std.mem.Allocator,
+    request: PreparationRequest,
+    bytes: []const u8,
+) !void {
+    const reference = try request.execute(a);
+    try std.testing.expect(reference == .bytes);
+    defer a.free(reference.bytes);
+    try std.testing.expectEqualSlices(u8, reference.bytes, bytes);
+}
+
+test "queued preparation inputs share the byte limit with results held for readers" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const pool = &fixture.service.preparations;
+    const support = @import("workspace_test_support.zig");
+    const runtime = try support.packagedRuntime(fixture.service.roots, fixture.frame);
+    pool.bytes_max = runtime.len * 2;
+    for ([_]u8{ 1, 2 }) |key| {
+        pool.current = .{ .task = @splat(key) };
+        try pool.request(@splat(key), sourceRequest(runtime, key));
+        try expectPreparationBytes(pool);
+    }
+    pool.current = .{ .task = @splat(3) };
+    const third = sourceRequest(runtime, 3);
+    try std.testing.expectError(error.PreparationCapacity, pool.request(@splat(3), third));
+    const immediate = try pool.prepare(@splat(3), third);
+    defer immediate.deinit();
+    try std.testing.expect(immediate.owned);
+    try checkPreparationText(fixture.a, third, immediate.value.bytes);
+    try expectPreparationBytes(pool);
+    pool.current = null;
+    const deadline = std.Io.Clock.awake.now(fixture.io).toMilliseconds() + 300_000;
+    while (pool.waiting.items.len != 0) {
+        _ = try pool.advance();
+        try expectPreparationBytes(pool);
+        if (std.Io.Clock.awake.now(fixture.io).toMilliseconds() >= deadline) return error.Timeout;
+        try fixture.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectEqual(2, pool.deliveries.items.len);
+    try std.testing.expect(pool.bytes > 0);
+    pool.bytes_max = pool.bytes;
+    const last = sourceRequest(runtime, 4);
+    const uncached = try pool.prepare(@splat(4), last);
+    defer uncached.deinit();
+    try std.testing.expect(uncached.owned);
+    try checkPreparationText(fixture.a, last, uncached.value.bytes);
+    try expectPreparationBytes(pool);
+    for ([_]u8{ 1, 2 }) |key| {
+        pool.current = .{ .task = @splat(key) };
+        const delivered = pool.lookup(@splat(key)).?;
+        try checkPreparationText(fixture.a, sourceRequest(runtime, key), delivered.bytes);
+        try expectPreparationBytes(pool);
+    }
+    try std.testing.expectEqual(0, pool.deliveries.items.len);
+    pool.current = null;
+}
+
 test "read-only namespace task audit preserves retained bindings and callback order" {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();

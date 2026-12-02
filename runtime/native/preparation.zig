@@ -22,6 +22,13 @@ pub const Request = union(enum) {
         ownedBytesOnly(Request);
     }
 
+    pub fn size(self: Request) usize {
+        return switch (self) {
+            .compile => |item| item.image.len,
+            .render => |item| item.runtime.len,
+        };
+    }
+
     fn owned(borrowed: Request) !Request {
         return switch (borrowed) {
             .compile => |item| .{ .compile = .{
@@ -122,28 +129,80 @@ pub const Outcome = union(enum) {
     }
 };
 
+pub const Prepared = struct {
+    value: Outcome,
+    owned: bool = false,
+
+    pub fn deinit(self: Prepared) void {
+        if (self.owned) release(self.value);
+    }
+};
+
+const Budget = struct {
+    used: std.atomic.Value(u64) = .init(0),
+    references: std.atomic.Value(usize) = .init(1),
+
+    fn take(self: *Budget, bytes: u64, limit: u64) bool {
+        if (bytes > limit) return false;
+        var prior = self.used.load(.monotonic);
+        while (prior <= limit - bytes) {
+            prior = self.used.cmpxchgStrong(prior, prior + bytes, .monotonic, .monotonic) orelse
+                return true;
+        }
+        return false;
+    }
+
+    fn give(self: *Budget, bytes: u64) void {
+        const prior = self.used.fetchSub(bytes, .monotonic);
+        assert(prior >= bytes);
+    }
+
+    fn drop(self: *Budget) void {
+        if (self.references.fetchSub(1, .acq_rel) != 1) return;
+        assert(self.used.load(.monotonic) == 0);
+        job_allocator.destroy(self);
+    }
+};
+
 const Phase = enum(u8) { running, finished, abandoned };
 
 const Job = struct {
     key: state.Digest,
     request: Request,
     result: error{OutOfMemory}!Outcome = error.OutOfMemory,
+    budget: *Budget,
+    bytes_max: u64,
     phase: std.atomic.Value(Phase) = .init(.running),
 
     fn run(job: *Job) void {
         if (comptime builtin.is_test) {
             if (gate) |hook| hook(job.key);
         }
-        job.result = job.request.execute(job_allocator);
+        job.execute();
         const prior = job.phase.cmpxchgStrong(.running, .finished, .acq_rel, .acquire) orelse
             return;
         assert(prior == .abandoned);
         job.destroy();
     }
 
-    fn destroy(job: *Job) void {
-        if (job.result) |outcome| release(outcome) else |_| {}
+    fn execute(job: *Job) void {
+        const result = job.request.execute(job_allocator);
+        const input_bytes = job.request.size();
         job.request.deinit();
+        job.budget.give(input_bytes);
+        job.result = if (result) |outcome| blk: {
+            if (job.budget.take(outcome.size(), job.bytes_max)) break :blk outcome;
+            release(outcome);
+            break :blk error.OutOfMemory;
+        } else |err| err;
+    }
+
+    fn destroy(job: *Job) void {
+        if (job.result) |outcome| {
+            release(outcome);
+            job.budget.give(outcome.size());
+        } else |_| {}
+        job.budget.drop();
         job_allocator.destroy(job);
     }
 };
@@ -175,6 +234,7 @@ pub const Preparations = struct {
     waiting: std.ArrayList(Waiter) = .empty,
     deliveries: std.ArrayList(Delivery) = .empty,
     bytes: u64 = 0,
+    budget: ?*Budget = null,
     clock: u64 = 0,
     started: u64 = 0,
 
@@ -195,11 +255,16 @@ pub const Preparations = struct {
         self.ready.deinit(self.allocator);
         self.waiting.deinit(self.allocator);
         self.deliveries.deinit(self.allocator);
+        if (self.budget) |budget| budget.drop();
         self.* = undefined;
     }
 
     pub fn abandon(self: *Preparations) void {
-        for (self.queued.items) |item| item.request.deinit();
+        for (self.queued.items) |item| {
+            const size = item.request.size();
+            item.request.deinit();
+            self.budget.?.give(size);
+        }
         self.queued.clearRetainingCapacity();
         for (self.ready.items) |item| self.forget(item);
         self.ready.clearRetainingCapacity();
@@ -285,25 +350,27 @@ pub const Preparations = struct {
         self.supersede(subject);
         if (!self.pending(key)) {
             try self.queued.ensureUnusedCapacity(self.allocator, 1);
+            if (!try self.claim(borrowed.size())) return error.PreparationCapacity;
+            errdefer self.budget.?.give(borrowed.size());
             const owned = try borrowed.owned();
             self.queued.appendAssumeCapacity(.{ .key = key, .request = owned });
         }
         self.waiting.appendAssumeCapacity(.{ .subject = subject, .key = key });
     }
 
-    pub fn prepare(self: *Preparations, key: state.Digest, borrowed: Request) !Outcome {
+    pub fn prepare(self: *Preparations, key: state.Digest, borrowed: Request) !Prepared {
         assert(self.find(key) == null);
         self.started += 1;
         const outcome = borrowed.execute(job_allocator) catch |err| {
             self.shed();
             return err;
         };
-        self.insert(key, outcome, 0) catch |err| {
+        const stored = self.insert(key, outcome, 0) catch |err| {
             release(outcome);
             self.shed();
             return err;
         };
-        return outcome;
+        return .{ .value = outcome, .owned = !stored };
     }
 
     fn pending(self: *const Preparations, key: state.Digest) bool {
@@ -325,7 +392,14 @@ pub const Preparations = struct {
         try self.running.ensureUnusedCapacity(self.allocator, 1);
         const job = try job_allocator.create(Job);
         const item = self.queued.orderedRemove(0);
-        job.* = .{ .key = item.key, .request = item.request };
+        const budget = self.budget.?;
+        _ = budget.references.fetchAdd(1, .monotonic);
+        job.* = .{
+            .key = item.key,
+            .request = item.request,
+            .budget = budget,
+            .bytes_max = self.bytes_max,
+        };
         self.running.appendAssumeCapacity(job);
         self.started += 1;
         if (comptime builtin.single_threaded) return unstarted(job);
@@ -334,7 +408,7 @@ pub const Preparations = struct {
     }
 
     fn unstarted(job: *Job) void {
-        job.result = job.request.execute(job_allocator);
+        job.execute();
         job.phase.store(.finished, .release);
     }
 
@@ -352,7 +426,7 @@ pub const Preparations = struct {
             _ = self.running.orderedRemove(index);
             const key = job.key;
             const result = job.result;
-            job.request.deinit();
+            job.budget.drop();
             job_allocator.destroy(job);
             self.settle(key, result);
             progressed = true;
@@ -371,8 +445,15 @@ pub const Preparations = struct {
         const failed = if (result) |outcome| blk: {
             if (self.find(key)) |index| {
                 release(outcome);
+                self.budget.?.give(outcome.size());
                 self.ready.items[index].held += count;
-            } else self.place(key, outcome, count);
+            } else if (self.entryAvailable()) {
+                self.place(key, outcome, count);
+            } else {
+                release(outcome);
+                self.budget.?.give(outcome.size());
+                break :blk true;
+            }
             break :blk false;
         } else |_| blk: {
             self.shed();
@@ -394,14 +475,17 @@ pub const Preparations = struct {
         }
     }
 
-    fn insert(self: *Preparations, key: state.Digest, outcome: Outcome, held: u32) !void {
+    fn insert(self: *Preparations, key: state.Digest, outcome: Outcome, held: u32) !bool {
         try self.ready.ensureUnusedCapacity(self.allocator, 1);
+        if (outcome.size() > self.bytes_max or !self.entryAvailable()) return false;
+        if (!try self.claim(outcome.size())) return false;
         self.place(key, outcome, held);
+        return true;
     }
 
     fn place(self: *Preparations, key: state.Digest, outcome: Outcome, held: u32) void {
         assert(self.ready.unusedCapacitySlice().len != 0);
-        self.evict(outcome.size());
+        assert(self.bytes <= self.bytes_max - outcome.size());
         self.clock += 1;
         self.ready.appendAssumeCapacity(.{
             .key = key,
@@ -412,13 +496,26 @@ pub const Preparations = struct {
         self.bytes += outcome.size();
     }
 
-    fn evict(self: *Preparations, incoming: u64) void {
-        while (self.ready.items.len >= self.entries_max or
-            self.bytes + incoming > self.bytes_max)
-        {
-            const index = self.victim() orelse return;
+    fn claim(self: *Preparations, incoming: u64) !bool {
+        if (incoming > self.bytes_max) return false;
+        if (self.budget == null) {
+            const budget = try job_allocator.create(Budget);
+            budget.* = .{};
+            self.budget = budget;
+        }
+        while (!self.budget.?.take(incoming, self.bytes_max)) {
+            const index = self.victim() orelse return false;
             self.forget(self.ready.swapRemove(index));
         }
+        return true;
+    }
+
+    fn entryAvailable(self: *Preparations) bool {
+        while (self.ready.items.len >= self.entries_max) {
+            const index = self.victim() orelse return false;
+            self.forget(self.ready.swapRemove(index));
+        }
+        return true;
     }
 
     fn victim(self: *const Preparations) ?usize {
@@ -446,16 +543,15 @@ pub const Preparations = struct {
         assert(self.bytes >= size);
         self.bytes -= size;
         release(item.outcome);
+        self.budget.?.give(size);
     }
 };
 
 fn readyText(pool: *Preparations, key: u8, length: usize, held: u32) !void {
     const text = try job_allocator.alloc(u8, length);
     @memset(text, key);
-    pool.insert(@splat(key), .{ .bytes = text }, held) catch |err| {
-        job_allocator.free(text);
-        return err;
-    };
+    errdefer job_allocator.free(text);
+    if (!try pool.insert(@splat(key), .{ .bytes = text }, held)) return error.PreparationCapacity;
 }
 
 fn deliver(pool: *Preparations, subject: workspace.Subject, key: u8, failed: bool) !void {
@@ -477,13 +573,17 @@ test "preparations keep recently used results within their byte and entry bounds
     try std.testing.expect(pool.lookup(@splat(1)) == null);
     for ([_]u8{ 0, 2, 3 }) |key| try std.testing.expect(pool.lookup(@splat(key)) != null);
     try std.testing.expect(pool.bytes <= pool.bytes_max);
-    try pool.insert(@splat(4), .{ .refused = .{ .plain = error.InvalidReference } }, 0);
+    try std.testing.expect(try pool.insert(@splat(4), .{
+        .refused = .{ .plain = error.InvalidReference },
+    }, 0));
     try std.testing.expectEqual(@as(usize, 3), pool.ready.items.len);
-    try readyText(&pool, 5, 4 * pool.bytes_max, 0);
-    try std.testing.expectEqual(@as(usize, 1), pool.ready.items.len);
-    try std.testing.expectEqual(4 * pool.bytes_max, pool.bytes);
+    try std.testing.expectError(
+        error.PreparationCapacity,
+        readyText(&pool, 5, 4 * pool.bytes_max, 0),
+    );
+    try std.testing.expect(pool.bytes <= pool.bytes_max);
     try readyText(&pool, 6, 100, 0);
-    try std.testing.expectEqual(@as(usize, 1), pool.ready.items.len);
+    try std.testing.expectEqual(@as(usize, 3), pool.ready.items.len);
     try std.testing.expect(pool.lookup(@splat(5)) == null);
 }
 
@@ -495,7 +595,10 @@ test "a finished preparation stays with each waiting subject until that subject 
     const other: workspace.Subject = .{ .task = @splat(2) };
     try deliver(&pool, reader, 0, false);
     try readyText(&pool, 0, 100, 1);
-    for (1..4) |key| try readyText(&pool, @intCast(key), 100, 0);
+    for (1..4) |key| try std.testing.expectError(
+        error.PreparationCapacity,
+        readyText(&pool, @intCast(key), 100, 0),
+    );
     try std.testing.expect(pool.find(@splat(0)) != null);
     pool.current = other;
     try std.testing.expect(pool.lookup(@splat(0)) != null);
@@ -525,6 +628,7 @@ test "preparations keep the first result of a key and release a duplicate" {
     defer pool.close();
     try readyText(&pool, 1, 10, 0);
     const duplicate = try job_allocator.alloc(u8, 20);
+    try std.testing.expect(try pool.claim(duplicate.len));
     pool.settle(@splat(1), .{ .bytes = duplicate });
     try std.testing.expectEqual(@as(usize, 10), pool.lookup(@splat(1)).?.bytes.len);
     try std.testing.expectEqual(@as(usize, 1), pool.ready.items.len);

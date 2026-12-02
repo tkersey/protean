@@ -190,10 +190,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .failed => null,
             };
             if (!self.preparations.deferring()) return null;
-            try self.preparations.request(key, .{ .compile = .{
+            self.preparations.request(key, .{ .compile = .{
                 .image = image,
                 .hooks = hooks,
-            } });
+            } }) catch |err| switch (err) {
+                error.PreparationCapacity => return null,
+                else => return err,
+            };
             return error.PreparationPending;
         }
         pub fn runtimeCompilerFact(

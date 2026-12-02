@@ -123,7 +123,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ),
                 else => return err,
             };
-            return switch (outcome) {
+            defer outcome.deinit();
+            return switch (outcome.value) {
                 .bytes => |text| wp.page(a, text, page),
                 .refused => |refusal| refusal.raise(),
                 .failed => construction.semanticSource(a, runtime, guest, section, page),
@@ -133,10 +134,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             key: state.Digest,
             request: @import("../preparation.zig").Request,
-        ) !@import("../preparation.zig").Outcome {
-            if (self.preparations.lookup(key)) |outcome| return outcome;
+        ) !@import("../preparation.zig").Prepared {
+            if (self.preparations.lookup(key)) |outcome| return .{ .value = outcome };
             if (!self.preparations.deferring()) return self.preparations.prepare(key, request);
-            try self.preparations.request(key, request);
+            self.preparations.request(key, request) catch |err| switch (err) {
+                error.PreparationCapacity => return self.preparations.prepare(key, request),
+                else => return err,
+            };
             return error.PreparationPending;
         }
         pub fn renderConsumer(
