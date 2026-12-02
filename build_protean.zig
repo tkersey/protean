@@ -1713,6 +1713,7 @@ const BuildGraph = struct {
             power.addFileArg2(s.b.path("test/protean/storage/power_loss.py"), .{});
             power.addFileArg2(crash_probe.getEmittedBin(), .{ .make_absolute = true });
             power.addPassthruArgs();
+            power.step.dependOn(pythonTypes(s.b));
             s.b.step("check-storage-power", "Reopen native storage at simulated power cuts")
                 .dependOn(&power.step);
         }
@@ -1948,6 +1949,26 @@ fn launchModule(
 }
 
 // Keep nested Node qualifiers on the build's selected toolchain and prefix.
+fn pythonTypes(b: *std.Build) *std.Build.Step {
+    const step = b.step(
+        "check-python-types",
+        "Type-check every Protean Python file with ty, every rule an error",
+    );
+    for ([_][]const u8{ "linux", "darwin" }) |platform| {
+        const ty = b.addSystemCommand(&.{
+            "uv",            "tool",               "run",               "ty@1.0.0", "check",
+            "--no-progress", "--error-on-warning", "--python-platform", platform,   "--config-file",
+        });
+        ty.addFileArg(b.path("ty.toml"));
+        ty.addArg("--project");
+        ty.addDirectoryArg(b.path("."));
+        ty.has_side_effects = true;
+        ty.expectExitCode(0);
+        step.dependOn(&ty.step);
+    }
+    return step;
+}
+
 fn nativeCheckCommand(b: *std.Build) *std.Build.Step.Run {
     const run = nodeCommand(b);
     // Inherited stdio holds Zig's global diagnostic lock for the whole check.

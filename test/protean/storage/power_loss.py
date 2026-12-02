@@ -35,7 +35,7 @@ class Change:
     node: int
     offset: int
     data: bytes
-    owner: tuple
+    owner: tuple[str, int]
 
 
 class Volume:
