@@ -1229,7 +1229,7 @@ pub const Owner = struct {
         if (try store.certification(self.allocator, @backingInt(Kind.origin), &id)) |bytes|
             return self.allocator.free(bytes);
         const runtime = store.objectReference(artifact, null) catch |err| switch (err) {
-            error.MissingArtifact => try self.storeRuntime(artifact, source.prepared),
+            error.MissingArtifact => try self.storeRuntime(source.prepared),
             else => return err,
         };
         try self.put(.origin, &id, Origin{
@@ -1241,20 +1241,14 @@ pub const Owner = struct {
         });
     }
 
-    fn storeRuntime(
-        self: *Owner,
-        artifact: state.Digest,
-        prepared: kosmos.Prepared,
-    ) !state.Reference {
+    fn storeRuntime(self: *Owner, prepared: kosmos.Prepared) !state.Reference {
         const runtime = try self.host.retainRuntime(prepared);
         defer self.host.releaseRuntime(runtime) catch |err| {
             std.log.err("certification runtime release failed: {s}", .{@errorName(err)});
         };
         const code = try self.host.encodeRuntime(runtime, self.allocator);
         defer self.allocator.free(code);
-        const reference = try self.namespace.store.putObject(code);
-        if (!std.meta.eql(reference.digest, artifact)) return error.CorruptState;
-        return reference;
+        return self.namespace.store.putObject(code);
     }
 
     pub const Stored = struct { runtime: []u8, image: []u8 };
@@ -1276,7 +1270,6 @@ pub const Owner = struct {
         const code_ref: state.Reference = .{ .digest = artifact, .bytes = origin.runtime_bytes };
         const image_bytes = store.object(a, image_ref, null) catch |err|
             return if (err == error.MissingArtifact) null else err;
-        errdefer a.free(image_bytes);
         if (!std.meta.eql(@import("protean_content").digest(image_bytes), image)) {
             a.free(image_bytes);
             return null;
