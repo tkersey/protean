@@ -116,6 +116,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }, false, if (inspect) .{
                 .revision = initial.execution_revision,
                 .control = evaluator.recordDigest(data.invocation.Control, control),
+                .control_revision = initial.revision,
                 .cancel = control == .cancel,
             } else null, root.source(), requested);
         }

@@ -9,6 +9,7 @@ const storage = @import("../store.zig");
 pub const Basis = struct {
     revision: u64,
     control: state.Digest,
+    control_revision: ?u64,
     blocker: ?state.Blocker = null,
     cancel: bool = false,
     foundation: bool = false,
@@ -17,6 +18,7 @@ pub const Basis = struct {
 pub const Head = struct {
     revision: u64,
     control: state.Digest,
+    control_revision: ?u64,
 };
 
 pub const Roots = struct {
@@ -114,6 +116,7 @@ pub const Stage = struct {
     work: state.Digest,
     revision: u64,
     control: state.Digest,
+    control_revision: ?u64,
     image: state.Digest,
     checkpoint: contracts.Bytes(null),
     outcome: contracts.Bytes(null),
@@ -139,6 +142,7 @@ pub const Stage = struct {
             .work = subject.work orelse @splat(0),
             .revision = basis.revision,
             .control = basis.control,
+            .control_revision = basis.control_revision,
             .image = image,
             .checkpoint = .{ .bytes = value.checkpoint },
             .outcome = .{ .bytes = value.outcome },
@@ -153,6 +157,10 @@ pub const Stage = struct {
         };
     }
 
+    pub fn stale(self: Stage, control_revision: ?u64) bool {
+        return !std.meta.eql(self.control_revision, control_revision);
+    }
+
     pub fn matches(
         self: Stage,
         basis: Basis,
@@ -160,6 +168,7 @@ pub const Stage = struct {
         value: evaluator.Driver.Publication,
         outer: ?Outer,
     ) bool {
+        if (self.stale(basis.control_revision)) return false;
         if (self.revision != basis.revision or !std.meta.eql(self.control, basis.control) or
             !std.meta.eql(self.image, image) or self.guest_work != value.guest_work or
             !std.meta.eql(self.segment, value.segment) or !std.meta.eql(self.trace, value.trace))
@@ -224,6 +233,14 @@ pub fn save(
     try namespace.commit("certification.request-staged");
 }
 
+pub fn discard(owner: *cert.Owner, subject: cert.Subject) !void {
+    const namespace = owner.namespace;
+    try namespace.store.begin();
+    defer namespace.store.rollback();
+    try consume(&namespace.store, subject);
+    try namespace.commit("certification.request-stale");
+}
+
 pub fn bindInitialCheckpoint(
     a: std.mem.Allocator,
     store: *storage.Store,
@@ -238,7 +255,8 @@ pub fn bindInitialCheckpoint(
     var held = try load(a, store, .{ .task = work.task, .work = work.id }) orelse return;
     defer held.deinit();
     const value = &held.value;
-    if (value.revision != 0 or !std.meta.eql(value.control, request))
+    if (value.revision != 0 or !std.meta.eql(value.control, request) or
+        value.control_revision != null)
         return error.CorruptState;
     value.revision = work.execution_revision;
     value.control = evaluator.recordDigest(@import("horos_data").invocation.Control, .none);

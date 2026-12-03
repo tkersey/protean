@@ -596,7 +596,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var publication = try driver.drive(a, .none, 256);
             defer a.free(publication.outcome);
             errdefer self.namespace.fence();
-            const basis = stage.Basis{ .revision = 0, .control = request };
+            const basis = stage.Basis{
+                .revision = 0,
+                .control = request,
+                .control_revision = null,
+            };
             var decision = try cuts.begin(Types, self, a, subject, null, publication, false, basis);
             defer decision.deinit();
             defer store(self).rollback();

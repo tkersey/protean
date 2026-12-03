@@ -323,6 +323,13 @@ needs before disposing of a held request. Unknown
 external delivery cannot be automatically retried or declared cancelled. Cleanup failure and incomplete
 shutdown remain distinct from application failure.
 
+A held root request is staged under the task revision of the turn that produced
+it. A resume, message or any other advance of that revision before the release
+makes the stage stale: the re-executed turn stages its own attempt, compares it
+in the foreground and only then sends. Workspace, residual and controller-boot
+stages are not bound to a task revision; a control that retries them compares
+the original attempt.
+
 Each rewritten pair stays in probation until 32 publications have completed a
 mandatory comparison with agreement or mismatch, or received a matching hold
 comparison. Pending mandatory publications reserve slots until their comparisons

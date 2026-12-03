@@ -1995,7 +1995,7 @@ pub const Owner = struct {
         if (!std.meta.eql(saved.task, subject.task) or
             !std.meta.eql(saved.work, subject.work orelse @as(state.Digest, @splat(0))) or
             saved.revision != head.revision or !std.meta.eql(saved.control, head.control) or
-            !std.meta.eql(saved.image, image) or
+            saved.stale(head.control_revision) or !std.meta.eql(saved.image, image) or
             !std.meta.eql(saved.key, @as(?Id, .of(attempt.key))) or
             !std.meta.eql(saved.pair, Code.of(candidate.pair)) or
             !std.meta.eql(candidate.pair, attempt.pair) or

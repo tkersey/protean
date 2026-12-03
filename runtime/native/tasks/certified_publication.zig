@@ -98,7 +98,11 @@ pub fn beginCut(
         source,
         requested,
         guarded,
-        if (basis) |b| .{ .revision = b.revision, .control = b.control } else null,
+        if (basis) |b| .{
+            .revision = b.revision,
+            .control = b.control,
+            .control_revision = b.control_revision,
+        } else null,
     );
     if (gate != .release) {
         if (staged and gate == .fenced) return .{ .hold = .certification_mismatch };
@@ -127,9 +131,14 @@ fn prepare(
         missing = true;
         break :blk null;
     };
+    const stale = if (cut.recovered) |saved| saved.value.stale(basis.control_revision) else false;
+    if (stale) {
+        cut.recovered.?.deinit();
+        cut.recovered = null;
+    }
     const dispose = basis.cancel and !requested;
     if (missing and !dispose) return .{ .hold = basis.blocker orelse .certification_incomplete };
-    var staged = cut.recovered != null or missing;
+    var staged = cut.recovered != null or missing or stale;
     if (service.certifier) |owner| if (!basis.foundation and !dispose) {
         if (cut.recovered) |saved| {
             if (try owner.suspected(subject)) return .{ .hold = .certification_suspect };
@@ -160,6 +169,9 @@ fn prepare(
             try stage.save(owner, subject, basis, source.image.digest, cut.publication, cut.outer);
             if (@import("builtin").is_test) if (owner.probe.staged) |interrupt| try interrupt();
             staged = true;
+        } else if (stale) {
+            try stage.discard(owner, subject);
+            staged = false;
         }
     };
     return if (staged) .staged else .absent;

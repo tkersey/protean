@@ -345,7 +345,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 null,
                 publication,
                 false,
-                if (held) .{ .revision = parent.execution_revision, .control = id } else null,
+                if (held) .{
+                    .revision = parent.execution_revision,
+                    .control = id,
+                    .control_revision = null,
+                } else null,
                 source,
                 true,
             );

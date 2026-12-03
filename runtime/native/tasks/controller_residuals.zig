@@ -1056,6 +1056,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }, null, publication, false, .{
                 .revision = residual.execution_revision,
                 .control = evaluator.recordDigest(data.invocation.Control, control),
+                .control_revision = null,
                 .blocker = residual.blocker,
                 .cancel = control == .cancel,
             });
