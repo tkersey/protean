@@ -3823,6 +3823,48 @@ test "native_certification. sixty-five refusals awaiting settlement overflow at 
     try probationRefusalBatch(65);
 }
 
+test "native_certification. ordinary selection keeps seventeen refusals with sixteen keys left" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("lease-left"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const certifier = owner.certifier();
+    const source = service.roots.source();
+    const prepared = try owner.host.derive(source.prepared, .core);
+    defer expectCleanup(owner.host.releasePrepared(prepared));
+    const pair = (try Certification.planned(owner.host, prepared)).?;
+    const args = try protean.contracts.encodeOwned(Types.Input, a, text("refused"));
+    defer a.free(args);
+    for (0..certification.lease_block - 16) |_| _ = (try owner.lease()).?;
+    try namespace.store.begin();
+    try namespace.commit("certification.test-step");
+    var keys: [17]certification.Key = undefined;
+    try namespace.store.beginReadOnly();
+    defer namespace.store.rollback();
+    for (&keys) |*key| key.* = switch (try certifier.select(
+        certifier.context,
+        adaptive_subject,
+        pair,
+        source,
+    )) {
+        .selected => |selected| selected,
+        .omitted, .skipped => return error.KeyLeaseUnavailable,
+    };
+    for (keys) |key| try capturedRefusal(owner, source, prepared, args, key, pair);
+    namespace.store.rollback();
+    try namespace.barrier();
+    for (keys) |key| try std.testing.expect(try hasEvidence(owner, .of(key)));
+    try std.testing.expectEqual(keys.len, try drain(&service));
+    const state = try owner.pairState(pair);
+    try std.testing.expectEqual(keys.len, state.refusals);
+    try std.testing.expectEqual(keys.len, state.compared_refusals);
+}
+
 fn missingRefusal(
     owner: *certification.Owner,
     source: certification.Source,

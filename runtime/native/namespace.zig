@@ -586,6 +586,7 @@ pub const Namespace = struct {
             try self.stage("certification.refusal");
         }
         if (self.store.batch == null) return;
+        try @import("certification.zig").AttemptKeys.cover(self);
         _ = try self.store.flush();
         errdefer self.store.fence();
         self.publishSeal() catch |err| {

@@ -305,6 +305,7 @@ pub const Report = extern struct {
 pub const AttemptKeys = struct {
     issued: u64 = 0,
     durable: u64 = 0,
+    renewing: bool = false,
 
     fn issuer(namespace: *const Namespace) u64 {
         return std.mem.readInt(u64, namespace.identity[0..8], .little) | 1;
@@ -339,12 +340,39 @@ pub const AttemptKeys = struct {
                 std.mem.asBytes(&id),
                 std.mem.asBytes(&block),
             );
+            keys.renewing = true;
+            defer keys.renewing = false;
             try namespace.commit("certification.lease");
-            keys.* = .{ .issued = prior, .durable = block.high_water };
+            keys.issued = prior;
+            keys.durable = block.high_water;
         }
         std.debug.assert(keys.issued < keys.durable);
         keys.issued += 1;
         return .{ .issuer = id, .sequence = keys.issued };
+    }
+
+    pub fn cover(namespace: *Namespace) !void {
+        const store = &namespace.store;
+        const keys = &namespace.attempt_keys;
+        std.debug.assert(!store.fenced and !store.transaction and !store.projecting);
+        std.debug.assert(store.batch != null);
+        std.debug.assert(keys.issued <= keys.durable);
+        if (keys.renewing or keys.durable == 0) return;
+        if (keys.durable - keys.issued >= refusal_envelope) return;
+        const prior = try highWater(namespace);
+        if (prior < keys.durable) return error.CorruptState;
+        const block: Lease = .{ .high_water = prior +| lease_block };
+        if (block.high_water == prior) return;
+        try store.begin();
+        defer store.rollback();
+        try store.putCertification(
+            @backingInt(Kind.lease),
+            std.mem.asBytes(&issuer(namespace)),
+            std.mem.asBytes(&block),
+        );
+        try namespace.stage("certification.lease");
+        keys.durable = block.high_water;
+        std.debug.assert(keys.issued < keys.durable);
     }
 };
 
