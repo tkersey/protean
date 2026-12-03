@@ -6086,12 +6086,14 @@ test "derived attempt index preserves sealed history and read-only admission" {
 }
 
 fn indexSealBytes(fixture: *FairSchedulingFixture) ![]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(
+    const seal = try std.Io.Dir.cwd().readFileAlloc(
         fixture.io,
         try std.fmt.allocPrint(fixture.frame, "{s}/seal", .{fixture.path}),
         fixture.frame,
         .unlimited,
     );
+    try std.testing.expectEqual(2 * 65536, seal.len);
+    return std.mem.concat(fixture.frame, u8, &.{ seal[0..112], seal[65536..][0..112] });
 }
 
 fn checkUnindexedAudit(fixture: *FairSchedulingFixture) !void {
