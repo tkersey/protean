@@ -4,13 +4,13 @@
     .dependencies = .{
         .kosmos = .{
             .lazy = true,
-            .url = "https://github.com/tkersey/kosmos/archive/f4a1125b59602851ff519a5a879ab49dbeb6cb65.tar.gz",
-            .hash = "kosmos-9.4.0-vcJNBy3iXQBdUZqlriMg64LvOu-SpgnciaoQA5a1PlF9",
+            .url = "https://github.com/tkersey/kosmos/archive/84aef8d6f09130d24e18da3ea744b2ebf120d69f.tar.gz",
+            .hash = "kosmos-10.0.0-vcJNBx5KcwAdoPGr1HOYMM5U9tc0PIkZNMwxRfn4j2Fp",
         },
         .horos = .{
             .lazy = true,
-            .url = "git+https://github.com/tkersey/horos#eb9974a0a290131c52b7b22c22f03a8de742d923",
-            .hash = "horos-9.0.0-flclaNrFXQAE47dyNC6wM0d3q2u5vUvZ5ISK3Mw5zStb",
+            .url = "git+https://github.com/tkersey/horos#444e628ee61be62748a316c2f5fb6f95630df045",
+            .hash = "horos-9.0.0-flclaKj_XwDb_3WCXnbI0xGjeKz9bLLktbKPbyreQR4F",
         },
     },
     .minimum_zig_version = "0.17.1",

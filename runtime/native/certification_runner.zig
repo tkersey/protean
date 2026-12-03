@@ -184,7 +184,7 @@ fn worker() !void {
             .context = &header.authorized,
             .verify = verify,
         }) catch |err| return settle(a, key, err, .restore);
-    const result = C.advanceReplay(host, replay, header.fuel) catch |err|
+    const result = C.advanceReplay(host, replay, header.fuel, null) catch |err|
         return settle(a, key, err, .restore);
     if (result.verdict) |verdict| return sendVerdict(a, verdict);
     const cursor = try C.saveReplay(host, replay, a);

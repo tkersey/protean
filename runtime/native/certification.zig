@@ -450,7 +450,7 @@ pub fn deferrable(err: anyerror) bool {
 pub fn matchesAttempt(verdict: Verdict, key: Key, pair: Pair) bool {
     return switch (verdict) {
         .agreement => |v| std.meta.eql(key, v.key) and std.meta.eql(@as(?Pair, pair), v.pair),
-        .mismatch => |v| std.meta.eql(key, v.key) and std.meta.eql(pair, v.pair),
+        .mismatch => |v| std.meta.eql(key, v.key) and std.meta.eql(@as(?Pair, pair), v.pair),
         .incomplete => |v| std.meta.eql(key, v.key),
     };
 }
@@ -1911,7 +1911,7 @@ pub const Owner = struct {
             .agreement => .{ .release = held },
             .incomplete => .incomplete,
             .mismatch => mismatch: {
-                try self.reject(verdict);
+                try self.reject(verdict, held.pair);
                 break :mismatch .mismatch;
             },
         };
@@ -2087,6 +2087,7 @@ pub const Owner = struct {
             allocator orelse self.allocator,
             bytes,
             std.math.maxInt(u64),
+            null,
         ) catch |err| {
             if (deferrable(err)) return err;
             return .{ .unreplayable = self.measured(started) };
@@ -2104,14 +2105,14 @@ pub const Owner = struct {
         return self.cpu() -| started;
     }
 
-    fn reject(self: *Owner, verdict: Verdict) !void {
+    fn reject(self: *Owner, verdict: Verdict, pair: Pair) !void {
         try Certification.fence(self.host, verdict);
         if (!self.quiescent()) return error.InvalidState;
         const store = &self.namespace.store;
         try store.begin();
         defer store.rollback();
         try self.namespace.refusals.flush(self.namespace);
-        var value = try self.pairState(verdict.mismatch.pair);
+        var value = try self.pairState(pair);
         try self.suspect(&value, verdict);
         try self.namespace.commit("certification.fence");
     }
@@ -2779,7 +2780,7 @@ pub const Owner = struct {
         switch (output) {
             .verdict => |verdict| {
                 if (verdict == .mismatch)
-                    try Certification.importFence(self.host, verdict.mismatch.pair);
+                    try Certification.importFence(self.host, job.pair.toPair());
                 try self.dispose(&pair, job.*, .{ .verdict = verdict, .cost = job.spent });
                 value.outstanding = .{};
                 value.reserved = 0;
