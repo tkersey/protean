@@ -45,7 +45,13 @@ pub const Assets = struct {
     application: std.Build.LazyPath,
     types: std.Build.LazyPath,
 };
-pub const Source = struct { definition: std.Build.LazyPath, types: std.Build.LazyPath };
+pub const Source = struct {
+    definition: std.Build.LazyPath,
+    types: std.Build.LazyPath,
+    /// Horos's compile contract and objective for the application image.
+    contract: enum { structural, semantic } = .structural,
+    objective: enum { size, balanced, speed } = .balanced,
+};
 pub const Options = struct {
     name: []const u8,
     environment: std.Build.LazyPath,
@@ -273,11 +279,10 @@ fn generate(b: *std.Build, modules: Modules, source: Source) Assets {
         }),
     });
     const run = b.addRunArtifact(emitter);
-    return .{
-        .image = run.addOutputFileArg2("program.bpi3", .{}),
-        .application = run.addOutputFileArg2("application.json", .{}),
-        .types = source.types,
-    };
+    const image = run.addOutputFileArg2("program.bpi3", .{});
+    const application = run.addOutputFileArg2("application.json", .{});
+    run.addArgs(&.{ @tagName(source.contract), @tagName(source.objective) });
+    return .{ .image = image, .application = application, .types = source.types };
 }
 
 fn linuxX86(target: std.Build.ResolvedTarget) bool {

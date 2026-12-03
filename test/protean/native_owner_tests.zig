@@ -8,4 +8,5 @@ test {
     _ = @import("model_custody.zig");
     _ = @import("native_certification.zig");
     _ = @import("native_certification_transfer.zig");
+    _ = @import("guest_primitives.zig");
 }
