@@ -14611,6 +14611,7 @@ pub const ReconstructionCase = enum {
     residual_cancel,
     residual_custody,
     residual_request_hold,
+    boot_hold,
     residual_outer,
     late_placement,
     model_mobility,
@@ -14625,6 +14626,10 @@ pub const ReconstructionCase = enum {
 
 test "WORK-C07 certification gates a controller residual cleanup request" {
     try reconstructionContinuity(null, .residual_request_hold);
+}
+
+test "WORK-C07 certification parks a suspect controller boot before publication" {
+    try reconstructionContinuity(null, .boot_hold);
 }
 
 test "WORK-C03 reconstruction indexes records and returns through current facts" {
@@ -17230,6 +17235,7 @@ fn reconstructionExecution(fixture: anytype) !bool {
         fixture.progress.last_attempts = current.value.inference_attempts;
         try reconstructionLatePlacement(fixture, frame, &current);
         if (try reconstructionInvalidOffer(fixture, frame, &current)) return true;
+        if (try reconstructionBootHold(fixture, frame, &current)) return true;
         if (try reconstructionPreparation(fixture, frame, &current)) continue;
         if (try reconstructionRejectedCandidate(fixture, frame, &current)) return true;
         try reconstructionProcessCrash(fixture, frame, &current);
@@ -17309,6 +17315,53 @@ const inherited_pair: native.certification.Pair = .{
     .compiler = @splat(42),
     .code = @splat(43),
 };
+
+fn reconstructionBootHold(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
+    if (fixture.scenario != .boot_hold) return false;
+    const owner = fixture.service.certifier.?;
+    const id = current.value.controller_succession orelse {
+        if (owner.hold) return error.UncertifiedControllerBoot;
+        return false;
+    };
+    const succession = try reconstructionRecord(
+        native.testing.state.ControllerSuccession,
+        fixture,
+        frame,
+        "controller_succession",
+        id,
+    );
+    if (succession.boot != null or succession.phase != .preparing)
+        return error.UncertifiedControllerBoot;
+    const subject: native.certification.Subject = .{ .task = fixture.task, .work = id };
+    if (!owner.hold) {
+        fixture.stage.* = "controller boot suspicion";
+        owner.hold = true;
+        try fixture.namespace.store.begin();
+        defer fixture.namespace.store.rollback();
+        try owner.putExposure(subject, inherited_pair, .{
+            .task = fixture.task,
+            .has_work = 1,
+            .work = id,
+            .pair = .of(inherited_pair),
+            .first = current.value.execution_revision,
+            .last = current.value.execution_revision,
+            .uses = 1,
+            .unchecked = 1,
+            .inherited = 1,
+        });
+        try owner.importFence(inherited_pair, .{});
+        try fixture.namespace.commit("certification.test-boot-fence");
+        try std.testing.expect(try owner.suspected(subject));
+        fixture.stage.* = "controller boot gate";
+        return false;
+    }
+    if (current.value.schedule != .parked or current.value.blocker != .certification_suspect)
+        return false;
+    fixture.stage.* = "held controller boot";
+    try std.testing.expect(fixture.service.active == null);
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    return true;
+}
 
 fn reconstructionImportedExposure(fixture: anytype, revision: u64) !void {
     const owner = fixture.service.certifier.?;
