@@ -410,6 +410,7 @@ fn failureKind(err: anyerror) protocol.Kind {
         error.ShuttingDown,
         error.NonPortable,
         error.NonEmptyNamespace,
+        error.ChildCustodyRetained,
         error.AlreadyExists,
         error.ControllerRecoveryUnavailable,
         error.StaleInstructions,

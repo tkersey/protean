@@ -659,8 +659,12 @@ unresolved cleanup as incomplete.
 
 Placement admits a returning controller into an occupied namespace when its signed
 lineage continues that namespace's recorded departure, the task is its only task,
-and it retains no child custody. Placement does not merge independently advancing
-task archives. Acceptance retains the
+and it retains no child custody. A return into a namespace that still holds a
+child of that task is refused as `ChildCustodyRetained` and preserves the
+departure: the home child and the returning archive advanced independently, and
+placement does not merge independently advancing task archives. Move or finish
+that child first. A task-level transfer freezes only settled occurrences, so its
+import requires them settled and recovers none. Acceptance retains the
 continuation without automatically resuming it; an explicit native resume or
 remote work command selects subsequent execution. The subprocess channel closes
 after the signed response, so long-running remote execution needs a continuing

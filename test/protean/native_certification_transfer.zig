@@ -675,6 +675,42 @@ test "native_certification. a return is refused while the outbound decision is p
     try std.testing.expectEqualDeep(prior, (try home.service.placementStatus(a, subject)).?);
 }
 
+test "native_certification. a returning controller is refused while home keeps a child" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const subject: p.Subject = .{ .task = task };
+    try route.move(0, 1, task, 1);
+    const returning = try route.propose(1, 0, task, 2);
+    const home = try route.at(0);
+    const database = home.namespace.store.database;
+    const child: [32]u8 = @splat(7);
+    try database.run(
+        "INSERT INTO records(kind,id,task,body) " ++
+            "SELECT 'workspace_work',?,id,body FROM tasks WHERE id=?",
+        &.{ .{ .blob = &child }, .{ .blob = &task } },
+    );
+    const prior = (try home.service.placementStatus(a, subject)).?;
+    const head = home.namespace.store.head;
+    try std.testing.expectError(error.ChildCustodyRetained, home.service.placementAccept(
+        a,
+        "return",
+        Route.names[1],
+        returning.offer,
+        returning.bundle,
+    ));
+    try std.testing.expectEqual(head, home.namespace.store.head);
+    try std.testing.expectEqualDeep(prior, (try home.service.placementStatus(a, subject)).?);
+    try database.run("DELETE FROM records WHERE kind='workspace_work' AND id=?", &.{.{
+        .blob = &child,
+    }});
+    _ = try route.receive(1, 0, returning, 2);
+}
+
 test "native_certification. a later source fence reaches a moved subject through a notice" {
     const parent = std.testing.allocator;
     var fixture: Fixture = undefined;

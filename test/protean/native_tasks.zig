@@ -5485,6 +5485,49 @@ test "public session reopens a send handed before the fence as unknown" {
     try std.testing.expectEqual(1, FairCapture.acquisitions);
 }
 
+fn allowDisclosure(
+    _: *anyopaque,
+    _: native.placement.Subject,
+    _: []const native.testing.state.Reference,
+) !void {}
+
+test "public session placement freezes only settled occurrences so its import recovers none" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const a = fixture.frame;
+    const p = native.placement;
+    const task = (try fixture.service.submit(a, "unsettled", 1)).receipt.task;
+    try std.testing.expect(try fixture.service.pump(a) == .progressed);
+    const work = (try fixture.service.pump(a)).work;
+    const subject: p.Subject = .{ .task = task };
+    const key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(61));
+    var context: u8 = 0;
+    const peers = [_]p.Peer{.{
+        .name = "away",
+        .site = .{ .key = key.public_key.toBytes(), .namespace = @splat(62) },
+        .native_build = fixture.service.profile.runtime_identity,
+        .compatibility = try fixture.service.placementCompatibility(a, subject),
+        .resource_binding = try fixture.service.resourceIdentity(a),
+        .disclosure_policy = @splat(63),
+        .context = &context,
+        .disclose = allowDisclosure,
+    }};
+    const config: p.Configuration = .{ .signing_key = key, .peers = &peers };
+    fixture.service.profile.placement = &config;
+    defer fixture.service.profile.placement = null;
+    const cut = try fixture.service.placementCut(a, subject);
+    try std.testing.expectError(
+        error.UnsettledOccurrence,
+        fixture.service.placementFreeze(a, subject, "away", cut, @splat(64)),
+    );
+    try fixture.service.notSent(a, work);
+    const settled = try fairOccurrenceRecord(&fixture, task, work.occurrence);
+    try std.testing.expectEqual(.not_sent, std.meta.activeTag(settled.state));
+}
+
 test "worker start rejects unsealed and stale attempts and executes the retained dispatch" {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();

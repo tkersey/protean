@@ -318,7 +318,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     c.value.phase != .away and std.meta.eql(c.value.owner, departed.value.source)
                 else
                     try db.locallyAdmitted(intent.subject.task);
-                if (held) return error.NonEmptyNamespace;
+                if (held) return error.ChildCustodyRetained;
             }
             var saved = try journal.decision(db, a, departed.value.transfer) orelse
                 return error.NonEmptyNamespace;
