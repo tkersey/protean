@@ -233,7 +233,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const bytes = try source.object(a, declared.ancestor, null);
                 defer a.free(bytes);
                 if (host == self.recordingHost()) {
-                    const inspector = try build_job.inspectionHost(self.allocator);
+                    const checks = self.roots.checks();
+                    const inspector = try build_job.inspectionHost(self.allocator, checks);
                     defer build_job.destroyHost(inspector);
                     const code = try source.object(a, reference, null);
                     defer a.free(code);
@@ -387,7 +388,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             } else null;
             const isolated = metadata and cached == null;
             const host = if (isolated)
-                try build_job.inspectionHost(self.allocator)
+                try build_job.inspectionHost(self.allocator, self.roots.checks())
             else
                 self.recordingHost();
             errdefer if (isolated) build_job.destroyHost(host);

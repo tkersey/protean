@@ -1127,6 +1127,7 @@ pub const Driver = opaque {
 
 const RootsStorage = struct {
     parent: std.mem.Allocator,
+    checks: *kosmos.Checks,
     host: *kosmos.Host,
     program: *Program,
     rooted: usize = 0,
@@ -1197,12 +1198,15 @@ pub const Roots = opaque {
     fn open(a: std.mem.Allocator, image: Content, selected: Realization) !*Roots {
         const owner = try a.create(RootsStorage);
         errdefer a.destroy(owner);
-        const issued = try kosmos.Host.create(a, host_capacities);
+        const shared = try kosmos.Checks.create();
+        errdefer shared.release();
+        const issued = try kosmos.Host.createWithChecks(a, host_capacities, shared);
         errdefer issued.destroy() catch |err| {
             std.debug.panic("roots host destruction failed: {s}", .{@errorName(err)});
         };
         owner.* = .{
             .parent = a,
+            .checks = shared,
             .host = issued,
             .program = try Program.open(a, issued.package(), image, selected),
         };
@@ -1220,10 +1224,14 @@ pub const Roots = opaque {
         )) return error.HandlesOutstanding;
         try owner.program.close();
         try owner.host.destroy();
+        owner.checks.release();
         owner.parent.destroy(owner);
     }
     pub fn host(self: *Roots) *kosmos.PackageHost {
         return self.storage().host.package();
+    }
+    pub fn checks(self: *Roots) *kosmos.Checks {
+        return self.storage().checks;
     }
     pub fn origin(
         self: *Roots,

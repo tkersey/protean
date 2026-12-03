@@ -53,7 +53,13 @@ pub const Request = union(enum) {
     fn produce(self: Request, a: std.mem.Allocator) ![]u8 {
         return switch (self) {
             .compile => |item| kosmos.Compiler.compile(a, item.image, .{ .hooks = item.hooks }),
-            .render => |item| construction.semanticText(a, item.runtime, item.guest, item.section),
+            .render => |item| construction.semanticText(
+                a,
+                item.runtime,
+                item.guest,
+                item.section,
+                null,
+            ),
         };
     }
 

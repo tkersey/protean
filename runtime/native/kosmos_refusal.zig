@@ -166,6 +166,7 @@ pub const Compiler = struct {
     pub const horos_package = raw.Compiler.horos_package;
     pub const compile = adapted(raw.Compiler.compile);
     pub const exportSource = adapted(raw.Compiler.exportSource);
+    pub const exportSourceWithChecks = adapted(raw.Compiler.exportSourceWithChecks);
     pub const sourceReferences = adapted(raw.Compiler.sourceReferences);
 };
 
@@ -245,6 +246,7 @@ pub const Analysis = struct {
 };
 
 pub const PackageHost = raw.Host;
+pub const Checks = raw.Checks;
 
 pub fn recordingHost(host: *PackageHost) *Host {
     return @ptrCast(host);
@@ -257,6 +259,7 @@ pub const Host = opaque {
 
     pub const Capacities = raw.Host.Capacities;
     pub const create = adapted(raw.Host.create);
+    pub const createWithChecks = adapted(raw.Host.createWithChecks);
     pub const destroy = adapted(raw.Host.destroy);
     pub const admitRuntime = adapted(raw.Host.admitRuntime);
     pub const copyRuntime = adapted(raw.Host.copyRuntime);

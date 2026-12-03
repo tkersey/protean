@@ -247,7 +247,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     std.meta.eql(cached.identity, reference.digest))
                     return self.recordingHost().runtimeManifest(cached.artifact, a);
             }
-            const host = try build_job.inspectionHost(self.allocator);
+            const host = try build_job.inspectionHost(self.allocator, self.roots.checks());
             defer build_job.destroyHost(host);
             const admitted = try host.admitRuntime(self.allocator, code, reference.digest);
             defer releaseRuntime(host, admitted);
@@ -289,7 +289,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (try compilerFact(self, fact)) return;
             const ancestor_bytes = try source.object(a, d.ancestor, null);
             defer a.free(ancestor_bytes);
-            const host = try build_job.inspectionHost(self.allocator);
+            const host = try build_job.inspectionHost(self.allocator, self.roots.checks());
             defer build_job.destroyHost(host);
             const ancestor =
                 try host.admitRuntime(self.allocator, ancestor_bytes, d.ancestor.digest);

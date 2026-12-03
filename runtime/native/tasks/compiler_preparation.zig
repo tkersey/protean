@@ -120,6 +120,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     guest,
                     section,
                     page,
+                    self.roots.checks(),
                 ),
                 else => return err,
             };
@@ -127,7 +128,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return switch (outcome.value) {
                 .bytes => |text| wp.page(a, text, page),
                 .refused => |refusal| refusal.raise(),
-                .failed => construction.semanticSource(a, runtime, guest, section, page),
+                .failed => construction.semanticSource(
+                    a,
+                    runtime,
+                    guest,
+                    section,
+                    page,
+                    self.roots.checks(),
+                ),
             };
         }
         fn sectionOutcome(
@@ -198,7 +206,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return .{ .schema = schema, .value = try a.dupe(u8, value.value) };
             };
             if (store(self).transaction) return error.CompilerPreparationRequired;
-            const result = try construction.semanticModuleValue(a, runtime, module, references);
+            const checks = self.roots.checks();
+            const result =
+                try construction.semanticModuleValue(a, runtime, module, references, checks);
             errdefer {
                 a.free(result.schema);
                 a.free(result.value);
@@ -655,7 +665,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             }
                         }
                         const code = try source.object(a, saved.value.artifact, null);
-                        const host = try build_job.inspectionHost(a);
+                        const host = try build_job.inspectionHost(a, self.roots.checks());
                         defer build_job.destroyHost(host);
                         const digest = saved.value.artifact.digest;
                         const admitted = try host.admitRuntime(a, code, digest);

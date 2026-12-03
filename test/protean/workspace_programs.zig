@@ -4589,6 +4589,49 @@ test "workspace commands reuse worker runtime validation across realization, sta
     try withContextOwner(workerValidationReuse);
 }
 
+test "workspace commands share one check ledger across execution, inspection and source export" {
+    try withContextOwner(sharedCheckLedger);
+}
+
+fn sharedCheckLedger(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const host = service.recordingHost();
+    const packaged = try support.packagedRuntime(service.roots, a);
+    const exported =
+        try kosmos.Compiler.exportSource(a, packaged, native.testing.digest(packaged), .{});
+    const ancestor = try service.roots.retainRuntime();
+    defer support.expectCleanup(host.releaseRuntime(ancestor));
+    const proposal: @FieldType(native.program_construction.CandidateDocument, "proposal") = .{
+        .selected = exported.source.lowering.selected.module,
+        .steps = &.{},
+    };
+    const derived = try host.deriveRecord(ancestor, a, fixture.assets.image, proposal, .{});
+    const identity = native.testing.digest(derived);
+    const candidate = try host.admitRuntime(a, derived, identity);
+    defer support.expectCleanup(host.releaseRuntime(candidate));
+    try host.validateRuntimeAgainst(candidate, ancestor, a, .{});
+    const checks = service.roots.checks();
+    const validated = kosmos.Diagnostics.checkStatistics(checks);
+    const inspector = try native.testing.workspace_build.inspectionHost(a, checks);
+    defer native.testing.workspace_build.destroyHost(inspector);
+    const copy = try inspector.admitRuntime(a, derived, identity);
+    defer support.expectCleanup(inspector.releaseRuntime(copy));
+    try inspector.validateRuntime(copy, a, .{});
+    const inspected = kosmos.Diagnostics.checkStatistics(checks);
+    try std.testing.expectEqual(validated.hits + 1, inspected.hits);
+    try std.testing.expectEqual(validated.misses, inspected.misses);
+    const guest: native.testing.state.Reference = .{ .digest = identity, .bytes = 0 };
+    const text = try native.program_construction.semanticText(a, derived, guest, .generic, checks);
+    try std.testing.expect(text.len != 0);
+    const exporting = kosmos.Diagnostics.checkStatistics(checks);
+    try std.testing.expectEqual(inspected.misses, exporting.misses);
+    try std.testing.expectEqual(inspected.exports.?.misses, exporting.exports.?.misses);
+    try std.testing.expectEqual(inspected.lineages.?.misses, exporting.lineages.?.misses);
+    const before = inspected.exports.?.hits + inspected.lineages.?.hits;
+    try std.testing.expect(exporting.exports.?.hits + exporting.lineages.?.hits > before);
+}
+
 fn withContextOwner(comptime exercise: anytype) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;

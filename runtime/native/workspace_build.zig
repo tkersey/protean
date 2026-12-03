@@ -283,8 +283,10 @@ fn runDerive(ctx: registry.Context, input: DeriveInput) ![]u8 {
     } });
 }
 
-pub fn inspectionHost(a: std.mem.Allocator) !*kosmos.Host {
-    return kosmos.Host.create(a, .{ .prepared = 0, .resident = 0, .runtime = 2 });
+pub fn inspectionHost(a: std.mem.Allocator, checks: ?*kosmos.Checks) !*kosmos.Host {
+    const capacities: kosmos.Host.Capacities = .{ .prepared = 0, .resident = 0, .runtime = 2 };
+    const shared = checks orelse return kosmos.Host.create(a, capacities);
+    return kosmos.Host.createWithChecks(a, capacities, shared);
 }
 
 pub fn destroyHost(host: *kosmos.Host) void {
@@ -300,7 +302,7 @@ fn admit(host: *kosmos.Host, a: std.mem.Allocator, bytes: []const u8) !kosmos.Ru
 fn derive(ctx: registry.Context, input: DeriveInput) ![]u8 {
     const a = ctx.allocator;
     try ctx.checkCancellation();
-    const host = try inspectionHost(a);
+    const host = try inspectionHost(a, null);
     defer destroyHost(host);
     const ancestor = try admit(host, a, input.ancestor.bytes);
     const root = try host.approvedRootIdentity(ancestor);
@@ -350,7 +352,7 @@ fn runValidate(ctx: registry.Context, input: ValidateInput) ![]u8 {
 fn validate(ctx: registry.Context, input: ValidateInput) !void {
     const a = ctx.allocator;
     try ctx.checkCancellation();
-    const host = try inspectionHost(a);
+    const host = try inspectionHost(a, null);
     defer destroyHost(host);
     const ancestor = try admit(host, a, input.ancestor.bytes);
     const candidate = try admit(host, a, input.candidate.bytes);

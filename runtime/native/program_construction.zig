@@ -177,10 +177,11 @@ pub fn semanticSource(
     guest: @import("state.zig").Reference,
     section: contracts.workspace.SemanticSection,
     page: contracts.workspace.Page,
+    checks: ?*kosmos.Checks,
 ) !@import("json.zig").Value {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const exported = try exportSource(arena.allocator(), runtime);
+    const exported = try exportSource(arena.allocator(), runtime, checks);
     const bundle = exported.source.lowering;
     return switch (section) {
         .summary => blk: {
@@ -218,11 +219,12 @@ pub fn semanticText(
     runtime: []const u8,
     guest: @import("state.zig").Reference,
     section: contracts.workspace.SemanticSection,
+    checks: ?*kosmos.Checks,
 ) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const exported = try exportSource(scratch, runtime);
+    const exported = try exportSource(scratch, runtime, checks);
     const bundle = exported.source.lowering;
     return switch (section) {
         .summary => a.dupe(u8, try semanticSummary(scratch, bundle, exported.approved_root, guest)),
@@ -255,9 +257,16 @@ fn semanticModuleText(a: std.mem.Allocator, module: horos.source.Module) ![]u8 {
     return records.serializeRecord(records.Document, a, .{ .version = 1, .module = module });
 }
 
-fn exportSource(arena: std.mem.Allocator, runtime: []const u8) !kosmos.Compiler.ExportedSource {
+fn exportSource(
+    arena: std.mem.Allocator,
+    runtime: []const u8,
+    checks: ?*kosmos.Checks,
+) !kosmos.Compiler.ExportedSource {
     const identity = @import("store.zig").digest(runtime);
-    const exported = try kosmos.Compiler.exportSource(arena, runtime, identity, .{});
+    const exported = if (checks) |shared|
+        try kosmos.Compiler.exportSourceWithChecks(arena, runtime, identity, .{}, shared)
+    else
+        try kosmos.Compiler.exportSource(arena, runtime, identity, .{});
     if (exported.source != .lowering) return error.InvalidRuntime;
     return exported;
 }
@@ -355,10 +364,11 @@ pub fn semanticModuleValue(
     runtime: []const u8,
     selection: contracts.workspace.SemanticModule,
     references: bool,
+    checks: ?*kosmos.Checks,
 ) !SemanticValue {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const exported = (try exportSource(arena.allocator(), runtime)).source.lowering;
+    const exported = (try exportSource(arena.allocator(), runtime, checks)).source.lowering;
     var extracted: ?horos.source.slice.Output = null;
     defer if (extracted) |*owned| owned.deinit();
     const module = switch (selection) {

@@ -147,7 +147,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const code = try store(self).object(a, ref, null);
             defer a.free(code);
             const build = @import("../workspace_build.zig");
-            const host = try build.inspectionHost(self.allocator);
+            const host = try build.inspectionHost(self.allocator, self.roots.checks());
             defer build.destroyHost(host);
             const admitted = try host.admitRuntime(self.allocator, code, root);
             defer releaseRuntime(host, admitted);
