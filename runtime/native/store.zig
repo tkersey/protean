@@ -172,8 +172,26 @@ pub fn Record(comptime kind: []const u8) type {
         .placement_behavior => @import("placement.zig").BehaviorRecord,
     };
 }
+pub const HeldSends = struct {
+    pub const Witness = @import("namespace.zig").HeldWitness;
+    attempts: [Witness.capacity]Digest = undefined,
+    count: usize = 0,
+    seal: ?Witness = null,
+
+    fn witness(self: *HeldSends, device: *@import("durability.zig").Device) void {
+        if (self.count == 0) return;
+        const seal = self.seal orelse return;
+        seal.record(device, self.attempts[0..self.count]) catch |err| {
+            std.log.warn("fence could not witness its held sends: {s}", .{@errorName(err)});
+            return;
+        };
+        self.count = 0;
+    }
+};
+
 pub const Store = struct {
     send_gate: @import("registry.zig").SendGate = .{},
+    held_sends: HeldSends = .{},
 
     allocator: std.mem.Allocator,
     database: *sqlite.Database,
@@ -258,6 +276,18 @@ pub const Store = struct {
             "CREATE TABLE IF NOT EXISTS unsealed_dispatches(" ++
                 "attempt BLOB PRIMARY KEY CHECK(length(attempt)=32)) WITHOUT ROWID",
         );
+    }
+
+    pub fn adoptHeldSends(self: *Store, attempts: []const Digest) !void {
+        std.debug.assert(!self.database.inTransaction());
+        if (attempts.len == 0) return;
+        try self.database.exec("BEGIN IMMEDIATE;");
+        errdefer self.database.exec("ROLLBACK;") catch self.fence();
+        for (attempts) |attempt| try self.database.run(
+            "INSERT OR IGNORE INTO unsealed_dispatches(attempt) VALUES(?)",
+            &.{.{ .blob = &attempt }},
+        );
+        try self.database.exec("COMMIT;");
     }
 
     pub fn rememberUnsealedDispatch(self: *Store, attempt: Digest) !void {
@@ -361,15 +391,21 @@ pub const Store = struct {
         self.retention_epoch = null;
         self.retention_image = null;
         self.integrity_epoch = std.math.add(u64, self.integrity_epoch, 1) catch {
-            self.send_gate.close();
+            self.closeSends();
             self.fenced = true;
             return;
         };
     }
+    pub fn closeSends(self: *Store) void {
+        const held = &self.held_sends;
+        const count = self.send_gate.close(held.attempts[held.count..]);
+        held.count += count;
+    }
     pub fn fence(self: *Store) void {
-        self.send_gate.close();
+        self.closeSends();
         if (!self.fenced) self.invalidateIntegrity();
         self.fenced = true;
+        self.held_sends.witness(self.database.device());
     }
     fn invalidateTransition(self: *Store) void {
         self.object_cache.clear();
@@ -378,7 +414,7 @@ pub const Store = struct {
 
     fn nextValidationEpoch(self: *Store) u64 {
         return std.math.add(u64, @max(self.transition_epoch, self.validation_epoch), 1) catch {
-            self.send_gate.close();
+            self.closeSends();
             self.fenced = true;
             return 0;
         };

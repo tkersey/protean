@@ -231,6 +231,85 @@ fn walkDirectory(
     return dir;
 }
 
+pub const HeldWitness = struct {
+    directory: c_int,
+    lock: c_int,
+
+    pub const capacity = 64;
+    const start = 4096;
+    const magic = "AGNHS001";
+    const attempts_start = 56;
+    const Bytes = [attempts_start + capacity * 32 + 32]u8;
+
+    fn open(dir: c_int) !c_int {
+        const fd = try openFile(dir, "seal", c.O_RDWR);
+        errdefer _ = c.close(fd);
+        if ((try regular(fd)).st_size != Namespace.seal_size) return error.CorruptState;
+        return fd;
+    }
+
+    fn sealed(fd: c_int) !journal.Head {
+        var latest: ?journal.Head = null;
+        for (0..2) |index| if (try Namespace.readSlot(fd, index)) |head| {
+            if (latest == null or head.generation > latest.?.generation) latest = head;
+        };
+        return latest orelse error.CorruptState;
+    }
+
+    pub fn record(
+        self: HeldWitness,
+        device: *durability.Device,
+        attempts: []const [32]u8,
+    ) !void {
+        std.debug.assert(attempts.len != 0 and attempts.len <= capacity);
+        const fd = try open(self.directory);
+        defer _ = c.close(fd);
+        const head = try sealed(fd);
+        var bytes: Bytes = @splat(0);
+        @memcpy(bytes[0..8], magic);
+        std.mem.writeInt(u64, bytes[8..16], head.generation, .little);
+        @memcpy(bytes[16..48], &head.digest);
+        std.mem.writeInt(u64, bytes[48..56], attempts.len, .little);
+        for (attempts, 0..) |attempt, index|
+            @memcpy(bytes[attempts_start + index * 32 ..][0..32], &attempt);
+        Sha256.hash(bytes[0 .. bytes.len - 32], bytes[bytes.len - 32 ..][0..32], .{});
+        durability.observe(.held, .write);
+        try writeAt(fd, &bytes, start);
+        var degraded = false;
+        try device.stabilize(fd, self.lock, &degraded, .held);
+    }
+
+    fn held(fd: c_int, bytes: *const Bytes) !usize {
+        if (!std.mem.eql(u8, bytes[0..8], magic)) return 0;
+        var checksum: [32]u8 = undefined;
+        Sha256.hash(bytes[0 .. bytes.len - 32], &checksum, .{});
+        if (!std.mem.eql(u8, bytes[bytes.len - 32 ..], &checksum)) return 0;
+        const count = std.mem.readInt(u64, bytes[48..56], .little);
+        if (count > capacity) return 0;
+        const head = try sealed(fd);
+        if (std.mem.readInt(u64, bytes[8..16], .little) != head.generation or
+            !std.mem.eql(u8, bytes[16..48], &head.digest)) return 0;
+        return @intCast(count);
+    }
+
+    fn adopt(namespace: *Namespace) !void {
+        const fd = try open(namespace.directory);
+        defer _ = c.close(fd);
+        var bytes: Bytes = undefined;
+        try readAt(fd, &bytes, start);
+        if (std.mem.allEqual(u8, &bytes, 0)) return;
+        var attempts: [capacity][32]u8 = undefined;
+        const count = try held(fd, &bytes);
+        for (attempts[0..count], 0..) |*attempt, index|
+            attempt.* = bytes[attempts_start + index * 32 ..][0..32].*;
+        try namespace.store.adoptHeldSends(attempts[0..count]);
+        const erased: Bytes = @splat(0);
+        durability.observe(.held, .write);
+        try writeAt(fd, &erased, start);
+        try namespace.stabilize(fd, namespace.lock, .held);
+    }
+};
+
 pub const Namespace = struct {
     pub const AuditTaskView = @import("namespace_audit.zig").AuditTaskView;
 
@@ -361,6 +440,8 @@ pub const Namespace = struct {
         };
         errdefer self.store.deinit();
         self.store.send_gate.io = io;
+        self.store.held_sends.seal = .{ .directory = dir, .lock = lock };
+        if (!fresh) try HeldWitness.adopt(&self);
         try self.recover(fresh);
         return self;
     }
@@ -608,7 +689,7 @@ pub const Namespace = struct {
     }
 
     pub fn fence(self: *Namespace) void {
-        self.store.send_gate.close();
+        self.store.closeSends();
         self.store.rollback();
         if (!self.store.fenced) self.barrier() catch |err| {
             std.log.warn("fence could not seal the preceding batch: {s}", .{@errorName(err)});

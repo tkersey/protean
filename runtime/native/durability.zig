@@ -2,7 +2,18 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("native_c");
 
-pub const Point = enum { opening, probe, head, seal, seal_entry, ready, removal, sqlite, witness };
+pub const Point = enum {
+    opening,
+    probe,
+    head,
+    seal,
+    seal_entry,
+    ready,
+    removal,
+    sqlite,
+    witness,
+    held,
+};
 pub const Event = struct {
     point: Point,
     action: enum { stable, cached, declared, write },

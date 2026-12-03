@@ -212,6 +212,31 @@ pub const SendGate = struct {
     generation: u64 = staged,
     signal: std.atomic.Value(Signal) = .init(.held),
     io: ?std.Io = null,
+    authorized: ?*Send = null,
+
+    pub const Send = struct {
+        gate: ?*SendGate = null,
+        attempt: [32]u8 = undefined,
+        handed: bool = false,
+        next: ?*Send = null,
+
+        pub fn retire(send: *Send) void {
+            const gate = send.gate orelse return;
+            var link = &gate.authorized;
+            while (link.*) |item| : (link = &item.next) {
+                if (item != send) continue;
+                link.* = send.next;
+                break;
+            }
+            send.* = .{};
+        }
+    };
+
+    pub fn authorize(self: *SendGate, send: *Send, attempt: [32]u8) void {
+        send.retire();
+        send.* = .{ .gate = self, .attempt = attempt, .next = self.authorized };
+        self.authorized = send;
+    }
 
     pub fn hold(self: *SendGate) void {
         self.publish(staged);
@@ -221,13 +246,28 @@ pub const SendGate = struct {
         if (self.generation == fenced or self.generation == next) return;
         if (self.io) |io| self.handoff.lockUncancelable(io);
         defer if (self.io) |io| self.handoff.unlock(io);
+        self.advance(next);
+    }
+
+    fn advance(self: *SendGate, next: u64) void {
         self.generation = next;
         if (self.signal.swap(if (next == staged) .held else .released, .release) == .waiting)
             self.io.?.futexWake(Signal, &self.signal.raw, std.math.maxInt(u32));
     }
 
-    pub fn close(self: *SendGate) void {
-        self.publish(fenced);
+    pub fn close(self: *SendGate, held: [][32]u8) usize {
+        if (self.generation == fenced) return 0;
+        if (self.io) |io| self.handoff.lockUncancelable(io);
+        defer if (self.io) |io| self.handoff.unlock(io);
+        self.advance(fenced);
+        var count: usize = 0;
+        var item = self.authorized;
+        while (item) |send| : (item = send.next) {
+            if (send.handed or count == held.len) continue;
+            held[count] = send.attempt;
+            count += 1;
+        }
+        return count;
     }
 
     pub fn seal(self: *SendGate, generation: u64) void {
@@ -240,16 +280,17 @@ pub const SendGate = struct {
         call: OriginalCall,
         ctx: Context,
         sealed_at: u64,
+        send: *Send,
         invoked: *bool,
         observed_hold: ?*std.Io.Event,
     ) !Acquisition {
-        std.debug.assert(sealed_at > 0);
+        std.debug.assert(sealed_at > 0 and send.gate == self);
         const io = ctx.io;
         while (true) { // tiger: event-loop
             try self.handoff.lockShared(io);
             const value = self.generation;
             if (value != staged and value != fenced and value - 1 >= sealed_at)
-                return call.receive(ctx, &self.handoff, invoked);
+                return call.receive(ctx, &self.handoff, send, invoked);
             if (value == staged) self.signal.store(.waiting, .release);
             self.handoff.unlockShared(io);
             if (value == fenced) return error.StorageUnavailable;
@@ -283,19 +324,26 @@ pub const OriginalCall = struct {
         call: OriginalCall,
         ctx: Context,
         handoff: *std.Io.RwLock,
+        send: *SendGate.Send,
         invoked: *bool,
     ) !Acquisition {
         return switch (call.adapter) {
-            .capture => |capture| capture(accept(ctx, handoff, invoked), call.bytes),
+            .capture => |capture| capture(accept(ctx, handoff, send, invoked), call.bytes),
             .invoke => |invoke| .{ .captured = try invoke(
-                accept(ctx, handoff, invoked),
+                accept(ctx, handoff, send, invoked),
                 call.bytes,
             ) },
         };
     }
 
-    fn accept(ctx: Context, handoff: *std.Io.RwLock, invoked: *bool) Context {
-        std.debug.assert(!invoked.*);
+    fn accept(
+        ctx: Context,
+        handoff: *std.Io.RwLock,
+        send: *SendGate.Send,
+        invoked: *bool,
+    ) Context {
+        std.debug.assert(!invoked.* and !send.handed);
+        send.handed = true;
         invoked.* = true;
         handoff.unlockShared(ctx.io);
         return ctx;

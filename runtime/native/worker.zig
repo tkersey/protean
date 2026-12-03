@@ -60,6 +60,7 @@ pub const Worker = struct {
     arena: std.heap.ArenaAllocator = undefined,
     work: tasks.Work = undefined,
     send_gate: *registry.SendGate = undefined,
+    send: registry.SendGate.Send = .{},
     send_probe: if (@import("builtin").is_test) ?*SendProbe else void =
         if (@import("builtin").is_test) null else {},
     authority: registry.Authority = undefined,
@@ -90,6 +91,7 @@ pub const Worker = struct {
     }
     pub fn deinit(self: *Worker, a: std.mem.Allocator) !void {
         if (self.future != null) return error.Busy;
+        self.send.retire();
         try self.tools.deinit();
         a.destroy(self);
     }
@@ -119,11 +121,18 @@ pub const Worker = struct {
         self.joined.reset();
         self.cancellation.store(false, .release);
         self.cancel_future = null;
+        if (handsOriginal(issued.*)) self.send_gate.authorize(&self.send, issued.attempt);
         self.future = self.io.concurrent(execute, .{self}) catch |err| {
+            self.send.retire();
             self.arena.deinit();
             return err;
         };
         issued.started = true;
+    }
+
+    fn handsOriginal(work: tasks.Work) bool {
+        return work.recovery == null and work.operation != .workspace_build and
+            work.operation != .frozen_capture;
     }
     fn rederiveWork(
         self: *Worker,
@@ -253,6 +262,7 @@ pub const Worker = struct {
             send,
             ctx,
             self.work.sealed_at,
+            &self.send,
             &self.invoked,
             if (probe) |control| &control.held else null,
         );
@@ -312,6 +322,7 @@ pub const Worker = struct {
     /// Called after join and durable result/unknown publication by the owner.
     pub fn release(self: *Worker) !void {
         if (self.future != null) return error.Busy;
+        self.send.retire();
         self.arena.deinit();
         self.result = null;
         self.failure = null;

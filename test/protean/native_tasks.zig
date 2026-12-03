@@ -5324,7 +5324,25 @@ const SendHandoff = struct {
         }
     }
 
+    fn hand(
+        fixture: *FairSchedulingFixture,
+        worker: *Worker,
+        probe: *Worker.SendProbe,
+        task: [16]u8,
+    ) !void {
+        FairCapture.gate = .{};
+        FairCapture.gate.hold(0, task);
+        probe.proceed.set(fixture.io);
+        for (0..30_000) |_| {
+            if (FairCapture.gate.entered.load(.acquire) == 1) break;
+            try fixture.io.sleep(.fromMilliseconds(1), .awake);
+        } else return error.SendNotHanded;
+        try std.testing.expect(!worker.finished());
+        try std.testing.expectEqual(1, @atomicLoad(usize, &FairCapture.acquisitions, .acquire));
+    }
+
     fn close(fixture: *FairSchedulingFixture, session: *Session, probe: *Worker.SendProbe) void {
+        FairCapture.gate.release(0);
         probe.proceed.set(fixture.io);
         if (!fixture.namespace.store.fenced) expectCleanup(session.barrier());
         const worker = session.slots[0].worker.?;
@@ -5375,11 +5393,15 @@ test "public session holds an authorized send until staged work seals" {
 
 const FencedAttempt = struct { task: [16]u8, occurrence: [32]u8, attempt: [32]u8 };
 
-fn fenceAuthorizedSend(fixture: *FairSchedulingFixture) !FencedAttempt {
+const Handoff = enum { held, handed };
+
+fn fenceAuthorizedSend(fixture: *FairSchedulingFixture, handoff: Handoff) !FencedAttempt {
     var probe: native.testing.Worker.SendProbe = .{};
     var session = try SendHandoff.Session.init(&fixture.service);
     defer SendHandoff.close(fixture, &session, &probe);
     const task = try SendHandoff.start(fixture, &session, &probe);
+    if (handoff == .handed)
+        try SendHandoff.hand(fixture, session.slots[0].worker.?, &probe, task);
     _ = try fixture.service.submit(fixture.frame, "denied-peer", 0);
     try fixture.namespace.store.database.exec("PRAGMA query_only=ON;");
     errdefer if (!fixture.namespace.store.fenced) {
@@ -5400,9 +5422,12 @@ fn fenceAuthorizedSend(fixture: *FairSchedulingFixture) !FencedAttempt {
         .attempt = worker.work.attempt,
     };
     probe.proceed.set(fixture.io);
+    FairCapture.gate.release(0);
     try worker.completion().waitTimeout(fixture.io, SendHandoff.timeout);
-    try std.testing.expectEqual(0, FairCapture.acquisitions);
-    try std.testing.expectEqual(.not_sent, worker.result.?);
+    try std.testing.expectEqual(@intFromBool(handoff == .handed), FairCapture.acquisitions);
+    const Outcome = @TypeOf(std.meta.activeTag(worker.result.?));
+    const outcome: Outcome = if (handoff == .handed) .acquired else .not_sent;
+    try std.testing.expectEqual(outcome, std.meta.activeTag(worker.result.?));
     if (session.collect(fixture.frame, false)) |result| {
         try std.testing.expectEqual(.completed, result);
     } else |err| try std.testing.expectEqual(error.StorageUnavailable, err);
@@ -5416,25 +5441,48 @@ test "public session prevents an authorized send after a storage fence" {
     try fixture.initAssets();
     try fixture.initHandlers();
     try fixture.initOwner();
-    _ = try fenceAuthorizedSend(&fixture);
+    _ = try fenceAuthorizedSend(&fixture, .held);
 }
 
-test "public session reopens a fenced unsent attempt as unknown without sending it" {
+test "public session reopens a fenced unsent attempt as definitely not sent" {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fixture.initAssets();
     try fixture.initHandlers();
     try fixture.initOwner();
-    const pending = try fenceAuthorizedSend(&fixture);
+    const pending = try fenceAuthorizedSend(&fixture, .held);
     try sessionPublicationReopen(&fixture);
     const a = fixture.frame;
     var task = try fixture.service.task(a, pending.task);
     defer task.deinit();
     try std.testing.expectEqual(pending.occurrence, task.value.current_occurrence.?);
     const saved = try fairOccurrenceRecord(&fixture, pending.task, pending.occurrence);
+    var page = try fixture.service.attemptPage(a, pending.task, task.value.revision, null, 1);
+    defer page.deinit();
+    try std.testing.expectEqual(1, page.attempts.len);
+    try std.testing.expectEqual(pending.attempt, page.attempts[0].id);
+    try std.testing.expectEqual(.not_sent, std.meta.activeTag(saved.state));
+    try std.testing.expectEqual(pending.attempt, saved.state.not_sent.id);
+    const capture = page.attempts[0].capture orelse return error.MissingNonTransmissionEvidence;
+    try std.testing.expectEqual(.definitely_not_sent, capture.disposition);
+    try std.testing.expectEqual(0, FairCapture.acquisitions);
+}
+
+test "public session reopens a send handed before the fence as unknown" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const pending = try fenceAuthorizedSend(&fixture, .handed);
+    try sessionPublicationReopen(&fixture);
+    var task = try fixture.service.task(fixture.frame, pending.task);
+    defer task.deinit();
+    try std.testing.expectEqual(pending.occurrence, task.value.current_occurrence.?);
+    const saved = try fairOccurrenceRecord(&fixture, pending.task, pending.occurrence);
     try std.testing.expectEqual(.unknown, std.meta.activeTag(saved.state));
     try std.testing.expectEqual(pending.attempt, saved.state.unknown.id);
-    try std.testing.expectEqual(0, FairCapture.acquisitions);
+    try std.testing.expectEqual(1, FairCapture.acquisitions);
 }
 
 test "worker start rejects unsealed and stale attempts and executes the retained dispatch" {
