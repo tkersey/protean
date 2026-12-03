@@ -46,6 +46,9 @@ const PlacementJob = task_types.PlacementJob;
 const PlacementPending = task_types.PlacementPending;
 const RuntimeCache = task_types.RuntimeCache;
 
+pub var isolated_checks: if (@import("builtin").is_test) ?*kosmos.Checks else void =
+    if (@import("builtin").is_test) null else {};
+
 pub fn Service(comptime Types: type) type {
     return struct {
         const Self = @This();
@@ -143,6 +146,10 @@ pub fn Service(comptime Types: type) type {
         }
         pub fn recordingHost(self: *Self) *kosmos.Host {
             return kosmos.recordingHost(self.roots.host());
+        }
+        pub fn workChecks(self: *Self) *kosmos.Checks {
+            if (comptime @import("builtin").is_test) if (isolated_checks) |held| return held;
+            return self.roots.checks();
         }
         pub fn prepareStoredProgram(
             self: *Self,

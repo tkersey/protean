@@ -145,6 +145,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .task_id = &task_name,
                 .profile = self.profile.bytes,
                 .environment = self.profile.environment,
+                .checks = self.workChecks(),
             };
             const prompt = try canonical(
                 a,

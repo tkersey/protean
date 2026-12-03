@@ -150,6 +150,8 @@ test "Responses cancellation before transport is definitely not sent" {
         .tenant = "fixture",
         .inference = true,
     };
+    const checks = try native.kosmos.Checks.create();
+    defer checks.release();
     const ctx: native.registry.Context = .{
         .allocator = std.testing.allocator,
         .io = std.testing.io,
@@ -157,6 +159,7 @@ test "Responses cancellation before transport is definitely not sent" {
         .task_id = "fixture",
         .profile = "{}",
         .environment = null,
+        .checks = checks,
         .cancellation = &cancelled,
     };
     const result = try Adapter.acquire(ctx, "{}");

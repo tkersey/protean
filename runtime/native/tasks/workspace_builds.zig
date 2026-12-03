@@ -713,6 +713,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .task_id = &task_name,
                 .profile = self.profile.bytes,
                 .environment = null,
+                .checks = self.workChecks(),
             }, input);
             defer a.free(expected_bytes);
             var expected = try build_job.decodeOutput(a, expected_bytes);
@@ -792,6 +793,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .task_id = &task_name,
                 .profile = self.profile.bytes,
                 .environment = null,
+                .checks = self.workChecks(),
             }, input_bytes);
             defer a.free(output_bytes);
             var input = try contracts.decodeOwned(build_job.Input, a, input_bytes);

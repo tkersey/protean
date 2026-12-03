@@ -177,7 +177,7 @@ pub fn semanticSource(
     guest: @import("state.zig").Reference,
     section: contracts.workspace.SemanticSection,
     page: contracts.workspace.Page,
-    checks: ?*kosmos.Checks,
+    checks: *kosmos.Checks,
 ) !@import("json.zig").Value {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -219,7 +219,7 @@ pub fn semanticText(
     runtime: []const u8,
     guest: @import("state.zig").Reference,
     section: contracts.workspace.SemanticSection,
-    checks: ?*kosmos.Checks,
+    checks: *kosmos.Checks,
 ) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -260,13 +260,11 @@ fn semanticModuleText(a: std.mem.Allocator, module: horos.source.Module) ![]u8 {
 fn exportSource(
     arena: std.mem.Allocator,
     runtime: []const u8,
-    checks: ?*kosmos.Checks,
+    checks: *kosmos.Checks,
 ) !kosmos.Compiler.ExportedSource {
     const identity = @import("store.zig").digest(runtime);
-    const exported = if (checks) |shared|
-        try kosmos.Compiler.exportSourceWithChecks(arena, runtime, identity, .{}, shared)
-    else
-        try kosmos.Compiler.exportSource(arena, runtime, identity, .{});
+    const exported =
+        try kosmos.Compiler.exportSourceWithChecks(arena, runtime, identity, .{}, checks);
     if (exported.source != .lowering) return error.InvalidRuntime;
     return exported;
 }
@@ -364,7 +362,7 @@ pub fn semanticModuleValue(
     runtime: []const u8,
     selection: contracts.workspace.SemanticModule,
     references: bool,
-    checks: ?*kosmos.Checks,
+    checks: *kosmos.Checks,
 ) !SemanticValue {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();

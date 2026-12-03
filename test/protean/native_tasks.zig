@@ -1097,6 +1097,7 @@ const OwnerRecoveryFixture = struct {
             .task_id = "test",
             .profile = self.profile.bytes,
             .environment = self.profile.environment,
+            .checks = self.service.workChecks(),
         };
         if (self.captured and !self.retried) {
             try self.service.notSent(self.frame, work);
@@ -2313,6 +2314,7 @@ fn presentReferenceQuestion(a: std.mem.Allocator, service: *native.tasks.Service
                 .task_id = "test",
                 .profile = service.profile.bytes,
                 .environment = service.profile.environment,
+                .checks = service.workChecks(),
             };
             const reply = try step.work.entry.declaration.invoke.?(
                 ctx,
@@ -5951,11 +5953,12 @@ test "public session prepared source sections page identically to streamed rende
 const PreparationPool = native.testing.preparation.Preparations;
 const PreparationRequest = native.testing.preparation.Request;
 
-fn sourceRequest(runtime: []const u8, key: u8) PreparationRequest {
+fn sourceRequest(checks: *kosmos.Checks, runtime: []const u8, key: u8) PreparationRequest {
     return .{ .render = .{
         .runtime = runtime,
         .guest = .{ .bytes = key, .digest = @splat(key) },
         .section = .{ .summary = .{} },
+        .checks = checks,
     } };
 }
 
@@ -6070,14 +6073,15 @@ test "queued preparation inputs share the byte limit with results held for reade
     const pool = &fixture.service.preparations;
     const support = @import("workspace_test_support.zig");
     const runtime = try support.packagedRuntime(fixture.service.roots, fixture.frame);
+    const checks = fixture.service.roots.checks();
     pool.bytes_max = runtime.len * 2;
     for ([_]u8{ 1, 2 }) |key| {
         pool.current = .{ .task = @splat(key) };
-        try pool.request(@splat(key), sourceRequest(runtime, key));
+        try pool.request(@splat(key), sourceRequest(checks, runtime, key));
         try expectPreparationBytes(pool);
     }
     pool.current = .{ .task = @splat(3) };
-    const third = sourceRequest(runtime, 3);
+    const third = sourceRequest(checks, runtime, 3);
     try std.testing.expectError(error.PreparationCapacity, pool.request(@splat(3), third));
     const immediate = try pool.prepare(@splat(3), third);
     defer immediate.deinit();
@@ -6095,7 +6099,7 @@ test "queued preparation inputs share the byte limit with results held for reade
     try std.testing.expectEqual(2, pool.deliveries.items.len);
     try std.testing.expect(pool.bytes > 0);
     pool.bytes_max = pool.bytes;
-    const last = sourceRequest(runtime, 4);
+    const last = sourceRequest(checks, runtime, 4);
     const uncached = try pool.prepare(@splat(4), last);
     defer uncached.deinit();
     try std.testing.expect(uncached.owned);
@@ -6104,7 +6108,7 @@ test "queued preparation inputs share the byte limit with results held for reade
     for ([_]u8{ 1, 2 }) |key| {
         pool.current = .{ .task = @splat(key) };
         const delivered = pool.lookup(@splat(key)).?;
-        try checkPreparationText(fixture.a, sourceRequest(runtime, key), delivered.bytes);
+        try checkPreparationText(fixture.a, sourceRequest(checks, runtime, key), delivered.bytes);
         try expectPreparationBytes(pool);
     }
     try std.testing.expectEqual(0, pool.deliveries.items.len);

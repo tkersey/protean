@@ -4253,6 +4253,18 @@ fn captureSemanticSuccess(
     task: native.testing.state.TaskId,
     validation: bool,
 ) !native.testing.state.Capture {
+    return captureSemanticKept(service, a, task, validation, null);
+}
+
+const KeptInput = struct { allocator: std.mem.Allocator, bytes: *[]const u8 };
+
+fn captureSemanticKept(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: native.testing.state.TaskId,
+    validation: bool,
+    kept: ?KeptInput,
+) !native.testing.state.Capture {
     for (0..64) |_| {
         var turn = std.heap.ArenaAllocator.init(a);
         defer turn.deinit();
@@ -4262,6 +4274,7 @@ fn captureSemanticSuccess(
         try std.testing.expectEqualDeep(task, step.work.task);
         const worker = try native.testing.Worker.init(a, service.io);
         defer support.expectCleanup(worker.deinit(a));
+        if (kept) |input| input.bytes.* = try input.allocator.dupe(u8, step.work.prepared.?);
         try worker.start(step.work, service, null);
         while (!worker.finished()) try service.io.sleep(.fromMilliseconds(1), .awake);
         try worker.join();
@@ -4589,6 +4602,21 @@ test "workspace commands reuse worker runtime validation across realization, sta
     try withContextOwner(workerValidationReuse);
 }
 
+test "workspace commands share a worker's durable validation with the owner's checks" {
+    try withContextOwner(durableValidationSharing);
+}
+
+test "workspace commands keep digests, refusals, captures and store bytes without sharing" {
+    var runs: [2]SharingRun = undefined;
+    for (&runs, [_]bool{ true, false }) |*run, shared| {
+        SharingLaw.shared = shared;
+        SharingLaw.run = .{};
+        try withContextOwnerIo(sharingLawRun, FixedIo.open());
+        run.* = SharingLaw.run;
+    }
+    try std.testing.expectEqualDeep(runs[0], runs[1]);
+}
+
 test "workspace commands share one check ledger across execution, inspection and source export" {
     try withContextOwner(sharedCheckLedger);
 }
@@ -4633,8 +4661,11 @@ fn sharedCheckLedger(fixture: anytype) !void {
 }
 
 fn withContextOwner(comptime exercise: anytype) !void {
+    return withContextOwnerIo(exercise, std.testing.io);
+}
+
+fn withContextOwnerIo(comptime exercise: anytype, io: std.Io) !void {
     const a = std.testing.allocator;
-    const io = std.testing.io;
     const protean = @import("protean");
     var compiled = try protean.compile(
         a,
@@ -4832,6 +4863,36 @@ fn workerValidationReuse(fixture: anytype) !void {
         .checkers = &.{kosmos.Compiler.checker_identity},
     };
     defer service.profile = profile;
+    const prepared = try prepareWorkerValidation(fixture);
+    const task = prepared.task;
+    const derived = prepared.derived;
+    const captured = try captureSemanticSuccess(service, fixture.a, task, true);
+    const store = &fixture.namespace.store;
+    try std.testing.expect(store.batch != null);
+    try std.testing.expect(store.validationStamp() != store.contentStamp());
+    try fixture.namespace.barrier();
+    try store.begin();
+    {
+        defer store.rollback();
+        _ = try store.putObject("unrelated rolled-back write");
+    }
+    const runtime = try acquireValidatedRuntime(service, a, captured);
+    try std.testing.expectEqual(@as(u64, 0), service.runtime_compiler_validations);
+    try expectRuntimeSelectionReuse(fixture, task, derived.program, runtime);
+}
+
+const ValidationCandidate = struct { candidate: contracts.workspace.Ref, program: [32]u8 };
+
+const WorkerValidation = struct {
+    task: [16]u8,
+    derived: ValidationCandidate,
+    document: []const u8,
+    proposal: []const u8,
+};
+
+fn prepareWorkerValidation(fixture: anytype) !WorkerValidation {
+    const a = fixture.scratch;
+    const service = fixture.service;
     const code = try support.packagedRuntime(service.roots, a);
     const exported = try kosmos.Compiler.exportSource(a, code, native.testing.digest(code), .{});
     const proposal = try native.source_records.encodeRecord(
@@ -4854,22 +4915,269 @@ fn workerValidationReuse(fixture: anytype) !void {
     const task = parent.receipt.task;
     const derived = try deriveValidationCandidate(service, a, task, document, proposal);
     try std.testing.expectEqualDeep(seeded.candidate, derived.candidate);
-    const captured = try captureSemanticSuccess(service, fixture.a, task, true);
-    const store = &fixture.namespace.store;
-    try std.testing.expect(store.batch != null);
-    try std.testing.expect(store.validationStamp() != store.contentStamp());
-    try fixture.namespace.barrier();
-    try store.begin();
-    {
-        defer store.rollback();
-        _ = try store.putObject("unrelated rolled-back write");
-    }
-    const runtime = try acquireValidatedRuntime(service, a, captured);
-    try std.testing.expectEqual(@as(u64, 0), service.runtime_compiler_validations);
-    try expectRuntimeSelectionReuse(fixture, task, derived.program, runtime);
+    return .{ .task = task, .derived = derived, .document = document, .proposal = proposal };
 }
 
-const ValidationCandidate = struct { candidate: contracts.workspace.Ref, program: [32]u8 };
+fn durableValidationSharing(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const root = try support.packagedRoot(service.roots);
+    const profile = service.profile;
+    service.profile.semantic_construction = .{
+        .roots = &.{root},
+        .checkers = &.{kosmos.Compiler.checker_identity},
+    };
+    defer service.profile = profile;
+    const checks = service.roots.checks();
+    const prepared = try prepareWorkerValidation(fixture);
+    var input: []const u8 = &.{};
+    const before = kosmos.Diagnostics.checkStatistics(checks);
+    const captured =
+        try captureSemanticKept(service, fixture.a, prepared.task, true, .{
+            .allocator = a,
+            .bytes = &input,
+        });
+    const worked = kosmos.Diagnostics.checkStatistics(checks);
+    try std.testing.expect(worked.lineages.?.records > before.lineages.?.records);
+    try std.testing.expect(worked.exports.?.hits > before.exports.?.hits);
+    const runtime = try acquireValidatedRuntime(service, a, captured);
+    const acquired = kosmos.Diagnostics.checkStatistics(checks);
+    const grandchild = try ownerValidatesChild(fixture, prepared, runtime, input);
+    const inherited = kosmos.Diagnostics.checkStatistics(checks);
+    try std.testing.expect(inherited.lineages.?.hits > acquired.lineages.?.hits);
+    try expectNoNewMiss(acquired, inherited);
+    service.checked_workspace_runtimes.clearRetainingCapacity();
+    const validations = service.runtime_compiler_validations;
+    _ = try realizeSelected(service, a, prepared.task, prepared.derived.program, runtime);
+    try std.testing.expect(service.runtime_compiler_validations > validations);
+    const owned = kosmos.Diagnostics.checkStatistics(checks);
+    try std.testing.expectEqual(inherited.lineages.?.records, owned.lineages.?.records);
+    try std.testing.expect(owned.exports.?.hits > inherited.exports.?.hits);
+    try expectNoNewMiss(inherited, owned);
+    try expectWrongAncestorRefused(a, checks, input, grandchild);
+}
+
+fn ownerValidatesChild(
+    fixture: anytype,
+    prepared: WorkerValidation,
+    runtime: contracts.workspace.Ref,
+    validated: []const u8,
+) ![]const u8 {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    var input = try contracts.decodeOwned(native.testing.workspace_build.Input, a, validated);
+    defer input.deinit();
+    const parent = input.value.validate.candidate.bytes;
+    const exported =
+        try kosmos.Compiler.exportSource(a, parent, native.testing.digest(parent), .{});
+    const proposal = try native.source_records.encodeRecord(
+        native.program_construction.CandidateDocument,
+        a,
+        .{ .version = 1, .proposal = .{
+            .selected = exported.source.lowering.selected.module,
+            .steps = &.{},
+        } },
+    );
+    const task = prepared.task;
+    const reply = try service.workspaceCommand(a, "child-derive", task, .{ .program = .{
+        .derive = .{
+            .ancestor = .{ .runtime = runtime },
+            .program = try workspaceRef(a, .program, prepared.derived.program),
+            .proposal = .{ .json_text = .{ .bytes = proposal } },
+        },
+    } });
+    try std.testing.expectEqual(.observed, reply.disposition);
+    const checked = try service.workspaceCommand(a, "child-validate", task, .{
+        .program = .{ .validate = .{ .candidate = reply.evidence.? } },
+    });
+    try std.testing.expectEqual(.observed, checked.disposition);
+    var derived = try service.workspaceCandidate(
+        a,
+        task,
+        try support.nativeIdentity(reply.evidence.?),
+    );
+    defer derived.deinit();
+    return service.namespace.store.object(a, derived.value.description.code, null);
+}
+
+fn expectNoNewMiss(before: anytype, after: anytype) !void {
+    try std.testing.expectEqual(before.lineages.?.misses, after.lineages.?.misses);
+    try std.testing.expectEqual(before.exports.?.misses, after.exports.?.misses);
+}
+
+const FixedIo = struct {
+    var draws: std.atomic.Value(u64) = .init(0);
+    var table: std.Io.VTable = undefined;
+
+    fn open() std.Io {
+        draws.store(0, .monotonic);
+        table = std.testing.io.vtable.*;
+        table.now = now;
+        table.random = random;
+        table.randomSecure = randomSecure;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &table };
+    }
+
+    fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+        return .{ .nanoseconds = 1 << 40 };
+    }
+
+    fn random(_: ?*anyopaque, buffer: []u8) void {
+        var filled: usize = 0;
+        for (0..buffer.len / 32 + 1) |_| {
+            if (filled == buffer.len) return;
+            const draw = draws.fetchAdd(1, .monotonic);
+            var block: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(std.mem.asBytes(&draw), &block, .{});
+            const count = @min(block.len, buffer.len - filled);
+            @memcpy(buffer[filled..][0..count], block[0..count]);
+            filled += count;
+        }
+    }
+
+    fn randomSecure(userdata: ?*anyopaque, buffer: []u8) std.Io.RandomSecureError!void {
+        random(userdata, buffer);
+    }
+};
+
+const SharingRun = struct {
+    candidate: [32]u8 = @splat(0),
+    runtime: [32]u8 = @splat(0),
+    capture: [32]u8 = @splat(0),
+    refusal: [32]u8 = @splat(0),
+    reopened: [32]u8 = @splat(0),
+    heads: [3][32]u8 = @splat(@splat(0)),
+    generations: [3]u64 = @splat(0),
+};
+
+const SharingLaw = struct {
+    var shared: bool = true;
+    var run: SharingRun = .{};
+
+    fn mark(fixture: anytype, index: usize) void {
+        run.heads[index] = fixture.namespace.store.head.digest;
+        run.generations[index] = fixture.namespace.store.head.generation;
+    }
+};
+
+fn sharingLawRun(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const separate = try kosmos.Checks.create();
+    defer separate.release();
+    if (!SharingLaw.shared) native.tasks.isolated_checks = separate;
+    defer native.tasks.isolated_checks = null;
+    const root = try support.packagedRoot(service.roots);
+    const profile = service.profile;
+    const construction: @TypeOf(profile.semantic_construction) = .{
+        .roots = &.{root},
+        .checkers = &.{kosmos.Compiler.checker_identity},
+    };
+    service.profile.semantic_construction = construction;
+    defer service.profile = profile;
+    const run = &SharingLaw.run;
+    const prepared = try prepareWorkerValidation(fixture);
+    const captured = try captureSemanticSuccess(service, fixture.a, prepared.task, true);
+    const runtime = try acquireValidatedRuntime(service, a, captured);
+    run.candidate = native.testing.digest(prepared.derived.candidate.id.bytes);
+    run.runtime = native.testing.digest(runtime.id.bytes);
+    const capture = try contracts.encodeOwned(native.testing.state.Capture, a, captured);
+    run.capture = native.testing.digest(capture);
+    SharingLaw.mark(fixture, 0);
+    run.refusal = try refusedDerive(service, a, prepared.task, prepared.derived.program);
+    SharingLaw.mark(fixture, 1);
+    try reopenSharing(fixture);
+    service.profile.semantic_construction = construction;
+    const seed = try service.submit(a, "reopened", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } });
+    const again = try deriveValidationCandidate(
+        service,
+        a,
+        seed.receipt.task,
+        prepared.document,
+        prepared.proposal,
+    );
+    run.reopened = native.testing.digest(again.candidate.id.bytes);
+    SharingLaw.mark(fixture, 2);
+    const separated = kosmos.Diagnostics.checkStatistics(separate).lineages.?.records;
+    try std.testing.expectEqual(!SharingLaw.shared, separated != 0);
+}
+
+fn refusedDerive(service: anytype, a: std.mem.Allocator, task: [16]u8, program: [32]u8) ![32]u8 {
+    var parent = try service.task(a, task);
+    defer parent.deinit();
+    const reply = service.workspaceCommand(a, "refused-derive", task, .{ .program = .{ .derive = .{
+        .ancestor = .{ .controller = .{ .cut = .{
+            .epoch = parent.value.controller_epoch,
+            .execution_revision = parent.value.execution_revision,
+        } } },
+        .program = try workspaceRef(a, .program, program),
+        .proposal = .{ .json_text = .{ .bytes = "{}" } },
+    } } }) catch |err| return native.testing.digest(@errorName(err));
+    try std.testing.expect(reply.disposition != .admitted);
+    return native.testing.digest(try reply.encodeOwned(a));
+}
+
+fn reopenSharing(fixture: anytype) !void {
+    try fixture.service.close(fixture.a);
+    fixture.service_open.* = false;
+    try fixture.namespace.close();
+    fixture.namespace_open.* = false;
+    fixture.namespace.* = try native.Namespace.open(fixture.a, fixture.io, fixture.path);
+    fixture.namespace_open.* = true;
+    fixture.service.* = try native.tasks.Service(ContextTypes).init(
+        fixture.a,
+        fixture.io,
+        fixture.namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        fixture.profile,
+    );
+    fixture.service_open.* = true;
+}
+
+fn expectWrongAncestorRefused(
+    a: std.mem.Allocator,
+    warm: *kosmos.Checks,
+    prepared: []const u8,
+    grandchild: []const u8,
+) !void {
+    var input = try contracts.decodeOwned(native.testing.workspace_build.Input, a, prepared);
+    defer input.deinit();
+    const child = input.value.validate.candidate.bytes;
+    const root = input.value.validate.ancestor.bytes;
+    const cold = try kosmos.Checks.create();
+    defer cold.release();
+    for ([_]*kosmos.Checks{ warm, cold }) |checks| {
+        try expectAgainst(a, checks, grandchild, root, true);
+        try expectAgainst(a, checks, child, grandchild, true);
+        try expectAgainst(a, checks, root, child, true);
+        try expectAgainst(a, checks, grandchild, child, false);
+    }
+}
+
+fn expectAgainst(
+    a: std.mem.Allocator,
+    checks: *kosmos.Checks,
+    offered: []const u8,
+    parent: []const u8,
+    refused: bool,
+) !void {
+    const build = native.testing.workspace_build;
+    const host = try build.inspectionHost(a, checks);
+    defer build.destroyHost(host);
+    const candidate = try host.admitRuntime(a, offered, native.testing.digest(offered));
+    defer support.expectCleanup(host.releaseRuntime(candidate));
+    const ancestor = try host.admitRuntime(a, parent, native.testing.digest(parent));
+    defer support.expectCleanup(host.releaseRuntime(ancestor));
+    const checked = host.validateRuntimeAgainst(candidate, ancestor, a, .{});
+    if (!refused) return checked;
+    try std.testing.expectError(error.InvalidInput, checked);
+    try std.testing.expectEqualStrings("InvalidAncestor", kosmos.Diagnostics.refusal());
+}
 
 fn deriveValidationCandidate(
     service: anytype,
@@ -4928,15 +5236,13 @@ fn acquireValidatedRuntime(
     return error.MissingValidatedRuntime;
 }
 
-fn expectRuntimeSelectionReuse(
-    fixture: anytype,
+fn realizeSelected(
+    service: anytype,
+    a: std.mem.Allocator,
     task: [16]u8,
     program: [32]u8,
     runtime: contracts.workspace.Ref,
-) !void {
-    const a = fixture.scratch;
-    const service = fixture.service;
-    const store = &fixture.namespace.store;
+) !contracts.workspace.Command {
     const input = try contracts.encodeOwned(struct { u64, u64 }, a, .{ 1071, 462 });
     const started = try service.workspaceStart(a, "base", task, program, input, .{});
     var work = try service.workspaceWork(a, task, started.receipt.workspace.?);
@@ -4950,12 +5256,24 @@ fn expectRuntimeSelectionReuse(
         .realization_revision = work.value.realization_revision,
         .runtime = .{ .selected = runtime },
     });
-    const start: contracts.workspace.Command = .{ .work = .{ .start = .{
+    return .{ .work = .{ .start = .{
         .program = try workspaceRef(a, .program, program),
         .input = .{ .reference = try workspaceRef(a, .value, work.value.input_value.?.digest) },
         .runtime = .{ .selected = runtime },
         .policy = .{},
     } } };
+}
+
+fn expectRuntimeSelectionReuse(
+    fixture: anytype,
+    task: [16]u8,
+    program: [32]u8,
+    runtime: contracts.workspace.Ref,
+) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const store = &fixture.namespace.store;
+    const start = try realizeSelected(service, a, task, program, runtime);
     const warm = try service.workspaceCommand(a, "start-warm", task, start);
     try std.testing.expectEqual(.observed, warm.disposition);
     try std.testing.expectEqual(@as(u64, 0), service.runtime_compiler_validations);

@@ -650,6 +650,7 @@ fn destinationNotification(
         .task_id = "notification-test",
         .profile = env.profile.bytes,
         .environment = env.profile.environment,
+        .checks = service.workChecks(),
     }, work.prepared.?);
     try service.acquire(env.frame, work, acquired.captured);
     _ = try expectCapturedHistory(env, service, task, false);
@@ -935,6 +936,7 @@ fn captureBeforeOutcome(env: Environment) ![16]u8 {
             .task_id = "notification-test",
             .profile = env.profile.bytes,
             .environment = env.profile.environment,
+            .checks = service.workChecks(),
         }, work.prepared.?);
         try service.acquire(env.frame, work, acquisition.captured);
         const history = try expectCapturedHistory(env, &service, admitted.receipt.task, false);

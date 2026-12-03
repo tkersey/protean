@@ -16,7 +16,12 @@ const job_allocator = std.heap.smp_allocator;
 
 pub const Request = union(enum) {
     compile: struct { image: []const u8, hooks: kosmos.Instrumentation.Hooks },
-    render: struct { runtime: []const u8, guest: state.Reference, section: wc.SemanticSection },
+    render: struct {
+        runtime: []const u8,
+        guest: state.Reference,
+        section: wc.SemanticSection,
+        checks: *kosmos.Checks,
+    },
 
     comptime {
         ownedBytesOnly(Request);
@@ -35,18 +40,26 @@ pub const Request = union(enum) {
                 .image = try job_allocator.dupe(u8, item.image),
                 .hooks = item.hooks,
             } },
-            .render => |item| .{ .render = .{
-                .runtime = try job_allocator.dupe(u8, item.runtime),
-                .guest = item.guest,
-                .section = item.section,
-            } },
+            .render => |item| {
+                const runtime = try job_allocator.dupe(u8, item.runtime);
+                errdefer job_allocator.free(runtime);
+                return .{ .render = .{
+                    .runtime = runtime,
+                    .guest = item.guest,
+                    .section = item.section,
+                    .checks = try item.checks.retain(),
+                } };
+            },
         };
     }
 
     fn deinit(self: Request) void {
         switch (self) {
             .compile => |item| job_allocator.free(item.image),
-            .render => |item| job_allocator.free(item.runtime),
+            .render => |item| {
+                job_allocator.free(item.runtime);
+                item.checks.release();
+            },
         }
     }
 
@@ -58,7 +71,7 @@ pub const Request = union(enum) {
                 item.runtime,
                 item.guest,
                 item.section,
-                null,
+                item.checks,
             ),
         };
     }
@@ -101,7 +114,7 @@ fn ownedBytesOnly(comptime Root: type) void {
                     pending[count] = info.child;
                     count += 1;
                 },
-                .pointer => if (T != []const u8)
+                .pointer => if (T != []const u8 and T != *kosmos.Checks)
                     @compileError("a preparation reaches " ++ @typeName(T)),
                 .bool, .int, .@"enum", .void => {},
                 else => @compileError("a preparation reaches " ++ @typeName(T)),

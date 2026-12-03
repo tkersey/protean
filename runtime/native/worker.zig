@@ -6,6 +6,7 @@ const data = @import("horos_data");
 const tasks = @import("tasks.zig");
 const registry = @import("registry.zig");
 const tools = @import("tool_construction.zig");
+const kosmos = @import("kosmos");
 
 pub const Mailbox = struct {
     read_fd: c_int,
@@ -65,6 +66,7 @@ pub const Worker = struct {
         if (@import("builtin").is_test) null else {},
     authority: registry.Authority = undefined,
     environment: ?*anyopaque = null,
+    checks: ?*kosmos.Checks = null,
     mailbox: ?*const Mailbox = null,
     future: ?std.Io.Future(void) = null,
     cancel_future: ?std.Io.Future(void) = null,
@@ -108,11 +110,14 @@ pub const Worker = struct {
         if (issued.sealed_at == 0 or issued.sealed_at > head.head.generation)
             return error.Unsealed;
         if (issued.started) return error.Busy;
+        const checks = try owner.workChecks().retain();
+        errdefer checks.release();
         self.arena = .init(self.allocator);
         self.work = issued.*;
         self.send_gate = &owner.namespace.store.send_gate;
         self.authority = owner.profile.authority;
         self.environment = owner.profile.environment;
+        self.checks = checks;
         self.mailbox = mailbox;
         self.result = null;
         self.failure = null;
@@ -123,6 +128,7 @@ pub const Worker = struct {
         self.cancel_future = null;
         if (handsOriginal(issued.*)) self.send_gate.authorize(&self.send, issued.attempt);
         self.future = self.io.concurrent(execute, .{self}) catch |err| {
+            self.checks = null;
             self.send.retire();
             self.arena.deinit();
             return err;
@@ -220,6 +226,7 @@ pub const Worker = struct {
             .task_id = &id,
             .profile = self.work.profile,
             .environment = self.environment,
+            .checks = self.checks.?,
             .tools = self.tools.runner(),
             .cancellation = &self.cancellation,
         };
@@ -323,6 +330,8 @@ pub const Worker = struct {
     pub fn release(self: *Worker) !void {
         if (self.future != null) return error.Busy;
         self.send.retire();
+        if (self.checks) |held| held.release();
+        self.checks = null;
         self.arena.deinit();
         self.result = null;
         self.failure = null;

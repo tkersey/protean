@@ -215,6 +215,7 @@ const MissingView = struct {
                 .task_id = &std.fmt.bytesToHex(f.task, .lower),
                 .profile = f.profile.bytes,
                 .environment = f.profile.environment,
+                .checks = f.service.workChecks(),
             }, ready);
             try std.testing.expectError(
                 error.ProjectionUnavailable,
@@ -392,6 +393,7 @@ const PreparationModes = struct {
             .task_id = &std.fmt.bytesToHex(f.task, .lower),
             .profile = f.profile.bytes,
             .environment = f.profile.environment,
+            .checks = f.service.workChecks(),
         }, prepared);
         try std.testing.expect(acquired == .captured);
         const projected = (try self.original.interpret(

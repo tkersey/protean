@@ -2135,6 +2135,8 @@ fn PreservationFixture(comptime P: type) type {
                 .tenant = "fixture",
                 .inference = true,
             };
+            const checks = try native.kosmos.Checks.create();
+            defer checks.release();
             const acquisition_context: native.Context = .{
                 .allocator = self.a,
                 .io = std.testing.io,
@@ -2142,6 +2144,7 @@ fn PreservationFixture(comptime P: type) type {
                 .task_id = "fixture",
                 .profile = self.profile_bytes,
                 .environment = null,
+                .checks = checks,
             };
             const denied_update = try Adapter.acquire(
                 acquisition_context,

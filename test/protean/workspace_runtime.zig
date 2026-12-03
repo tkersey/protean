@@ -14634,7 +14634,7 @@ fn expectSemanticSectionPages(
                 guest,
                 section,
                 page,
-                null,
+                fixture.service.roots.checks(),
             );
             try std.testing.expectEqualStrings(try native.json.canonical(scratch, today), window);
         }

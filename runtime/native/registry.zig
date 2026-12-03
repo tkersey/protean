@@ -7,6 +7,7 @@ const values = @import("values.zig");
 const json = @import("json.zig");
 const state = @import("state.zig");
 const Sha256 = @import("protean_content").Sha256;
+const kosmos = @import("kosmos");
 pub const ObjectReference = state.Reference;
 
 /// Read-only projection interface. Generic readers cannot establish retention
@@ -537,6 +538,7 @@ pub const Context = struct {
     task_id: []const u8,
     profile: []const u8,
     environment: ?*anyopaque,
+    checks: *kosmos.Checks,
     tools: ?*@import("tool_construction.zig").Runner = null,
     cancellation: ?*const std.atomic.Value(bool) = null,
     pub fn checkCancellation(self: Context) error{Canceled}!void {

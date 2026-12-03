@@ -113,6 +113,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .runtime = runtime,
                 .guest = guest,
                 .section = section,
+                .checks = self.workChecks(),
             } }) catch |err| switch (err) {
                 error.OutOfMemory => return construction.semanticSource(
                     a,

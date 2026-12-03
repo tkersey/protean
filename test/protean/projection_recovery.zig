@@ -197,6 +197,7 @@ pub const Fixture = struct {
             .task_id = &std.fmt.bytesToHex(self.task, .lower),
             .profile = self.profile.bytes,
             .environment = self.profile.environment,
+            .checks = self.service.workChecks(),
         };
         const reply = if (work.entry.declaration.capture) |adapter| blk: {
             const acquired = try adapter.acquire(ctx, work.prepared.?);

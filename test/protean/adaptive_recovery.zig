@@ -1507,6 +1507,7 @@ fn adaptiveReply(
         .task_id = &std.fmt.bytesToHex(task, .lower),
         .profile = fixture.profile.bytes,
         .environment = fixture.profile.environment,
+        .checks = fixture.service.workChecks(),
     };
     return if (work.entry.declaration.capture) |adapter| blk: {
         state.maximum_prepared = @max(state.maximum_prepared, work.prepared.?.len);
@@ -3152,6 +3153,7 @@ fn acquireWorkspaceEffect(
         .task_id = &std.fmt.bytesToHex(task, .lower),
         .profile = fixture.profile.bytes,
         .environment = fixture.profile.environment,
+        .checks = fixture.service.workChecks(),
     };
     const reply = if (work.entry.declaration.capture) |adapter| blk: {
         const acquired = try adapter.acquire(ctx, work.prepared.?);
@@ -3926,6 +3928,7 @@ fn continuedAttemptLoop(fixture: anytype) !void {
                 .task_id = "continued-attempts",
                 .profile = profile.bytes,
                 .environment = profile.environment,
+                .checks = service.workChecks(),
             };
             const reply = if (work.entry.declaration.capture) |adapter| (try adapter.acquire(
                 ctx,
