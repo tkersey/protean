@@ -760,7 +760,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         try data.invocation.decode(data.invocation.Request, temporary, encoded);
                     defer request.deinit();
                     try proof.requestIdentity(
-                        temporary,
                         saved,
                         route.value,
                         expected_image,
@@ -855,17 +854,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 fn requestIdentity(
                     proof: *@This(),
-                    temporary: std.mem.Allocator,
                     saved: occurrence.Occurrence,
                     route: workspace.ExecutionRoute,
                     expected_image: state.Reference,
                     request: data.invocation.Request,
                 ) !void {
                     const identity = proof.images.get(expected_image) orelse identity: {
-                        var image = try data.program_image.decode(
-                            temporary,
-                            try store(proof.service).object(temporary, expected_image, null),
-                        );
+                        const a = proof.service.allocator;
+                        const bytes = try store(proof.service).object(a, expected_image, null);
+                        defer a.free(bytes);
+                        var image = try data.program_image.decode(a, bytes);
                         defer image.deinit();
                         try proof.images.put(expected_image, image.identity);
                         break :identity image.identity;
