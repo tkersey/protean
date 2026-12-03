@@ -260,6 +260,8 @@ pub const host_capacities: kosmos.Host.Capacities = .{
     .experiment = 16,
 };
 
+pub const check_capacities: kosmos.Checks.Capacities = .{ .plans = host_capacities.prepared };
+
 /// Shared prepared image, owned by the single task service. Its preparation
 /// lives in the service's Host until all residents have retired; no adapter
 /// receives this handle.
@@ -1198,7 +1200,7 @@ pub const Roots = opaque {
     fn open(a: std.mem.Allocator, image: Content, selected: Realization) !*Roots {
         const owner = try a.create(RootsStorage);
         errdefer a.destroy(owner);
-        const shared = try kosmos.Checks.create();
+        const shared = try kosmos.Checks.create(check_capacities);
         errdefer shared.release();
         const issued = try kosmos.Host.createWithChecks(a, host_capacities, shared);
         errdefer issued.destroy() catch |err| {

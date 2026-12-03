@@ -2135,7 +2135,9 @@ fn PreservationFixture(comptime P: type) type {
                 .tenant = "fixture",
                 .inference = true,
             };
-            const checks = try native.kosmos.Checks.create();
+            const checks = try native.kosmos.Checks.create(
+                native.evaluator.check_capacities,
+            );
             defer checks.release();
             const acquisition_context: native.Context = .{
                 .allocator = self.a,

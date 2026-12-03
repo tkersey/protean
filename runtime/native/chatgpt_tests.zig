@@ -59,7 +59,9 @@ test "ChatGPT acquisition binds authority route and source before any helper loo
         .source = .{ .chatgpt_plan = .{ .selection = selection, .binding = plan.binding.? } },
     };
     var authority: registry.Authority = .{ .grants = &.{}, .principal = "test", .tenant = "test" };
-    const checks = try @import("kosmos").Checks.create();
+    const checks = try @import("kosmos").Checks.create(
+        @import("protean_evaluator").check_capacities,
+    );
     defer checks.release();
     const ctx: registry.Context = .{
         .allocator = a,
@@ -110,7 +112,9 @@ test "API acquisition rereads rotated keys and detects decoded credential inputs
         .tenant = "test",
         .inference = true,
     };
-    const checks = try @import("kosmos").Checks.create();
+    const checks = try @import("kosmos").Checks.create(
+        @import("protean_evaluator").check_capacities,
+    );
     defer checks.release();
     const ctx: registry.Context = .{
         .allocator = a,

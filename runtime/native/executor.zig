@@ -10,6 +10,7 @@ pub const Observer = launch.Observer;
 pub const root_base_quantum = launch.root_base_quantum;
 pub const Program = launch.Program;
 pub const host_capacities = launch.host_capacities;
+pub const check_capacities = launch.check_capacities;
 pub const Driver = launch.Driver;
 pub const Roots = launch.Roots;
 pub const Root = launch.Root;

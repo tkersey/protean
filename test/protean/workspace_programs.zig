@@ -5063,7 +5063,9 @@ const SharingLaw = struct {
 fn sharingLawRun(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const separate = try kosmos.Checks.create();
+    const separate = try kosmos.Checks.create(
+        native.evaluator.check_capacities,
+    );
     defer separate.release();
     if (!SharingLaw.shared) native.tasks.isolated_checks = separate;
     defer native.tasks.isolated_checks = null;
@@ -5149,7 +5151,9 @@ fn expectWrongAncestorRefused(
     defer input.deinit();
     const child = input.value.validate.candidate.bytes;
     const root = input.value.validate.ancestor.bytes;
-    const cold = try kosmos.Checks.create();
+    const cold = try kosmos.Checks.create(
+        native.evaluator.check_capacities,
+    );
     defer cold.release();
     for ([_]*kosmos.Checks{ warm, cold }) |checks| {
         try expectAgainst(a, checks, grandchild, root, true);

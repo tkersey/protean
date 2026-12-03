@@ -150,7 +150,9 @@ test "Responses cancellation before transport is definitely not sent" {
         .tenant = "fixture",
         .inference = true,
     };
-    const checks = try native.kosmos.Checks.create();
+    const checks = try native.kosmos.Checks.create(
+        native.evaluator.check_capacities,
+    );
     defer checks.release();
     const ctx: native.registry.Context = .{
         .allocator = std.testing.allocator,

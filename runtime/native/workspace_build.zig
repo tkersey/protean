@@ -398,7 +398,9 @@ test "record only a propagated Kosmos refusal in the active workspace scope" {
 test "semantic derivation distinguishes cancellation and stable refusal from diagnostic text" {
     const a = std.testing.allocator;
     var cancelled = std.atomic.Value(bool).init(true);
-    const checks = try kosmos.Checks.create();
+    const checks = try kosmos.Checks.create(
+        @import("protean_evaluator").check_capacities,
+    );
     defer checks.release();
     const authority: registry.Authority = .{
         .grants = &.{},
@@ -495,7 +497,9 @@ test "construction worker preserves continuation details and prior rejection enc
 fn constructionTestOutput(a: std.mem.Allocator, module: @import("horos").source.Module) ![]u8 {
     const text = try @import("source_records.zig").encode(a, module);
     defer a.free(text);
-    const checks = try kosmos.Checks.create();
+    const checks = try kosmos.Checks.create(
+        @import("protean_evaluator").check_capacities,
+    );
     defer checks.release();
     const authority: registry.Authority = .{
         .grants = &.{},
