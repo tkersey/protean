@@ -99,4 +99,5 @@ pub const testing = if (@import("builtin").is_test) struct {
     pub const workspace_projection = @import("workspace_projection.zig");
     pub const workspace_observers = @import("workspace_observers.zig");
     pub const replay_watchdog_factor = @import("certification_runner.zig").watchdog_factor;
+    pub const replay_seam = @import("replay_seam.zig");
 } else struct {};

@@ -1823,6 +1823,144 @@ test "native_certification. a crash burns the issued replay slice and resumes th
     try std.testing.expectEqual(agreements + 1, final_pair.agreements);
 }
 
+const Seam = native.testing.replay_seam;
+
+const Observed = struct {
+    allocator: std.mem.Allocator,
+    slices: std.ArrayList(Range) = .empty,
+
+    const Range = struct {
+        binding: Certification.Binding,
+        from: u64,
+        next: u64,
+        end: ?Certification.End,
+        steps: []u64,
+    };
+
+    fn hook(self: *Observed) Seam.Observer {
+        return .{ .context = self, .observe = take };
+    }
+
+    fn take(context: *anyopaque, slice: Seam.Slice) void {
+        const self: *Observed = @ptrCast(@alignCast(context));
+        const steps = self.allocator.alloc(u64, slice.records.len) catch @panic("out of memory");
+        for (slice.records, steps) |record, *step| step.* = record.step;
+        self.slices.append(self.allocator, .{
+            .binding = slice.binding,
+            .from = slice.from,
+            .next = slice.next,
+            .end = slice.end,
+            .steps = steps,
+        }) catch @panic("out of memory");
+    }
+};
+
+const Run = struct { cursors: [][32]u8, agreements: u64 };
+
+fn replayFunded(
+    namespace: *native.Namespace,
+    service: anytype,
+    job: certification.Job,
+    a: std.mem.Allocator,
+) !Run {
+    const owner = service.certifier.?;
+    var cursors: std.ArrayList([32]u8) = .empty;
+    owner.frozen = 100 * std.time.ns_per_s;
+    const kind = @backingInt(certification.Kind.adaptive_cursor);
+    for (0..32) |_| {
+        const queued = try owner.jobs(a);
+        if (queued.len == 0) break;
+        const pending = try owner.slice(queued[0]);
+        const balance = try owner.ledger(job.task);
+        const needed = @max(slice_charge, pending.nanoseconds -| balance.available());
+        owner.frozen = owner.now() + 10 * needed;
+        _ = try service.certify();
+        const cursor = try namespace.store.certification(a, kind, std.mem.asBytes(&job.key)) orelse
+            continue;
+        const fingerprint = sha256(cursor);
+        if (cursors.items.len == 0 or !std.meta.eql(cursors.getLast(), fingerprint))
+            try cursors.append(a, fingerprint);
+    } else return error.ReplayDidNotFinish;
+    return .{
+        .cursors = try cursors.toOwnedSlice(a),
+        .agreements = (try owner.pairState(job.pair.toPair())).agreements,
+    };
+}
+
+const Row = struct { kind: i64, id: []u8, body: []u8 };
+
+fn certificationRows(a: std.mem.Allocator, store: anytype) ![]Row {
+    var query = try store.database.prepare("SELECT kind,id,body FROM certification", &.{});
+    defer query.deinit();
+    var rows: std.ArrayList(Row) = .empty;
+    while (try query.step() == .row) try rows.append(a, .{
+        .kind = try query.integer(0),
+        .id = try a.dupe(u8, try query.bytes(1)),
+        .body = try a.dupe(u8, try query.bytes(2)),
+    });
+    return rows.toOwnedSlice(a);
+}
+
+fn restoreRows(namespace: *native.Namespace, rows: []const Row) !void {
+    const store = &namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try store.database.exec("DELETE FROM certification");
+    for (rows) |row| try store.putCertification(@intCast(row.kind), row.id, row.body);
+    try namespace.commit("certification.test-restore");
+}
+
+test "native_certification. replay measurement tiles a sliced job and changes no verdict or cursor" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const path = try fixture.path("measured");
+    var observed: Observed = .{ .allocator = a };
+    const job, const saved, const evidence, const measured = measured: {
+        var namespace = try native.Namespace.open(parent, std.testing.io, path);
+        defer expectCleanup(namespace.close());
+        var service = try fixture.open(&namespace, false);
+        defer expectCleanup(service.close(a));
+        const queued = try enqueueSteps(&namespace, &service);
+        const rows = try certificationRows(a, &namespace.store);
+        const captured = (try service.certifier.?.evidence(a, queued.key)).?;
+        service.certifier.?.observer = observed.hook();
+        const run = try replayFunded(&namespace, &service, queued, a);
+        break :measured .{ queued, rows, captured, run };
+    };
+    {
+        var namespace = try native.Namespace.open(parent, std.testing.io, path);
+        defer expectCleanup(namespace.close());
+        try restoreRows(&namespace, saved);
+    }
+    var namespace = try native.Namespace.open(parent, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    try std.testing.expectEqual(job, try onlyJob(service.certifier.?));
+    const plain = try replayFunded(&namespace, &service, job, a);
+    try std.testing.expectEqual(measured.agreements, plain.agreements);
+    try std.testing.expectEqual(measured.cursors.len, plain.cursors.len);
+    for (measured.cursors, plain.cursors) |left, right| try std.testing.expectEqual(left, right);
+    const slices = observed.slices.items;
+    try std.testing.expect(slices.len >= 2);
+    try std.testing.expectEqual(@as(u64, 0), slices[0].from);
+    var previous: u64 = 0;
+    for (slices, 1..) |slice, count| {
+        try std.testing.expectEqual(count == slices.len, slice.end != null);
+        try std.testing.expectEqual(job.key.toKey(), slice.binding.key);
+        try std.testing.expectEqual(sha256(evidence), slice.binding.capture);
+        try std.testing.expectEqual(previous, slice.from);
+        try std.testing.expect(slice.next >= slice.from);
+        try std.testing.expectEqual(slice.next - slice.from, slice.steps.len);
+        for (slice.steps, slice.from..) |step, expected| try std.testing.expectEqual(expected, step);
+        previous = slice.next;
+    }
+    try std.testing.expect(previous > 0);
+}
+
 test "native_certification. the kernel stops an expensive slice and close keeps its residual" {
     const a = std.testing.allocator;
     var fixture: IdentityFixture = undefined;

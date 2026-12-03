@@ -8,6 +8,7 @@ const state = @import("state.zig");
 const Namespace = @import("namespace.zig").Namespace;
 
 const runner = @import("certification_runner.zig");
+const replay_seam = @import("replay_seam.zig");
 const Certification = kosmos.Diagnostics.Certification;
 pub const Key = Certification.Key;
 pub const Pair = Certification.Pair;
@@ -1009,6 +1010,7 @@ pub const Owner = struct {
     closing: std.AutoArrayHashMapUnmanaged(state.TaskId, void) = .empty,
     programs: [program_capacity]?Program = @splat(null),
     probe: if (builtin.is_test) Probe else void = if (builtin.is_test) .{} else {},
+    observer: replay_seam.Hook = replay_seam.none,
 
     pub fn init(
         a: std.mem.Allocator,
@@ -2180,18 +2182,30 @@ pub const Owner = struct {
         };
         const started = self.cpu();
         const allocator = if (builtin.is_test) self.probe.replay_allocator else null;
+        const measure = if (replay_seam.measuring(self.observer)) self.allocator else null;
         const replayed = Certification.replay(
             self.host,
             prepared,
             allocator orelse self.allocator,
             bytes,
             std.math.maxInt(u64),
-            null,
+            measure,
         ) catch |err| {
             if (deferrable(err)) return err;
             return .{ .unreplayable = self.measured(started) };
         };
         const cost = self.measured(started);
+        if (replayed.measurement) |measurement| {
+            var owned = measurement;
+            defer owned.release(self.allocator);
+            replay_seam.observe(self.observer, .{
+                .binding = owned.binding,
+                .from = 0,
+                .next = owned.next,
+                .end = owned.end,
+                .records = owned.measured(),
+            });
+        }
         var verdict = replayed.verdict;
         if (builtin.is_test) if (self.probe.verdict) |change| {
             if (verdict) |known| verdict = change(known);
@@ -2750,6 +2764,7 @@ pub const Owner = struct {
             else => return err,
         };
         defer if (result.output == .cursor) receiver.free(result.output.cursor.bytes);
+        defer if (result.measured) |bytes| receiver.free(bytes);
         if (builtin.is_test) {
             if (self.probe.slice_verdict) |change| if (result.output == .verdict) {
                 result.output.verdict = change(result.output.verdict);
@@ -2806,6 +2821,7 @@ pub const Owner = struct {
             .burn = if (builtin.is_test and cursor.len == 0) self.probe.burn else 0,
             .spin = if (builtin.is_test) self.probe.spin else 0,
             .kill = builtin.is_test and self.probe.kill,
+            .measure = replay_seam.measuring(self.observer),
         }, cpu_us, right.stalls);
     }
 
@@ -2875,7 +2891,22 @@ pub const Owner = struct {
         }
         try self.putLedger(value.*);
         try self.namespace.commit("certification.reconcile");
+        try self.forwardSlice(result.measured);
         return cost;
+    }
+
+    fn forwardSlice(self: *Owner, answer: ?[]const u8) !void {
+        if (comptime !replay_seam.enabled) return;
+        const bytes = answer orelse return;
+        var parsed = try std.json.parseFromSlice(runner.Measured, self.allocator, bytes, .{});
+        defer parsed.deinit();
+        replay_seam.observe(self.observer, .{
+            .binding = parsed.value.binding,
+            .from = parsed.value.from,
+            .next = parsed.value.next,
+            .end = parsed.value.end,
+            .records = parsed.value.records,
+        });
     }
 
     fn sliceCost(charged: u64, result: runner.Finished, parent: u64) u64 {

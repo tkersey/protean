@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const c = @import("native_c");
 const kosmos = @import("kosmos");
 const C = kosmos.Diagnostics.Certification;
+const replay_seam = @import("replay_seam.zig");
 const Reason = @FieldType(@FieldType(C.Verdict, "incomplete"), "reason");
 
 const cpu_quantum = std.time.ns_per_s / 2;
@@ -28,6 +29,7 @@ pub const Input = struct {
     burn: u64 = 0,
     spin: u64 = 0,
     kill: bool = false,
+    measure: bool = false,
 };
 
 const Header = extern struct {
@@ -48,7 +50,14 @@ pub const Output = union(enum) {
     cursor: Cursor,
     retry: enum { operational, exhausted, hung },
 };
-pub const Finished = struct { output: Output, child_cpu: ?u64 };
+pub const Finished = struct { output: Output, child_cpu: ?u64, measured: ?[]u8 = null };
+pub const Measured = struct {
+    binding: C.Binding,
+    from: u64,
+    next: u64,
+    end: ?C.End,
+    records: []C.Measured,
+};
 const Response = extern struct { cursor_bytes: u64, verdict_bytes: u64 };
 
 fn receive(fd: c_int, bytes: []u8) !void {
@@ -91,6 +100,10 @@ fn transmit(fd: c_int, input: Input) !void {
         .kill = @intFromBool(input.kill),
     };
     try send(fd, std.mem.asBytes(&header));
+    if (comptime replay_seam.enabled) {
+        const measure: u64 = @intFromBool(input.measure);
+        try send(fd, std.mem.asBytes(&measure));
+    }
     for ([4][]const u8{ input.runtime, input.image, input.record, input.cursor }) |part|
         try send(fd, part);
 }
@@ -112,26 +125,46 @@ fn response(a: std.mem.Allocator, fd: c_int) !Output {
     return .{ .verdict = parsed.value };
 }
 
+fn trailer(a: std.mem.Allocator, fd: c_int) !?[]u8 {
+    if (comptime !replay_seam.enabled) return null;
+    var size: u64 = undefined;
+    try receive(fd, std.mem.asBytes(&size));
+    if (size == 0) return null;
+    return try recvAllocated(a, fd, size);
+}
+
 pub fn run(a: std.mem.Allocator, input: Input, cpu_us: u64, stalls: u64) !Finished {
     std.debug.assert(cpu_us > 0);
     const seconds = 1 + (cpu_us - 1) / std.time.us_per_s;
     var child: c.struct_protean_replay_child = undefined;
     if (c.protean_replay_launch(cpu_us, watchdog(seconds, stalls), &child) != 0)
         return error.WorkerUnavailable;
+    var measured: ?[]u8 = null;
     var output: Output = output: {
         transmit(child.channel, input) catch break :output .{ .retry = .operational };
-        break :output response(a, child.channel) catch .{ .retry = .operational };
+        const answered = response(a, child.channel) catch break :output .{ .retry = .operational };
+        measured = trailer(a, child.channel) catch {
+            if (answered == .cursor) a.free(answered.cursor.bytes);
+            break :output .{ .retry = .operational };
+        };
+        break :output answered;
     };
     _ = c.close(child.channel);
     var cost: u64 = 0;
     const status = c.protean_replay_wait(child.pid, &cost);
     if (status != 0) {
         if (output == .cursor) a.free(output.cursor.bytes);
+        if (measured) |bytes| a.free(bytes);
+        measured = null;
         const spent = status == 1 and child.restricted == 0 and
             cost >= cpu_us * std.time.ns_per_us / 2;
         output = .{ .retry = if (status == 3) .hung else if (spent) .exhausted else .operational };
     }
-    return .{ .output = output, .child_cpu = if (status >= 0) cost else null };
+    return .{
+        .output = output,
+        .child_cpu = if (status >= 0) cost else null,
+        .measured = measured,
+    };
 }
 
 fn watchdog(seconds: u64, stalls: u64) u64 {
@@ -150,6 +183,8 @@ fn worker() !void {
     const a = std.heap.c_allocator;
     var header: Header = undefined;
     try receive(0, std.mem.asBytes(&header));
+    var measure: u64 = 0;
+    if (comptime replay_seam.enabled) try receive(0, std.mem.asBytes(&measure));
     if (builtin.is_test and header.spin > 0) spinCpu(header.spin);
     if (builtin.is_test and header.kill == 1) _ = std.c.raise(.KILL);
     if (builtin.is_test and header.burn == 1) {
@@ -184,13 +219,23 @@ fn worker() !void {
             .context = &header.authorized,
             .verify = verify,
         }) catch |err| return settle(a, key, err, .restore);
-    const result = C.advanceReplay(host, replay, header.fuel, null) catch |err|
+    const position = if (measure == 1) try C.replayPosition(host, replay) else null;
+    const storage = if (position) |at| try a.alloc(C.Measured, at.steps - at.next) else null;
+    const result = C.advanceReplay(host, replay, header.fuel, storage) catch |err|
         return settle(a, key, err, .restore);
-    if (result.verdict) |verdict| return sendVerdict(a, verdict);
+    const measured: ?Measured = if (storage) |held| .{
+        .binding = result.binding,
+        .from = position.?.next,
+        .next = result.next,
+        .end = result.end,
+        .records = held[0..result.measured],
+    } else null;
+    if (result.verdict) |verdict| return sendVerdict(a, verdict, measured);
     const cursor = try C.saveReplay(host, replay, a);
     const reply: Response = .{ .cursor_bytes = cursor.len, .verdict_bytes = 0 };
     try send(0, std.mem.asBytes(&reply));
     try send(0, cursor);
+    try sendTrailer(a, measured);
 }
 
 fn spinCpu(milliseconds: u64) void {
@@ -205,14 +250,28 @@ fn spinCpu(milliseconds: u64) void {
 
 fn settle(a: std.mem.Allocator, key: C.Key, err: anyerror, reason: Reason) !void {
     if (@import("certification.zig").deferrable(err)) return err;
-    return sendVerdict(a, .{ .incomplete = .{ .key = key, .reason = reason } });
+    return sendVerdict(a, .{ .incomplete = .{ .key = key, .reason = reason } }, null);
 }
 
-fn sendVerdict(a: std.mem.Allocator, verdict: C.Verdict) !void {
+fn sendVerdict(a: std.mem.Allocator, verdict: C.Verdict, measured: ?Measured) !void {
     const bytes = try std.json.Stringify.valueAlloc(a, verdict, .{});
     defer a.free(bytes);
     const reply: Response = .{ .cursor_bytes = 0, .verdict_bytes = bytes.len };
     try send(0, std.mem.asBytes(&reply));
+    try send(0, bytes);
+    try sendTrailer(a, measured);
+}
+
+fn sendTrailer(a: std.mem.Allocator, measured: ?Measured) !void {
+    if (comptime !replay_seam.enabled) return;
+    const slice = measured orelse {
+        const empty: u64 = 0;
+        return send(0, std.mem.asBytes(&empty));
+    };
+    const bytes = try std.json.Stringify.valueAlloc(a, slice, .{});
+    defer a.free(bytes);
+    const size: u64 = bytes.len;
+    try send(0, std.mem.asBytes(&size));
     try send(0, bytes);
 }
 
