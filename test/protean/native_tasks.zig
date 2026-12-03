@@ -6056,7 +6056,7 @@ test "derived attempt index preserves sealed history and read-only admission" {
     try std.testing.expect(task.value.terminal());
     const head = fixture.namespace.store.head;
     const identity = fixture.namespace.identity;
-    const seal = try indexSealBytes(&fixture);
+    const seal = try indexSeal(&fixture);
     try fixture.service.close(fixture.frame);
     fixture.service_live = false;
     try fixture.namespace.store.database.exec("DROP INDEX attempt_tasks;");
@@ -6070,7 +6070,7 @@ test "derived attempt index preserves sealed history and read-only admission" {
     try expectAttemptIndex(&fixture, true);
     try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
     try std.testing.expectEqualDeep(identity, fixture.namespace.identity);
-    try std.testing.expectEqualSlices(u8, seal, try indexSealBytes(&fixture));
+    try expectSealPreserved(seal, try indexSeal(&fixture));
     var current = try fixture.service.task(fixture.frame, admitted.receipt.task);
     defer current.deinit();
     try std.testing.expectEqualDeep(task.value, current.value);
@@ -6085,7 +6085,24 @@ test "derived attempt index preserves sealed history and read-only admission" {
     try std.testing.expectEqual(head.generation + 1, fixture.namespace.store.head.generation);
 }
 
-fn indexSealBytes(fixture: *FairSchedulingFixture) ![]u8 {
+const IndexSeal = struct {
+    rest: []u8,
+    claims: [2]KeyClaim,
+
+    const KeyClaim = struct { high_water: u64, serial: u64 };
+    const claim_start = 8192;
+    const claim_stride = 4096;
+    const claim_bytes = 56;
+
+    fn latest(self: IndexSeal) KeyClaim {
+        return if (self.claims[0].serial > self.claims[1].serial)
+            self.claims[0]
+        else
+            self.claims[1];
+    }
+};
+
+fn indexSeal(fixture: *FairSchedulingFixture) !IndexSeal {
     const seal = try std.Io.Dir.cwd().readFileAlloc(
         fixture.io,
         try std.fmt.allocPrint(fixture.frame, "{s}/seal", .{fixture.path}),
@@ -6093,7 +6110,28 @@ fn indexSealBytes(fixture: *FairSchedulingFixture) ![]u8 {
         .unlimited,
     );
     try std.testing.expectEqual(2 * 65536, seal.len);
-    return std.mem.concat(fixture.frame, u8, &.{ seal[0..112], seal[65536..][0..112] });
+    var result: IndexSeal = .{ .rest = seal, .claims = undefined };
+    for (&result.claims, 0..) |*claim, index| {
+        const offset = IndexSeal.claim_start + index * IndexSeal.claim_stride;
+        const record = seal[offset..][0..IndexSeal.claim_bytes];
+        claim.* = .{
+            .high_water = std.mem.readInt(u64, record[8..16], .little),
+            .serial = std.mem.readInt(u64, record[16..24], .little),
+        };
+        @memset(record, 0);
+    }
+    try std.testing.expect(result.latest().serial > 0);
+    return result;
+}
+
+fn expectSealPreserved(before: IndexSeal, after: IndexSeal) !void {
+    try std.testing.expectEqualSlices(u8, before.rest, after.rest);
+    for (before.claims, after.claims) |old, new| {
+        try std.testing.expect(new.serial >= old.serial);
+        try std.testing.expect(new.high_water >= old.high_water);
+    }
+    try std.testing.expect(after.latest().serial > before.latest().serial);
+    try std.testing.expect(after.latest().high_water > before.latest().high_water);
 }
 
 fn checkUnindexedAudit(fixture: *FairSchedulingFixture) !void {
