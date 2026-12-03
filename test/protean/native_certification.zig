@@ -3042,6 +3042,78 @@ test "native_certification. seventeenth pair resumes thirty-two mandatory captur
     try persistedSlotPressure(true);
 }
 
+fn formerPin(code: certification.Code) certification.PairState {
+    var former = code;
+    former.compiler[0] ^= 0xff;
+    return .{
+        .pair = former,
+        .ordinal = certification.probation,
+        .publications = certification.probation,
+        .agreements = certification.probation,
+        .compared_publications = certification.probation,
+        .first32_end_ordinal = certification.probation,
+        .first32_publications_compared = certification.probation,
+    };
+}
+
+fn restartedProbation(service: anytype, guest: *evaluator.Program) !void {
+    const a = std.testing.allocator;
+    const owner = service.certifier.?;
+    const store = &service.namespace.store;
+    const kind = @backingInt(certification.Kind.pair);
+    owner.frozen = std.time.ns_per_s;
+    try pinProgramSlots(service);
+    for (0..certification.probation) |index|
+        try std.testing.expect(!try publishUnderPressure(service, guest, 1 + index, true));
+    const pair = try rewrittenPair(a, owner);
+    const source = service.roots.source();
+    const resident = try Certification.describePrepared(owner.host, source.prepared);
+    var former: [certification.program_capacity + 1]certification.PairState = undefined;
+    for (former[0 .. certification.program_capacity - 1], 0..) |*row, index| {
+        var artifact: [32]u8 = @splat(0xee);
+        artifact[0] = @intCast(index);
+        row.* = formerPin(.{ .artifact = artifact, .compiler = pair.compiler, .code = pair.code });
+    }
+    former[certification.program_capacity - 1] =
+        formerPin(.{ .artifact = resident.artifact, .compiler = pair.compiler, .code = pair.code });
+    former[certification.program_capacity] = formerPin(.of(pair));
+    try store.begin();
+    for (&former) |*row| try store.putCertification(
+        kind,
+        std.mem.asBytes(&row.pair),
+        std.mem.asBytes(row),
+    );
+    try service.namespace.commit("certification.test-former-pin");
+    const omitted = try owner.pairState(pair);
+    try std.testing.expectEqual(certification.probation, omitted.omitted_publications);
+    try std.testing.expectEqual(0, omitted.mandatory);
+    try std.testing.expectEqual(0, omitted.compared_publications);
+    try freeProgramSlots(service, a);
+    for (0..certification.probation) |index|
+        try std.testing.expect(try publishUnderPressure(service, guest, 33 + index, true));
+    const jobs = try owner.jobs(a);
+    defer a.free(jobs);
+    try std.testing.expectEqual(certification.probation, jobs.len);
+    var first: u64 = std.math.maxInt(u64);
+    for (jobs) |job| first = @min(first, job.ordinal);
+    try std.testing.expectEqual(certification.probation + 1, first);
+    try std.testing.expectEqual(certification.probation, try drain(service));
+    const restarted = try owner.pairState(pair);
+    try std.testing.expectEqual(certification.probation, restarted.mandatory);
+    try std.testing.expectEqual(certification.probation, restarted.compared_publications);
+    try std.testing.expectEqual(certification.probation, restarted.omitted_publications);
+    for (&former) |*row| {
+        const bytes = try store.certification(a, kind, std.mem.asBytes(&row.pair)) orelse
+            return error.MissingFormerPin;
+        defer a.free(bytes);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(row), bytes);
+    }
+}
+
+test "native_certification. seventeen pairs restart probation under a new compiler" {
+    try withGuestProgram(restartedProbation);
+}
+
 test "native_certification. skipped publications survive reopen at their settlement ordinals" {
     try persistedSlotPressure(false);
 }
