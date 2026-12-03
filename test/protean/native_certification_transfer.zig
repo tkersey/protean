@@ -737,6 +737,44 @@ test "native_certification. a returning controller is refused while home keeps a
     _ = try route.receive(1, 0, returning, 2);
 }
 
+test "native_certification. a returning controller is refused while home keeps a finished child" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const child = try startHomeChild(&route, task);
+    const home = try route.at(0);
+    const started = (try home.service.workspaceWork(a, task, child.work.?)).value;
+    _ = try home.service.workspaceControl(
+        a,
+        "finish-home-child",
+        task,
+        child.work.?,
+        started.execution_revision,
+        started.control_revision,
+        .{ .cancel = .{ .bytes = "Finish the home child" } },
+    );
+    const finished = (try home.service.workspaceWork(a, task, child.work.?)).value;
+    try std.testing.expect(finished.terminal());
+    const compatible = try home.service.placementCompatibility(a, .{ .task = task });
+    for (&route.peers) |*peer| peer.compatibility = compatible;
+    try route.move(0, 1, task, 1);
+    const returning = try route.propose(1, 0, task, 2);
+    const departed = try route.at(0);
+    const head = departed.namespace.store.head;
+    try std.testing.expectError(error.ChildCustodyRetained, departed.service.placementAccept(
+        a,
+        "return",
+        Route.names[1],
+        returning.offer,
+        returning.bundle,
+    ));
+    try std.testing.expectEqual(head, departed.namespace.store.head);
+}
+
 fn startHomeChild(route: *Route, task: [16]u8) !p.Subject {
     const a = route.fixture.arena.allocator();
     const home = &(try route.at(0)).service;

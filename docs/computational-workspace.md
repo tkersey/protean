@@ -662,13 +662,14 @@ lineage continues that namespace's recorded departure, the task is its only task
 and it retains no child custody. A return into a namespace that still holds a
 child of that task is refused as `ChildCustodyRetained` and preserves the
 departure: the home child and the returning archive advanced independently, and
-placement does not merge independently advancing task archives. Move or finish
-that child first. A task-level transfer freezes only settled occurrences, so its
-import requires them settled and recovers none. Acceptance retains the
-continuation without automatically resuming it; an explicit native resume or
-remote work command selects subsequent execution. The subprocess channel closes
-after the signed response, so long-running remote execution needs a continuing
-native owner. The protocol preserves custody across that process lifetime.
+placement does not merge independently advancing task archives. Move that child
+first; finishing it does not undo that divergence. A task-level transfer freezes
+only settled occurrences, so its import requires them settled and recovers none.
+Acceptance retains the continuation without automatically resuming it; an
+explicit native resume or remote work command selects subsequent execution. The
+subprocess channel closes after the signed response, so long-running remote
+execution needs a continuing native owner. The protocol preserves custody across
+that process lifetime.
 
 `program.describe` sections `retention_query` and `divergence_query` return
 ordinary Horos source records for building reusable query programs. The retention
