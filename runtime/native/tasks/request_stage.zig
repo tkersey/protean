@@ -259,6 +259,7 @@ pub fn bindInitialCheckpoint(
         value.control_revision != null)
         return error.CorruptState;
     value.revision = work.execution_revision;
+    value.control_revision = work.control_revision;
     value.control = evaluator.recordDigest(@import("horos_data").invocation.Control, .none);
     if (value.segment) |*segment| {
         if (!segment.initial or !std.meta.eql(segment.control, value.control))

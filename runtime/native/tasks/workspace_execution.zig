@@ -1518,7 +1518,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }, initial.id, publication, initial.guard != null, .{
                 .revision = initial.execution_revision,
                 .control = evaluator.recordDigest(data.invocation.Control, control),
-                .control_revision = null,
+                .control_revision = initial.control_revision,
                 .blocker = initial.blocker,
                 .cancel = control == .cancel,
             });

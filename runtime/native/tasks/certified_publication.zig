@@ -131,7 +131,8 @@ fn prepare(
         missing = true;
         break :blk null;
     };
-    const stale = if (cut.recovered) |saved| saved.value.stale(basis.control_revision) else false;
+    const stale = if (cut.recovered) |saved| saved.value.stale(basis.control_revision) or
+        state.Blocker.certification(basis.blocker) else false;
     if (stale) {
         cut.recovered.?.deinit();
         cut.recovered = null;
@@ -154,7 +155,7 @@ fn prepare(
             if (!requested or !saved.value.matches(basis, image, cut.publication, cut.outer))
                 return .{ .hold = .certification_incomplete };
             cut.publication.certified = saved.value.certified();
-        } else if (state.Blocker.certification(basis.blocker)) {
+        } else if (!stale and state.Blocker.certification(basis.blocker)) {
             return .{ .hold = basis.blocker.? };
         } else if (requested and cut.publication.certified != null and
             try owner.currentHold(subject.task))

@@ -14611,6 +14611,7 @@ pub const ReconstructionCase = enum {
     residual_cancel,
     residual_custody,
     residual_request_hold,
+    residual_request_retry,
     boot_hold,
     boot_resume,
     boot_diagnostic,
@@ -14630,11 +14631,15 @@ test "WORK-C07 certification gates a controller residual cleanup request" {
     try reconstructionContinuity(null, .residual_request_hold);
 }
 
+test "WORK-C07 certification retries a deferred residual request with its original attempt" {
+    try reconstructionContinuity(null, .residual_request_retry);
+}
+
 test "WORK-C07 certification parks a suspect controller boot before publication" {
     try reconstructionContinuity(null, .boot_hold);
 }
 
-test "WORK-C07 certification resumes a held controller boot with its sealed attempt" {
+test "WORK-C07 certification resumes a held controller boot with its own hold" {
     try reconstructionContinuity(null, .boot_resume);
 }
 
@@ -17497,7 +17502,8 @@ fn reconstructionBootEnded(fixture: anytype, frame: std.mem.Allocator, current: 
     try std.testing.expectEqual(null, try BootResume.stage(fixture, frame));
     if (fixture.scenario == .boot_resume) {
         try std.testing.expectEqual(1, BootResume.comparisons);
-        try std.testing.expectEqual(BootResume.staged, BootResume.compared);
+        const compared = BootResume.compared orelse return error.UnsealedControllerBoot;
+        try std.testing.expect(!std.meta.eql(BootResume.staged.?, compared));
     } else {
         try std.testing.expectEqual(0, BootResume.comparisons);
         try std.testing.expect(current.value.controller_succession == null);
@@ -17689,6 +17695,8 @@ fn reconstructionEpochAdvance(fixture: anytype, frame: std.mem.Allocator, curren
             if (try reconstructionResidualCustody(fixture, frame)) return true;
             if (fixture.scenario == .residual_request_hold)
                 return reconstructionResidualHold(fixture, frame);
+            if (fixture.scenario == .residual_request_retry)
+                return reconstructionResidualRetry(fixture, frame);
             if (try reconstructionResidualCancellation(fixture, frame)) return true;
             try reconstructionRetiredController(fixture, frame);
             try reconstructionRejectStaleController(fixture, frame);
@@ -18749,6 +18757,78 @@ fn reconstructionResidualHold(fixture: anytype, a: std.mem.Allocator) !bool {
         return true;
     }
     return error.ResidualRequestWasNotHeld;
+}
+
+const ResidualRetry = struct {
+    var residual: ?[32]u8 = null;
+    var compared: ?native.certification.Id = null;
+    var comparisons: usize = 0;
+
+    fn compare(
+        _: *native.certification.Owner,
+        subject: native.certification.Subject,
+        candidate: native.certification.Certified,
+    ) anyerror!void {
+        if (!std.meta.eql(subject.work, residual)) return;
+        compared = native.certification.Id.of(candidate.attempt.?.key);
+        comparisons += 1;
+    }
+};
+
+fn reconstructionResidualRetry(fixture: anytype, a: std.mem.Allocator) !bool {
+    const succession = try reconstructionRecord(
+        native.testing.state.ControllerSuccession,
+        fixture,
+        a,
+        "controller_succession",
+        fixture.progress.first_succession.?,
+    );
+    const id = succession.residual.?;
+    const owner = fixture.service.certifier.?;
+    owner.hold = true;
+    ResidualRetry.residual = id;
+    ResidualRetry.compared = null;
+    ResidualRetry.comparisons = 0;
+    owner.probe.comparing = ResidualRetry.compare;
+    defer owner.probe.comparing = null;
+    owner.probe.replay_allocator = std.testing.failing_allocator;
+    defer owner.probe.replay_allocator = null;
+    const subject: native.certification.Subject = .{ .task = fixture.task, .work = id };
+    var staged: ?native.certification.Id = null;
+    for (0..256) |_| {
+        if (ResidualRetry.comparisons >= 2) owner.probe.replay_allocator = null;
+        for (fixture.service.runnable.items, 0..) |queued, index| {
+            if (std.meta.eql(queued.residual, @as(?[32]u8, id))) {
+                fixture.service.runnable_cursor = index;
+                break;
+            }
+        } else return error.ResidualVanished;
+        const step = try fixture.service.pump(a);
+        const dispatched =
+            step == .work and std.meta.eql(step.work.subject_residual, @as(?[32]u8, id));
+        const raw = try native.certification.request_stage.bytes(
+            a,
+            &fixture.namespace.store,
+            subject,
+        );
+        if (raw) |bytes| {
+            if (dispatched) return error.UncertifiedResidualDispatch;
+            var saved = try contracts.decodeOwned(native.certification.RequestStage, a, bytes);
+            defer saved.deinit();
+            if (staged == null) staged = saved.value.key;
+            try std.testing.expectEqual(staged, saved.value.key);
+            continue;
+        }
+        const original = staged orelse {
+            if (dispatched) return error.UncertifiedResidualDispatch;
+            continue;
+        };
+        try std.testing.expect(ResidualRetry.comparisons >= 3);
+        try std.testing.expectEqual(original, ResidualRetry.compared.?);
+        try std.testing.expectEqual(@as(u64, 1), (try owner.statistics(a)).holds);
+        return true;
+    }
+    return error.ResidualRequestWasNotRetried;
 }
 
 fn reconstructionResidualCustody(fixture: anytype, frame: std.mem.Allocator) !bool {

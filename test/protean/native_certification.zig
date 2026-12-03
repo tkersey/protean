@@ -4538,7 +4538,7 @@ test "native_certification. a private staged workspace trace compares capsule by
     try std.testing.expect(!matchesStagedTrace(saved, candidate, &recovered));
 }
 
-test "native_certification. a private staged workspace request parked incomplete can agree once" {
+test "native_certification. an advanced incomplete workspace request takes its own hold" {
     var owned: Owned = undefined;
     try owned.init(std.testing.allocator);
     defer owned.deinit();
@@ -4572,11 +4572,142 @@ test "native_certification. a private staged workspace request parked incomplete
         const work = (try service.workspaceWork(a, held.task, held.work)).value;
         try std.testing.expect(work.current_occurrence != null);
         try std.testing.expectEqual(held.first.execution_revision + 1, work.execution_revision);
-        try std.testing.expectEqual(@as(?certification.Id, key), compared_key);
+        const compared = compared_key orelse return error.MissingStagedEvidence;
+        try std.testing.expect(!std.meta.eql(key, compared));
         try std.testing.expectEqual(@as(u64, 1), (try owner.statistics(a)).holds);
         const pending = try namespace.store.certifications(a, kind);
         try std.testing.expectEqual(@as(usize, 0), pending.len);
     }
+}
+
+const InterruptedRequest = struct {
+    task: [16]u8,
+    work: [32]u8,
+    yielded: native.workspace.Work,
+    key: certification.Id,
+    control_revision: ?u64,
+};
+
+fn interruptWorkRequest(owned: *Owned, a: std.mem.Allocator) !InterruptedRequest {
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    const owner = service.certifier.?;
+    owner.hold = true;
+    const task = (try service.submit(a, "parent", .{ 25, 5 })).receipt.task;
+    const program = try workspaceQuestion(&service, a, task, true);
+    _ = try drain(&service);
+    const started = try service.workspaceStart(a, "yield", task, program, &.{}, .{
+        .stop = .terminal,
+        .continuation = .owner_scheduled,
+    });
+    const id = started.receipt.workspace.?;
+    const yielded = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.yielded, yielded.outcome_kind);
+    owner.probe.staged = failDrive;
+    try std.testing.expectError(error.InjectedOwnerFailure, service.workspaceControl(
+        a,
+        "request",
+        task,
+        id,
+        yielded.execution_revision,
+        yielded.control_revision,
+        .advance,
+    ));
+    const subject: certification.Subject = .{ .task = task, .work = id };
+    var saved = try certification.request_stage.load(a, &namespace.store, subject) orelse
+        return error.MissingStagedEvidence;
+    defer saved.deinit();
+    const key = saved.value.key orelse return error.MissingStagedEvidence;
+    return .{
+        .task = task,
+        .work = id,
+        .yielded = yielded,
+        .key = key,
+        .control_revision = saved.value.control_revision,
+    };
+}
+
+fn releasedOnce(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    held: InterruptedRequest,
+) !certification.Id {
+    const work = (try service.workspaceWork(a, held.task, held.work)).value;
+    try std.testing.expect(work.current_occurrence != null);
+    try std.testing.expectEqual(held.yielded.execution_revision + 1, work.execution_revision);
+    try std.testing.expectEqual(@as(u64, 1), (try service.certifier.?.statistics(a)).holds);
+    const kind = @backingInt(certification.Kind.request_stage);
+    try std.testing.expectEqual(0, (try service.namespace.store.certifications(a, kind)).len);
+    return compared_key orelse error.MissingStagedEvidence;
+}
+
+test "native_certification. a work request retried after a crash compares its original attempt" {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const held = try interruptWorkRequest(&owned, a);
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    compared_key = null;
+    service.certifier.?.probe.verdict = keepComparedKey;
+    const yielded = held.yielded;
+    _ = try service.workspaceControl(
+        a,
+        "request",
+        held.task,
+        held.work,
+        yielded.execution_revision,
+        yielded.control_revision,
+        .advance,
+    );
+    try std.testing.expectEqual(held.key, try releasedOnce(&service, a, held));
+}
+
+test "native_certification. a work parked by a control before release takes its own hold" {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const held = try interruptWorkRequest(&owned, a);
+    const yielded = held.yielded;
+    try std.testing.expectEqual(@as(?u64, yielded.control_revision), held.control_revision);
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    _ = try service.workspaceControl(
+        a,
+        "park",
+        held.task,
+        held.work,
+        yielded.execution_revision,
+        yielded.control_revision,
+        .park,
+    );
+    const parked = (try service.workspaceWork(a, held.task, held.work)).value;
+    try std.testing.expectEqual(yielded.control_revision + 1, parked.control_revision);
+    try std.testing.expectEqual(null, parked.blocker);
+    compared_key = null;
+    service.certifier.?.probe.verdict = keepComparedKey;
+    _ = try service.workspaceControl(
+        a,
+        "request-after-park",
+        held.task,
+        held.work,
+        parked.execution_revision,
+        parked.control_revision,
+        .advance,
+    );
+    try std.testing.expect(!std.meta.eql(held.key, try releasedOnce(&service, a, held)));
 }
 
 test "native_certification. a deferred workspace start agrees once capacity returns" {
