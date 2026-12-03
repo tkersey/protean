@@ -5342,15 +5342,17 @@ const SendHandoff = struct {
     }
 
     fn close(fixture: *FairSchedulingFixture, session: *Session, probe: *Worker.SendProbe) void {
-        FairCapture.gate.release(0);
+        for (0..FairCapture.gate.released.len) |slot| FairCapture.gate.release(slot);
         probe.proceed.set(fixture.io);
         if (!fixture.namespace.store.fenced) expectCleanup(session.barrier());
-        const worker = session.slots[0].worker.?;
-        if (worker.future != null) {
+        for (session.slots) |*slot| {
+            const worker = slot.worker orelse continue;
+            if (worker.future == null) continue;
             if (!worker.finished()) worker.cancel();
             expectCleanup(worker.completion().waitTimeout(fixture.io, timeout));
         }
-        if (session.busy()) {
+        for (session.slots) |_| {
+            if (!session.busy()) break;
             _ = session.collect(fixture.frame, false) catch |err| switch (err) {
                 error.StorageUnavailable => blk: {
                     std.debug.assert(fixture.namespace.store.fenced);
@@ -5482,6 +5484,104 @@ test "public session reopens a send handed before the fence as unknown" {
     const saved = try fairOccurrenceRecord(&fixture, pending.task, pending.occurrence);
     try std.testing.expectEqual(.unknown, std.meta.activeTag(saved.state));
     try std.testing.expectEqual(pending.attempt, saved.state.unknown.id);
+    try std.testing.expectEqual(1, FairCapture.acquisitions);
+}
+
+const FencedPair = struct { held: FencedAttempt, handed: FencedAttempt };
+
+fn fencedAttempt(task: [16]u8, worker: *native.testing.Worker) FencedAttempt {
+    return .{ .task = task, .occurrence = worker.work.occurrence, .attempt = worker.work.attempt };
+}
+
+fn handPeerSend(
+    fixture: *FairSchedulingFixture,
+    session: *SendHandoff.Session,
+) !*SendHandoff.Worker {
+    const task = (try fixture.service.submit(fixture.frame, "handed-peer", 1)).receipt.task;
+    FairCapture.gate.hold(1, task);
+    const worker = for (0..16) |_| {
+        _ = try session.advance(fixture.frame);
+        const launched = session.slots[1].worker orelse continue;
+        if (launched.future != null) break launched;
+    } else return error.WorkerLaunchNotReached;
+    try std.testing.expectEqual(task, worker.work.task);
+    for (0..30_000) |_| {
+        if (FairCapture.gate.entered.load(.acquire) == 1) break;
+        try fixture.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.SendNotHanded;
+    try std.testing.expect(!worker.finished());
+    try std.testing.expectEqual(1, @atomicLoad(usize, &FairCapture.acquisitions, .acquire));
+    return worker;
+}
+
+fn fenceTwoAgentSends(fixture: *FairSchedulingFixture) !FencedPair {
+    var probe: native.testing.Worker.SendProbe = .{};
+    var session = try SendHandoff.Session.init(&fixture.service);
+    defer SendHandoff.close(fixture, &session, &probe);
+    FairCapture.gate = .{};
+    const task = try SendHandoff.start(fixture, &session, &probe);
+    const held = session.slots[0].worker.?;
+    const handed = try handPeerSend(fixture, &session);
+    _ = try fixture.service.submit(fixture.frame, "denied-peer", 0);
+    try fixture.namespace.store.database.exec("PRAGMA query_only=ON;");
+    errdefer if (!fixture.namespace.store.fenced) {
+        expectCleanup(fixture.namespace.store.database.exec("PRAGMA query_only=OFF;"));
+    };
+    for (0..16) |_| {
+        const step = fixture.service.pump(fixture.frame) catch |err| {
+            try std.testing.expectEqual(error.StorageUnavailable, err);
+            break;
+        };
+        try std.testing.expect(step == .progressed);
+    } else return error.MissingStorageFault;
+    try std.testing.expect(fixture.namespace.store.fenced);
+    const pending: FencedPair = .{
+        .held = fencedAttempt(task, held),
+        .handed = fencedAttempt(handed.work.task, handed),
+    };
+    probe.proceed.set(fixture.io);
+    FairCapture.gate.release(1);
+    try held.completion().waitTimeout(fixture.io, SendHandoff.timeout);
+    try handed.completion().waitTimeout(fixture.io, SendHandoff.timeout);
+    try std.testing.expectEqual(1, FairCapture.acquisitions);
+    try std.testing.expectEqual(.not_sent, std.meta.activeTag(held.result.?));
+    try std.testing.expectEqual(.acquired, std.meta.activeTag(handed.result.?));
+    for (0..2) |_| {
+        if (session.collect(fixture.frame, false)) |result| {
+            try std.testing.expectEqual(.completed, result);
+        } else |err| try std.testing.expectEqual(error.StorageUnavailable, err);
+    }
+    try std.testing.expect(!session.busy());
+    return pending;
+}
+
+test "public session sends nothing after a fence with two agents in flight" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const pending = try fenceTwoAgentSends(&fixture);
+    try sessionPublicationReopen(&fixture);
+    const a = fixture.frame;
+    var held = try fixture.service.task(a, pending.held.task);
+    defer held.deinit();
+    try std.testing.expectEqual(pending.held.occurrence, held.value.current_occurrence.?);
+    const unsent = try fairOccurrenceRecord(&fixture, pending.held.task, pending.held.occurrence);
+    try std.testing.expectEqual(.not_sent, std.meta.activeTag(unsent.state));
+    try std.testing.expectEqual(pending.held.attempt, unsent.state.not_sent.id);
+    var page = try fixture.service.attemptPage(a, pending.held.task, held.value.revision, null, 1);
+    defer page.deinit();
+    try std.testing.expectEqual(1, page.attempts.len);
+    try std.testing.expectEqual(pending.held.attempt, page.attempts[0].id);
+    const capture = page.attempts[0].capture orelse return error.MissingNonTransmissionEvidence;
+    try std.testing.expectEqual(.definitely_not_sent, capture.disposition);
+    var handed = try fixture.service.task(a, pending.handed.task);
+    defer handed.deinit();
+    try std.testing.expectEqual(pending.handed.occurrence, handed.value.current_occurrence.?);
+    const sent = try fairOccurrenceRecord(&fixture, pending.handed.task, pending.handed.occurrence);
+    try std.testing.expectEqual(.unknown, std.meta.activeTag(sent.state));
+    try std.testing.expectEqual(pending.handed.attempt, sent.state.unknown.id);
     try std.testing.expectEqual(1, FairCapture.acquisitions);
 }
 
