@@ -117,12 +117,13 @@ lines over 100 columns, tabs, trailing whitespace, unresolved marker comments,
 discarded errors, unmarked `while (true)` loops, direct native recursion and
 functions or test blocks over 70 lines. Zig's parser identifies function
 boundaries and multiline direct calls; invalid syntax fails a full-file audit.
-The optional `bash tools/tiger-style.sh <base-commit> HEAD` mode audits added
-lines in existing files and fully audits new files, using the revisions' merge
-base. It is useful for inspecting committed differences; CI requires the full
-audit. The selected head must be checked out with a clean index and
-tracked worktree. Binary-classified Zig changes and changed file types fail the
-diff gate; the full audit rejects nonregular tracked Zig sources.
+The optional `bash tools/tiger-style.sh <base-commit> HEAD` mode fully audits
+every Zig file changed since the revisions' merge base, so a function that grows
+past 70 lines is reported even when its signature line is unchanged. It is
+useful for inspecting committed differences; CI requires the full audit. The
+selected head must be checked out with a clean index and tracked worktree.
+Binary-classified Zig changes and changed file types fail the diff gate; both
+audits reject nonregular tracked Zig sources.
 
 Acquisition failures, tool errors and auditor resource limits fail the check.
 Mechanical checks cannot establish indirect recursion, lifetime safety, valid
@@ -130,9 +131,10 @@ error handling or semantic correctness. The skills-zig repository-mapping audit
 is specific to skills-zig and is not a Protean check.
 
 Run `bash tools/test-tiger-style.sh` after changing the launcher or pin. Its
-temporary Git histories exercise valid and invalid changes, inherited debt,
-full-source selection, revision checks, dirty indexes and worktrees, binary
-diffs and nonregular sources. CI runs these probes without retaining fixtures.
+temporary Git histories exercise valid and invalid changes, inherited debt, a
+function grown under an unchanged signature, full-source selection, revision
+checks, dirty indexes and worktrees, binary diffs and nonregular sources. CI runs
+these probes without retaining fixtures.
 
 ## Verification
 
