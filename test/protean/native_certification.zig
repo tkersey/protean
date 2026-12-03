@@ -1910,7 +1910,7 @@ fn restoreRows(namespace: *native.Namespace, rows: []const Row) !void {
     try namespace.commit("certification.test-restore");
 }
 
-test "native_certification. replay measurement tiles a sliced job and changes no verdict or cursor" {
+test "native_certification. replay measurement tiles a sliced job and keeps verdict and cursor" {
     const parent = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
     try fixture.init(parent, &.{});
@@ -1955,7 +1955,8 @@ test "native_certification. replay measurement tiles a sliced job and changes no
         try std.testing.expectEqual(previous, slice.from);
         try std.testing.expect(slice.next >= slice.from);
         try std.testing.expectEqual(slice.next - slice.from, slice.steps.len);
-        for (slice.steps, slice.from..) |step, expected| try std.testing.expectEqual(expected, step);
+        for (slice.steps, slice.from..) |step, expected|
+            try std.testing.expectEqual(expected, step);
         previous = slice.next;
     }
     try std.testing.expect(previous > 0);
@@ -3526,7 +3527,8 @@ fn firstHold() !void {
     const released = try owner.statistics(parent);
     try std.testing.expectEqual(@as(u64, 1), released.holds);
     try std.testing.expectEqual(@as(u64, 0), released.fenced);
-    const stages = try namespace.store.certifications(a, @backingInt(certification.Kind.request_stage));
+    const staging = @backingInt(certification.Kind.request_stage);
+    const stages = try namespace.store.certifications(a, staging);
     try std.testing.expectEqual(@as(usize, 0), stages.len);
     var done = try service.task(a, staged.task);
     defer done.deinit();
