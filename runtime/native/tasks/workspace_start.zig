@@ -596,7 +596,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var publication = try driver.drive(a, .none, 256);
             defer a.free(publication.outcome);
             errdefer self.namespace.fence();
-            const basis = stage.Basis{
+            var basis = stage.Basis{
                 .revision = 0,
                 .control = request,
                 .control_revision = null,
@@ -610,18 +610,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const restored = try restartForInitialCut(self, a, start, id, image, blocker);
                 a.free(publication.outcome);
                 publication = restored;
-                var fallback = basis;
-                fallback.foundation = blocker != null;
-                decision = try cuts.begin(
-                    Types,
-                    self,
-                    a,
-                    subject,
-                    null,
-                    publication,
-                    false,
-                    fallback,
-                );
+                basis.foundation = blocker != null;
+                decision = try cuts.begin(Types, self, a, subject, null, publication, false, basis);
                 if (decision != .release) return error.InvalidInitialCheckpoint;
             }
             const native_ns = std.math.cast(

@@ -17443,64 +17443,69 @@ fn reconstructionBootResume(fixture: anytype, frame: std.mem.Allocator, current:
             owner.probe.verdict = BootResume.verdict;
             return false;
         },
-        .held => {
-            if (current.value.schedule != .parked or
-                current.value.blocker != .certification_incomplete) return false;
-            fixture.stage.* = "held controller boot stage";
-            try std.testing.expectEqual(BootResume.succession, current.value.controller_succession);
-            const raw = try BootResume.stage(fixture, frame) orelse
-                return error.UnsealedControllerBoot;
-            var saved = try contracts.decodeOwned(native.certification.RequestStage, frame, raw);
-            defer saved.deinit();
-            try std.testing.expectEqual(1, BootResume.comparisons);
-            try std.testing.expectEqual(saved.value.key, BootResume.compared);
-            BootResume.staged = saved.value.key;
-            BootResume.compared = null;
-            BootResume.comparisons = 0;
-            BootResume.phase = .resumed;
-            if (fixture.scenario == .boot_diagnostic) _ = try fixture.service.message(
-                frame,
-                "instructions-during-held-boot",
-                fixture.task,
-                .{ .bytes = "Revise the task before the held boot resumes." },
-            );
-            const parked = try fixture.service.task(frame, fixture.task);
-            _ = try fixture.service.resumeTask(
-                frame,
-                "resume-held-boot",
-                fixture.task,
-                parked.value.revision,
-            );
-            return false;
-        },
-        .resumed => {
-            const succession = try reconstructionRecord(
-                native.testing.state.ControllerSuccession,
-                fixture,
-                frame,
-                "controller_succession",
-                BootResume.succession.?,
-            );
-            const ended = switch (fixture.scenario) {
-                .boot_resume => succession.boot != null,
-                else => succession.diagnostic != null,
-            };
-            if (!ended) return false;
-            fixture.stage.* = "resumed controller boot";
-            try std.testing.expectEqual(null, try BootResume.stage(fixture, frame));
-            if (fixture.scenario == .boot_resume) {
-                try std.testing.expectEqual(1, BootResume.comparisons);
-                try std.testing.expectEqual(BootResume.staged, BootResume.compared);
-            } else {
-                try std.testing.expectEqual(0, BootResume.comparisons);
-                try std.testing.expect(current.value.controller_succession == null);
-            }
-            owner.probe.comparing = null;
-            owner.probe.verdict = null;
-            BootResume.phase = .idle;
-            return true;
-        },
+        .held => return reconstructionBootHeld(fixture, frame, current),
+        .resumed => return reconstructionBootEnded(fixture, frame, current),
     }
+}
+
+fn reconstructionBootHeld(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
+    if (current.value.schedule != .parked or
+        current.value.blocker != .certification_incomplete) return false;
+    fixture.stage.* = "held controller boot stage";
+    try std.testing.expectEqual(BootResume.succession, current.value.controller_succession);
+    const raw = try BootResume.stage(fixture, frame) orelse
+        return error.UnsealedControllerBoot;
+    var saved = try contracts.decodeOwned(native.certification.RequestStage, frame, raw);
+    defer saved.deinit();
+    try std.testing.expectEqual(1, BootResume.comparisons);
+    try std.testing.expectEqual(saved.value.key, BootResume.compared);
+    BootResume.staged = saved.value.key;
+    BootResume.compared = null;
+    BootResume.comparisons = 0;
+    BootResume.phase = .resumed;
+    if (fixture.scenario == .boot_diagnostic) _ = try fixture.service.message(
+        frame,
+        "instructions-during-held-boot",
+        fixture.task,
+        .{ .bytes = "Revise the task before the held boot resumes." },
+    );
+    const parked = try fixture.service.task(frame, fixture.task);
+    _ = try fixture.service.resumeTask(
+        frame,
+        "resume-held-boot",
+        fixture.task,
+        parked.value.revision,
+    );
+    return false;
+}
+
+fn reconstructionBootEnded(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
+    const owner = fixture.service.certifier.?;
+    const succession = try reconstructionRecord(
+        native.testing.state.ControllerSuccession,
+        fixture,
+        frame,
+        "controller_succession",
+        BootResume.succession.?,
+    );
+    const ended = switch (fixture.scenario) {
+        .boot_resume => succession.boot != null,
+        else => succession.diagnostic != null,
+    };
+    if (!ended) return false;
+    fixture.stage.* = "resumed controller boot";
+    try std.testing.expectEqual(null, try BootResume.stage(fixture, frame));
+    if (fixture.scenario == .boot_resume) {
+        try std.testing.expectEqual(1, BootResume.comparisons);
+        try std.testing.expectEqual(BootResume.staged, BootResume.compared);
+    } else {
+        try std.testing.expectEqual(0, BootResume.comparisons);
+        try std.testing.expect(current.value.controller_succession == null);
+    }
+    owner.probe.comparing = null;
+    owner.probe.verdict = null;
+    BootResume.phase = .idle;
+    return true;
 }
 
 fn reconstructionImportedExposure(fixture: anytype, revision: u64) !void {
