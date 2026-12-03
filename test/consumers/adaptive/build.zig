@@ -14,6 +14,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .@"sqlite-source" = sqlite,
+        .ahead = b.option([]const u8, "ahead", "Roots Kosmos compiles ahead of time"),
     });
     const surface = b.addTest(.{
         .use_llvm = if (b.graph.host.result.os.tag == .linux and

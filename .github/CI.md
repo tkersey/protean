@@ -39,7 +39,7 @@ auditor's tests and launcher integration probes, then `tools/check-python-types.
 Every build and run job runs `zig build qualify` with its lane's groups against
 a private checkout of the commit, the same command and groups as local
 qualification. A group that builds an output for other groups (`product`,
-`direct-product`, `laws-tests`, `realization-direct-tests` and
+`ahead-tests`, `direct-product`, `laws-tests`, `realization-direct-tests` and
 `realization-lockstep-tests`) installs it into a directory of its own.
 `--build-only DIRECTORY` runs only those groups and their prerequisites and
 installs their outputs under DIRECTORY; `--prebuilt DIRECTORY` takes the outputs
@@ -75,12 +75,12 @@ same commit.
 | Lane | Build job | Run job | Checks |
 | --- | --- | --- | --- |
 | `authoring` | `authoring-https` | | Source inventory, `check-protean`, `check-native-hash` and `check-native-https`: authoring, model/value contracts, construction, compile-time rejection, helper integrity, adaptive asset emission, formatting, the single SHA-256 entry point, the bundled-Clang header and failure witness, runtime SHA-256 dispatch for the baseline x86-64 CPU against the software oracle, wire checks and the independent HTTPS endpoint. It builds and runs in one job, as before the split. |
-| `native` | `product` | `native-smoke`, `native-placement`, `realization-placement` | The build job compiles the adaptive product with LLVM, records its identity and packs its release archive. The run job verifies the downloaded product's manifest and protocol/state rejection through the isolated native deployment and executes it through authenticated transfer, reopen, refusal and duplicate-acceptance checks, once on its default realization and once launched with `--kosmos-realization direct`. |
+| `native` | `product`, `ahead-tests` | `native-smoke`, `native-placement`, `realization-placement`, `ahead` | The build job compiles the adaptive product with LLVM and Kosmos's packaged core compiled ahead of time (`-Dahead`), records its identity and packs its release archive, and builds the certification checks for roots compiled ahead of time with the same option. This is the one lane with ahead-of-time code; every other build runs the compiled tier. The run job verifies the downloaded product's manifest and protocol/state rejection through the isolated native deployment and executes it through authenticated transfer, reopen, refusal and duplicate-acceptance checks, once on its default realization and once launched with `--kosmos-realization direct`, then runs the ahead-of-time certification checks. |
 | `direct` | `direct-product` | `direct-smoke` | The build job compiles the product with direct Zig x86-64 code generation and Zig’s bundled Clang for SQLite and the POSIX shim and checks direct SHA-256 dispatch against the software oracle; the run job runs the same deployment smoke on the downloaded product. |
 | `laws` | `laws-tests` | `laws` | The build job compiles the root-execution law tests of the owner task suite and runs `check-realization-blind`, whose controls are compile-time rejections; the run job runs the laws, described below, from the downloaded test executable. |
 | `realization-direct` | `realization-direct-tests` | `realization-direct-recovery`, `realization-direct` | The build job compiles, with `-Dtest-realization=direct`, the test executable of the native task owner groups listed under `realization_owner` in `tools/native/qualification_groups.json` (the executor transcript law, the generated root workloads and the certification tests, which run on core roots under every test realization) and the recovery probe. The run job runs the kill/reopen recovery fixture, then those groups. |
 | `realization-lockstep` | `realization-lockstep-tests` | `realization-lockstep-recovery`, `realization-lockstep` | The same with `-Dtest-realization=lockstep`, so every unpinned root turn is a core-versus-direct differential. |
-| `downstream` | `downstream` | | Independently acquire, authenticate, package, build, install and execute the public `addNativeSystem` consumer; reject altered Horos and Kosmos inputs. It builds and runs in one job: the consumer build is the check. The harness allows the consumer build the lane's budget less two minutes and itself the budget less one, 780 and 840 seconds in the build stage. |
+| `downstream` | `downstream` | | Independently acquire, authenticate, package, build, install and execute the public `addNativeSystem` consumer with the packaged core compiled ahead of time, as the release is built; reject altered Horos and Kosmos inputs. It builds and runs in one job: the consumer build is the check. The harness allows the consumer build the lane's budget less two minutes and itself the budget less one, 780 and 840 seconds in the build stage. |
 
 The laws that drive core, direct and lockstep side by side, and the core-only
 and direct-only controls, fix their realizations themselves, so their transcripts
@@ -124,7 +124,7 @@ only to the hosted workflow. The lanes are recorded under `lanes` in
 
 | Lane | Groups | Checks |
 | --- | --- | --- |
-| `native` | `tigerstyle`, `tigerstyle-integration`, `native-build-and-tests`, `native-smoke`, `native-placement`, `realization-placement` | TigerStyle and its launcher fixtures; one build of the LLVM product, authoring, the bundled-Clang witness, baseline-CPU SHA-256, the HTTPS endpoint and the realization laws; the product smoke; placement on the default realization and launched with `--kosmos-realization direct`. |
+| `native` | `tigerstyle`, `tigerstyle-integration`, `native-build-and-tests`, `native-smoke`, `native-placement`, `realization-placement`, `ahead` | TigerStyle and its launcher fixtures; authoring, the bundled-Clang witness, baseline-CPU SHA-256, the HTTPS endpoint and the realization laws; one build of the LLVM product with the packaged core compiled ahead of time; the product smoke; placement on the default realization and launched with `--kosmos-realization direct`; the ahead-of-time certification checks. |
 | `downstream` | `downstream-identity` | The downstream consumer built from fresh sources and its identity comparison with the product. |
 | `realization-direct` | `realization-direct` | The hosted lane's build and run in one job: the owner-realization test executable and the recovery probe built with `-Dtest-realization=direct`, then the kill/reopen recovery fixture and the owner groups. |
 | `realization-lockstep` | `realization-lockstep` | The same with `-Dtest-realization=lockstep`. |

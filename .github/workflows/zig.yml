@@ -157,7 +157,7 @@ jobs:
     timeout-minutes: 15
     env:
       LANE: native
-      LANE_GROUPS: native-smoke,native-placement,realization-placement
+      LANE_GROUPS: native-smoke,native-placement,realization-placement,ahead
       LANE_HANDS_OFF: 'true'
       LANE_IDENTITY: PROTEAN_PRODUCT_IDENTITY
       LANE_ARCHIVE: PROTEAN_PRODUCT_ARCHIVE
@@ -215,7 +215,7 @@ jobs:
     timeout-minutes: 10
     env:
       LANE: native
-      LANE_GROUPS: native-smoke,native-placement,realization-placement
+      LANE_GROUPS: native-smoke,native-placement,realization-placement,ahead
       LANE_TOOLS: bubblewrap strace
       LANE_RETAINS_PRODUCT: 'true'
     steps: &run-steps

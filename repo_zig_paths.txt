@@ -216,8 +216,10 @@ test/protean/model_unknown_field.zig
 test/protean/model_unknown_parameter.zig
 test/protean/model_unsupported_codec.zig
 test/protean/native_adaptive_tests.zig
+test/protean/native_ahead_tests.zig
 test/protean/native_attempt_views.zig
 test/protean/native_certification.zig
+test/protean/native_certification_ahead.zig
 test/protean/native_certification_transfer.zig
 test/protean/native_notification.zig
 test/protean/native_owner_tests.zig

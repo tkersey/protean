@@ -2320,7 +2320,10 @@ pub const Owner = struct {
         } else value.unchecked += 1;
         try self.put(.pair, std.mem.asBytes(&value.pair), value);
         if (outcome == .publication)
-            try self.expose(subject, revision, pair, held != null, value.fenced != 0);
+            try self.expose(subject, revision, pair, held != null, try Certification.fenced(
+                self.host,
+                pair,
+            ));
         return queued;
     }
 
@@ -2555,21 +2558,23 @@ pub const Owner = struct {
             value.witness;
         value.fenced = 1;
         value.witness = witness;
+        try Certification.importFence(self.host, value.pair.toPair());
         try self.put(.pair, std.mem.asBytes(&value.pair), value.*);
         const store = &self.namespace.store;
         const rows = try store.certifications(self.allocator, @backingInt(Kind.exposure));
         defer free(self.allocator, rows);
         for (rows) |row| {
             var exposed = try decode(Exposure, row);
-            if (!std.meta.eql(exposed.pair, value.pair) or exposed.unchecked == 0) continue;
-            if (exposed.suspect != 0) continue;
+            if (exposed.unchecked == 0 or exposed.suspect != 0) continue;
+            const pair = exposed.pair.toPair();
+            if (!try Certification.fenced(self.host, pair)) continue;
             exposed.suspect = 1;
             exposed.witness = witness;
             const subject: Subject = .{
                 .task = exposed.task,
                 .work = if (exposed.has_work != 0) exposed.work else null,
             };
-            try self.putExposure(subject, value.pair.toPair(), exposed);
+            try self.putExposure(subject, pair, exposed);
         }
     }
 

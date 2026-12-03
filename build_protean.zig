@@ -143,6 +143,7 @@ const BuildGraph = struct {
     target: std.Build.ResolvedTarget = undefined,
     native_target: std.Build.ResolvedTarget = undefined,
     source: ?std.Build.LazyPath = undefined,
+    ahead: ?[]const u8 = null,
     bootstrap_horos: bool = false,
     native_enabled: bool = undefined,
     native_direct: bool = false,
@@ -278,6 +279,11 @@ const BuildGraph = struct {
                 s.bootstrap_horos = true;
             }
         }
+        s.ahead = s.b.option(
+            []const u8,
+            "ahead",
+            "Absolute directory of <sha256>.kar roots Kosmos compiles ahead of time",
+        );
         s.realizations = realizationOptions(s.b);
         s.native_direct = s.b.option(
             bool,
@@ -301,6 +307,7 @@ const BuildGraph = struct {
             .target = target,
             .optimize = s.optimize,
             .@"horos-source" = s.source,
+            .ahead = s.ahead,
         });
     }
 
@@ -1445,10 +1452,33 @@ const BuildGraph = struct {
                 s.nativeEmbeddingDiagnostic(suite);
                 s.nativeLaws(suite);
                 s.nativeOwnerRealization(suite);
+                s.nativeAhead(suite);
             }
             s.retainedCheck("native-owner-" ++ group[0], tests);
             s.native_owner_integration.dependOn(checks);
         }
+    }
+
+    fn nativeAhead(s: *BuildGraph, owner: *std.Build.Module) void {
+        const checks = s.b.step(
+            "check-native-ahead",
+            "Qualify certification of roots Kosmos compiled ahead of time (needs -Dahead)",
+        );
+        if (s.ahead == null) {
+            const missing = s.b.addFail("the ahead-of-time certification checks need -Dahead");
+            checks.dependOn(&missing.step);
+            s.b.step(
+                "build-native-ahead-check",
+                "Build the retained native-ahead test executable (needs -Dahead)",
+            ).dependOn(&missing.step);
+            return;
+        }
+        const suite = s.b.allocator.create(std.Build.Module) catch @panic("out of memory");
+        suite.init(s.b, .{ .existing = owner });
+        suite.root_source_file = s.b.path("test/protean/native_ahead_tests.zig");
+        const tests = s.native_graph.testModuleFiltered(checks, suite, &.{"ahead_certification."});
+        if (linuxX86(s.b.graph.host)) tests.use_llvm = false;
+        s.retainedCheck("native-ahead", tests);
     }
 
     fn retainedCheck(s: *BuildGraph, name: []const u8, tests: *std.Build.Step.Compile) void {

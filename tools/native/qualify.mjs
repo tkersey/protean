@@ -153,6 +153,8 @@ function inventory(work, prefix, outputs = artifacts ?? prefix) {
   const commands = new Map();
   const add = (name, command, needs = [], output = null) => commands.set(name, {name, command, needs, output});
   const built = (name, command) => add(name, command, ['setup'], home(name));
+  const aheadRoots = join(prefix, 'ahead-roots');
+  const ahead = (name, command) => add(name, [...command, '-Dahead=' + aheadRoots], ['ahead-roots'], home(name));
   add('tigerstyle', ['bash', 'tools/tiger-style.sh', '--all', 'HEAD']);
   add('tigerstyle-integration', ['bash', 'tools/test-tiger-style.sh',
     ...(selection?.includes('tigerstyle-integration') ? [] : ['--if-changed', localCache])]);
@@ -160,10 +162,14 @@ function inventory(work, prefix, outputs = artifacts ?? prefix) {
     'conformance/protean/dependencies.lock.json', 'conformance/protean/native-dependencies.lock.json',
     inputs, zig, ...(systemPackages ? ['--offline'] : [])]);
   add('authoring-https', build('check-protean', 'check-native-hash', 'check-native-https'), ['setup']);
-  built('product', buildIn(product, 'protean'));
+  add('ahead-roots', [process.execPath, 'tools/native/ahead_roots.mjs', join(inputs, 'kosmos'), aheadRoots],
+    ['setup']);
+  ahead('product', buildIn(product, 'protean'));
+  ahead('ahead-tests', buildIn(home('ahead-tests'), 'build-native-ahead-check'));
+  add('ahead', grouped('ahead-tests', 'native-ahead', [['ahead_certification.', 'native_ahead_tests.']]), ['ahead-tests']);
   built('laws-tests', buildIn(home('laws-tests'), 'build-native-laws-check', 'check-realization-blind'));
   add('laws', grouped('laws-tests', 'native-laws', groups.laws), ['laws-tests']);
-  if (mac) add('native-build-and-tests', buildIn(product, 'protean', 'check-protean', 'check-native-hash',
+  if (mac) add('native-build-and-tests', buildIn(home('native-checks'), 'check-protean', 'check-native-hash',
     'check-native-https', 'check-native-laws'), ['setup']);
   if (linux) {
     built('direct-product', buildIn(home('direct-product'), 'protean', 'check-native-direct-hash', ...direct));
@@ -187,7 +193,7 @@ function inventory(work, prefix, outputs = artifacts ?? prefix) {
   add('downstream', [process.execPath, 'test/protean/installations.mjs', inputs], ['setup']);
   const full = hostLanes.length ? hostLanes : [{name: 'full', groups: ['tigerstyle', 'tigerstyle-integration',
     'setup', 'authoring-https', 'product', 'laws', 'direct-product', 'direct-smoke', 'native-smoke',
-    'native-placement', 'realization-placement', 'downstream-identity']}];
+    'native-placement', 'realization-placement', 'ahead', 'downstream-identity']}];
   return {commands, full, product};
 }
 
@@ -286,12 +292,12 @@ try {
     console.log('Passed lane', lane.name, seconds(performance.now() - laneOrigin));
   }
   const identityPath = process.env.PROTEAN_PRODUCT_IDENTITY;
-  if (identityPath && (ran.has('product') || ran.has('native-build-and-tests'))) {
+  if (identityPath && ran.has('product')) {
     const manifest = JSON.parse(execFileSync(join(product, 'bin/protean'), ['describe-build'], {encoding: 'utf8'}));
     writeFileSync(identityPath, JSON.stringify(Object.fromEntries(identityKeys.map(key => [key, manifest[key]]))));
   }
   const productArchive = process.env.PROTEAN_PRODUCT_ARCHIVE;
-  if (productArchive && (ran.has('product') || ran.has('native-build-and-tests')))
+  if (productArchive && ran.has('product'))
     packQualifiedProduct(work, product, join(lease.path, 'qualified-product'), resolve(productArchive));
   clean(work);
   assert.equal(git(work, 'rev-parse', 'HEAD'), candidate, 'qualification checkout changed');

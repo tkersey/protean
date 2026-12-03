@@ -323,6 +323,14 @@ needs before disposing of a held request. Unknown
 external delivery cannot be automatically retried or declared cancelled. Cleanup failure and incomplete
 shutdown remain distinct from application failure.
 
+A fence marks every unchecked exposure whose pair Kosmos then reports fenced,
+not only the fenced pair's own: a fence on a root's compiled pair also covers
+that root's ahead-of-time pair. Each exposure keeps its own pair, use and
+unchecked counts under its own key and records the triggering fence's witness.
+Once Kosmos lists 65 fences it reports every pair fenced, so every unchecked
+exposure becomes suspect. Release builds compile Kosmos's packaged core ahead
+of time (`-Dahead`); other builds run it on the compiled tier.
+
 A held request is staged under the control revision of the turn that produced
 it: the task revision for a root or a controller boot, and the control revision
 of a workspace work or a controller residual. A resume, message, park or any
