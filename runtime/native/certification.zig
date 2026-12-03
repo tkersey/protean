@@ -317,18 +317,17 @@ pub const AttemptKeys = struct {
             namespace.allocator,
             @backingInt(Kind.lease),
             std.mem.asBytes(&id),
-        ) orelse return namespace.store.keyClaim(id);
+        ) orelse return namespace.keyClaim();
         defer namespace.allocator.free(prior);
-        return @max((try decode(Lease, prior)).high_water, try namespace.store.keyClaim(id));
+        return @max((try decode(Lease, prior)).high_water, try namespace.keyClaim());
     }
 
-    fn claim(namespace: *Namespace) !void {
-        const store = &namespace.store;
+    pub fn claim(namespace: *Namespace) !void {
         const keys = &namespace.attempt_keys;
         if (keys.durable != 0) return;
         const prior = try highWater(namespace);
         const next = prior +| lease_block;
-        if (next != prior) try store.claimKeys(issuer(namespace), next);
+        if (next != prior) try namespace.claimKeys(next);
         keys.issued = prior;
         keys.durable = next;
     }
@@ -346,14 +345,13 @@ pub const AttemptKeys = struct {
         const store = &namespace.store;
         const keys = &namespace.attempt_keys;
         std.debug.assert(!store.fenced and !store.transaction and !store.projecting);
-        std.debug.assert(store.batch != null);
         std.debug.assert(keys.issued <= keys.durable);
         if (keys.durable == 0 or keys.durable - keys.issued >= lease_reserve) return;
         const prior = try highWater(namespace);
         if (prior < keys.durable) return error.CorruptState;
         const next = prior +| lease_block;
         if (next == prior) return;
-        try store.claimKeys(issuer(namespace), next);
+        try namespace.claimKeys(next);
         keys.durable = next;
     }
 };
@@ -1001,7 +999,7 @@ pub const Owner = struct {
         try self.importFences();
         try self.importPolicies();
         try self.importClosing();
-        try AttemptKeys.claim(namespace);
+        _ = try AttemptKeys.highWater(namespace);
         self.queued = try self.count(.job);
         return self;
     }

@@ -605,24 +605,17 @@ test "native_certification. a final partial block ends at sequence exhaustion" {
     try fixture.init(parent, &.{});
     defer fixture.deinit();
     const path = try fixture.path("state");
-    for (0..2) |round| {
+    for (0..3) |round| {
         var namespace = try native.Namespace.open(parent, std.testing.io, path);
         defer expectCleanup(namespace.close());
         if (round == 0) {
-            const issuer = std.mem.readInt(u64, namespace.identity[0..8], .little) | 1;
-            const prior: u64 = std.math.maxInt(u64) - 1;
-            try namespace.store.begin();
-            try namespace.store.putCertification(
-                @backingInt(certification.Kind.lease),
-                std.mem.asBytes(&issuer),
-                std.mem.asBytes(&prior),
-            );
-            try namespace.commit("test.last-key");
+            try namespace.claimKeys(std.math.maxInt(u64) - 1);
+            continue;
         }
         var service = try fixture.open(&namespace, false);
         defer expectCleanup(service.close(fixture.arena.allocator()));
         const owner = service.certifier.?;
-        if (round == 0)
+        if (round == 1)
             try std.testing.expectEqual(std.math.maxInt(u64), (try owner.lease()).sequence);
         try std.testing.expectError(error.SequenceExhausted, owner.lease());
     }

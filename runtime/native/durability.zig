@@ -13,6 +13,7 @@ pub const Point = enum {
     sqlite,
     witness,
     held,
+    keys,
 };
 pub const Event = struct {
     point: Point,

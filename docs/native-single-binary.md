@@ -337,8 +337,9 @@ remain eligible. Completing a
 refusal job frees its slot. Refusals take pair ordinals and have a separate
 retention allowance.
 
-Attempt keys come from a block of 2^32 sequence numbers that the certification
-owner claims durably when it attaches, outside the task journal. A selection
+Attempt keys come from a block of 2^32 sequence numbers that the namespace
+claims durably in its seal file each time it opens, outside the task journal
+and the database. A selection
 therefore never waits for storage: it receives its key inside a transaction and
 after any number of earlier selections in the same step. A flushing barrier
 claims the next block once fewer than 2^31 keys remain, so a step cannot exhaust

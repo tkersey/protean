@@ -310,6 +310,49 @@ pub const HeldWitness = struct {
     }
 };
 
+const KeyClaim = struct {
+    high_water: u64 = 0,
+    serial: u64 = 0,
+
+    const start = 8192;
+    const stride = 4096;
+    const magic = "AGNKC001";
+    const Bytes = [56]u8;
+
+    fn read(fd: c_int, index: usize) !?KeyClaim {
+        var bytes: Bytes = undefined;
+        try readAt(fd, &bytes, start + index * stride);
+        if (!std.mem.eql(u8, bytes[0..8], magic)) return null;
+        var checksum: [32]u8 = undefined;
+        Sha256.hash(bytes[0..24], &checksum, .{});
+        if (!std.mem.eql(u8, bytes[24..56], &checksum)) return null;
+        const serial = std.mem.readInt(u64, bytes[16..24], .little);
+        if (serial % 2 != index) return null;
+        return .{ .high_water = std.mem.readInt(u64, bytes[8..16], .little), .serial = serial };
+    }
+
+    fn latest(fd: c_int) !KeyClaim {
+        var claim: KeyClaim = .{};
+        for (0..2) |index| if (try read(fd, index)) |saved| {
+            if (saved.serial > claim.serial) claim = saved;
+        };
+        return claim;
+    }
+
+    fn write(fd: c_int, high_water: u64) !void {
+        const prior = try latest(fd);
+        if (high_water < prior.high_water) return error.CorruptState;
+        const serial = try std.math.add(u64, prior.serial, 1);
+        var bytes: Bytes = undefined;
+        @memcpy(bytes[0..8], magic);
+        std.mem.writeInt(u64, bytes[8..16], high_water, .little);
+        std.mem.writeInt(u64, bytes[16..24], serial, .little);
+        Sha256.hash(bytes[0..24], bytes[24..56], .{});
+        durability.observe(.keys, .write);
+        try writeAt(fd, &bytes, start + @as(usize, @intCast(serial % 2)) * stride);
+    }
+};
+
 pub const Namespace = struct {
     pub const AuditTaskView = @import("namespace_audit.zig").AuditTaskView;
 
@@ -577,7 +620,22 @@ pub const Namespace = struct {
         if (c.unlinkat(dir, "creating", 0) != 0 and std.c.errno(-1) != .NOENT)
             return error.StorageUnavailable;
         try self.stabilize(dir, self.lock, .removal);
+        try @import("certification.zig").AttemptKeys.claim(self);
         try self.store.confirmSealed(self.store.head);
+    }
+
+    pub fn keyClaim(self: *Namespace) !u64 {
+        const fd = try HeldWitness.open(self.directory);
+        defer _ = c.close(fd);
+        return (try KeyClaim.latest(fd)).high_water;
+    }
+
+    pub fn claimKeys(self: *Namespace, high_water: u64) !void {
+        if (self.store.fenced) return error.StorageUnavailable;
+        const fd = try HeldWitness.open(self.directory);
+        defer _ = c.close(fd);
+        try KeyClaim.write(fd, high_water);
+        try self.stabilize(fd, self.lock, .keys);
     }
 
     fn readSlot(fd: c_int, index: usize) !?journal.Head {
@@ -667,7 +725,6 @@ pub const Namespace = struct {
             try self.stage("certification.refusal");
         }
         if (self.store.batch == null) return;
-        try @import("certification.zig").AttemptKeys.cover(self);
         _ = try self.store.flush();
         errdefer self.store.fence();
         self.publishSeal() catch |err| {
@@ -681,6 +738,7 @@ pub const Namespace = struct {
             dispatch.sealed_at.* = self.store.sealed_generation.?;
         }
         self.refusals.clear();
+        try @import("certification.zig").AttemptKeys.cover(self);
     }
 
     fn publishSeal(self: *Namespace) !void {
