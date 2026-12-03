@@ -436,6 +436,31 @@ const Route = struct {
         try self.complete(from, to, offered, leg);
     }
 
+    fn moveChild(
+        self: *Route,
+        from: usize,
+        to: usize,
+        child: p.Subject,
+        leg: u8,
+        transfer: u8,
+    ) !void {
+        const a = self.fixture.arena.allocator();
+        const source = &(try self.at(from)).service;
+        const compatible = try source.placementCompatibility(a, child);
+        const saved = self.peers[to].compatibility;
+        self.peers[to].compatibility = compatible;
+        defer self.peers[to].compatibility = saved;
+        const cut = try source.placementCut(a, child);
+        _ = try source.placementFreeze(a, child, names[to], cut, @splat(transfer));
+        const name = try std.fmt.allocPrint(a, "child-{d}", .{transfer});
+        const bundle = try self.fixture.path(name);
+        const offered: Offered = .{
+            .offer = try source.placementOffer(a, child, names[to], bundle),
+            .bundle = bundle,
+        };
+        try self.complete(from, to, offered, leg);
+    }
+
     fn receive(
         self: *Route,
         from: usize,
@@ -684,17 +709,16 @@ test "native_certification. a returning controller is refused while home keeps a
     const task = try route.start(&fixture);
     defer route.close();
     const subject: p.Subject = .{ .task = task };
+    const child = try startHomeChild(&route, task);
     try route.move(0, 1, task, 1);
     const returning = try route.propose(1, 0, task, 2);
     const home = try route.at(0);
-    const database = home.namespace.store.database;
-    const child: [32]u8 = @splat(7);
-    try database.run(
-        "INSERT INTO records(kind,id,task,body) " ++
-            "SELECT 'workspace_work',?,id,body FROM tasks WHERE id=?",
-        &.{ .{ .blob = &child }, .{ .blob = &task } },
-    );
+    const kept = (try home.service.workspaceWork(a, task, child.work.?)).value;
+    const custody = (try home.service.placementStatus(a, child)).?;
+    try std.testing.expectEqual(.local, custody.phase);
+    try custody.requireLocal(route.peers[0].site);
     const prior = (try home.service.placementStatus(a, subject)).?;
+    try std.testing.expectEqual(.away, prior.phase);
     const head = home.namespace.store.head;
     try std.testing.expectError(error.ChildCustodyRetained, home.service.placementAccept(
         a,
@@ -705,10 +729,25 @@ test "native_certification. a returning controller is refused while home keeps a
     ));
     try std.testing.expectEqual(head, home.namespace.store.head);
     try std.testing.expectEqualDeep(prior, (try home.service.placementStatus(a, subject)).?);
-    try database.run("DELETE FROM records WHERE kind='workspace_work' AND id=?", &.{.{
-        .blob = &child,
-    }});
+    try std.testing.expectEqualDeep(
+        kept,
+        (try home.service.workspaceWork(a, task, child.work.?)).value,
+    );
+    try route.moveChild(0, 2, child, 1, 3);
     _ = try route.receive(1, 0, returning, 2);
+}
+
+fn startHomeChild(route: *Route, task: [16]u8) !p.Subject {
+    const a = route.fixture.arena.allocator();
+    const home = &(try route.at(0)).service;
+    const program = try base.workspaceQuestion(home, a, task, false);
+    const started = try home.workspaceStart(a, "home-child", task, program, &.{}, .{});
+    const child: p.Subject = .{ .task = task, .work = started.receipt.workspace.? };
+    const work = (try home.workspaceWork(a, task, child.work.?)).value;
+    try std.testing.expect(!work.terminal());
+    const compatible = try home.placementCompatibility(a, .{ .task = task });
+    for (&route.peers) |*peer| peer.compatibility = compatible;
+    return child;
 }
 
 test "native_certification. a later source fence reaches a moved subject through a notice" {

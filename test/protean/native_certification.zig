@@ -4120,8 +4120,8 @@ test "native_certification. retrying a selected refusal settlement preserves one
     try std.testing.expectEqual(1, owner.queued);
 }
 
-fn workspaceQuestion(
-    service: *OwnerService,
+pub fn workspaceQuestion(
+    service: anytype,
     a: std.mem.Allocator,
     task: [16]u8,
     yielding: bool,
