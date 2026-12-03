@@ -153,7 +153,7 @@ fn settleBorrowed(site: *Site, task: [16]u8, pair: certification.Pair) !void {
     var scratch = std.heap.ArenaAllocator.init(site.service.allocator);
     defer scratch.deinit();
     const owner = site.owner();
-    const key = (try owner.lease()).?;
+    const key = (try owner.lease());
     const source = site.service.roots.source();
     const record = try base.armedRecord(scratch.allocator(), owner, source, key);
     try site.namespace.store.begin();

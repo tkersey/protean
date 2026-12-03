@@ -276,6 +276,36 @@ pub const Store = struct {
             "CREATE TABLE IF NOT EXISTS unsealed_dispatches(" ++
                 "attempt BLOB PRIMARY KEY CHECK(length(attempt)=32)) WITHOUT ROWID",
         );
+        try self.database.exec(
+            "CREATE TABLE IF NOT EXISTS key_claims(" ++
+                "issuer BLOB PRIMARY KEY CHECK(length(issuer)=8)," ++
+                "high_water BLOB NOT NULL CHECK(length(high_water)=8)) WITHOUT ROWID",
+        );
+    }
+
+    pub fn keyClaim(self: *Store, issuer: u64) !u64 {
+        var row = try self.database.prepare(
+            "SELECT high_water FROM key_claims WHERE issuer=?",
+            &.{.{ .blob = std.mem.asBytes(&issuer) }},
+        );
+        defer row.deinit();
+        if (try row.step() != .row) return 0;
+        const bytes = try row.bytes(0);
+        if (bytes.len != 8) return error.CorruptState;
+        return std.mem.readInt(u64, bytes[0..8], .little);
+    }
+
+    pub fn claimKeys(self: *Store, issuer: u64, high_water: u64) !void {
+        if (self.fenced) return error.StorageUnavailable;
+        if (self.transaction or self.projecting) return error.Busy;
+        try self.database.run(
+            "INSERT INTO key_claims(issuer,high_water) VALUES(?,?) " ++
+                "ON CONFLICT(issuer) DO UPDATE SET high_water=excluded.high_water",
+            &.{
+                .{ .blob = std.mem.asBytes(&issuer) },
+                .{ .blob = std.mem.asBytes(&high_water) },
+            },
+        );
     }
 
     pub fn adoptHeldSends(self: *Store, attempts: []const Digest) !void {

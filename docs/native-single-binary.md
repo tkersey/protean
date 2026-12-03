@@ -337,6 +337,14 @@ remain eligible. Completing a
 refusal job frees its slot. Refusals take pair ordinals and have a separate
 retention allowance.
 
+Attempt keys come from a block of 2^32 sequence numbers that the certification
+owner claims durably when it attaches, outside the task journal. A selection
+therefore never waits for storage: it receives its key inside a transaction and
+after any number of earlier selections in the same step. A flushing barrier
+claims the next block once fewer than 2^31 keys remain, so a step cannot exhaust
+its block. Keys stay ordered because certification jobs are served in key order;
+a restart abandons the unissued remainder.
+
 The namespace records a missed probationary capture or a dropped refusal with
 the pair and its settlement ordinal in the same transaction. The row identifies the task, optional work, revision, outcome,
 obligation, reason and replay estimate. When capture bytes existed, the row also

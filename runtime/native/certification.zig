@@ -27,7 +27,8 @@ pub const window_max: u64 = 1024;
 pub const program_capacity = 16;
 pub const pending_capacity = 16;
 pub const arrival_capacity = 64;
-pub const lease_block: u64 = 64;
+pub const lease_block: u64 = 1 << 32;
+pub const lease_reserve: u64 = lease_block / 2;
 pub const report_limit = 64;
 pub const floor_permille: u64 = sampling_permille;
 pub const floor_burst: u64 = 1_000_000_000;
@@ -305,7 +306,6 @@ pub const Report = extern struct {
 pub const AttemptKeys = struct {
     issued: u64 = 0,
     durable: u64 = 0,
-    renewing: bool = false,
 
     fn issuer(namespace: *const Namespace) u64 {
         return std.mem.readInt(u64, namespace.identity[0..8], .little) | 1;
@@ -317,38 +317,29 @@ pub const AttemptKeys = struct {
             namespace.allocator,
             @backingInt(Kind.lease),
             std.mem.asBytes(&id),
-        ) orelse return 0;
+        ) orelse return namespace.store.keyClaim(id);
         defer namespace.allocator.free(prior);
-        return (try decode(Lease, prior)).high_water;
+        return @max((try decode(Lease, prior)).high_water, try namespace.store.keyClaim(id));
     }
 
-    fn take(namespace: *Namespace) !?Key {
+    fn claim(namespace: *Namespace) !void {
         const store = &namespace.store;
-        if (store.fenced) return error.StorageUnavailable;
         const keys = &namespace.attempt_keys;
-        const id = issuer(namespace);
-        if (keys.issued == keys.durable) {
-            if (store.transaction or store.projecting) return null;
-            try store.begin();
-            defer store.rollback();
-            const prior = try highWater(namespace);
-            if (prior < keys.durable) return error.CorruptState;
-            const block: Lease = .{ .high_water = prior +| lease_block };
-            if (block.high_water == prior) return error.SequenceExhausted;
-            try store.putCertification(
-                @backingInt(Kind.lease),
-                std.mem.asBytes(&id),
-                std.mem.asBytes(&block),
-            );
-            keys.renewing = true;
-            defer keys.renewing = false;
-            try namespace.commit("certification.lease");
-            keys.issued = prior;
-            keys.durable = block.high_water;
-        }
-        std.debug.assert(keys.issued < keys.durable);
+        if (keys.durable != 0) return;
+        const prior = try highWater(namespace);
+        const next = prior +| lease_block;
+        if (next != prior) try store.claimKeys(issuer(namespace), next);
+        keys.issued = prior;
+        keys.durable = next;
+    }
+
+    fn take(namespace: *Namespace) !Key {
+        if (namespace.store.fenced) return error.StorageUnavailable;
+        const keys = &namespace.attempt_keys;
+        std.debug.assert(keys.issued <= keys.durable);
+        if (keys.issued == keys.durable) return error.SequenceExhausted;
         keys.issued += 1;
-        return .{ .issuer = id, .sequence = keys.issued };
+        return .{ .issuer = issuer(namespace), .sequence = keys.issued };
     }
 
     pub fn cover(namespace: *Namespace) !void {
@@ -357,22 +348,13 @@ pub const AttemptKeys = struct {
         std.debug.assert(!store.fenced and !store.transaction and !store.projecting);
         std.debug.assert(store.batch != null);
         std.debug.assert(keys.issued <= keys.durable);
-        if (keys.renewing or keys.durable == 0) return;
-        if (keys.durable - keys.issued >= refusal_envelope) return;
+        if (keys.durable == 0 or keys.durable - keys.issued >= lease_reserve) return;
         const prior = try highWater(namespace);
         if (prior < keys.durable) return error.CorruptState;
-        const block: Lease = .{ .high_water = prior +| lease_block };
-        if (block.high_water == prior) return;
-        try store.begin();
-        defer store.rollback();
-        try store.putCertification(
-            @backingInt(Kind.lease),
-            std.mem.asBytes(&issuer(namespace)),
-            std.mem.asBytes(&block),
-        );
-        try namespace.stage("certification.lease");
-        keys.durable = block.high_water;
-        std.debug.assert(keys.issued < keys.durable);
+        const next = prior +| lease_block;
+        if (next == prior) return;
+        try store.claimKeys(issuer(namespace), next);
+        keys.durable = next;
     }
 };
 
@@ -1019,7 +1001,7 @@ pub const Owner = struct {
         try self.importFences();
         try self.importPolicies();
         try self.importClosing();
-        _ = try AttemptKeys.highWater(namespace);
+        try AttemptKeys.claim(namespace);
         self.queued = try self.count(.job);
         return self;
     }
@@ -1129,7 +1111,7 @@ pub const Owner = struct {
         return !store.transaction and !store.projecting and !store.fenced;
     }
 
-    pub fn lease(self: *Owner) !?Key {
+    pub fn lease(self: *Owner) !Key {
         return AttemptKeys.take(self.namespace);
     }
 
@@ -1313,8 +1295,7 @@ pub const Owner = struct {
     }
 
     fn selectMandatory(self: *Owner) !evaluator.CaptureSelection {
-        const key = try self.lease() orelse return .{ .omitted = .key_lease_unavailable };
-        return .{ .selected = key };
+        return .{ .selected = try self.lease() };
     }
 
     fn newClock(self: *Owner) ![16]u8 {
@@ -1563,8 +1544,7 @@ pub const Owner = struct {
         if (!self.quiescent()) return null;
         if (!held.prefers(window, instant)) return null;
         if ((try self.accessRight(held, window.row, estimate)) == .busy) return null;
-        const key = (try self.lease()) orelse return null;
-        return self.acquire(subject, pair, key, estimate, instant);
+        return self.acquire(subject, pair, try self.lease(), estimate, instant);
     }
 
     fn acquire(

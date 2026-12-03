@@ -540,7 +540,7 @@ test "native_certification. a publication lost before its owner commit leaves no
     try std.testing.expectEqual(@as(u64, 2), try drain(&service));
 }
 
-test "native_certification. attempt keys are leased in durable blocks and never reused" {
+test "native_certification. attempt keys claim a durable block at open and never repeat" {
     const parent = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
     try fixture.init(parent, &.{});
@@ -553,7 +553,7 @@ test "native_certification. attempt keys are leased in durable blocks and never 
         var service = try fixture.open(&namespace, false);
         defer expectCleanup(service.close(fixture.arena.allocator()));
         const owner = service.certifier.?;
-        for (0..2) |index| seen[round * 2 + index] = (try owner.lease()).?;
+        for (0..2) |index| seen[round * 2 + index] = (try owner.lease());
     }
     for (seen[0 .. seen.len - 1], seen[1..]) |before, after| {
         try std.testing.expectEqual(before.issuer, after.issuer);
@@ -568,14 +568,12 @@ pub const LeaseTrace = struct {
 };
 
 pub fn interleaveLeases(first: *certification.Owner, second: *certification.Owner) !LeaseTrace {
-    for (1..certification.lease_block + 2) |sequence| {
-        try std.testing.expectEqual(sequence, (try first.lease()).?.sequence);
-    }
-    const other = (try second.lease()).?;
-    return .{ .other = other, .last = (try first.lease()).? };
+    for (1..4) |sequence| try std.testing.expectEqual(sequence, (try first.lease()).sequence);
+    const other = (try second.lease());
+    return .{ .other = other, .last = (try first.lease()) };
 }
 
-test "native_certification. two owners share one lease and restart burns its suffix" {
+test "native_certification. two owners share one claimed block and restart burns its suffix" {
     const parent = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
     try fixture.init(parent, &.{});
@@ -594,14 +592,14 @@ test "native_certification. two owners share one lease and restart burns its suf
     defer expectCleanup(namespace.close());
     var recovered = try fixture.open(&namespace, false);
     defer expectCleanup(recovered.close(fixture.arena.allocator()));
-    const next = (try recovered.certifier.?.lease()).?;
-    try std.testing.expectEqual(2 * certification.lease_block + 1, next.sequence);
-    try std.testing.expectEqual(certification.lease_block + 2, issued.other.sequence);
+    const next = (try recovered.certifier.?.lease());
+    try std.testing.expectEqual(certification.lease_block + 1, next.sequence);
+    try std.testing.expectEqual(4, issued.other.sequence);
     try std.testing.expectEqual(issued.other.sequence + 1, issued.last.sequence);
     try std.testing.expectEqual(issued.other.issuer, next.issuer);
 }
 
-test "native_certification. a final partial lease ends at sequence exhaustion" {
+test "native_certification. a final partial block ends at sequence exhaustion" {
     const parent = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
     try fixture.init(parent, &.{});
@@ -610,9 +608,6 @@ test "native_certification. a final partial lease ends at sequence exhaustion" {
     for (0..2) |round| {
         var namespace = try native.Namespace.open(parent, std.testing.io, path);
         defer expectCleanup(namespace.close());
-        var service = try fixture.open(&namespace, false);
-        defer expectCleanup(service.close(fixture.arena.allocator()));
-        const owner = service.certifier.?;
         if (round == 0) {
             const issuer = std.mem.readInt(u64, namespace.identity[0..8], .little) | 1;
             const prior: u64 = std.math.maxInt(u64) - 1;
@@ -623,8 +618,12 @@ test "native_certification. a final partial lease ends at sequence exhaustion" {
                 std.mem.asBytes(&prior),
             );
             try namespace.commit("test.last-key");
-            try std.testing.expectEqual(std.math.maxInt(u64), (try owner.lease()).?.sequence);
         }
+        var service = try fixture.open(&namespace, false);
+        defer expectCleanup(service.close(fixture.arena.allocator()));
+        const owner = service.certifier.?;
+        if (round == 0)
+            try std.testing.expectEqual(std.math.maxInt(u64), (try owner.lease()).sequence);
         try std.testing.expectError(error.SequenceExhausted, owner.lease());
     }
 }
@@ -2167,7 +2166,7 @@ fn drainProbationRefusals(fixture: *IdentityFixture, path: []const u8) !void {
     const certifier = owner.certifier();
     const refusals = certification.refusal_envelope + 6;
     for (0..refusals) |_| {
-        const key = (try owner.lease()).?;
+        const key = (try owner.lease());
         const captured = try parent.dupe(u8, "refused-capture");
         try certifier.reserve_refusal(certifier.context);
         try certifier.refuse(certifier.context, .{ .task = @splat(9) }, .{ .captured = .{
@@ -2535,7 +2534,7 @@ test "native_certification. a held comparison runs when every program slot is re
         .image = .{ .digest = @splat(0xab), .bytes = source.image.bytes },
     };
     try std.testing.expect(!try owner.register(pair.artifact, unseen));
-    const key = (try owner.lease()).?;
+    const key = (try owner.lease());
     const record = try armedRecord(a, owner, source, key);
     const certified: certification.Certified = .{
         .pair = pair,
@@ -2921,7 +2920,7 @@ test "native_certification. skipped publications survive reopen at their settlem
     try persistedSlotPressure(false);
 }
 
-test "native_certification. a missed key lease reports its own omission with a free program slot" {
+test "native_certification. a first selection inside a transaction receives its key" {
     const a = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
     try fixture.init(a, &.{});
@@ -2940,16 +2939,12 @@ test "native_certification. a missed key lease reports its own omission with a f
     defer expectCleanup(guest.close());
     try namespace.store.begin();
     defer namespace.store.rollback();
-    try std.testing.expect(!try publishUnderPressure(&service, guest, 1, true));
+    try std.testing.expect(try publishUnderPressure(&service, guest, 1, true));
     const pair = try rewrittenPair(a, owner);
     const id = certification.Overflow.id(.of(pair), 1);
     const kind = @backingInt(certification.Kind.overflow);
-    const raw = (try namespace.store.certification(a, kind, &id)).?;
-    defer a.free(raw);
-    const row = std.mem.bytesToValue(certification.Overflow, raw);
-    try std.testing.expectEqual(.key_lease_unavailable, row.boundary);
-    try std.testing.expectEqual(1, row.revision);
-    try std.testing.expectEqual(1, (try owner.pairState(pair)).omitted_publications);
+    try std.testing.expect((try namespace.store.certification(a, kind, &id)) == null);
+    try std.testing.expectEqual(0, (try owner.pairState(pair)).omitted_publications);
 }
 
 fn occupy(namespace: *native.Namespace, artifact: [32]u8, image: [32]u8, index: usize) !void {
@@ -3678,7 +3673,7 @@ fn overflowSchedule(
     }
     const before = try owner.pairState(pair);
     var keys: [certification.refusal_envelope + excess_refusals]certification.Key = undefined;
-    for (keys[0 .. limit + excess_refusals]) |*k| k.* = (try owner.lease()).?;
+    for (keys[0 .. limit + excess_refusals]) |*k| k.* = (try owner.lease());
     if (boundary == .pending_capture_capacity) try namespace.store.begin();
     errdefer namespace.store.rollback();
     for (keys[0 .. limit + excess_refusals], 1..) |key, ordinal| {
@@ -3785,7 +3780,7 @@ fn probationRefusalBatch(comptime count: usize) !void {
     const args = try protean.contracts.encodeOwned(Types.Input, a, text("refused"));
     defer a.free(args);
     var keys: [count]certification.Key = undefined;
-    for (&keys) |*key| key.* = (try owner.lease()).?;
+    for (&keys) |*key| key.* = (try owner.lease());
     try namespace.store.beginReadOnly();
     defer namespace.store.rollback();
     for (keys) |key| try capturedRefusal(owner, source, prepared, args, key, pair);
@@ -3823,12 +3818,12 @@ test "native_certification. sixty-five refusals awaiting settlement overflow at 
     try probationRefusalBatch(65);
 }
 
-test "native_certification. ordinary selection keeps seventeen refusals with sixteen keys left" {
+test "native_certification. sixty-five selections inside one transaction all receive keys" {
     const a = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
     try fixture.init(a, &.{});
     defer fixture.deinit();
-    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("lease-left"));
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("keys"));
     defer expectCleanup(namespace.close());
     var service = try fixture.open(&namespace, false);
     defer expectCleanup(service.close(a));
@@ -3840,29 +3835,27 @@ test "native_certification. ordinary selection keeps seventeen refusals with six
     const pair = (try Certification.planned(owner.host, prepared)).?;
     const args = try protean.contracts.encodeOwned(Types.Input, a, text("refused"));
     defer a.free(args);
-    for (0..certification.lease_block - 16) |_| _ = (try owner.lease()).?;
-    try namespace.store.begin();
-    try namespace.commit("certification.test-step");
-    var keys: [17]certification.Key = undefined;
+    const head = namespace.store.head;
+    var keys: [certification.refusal_envelope + 1]certification.Key = undefined;
     try namespace.store.beginReadOnly();
     defer namespace.store.rollback();
-    for (&keys) |*key| key.* = switch (try certifier.select(
-        certifier.context,
-        adaptive_subject,
-        pair,
-        source,
-    )) {
-        .selected => |selected| selected,
-        .omitted, .skipped => return error.KeyLeaseUnavailable,
-    };
-    for (keys) |key| try capturedRefusal(owner, source, prepared, args, key, pair);
+    for (&keys, 1..) |*key, sequence| {
+        key.* = switch (try certifier.select(certifier.context, adaptive_subject, pair, source)) {
+            .selected => |selected| selected,
+            .omitted, .skipped => return error.SelectionWithoutKey,
+        };
+        try std.testing.expectEqual(sequence, key.sequence);
+    }
+    try std.testing.expectEqualDeep(head, namespace.store.head);
+    const refused = keys[keys.len - 17 ..];
+    for (refused) |key| try capturedRefusal(owner, source, prepared, args, key, pair);
     namespace.store.rollback();
     try namespace.barrier();
-    for (keys) |key| try std.testing.expect(try hasEvidence(owner, .of(key)));
-    try std.testing.expectEqual(keys.len, try drain(&service));
+    for (refused) |key| try std.testing.expect(try hasEvidence(owner, .of(key)));
+    try std.testing.expectEqual(refused.len, try drain(&service));
     const state = try owner.pairState(pair);
-    try std.testing.expectEqual(keys.len, state.refusals);
-    try std.testing.expectEqual(keys.len, state.compared_refusals);
+    try std.testing.expectEqual(refused.len, state.refusals);
+    try std.testing.expectEqual(refused.len, state.compared_refusals);
 }
 
 fn missingRefusal(
@@ -4699,7 +4692,7 @@ fn readmitRefusal(service: *IdentityFixture.Service, overflow: u64) !void {
     const source = service.roots.source();
     const pair = try rewrittenPair(std.testing.allocator, owner);
     const certifier = owner.certifier();
-    const key = (try owner.lease()).?;
+    const key = (try owner.lease());
     try certifier.reserve_refusal(certifier.context);
     try certifier.refuse(certifier.context, .{ .task = @splat(9) }, .{ .captured = .{
         .key = key,
@@ -4742,7 +4735,7 @@ test "native_certification. staging a full arrival queue makes room for another 
     const pair = (try Certification.planned(owner.host, planned)).?;
     const certifier = owner.certifier();
     var keys: [certification.pending_capacity]certification.Key = undefined;
-    for (&keys) |*key| key.* = (try owner.lease()).?;
+    for (&keys) |*key| key.* = (try owner.lease());
     try namespace.store.begin();
     defer namespace.store.rollback();
     for (keys) |key| {

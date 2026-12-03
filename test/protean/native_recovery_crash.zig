@@ -222,7 +222,7 @@ fn leaseCrash(path: []const u8) !void {
     if (verifying) {
         var service = try fixture.open(&namespace, false);
         defer @import("native_test_support.zig").cleanup("service close", service.close(a));
-        const key = (try service.certifier.?.lease()).?;
+        const key = (try service.certifier.?.lease());
         try std.testing.expectEqual(witness.lease_issuer, key.issuer);
         try std.testing.expect(key.sequence > witness.lease_end);
         return emit(.{ .verified = phase, .sequence = key.sequence });
