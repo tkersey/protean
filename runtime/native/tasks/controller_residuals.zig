@@ -1035,7 +1035,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             consumed: ?occurrence.Occurrence,
         ) !Step {
             if (!self.active.?.root_cut_ready) {
-                const progress = try driver.pump(65536);
+                const progress = try driver.pump(self.roots.baseQuantum());
                 if (progress == .suspended) return .progressed;
                 if (progress != .cut) return error.InvalidRuntimeProgress;
                 self.active.?.root_cut_ready = true;

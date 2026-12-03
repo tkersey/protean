@@ -19789,6 +19789,8 @@ fn reconstructionNamespaceOwner(source_owner: anytype) !void {
     });
 }
 
+const residual_outer_pace: u64 = 16384;
+
 fn reconstructionServiceOwner(namespace_owner: anytype) !void {
     const environment = namespace_owner.source_owner.*.registry.*.environment.*;
     const registry = namespace_owner.source_owner.*.registry.*;
@@ -19816,6 +19818,7 @@ fn reconstructionServiceOwner(namespace_owner: anytype) !void {
     );
     var service_open = true;
     defer if (service_open) support.expectCleanup(service.close(a));
+    if (scenario == .residual_outer) service.roots.pace(residual_outer_pace);
     if (scenario == .operator and process == null)
         source_owner.approved.*[0] = try support.packagedRoot(service.roots);
     if (process == null and scenario == .round_trip) try reconstructionContractFailures(

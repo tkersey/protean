@@ -60,6 +60,8 @@ pub const roots_outward = [_]Outward{
     .{ .name = "close", .payload = void },
     .{ .name = "host", .payload = *kosmos.PackageHost },
     .{ .name = "checks", .payload = *kosmos.Checks },
+    .{ .name = "baseQuantum", .payload = u64 },
+    .{ .name = "pace", .payload = void },
     .{ .name = "prepare", .payload = kosmos.Prepared, .core_only = true },
     .{ .name = "deriveProgram", .payload = kosmos.Prepared, .core_only = true },
     .{ .name = "retainRuntime", .payload = kosmos.RuntimeArtifact },

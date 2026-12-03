@@ -1233,6 +1233,12 @@ pub const Roots = opaque {
     pub fn checks(self: *Roots) *kosmos.Checks {
         return self.storage().checks;
     }
+    pub fn baseQuantum(self: *Roots) u64 {
+        return paceOf(self.storage());
+    }
+    pub fn pace(self: *Roots, base_quantum: u64) void {
+        if (comptime watching) self.storage().pace = base_quantum;
+    }
     pub fn origin(
         self: *Roots,
         image: kosmos.Capsule.Reference,

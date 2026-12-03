@@ -18,6 +18,7 @@ const evaluator = @import("protean_launch");
 const Launch = struct {
     selection: ?evaluator.Realization = null,
     launched: ?evaluator.Launched = null,
+    pace: ?u64 = null,
 
     fn roots(
         self: *Launch,
@@ -25,8 +26,10 @@ const Launch = struct {
         image: @FieldType(native.discovery.Application, "image"),
         profile: *native.tasks.Profile,
     ) !void {
-        if (self.launched == null)
+        if (self.launched == null) {
             self.launched = try evaluator.launch(a, image, self.selection);
+            if (self.pace) |base_quantum| self.launched.?.roots.pace(base_quantum);
+        }
         profile.roots = self.launched.?.roots;
     }
 
@@ -10201,6 +10204,8 @@ fn controllerMicroprogress(comptime moving: bool) !void {
     try fixture.deferredPublications();
 }
 
+const microprogress_pace: u64 = 16384;
+
 const ControllerMicroprogressFixture = struct {
     const p = native.placement;
     moving: bool,
@@ -10215,7 +10220,7 @@ const ControllerMicroprogressFixture = struct {
     application: native.discovery.Application = undefined,
     handlers: native.Registry = undefined,
     profile: native.tasks.Profile = undefined,
-    launch: Launch = .{ .selection = .core },
+    launch: Launch = .{ .selection = .core, .pace = microprogress_pace },
     temporary: std.testing.TmpDir = undefined,
     path_buffer: [4096]u8 = undefined,
     length: usize = undefined,
@@ -10249,7 +10254,7 @@ const ControllerMicroprogressFixture = struct {
     destination: native.Namespace = undefined,
     failing: std.testing.FailingAllocator = undefined,
     destination_profile: native.tasks.Profile = undefined,
-    destination_launch: Launch = .{},
+    destination_launch: Launch = .{ .pace = microprogress_pace },
     imported: native.tasks.Service(FairTypes) = undefined,
     restored: protean.contracts.Decoded(native.testing.state.Task) = undefined,
     retry: native.tasks.Admission = undefined,
