@@ -151,6 +151,15 @@ async function verify() {
     writeFileSync(sourceLock, JSON.stringify(changed));
     run(zig, buildArgs, consumer, {failure: true, diagnostic: 'IdentityMismatch'});
   } finally { writeFileSync(sourceLock, originalLock); }
+  const sourceManifest = join(source, 'build.zig.zon');
+  const originalManifest = readFileSync(sourceManifest);
+  try {
+    const pinned = lock.boundary.package.zigHash;
+    const repinned = originalManifest.toString('utf8').replace(JSON.stringify(pinned), JSON.stringify(pinned.replace(/.$/, c => c === 'A' ? 'E' : 'A')));
+    assert.notEqual(repinned, originalManifest.toString('utf8'), 'expected the published Horos pin');
+    writeFileSync(sourceManifest, repinned);
+    run(zig, buildArgs, consumer, {failure: true, diagnostic: 'KosmosHorosPinMismatch'});
+  } finally { writeFileSync(sourceManifest, originalManifest); }
   const executable = join(prefixDir, 'executables/protean');
   const manifest = JSON.parse(run(executable, ['describe-build']));
   assert.equal(manifest.application_id, 'adaptive-agent');

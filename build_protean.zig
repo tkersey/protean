@@ -385,7 +385,10 @@ const BuildGraph = struct {
     }
 
     fn horosPackage(s: *BuildGraph) []const u8 {
-        const owner = if (s.native_enabled) s.host_kosmos.builder else s.b;
+        return manifestHoros(if (s.native_enabled) s.host_kosmos.builder else s.b);
+    }
+
+    fn manifestHoros(owner: *std.Build) []const u8 {
         for (owner.available_deps) |dep| {
             if (std.mem.eql(u8, dep[0], "horos")) return dep[1];
         }
@@ -423,6 +426,11 @@ const BuildGraph = struct {
         s.source_guard.addDirectoryArg2(root, .{ .make_absolute = true });
         s.source_guard.addArg(if (s.source != null) "source" else "package");
         s.source_guard.addArg(hash);
+        s.source_guard.addArg(manifestHoros(s.b));
+        if (s.native_enabled) s.source_guard.addFileArg2(
+            s.host_kosmos.path("src/semantic_packaged.zig"),
+            .{},
+        );
         s.source_guard.has_side_effects = true;
         s.source_guard.expectExitCode(0);
         // Module consumers do not select this package's artifact steps. Carry the
