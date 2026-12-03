@@ -14612,6 +14612,8 @@ pub const ReconstructionCase = enum {
     residual_custody,
     residual_request_hold,
     boot_hold,
+    boot_resume,
+    boot_diagnostic,
     residual_outer,
     late_placement,
     model_mobility,
@@ -14630,6 +14632,14 @@ test "WORK-C07 certification gates a controller residual cleanup request" {
 
 test "WORK-C07 certification parks a suspect controller boot before publication" {
     try reconstructionContinuity(null, .boot_hold);
+}
+
+test "WORK-C07 certification resumes a held controller boot with its sealed attempt" {
+    try reconstructionContinuity(null, .boot_resume);
+}
+
+test "WORK-C07 certification deletes a held controller boot stage on its diagnostic" {
+    try reconstructionContinuity(null, .boot_diagnostic);
 }
 
 test "WORK-C03 reconstruction indexes records and returns through current facts" {
@@ -17236,6 +17246,7 @@ fn reconstructionExecution(fixture: anytype) !bool {
         try reconstructionLatePlacement(fixture, frame, &current);
         if (try reconstructionInvalidOffer(fixture, frame, &current)) return true;
         if (try reconstructionBootHold(fixture, frame, &current)) return true;
+        if (try reconstructionBootResume(fixture, frame, &current)) return true;
         if (try reconstructionPreparation(fixture, frame, &current)) continue;
         if (try reconstructionRejectedCandidate(fixture, frame, &current)) return true;
         try reconstructionProcessCrash(fixture, frame, &current);
@@ -17361,6 +17372,135 @@ fn reconstructionBootHold(fixture: anytype, frame: std.mem.Allocator, current: a
     try std.testing.expect(fixture.service.active == null);
     try fixture.service.validateWorkspace(frame, fixture.task);
     return true;
+}
+
+const BootResume = struct {
+    var phase: enum { idle, held, resumed } = .idle;
+    var task: ?[16]u8 = null;
+    var succession: ?[32]u8 = null;
+    var staged: ?native.certification.Id = null;
+    var compared: ?native.certification.Id = null;
+    var comparisons: usize = 0;
+    var comparing = false;
+
+    fn compare(
+        owner: *native.certification.Owner,
+        subject: native.certification.Subject,
+        candidate: native.certification.Certified,
+    ) anyerror!void {
+        comparing = std.meta.eql(subject.work, succession);
+        if (!comparing) return;
+        _ = try owner.namespace.sealedHead();
+        var saved = try native.certification.request_stage.load(
+            owner.allocator,
+            &owner.namespace.store,
+            subject,
+        ) orelse return error.UnsealedControllerBoot;
+        defer saved.deinit();
+        try std.testing.expectEqual(
+            native.certification.Id.of(candidate.attempt.?.key),
+            saved.value.key.?,
+        );
+        compared = saved.value.key;
+        comparisons += 1;
+    }
+
+    fn verdict(value: native.certification.Verdict) native.certification.Verdict {
+        const boot = comparing;
+        comparing = false;
+        if (!boot or phase != .held) return value;
+        return switch (value) {
+            .agreement => |agreed| .{ .incomplete = .{ .key = agreed.key, .reason = .capture } },
+            else => value,
+        };
+    }
+
+    fn stage(fixture: anytype, frame: std.mem.Allocator) !?[]u8 {
+        return native.certification.request_stage.bytes(
+            frame,
+            &fixture.namespace.store,
+            .{ .task = fixture.task, .work = succession.? },
+        );
+    }
+};
+
+fn reconstructionBootResume(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
+    if (fixture.scenario != .boot_resume and fixture.scenario != .boot_diagnostic) return false;
+    const owner = fixture.service.certifier.?;
+    if (!std.meta.eql(BootResume.task, @as(?[16]u8, fixture.task))) BootResume.phase = .idle;
+    switch (BootResume.phase) {
+        .idle => {
+            const id = current.value.controller_succession orelse return false;
+            fixture.stage.* = "controller boot hold";
+            BootResume.task = fixture.task;
+            BootResume.succession = id;
+            BootResume.staged = null;
+            BootResume.compared = null;
+            BootResume.comparisons = 0;
+            BootResume.phase = .held;
+            owner.hold = true;
+            owner.probe.comparing = BootResume.compare;
+            owner.probe.verdict = BootResume.verdict;
+            return false;
+        },
+        .held => {
+            if (current.value.schedule != .parked or
+                current.value.blocker != .certification_incomplete) return false;
+            fixture.stage.* = "held controller boot stage";
+            try std.testing.expectEqual(BootResume.succession, current.value.controller_succession);
+            const raw = try BootResume.stage(fixture, frame) orelse
+                return error.UnsealedControllerBoot;
+            var saved = try contracts.decodeOwned(native.certification.RequestStage, frame, raw);
+            defer saved.deinit();
+            try std.testing.expectEqual(1, BootResume.comparisons);
+            try std.testing.expectEqual(saved.value.key, BootResume.compared);
+            BootResume.staged = saved.value.key;
+            BootResume.compared = null;
+            BootResume.comparisons = 0;
+            BootResume.phase = .resumed;
+            if (fixture.scenario == .boot_diagnostic) _ = try fixture.service.message(
+                frame,
+                "instructions-during-held-boot",
+                fixture.task,
+                .{ .bytes = "Revise the task before the held boot resumes." },
+            );
+            const parked = try fixture.service.task(frame, fixture.task);
+            _ = try fixture.service.resumeTask(
+                frame,
+                "resume-held-boot",
+                fixture.task,
+                parked.value.revision,
+            );
+            return false;
+        },
+        .resumed => {
+            const succession = try reconstructionRecord(
+                native.testing.state.ControllerSuccession,
+                fixture,
+                frame,
+                "controller_succession",
+                BootResume.succession.?,
+            );
+            const ended = switch (fixture.scenario) {
+                .boot_resume => succession.boot != null,
+                else => succession.diagnostic != null,
+            };
+            if (!ended) return false;
+            fixture.stage.* = "resumed controller boot";
+            try std.testing.expectEqual(null, try BootResume.stage(fixture, frame));
+            if (fixture.scenario == .boot_resume) {
+                try std.testing.expectEqual(1, BootResume.comparisons);
+                try std.testing.expectEqual(BootResume.staged, BootResume.compared);
+            } else {
+                try std.testing.expectEqual(0, BootResume.comparisons);
+                try std.testing.expect(current.value.controller_succession == null);
+            }
+            owner.probe.comparing = null;
+            owner.probe.verdict = null;
+            BootResume.phase = .idle;
+            return true;
+        },
+    }
 }
 
 fn reconstructionImportedExposure(fixture: anytype, revision: u64) !void {
@@ -20855,6 +20995,10 @@ fn reconstructionExecutionOwner(placement_owner: anytype) !void {
         .scenario = service_owner.scenario.*,
     };
     if (try reconstructionExecution(fixture)) return;
+    switch (fixture.scenario) {
+        .boot_hold, .boot_resume, .boot_diagnostic => return error.UnheldControllerBoot,
+        else => {},
+    }
     try reconstructionFinished(fixture);
 }
 
