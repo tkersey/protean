@@ -236,7 +236,7 @@ fn leaseCrash(path: []const u8) !void {
         .task = @splat(0),
         .occurrence = @splat(0),
         .lease_issuer = issued.last.issuer,
-        .lease_end = 2 * native.certification.lease_block,
+        .lease_end = native.certification.lease_block,
     };
     try stopAt("lease-issued");
 }
