@@ -1217,26 +1217,73 @@ pub const Owner = struct {
     }
 
     fn recordOrigin(self: *Owner, artifact: state.Digest, image: state.Digest) !void {
-        const id = Origin.id(artifact, image);
-        const store = &self.namespace.store;
-        const kind = @backingInt(Kind.origin);
-        if (try store.certification(self.allocator, kind, &id)) |bytes|
-            return self.allocator.free(bytes);
         const known = self.cached(artifact, image) orelse return;
-        const runtime = try self.host.retainRuntime(known.prepared);
+        try self.bindOrigin(artifact, .{ .prepared = known.prepared, .image = known.image });
+    }
+
+    pub fn bindOrigin(self: *Owner, artifact: state.Digest, source: Source) !void {
+        const id = Origin.id(artifact, source.image.digest);
+        const store = &self.namespace.store;
+        if (try store.certification(self.allocator, @backingInt(Kind.origin), &id)) |bytes|
+            return self.allocator.free(bytes);
+        const runtime = store.objectReference(artifact, null) catch |err| switch (err) {
+            error.MissingArtifact => try self.storeRuntime(artifact, source.prepared),
+            else => return err,
+        };
+        try self.put(.origin, &id, Origin{
+            .artifact = artifact,
+            .image = source.image.digest,
+            .image_bytes = source.image.bytes,
+            .runtime = runtime.digest,
+            .runtime_bytes = runtime.bytes,
+        });
+    }
+
+    fn storeRuntime(
+        self: *Owner,
+        artifact: state.Digest,
+        prepared: kosmos.Prepared,
+    ) !state.Reference {
+        const runtime = try self.host.retainRuntime(prepared);
         defer self.host.releaseRuntime(runtime) catch |err| {
             std.log.err("certification runtime release failed: {s}", .{@errorName(err)});
         };
         const code = try self.host.encodeRuntime(runtime, self.allocator);
         defer self.allocator.free(code);
-        const reference = try store.putObject(code);
-        try self.put(.origin, &id, Origin{
-            .artifact = artifact,
-            .image = known.image.digest,
-            .image_bytes = known.image.bytes,
-            .runtime = reference.digest,
-            .runtime_bytes = reference.bytes,
-        });
+        const reference = try self.namespace.store.putObject(code);
+        if (!std.meta.eql(reference.digest, artifact)) return error.CorruptState;
+        return reference;
+    }
+
+    pub const Stored = struct { runtime: []u8, image: []u8 };
+
+    pub fn storedOrigin(
+        self: *Owner,
+        a: std.mem.Allocator,
+        artifact: state.Digest,
+        image: state.Digest,
+    ) !?Stored {
+        const id = Origin.id(artifact, image);
+        const encoded = try self.body(.origin, &id, a) orelse return null;
+        defer a.free(encoded);
+        const origin = try decode(Origin, encoded);
+        if (!std.meta.eql(origin.runtime, artifact) or !std.meta.eql(origin.image, image))
+            return null;
+        const store = &self.namespace.store;
+        const image_ref: state.Reference = .{ .digest = image, .bytes = origin.image_bytes };
+        const code_ref: state.Reference = .{ .digest = artifact, .bytes = origin.runtime_bytes };
+        const image_bytes = store.object(a, image_ref, null) catch |err|
+            return if (err == error.MissingArtifact) null else err;
+        errdefer a.free(image_bytes);
+        if (!std.meta.eql(@import("protean_content").digest(image_bytes), image)) {
+            a.free(image_bytes);
+            return null;
+        }
+        const runtime_bytes = store.object(a, code_ref, null) catch |err| {
+            a.free(image_bytes);
+            return if (err == error.MissingArtifact) null else err;
+        };
+        return .{ .runtime = runtime_bytes, .image = image_bytes };
     }
 
     const Resolved = union(enum) { prepared: kosmos.Prepared, unavailable, lost };
@@ -1248,39 +1295,24 @@ pub const Owner = struct {
     }
 
     fn resolve(self: *Owner, job: Job) !Resolved {
-        if (self.program(job.pair.artifact, job.image)) |prepared| return .{ .prepared = prepared };
-        const store = &self.namespace.store;
-        const id = Origin.id(job.pair.artifact, job.image);
-        const bytes = try store.certification(self.allocator, @backingInt(Kind.origin), &id) orelse
+        const artifact = job.pair.artifact;
+        if (self.program(artifact, job.image)) |prepared| return .{ .prepared = prepared };
+        const stored = try self.storedOrigin(self.allocator, artifact, job.image) orelse
             return .lost;
-        defer self.allocator.free(bytes);
-        const origin = try decode(Origin, bytes);
+        defer self.allocator.free(stored.image);
+        defer self.allocator.free(stored.runtime);
         const slot = (try self.vacantProgram()) orelse return .unavailable;
-        const image_reference: state.Reference = .{
-            .digest = origin.image,
-            .bytes = origin.image_bytes,
-        };
-        const runtime_reference: state.Reference = .{
-            .digest = origin.runtime,
-            .bytes = origin.runtime_bytes,
-        };
-        const image = store.object(self.allocator, image_reference, null) catch |err|
-            return if (err == error.MissingArtifact) .lost else err;
-        defer self.allocator.free(image);
-        const code = store.object(self.allocator, runtime_reference, null) catch |err|
-            return if (err == error.MissingArtifact) .lost else err;
-        defer self.allocator.free(code);
-        const runtime = self.host.admitRuntime(self.allocator, code, origin.runtime) catch |err|
+        const runtime = self.host.admitRuntime(self.allocator, stored.runtime, artifact) catch |err|
             return unresolved(err);
         defer self.host.releaseRuntime(runtime) catch |err| {
             std.log.err("certification runtime release failed: {s}", .{@errorName(err)});
         };
         const prepared =
-            self.host.prepareWithRuntime(self.allocator, image, runtime, .{}) catch |err|
+            self.host.prepareWithRuntime(self.allocator, stored.image, runtime, .{}) catch |err|
                 return unresolved(err);
         slot.* = .{
-            .artifact = job.pair.artifact,
-            .image = .{ .digest = origin.image, .bytes = origin.image_bytes },
+            .artifact = artifact,
+            .image = .{ .digest = job.image, .bytes = stored.image.len },
             .prepared = prepared,
             .owned = true,
         };
@@ -2742,23 +2774,11 @@ pub const Owner = struct {
         defer scratch.deinit();
         const a = scratch.allocator();
         const id = std.mem.asBytes(&job.key);
-        const origin_id = Origin.id(job.pair.artifact, job.image);
         const absent: runner.Finished = .{ .output = .{ .verdict = .{ .incomplete = .{
             .key = job.key.toKey(),
             .reason = .origin,
         } } }, .child_cpu = 0 };
-        const encoded = try self.body(.origin, &origin_id, a) orelse return absent;
-        const origin = try decode(Origin, encoded);
-        const store = &self.namespace.store;
-        const image_ref: state.Reference = .{ .digest = origin.image, .bytes = origin.image_bytes };
-        const code_ref: state.Reference = .{
-            .digest = origin.runtime,
-            .bytes = origin.runtime_bytes,
-        };
-        const image = store.object(a, image_ref, null) catch |err|
-            return if (err == error.MissingArtifact) absent else err;
-        const runtime = store.object(a, code_ref, null) catch |err|
-            return if (err == error.MissingArtifact) absent else err;
+        const stored = try self.storedOrigin(a, job.pair.artifact, job.image) orelse return absent;
         const captured = try self.body(.evidence, id, a) orelse
             return .{ .output = .{ .verdict = .{ .incomplete = .{
                 .key = job.key.toKey(),
@@ -2776,9 +2796,9 @@ pub const Owner = struct {
         if (cpu_us == 0) return .{ .output = .{ .retry = .exhausted }, .child_cpu = 0 };
         return runner.run(receiver, .{
             .key = job.key.toKey(),
-            .artifact = origin.runtime,
-            .runtime = runtime,
-            .image = image,
+            .artifact = job.pair.artifact,
+            .runtime = stored.runtime,
+            .image = stored.image,
             .record = captured,
             .authorized = right.authorized_cursor,
             .cursor = cursor,

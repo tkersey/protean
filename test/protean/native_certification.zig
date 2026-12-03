@@ -2315,7 +2315,7 @@ test "native_certification. a rolled back stage deletion keeps another owner's r
         .revision = 0,
         .control = @splat(23),
         .control_revision = 1,
-    }, reader.roots.source().image.digest, .{
+    }, reader.roots.source(), .{
         .checkpoint = "held checkpoint",
         .outcome = try a.dupe(u8, "held request"),
         .certified = .{ .pair = any_pair, .attempt = null },
@@ -2670,7 +2670,7 @@ test "native_certification. a held comparison runs when every program slot is re
         .revision = head.revision,
         .control = head.control,
         .control_revision = head.control_revision,
-    }, unseen.image.digest, .{
+    }, unseen, .{
         .checkpoint = "cut",
         .outcome = &.{},
         .certified = certified,
@@ -3301,6 +3301,98 @@ test "native_certification. a background base-turn mismatch credits and fences n
     try std.testing.expectEqual(job.pair, row.pair);
     const fenced = try owner.fences(a);
     try std.testing.expectEqual(@as(usize, 0), fenced.len);
+}
+
+fn sha256(bytes: []const u8) [32]u8 {
+    var result: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &result, .{});
+    return result;
+}
+
+fn forgetOrigins(namespace: *native.Namespace) !void {
+    const store = &namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try store.database.run(
+        "DELETE FROM certification WHERE kind=?",
+        &.{.{ .integer = @backingInt(certification.Kind.origin) }},
+    );
+    try namespace.commit("certification.test-forget-origins");
+}
+
+fn stageFirstHold(service: anytype, parent: std.mem.Allocator, task: [16]u8) !void {
+    for (0..16) |_| {
+        var frame = std.heap.ArenaAllocator.init(parent);
+        defer frame.deinit();
+        _ = service.pump(frame.allocator()) catch |err| {
+            if (err == error.InjectedOwnerFailure) return;
+            return err;
+        };
+        var value = try service.task(frame.allocator(), task);
+        defer value.deinit();
+        if (value.value.terminal()) return error.UnheldRequest;
+    }
+    return error.UnheldRequest;
+}
+
+test "native_certification. a first hold killed after staging releases once after reopen" {
+    firstHold() catch |err| {
+        std.debug.print("first hold failed: {s}\n", .{@errorName(err)});
+        return err;
+    };
+}
+
+fn firstHold() !void {
+    const parent = std.testing.allocator;
+    var fixture: FairFixture = undefined;
+    try fixture.init(parent, &fairDeclarations());
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const path = try fixture.path("state");
+    const staged = staged: {
+        var namespace = try native.Namespace.open(parent, std.testing.io, path);
+        defer expectCleanup(namespace.close());
+        var service = try fixture.open(&namespace, true);
+        defer expectCleanup(service.close(a));
+        const owner = service.certifier.?;
+        const task = try submit(&service, parent, "first-hold", @as(u32, 1));
+        const queued = (try owner.jobs(a)).len;
+        try forgetOrigins(&namespace);
+        owner.probe.staged = failDrive;
+        try stageFirstHold(&service, parent, task);
+        try std.testing.expectEqual(queued, (try owner.jobs(a)).len);
+        var saved = try certification.request_stage.load(a, &namespace.store, .{
+            .task = task,
+        }) orelse return error.MissingStagedEvidence;
+        defer saved.deinit();
+        try std.testing.expect(saved.value.key != null);
+        break :staged .{ .task = task, .pair = saved.value.pair, .image = saved.value.image };
+    };
+    var namespace = try native.Namespace.open(parent, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, true);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const stored = try owner.storedOrigin(a, staged.pair.artifact, staged.image) orelse
+        return error.MissingOrigin;
+    try std.testing.expectEqualSlices(
+        u8,
+        &staged.pair.artifact,
+        &sha256(stored.runtime),
+    );
+    try std.testing.expectEqualSlices(u8, &staged.image, &sha256(stored.image));
+    var parked = try service.task(a, staged.task);
+    defer parked.deinit();
+    _ = try service.resumeTask(a, "resume-first-hold", staged.task, parked.value.revision);
+    try finish(&service, parent, staged.task);
+    const released = try owner.statistics(parent);
+    try std.testing.expectEqual(@as(u64, 1), released.holds);
+    try std.testing.expectEqual(@as(u64, 0), released.fenced);
+    const stages = try namespace.store.certifications(a, @backingInt(certification.Kind.request_stage));
+    try std.testing.expectEqual(@as(usize, 0), stages.len);
+    var done = try service.task(a, staged.task);
+    defer done.deinit();
+    try std.testing.expectEqual(.completed, done.value.outcome_kind);
 }
 
 test "native_certification. a mismatch for a closed task writes one fence and marks it suspect" {

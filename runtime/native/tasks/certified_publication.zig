@@ -167,7 +167,7 @@ fn prepare(
                     subject,
                     cut.publication,
                 );
-            try stage.save(owner, subject, basis, source.image.digest, cut.publication, cut.outer);
+            try stage.save(owner, subject, basis, source, cut.publication, cut.outer);
             if (@import("builtin").is_test) if (owner.probe.staged) |interrupt| try interrupt();
             staged = true;
         } else if (stale) {

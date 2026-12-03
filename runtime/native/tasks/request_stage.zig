@@ -220,15 +220,16 @@ pub fn save(
     owner: *cert.Owner,
     subject: cert.Subject,
     basis: Basis,
-    image: state.Digest,
+    source: evaluator.Source,
     value: evaluator.Driver.Publication,
     outer: ?Outer,
 ) !void {
-    const capture = Stage.capture(subject, basis, image, value, outer);
+    const capture = Stage.capture(subject, basis, source.image.digest, value, outer);
     const namespace = owner.namespace;
     try namespace.store.begin();
     defer namespace.store.rollback();
     try owner.adoptHold(subject.task);
+    if (value.certified.?.attempt) |attempt| try owner.bindOrigin(attempt.pair.artifact, source);
     try capture.put(owner.allocator, &namespace.store, subject);
     try namespace.commit("certification.request-staged");
 }
