@@ -413,7 +413,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             const scoped = [_]cert.Kind{
                 .exposure,           .suspect,         .policy,             .request_stage, .ledger,
-                .adaptive_selection, .adaptive_stream, .adaptive_authority,
+                .adaptive_selection, .adaptive_stream, .adaptive_authority, .unpaired,
             };
             for (scoped) |kind| {
                 try db.database.run(

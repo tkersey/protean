@@ -822,6 +822,10 @@ test "native_certification. a later source fence reaches a moved subject through
         try std.testing.expect(try base.drain(&source.service) > 0);
         pair = try base.rewrittenPair(parent, source.owner());
         witness = (try source.owner().pairState(pair)).witness;
+        const departed = try source.owner().fences(parent);
+        defer parent.free(departed);
+        try std.testing.expectEqual(@as(usize, 1), departed.len);
+        try std.testing.expect(try Certification.fenced(source.owner().host, pair));
         break :notice try source.service.placementNotice(a);
     };
     var destination: Site = undefined;

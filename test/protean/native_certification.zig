@@ -3220,6 +3220,113 @@ test "native_certification. a held request with undecodable evidence stays held 
     try std.testing.expect(!namespace.store.fenced);
 }
 
+fn baseTurn(verdict: certification.Verdict) certification.Verdict {
+    return switch (verdict) {
+        .agreement => |agreed| .{ .mismatch = .{
+            .key = agreed.key,
+            .pair = null,
+            .step = 0,
+            .field = .outcome,
+        } },
+        .mismatch => |m| .{ .mismatch = .{
+            .key = m.key,
+            .pair = null,
+            .step = m.step,
+            .field = m.field,
+        } },
+        .incomplete => verdict,
+    };
+}
+
+test "native_certification. a held base-turn mismatch keeps its witness and the request private" {
+    const parent = std.testing.allocator;
+    var fixture: FairFixture = undefined;
+    try fixture.init(parent, &fairDeclarations());
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, true);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    const task = try submit(&service, parent, "base-turn", @as(u32, 1));
+    owner.probe.verdict = baseTurn;
+    defer owner.probe.verdict = null;
+    try blockedTask(&service, parent, task);
+    const pair = try rewrittenPair(parent, owner);
+    try std.testing.expect(!try Certification.fenced(owner.host, pair));
+    const value = try owner.statistics(parent);
+    try std.testing.expectEqual(@as(u64, 0), value.fenced);
+    try std.testing.expectEqual(@as(u64, 0), value.holds);
+    try std.testing.expect(!try owner.suspected(.{ .task = task }));
+    var staged = try certification.request_stage.load(parent, &namespace.store, .{
+        .task = task,
+    }) orelse return error.MissingStagedEvidence;
+    defer staged.deinit();
+    const key = staged.value.key orelse return error.MissingStagedEvidence;
+    const row = try owner.unpaired(task, key) orelse return error.MissingWitness;
+    try std.testing.expectEqual(key.issuer, row.witness.issuer);
+    try std.testing.expectEqual(key.sequence, row.witness.sequence);
+    try std.testing.expectEqual(certification.Code.of(pair), row.pair);
+    try std.testing.expect(!namespace.store.fenced);
+}
+
+test "native_certification. a background base-turn mismatch credits and fences nothing" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    const a = fixture.arena.allocator();
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    _ = try submit(&service, a, "base-probation", text("base-probation"));
+    const job = try onlyJob(owner);
+    const pair = job.pair.toPair();
+    const before = try owner.pairState(pair);
+    owner.probe.verdict = baseTurn;
+    defer owner.probe.verdict = null;
+    try std.testing.expect(try service.certify());
+    try std.testing.expect(!try hasEvidence(owner, job.key));
+    const after = try owner.pairState(pair);
+    try std.testing.expectEqual(before.agreements, after.agreements);
+    try std.testing.expectEqual(before.incomplete + 1, after.incomplete);
+    try std.testing.expectEqual(before.omitted_publications + 1, after.omitted_publications);
+    try std.testing.expectEqual(before.compared_publications, after.compared_publications);
+    try std.testing.expectEqual(@as(u64, 0), after.fenced);
+    try std.testing.expect(!try Certification.fenced(owner.host, pair));
+    const row = try owner.unpaired(job.task, job.key) orelse return error.MissingWitness;
+    try std.testing.expectEqual(job.key.sequence, row.witness.sequence);
+    try std.testing.expectEqual(job.pair, row.pair);
+    const fenced = try owner.fences(a);
+    try std.testing.expectEqual(@as(usize, 0), fenced.len);
+}
+
+test "native_certification. a mismatch for a closed task writes one fence and marks it suspect" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    const a = fixture.arena.allocator();
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const task = try complete(&service, parent, "closed", text(marker ++ "-closed"));
+    var closed = try service.task(a, task);
+    defer closed.deinit();
+    try std.testing.expect(closed.value.terminal());
+    owner.probe.tamper = flipMarker;
+    try std.testing.expect(try drain(&service) > 0);
+    const fenced = try owner.fences(a);
+    try std.testing.expectEqual(@as(usize, 1), fenced.len);
+    try std.testing.expect(fenced[0].witness.sequence != 0);
+    try std.testing.expect(try Certification.fenced(owner.host, fenced[0].pair.toPair()));
+    try std.testing.expect(try owner.suspected(.{ .task = task }));
+}
+
 test "native_certification. a suspect start holds its request without replay and base releases" {
     const parent = std.testing.allocator;
     var fixture: FairFixture = undefined;
@@ -3418,6 +3525,55 @@ pub fn parkStartedWorkspaceTurn(
     try std.testing.expect(service.namespace.attempt_keys.durable >= attempt.sequence);
     _ = try drain(service);
     return .{ .task = task, .work = id, .attempt = attempt };
+}
+
+fn queuedPairs(a: std.mem.Allocator, owner: *certification.Owner) !usize {
+    const queued = try owner.jobs(a);
+    var distinct: std.AutoArrayHashMapUnmanaged(certification.Code, void) = .empty;
+    for (queued) |job| try distinct.put(a, job.pair, {});
+    return distinct.count();
+}
+
+test "native_certification. a mismatch for a parked work writes one fence and marks it suspect" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const owner = service.certifier.?;
+    const task = (try service.submit(scratch, "parent", .{ 25, 5 })).receipt.task;
+    _ = try drain(&service);
+    const started = try startListWorkspace(&service, &owned.builder, scratch, task);
+    try advanceListWork(&service, scratch, started);
+    const before = try service.workspaceWork(scratch, task, started.work);
+    _ = try service.workspacePump(scratch, "bounded", task, .{
+        .expected = .{
+            .work = try workspace_support.workspaceRef(scratch, .work, started.work),
+            .execution_revision = before.value.execution_revision,
+            .control_revision = before.value.control_revision,
+        },
+        .base_quantum = 1,
+    });
+    const parked = try service.workspaceWork(scratch, task, started.work);
+    try std.testing.expect(parked.value.outer_operation != null);
+    const pairs = try queuedPairs(scratch, owner);
+    try std.testing.expect(pairs > 0);
+    owner.probe.verdict = mismatched;
+    defer owner.probe.verdict = null;
+    try std.testing.expect(try drain(&service) > 0);
+    const fenced = try owner.fences(scratch);
+    try std.testing.expectEqual(pairs, fenced.len);
+    for (fenced) |value| {
+        try std.testing.expect(value.witness.sequence != 0);
+        try std.testing.expect(try Certification.fenced(owner.host, value.pair.toPair()));
+    }
+    try std.testing.expect(try owner.suspected(.{ .task = task, .work = started.work }));
 }
 
 fn settleParkedTurn(service: *OwnerService, parked: Parked) !void {

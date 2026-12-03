@@ -57,6 +57,7 @@ pub const Kind = enum(u8) {
     adaptive_stream = 18,
     report = 19,
     adaptive_surrender = 20,
+    unpaired = 21,
 };
 
 pub const Code = extern struct {
@@ -358,6 +359,18 @@ pub const AttemptKeys = struct {
 
 pub const Policy = extern struct { task: state.TaskId };
 
+pub const Unpaired = extern struct {
+    task: state.TaskId,
+    has_work: u64 = 0,
+    work: state.Digest = @splat(0),
+    pair: Code,
+    witness: Witness,
+
+    pub fn id(task: state.TaskId, key: Id) [16 + @sizeOf(Id)]u8 {
+        return task ++ std.mem.toBytes(key);
+    }
+};
+
 pub const Origin = extern struct {
     artifact: state.Digest,
     image: state.Digest,
@@ -450,8 +463,29 @@ pub fn deferrable(err: anyerror) bool {
 pub fn matchesAttempt(verdict: Verdict, key: Key, pair: Pair) bool {
     return switch (verdict) {
         .agreement => |v| std.meta.eql(key, v.key) and std.meta.eql(@as(?Pair, pair), v.pair),
-        .mismatch => |v| std.meta.eql(key, v.key) and std.meta.eql(@as(?Pair, pair), v.pair),
+        .mismatch => |v| std.meta.eql(key, v.key) and
+            (v.pair == null or std.meta.eql(@as(?Pair, pair), v.pair)),
         .incomplete => |v| std.meta.eql(key, v.key),
+    };
+}
+
+pub const Ruling = enum { agreement, mismatch, unpaired, incomplete };
+
+pub fn ruling(verdict: Verdict) Ruling {
+    return switch (verdict) {
+        .agreement => .agreement,
+        .mismatch => |v| if (v.pair == null) .unpaired else .mismatch,
+        .incomplete => .incomplete,
+    };
+}
+
+fn witnessOf(verdict: Verdict) Witness {
+    const m = verdict.mismatch;
+    return .{
+        .issuer = m.key.issuer,
+        .sequence = m.key.sequence,
+        .step = m.step,
+        .field = @backingInt(m.field),
     };
 }
 pub const Gate = union(enum) { release: ?Held, suspect, mismatch, incomplete, fenced, deferred };
@@ -1907,14 +1941,47 @@ pub const Owner = struct {
         const held = done.held;
         const verdict = done.verdict orelse return .incomplete;
         if (!matchesAttempt(verdict, held.key, held.pair)) return .incomplete;
-        return switch (verdict) {
+        return switch (ruling(verdict)) {
             .agreement => .{ .release = held },
             .incomplete => .incomplete,
+            .unpaired => unpaired: {
+                try self.keepUnpaired(held.subject, held.pair, verdict);
+                break :unpaired .incomplete;
+            },
             .mismatch => mismatch: {
                 try self.reject(verdict, held.pair);
                 break :mismatch .mismatch;
             },
         };
+    }
+
+    fn keepUnpaired(self: *Owner, subject: Subject, pair: Pair, verdict: Verdict) !void {
+        if (!self.quiescent()) return error.InvalidState;
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        try self.namespace.refusals.flush(self.namespace);
+        try self.unpair(subject, pair, verdict);
+        try self.namespace.commit("certification.unpaired");
+    }
+
+    fn unpair(self: *Owner, subject: Subject, pair: Pair, verdict: Verdict) !void {
+        const witness = witnessOf(verdict);
+        const key: Id = .{ .issuer = witness.issuer, .sequence = witness.sequence };
+        try self.put(.unpaired, &Unpaired.id(subject.task, key), Unpaired{
+            .task = subject.task,
+            .has_work = @intFromBool(subject.work != null),
+            .work = subject.work orelse @splat(0),
+            .pair = .of(pair),
+            .witness = witness,
+        });
+    }
+
+    pub fn unpaired(self: *Owner, task: state.TaskId, key: Id) !?Unpaired {
+        const id = Unpaired.id(task, key);
+        const bytes = try self.body(.unpaired, &id, self.allocator) orelse return null;
+        defer self.allocator.free(bytes);
+        return try decode(Unpaired, bytes);
     }
 
     const Foreground = union(enum) {
@@ -2442,12 +2509,7 @@ pub const Owner = struct {
     fn suspect(self: *Owner, value: *PairState, verdict: ?Verdict) !void {
         const witness: Witness = if (value.fenced != 0) value.witness else if (verdict) |known|
             switch (known) {
-                .mismatch => |m| .{
-                    .issuer = m.key.issuer,
-                    .sequence = m.key.sequence,
-                    .step = m.step,
-                    .field = @backingInt(m.field),
-                },
+                .mismatch => witnessOf(known),
                 else => value.witness,
             }
         else
@@ -2779,7 +2841,7 @@ pub const Owner = struct {
         pair.replay_nanoseconds +|= cost;
         switch (output) {
             .verdict => |verdict| {
-                if (verdict == .mismatch)
+                if (ruling(verdict) == .mismatch)
                     try Certification.importFence(self.host, job.pair.toPair());
                 try self.dispose(&pair, job.*, .{ .verdict = verdict, .cost = job.spent });
                 value.outstanding = .{};
@@ -2870,7 +2932,7 @@ pub const Owner = struct {
     }
 
     fn finish(self: *Owner, job: Job, compared: Compared) !void {
-        if (compared.verdict) |known| if (known == .mismatch)
+        if (compared.verdict) |known| if (ruling(known) == .mismatch)
             try Certification.fence(self.host, known);
         if (builtin.is_test) if (self.probe.crash == .verdict) return error.Crash;
         const store = &self.namespace.store;
@@ -2892,12 +2954,13 @@ pub const Owner = struct {
             .key = job.key.toKey(),
             .reason = .capture,
         } };
+        const ruled = ruling(verdict);
         if (job.obligation == .probation) {
             if (job.outcome == .publication) {
                 std.debug.assert(value.pending_publications > 0);
                 value.pending_publications -= 1;
             }
-            if (verdict == .incomplete) switch (job.outcome) {
+            if (ruled == .incomplete or ruled == .unpaired) switch (job.outcome) {
                 .publication => value.omitted_publications += 1,
                 .refusal => value.omitted_refusals += 1,
             } else {
@@ -2905,7 +2968,7 @@ pub const Owner = struct {
                 value.compared(job.outcome, @intFromBool(end == 0 or job.ordinal <= end));
             }
         }
-        switch (verdict) {
+        switch (ruled) {
             .agreement => {
                 value.agreements += 1;
                 value.estimate = (value.estimate +| compared.cost) / 2;
@@ -2915,6 +2978,11 @@ pub const Owner = struct {
             .incomplete => {
                 value.incomplete += 1;
                 try self.put(.pair, std.mem.asBytes(&value.pair), value.*);
+            },
+            .unpaired => {
+                value.incomplete += 1;
+                try self.put(.pair, std.mem.asBytes(&value.pair), value.*);
+                try self.unpair(job.subject(), job.pair.toPair(), verdict);
             },
             .mismatch => {
                 value.estimate = (value.estimate +| compared.cost) / 2;
