@@ -2436,6 +2436,46 @@ test "native_certification. a message between hold and release discards the hold
     try std.testing.expectEqual(@as(u64, 1), (try service.certifier.?.statistics(a)).holds);
 }
 
+test "native_certification. a stale stage before an unstaged turn is deleted uncompared" {
+    const parent = std.testing.allocator;
+    var fixture: FairFixture = undefined;
+    try fixture.init(parent, &fairDeclarations());
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var ns = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, true);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const task = try submit(&service, parent, "stale-unheld", @as(u32, 1));
+    owner.probe.replay_allocator = std.testing.failing_allocator;
+    try pendingHold(&service, parent, task);
+    owner.probe.replay_allocator = null;
+    var saved = try certification.request_stage.load(a, &ns.store, .{ .task = task }) orelse
+        return error.MissingSealedRootRequest;
+    defer saved.deinit();
+    try ns.store.begin();
+    try owner.importFence(saved.value.pair.toPair(), .{});
+    try ns.commit("certification.test-stale-unheld");
+    try blockedTask(&service, parent, task);
+    try std.testing.expect(try certification.request_stage.bytes(a, &ns.store, .{
+        .task = task,
+    }) != null);
+    var parked = try service.task(a, task);
+    defer parked.deinit();
+    _ = try service.resumeTask(a, "resume-stale-unheld", task, parked.value.revision);
+    root_compared = null;
+    owner.probe.comparing = inspectSealedRoot;
+    try blockedTask(&service, parent, task);
+    try std.testing.expectEqual(null, root_compared);
+    const remaining = try certification.request_stage.bytes(a, &ns.store, .{ .task = task });
+    try std.testing.expectEqual(null, remaining);
+    var held = try service.task(a, task);
+    defer held.deinit();
+    try std.testing.expect(held.value.revision > parked.value.revision + 1);
+    try std.testing.expectEqual(@as(u64, 0), (try owner.statistics(a)).holds);
+}
+
 const Interruption = enum { staged, agreed };
 
 fn interruptHeldRoot(
