@@ -206,12 +206,15 @@ function inventory(work, prefix, outputs = artifacts ?? prefix) {
       retained(tests, 'native-recovery-crash')], [tests]);
     add(name, grouped(tests, 'native-owner-realization', owner), [tests, name + '-recovery']);
   }
+  const concurrency = [...groups.concurrency.map(index => groups.owner[index]), ['native_owner_tests.test_']];
+  built('concurrency-tests', buildIn(home('concurrency-tests'), 'build-native-owner-concurrency-check'));
+  add('concurrency', grouped('concurrency-tests', 'native-owner-concurrency', concurrency), ['concurrency-tests']);
   add('downstream-identity', [process.execPath, 'test/protean/installations.mjs', inputs, join(product, 'bin/protean')],
     ['product']);
   add('downstream', [process.execPath, 'test/protean/installations.mjs', inputs], ['setup']);
   const full = hostLanes.length ? hostLanes : [{name: 'full', groups: ['tigerstyle', 'tigerstyle-integration',
     'setup', 'authoring-https', 'product', 'laws', 'direct-product', 'direct-smoke', 'native-smoke',
-    'native-placement', 'realization-placement', 'ahead', 'downstream-identity']}];
+    'native-placement', 'realization-placement', 'concurrency', 'ahead', 'downstream-identity']}];
   return {commands, full, product, promotions};
 }
 

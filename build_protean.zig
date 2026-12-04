@@ -2,6 +2,7 @@ const std = @import("std");
 const QualificationGroups = struct {
     owner: []const []const []const u8,
     realization_owner: []const usize,
+    concurrency: []const usize,
     laws: []const []const []const u8,
     adaptive: []const []const []const u8,
     workspace: []const []const []const u8,
@@ -1453,6 +1454,7 @@ const BuildGraph = struct {
                 s.nativeEmbeddingDiagnostic(suite);
                 s.nativeLaws(suite);
                 s.nativeOwnerRealization(suite);
+                s.nativeOwnerConcurrency(suite);
                 s.nativeAhead(suite);
                 s.nativePromotion(suite);
             }
@@ -1560,6 +1562,26 @@ const BuildGraph = struct {
         if (linuxX86(s.b.graph.host)) tests.use_llvm = false;
         s.native_graph.runGrouped(realized, tests, groups.items);
         s.retainedCheck("native-owner-realization", tests);
+    }
+
+    fn nativeOwnerConcurrency(s: *BuildGraph, suite: *std.Build.Module) void {
+        const concurrent = s.b.step(
+            "check-native-owner-concurrency",
+            "Qualify the plan and runtime-switch jobs on an LLVM build",
+        );
+        var filters: std.ArrayList([]const u8) = .empty;
+        var groups: std.ArrayList([]const []const u8) = .empty;
+        for (s.groups.concurrency) |index| {
+            const group = s.groups.owner[index];
+            filters.appendSlice(s.b.allocator, group) catch @panic("out of memory");
+            groups.append(s.b.allocator, group) catch @panic("out of memory");
+        }
+        const root: []const []const u8 = &.{"native_owner_tests.test_"};
+        groups.append(s.b.allocator, root) catch @panic("out of memory");
+        const tests = s.native_graph.compileTests(suite, filters.items);
+        tests.use_llvm = true;
+        s.native_graph.runGrouped(concurrent, tests, groups.items);
+        s.retainedCheck("native-owner-concurrency", tests);
     }
 
     fn realizationControls(s: *BuildGraph, laws: *std.Build.Step) void {

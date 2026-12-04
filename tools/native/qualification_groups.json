@@ -23,7 +23,8 @@
     ["held realization lets", "realized switch stores", "switch queued before", "raced by a policy"],
     ["realization stopped before", "committed switch reopens", "raced by a cancel"]
   ],
-  "realization_owner": [3, 4, 7, 8, 9],
+  "realization_owner": [3, 4],
+  "concurrency": [7, 8, 9],
   "laws": [
     ["legacy outer operations finish"],
     ["direct root turns hand the resident"],
@@ -53,7 +54,8 @@
   ],
   "lanes": [
     {"name": "native", "host": "macOS arm64", "groups": ["tigerstyle", "tigerstyle-integration",
-      "native-build-and-tests", "native-smoke", "native-placement", "realization-placement", "ahead", "promotion"]},
+      "native-build-and-tests", "native-smoke", "native-placement", "realization-placement", "concurrency", "ahead",
+      "promotion"]},
     {"name": "downstream", "host": "macOS arm64", "groups": ["downstream-identity"]},
     {"name": "realization-direct", "host": "macOS arm64", "groups": ["realization-direct"]},
     {"name": "realization-lockstep", "host": "macOS arm64", "groups": ["realization-lockstep"]}
