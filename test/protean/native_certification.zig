@@ -6995,3 +6995,186 @@ test "native_concurrency. failed allocation after the switch commit keeps the fi
     const replayed = try service.workspaceRealize(scratch, "approve-refused", issuer.task, command);
     try std.testing.expect(replayed.replayed);
 }
+
+const verified_cost: u64 = 1_000_000;
+
+const OwnerVerified = struct {
+    publications: u64,
+    agreements: u64,
+    incomplete: u64,
+    holds: u64,
+    hold_nanoseconds: u64,
+    replay_nanoseconds: u64,
+    fenced: u64,
+    pending: u64,
+    jobs: usize,
+
+    fn of(owner: *certification.Owner) !OwnerVerified {
+        const counted = try owner.statistics(std.testing.allocator);
+        const queued = try owner.jobs(std.testing.allocator);
+        defer std.testing.allocator.free(queued);
+        try std.testing.expect(!owner.verifier.running());
+        return .{
+            .publications = counted.publications,
+            .agreements = counted.agreements,
+            .incomplete = counted.incomplete,
+            .holds = counted.holds,
+            .hold_nanoseconds = counted.hold_nanoseconds,
+            .replay_nanoseconds = counted.replay_nanoseconds,
+            .fenced = counted.fenced,
+            .pending = counted.pending,
+            .jobs = queued.len,
+        };
+    }
+};
+
+fn refuseVerifierThreads() void {
+    JobThreads.reset(&.{.verification});
+    Jobs.probe = JobThreads.spawn;
+    native.testing.verification.gate = JobThreads.verifying;
+}
+
+fn restoreVerifierThreads() void {
+    Jobs.probe = null;
+    native.testing.verification.gate = null;
+}
+
+fn expectVerifiedOnOwner() !void {
+    try std.testing.expect(JobThreads.count(&JobThreads.started, .verification) > 0);
+    try std.testing.expectEqual(0, JobThreads.count(&JobThreads.threaded, .verification));
+    try std.testing.expectEqual(0, JobThreads.count(&JobThreads.owned, .verification));
+}
+
+fn serveUntilIdle(session: anytype, parent: std.mem.Allocator) !void {
+    const io = std.testing.io;
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 60_000;
+    while (std.Io.Clock.awake.now(io).toMilliseconds() < deadline) {
+        var frame = std.heap.ArenaAllocator.init(parent);
+        defer frame.deinit();
+        const progress = try session.tick(frame.allocator());
+        if (progress == .idle and !session.busy()) return;
+        if (progress != .progressed) try session.idleWait(.fromMilliseconds(5));
+    }
+    return error.SessionDidNotSettle;
+}
+
+fn probationVerified(refused: bool) !OwnerVerified {
+    const parent = std.testing.allocator;
+    var held: VerifierFixture = undefined;
+    try held.init(if (refused) "refused-probation" else "owner-probation");
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    owner.probe.cost = verified_cost;
+    _ = try complete(service, parent, "probation", text("probation"));
+    _ = try firstProbation(owner);
+    if (!refused) {
+        _ = try drain(service);
+        return OwnerVerified.of(owner);
+    }
+    var session = try native.Session(Types).init(service);
+    defer expectCleanup(session.deinit());
+    refuseVerifierThreads();
+    defer restoreVerifierThreads();
+    try serveUntilIdle(&session, parent);
+    try expectVerifiedOnOwner();
+    return OwnerVerified.of(owner);
+}
+
+fn holdVerified(refused: bool) !OwnerVerified {
+    const parent = std.testing.allocator;
+    if (!refused) {
+        var fixture: FairFixture = undefined;
+        try fixture.init(parent, &fairDeclarations());
+        defer fixture.deinit();
+        const path = try fixture.path("owner-hold");
+        var namespace = try native.Namespace.open(parent, std.testing.io, path);
+        defer expectCleanup(namespace.close());
+        var service = try fixture.open(&namespace, true);
+        defer expectCleanup(service.close(fixture.arena.allocator()));
+        service.certifier.?.probe.cost = verified_cost;
+        _ = try complete(&service, parent, "held", @as(u32, 1));
+        _ = try drain(&service);
+        return OwnerVerified.of(service.certifier.?);
+    }
+    var held: FairVerifier = undefined;
+    try held.init("refused-hold", true);
+    defer held.deinit();
+    held.service.certifier.?.probe.cost = verified_cost;
+    refuseVerifierThreads();
+    defer restoreVerifierThreads();
+    const task = try submit(&held.service, parent, "held", @as(u32, 1));
+    try finishBeside(&held, parent, task);
+    try serveUntilIdle(&held.session, parent);
+    try expectVerifiedOnOwner();
+    return OwnerVerified.of(held.service.certifier.?);
+}
+
+const SliceVerified = struct {
+    agreements: u64,
+    incomplete: u64,
+    reserved: u64,
+    lost: u64,
+    outstanding: certification.Id,
+    charged: bool,
+    jobs: usize,
+};
+
+fn fundSlice(owner: *certification.Owner) !bool {
+    const queued = try owner.jobs(std.testing.allocator);
+    defer std.testing.allocator.free(queued);
+    if (queued.len == 0) return false;
+    const grant = try owner.slice(queued[0]);
+    const balance = try owner.ledger(queued[0].task);
+    owner.frozen = owner.now() + 10 * (grant.nanoseconds -| balance.available());
+    return true;
+}
+
+fn sliceVerified(refused: bool) !SliceVerified {
+    const parent = std.testing.allocator;
+    var run: SliceRun = undefined;
+    try run.init(if (refused) "refused-slice" else "owner-slice");
+    defer run.deinit();
+    const owner = run.held.service.certifier.?;
+    const pair = run.job.pair.toPair();
+    const before = try owner.pairState(pair);
+    const opened = try owner.ledger(run.job.task);
+    if (!refused) owner.verifier.attach(null);
+    defer if (!refused) owner.verifier.attach(run.session.mailbox);
+    refuseVerifierThreads();
+    defer restoreVerifierThreads();
+    for (0..64) |_| {
+        if (!try fundSlice(owner)) break;
+        var frame = std.heap.ArenaAllocator.init(parent);
+        defer frame.deinit();
+        try std.testing.expectEqual(.progressed, try run.session.advance(frame.allocator()));
+        try std.testing.expect(!owner.verifier.running());
+    } else return error.ReplayDidNotFinish;
+    if (refused) try expectVerifiedOnOwner();
+    const after = try owner.pairState(pair);
+    const settled = try owner.ledger(run.job.task);
+    const queued = try owner.jobs(parent);
+    defer parent.free(queued);
+    return .{
+        .agreements = after.agreements - before.agreements,
+        .incomplete = after.incomplete - before.incomplete,
+        .reserved = settled.reserved,
+        .lost = settled.lost,
+        .outstanding = settled.outstanding,
+        .charged = settled.consumed() > opened.consumed(),
+        .jobs = queued.len,
+    };
+}
+
+fn expectVerifiedInline() !void {
+    try std.testing.expectEqualDeep(try probationVerified(false), try probationVerified(true));
+    try std.testing.expectEqualDeep(try holdVerified(false), try holdVerified(true));
+    try std.testing.expectEqualDeep(try sliceVerified(false), try sliceVerified(true));
+}
+
+test "native_certification. a refused verifier start verifies inline as a sessionless owner does" {
+    expectVerifiedInline() catch |err| {
+        std.debug.print("refused verifier start: {s}\n", .{@errorName(err)});
+        return err;
+    };
+}

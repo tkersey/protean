@@ -2195,7 +2195,7 @@ pub const Owner = struct {
             .setup = 0,
             .issued = self.now(),
             .run = .{ .hold = pending },
-        }, self.wholeInput(attempt.key, artifact, stored, attempt.record));
+        }, self.wholeInput(attempt.key, artifact, stored, attempt.record)) orelse return false;
         launched.ticket.setup = self.cpu() -| started;
         return true;
     }
@@ -2963,25 +2963,29 @@ pub const Owner = struct {
                 if (try self.issueProbation(job)) return true;
                 continue;
             }
-            const resolved = try self.resolve(job);
-            if (resolved == .unavailable) continue;
-            const started = self.now();
-            var selected = job;
-            try self.start(&selected);
-            const compared = switch (resolved) {
-                .prepared => |prepared| try self.replayJob(prepared, selected),
-                .lost => Compared{ .verdict = .{ .incomplete = .{
-                    .key = job.key.toKey(),
-                    .reason = .origin,
-                } }, .cost = 0 },
-                .unavailable => unreachable,
-            };
-            try self.finish(selected, compared);
-            self.queued -|= 1;
-            self.serve(@max(self.now() -| started, compared.cost));
-            return true;
+            if (try self.probate(job)) return true;
         }
         return false;
+    }
+
+    fn probate(self: *Owner, job: Job) !bool {
+        const resolved = try self.resolve(job);
+        if (resolved == .unavailable) return false;
+        const started = self.now();
+        var selected = job;
+        try self.start(&selected);
+        const compared = switch (resolved) {
+            .prepared => |prepared| try self.replayJob(prepared, selected),
+            .lost => Compared{ .verdict = .{ .incomplete = .{
+                .key = job.key.toKey(),
+                .reason = .origin,
+            } }, .cost = 0 },
+            .unavailable => unreachable,
+        };
+        try self.finish(selected, compared);
+        self.queued -|= 1;
+        self.serve(@max(self.now() -| started, compared.cost));
+        return true;
     }
 
     fn issueProbation(self: *Owner, job: Job) !bool {
@@ -3002,7 +3006,8 @@ pub const Owner = struct {
             .setup = 0,
             .issued = self.now(),
             .run = .{ .probation = job },
-        }, self.wholeInput(key, job.pair.artifact, stored, captured));
+        }, self.wholeInput(key, job.pair.artifact, stored, captured)) orelse
+            return self.probate(job);
         var selected = job;
         try self.start(&selected);
         launched.ticket.run = .{ .probation = selected };
@@ -3147,11 +3152,18 @@ pub const Owner = struct {
         if (builtin.is_test and self.probe.crash == .replay) return error.Crash;
         const closed = (try self.loadLedger(job.task)).closed;
         const started = self.cpu();
+        const run: Adaptive = .{ .job = job, .right = right, .closed = closed };
         if (asynchronous) {
-            const run: Adaptive = .{ .job = job, .right = right, .closed = closed };
             issued = try self.issueSlice(run, started);
             return true;
         }
+        try self.sliceOnOwner(run, started);
+        return true;
+    }
+
+    fn sliceOnOwner(self: *Owner, run: Adaptive, started: u64) !void {
+        var job = run.job;
+        var right = run.right;
         const receiver = if (builtin.is_test)
             self.probe.response_allocator orelse self.allocator
         else
@@ -3174,8 +3186,7 @@ pub const Owner = struct {
             self.probe.slice_cost = (result.child_cpu orelse 0) +| (self.cpu() -| started);
             if (self.probe.crash == .verdict) return error.Crash;
         }
-        self.serve(try self.reconcile(&job, &right, result, self.cpu() -| started, closed));
-        return true;
+        self.serve(try self.reconcile(&job, &right, result, self.cpu() -| started, run.closed));
     }
 
     fn runSlice(
@@ -3209,7 +3220,10 @@ pub const Owner = struct {
                     .setup = 0,
                     .issued = self.now(),
                     .run = .{ .adaptive = run },
-                }, ready);
+                }, ready) orelse {
+                    try self.sliceOnOwner(run, started);
+                    return false;
+                };
                 launched.ticket.setup = self.cpu() -| started;
                 return true;
             },

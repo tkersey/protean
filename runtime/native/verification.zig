@@ -138,8 +138,8 @@ pub fn Verifications(comptime Ticket: type) type {
             return &self.jobs;
         }
 
-        pub fn start(self: *Self, ticket: Ticket, input: Input) !*Job {
-            if (comptime builtin.single_threaded) return error.Unthreaded;
+        pub fn start(self: *Self, ticket: Ticket, input: Input) !?*Job {
+            if (comptime builtin.single_threaded) return null;
             assert(self.wake != null);
             const slot = for (&self.jobs) |*slot| {
                 if (slot.* == null) break slot;
@@ -147,10 +147,15 @@ pub fn Verifications(comptime Ticket: type) type {
             const job = try allocator.create(Job);
             errdefer allocator.destroy(job);
             job.* = .{ .owner = self, .ticket = ticket, .input = try input.owned() };
-            errdefer job.input.deinit();
-            job.thread = jobs.spawn(.verification, Job.run, job) catch return error.Unthreaded;
+            job.thread = jobs.spawn(.verification, Job.run, job) catch return unstarted(job);
             slot.* = job;
             return job;
+        }
+
+        fn unstarted(job: *Job) ?*Job {
+            job.input.deinit();
+            allocator.destroy(job);
+            return null;
         }
 
         pub fn take(self: *Self) ?*Job {
