@@ -5862,3 +5862,416 @@ fn listWork(
     const started = try service.workspaceStart(scratch, name, task, program, input, .{});
     return .{ .task = task, .work = started.receipt.workspace.? };
 }
+
+const Switching = native.testing.realization;
+const RealizeCommand = @FieldType(protean.contracts.workspace.Work, "realize");
+
+const SwitchHold = struct {
+    var point: Switching.Point = .started;
+    var released: std.atomic.Value(bool) = .init(true);
+    var entered: std.atomic.Value(u32) = .init(0);
+
+    fn hold(arrived: Switching.Point) void {
+        if (arrived != point) return;
+        _ = entered.fetchAdd(1, .acq_rel);
+        for (0..1 << 36) |_| {
+            if (released.load(.acquire)) return;
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn arm(at: Switching.Point) void {
+        point = at;
+        entered.store(0, .release);
+        released.store(false, .release);
+        Switching.gate = hold;
+    }
+
+    fn disarm() void {
+        released.store(true, .release);
+        Switching.gate = null;
+    }
+
+    fn reached() !void {
+        const io = std.testing.io;
+        const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 300_000;
+        while (entered.load(.acquire) == 0) {
+            if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline)
+                return error.RealizationDidNotStart;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+    }
+};
+
+fn realizeCommand(
+    scratch: std.mem.Allocator,
+    work: native.workspace.Work,
+    runtime: [32]u8,
+) !RealizeCommand {
+    return .{
+        .expected = .{
+            .work = try workspace_support.workspaceRef(scratch, .work, work.id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        },
+        .realization_revision = work.realization_revision,
+        .runtime = .{ .selected = try workspace_support.workspaceRef(scratch, .runtime, runtime) },
+    };
+}
+
+fn realizeDeferred(
+    service: *OwnerService,
+    scratch: std.mem.Allocator,
+    issuer: native.workspace.Subject,
+    name: []const u8,
+    command: RealizeCommand,
+) !native.tasks.Admission {
+    service.preparations.current = issuer;
+    defer service.preparations.current = null;
+    return service.workspaceRealize(scratch, name, issuer.task, command);
+}
+
+fn settleRealization(
+    service: *OwnerService,
+    scratch: std.mem.Allocator,
+    subject: native.workspace.Subject,
+) !void {
+    const io = std.testing.io;
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 300_000;
+    while (service.realizations.blocks(subject)) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline)
+            return error.RealizationDidNotFinish;
+        _ = service.serveRealizations(scratch);
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
+fn soleRealization(service: *OwnerService) !*Switching.Job {
+    var found: ?*Switching.Job = null;
+    for (service.realizations.jobs) |slot| if (slot) |job| {
+        if (found != null) return error.ManyRealizations;
+        found = job;
+    };
+    return found orelse error.MissingRealization;
+}
+
+fn awaitJob(job: *Switching.Job) !void {
+    const io = std.testing.io;
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 10_000;
+    while (!job.finished()) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline)
+            return error.RealizationDidNotFinish;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
+fn awaitQueued(service: *OwnerService) !void {
+    const io = std.testing.io;
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 300_000;
+    while (service.realizations.queued() == 0) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline)
+            return error.RealizationDidNotPublish;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
+const SwitchFixture = struct {
+    owned: Owned,
+    namespace: native.Namespace,
+    service: OwnerService,
+    arena: std.heap.ArenaAllocator,
+    roots: [1][32]u8,
+    live: bool,
+
+    fn init(self: *SwitchFixture) !void {
+        self.roots = .{@splat(0)};
+        self.live = true;
+        try self.owned.init(std.testing.allocator);
+        errdefer self.owned.deinit();
+        self.namespace =
+            try native.Namespace.open(self.owned.parent, std.testing.io, self.owned.path);
+        errdefer expectCleanup(self.namespace.close());
+        self.service = try self.owned.service(&self.namespace);
+        self.arena = .init(self.owned.parent);
+        selectedPolicy(&self.service, &self.roots);
+    }
+
+    fn deinit(self: *SwitchFixture) void {
+        if (self.live) expectCleanup(self.service.close(self.owned.parent));
+        expectCleanup(self.namespace.close());
+        self.arena.deinit();
+        self.owned.deinit();
+    }
+
+    fn reopen(self: *SwitchFixture) !void {
+        expectCleanup(self.service.close(self.owned.parent));
+        self.live = false;
+        expectCleanup(self.namespace.close());
+        self.namespace =
+            try native.Namespace.open(self.owned.parent, std.testing.io, self.owned.path);
+        self.service = try self.owned.service(&self.namespace);
+        self.live = true;
+        selectedPolicy(&self.service, &self.roots);
+    }
+
+    fn agent(self: *SwitchFixture, index: usize) !Specialized {
+        const scratch = self.arena.allocator();
+        const document = try listDocument(&self.owned, scratch);
+        return specializedAgent(&self.service, scratch, document, &self.roots, index);
+    }
+
+    fn work(self: *SwitchFixture, started: Started) !native.workspace.Work {
+        const scratch = self.arena.allocator();
+        return (try self.service.workspaceWork(scratch, started.task, started.work)).value;
+    }
+};
+
+test "native_certification. a held realization lets another subject run and switches once" {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const scratch = fixture.arena.allocator();
+    const service = &fixture.service;
+    const peer = try startWorkspace(service, &fixture.owned, scratch);
+    const agent = try fixture.agent(0);
+    const before = try fixture.work(agent.base);
+    const command = try realizeCommand(scratch, before, agent.runtime);
+    const issuer: native.workspace.Subject = .{ .task = agent.base.task };
+    SwitchHold.arm(.started);
+    defer SwitchHold.disarm();
+    try std.testing.expectError(
+        error.PreparationPending,
+        realizeDeferred(service, scratch, issuer, "approve-held", command),
+    );
+    try SwitchHold.reached();
+    try std.testing.expect(service.realizations.blocks(issuer));
+    try std.testing.expect(service.realizations.blocks(.{
+        .task = agent.base.task,
+        .work = agent.base.work,
+    }));
+    try advanceWork(service, scratch, peer, 0);
+    try std.testing.expectEqualDeep(before, try fixture.work(agent.base));
+    SwitchHold.released.store(true, .release);
+    try settleRealization(service, scratch, issuer);
+    const admitted = try realizeDeferred(service, scratch, issuer, "approve-held", command);
+    try std.testing.expect(!admitted.replayed);
+    const after = try fixture.work(agent.base);
+    try std.testing.expectEqual(before.realization_revision + 1, after.realization_revision);
+    try std.testing.expect(after.runtime != null);
+    const replayed = try service.workspaceRealize(scratch, "approve-held", issuer.task, command);
+    try std.testing.expect(replayed.replayed);
+    try advanceWork(service, scratch, agent.base, 1);
+    const turned = try fixture.work(agent.base);
+    try std.testing.expectEqual(after.execution_revision + 1, turned.execution_revision);
+}
+
+const SwitchOracle = struct {
+    a: std.mem.Allocator,
+    source: []u8 = &.{},
+    target: []u8 = &.{},
+
+    fn owner(self: *SwitchOracle) raw_kosmos.Capsule.SwitchOwner {
+        return .{ .context = self, .publish = publish };
+    }
+
+    fn publish(
+        context: *anyopaque,
+        _: raw_kosmos.Capsule.Binding,
+        source: []const u8,
+        target: []const u8,
+    ) raw_kosmos.Capsule.SwitchDecision {
+        const self: *SwitchOracle = @ptrCast(@alignCast(context));
+        self.source = self.a.dupe(u8, source) catch return .rejected;
+        self.target = self.a.dupe(u8, target) catch return .rejected;
+        return .rejected;
+    }
+};
+
+test "native_certification. a realized switch stores the capsules of the in-place switch" {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const scratch = fixture.arena.allocator();
+    const service = &fixture.service;
+    const agent = try fixture.agent(0);
+    const host = service.recordingHost();
+    const target = try host.copyRuntime(service.runtime_cache.latest().?.artifact);
+    defer expectCleanup(host.releaseRuntime(target));
+    try advanceWork(service, scratch, agent.base, 0);
+    const work = try fixture.work(agent.base);
+    const driver = (service.active orelse return error.MissingResident).driver.work;
+    var oracle: SwitchOracle = .{ .a = scratch };
+    const decision = try driver.realize(try driver.runtimeBinding(), target, .{
+        .execution = work.id,
+        .custody = native.testing.digest(&work.task),
+        .publication = .{ .digest = work.checkpoint.digest, .bytes = work.checkpoint.bytes },
+    }, oracle.owner());
+    try std.testing.expectEqual(.rejected, decision);
+    try std.testing.expect(oracle.target.len != 0);
+    const command = try realizeCommand(scratch, work, agent.runtime);
+    _ = try service.workspaceRealize(scratch, "approve-serial", agent.base.task, command);
+    const store = &service.namespace.store;
+    const after = try fixture.work(agent.base);
+    try std.testing.expectEqualSlices(
+        u8,
+        oracle.target,
+        try store.object(scratch, after.runtime_capsule.?, null),
+    );
+    try std.testing.expectEqualSlices(u8, oracle.source, try store.object(scratch, .{
+        .digest = native.testing.digest(oracle.source),
+        .bytes = oracle.source.len,
+    }, null));
+}
+
+const ShutdownOrder = enum { closed_first, queued_first };
+
+fn shutdownRace(order: ShutdownOrder) !void {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const scratch = fixture.arena.allocator();
+    const service = &fixture.service;
+    const agent = try fixture.agent(0);
+    const before = try fixture.work(agent.base);
+    const command = try realizeCommand(scratch, before, agent.runtime);
+    const issuer: native.workspace.Subject = .{ .task = agent.base.task };
+    SwitchHold.arm(.publishing);
+    defer SwitchHold.disarm();
+    try std.testing.expectError(
+        error.PreparationPending,
+        realizeDeferred(service, scratch, issuer, "approve-shutdown", command),
+    );
+    try SwitchHold.reached();
+    const job = try soleRealization(service);
+    switch (order) {
+        .closed_first => {
+            service.realizations.close();
+            SwitchHold.released.store(true, .release);
+        },
+        .queued_first => {
+            SwitchHold.released.store(true, .release);
+            try awaitQueued(service);
+            service.realizations.close();
+        },
+    }
+    awaitJob(job) catch |err| {
+        _ = service.serveRealizations(scratch);
+        return err;
+    };
+    try std.testing.expectEqual(.rejected, job.outcome.decided.decision);
+    try std.testing.expectEqual(error.Shutdown, job.outcome.decided.failure.?);
+    const io = std.testing.io;
+    const started = std.Io.Clock.awake.now(io).toMilliseconds();
+    try service.park(scratch);
+    try std.testing.expect(std.Io.Clock.awake.now(io).toMilliseconds() - started < 5_000);
+    try std.testing.expectEqualDeep(before, try fixture.work(agent.base));
+}
+
+test "native_certification. a switch enqueued after shutdown closes is rejected without waiting" {
+    try shutdownRace(.closed_first);
+}
+
+test "native_certification. a switch queued before shutdown is rejected before the join" {
+    try shutdownRace(.queued_first);
+}
+
+const Race = enum { revision, policy, cancel };
+
+fn applyRace(fixture: *SwitchFixture, race: Race, agent: Specialized) !void {
+    const scratch = fixture.arena.allocator();
+    const service = &fixture.service;
+    switch (race) {
+        .revision => try advanceWork(service, scratch, agent.base, 50),
+        .policy => fixture.roots[0] = @splat(0),
+        .cancel => _ = try service.requestCancel(
+            scratch,
+            "race-cancel",
+            agent.base.task,
+            "race",
+        ),
+    }
+}
+
+fn raceRejection(race: Race, during: bool) ![]const u8 {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const scratch = fixture.arena.allocator();
+    const service = &fixture.service;
+    const agent = try fixture.agent(0);
+    const before = try fixture.work(agent.base);
+    const command = try realizeCommand(scratch, before, agent.runtime);
+    const issuer: native.workspace.Subject = .{ .task = agent.base.task };
+    if (during) {
+        SwitchHold.arm(.started);
+        defer SwitchHold.disarm();
+        try std.testing.expectError(
+            error.PreparationPending,
+            realizeDeferred(service, scratch, issuer, "approve-race", command),
+        );
+        try SwitchHold.reached();
+        try applyRace(&fixture, race, agent);
+        SwitchHold.released.store(true, .release);
+        try settleRealization(service, scratch, issuer);
+        try std.testing.expectEqual(@as(u64, 1), service.realizations.stale);
+    } else try applyRace(&fixture, race, agent);
+    const rejected = realizeDeferred(service, scratch, issuer, "approve-race", command);
+    const after = try fixture.work(agent.base);
+    try std.testing.expectEqual(before.realization_revision, after.realization_revision);
+    try std.testing.expectEqualDeep(before.runtime, after.runtime);
+    if (rejected) |_| return error.RaceSwitched else |err| return @errorName(err);
+}
+
+test "native_certification. a raced realization gives the rejection of the change made first" {
+    for ([_]Race{ .revision, .policy, .cancel }) |race| {
+        const first = try raceRejection(race, false);
+        const second = try raceRejection(race, true);
+        errdefer std.debug.print("{s}: {s} then {s}\n", .{ @tagName(race), first, second });
+        try std.testing.expectEqualStrings(first, second);
+    }
+}
+
+test "native_certification. a realization stopped before its switch keeps the stored work" {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const scratch = fixture.arena.allocator();
+    const agent = try fixture.agent(0);
+    const before = try fixture.work(agent.base);
+    const command = try realizeCommand(scratch, before, agent.runtime);
+    const issuer: native.workspace.Subject = .{ .task = agent.base.task };
+    SwitchHold.arm(.publishing);
+    try std.testing.expectError(
+        error.PreparationPending,
+        realizeDeferred(&fixture.service, scratch, issuer, "approve-stopped", command),
+    );
+    try SwitchHold.reached();
+    fixture.service.realizations.close();
+    SwitchHold.disarm();
+    try fixture.service.park(scratch);
+    try fixture.reopen();
+    try std.testing.expectEqualDeep(before, try fixture.work(agent.base));
+    _ = try fixture.service.workspaceRealize(scratch, "approve-stopped", issuer.task, command);
+    const after = try fixture.work(agent.base);
+    try std.testing.expectEqual(before.realization_revision + 1, after.realization_revision);
+}
+
+test "native_certification. a committed switch reopens from the capsule the store holds" {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const scratch = fixture.arena.allocator();
+    const agent = try fixture.agent(0);
+    const before = try fixture.work(agent.base);
+    const command = try realizeCommand(scratch, before, agent.runtime);
+    _ = try fixture.service.workspaceRealize(scratch, "approve-kept", agent.base.task, command);
+    const committed = try fixture.work(agent.base);
+    try fixture.reopen();
+    const reopened = try fixture.work(agent.base);
+    try std.testing.expectEqualDeep(committed, reopened);
+    const capsule = reopened.runtime_capsule orelse return error.MissingCapsule;
+    _ = try fixture.service.namespace.store.object(scratch, capsule, null);
+    try advanceWork(&fixture.service, scratch, agent.base, 0);
+    const turned = try fixture.work(agent.base);
+    try std.testing.expectEqual(committed.execution_revision + 1, turned.execution_revision);
+}

@@ -70,6 +70,7 @@ test {
     _ = @import("workspace_build.zig");
     _ = @import("guest_segment_proofs.zig");
     _ = @import("preparation.zig");
+    _ = @import("realization.zig");
 }
 
 // Private history internals are exposed only to the repository's test graph.
@@ -96,6 +97,7 @@ pub const testing = if (@import("builtin").is_test) struct {
     pub const Worker = @import("worker.zig").Worker;
     pub const workspace_build = @import("workspace_build.zig");
     pub const preparation = @import("preparation.zig");
+    pub const realization = @import("realization.zig");
     pub const workspace_projection = @import("workspace_projection.zig");
     pub const workspace_observers = @import("workspace_observers.zig");
     pub const replay_watchdog_factor = @import("certification_runner.zig").watchdog_factor;

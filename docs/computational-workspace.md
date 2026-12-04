@@ -503,7 +503,11 @@ the worker job that validates a derived candidate; the owner then finds both by
 lookup instead of building the plan when a work first runs on that runtime.
 `work.start.runtime` selects that runtime or the packaged generic evaluator.
 `work.realize` switches at the exact execution, control and realization revision;
-the guest checkpoint and execution revision stay fixed. `work.request_cut`
+the guest checkpoint and execution revision stay fixed. The switch runs on a Host
+of its own from the work's parked capsule while other subjects keep running; the
+owner checks the command, the work and its fences again before it commits, and
+the work's next turn starts from its committed checkpoint on the new runtime.
+`work.request_cut`
 publishes either a guest cut or an outer execution capsule. These operations are
 optional and never grant environmental authority.
 

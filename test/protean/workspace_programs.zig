@@ -4714,6 +4714,233 @@ fn awaitWorkerPlan(io: std.Io) !void {
     }
 }
 
+test "workspace commands reject a held switch once when a fence lands and then run fenced" {
+    try withContextOwner(heldFencedSwitch);
+}
+
+test "workspace commands arm the first turn after a switch on the target pair" {
+    try withContextOwner(switchedTurnArmed);
+}
+
+const SwitchGate = struct {
+    var released: std.atomic.Value(bool) = .init(true);
+    var entered: std.atomic.Value(u32) = .init(0);
+
+    fn hold(point: native.testing.realization.Point) void {
+        if (point != .started) return;
+        _ = entered.fetchAdd(1, .acq_rel);
+        for (0..1 << 36) |_| {
+            if (released.load(.acquire)) return;
+            std.atomic.spinLoopHint();
+        }
+    }
+};
+
+const Validated = struct { task: [16]u8, program: [32]u8, runtime: contracts.workspace.Ref };
+const SwitchCommand = @FieldType(contracts.workspace.Work, "realize");
+
+fn validatedRuntime(fixture: anytype) !Validated {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const prepared = try prepareWorkerValidation(fixture);
+    const captured = try captureSemanticSuccess(service, fixture.a, prepared.task, true);
+    const runtime = try acquireValidatedRuntime(service, a, captured);
+    return .{ .task = prepared.task, .program = prepared.derived.program, .runtime = runtime };
+}
+
+fn gcdWork(
+    service: anytype,
+    a: std.mem.Allocator,
+    validated: Validated,
+    name: []const u8,
+) !native.workspace.Work {
+    const input = try contracts.encodeOwned(
+        struct { u64, u64 },
+        a,
+        .{ 7540113804746346429, 4660046610375530309 },
+    );
+    const started =
+        try service.workspaceStart(a, name, validated.task, validated.program, input, .{});
+    const work = try service.workspaceWork(a, validated.task, started.receipt.workspace.?);
+    try std.testing.expect(!work.value.terminal());
+    return work.value;
+}
+
+fn compiledPair(
+    service: anytype,
+    a: std.mem.Allocator,
+    validated: Validated,
+    work: native.workspace.Work,
+) !kosmos.Diagnostics.Certification.Pair {
+    const started = try service.workspaceCommand(a, "probe-start", validated.task, .{
+        .work = .{ .start = .{
+            .program = try workspaceRef(a, .program, validated.program),
+            .input = .{ .reference = try workspaceRef(a, .value, work.input_value.?.digest) },
+            .runtime = .{ .selected = validated.runtime },
+            .policy = .{},
+        } },
+    });
+    try std.testing.expectEqual(.observed, started.disposition);
+    const active = service.active orelse return error.MissingResident;
+    const described = try active.driver.work.description();
+    try std.testing.expectEqual(.compiled, described.executor);
+    return described.pair orelse error.MissingPair;
+}
+
+fn switchCommand(
+    a: std.mem.Allocator,
+    work: native.workspace.Work,
+    runtime: contracts.workspace.Ref,
+) !SwitchCommand {
+    return .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, work.id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        },
+        .realization_revision = work.realization_revision,
+        .runtime = .{ .selected = runtime },
+    };
+}
+
+fn deferredSwitch(
+    service: anytype,
+    a: std.mem.Allocator,
+    issuer: native.workspace.Subject,
+    command: SwitchCommand,
+) !native.tasks.Admission {
+    service.preparations.current = issuer;
+    defer service.preparations.current = null;
+    return service.workspaceRealize(a, "approve-fenced", issuer.task, command);
+}
+
+fn settleSwitch(
+    service: anytype,
+    a: std.mem.Allocator,
+    issuer: native.workspace.Subject,
+    command: SwitchCommand,
+) !native.tasks.Admission {
+    for (0..300_000) |_| {
+        _ = service.serveRealizations(a);
+        if (!service.realizations.blocks(issuer)) {
+            return deferredSwitch(service, a, issuer, command) catch |err| switch (err) {
+                error.PreparationPending => continue,
+                else => return err,
+            };
+        }
+        try service.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.RealizationDidNotFinish;
+}
+
+fn switchedTurn(service: anytype, a: std.mem.Allocator, validated: Validated, id: [32]u8) !void {
+    const current = try service.workspaceWork(a, validated.task, id);
+    _ = try service.workspaceControl(
+        a,
+        "switched-turn",
+        validated.task,
+        id,
+        current.value.execution_revision,
+        current.value.control_revision,
+        .advance,
+    );
+}
+
+fn validatedPolicy(service: anytype) !void {
+    const root = try support.packagedRoot(service.roots);
+    const roots = try service.allocator.alloc([32]u8, 1);
+    roots[0] = root;
+    service.profile.semantic_construction = .{
+        .roots = roots,
+        .checkers = &.{kosmos.Compiler.checker_identity},
+    };
+}
+
+fn heldFencedSwitch(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    try validatedPolicy(service);
+    defer {
+        service.allocator.free(service.profile.semantic_construction.?.roots);
+        service.profile = profile;
+    }
+    var stage: []const u8 = "validate";
+    errdefer std.debug.print("held fenced switch: {s}\n", .{stage});
+    const validated = try validatedRuntime(fixture);
+    stage = "start";
+    const work = try gcdWork(service, a, validated, "base-fenced");
+    stage = "probe";
+    const pair = try compiledPair(service, a, validated, work);
+    stage = "defer";
+    const command = try switchCommand(a, work, validated.runtime);
+    const issuer: native.workspace.Subject = .{ .task = validated.task };
+    SwitchGate.released.store(false, .release);
+    SwitchGate.entered.store(0, .release);
+    native.testing.realization.gate = SwitchGate.hold;
+    defer native.testing.realization.gate = null;
+    defer SwitchGate.released.store(true, .release);
+    try std.testing.expectError(
+        error.PreparationPending,
+        deferredSwitch(service, a, issuer, command),
+    );
+    while (SwitchGate.entered.load(.acquire) == 0)
+        try service.io.sleep(.fromMilliseconds(1), .awake);
+    stage = "fence";
+    try service.namespace.store.begin();
+    try service.certifier.?.importFence(pair, .{});
+    try service.namespace.commit("workspace.test-fence");
+    SwitchGate.released.store(true, .release);
+    stage = "settle";
+    const admitted = try settleSwitch(service, a, issuer, command);
+    try std.testing.expect(!admitted.replayed);
+    try std.testing.expectEqual(@as(u64, 1), service.realizations.stale);
+    stage = "turn";
+    try switchedTurn(service, a, validated, work.id);
+    const active = service.active orelse return error.MissingResident;
+    try std.testing.expectEqual(.base, (try active.driver.work.description()).executor);
+}
+
+fn captures(value: native.certification.PairState) u64 {
+    return value.mandatory + value.selected + value.unchecked;
+}
+
+fn switchedTurnArmed(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    try validatedPolicy(service);
+    defer {
+        service.allocator.free(service.profile.semantic_construction.?.roots);
+        service.profile = profile;
+    }
+    var stage: []const u8 = "validate";
+    errdefer std.debug.print("armed switch: {s}\n", .{stage});
+    const validated = try validatedRuntime(fixture);
+    stage = "start";
+    const work = try gcdWork(service, a, validated, "base-armed");
+    stage = "probe";
+    const pair = try compiledPair(service, a, validated, work);
+    stage = "realize";
+    _ = try service.workspaceRealize(
+        a,
+        "approve-armed",
+        validated.task,
+        try switchCommand(a, work, validated.runtime),
+    );
+    const owner = service.certifier.?;
+    const before = try owner.pairState(pair);
+    stage = "turn";
+    try switchedTurn(service, a, validated, work.id);
+    const after = try owner.pairState(pair);
+    try std.testing.expectEqual(captures(before) + 1, captures(after));
+    try std.testing.expectEqual(before.omitted_publications, after.omitted_publications);
+    const active = service.active orelse return error.MissingResident;
+    const described = try active.driver.work.description();
+    try std.testing.expectEqual(.compiled, described.executor);
+    try std.testing.expectEqualDeep(pair, described.pair.?);
+}
+
 test "workspace commands keep digests, refusals, captures and store bytes without sharing" {
     var runs: [2]SharingRun = undefined;
     for (&runs, [_]bool{ true, false }) |*run, shared| {

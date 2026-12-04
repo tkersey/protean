@@ -73,6 +73,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer if (self.owns_roots) self.roots.close() catch |err| {
                 std.log.err("unpublished program cleanup failed: {s}", .{@errorName(err)});
             };
+            self.realizations = try @import("../realization.zig").Realizations.create(a, io);
+            errdefer self.realizations.destroy(a);
             const certifier = try a.create(certification.Owner);
             errdefer a.destroy(certifier);
             certifier.* = try .init(
@@ -371,6 +373,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn close(self: *Self, a: std.mem.Allocator) !void {
             if (!self.attempts.idle() or self.session_attached) return error.Busy;
+            self.realizations.stop();
             if (!store(self).fenced) try self.namespace.barrier();
             if (self.placement_job) |job| {
                 job.job.deinit();
@@ -391,12 +394,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.checked_workspace_runtimes.deinit(self.allocator);
             self.attempts.deinit(self.allocator);
             self.preparations.close();
+            self.realizations.destroy(self.allocator);
             self.allocator.free(self.profile_objects.resources);
             self.* = undefined;
         }
         pub fn park(self: *Self, a: std.mem.Allocator) !void {
             try self.namespace.barrier();
             if (!self.attempts.idle()) return error.Busy;
+            self.realizations.stop();
             self.preparations.abandon();
             if (self.placement_job) |job| {
                 job.job.deinit();

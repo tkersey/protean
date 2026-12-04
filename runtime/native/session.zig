@@ -40,6 +40,7 @@ pub fn Session(comptime Types: type) type {
             var mailbox = try Mailbox.init();
             errdefer mailbox.deinit();
             _ = try reserveSlot(service, slots);
+            service.realizations.attach(mailbox);
             service.session_attached = true;
             return .{ .service = service, .slots = slots, .mailbox = mailbox };
         }
@@ -52,6 +53,7 @@ pub fn Session(comptime Types: type) type {
                 slot.worker = null;
             };
             self.service.allocator.free(self.slots);
+            self.service.realizations.attach(null);
             self.mailbox.deinit();
             self.service.session_attached = false;
             self.* = undefined;
@@ -75,7 +77,8 @@ pub fn Session(comptime Types: type) type {
             for (self.slots) |*slot| if (slot.ready()) return;
             const milliseconds = std.math.cast(c_int, duration.toMilliseconds()) orelse
                 std.math.maxInt(c_int);
-            if (!self.busy()) return self.service.io.sleep(duration, .awake);
+            if (!self.busy() and !self.service.realizations.running())
+                return self.service.io.sleep(duration, .awake);
             try self.mailbox.wait(milliseconds);
         }
 
@@ -126,12 +129,13 @@ pub fn Session(comptime Types: type) type {
 
         pub fn advance(self: *Self, frame: std.mem.Allocator) !Progress {
             const prepared = try self.service.preparations.advance();
+            const switched = self.service.serveRealizations(frame);
             const progress = self.advanceRunnable(frame) catch |err| {
                 if (!self.service.namespace.store.fenced) try self.barrier();
                 return err;
             };
             if (progress != .progressed) try self.barrier();
-            return if (prepared and progress == .idle) .progressed else progress;
+            return if ((prepared or switched) and progress == .idle) .progressed else progress;
         }
 
         fn advanceRunnable(self: *Self, frame: std.mem.Allocator) !Progress {

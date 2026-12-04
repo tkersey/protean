@@ -500,7 +500,25 @@ resident is retired as before, which saves its outer operation and observes its
 realization. When the table is full, the least recently run work without an open
 attempt is retired and reopens from durable state on its next turn. The owner also keeps up to
 16 admitted runtimes keyed by artifact identity, so subjects on the same runtime
-share one admission. A held leaf does not prevent another task's pure steps, questions, inbox,
+share one admission.
+
+`work.realize` and `work.realize_controller` switch runtimes off the owner. The
+owner checks the command, parks the subject's live resident to an outer capsule,
+and gives a job that capsule, the guest image, both runtimes and the owner's
+certifier and fences. The job restores the capsule on a Host of its own, builds
+the target's plan in the shared table and realizes; its switch callback becomes a
+message to the owner. The owner checks the command again, together with the
+subject's stored state and its fences; if any of them changed since the job
+started it rejects the switch and the command runs again, otherwise it commits.
+The issuing subject waits and the switched subject takes no turn meanwhile;
+other subjects keep running. After a commit the subject reopens from its
+committed checkpoint on the new runtime, never from the switch capsule, so its
+next turn is armed for certification. Shutdown closes the switch mailbox under its
+lock, answers every queued switch rejected and joins the jobs; a switch sent after
+that is rejected without waiting. Without a session the job runs on the owner
+thread.
+
+A held leaf does not prevent another task's pure steps, questions, inbox,
 saved replies, or legal cancellation. A ready leaf waits for the worker without
 preparing or charging another attempt. Callbacks bind the task, occurrence,
 attempt, and owner epoch. Owned tasks use the supplied allocator; there is no

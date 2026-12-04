@@ -1080,6 +1080,10 @@ pub const Owner = struct {
         };
     }
 
+    pub fn keyIssuer(self: *const Owner) u64 {
+        return AttemptKeys.issuer(self.namespace);
+    }
+
     fn importFences(self: *Owner) !void {
         const store = &self.namespace.store;
         const rows = try store.certifications(self.allocator, @backingInt(Kind.pair));

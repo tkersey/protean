@@ -198,11 +198,12 @@ pub const Owned = struct { certifier: Certifier, subject: Subject };
 pub const Execution = union(enum) {
     certified: Owned,
     reference,
+    parked,
 
     fn owned(self: Execution) ?Owned {
         return switch (self) {
             .certified => |value| value,
-            .reference => null,
+            .reference, .parked => null,
         };
     }
 };
@@ -342,7 +343,7 @@ pub const Program = opaque {
     }
     fn executable(self: *Program, execution: Execution) !kosmos.Prepared {
         const owner = self.storage();
-        if (execution == .certified or owner.realization != .core) return owner.prepared;
+        if (execution != .reference or owner.realization != .core) return owner.prepared;
         return self.base();
     }
     fn source(self: *Program) Source {
@@ -762,7 +763,7 @@ pub const Driver = opaque {
         execution: Execution,
     ) !*Driver {
         const prepared = switch (execution) {
-            .certified => program.reference(),
+            .certified, .parked => program.reference(),
             .reference => try program.base(),
         };
         return startPrepared(a, program, prepared, instance, execution.owned());
@@ -1521,6 +1522,17 @@ pub const Root = opaque {
     }
     pub fn attemptOpen(self: *Root) bool {
         return self.storage().driver.attemptOpen();
+    }
+    pub fn parkCapsule(
+        self: *Root,
+        a: std.mem.Allocator,
+        provenance: kosmos.Capsule.Provenance,
+    ) ![]u8 {
+        const owner = self.storage();
+        if (owner.turn != null) return error.InvalidState;
+        owner.core_episode = true;
+        if (owner.origin == .program) try self.rebase();
+        return (try owner.driver.publishCapsule(a, .outer_execution, provenance)).capsule;
     }
     pub fn realize(
         self: *Root,

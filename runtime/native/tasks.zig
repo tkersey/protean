@@ -85,6 +85,7 @@ pub fn Service(comptime Types: type) type {
         attempts: Attempts = .{},
         scheduling: task_types.Scheduling = .{},
         preparations: @import("preparation.zig").Preparations = undefined,
+        realizations: *@import("realization.zig").Realizations = undefined,
         session_attached: bool = false,
         dispatch_gate: DispatchGate = .unrestricted,
         placement_pending: std.ArrayList(PlacementPending) = .empty,
@@ -817,6 +818,10 @@ pub fn Service(comptime Types: type) type {
         ) !Admission {
             const domain = @import("tasks/workspace_realization.zig").Operations(Types, Self);
             return domain.workspaceRealize(self, a, operation_id, task_id, command);
+        }
+        pub fn serveRealizations(self: *Self, a: std.mem.Allocator) bool {
+            const domain = @import("tasks/workspace_realization.zig").Operations(Types, Self);
+            return domain.serveRealizations(self, a);
         }
         pub fn workspaceProgram(
             self: *Self,

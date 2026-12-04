@@ -58,6 +58,7 @@ runtime/native/program_construction.zig
 runtime/native/projection_proposal.zig
 runtime/native/protected_roots.zig
 runtime/native/protocol.zig
+runtime/native/realization.zig
 runtime/native/registry.zig
 runtime/native/replay_seam.zig
 runtime/native/repository.zig

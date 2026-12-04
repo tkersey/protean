@@ -120,13 +120,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // Scan one round, without charging or preparing blocked leaves.
             // Each actual transition yields back to the host control channel.
             self.preparations.retain(self.runnable.items);
+            self.realizations.retain(self.runnable.items);
             const count = self.runnable.items.len;
             for (0..count) |_| {
                 if (self.runnable.items.len == 0) break;
                 const id = self.runnable.items[self.runnable_cursor];
                 self.runnable_cursor += 1;
                 if (self.runnable_cursor == self.runnable.items.len) self.runnable_cursor = 0;
-                if (self.preparations.blocks(id)) continue;
+                if (self.preparations.blocks(id) or self.realizations.blocks(id)) continue;
                 const step = (if (id.residual) |residual_id|
                     pumpControllerResidual(self, a, id.task, residual_id)
                 else if (id.work) |work_id|

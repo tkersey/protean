@@ -18,6 +18,7 @@ const operation = task_types.operation;
 const same = task_types.same;
 const releaseRuntime = task_types.releaseRuntime;
 const releasePrepared = task_types.releasePrepared;
+const Sha256 = @import("../crypto.zig").Sha256;
 
 fn inspectCapsule(
     _: *anyopaque,
@@ -600,22 +601,614 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(expected);
             if (!same(actual, expected)) return error.ControllerActionRequired;
         }
+        const realization = @import("../realization.zig");
+        const WorkCommand = @FieldType(wc.Work, "realize");
+        const ControllerCommand = @FieldType(wc.Work, "realize_controller");
+        const Pair = kosmos.Diagnostics.Certification.Pair;
         pub fn workspaceRealizeController(
             self: *Self,
             a: std.mem.Allocator,
             operation_id: []const u8,
             task_id: state.TaskId,
-            command: @FieldType(wc.Work, "realize_controller"),
+            command: ControllerCommand,
         ) !Admission {
             const request = try operation(workspace.ControllerRealizeRequest, a, .{
                 .task = task_id,
                 .command = command,
             });
-            if (try replay(self, a, operation_id, request)) |prior| return prior;
-            try requireCustody(self, a, task_id, null);
-            var saved = try self.task(a, task_id);
-            defer saved.deinit();
-            const parent = saved.value;
+            const encoded = try contracts.encodeOwned(ControllerCommand, a, command);
+            defer a.free(encoded);
+            return realizeOrder(self, a, .{
+                .kind = .controller,
+                .operation = operation_id,
+                .task = task_id,
+                .request = request,
+                .command = encoded,
+            });
+        }
+        pub fn workspaceRealize(
+            self: *Self,
+            a: std.mem.Allocator,
+            operation_id: []const u8,
+            task_id: state.TaskId,
+            command: WorkCommand,
+        ) !Admission {
+            const request = try operation(workspace.RealizeRequest, a, .{
+                .task = task_id,
+                .work = try wp.identity(command.expected.work, .work),
+                .execution = command.expected.execution_revision,
+                .control = command.expected.control_revision,
+                .realization = command.realization_revision,
+                .runtime = try commandTarget(self, a, task_id, command),
+            });
+            const encoded = try contracts.encodeOwned(WorkCommand, a, command);
+            defer a.free(encoded);
+            return realizeOrder(self, a, .{
+                .kind = .work,
+                .operation = operation_id,
+                .task = task_id,
+                .request = request,
+                .command = encoded,
+            });
+        }
+        fn commandTarget(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            command: WorkCommand,
+        ) !?state.Reference {
+            if (command.runtime != .selected) return null;
+            const id = try wp.identity(command.runtime.selected, .runtime);
+            var selected = try workspaceRuntime(self, a, task_id, id, null);
+            defer selected.deinit();
+            return try workspace.runtimeSelection(a, selected.record.value);
+        }
+        fn realizeOrder(self: *Self, a: std.mem.Allocator, order: realization.Order) !Admission {
+            const ticket = ticketOf(order);
+            if (try settled(self, a, ticket)) |admitted| return admitted;
+            if (try replay(self, a, order.operation, order.request)) |prior| return prior;
+            var view = try inspect(self, a, order);
+            defer view.deinit();
+            const eligible = try eligibility(self, a);
+            defer a.free(eligible.fences);
+            const key = try view.key(a, ticket, eligible.digest);
+            if (self.preparations.current) |issuer| {
+                if (try deferRealization(self, a, order, ticket, key, issuer, &view, eligible))
+                    return error.PreparationPending;
+            }
+            const input = try view.input(self, a, eligible);
+            defer freeInput(a, input);
+            var direct: Direct = .{ .service = self, .a = a, .order = order, .view = &view };
+            const outcome = realization.realize(self.allocator, input, direct.relay());
+            if (outcome == .decided and outcome.decided.decision == .uncertain)
+                try Lifecycle.retireOwned(self, a, view.subject(), task_types.owns);
+            return conclude(outcome, direct.admitted);
+        }
+        fn deferRealization(
+            self: *Self,
+            a: std.mem.Allocator,
+            order: realization.Order,
+            ticket: state.Digest,
+            key: state.Digest,
+            issuer: workspace.Subject,
+            view: *View,
+            eligible: Eligibility,
+        ) !bool {
+            if (!self.realizations.vacant()) return true;
+            const input = try view.input(self, a, eligible);
+            defer freeInput(a, input);
+            const subjects = [2]workspace.Subject{ issuer, view.subject() };
+            self.realizations.start(order, ticket, key, subjects, input) catch |err| {
+                if (err == error.Unthreaded) return false;
+                return err;
+            };
+            return true;
+        }
+        fn ticketOf(order: realization.Order) state.Digest {
+            var hash = Sha256.init(.{});
+            hash.update("protean.realization.ticket/1\x00");
+            hash.update(order.operation);
+            hash.update(&[1]u8{0});
+            hash.update(&order.request);
+            var digest: state.Digest = undefined;
+            hash.final(&digest);
+            return digest;
+        }
+        fn settled(self: *Self, a: std.mem.Allocator, ticket: state.Digest) !?Admission {
+            const job = self.realizations.find(ticket) orelse return null;
+            if (!job.finished()) return error.PreparationPending;
+            defer self.realizations.remove(job);
+            const decided = switch (job.outcome) {
+                .refused => |refusal| return refusal.raise(),
+                .decided => |value| value,
+            };
+            if (decided.failure) |err| {
+                if (err == error.StaleRealization) return null;
+                return err;
+            }
+            if (decided.decision != .committed) return error.PublicationUncertain;
+            const bytes = job.receipt orelse return null;
+            var decoded = try contracts.decodeOwned(state.Receipt, a, bytes);
+            defer decoded.deinit();
+            var saved = decoded.value;
+            saved.client_operation_id = .{
+                .bytes = try a.dupe(u8, saved.client_operation_id.bytes),
+            };
+            return .{ .receipt = saved, .replayed = false };
+        }
+        fn conclude(outcome: realization.Outcome, admitted: ?Admission) !Admission {
+            const decided = switch (outcome) {
+                .refused => |refusal| return refusal.raise(),
+                .decided => |value| value,
+            };
+            if (decided.failure) |err| return err;
+            if (decided.decision != .committed) return error.PublicationUncertain;
+            return admitted orelse error.CorruptState;
+        }
+        fn refusedSwitch(self: *Self, err: anyerror) realization.Decision {
+            const decision: kosmos.Capsule.SwitchDecision =
+                if (store(self).fenced) .uncertain else .rejected;
+            return .{ .decision = decision, .failure = err };
+        }
+        const Direct = directType();
+        fn directType() type {
+            return struct {
+                service: *Self,
+                a: std.mem.Allocator,
+                order: realization.Order,
+                view: *View,
+                admitted: ?Admission = null,
+
+                fn relay(self: *Direct) realization.Relay {
+                    return .{ .context = self, .publish = publish };
+                }
+
+                fn publish(
+                    context: *anyopaque,
+                    publication: realization.Publication,
+                ) realization.Decision {
+                    const self: *Direct = @ptrCast(@alignCast(context));
+                    self.admitted = self.view.commit(
+                        self.service,
+                        self.a,
+                        self.order,
+                        publication,
+                    ) catch |err| return refusedSwitch(self.service, err);
+                    return .{ .decision = .committed };
+                }
+            };
+        }
+        pub fn serveRealizations(self: *Self, a: std.mem.Allocator) bool {
+            var served = false;
+            while (self.realizations.take()) |request| {
+                served = true;
+                const decision = decideSwitch(self, a, request.job, request.publication);
+                self.realizations.answer(request, decision);
+            }
+            return served;
+        }
+        fn decideSwitch(
+            self: *Self,
+            a: std.mem.Allocator,
+            job: *realization.Job,
+            publication: realization.Publication,
+        ) realization.Decision {
+            const admitted = commitJob(self, a, job, publication) catch |err| {
+                if (err == error.StaleRealization) self.realizations.stale += 1;
+                const refused = refusedSwitch(self, err);
+                if (refused.decision == .uncertain)
+                    Lifecycle.retireOwned(self, a, job.target, task_types.owns) catch |failure| {
+                        std.log.err("uncertain switch release failed: {s}", .{@errorName(failure)});
+                    };
+                return refused;
+            };
+            const receipt = contracts.encodeOwned(state.Receipt, a, admitted.receipt) catch
+                return .{ .decision = .committed };
+            defer a.free(receipt);
+            job.keep(receipt);
+            return .{ .decision = .committed };
+        }
+        fn commitJob(
+            self: *Self,
+            a: std.mem.Allocator,
+            job: *realization.Job,
+            publication: realization.Publication,
+        ) !Admission {
+            var view = inspect(self, a, job.order) catch return error.StaleRealization;
+            defer view.deinit();
+            const fresh = try eligibility(self, a);
+            defer a.free(fresh.fences);
+            const key = try view.key(a, ticketOf(job.order), fresh.digest);
+            if (!std.meta.eql(key, job.key)) return error.StaleRealization;
+            return view.commit(self, a, job.order, publication);
+        }
+        const Eligibility = struct { issuer: ?u64, fences: []const Pair, digest: state.Digest };
+        fn eligibility(self: *Self, a: std.mem.Allocator) !Eligibility {
+            var hash = Sha256.init(.{});
+            hash.update("protean.realization.eligibility/1\x00");
+            var digest: state.Digest = undefined;
+            const owner = self.certifier orelse {
+                hash.final(&digest);
+                return .{ .issuer = null, .fences = &.{}, .digest = digest };
+            };
+            const issuer = owner.keyIssuer();
+            hash.update(std.mem.asBytes(&issuer));
+            const listed = try owner.fences(a);
+            defer a.free(listed);
+            const fences = try a.alloc(Pair, listed.len);
+            for (listed, fences) |value, *pair| {
+                pair.* = value.pair.toPair();
+                hash.update(&value.pair.artifact);
+                hash.update(&value.pair.compiler);
+                hash.update(&value.pair.code);
+            }
+            hash.final(&digest);
+            return .{ .issuer = issuer, .fences = fences, .digest = digest };
+        }
+        fn freeInput(a: std.mem.Allocator, input: realization.Input) void {
+            a.free(input.image.bytes);
+            a.free(input.parked);
+            a.free(input.source);
+            a.free(input.target);
+        }
+        fn inspect(self: *Self, a: std.mem.Allocator, order: realization.Order) !View {
+            return switch (order.kind) {
+                .work => blk: {
+                    var command = try contracts.decodeOwned(WorkCommand, a, order.command);
+                    errdefer command.deinit();
+                    break :blk .{ .work = .{
+                        .command = command,
+                        .inspected = try inspectWork(self, a, order.task, command.value),
+                    } };
+                },
+                .controller => blk: {
+                    var command = try contracts.decodeOwned(ControllerCommand, a, order.command);
+                    errdefer command.deinit();
+                    break :blk .{ .controller = .{
+                        .command = command,
+                        .inspected = try inspectController(self, a, order, command.value),
+                    } };
+                },
+            };
+        }
+        const View = viewType();
+        fn viewType() type {
+            return union(realization.Kind) {
+                work: struct { command: contracts.Decoded(WorkCommand), inspected: WorkView },
+                controller: struct {
+                    command: contracts.Decoded(ControllerCommand),
+                    inspected: ControllerView,
+                },
+
+                fn deinit(self: *View) void {
+                    switch (self.*) {
+                        inline else => |*view| {
+                            view.inspected.deinit();
+                            view.command.deinit();
+                        },
+                    }
+                }
+
+                fn subject(self: *const View) workspace.Subject {
+                    return switch (self.*) {
+                        .work => |view| .{
+                            .task = view.inspected.work.value.task,
+                            .work = view.inspected.work.value.id,
+                        },
+                        .controller => |view| .{ .task = view.inspected.parent.value.id },
+                    };
+                }
+
+                fn key(
+                    self: *const View,
+                    a: std.mem.Allocator,
+                    ticket: state.Digest,
+                    eligible: state.Digest,
+                ) !state.Digest {
+                    return switch (self.*) {
+                        .work => |view| workKey(a, ticket, view.inspected.work.value, eligible),
+                        .controller => |view| controllerKey(ticket, view.inspected, eligible),
+                    };
+                }
+
+                fn input(
+                    self: *View,
+                    service: *Self,
+                    a: std.mem.Allocator,
+                    eligible: Eligibility,
+                ) !realization.Input {
+                    return switch (self.*) {
+                        .work => |*view| workInput(service, a, &view.inspected, eligible),
+                        .controller => |*view| controllerInput(
+                            service,
+                            a,
+                            &view.inspected,
+                            eligible,
+                        ),
+                    };
+                }
+
+                fn commit(
+                    self: *View,
+                    service: *Self,
+                    a: std.mem.Allocator,
+                    order: realization.Order,
+                    publication: realization.Publication,
+                ) !Admission {
+                    return switch (self.*) {
+                        .work => |*view| commitWork(
+                            service,
+                            a,
+                            &view.inspected,
+                            order,
+                            publication,
+                        ),
+                        .controller => |*view| commitController(
+                            service,
+                            a,
+                            &view.inspected,
+                            view.command.value,
+                            order,
+                            publication,
+                        ),
+                    };
+                }
+            };
+        }
+        const WorkView = workViewType();
+        fn workViewType() type {
+            return struct {
+                parent: contracts.Decoded(state.Task),
+                work: contracts.Decoded(workspace.Work),
+                selected: ?SelectedRuntime,
+                target: ?state.Reference,
+                host: *kosmos.Host,
+                artifact: kosmos.RuntimeArtifact,
+
+                fn deinit(self: *WorkView) void {
+                    releaseRuntime(self.host, self.artifact);
+                    if (self.selected) |*item| item.deinit();
+                    self.work.deinit();
+                    self.parent.deinit();
+                }
+            };
+        }
+        fn inspectWork(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            command: WorkCommand,
+        ) !WorkView {
+            var selected: ?SelectedRuntime = if (command.runtime == .selected) try workspaceRuntime(
+                self,
+                a,
+                task_id,
+                try wp.identity(command.runtime.selected, .runtime),
+                null,
+            ) else null;
+            errdefer if (selected) |*item| item.deinit();
+            if (selected) |item| try requireSemanticPolicy(
+                self,
+                try item.host.approvedRootIdentity(item.admitted),
+                kosmos.Compiler.checker_identity,
+            );
+            var parent = try self.task(a, task_id);
+            errdefer parent.deinit();
+            if (workspaceParentStopped(self, parent.value)) return error.InvalidState;
+            var work = try runtimeWork(self, a, task_id, command.expected);
+            errdefer work.deinit();
+            try requireRealizable(self, a, work.value, command, selected);
+            const host = self.recordingHost();
+            const artifact = if (selected) |item|
+                try host.copyRuntime(item.admitted)
+            else
+                try self.roots.retainRuntime();
+            errdefer releaseRuntime(host, artifact);
+            const prior =
+                try producerRoot(self, a, task_id, work.value.runtime, work.value.program);
+            try requireCompatibleRoots(self, a, prior, try host.approvedRootIdentity(artifact));
+            return .{
+                .parent = parent,
+                .work = work,
+                .selected = selected,
+                .target = if (selected) |item|
+                    try workspace.runtimeSelection(a, item.record.value)
+                else
+                    null,
+                .host = host,
+                .artifact = artifact,
+            };
+        }
+        fn requireRealizable(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: workspace.Work,
+            command: WorkCommand,
+            selected: ?SelectedRuntime,
+        ) !void {
+            if (work.guard != null) return error.GuardActive;
+            if (work.outer_operation != null) return error.GuestCutUnavailable;
+            if (work.realization_revision != command.realization_revision)
+                return error.StaleRevision;
+            try observerAdvanceAllowed(self, a, work);
+            const item = selected orelse return;
+            if (std.meta.eql(item.record.value.program, work.program)) return;
+            var program = try self.workspaceProgram(a, work.task, work.program);
+            defer program.deinit();
+            var origin = try self.workspaceProgram(a, work.task, item.record.value.program);
+            defer origin.deinit();
+            if (!std.meta.eql(origin.value.description.image, program.value.description.image))
+                return error.InvalidRuntime;
+        }
+        fn workKey(
+            a: std.mem.Allocator,
+            ticket: state.Digest,
+            work: workspace.Work,
+            eligible: state.Digest,
+        ) !state.Digest {
+            const row = try contracts.encodeOwned(workspace.Work, a, work);
+            defer a.free(row);
+            var hash = Sha256.init(.{});
+            hash.update("protean.realization.work/1\x00");
+            hash.update(&ticket);
+            hash.update(&eligible);
+            hash.update(row);
+            var digest: state.Digest = undefined;
+            hash.final(&digest);
+            return digest;
+        }
+        fn workInput(
+            self: *Self,
+            a: std.mem.Allocator,
+            view: *WorkView,
+            eligible: Eligibility,
+        ) !realization.Input {
+            const work = view.work.value;
+            const driver = try workspaceResident(self, a, work);
+            if (driver.attemptOpen()) return error.GuestCutUnavailable;
+            const provenance = runtimeProvenance(work);
+            var program = try self.workspaceProgram(a, work.task, work.program);
+            defer program.deinit();
+            const image = try store(self).objectContent(a, program.value.description.image, null);
+            errdefer a.free(image.bytes);
+            const parked = (try driver.publishCapsule(a, .outer_execution, provenance)).capsule;
+            errdefer a.free(parked);
+            const source = try driver.runtimeBytes(a);
+            errdefer a.free(source);
+            return .{
+                .image = image,
+                .parked = parked,
+                .source = source,
+                .target = try view.host.encodeRuntime(view.artifact, a),
+                .provenance = provenance,
+                .issuer = eligible.issuer,
+                .fences = eligible.fences,
+                .checks = self.workChecks(),
+            };
+        }
+        fn commitWork(
+            self: *Self,
+            a: std.mem.Allocator,
+            view: *WorkView,
+            order: realization.Order,
+            publication: realization.Publication,
+        ) !Admission {
+            const work = view.work.value;
+            try store(self).begin();
+            defer store(self).rollback();
+            const source_code = try store(self).putObject(publication.source_code);
+            const target_code = try store(self).putObject(publication.target_code);
+            const before = try store(self).putObject(publication.source);
+            const after = try store(self).putObject(publication.target);
+            var next = work;
+            next.runtime = view.target;
+            next.runtime_capsule = after;
+            next.runtime_trace = null;
+            next.runtime_dependencies = .{
+                .items = try capsuleDependencies(a, publication.target),
+            };
+            defer a.free(next.runtime_dependencies.items);
+            next.realization_revision = try std.math.add(u64, next.realization_revision, 1);
+            next.control_revision = try std.math.add(u64, next.control_revision, 1);
+            next.event_watermark = view.parent.value.event_high + 1;
+            try writeWorkspaceWork(self, &next, .replace);
+            const dependencies = [_]state.Reference{
+                source_code,
+                target_code,
+                next.runtime_dependencies.items[1],
+            };
+            const snapshot =
+                try snapshotRecord(self, workspace.Work, a, "workspace_work", next.id, next.task);
+            return workspaceCommit(
+                self,
+                a,
+                view.parent.value,
+                order.operation,
+                order.request,
+                next.id,
+                .work,
+                snapshot,
+                .{ .realize = .{
+                    .execution = work.execution_revision,
+                    .control = work.control_revision,
+                    .realization = work.realization_revision,
+                    .runtime = view.target,
+                    .source = before,
+                    .target = after,
+                    .dependencies = .{ .items = &dependencies },
+                } },
+            );
+        }
+        const ControllerView = controllerViewType();
+        fn controllerViewType() type {
+            return struct {
+                parent: contracts.Decoded(state.Task),
+                cut: wc.ControllerCut,
+                image: state.Reference,
+                selected: ?SelectedRuntime,
+                target: ?state.Reference,
+                host: *kosmos.Host,
+                artifact: kosmos.RuntimeArtifact,
+
+                fn deinit(self: *ControllerView) void {
+                    releaseRuntime(self.host, self.artifact);
+                    if (self.selected) |*item| item.deinit();
+                    self.parent.deinit();
+                }
+            };
+        }
+        fn inspectController(
+            self: *Self,
+            a: std.mem.Allocator,
+            order: realization.Order,
+            command: ControllerCommand,
+        ) !ControllerView {
+            try requireCustody(self, a, order.task, null);
+            var parent = try self.task(a, order.task);
+            errdefer parent.deinit();
+            const cut = try requireControllerCut(self, a, order.operation, parent.value, command);
+            const image = try rootImage(self, a, parent.value);
+            var selected: ?SelectedRuntime = if (command.runtime == .selected)
+                try workspaceRuntime(
+                    self,
+                    a,
+                    order.task,
+                    try wp.identity(command.runtime.selected, .runtime),
+                    null,
+                )
+            else
+                null;
+            errdefer if (selected) |*item| item.deinit();
+            const target = if (selected) |item|
+                try workspace.runtimeSelection(a, item.record.value)
+            else
+                null;
+            const host = self.recordingHost();
+            const artifact = try controllerRuntime(self, a, order.task, image, target);
+            errdefer releaseRuntime(host, artifact);
+            const next = try host.approvedRootIdentity(artifact);
+            if (target != null)
+                try requireSemanticPolicy(self, next, kosmos.Compiler.checker_identity);
+            const prior =
+                try producerRoot(self, a, order.task, parent.value.controller_runtime, null);
+            try requireCompatibleRoots(self, a, prior, next);
+            return .{
+                .parent = parent,
+                .cut = cut,
+                .image = image,
+                .selected = selected,
+                .target = target,
+                .host = host,
+                .artifact = artifact,
+            };
+        }
+        fn requireControllerCut(
+            self: *Self,
+            a: std.mem.Allocator,
+            operation_id: []const u8,
+            parent: state.Task,
+            command: ControllerCommand,
+        ) !wc.ControllerCut {
             if (workspaceParentStopped(self, parent)) return error.InvalidState;
             if (parent.controller_succession != null) return error.ControllerHandoffPending;
             const cut = try controllerRealizationCut(self, a, operation_id, parent, command);
@@ -628,82 +1221,109 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (pending != null and pending.?.value.pending != null)
                 return error.GuestCutUnavailable;
             if (self.active) |active| if (active.subject == .root and
-                std.meta.eql(active.task, task_id) and active.root_control != null)
+                std.meta.eql(active.task, parent.id) and active.root_control != null)
                 return error.GuestCutUnavailable;
             try requireControllerRealizationOccurrence(self, a, parent, operation_id);
-            const image = try rootImage(self, a, parent);
-            var selected: ?SelectedRuntime = if (command.runtime == .selected)
-                try workspaceRuntime(
-                    self,
-                    a,
-                    task_id,
-                    try wp.identity(command.runtime.selected, .runtime),
-                    null,
-                )
-            else
-                null;
-            defer if (selected) |*value| value.deinit();
-            const target = if (selected) |value|
-                try workspace.runtimeSelection(a, value.record.value)
-            else
-                null;
-            const host = self.recordingHost();
-            const runtime = try controllerRuntime(self, a, task_id, image, target);
-            defer releaseRuntime(host, runtime);
-            if (target != null) try requireSemanticPolicy(
-                self,
-                try host.approvedRootIdentity(runtime),
-                kosmos.Compiler.checker_identity,
-            );
-            return publishControllerRealization(
-                self,
-                a,
-                parent,
-                command,
-                cut,
-                operation_id,
-                request,
-                target,
-                runtime,
-            );
+            return cut;
         }
-        fn publishControllerRealization(
+        fn controllerKey(
+            ticket: state.Digest,
+            view: ControllerView,
+            eligible: state.Digest,
+        ) state.Digest {
+            const parent = view.parent.value;
+            var hash = Sha256.init(.{});
+            hash.update("protean.realization.controller/1\x00");
+            hash.update(&ticket);
+            hash.update(&eligible);
+            hash.update(std.mem.asBytes(&parent.controller_epoch));
+            hash.update(std.mem.asBytes(&parent.execution_revision));
+            hash.update(std.mem.asBytes(&parent.realization_revision));
+            hash.update(&parent.checkpoint.digest);
+            hash.update(std.mem.asBytes(&parent.checkpoint.bytes));
+            hash.update(&view.image.digest);
+            hashOptional(&hash, if (parent.controller_runtime) |ref| ref.digest else null);
+            hashOptional(&hash, parent.current_occurrence);
+            hashOptional(&hash, parent.controller);
+            var digest: state.Digest = undefined;
+            hash.final(&digest);
+            return digest;
+        }
+        fn hashOptional(hash: *Sha256, value: ?state.Digest) void {
+            const present = value orelse return hash.update(&[1]u8{0});
+            hash.update(&[1]u8{1});
+            hash.update(&present);
+        }
+        fn controllerInput(
             self: *Self,
             a: std.mem.Allocator,
-            parent: state.Task,
-            command: @FieldType(wc.Work, "realize_controller"),
-            cut: wc.ControllerCut,
-            operation_id: []const u8,
-            request: state.Digest,
-            target: ?state.Reference,
-            runtime: kosmos.RuntimeArtifact,
-        ) !Admission {
-            const prior = try producerRoot(self, a, parent.id, parent.controller_runtime, null);
-            const next = try self.recordingHost().approvedRootIdentity(runtime);
-            try requireCompatibleRoots(self, a, prior, next);
-            const driver = try resident(self, a, parent);
-            const source_code = try driver.runtimeBytes(a);
-            defer a.free(source_code);
-            const target_code = try self.recordingHost().encodeRuntime(runtime, a);
-            defer a.free(target_code);
-            var publisher: ControllerRealizationPublisher = .{
-                .host = self,
-                .a = a,
-                .parent = parent,
-                .command = command,
-                .cut = cut,
-                .operation_id = operation_id,
-                .request = request,
-                .runtime = target,
-                .source_code = source_code,
-                .target_code = target_code,
+            view: *ControllerView,
+            eligible: Eligibility,
+        ) !realization.Input {
+            const root = try resident(self, a, view.parent.value);
+            if (root.attemptOpen()) return error.GuestCutUnavailable;
+            const provenance = rootProvenance(view.parent.value);
+            const image = try store(self).objectContent(a, view.image, null);
+            errdefer a.free(image.bytes);
+            const parked = try root.parkCapsule(a, provenance);
+            errdefer a.free(parked);
+            const source = try root.runtimeBytes(a);
+            errdefer a.free(source);
+            return .{
+                .image = image,
+                .parked = parked,
+                .source = source,
+                .target = try view.host.encodeRuntime(view.artifact, a),
+                .provenance = provenance,
+                .issuer = eligible.issuer,
+                .fences = eligible.fences,
+                .checks = self.workChecks(),
             };
-            const decision = try driver.realize(
-                runtime,
-                rootProvenance(parent),
-                .{ .context = &publisher, .publish = ControllerRealizationPublisher.publish },
+        }
+        fn commitController(
+            self: *Self,
+            a: std.mem.Allocator,
+            view: *ControllerView,
+            command: ControllerCommand,
+            order: realization.Order,
+            publication: realization.Publication,
+        ) !Admission {
+            const parent = view.parent.value;
+            try store(self).begin();
+            defer store(self).rollback();
+            const dependencies = [_]state.Reference{
+                try store(self).putObject(publication.source_code),
+                try store(self).putObject(publication.target_code),
+                view.image,
+            };
+            const fact: workspace.ControllerRealization = .{
+                .command = command,
+                .cut = view.cut,
+                .occurrence = parent.current_occurrence,
+                .controller = parent.controller,
+                .checkpoint = parent.checkpoint,
+                .runtime = view.target,
+                .source = try store(self).putObject(publication.source),
+                .target = try store(self).putObject(publication.target),
+                .dependencies = .{ .items = &dependencies },
+            };
+            const bytes = try contracts.encodeOwned(workspace.ControllerRealization, a, fact);
+            defer a.free(bytes);
+            const observation = try store(self).putObject(bytes);
+            var next = parent;
+            next.controller_runtime = view.target;
+            next.realization_revision = try std.math.add(u64, next.realization_revision, 1);
+            return workspaceCommit(
+                self,
+                a,
+                next,
+                order.operation,
+                order.request,
+                rootIdentity(next.id),
+                .controller,
+                observation,
+                .{ .realize_controller = fact },
             );
-            return finishRealization(self, decision, &publisher, cut.realization_revision);
         }
         fn requireControllerRealizationOccurrence(
             self: *Self,
@@ -734,304 +1354,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (current.value.residual != null or current.value.work != null)
                     return error.InvalidState;
             }
-        }
-        const ControllerRealizationPublisher = controllerRealizationPublisherType();
-        fn controllerRealizationPublisherType() type {
-            return struct {
-                host: *Self,
-                a: std.mem.Allocator,
-                parent: state.Task,
-                command: @FieldType(wc.Work, "realize_controller"),
-                cut: wc.ControllerCut,
-                operation_id: []const u8,
-                request: state.Digest,
-                runtime: ?state.Reference,
-                source_code: []const u8,
-                target_code: []const u8,
-                result: ?Admission = null,
-                failure: ?anyerror = null,
-                fn publish(
-                    context: *anyopaque,
-                    source_capsule: []const u8,
-                    target_capsule: []const u8,
-                ) kosmos.Capsule.SwitchDecision {
-                    const publication: *@This() = @ptrCast(@alignCast(context));
-                    publication.result = publication.commit(
-                        source_capsule,
-                        target_capsule,
-                    ) catch |err|
-                        {
-                            publication.failure = err;
-                            return if (store(publication.host).fenced) .uncertain else .rejected;
-                        };
-                    return .committed;
-                }
-                fn commit(
-                    publication: *@This(),
-                    source_capsule: []const u8,
-                    target_capsule: []const u8,
-                ) !Admission {
-                    const host = publication.host;
-                    try store(host).begin();
-                    defer store(host).rollback();
-                    const dependencies = [_]state.Reference{
-                        try store(host).putObject(publication.source_code),
-                        try store(host).putObject(publication.target_code),
-                        try rootImage(host, publication.a, publication.parent),
-                    };
-                    const fact: workspace.ControllerRealization = .{
-                        .command = publication.command,
-                        .cut = publication.cut,
-                        .occurrence = publication.parent.current_occurrence,
-                        .controller = publication.parent.controller,
-                        .checkpoint = publication.parent.checkpoint,
-                        .runtime = publication.runtime,
-                        .source = try store(host).putObject(source_capsule),
-                        .target = try store(host).putObject(target_capsule),
-                        .dependencies = .{ .items = &dependencies },
-                    };
-                    const bytes = try contracts.encodeOwned(
-                        workspace.ControllerRealization,
-                        publication.a,
-                        fact,
-                    );
-                    defer publication.a.free(bytes);
-                    const observation = try store(host).putObject(bytes);
-                    var next = publication.parent;
-                    next.controller_runtime = publication.runtime;
-                    next.realization_revision = try std.math.add(u64, next.realization_revision, 1);
-                    return workspaceCommit(
-                        host,
-                        publication.a,
-                        next,
-                        publication.operation_id,
-                        publication.request,
-                        rootIdentity(next.id),
-                        .controller,
-                        observation,
-                        .{ .realize_controller = fact },
-                    );
-                }
-            };
-        }
-        pub fn workspaceRealize(
-            self: *Self,
-            a: std.mem.Allocator,
-            operation_id: []const u8,
-            task_id: state.TaskId,
-            command: @FieldType(wc.Work, "realize"),
-        ) !Admission {
-            var selected: ?SelectedRuntime =
-                if (command.runtime == .selected) try workspaceRuntime(
-                    self,
-                    a,
-                    task_id,
-                    try wp.identity(command.runtime.selected, .runtime),
-                    null,
-                ) else null;
-            defer if (selected) |*item| item.deinit();
-            const target: ?state.Reference =
-                if (selected) |item|
-                    try workspace.runtimeSelection(a, item.record.value)
-                else
-                    null;
-            const work_id = try wp.identity(command.expected.work, .work);
-            const request = try operation(workspace.RealizeRequest, a, .{
-                .task = task_id,
-                .work = work_id,
-                .execution = command.expected.execution_revision,
-                .control = command.expected.control_revision,
-                .realization = command.realization_revision,
-                .runtime = target,
-            });
-            if (try replay(self, a, operation_id, request)) |prior| return prior;
-            if (selected) |item| try requireSemanticPolicy(
-                self,
-                try item.host.approvedRootIdentity(item.admitted),
-                kosmos.Compiler.checker_identity,
-            );
-            var parent = try self.task(a, task_id);
-            defer parent.deinit();
-            if (workspaceParentStopped(self, parent.value)) return error.InvalidState;
-            var work = try runtimeWork(self, a, task_id, command.expected);
-            defer work.deinit();
-            if (work.value.guard != null) return error.GuardActive;
-            if (work.value.outer_operation != null) return error.GuestCutUnavailable;
-            if (work.value.realization_revision != command.realization_revision)
-                return error.StaleRevision;
-            try observerAdvanceAllowed(self, a, work.value);
-            var program = try self.workspaceProgram(a, task_id, work.value.program);
-            defer program.deinit();
-            if (selected) |item| if (!std.meta.eql(item.record.value.program, work.value.program)) {
-                var origin =
-                    try self.workspaceProgram(a, task_id, item.record.value.program);
-                defer origin.deinit();
-                if (!std.meta.eql(origin.value.description.image, program.value.description.image))
-                    return error.InvalidRuntime;
-            };
-            return realizeWorkspaceRuntime(
-                self,
-                a,
-                parent.value,
-                work.value,
-                &selected,
-                target,
-                operation_id,
-                request,
-                command.realization_revision,
-            );
-        }
-        fn realizeWorkspaceRuntime(
-            self: *Self,
-            a: std.mem.Allocator,
-            parent: state.Task,
-            work: workspace.Work,
-            selected: *?SelectedRuntime,
-            target: ?state.Reference,
-            operation_id: []const u8,
-            request: state.Digest,
-            realization_revision: u64,
-        ) !Admission {
-            const host = self.recordingHost();
-            const target_artifact = if (selected.*) |item|
-                try host.copyRuntime(item.admitted)
-            else
-                try self.roots.retainRuntime();
-            defer releaseRuntime(host, target_artifact);
-            const prior = try producerRoot(self, a, work.task, work.runtime, work.program);
-            const next = try host.approvedRootIdentity(target_artifact);
-            try requireCompatibleRoots(self, a, prior, next);
-            const driver = try workspaceResident(self, a, work);
-            const source_code = try driver.runtimeBytes(a);
-            defer a.free(source_code);
-            const target_code = try host.encodeRuntime(target_artifact, a);
-            defer a.free(target_code);
-            var publisher: WorkRealizationPublisher = .{
-                .host = self,
-                .a = a,
-                .parent = parent,
-                .work = work,
-                .operation_id = operation_id,
-                .request = request,
-                .target = target,
-                .source_code = source_code,
-                .target_code = target_code,
-            };
-            const decision = try driver.realize(
-                try driver.runtimeBinding(),
-                target_artifact,
-                runtimeProvenance(work),
-                .{ .context = &publisher, .publish = WorkRealizationPublisher.publish },
-            );
-            return finishRealization(self, decision, &publisher, realization_revision);
-        }
-        fn finishRealization(
-            self: *Self,
-            decision: kosmos.Capsule.SwitchDecision,
-            publisher: anytype,
-            revision: u64,
-        ) !Admission {
-            if (decision == .uncertain) {
-                std.debug.assert(store(self).fenced);
-                try Lifecycle.destroyActive(self);
-            }
-            if (publisher.failure) |err| return err;
-            if (decision != .committed) return error.PublicationUncertain;
-            self.active.?.realization_revision = revision + 1;
-            return publisher.result orelse return error.CorruptState;
-        }
-        const WorkRealizationPublisher = workRealizationPublisherType();
-        fn workRealizationPublisherType() type {
-            return struct {
-                host: *Self,
-                a: std.mem.Allocator,
-                parent: state.Task,
-                work: workspace.Work,
-                operation_id: []const u8,
-                request: state.Digest,
-                target: ?state.Reference,
-                source_code: []const u8,
-                target_code: []const u8,
-                result: ?Admission = null,
-                failure: ?anyerror = null,
-                fn publish(
-                    context: *anyopaque,
-                    _: kosmos.Capsule.Binding,
-                    source_capsule: []const u8,
-                    target_capsule: []const u8,
-                ) kosmos.Capsule.SwitchDecision {
-                    const publication: *@This() = @ptrCast(@alignCast(context));
-                    publication.result = publication.commit(
-                        source_capsule,
-                        target_capsule,
-                    ) catch |err|
-                        {
-                            publication.failure = err;
-                            return if (store(publication.host).fenced) .uncertain else .rejected;
-                        };
-                    return .committed;
-                }
-                fn commit(
-                    publication: *@This(),
-                    source_capsule: []const u8,
-                    target_capsule: []const u8,
-                ) !Admission {
-                    const host = publication.host;
-                    try store(host).begin();
-                    defer store(host).rollback();
-                    const source_code_ref =
-                        try store(host).putObject(publication.source_code);
-                    const target_code_ref =
-                        try store(host).putObject(publication.target_code);
-                    const before = try store(host).putObject(source_capsule);
-                    const after = try store(host).putObject(target_capsule);
-                    var next = publication.work;
-                    next.runtime = publication.target;
-                    next.runtime_capsule = after;
-                    next.runtime_trace = null;
-                    next.runtime_dependencies = .{
-                        .items = try capsuleDependencies(publication.a, target_capsule),
-                    };
-                    defer publication.a.free(next.runtime_dependencies.items);
-                    next.realization_revision = try std.math.add(u64, next.realization_revision, 1);
-                    next.control_revision = try std.math.add(u64, next.control_revision, 1);
-                    next.event_watermark = publication.parent.event_high + 1;
-                    try writeWorkspaceWork(host, &next, .replace);
-                    const dependencies = [_]state.Reference{
-                        source_code_ref,
-                        target_code_ref,
-                        next.runtime_dependencies.items[1],
-                    };
-                    return workspaceCommit(
-                        host,
-                        publication.a,
-                        publication.parent,
-                        publication.operation_id,
-                        publication.request,
-                        next.id,
-                        .work,
-                        try snapshotRecord(
-                            host,
-                            workspace.Work,
-                            publication.a,
-                            "workspace_work",
-                            next.id,
-                            next.task,
-                        ),
-                        .{
-                            .realize = .{
-                                .execution = publication.work.execution_revision,
-                                .control = publication.work.control_revision,
-                                .realization = publication.work.realization_revision,
-                                .runtime = publication.target,
-                                .source = before,
-                                .target = after,
-                                .dependencies = .{ .items = &dependencies },
-                            },
-                        },
-                    );
-                }
-            };
         }
         pub fn capsuleDependencies(a: std.mem.Allocator, bytes: []const u8) ![]state.Reference {
             var decoded = try task_types.readCapsule(a, bytes);

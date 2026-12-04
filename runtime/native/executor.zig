@@ -51,6 +51,7 @@ pub const root_outward = [_]Outward{
     .{ .name = "retainTurn", .payload = Suspension },
     .{ .name = "source", .payload = Source },
     .{ .name = "runtimeBytes", .payload = []u8 },
+    .{ .name = "parkCapsule", .payload = []u8 },
     .{ .name = "realize", .payload = kosmos.Capsule.SwitchDecision },
     .{ .name = "retire", .payload = void },
     .{ .name = "close", .payload = void },
