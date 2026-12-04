@@ -5236,7 +5236,48 @@ test "public session exports a settled agent while another acquisition is held" 
     );
 }
 
-test "public session refuses a worker start on an unsealed head" {
+const SealFault = enum { unusable, unsynced };
+
+fn unsealedDispatchRows(fixture: *FairSchedulingFixture) !i64 {
+    var rows = try fixture.namespace.store.database.prepare(
+        "SELECT count(*) FROM unsealed_dispatches",
+        &.{},
+    );
+    defer rows.deinit();
+    if (try rows.step() != .row) return error.MissingCount;
+    return rows.integer(0);
+}
+
+fn failSealOfDispatch(
+    fixture: *FairSchedulingFixture,
+    session: *native.Session(FairTypes),
+    seal_fault: SealFault,
+) !void {
+    const a = fixture.frame;
+    switch (seal_fault) {
+        .unusable => {
+            try fixture.temporary.dir.hardLink(
+                "state/seal",
+                fixture.temporary.dir,
+                "state/seal.link",
+                fixture.io,
+                .{},
+            );
+            defer expectCleanup(fixture.temporary.dir.deleteFile(fixture.io, "state/seal.link"));
+            try std.testing.expectError(error.UnsafeStatePath, session.advance(a));
+        },
+        .unsynced => {
+            const durability = native.testing.durability;
+            var trace: durability.Testing = .{ .refuse = .initMany(&.{ .seal, .witness }) };
+            durability.Testing.active = &trace;
+            defer durability.Testing.active = null;
+            try std.testing.expectError(error.StorageUnavailable, session.advance(a));
+            try std.testing.expectEqual(0, trace.refuse.count());
+        },
+    }
+}
+
+fn refuseUnsealedWorkerStart(seal_fault: SealFault) !void {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fixture.initAssets();
@@ -5251,18 +5292,12 @@ test "public session refuses a worker start on an unsealed head" {
         service.dispatch_gate = .held;
         for (0..8) |_| _ = try session.tick(a);
         service.dispatch_gate = .unrestricted;
-        try fixture.temporary.dir.hardLink(
-            "state/seal",
-            fixture.temporary.dir,
-            "state/seal.link",
-            fixture.io,
-            .{},
-        );
-        defer expectCleanup(fixture.temporary.dir.deleteFile(fixture.io, "state/seal.link"));
-        try std.testing.expectError(error.UnsafeStatePath, session.advance(a));
+        try failSealOfDispatch(&fixture, &session, seal_fault);
+        try std.testing.expect(fixture.namespace.store.fenced);
         try std.testing.expectError(error.Unsealed, fixture.namespace.sealedHead());
         try std.testing.expect(!session.busy() and service.attempts.idle());
         try std.testing.expectEqual(0, FairCapture.acquisitions);
+        try std.testing.expectEqual(0, try unsealedDispatchRows(&fixture));
     }
     try sessionPublicationReopen(&fixture);
     var task = try service.task(a, accepted.receipt.task);
@@ -5271,12 +5306,22 @@ test "public session refuses a worker start on an unsealed head" {
     const bytes = (try fixture.namespace.store.recordBytes(a, "occurrence", id, task.value.id)).?;
     var saved = try protean.contracts.decodeOwned(native.testing.occurrence.Occurrence, a, bytes);
     defer saved.deinit();
-    try std.testing.expect(saved.value.state == .not_sent);
     var page = try service.attemptPage(a, task.value.id, task.value.revision, null, 1);
     defer page.deinit();
     try std.testing.expectEqual(1, page.attempts.len);
-    try std.testing.expectEqualDeep(saved.value.state.not_sent.id, page.attempts[0].id);
-    try std.testing.expectEqual(.definitely_not_sent, page.attempts[0].capture.?.disposition);
+    switch (seal_fault) {
+        .unusable => {
+            try std.testing.expect(saved.value.state == .unknown);
+            try std.testing.expectEqualDeep(saved.value.state.unknown.id, page.attempts[0].id);
+        },
+        .unsynced => {
+            try std.testing.expect(saved.value.state == .not_sent);
+            try std.testing.expectEqualDeep(saved.value.state.not_sent.id, page.attempts[0].id);
+            const capture = page.attempts[0].capture orelse
+                return error.MissingNonTransmissionEvidence;
+            try std.testing.expectEqual(.definitely_not_sent, capture.disposition);
+        },
+    }
     try std.testing.expectEqual(1, try fixture.namespace.store.capabilityAttempts(
         task.value.id,
         "fair.leaf.v1",
@@ -5284,6 +5329,14 @@ test "public session refuses a worker start on an unsealed head" {
     try std.testing.expectEqual(0, FairCapture.acquisitions);
     const head = try fixture.namespace.sealedHead();
     try std.testing.expectEqualDeep(fixture.namespace.store.head, head.head);
+}
+
+test "public session refuses a worker start on an unsealed head and reopens it unknown" {
+    try refuseUnsealedWorkerStart(.unusable);
+}
+
+test "public session commits nothing after a failed dispatch seal and reopens it not sent" {
+    try refuseUnsealedWorkerStart(.unsynced);
 }
 
 const SendHandoff = struct {
@@ -9978,7 +10031,6 @@ const ReceiptLookupHarness = struct {
             if (fault == .commit) {
                 try std.testing.expect(h.namespace.store.fenced);
                 try std.testing.expectError(error.StorageUnavailable, h.service.pump(h.frame));
-                try h.namespace.store.database.exec("DROP TRIGGER recovery_commit_failure;");
             } else try h.namespace.store.database.exec("PRAGMA query_only=OFF;");
         }
     }

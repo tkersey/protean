@@ -77,6 +77,7 @@ test {
 pub const testing = if (@import("builtin").is_test) struct {
     pub const promotion = @import("host.zig").testing_promotion;
     pub const digest = @import("store.zig").digest;
+    pub const durability = @import("durability.zig");
     pub const digest_observation = @import("protean_content").observation;
     pub const archive = @import("archive.zig");
     pub const evaluator = @import("protean_evaluator");

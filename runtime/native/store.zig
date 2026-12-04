@@ -178,6 +178,18 @@ pub const HeldSends = struct {
     count: usize = 0,
     seal: ?Witness = null,
 
+    fn hold(self: *HeldSends, attempt: Digest) void {
+        if (self.count == self.attempts.len) return;
+        self.attempts[self.count] = attempt;
+        self.count += 1;
+    }
+
+    fn release(self: *HeldSends, attempt: Digest) void {
+        if (self.count == 0) return;
+        if (!std.mem.eql(u8, &self.attempts[self.count - 1], &attempt)) return;
+        self.count -= 1;
+    }
+
     fn witness(self: *HeldSends, device: *@import("durability.zig").Device) void {
         if (self.count == 0) return;
         const seal = self.seal orelse return;
@@ -290,14 +302,6 @@ pub const Store = struct {
         try self.database.exec("COMMIT;");
     }
 
-    pub fn rememberUnsealedDispatch(self: *Store, attempt: Digest) !void {
-        std.debug.assert(!self.database.inTransaction() and self.sealed_generation == null);
-        try self.database.run(
-            "INSERT INTO unsealed_dispatches(attempt) VALUES(?)",
-            &.{.{ .blob = &attempt }},
-        );
-    }
-
     pub fn consumeUnsealedDispatch(self: *Store, attempt: Digest) !void {
         try self.writing();
         try self.database.run("DELETE FROM unsealed_dispatches WHERE attempt=?", &.{.{
@@ -391,8 +395,7 @@ pub const Store = struct {
         self.retention_epoch = null;
         self.retention_image = null;
         self.integrity_epoch = std.math.add(u64, self.integrity_epoch, 1) catch {
-            self.closeSends();
-            self.fenced = true;
+            self.fenceConnection();
             return;
         };
     }
@@ -404,8 +407,13 @@ pub const Store = struct {
     pub fn fence(self: *Store) void {
         self.closeSends();
         if (!self.fenced) self.invalidateIntegrity();
-        self.fenced = true;
+        self.fenceConnection();
         self.held_sends.witness(self.database.device());
+    }
+    fn fenceConnection(self: *Store) void {
+        self.closeSends();
+        self.database.fence();
+        self.fenced = true;
     }
     fn invalidateTransition(self: *Store) void {
         self.object_cache.clear();
@@ -414,8 +422,7 @@ pub const Store = struct {
 
     fn nextValidationEpoch(self: *Store) u64 {
         return std.math.add(u64, @max(self.transition_epoch, self.validation_epoch), 1) catch {
-            self.closeSends();
-            self.fenced = true;
+            self.fenceConnection();
             return 0;
         };
     }
@@ -459,6 +466,7 @@ pub const Store = struct {
         if (self.transaction or self.batch != null or !std.meta.eql(head, self.head))
             return error.InvalidState;
         self.sealed_generation = head.generation;
+        if (self.dispatching) |dispatch| self.held_sends.release(dispatch.id);
         self.send_gate.seal(head.generation);
     }
     /// Publication custody only; callers must separately validate the complete
@@ -1167,6 +1175,7 @@ pub const Store = struct {
         self.batch = null;
         self.head = next;
         self.sealed_generation = null;
+        if (self.dispatching) |dispatch| self.held_sends.hold(dispatch.id);
         return next;
     }
     fn scalar(self: *Store, comptime sql: [:0]const u8) !u64 {
@@ -2190,6 +2199,7 @@ test "file-backed objects cross former allocation limits and retain chunk integr
     var references: [sizes.len]state.Reference = undefined;
     try writeLargeObjects(a, path, bytes, &sizes, &references);
     try readLargeObjects(a, path, bytes, &sizes, &references);
+    try reopenCorruptObject(a, path, bytes);
 }
 
 test "actual SQLite storage exhaustion rolls back unpublished objects" {
@@ -2459,6 +2469,30 @@ test "external SQLite commits fence both validation reuse and the next write tra
         try std.testing.expectEqual(@as(u64, 0), store.head.generation);
         try std.testing.expectError(error.StorageUnavailable, store.begin());
     }
+}
+
+test "a fenced store's connection reads and rolls back but makes nothing durable" {
+    const a = std.testing.allocator;
+    const db = try sqlite.Database.open(a, ":memory:", true);
+    defer closeTestDatabase(db);
+    var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
+    const staged: Digest = @splat(3);
+    const later: Digest = @splat(4);
+    const insert = "INSERT INTO unsealed_dispatches(attempt) VALUES(?)";
+    try db.exec("BEGIN IMMEDIATE;");
+    try db.run(insert, &.{.{ .blob = &staged }});
+    store.fence();
+    try std.testing.expectError(error.StorageUnavailable, db.exec("COMMIT;"));
+    try std.testing.expectError(error.StorageUnavailable, db.run(insert, &.{.{ .blob = &later }}));
+    try db.exec("ROLLBACK;");
+    try std.testing.expect(!db.inTransaction());
+    try std.testing.expectError(error.StorageUnavailable, db.run(insert, &.{.{ .blob = &later }}));
+    try std.testing.expectError(error.StorageUnavailable, db.exec(
+        "DELETE FROM unsealed_dispatches; DELETE FROM certification;",
+    ));
+    try std.testing.expect(!try store.dispatchWasUnsealed(staged));
+    try std.testing.expect(!try store.dispatchWasUnsealed(later));
 }
 
 fn retentionFixtureTask(reference: state.Reference) state.Task {
@@ -2832,12 +2866,17 @@ fn readLargeObjects(
     try std.testing.expectError(error.CorruptState, store.object(a, largest, fixture_bytes));
     try std.testing.expect(store.fenced);
     try std.testing.expectError(error.StorageUnavailable, store.begin());
+}
+
+fn reopenCorruptObject(a: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
     // Reopening does not make corrupt bytes valid: duplicate admission
     // still checks the entire stored object before trusting it.
-    store.deinit();
-    store = try Store.init(a, db, false, @splat(7));
+    const db = try sqlite.Database.open(a, path, false);
+    defer closeTestDatabase(db);
+    var store = try Store.init(a, db, false, @splat(7));
+    defer store.deinit();
     try store.begin();
-    try std.testing.expectError(error.CorruptState, store.putObject(bytes[0..fixture_bytes]));
+    try std.testing.expectError(error.CorruptState, store.putObject(bytes));
     store.rollback();
 }
 

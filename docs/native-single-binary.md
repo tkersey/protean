@@ -474,10 +474,12 @@ SQLite uses its system allocator and filesystem capacity; Protean imposes no
 namespace byte quota or fixed SQLite heap. The linked library's actual BLOB
 limit is queried at admission. A storage failure during capture publication
 fences the owner; reopening retains unknown delivery and cannot reissue the
-external call. A fence closes adapter hand-off first, then writes the attempts
-it authorised but never handed to an adapter into the seal file, bound to the
-sealed head, with no write per send. The next open of that head records up to
-64 such attempts as definitely not sent. An attempt already handed, a process
+external call. A fenced owner's database connection reads and rolls back but
+writes and commits nothing. A fence closes adapter hand-off first, then writes
+into the seal file, bound to the sealed head, the attempts it authorised but
+never handed to an adapter and a committed dispatch whose seal failed, with no
+write per send. The next open of that head records up to 64 such attempts as
+definitely not sent. An attempt already handed, a process
 that dies before its fence, and a fence whose record cannot be written reopen
 as unknown delivery. No finite reserve promises publication of an unknown-size reply.
 

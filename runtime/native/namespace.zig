@@ -727,12 +727,7 @@ pub const Namespace = struct {
         if (self.store.batch == null) return;
         _ = try self.store.flush();
         errdefer self.store.fence();
-        self.publishSeal() catch |err| {
-            if (self.store.dispatching) |dispatch| try self.store.rememberUnsealedDispatch(
-                dispatch.id,
-            );
-            return err;
-        };
+        try self.publishSeal();
         if (self.store.dispatching) |dispatch| {
             std.debug.assert(dispatch.sealed_at.* == 0);
             dispatch.sealed_at.* = self.store.sealed_generation.?;

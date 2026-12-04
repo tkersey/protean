@@ -39,6 +39,7 @@ const Storage = struct {
     statements: std.StringHashMapUnmanaged(?*c.sqlite3_stmt) = .empty,
     leases: usize = 0,
     device: durability.Device = .{},
+    fenced: std.atomic.Value(bool) = .init(false),
 
     fn clearStatements(self: *Storage) void {
         var values = self.statements.valueIterator();
@@ -97,6 +98,14 @@ pub const Database = opaque {
 
     pub fn device(self: *Database) *durability.Device {
         return &self.owner().device;
+    }
+
+    pub fn fence(self: *Database) void {
+        self.owner().fenced.store(true, .release);
+    }
+
+    fn fenced(self: *Database) bool {
+        return self.owner().fenced.load(.acquire);
     }
 
     fn degradedSync(fd: c_int, witness: c_int, context: ?*anyopaque) callconv(.c) c_int {
@@ -255,6 +264,7 @@ pub const Database = opaque {
         row: i64,
         writable: bool,
     ) Error!Blob {
+        if (writable and self.fenced()) return error.StorageUnavailable;
         var blob: ?*c.sqlite3_blob = null;
         try result(
             c.sqlite3_blob_open(
@@ -279,6 +289,7 @@ pub const Database = opaque {
             while (try statement.step() == .row) {}
             return;
         }
+        if (self.fenced()) return error.StorageUnavailable;
         try result(c.sqlite3_exec(try self.handle(), sql.ptr, null, null, null));
     }
     pub fn prepare(
@@ -303,7 +314,12 @@ pub const Database = opaque {
         const stmt = slot.value_ptr.* orelse try compile(db, sql);
         slot.value_ptr.* = null;
         owner_storage.leases += 1;
-        return .{ .handle = stmt, .owner = owner_storage, .sql = sql };
+        return .{
+            .handle = stmt,
+            .owner = owner_storage,
+            .sql = sql,
+            .commits = comptime commits(sql),
+        };
     }
 
     fn compile(db: *c.sqlite3, comptime sql: [:0]const u8) Error!*c.sqlite3_stmt {
@@ -327,6 +343,14 @@ pub const Database = opaque {
         if (try statement.step() != .done) return error.StorageUnavailable;
     }
 };
+
+fn commits(comptime sql: []const u8) bool {
+    const statement = std.mem.trimStart(u8, sql, " \t\r\n");
+    for ([_][]const u8{ "COMMIT", "END", "RELEASE" }) |keyword| {
+        if (std.ascii.startsWithIgnoreCase(statement, keyword)) return true;
+    }
+    return false;
+}
 
 fn bindParams(stmt: *c.sqlite3_stmt, params: []const Param) Error!void {
     if (c.sqlite3_bind_parameter_count(stmt) != @as(c_int, @intCast(params.len)))
@@ -391,6 +415,7 @@ pub const Statement = struct {
     handle: *c.sqlite3_stmt,
     owner: *Storage,
     sql: []const u8,
+    commits: bool,
 
     pub fn deinit(self: *Statement) void {
         const mutex = c.sqlite3_db_mutex(c.sqlite3_db_handle(self.handle));
@@ -408,6 +433,9 @@ pub const Statement = struct {
         self.* = undefined;
     }
     pub fn step(self: *Statement) Error!enum { row, done } {
+        if (self.owner.fenced.load(.acquire) and
+            (self.commits or c.sqlite3_stmt_readonly(self.handle) == 0))
+            return error.StorageUnavailable;
         const code = c.sqlite3_step(self.handle);
         switch (code) {
             c.SQLITE_ROW => return .row,
