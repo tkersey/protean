@@ -412,7 +412,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             input: []const u8,
             image: storage.Content,
         ) !Step {
-            try retire(self, a);
+            try Lifecycle.shelve(self, a);
             const host = self.recordingHost();
             const reference = try ControllerState.successionRuntime(self, a, operation_value);
             const runtime = try ControllerState.controllerRuntime(
@@ -437,12 +437,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_value,
                 kosmos.Scope.report(err),
             );
-            self.active = .{
+            Lifecycle.install(self, .{
                 .task = parent.id,
                 .subject = .{ .preparation = operation_value.id },
                 .execution_revision = 0,
                 .driver = .{ .work = driver },
-            };
+            });
             const publication = driver.drive(a, .none, 256) catch |err| {
                 const report = kosmos.Scope.report(err);
                 try retire(self, a);

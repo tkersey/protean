@@ -47,6 +47,7 @@ pub const root_outward = [_]Outward{
     .{ .name = "step", .payload = ?Turned, .pending = true },
     .{ .name = "complete", .payload = Turned },
     .{ .name = "awaitingPublication", .payload = bool, .pending = true },
+    .{ .name = "attemptOpen", .payload = bool, .pending = true },
     .{ .name = "retainTurn", .payload = Suspension },
     .{ .name = "source", .payload = Source },
     .{ .name = "runtimeBytes", .payload = []u8 },

@@ -1067,6 +1067,13 @@ pub const Driver = opaque {
     pub fn omission(self: *Driver) ?Omission {
         return self.storage().omission;
     }
+    pub fn attemptOpen(self: *Driver) bool {
+        return self.storage().armed != null;
+    }
+    pub fn description(self: *Driver) !Certification.Description {
+        const owner = self.storage();
+        return Certification.describeResident(owner.host(), owner.resident);
+    }
     pub fn openAttempt(self: *Driver, output: std.mem.Allocator) !?Attempt {
         const attempt = (try self.evidence(output)) orelse return null;
         errdefer output.free(attempt.record);
@@ -1511,6 +1518,9 @@ pub const Root = opaque {
     }
     pub fn runtimeBytes(self: *Root, a: std.mem.Allocator) ![]u8 {
         return self.storage().driver.runtimeBytes(a);
+    }
+    pub fn attemptOpen(self: *Root) bool {
+        return self.storage().driver.attemptOpen();
     }
     pub fn realize(
         self: *Root,

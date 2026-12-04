@@ -4333,7 +4333,7 @@ fn expectSemanticCaptureSettled(
         defer pending.deinit();
         if (pending.value.state == .settled_reply) {
             try std.testing.expect(!consumed);
-            try std.testing.expectEqualDeep(code, service.runtime_cache.?.identity);
+            try std.testing.expectEqualDeep(code, service.runtime_cache.latest().?.identity);
             try std.testing.expectEqual(@as(u64, 1), service.execution_runtime_admissions);
             if (!acquired and !cancellation) try expectSemanticActivationDenied(
                 service,
@@ -4383,7 +4383,7 @@ fn coldSemanticCode(
     captured: native.testing.state.Capture,
     approved: ?native.tasks.SemanticPolicy,
 ) ![32]u8 {
-    try std.testing.expect(service.runtime_cache == null);
+    try std.testing.expect(service.runtime_cache.count == 0);
     const store = &service.namespace.store;
     const request = try store.object(a, captured.request, null);
     defer a.free(request);
@@ -4400,7 +4400,7 @@ fn coldSemanticCode(
         defer service.profile.semantic_construction = previous;
         try inspectWithoutExecutionSlot(service, a, captured.task, reference);
         try std.testing.expectEqual(@as(u64, 0), service.execution_runtime_admissions);
-        try std.testing.expect(service.runtime_cache == null);
+        try std.testing.expect(service.runtime_cache.count == 0);
         return native.testing.digest(input.value.validate.candidate.bytes);
     }
     const response = try store.object(a, captured.response.?, null);
@@ -4524,13 +4524,13 @@ fn expectWarmSemanticCommand(
     command: contracts.workspace.Command,
     expected: contracts.workspace.Ref,
 ) !void {
-    const retained = service.runtime_cache.?.artifact;
+    const retained = service.runtime_cache.latest().?.artifact;
     const admissions = service.execution_runtime_admissions;
     const reply = try service.workspaceCommand(a, operation_id, task, command);
     errdefer std.debug.print("{s}: {s}\n", .{ operation_id, reply.observation_json.bytes });
     try std.testing.expectEqual(.observed, reply.disposition);
     try std.testing.expectEqualDeep(expected, reply.evidence.?);
-    try std.testing.expectEqual(retained, service.runtime_cache.?.artifact);
+    try std.testing.expectEqual(retained, service.runtime_cache.latest().?.artifact);
     try std.testing.expectEqual(admissions, service.execution_runtime_admissions);
 }
 
@@ -4548,7 +4548,7 @@ fn validatedSelection(
     const binding = native.workspace.runtimeBinding(
         task,
         .{ .digest = native.testing.digest(code), .bytes = code.len },
-        service.runtime_cache.?.guest.?,
+        service.runtime_cache.latest().?.guest.?,
     );
     return workspaceRef(a, .runtime, native.testing.digest(&binding));
 }
@@ -4604,6 +4604,114 @@ test "workspace commands reuse worker runtime validation across realization, sta
 
 test "workspace commands share a worker's durable validation with the owner's checks" {
     try withContextOwner(durableValidationSharing);
+}
+
+test "workspace commands build a validated plan in the worker while another subject runs" {
+    try withContextOwner(heldWorkerPlan);
+}
+
+const WorkerPlanHold = struct {
+    var released: std.atomic.Value(bool) = .init(true);
+    var entered: std.atomic.Value(u32) = .init(0);
+
+    fn hold() void {
+        _ = entered.fetchAdd(1, .acq_rel);
+        for (0..1 << 36) |_| {
+            if (released.load(.acquire)) return;
+            std.atomic.spinLoopHint();
+        }
+    }
+};
+
+fn planBuilds(service: anytype) u64 {
+    return kosmos.Diagnostics.checkStatistics(service.workChecks()).plans.builds;
+}
+
+fn heldWorkerPlan(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const root = try support.packagedRoot(service.roots);
+    const profile = service.profile;
+    service.profile.semantic_construction = .{
+        .roots = &.{root},
+        .checkers = &.{kosmos.Compiler.checker_identity},
+    };
+    defer service.profile = profile;
+    const prepared = try prepareWorkerValidation(fixture);
+    const builds = planBuilds(service);
+    WorkerPlanHold.released.store(false, .release);
+    WorkerPlanHold.entered.store(0, .release);
+    native.testing.workspace_build.building = WorkerPlanHold.hold;
+    defer native.testing.workspace_build.building = null;
+    defer WorkerPlanHold.released.store(true, .release);
+    const captured = try heldValidation(service, a, prepared.task, builds);
+    try std.testing.expectEqual(builds + 1, planBuilds(service));
+    const runtime = try acquireValidatedRuntime(service, a, captured);
+    const start = try realizeSelected(service, a, prepared.task, prepared.derived.program, runtime);
+    const started = try service.workspaceCommand(a, "start-held", prepared.task, start);
+    try std.testing.expectEqual(.observed, started.disposition);
+    try std.testing.expectEqual(builds + 1, planBuilds(service));
+    const active = service.active orelse return error.MissingResident;
+    try std.testing.expectEqual(.compiled, (try active.driver.work.description()).executor);
+}
+
+fn heldValidation(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: native.testing.state.TaskId,
+    builds: u64,
+) !native.testing.state.Capture {
+    for (0..64) |_| {
+        var turn = std.heap.ArenaAllocator.init(a);
+        defer turn.deinit();
+        const step = try service.pump(turn.allocator());
+        if (step != .work) continue;
+        const worker = try native.testing.Worker.init(a, service.io);
+        defer support.expectCleanup(worker.deinit(a));
+        try worker.start(step.work, service, null);
+        try awaitWorkerPlan(service.io);
+        try peerProceeds(service, a);
+        try std.testing.expect(!worker.finished());
+        try std.testing.expectEqual(builds, planBuilds(service));
+        WorkerPlanHold.released.store(true, .release);
+        while (!worker.finished()) try service.io.sleep(.fromMilliseconds(1), .awake);
+        try worker.join();
+        try service.completeWork(a, step.work, worker.result.?);
+        try worker.release();
+        const store = &service.namespace.store;
+        const bytes = (try store.recordBytes(a, "capture", step.work.attempt, task)).?;
+        defer a.free(bytes);
+        var captured = try contracts.decodeOwned(native.testing.state.Capture, a, bytes);
+        defer captured.deinit();
+        return captured.value;
+    }
+    return error.MissingSemanticCapture;
+}
+
+fn peerProceeds(service: anytype, a: std.mem.Allocator) !void {
+    const peer = try service.submit(a, "peer", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } });
+    for (0..64) |_| {
+        var current = try service.task(a, peer.receipt.task);
+        defer current.deinit();
+        if (current.value.terminal()) return;
+        var turn = std.heap.ArenaAllocator.init(a);
+        defer turn.deinit();
+        const step = try service.pump(turn.allocator());
+        if (step == .work) return error.PeerNeedsWorker;
+    }
+    return error.PeerDidNotProceed;
+}
+
+fn awaitWorkerPlan(io: std.Io) !void {
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 300_000;
+    while (WorkerPlanHold.entered.load(.acquire) == 0) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline)
+            return error.PlanBuildDidNotStart;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
 }
 
 test "workspace commands keep digests, refusals, captures and store bytes without sharing" {

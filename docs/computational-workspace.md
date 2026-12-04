@@ -497,6 +497,10 @@ Its `origin_program` names the first source artifact used to admit that runtime;
 `guest` identifies the exact compiled guest image. Distinct task-owned sources
 with that same image can share the runtime, while each work item retains its own
 source, exposed ports and authority. Copying runtime bytes grants no task custody.
+The compile job that produces the runtime also validates it and builds its
+execution plan in the process's shared plan table on a Host of its own, as does
+the worker job that validates a derived candidate; the owner then finds both by
+lookup instead of building the plan when a work first runs on that runtime.
 `work.start.runtime` selects that runtime or the packaged generic evaluator.
 `work.realize` switches at the exact execution, control and realization revision;
 the guest checkpoint and execution revision stay fixed. `work.request_cut`

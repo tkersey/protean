@@ -492,8 +492,15 @@ survives into provider I/O; the subsequent publication transaction independently
 checks integrity under its writer lock. Generic readers use the same read-view
 interface and continue to validate the complete context on every call.
 
-The task owner rotates among eligible tasks, with one resident and one physical
-worker. A held leaf does not prevent another task's pure steps, questions, inbox,
+The task owner rotates among eligible tasks with one physical worker and at most
+32 live residents, one per subject. Moving to another subject keeps a work's
+resident live; its outer operation is already durable from its suspension and
+must still match when the work runs again. A root, residual or preparation
+resident is retired as before, which saves its outer operation and observes its
+realization. When the table is full, the least recently run work without an open
+attempt is retired and reopens from durable state on its next turn. The owner also keeps up to
+16 admitted runtimes keyed by artifact identity, so subjects on the same runtime
+share one admission. A held leaf does not prevent another task's pure steps, questions, inbox,
 saved replies, or legal cancellation. A ready leaf waits for the worker without
 preparing or charging another attempt. Callbacks bind the task, occurrence,
 attempt, and owner epoch. Owned tasks use the supplied allocator; there is no

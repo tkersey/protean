@@ -69,7 +69,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try ensureOwnershipCapacity(self, null);
             // Reserve scheduling capacity before making acceptance durable.
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
-            try retire(self, a);
+            try Lifecycle.shelve(self, a);
             var task_id: state.TaskId = undefined;
             try self.io.randomSecure(&task_id);
             const input_bytes = try contracts.encodeOwned(Types.Input, a, input);
@@ -85,11 +85,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const root = try self.roots.start(self.allocator, task_id, .{
                 .initial_args = execution_input,
             }, self.execution(.{ .task = task_id }));
-            self.active = .{
+            Lifecycle.install(self, .{
                 .task = task_id,
                 .execution_revision = 0,
                 .driver = .{ .root = root },
-            };
+            });
             errdefer if (!store(self).fenced) {
                 retire(self, a) catch {
                     self.namespace.fence();

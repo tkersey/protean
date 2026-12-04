@@ -5718,12 +5718,18 @@ test "public session preparation defers each waiting subject until one shared jo
     preparation.gate = PreparationGate.hold;
     defer preparation.gate = null;
     defer PreparationGate.released.store(true, .release);
+    const checks = try kosmos.Checks.create(native.evaluator.check_capacities);
+    defer checks.release();
     const key: [32]u8 = @splat(7);
     const first: native.workspace.Subject = .{ .task = @splat(1) };
     const second: native.workspace.Subject = .{ .task = @splat(2) };
     for ([_]native.workspace.Subject{ first, second }) |subject| {
         pool.current = subject;
-        try pool.request(key, .{ .compile = .{ .image = "not an image", .hooks = .{} } });
+        try pool.request(key, .{ .compile = .{
+            .image = "not an image",
+            .hooks = .{},
+            .checks = checks,
+        } });
     }
     pool.current = null;
     try std.testing.expect(pool.blocks(first) and pool.blocks(second));
@@ -5756,8 +5762,14 @@ test "public session preparation close abandons a held job without joining it" {
     preparation.gate = PreparationGate.hold;
     defer preparation.gate = null;
     defer PreparationGate.released.store(true, .release);
+    const checks = try kosmos.Checks.create(native.evaluator.check_capacities);
+    defer checks.release();
     pool.current = .{ .task = @splat(3) };
-    try pool.request(@splat(9), .{ .compile = .{ .image = "not an image", .hooks = .{} } });
+    try pool.request(@splat(9), .{ .compile = .{
+        .image = "not an image",
+        .hooks = .{},
+        .checks = checks,
+    } });
     pool.current = null;
     try std.testing.expect(try pool.advance());
     const deadline = std.Io.Clock.awake.now(fixture.io).toMilliseconds() + 10_000;
@@ -5880,9 +5892,12 @@ test "last preparation cancellation drops queued input and unclaimed results" {
     const first: native.workspace.Subject = .{ .task = @splat(1) };
     const second: native.workspace.Subject = .{ .task = @splat(2) };
     const key: [32]u8 = @splat(3);
+    const checks = try kosmos.Checks.create(native.evaluator.check_capacities);
+    defer checks.release();
     const request: native.testing.preparation.Request = .{ .compile = .{
         .image = "invalid image",
         .hooks = .{},
+        .checks = checks,
     } };
     for ([_]native.workspace.Subject{ first, second }) |subject| {
         pool.current = subject;

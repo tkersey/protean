@@ -83,13 +83,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             admitted: kosmos.RuntimeArtifact,
             manifest: kosmos.Manifest,
             fact: CompilerFact,
-        ) !void {
+        ) !*task_types.RuntimeCache {
             try store(self).rememberValidation(
                 self.allocator,
                 &self.checked_workspace_runtimes,
                 fact,
             );
-            try retainExecutionRuntime(self, admitted, manifest);
+            return retainExecutionRuntime(self, admitted, manifest);
+        }
+        pub fn cachedRuntime(self: *Self, identity: kosmos.Digest) ?*task_types.RuntimeCache {
+            const cached = self.runtime_cache.find(identity) orelse return null;
+            if (!store(self).acceptsValidation(cached.epoch)) return null;
+            return cached;
         }
         pub fn admitExecutionRuntime(
             self: *Self,
@@ -98,11 +103,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !kosmos.RuntimeArtifact {
             if (code.len != reference.bytes) return error.InvalidRuntime;
             const host = self.recordingHost();
-            if (self.runtime_cache) |cached| {
-                if (store(self).acceptsValidation(cached.epoch) and
-                    std.meta.eql(cached.identity, reference.digest))
-                    return host.copyRuntime(cached.artifact);
-            }
+            if (cachedRuntime(self, reference.digest)) |cached|
+                return host.copyRuntime(cached.artifact);
             const admitted = try host.admitRuntime(self.allocator, code, reference.digest);
             if (comptime @import("builtin").is_test) self.execution_runtime_admissions += 1;
             return admitted;
@@ -111,22 +113,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             admitted: kosmos.RuntimeArtifact,
             manifest: kosmos.Manifest,
-        ) !void {
+        ) !*task_types.RuntimeCache {
             const host = self.recordingHost();
             const identity = try host.artifactIdentity(admitted);
-            if (self.runtime_cache) |cached| {
-                if (store(self).acceptsValidation(cached.epoch) and
-                    std.meta.eql(cached.identity, identity)) return;
-            }
+            if (cachedRuntime(self, identity)) |cached| return cached;
             const retained = try host.copyRuntime(admitted);
-            if (self.runtime_cache) |cached| releaseRuntime(host, cached.artifact);
-            self.runtime_cache = .{
+            const entry: task_types.RuntimeCache = .{
                 .epoch = store(self).validationStamp(),
                 .artifact = retained,
                 .identity = identity,
                 .guest = manifest.guest,
                 .hooks = manifest.hooks,
             };
+            return self.runtime_cache.put(host, entry);
         }
         pub fn warmExecutionRuntime(
             self: *Self,
@@ -139,7 +138,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer releaseRuntime(host, admitted);
             const manifest = try host.runtimeManifest(admitted, a);
             defer a.free(manifest.text);
-            try retainExecutionRuntime(self, admitted, manifest);
+            _ = try retainExecutionRuntime(self, admitted, manifest);
         }
         fn compileWorkspaceRuntime(
             self: *Self,
@@ -151,7 +150,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .control = hooks.control,
                 .storage = hooks.storage,
             };
-            if (self.runtime_cache) |cached| {
+            for (self.runtime_cache.entries[0..self.runtime_cache.count]) |cached| {
                 if (cached.compiled and store(self).acceptsValidation(cached.epoch) and
                     cached.guest != null and std.meta.eql(cached.guest.?, guest) and
                     std.meta.eql(cached.hooks, instrumentation))
@@ -193,6 +192,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.preparations.request(key, .{ .compile = .{
                 .image = image,
                 .hooks = hooks,
+                .checks = self.workChecks(),
             } }) catch |err| switch (err) {
                 error.PreparationCapacity => return null,
                 else => return err,
@@ -381,11 +381,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const row = saved.value;
             const guest = try runtimeGuest(self, a, row, requested);
             try workspace.validateRuntimeBinding(a, row, guest);
-            const cached = if (self.runtime_cache) |entry| found: {
-                if (store(self).acceptsValidation(entry.epoch) and
-                    std.meta.eql(entry.identity, row.artifact.digest)) break :found entry.artifact;
-                break :found null;
-            } else null;
+            const cached = if (cachedRuntime(self, row.artifact.digest)) |entry|
+                entry.artifact
+            else
+                null;
             const isolated = metadata and cached == null;
             const host = if (isolated)
                 try build_job.inspectionHost(self.allocator, self.roots.checks())
@@ -408,9 +407,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             } else if (row.validation != null) return error.InvalidRuntime;
             try checkRuntimeFact(self, row, fact, host, admitted, manifest.lineage != null);
             if (!metadata) {
-                try retainValidatedRuntime(self, admitted, manifest, fact);
-                self.runtime_cache.?.epoch = store(self).validationStamp();
-                self.runtime_cache.?.selection = .{
+                const retained = try retainValidatedRuntime(self, admitted, manifest, fact);
+                retained.epoch = store(self).validationStamp();
+                retained.selection = .{
                     .task = task,
                     .reference = try workspace.runtimeSelection(a, row),
                     .root = try host.approvedRootIdentity(admitted),
@@ -658,14 +657,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             const manifest = try host.runtimeManifest(admitted, a);
             defer a.free(manifest.text);
-            try retainValidatedRuntime(
+            const retained = try retainValidatedRuntime(
                 self,
                 admitted,
                 manifest,
                 try runtimeCompilerFact(a, reference, null),
             );
-            self.runtime_cache.?.epoch = store(self).validationStamp();
-            self.runtime_cache.?.compiled = true;
+            retained.epoch = store(self).validationStamp();
+            retained.compiled = true;
         }
         fn existingBoundRuntime(
             self: *Self,
@@ -788,7 +787,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.InvalidRuntime;
             try host.validateRuntime(admitted, a, .{});
             const artifact: state.Reference = .{ .digest = expected, .bytes = bytes.len };
-            try retainValidatedRuntime(self, admitted, manifest, try runtimeCompilerFact(
+            _ = try retainValidatedRuntime(self, admitted, manifest, try runtimeCompilerFact(
                 a,
                 artifact,
                 null,

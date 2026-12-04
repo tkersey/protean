@@ -175,6 +175,7 @@ pub const Work = struct {
 };
 pub const Scheduling = struct {
     resident_releases: u64 = 0,
+    resident_opens: u64 = 0,
     owner_step_ns_max: u64 = 0,
 };
 pub const attempts_count_default: u32 = 32;
@@ -417,9 +418,80 @@ pub const Active = struct {
     driver: Resident,
 };
 
+pub const resident_capacity = 32;
+
+comptime {
+    const host = evaluator.host_capacities;
+    std.debug.assert(resident_capacity * 3 + runtime_cache_capacity * 2 < host.prepared);
+    std.debug.assert(resident_capacity + runtime_cache_capacity * 2 < host.runtime);
+    std.debug.assert(resident_capacity < host.resident);
+}
+
+pub const Residents = struct {
+    entries: [resident_capacity]Parked = undefined,
+    count: usize = 0,
+    clock: u64 = 0,
+    limit: usize = resident_capacity,
+
+    pub const Parked = struct { active: Active, stopped: u64 };
+
+    pub fn push(self: *Residents, active: Active) void {
+        std.debug.assert(self.count < resident_capacity);
+        self.clock += 1;
+        self.entries[self.count] = .{ .active = active, .stopped = self.clock };
+        self.count += 1;
+    }
+
+    pub fn take(self: *Residents, index: usize) Active {
+        std.debug.assert(index < self.count);
+        const taken = self.entries[index].active;
+        self.count -= 1;
+        self.entries[index] = self.entries[self.count];
+        return taken;
+    }
+
+    pub fn owner(self: *const Residents, subject: workspace.Subject) ?usize {
+        for (self.entries[0..self.count], 0..) |entry, index| {
+            if (owns(entry.active, subject)) return index;
+        }
+        return null;
+    }
+
+    pub fn victim(self: *const Residents) usize {
+        std.debug.assert(self.count > 0);
+        var chosen: ?usize = null;
+        for (self.entries[0..self.count], 0..) |entry, index| {
+            if (entry.active.driver.attemptOpen()) continue;
+            if (chosen == null or entry.stopped < self.entries[chosen.?].stopped) chosen = index;
+        }
+        if (chosen) |index| return index;
+        var oldest: usize = 0;
+        for (self.entries[1..self.count], 1..) |entry, index| {
+            if (entry.stopped < self.entries[oldest].stopped) oldest = index;
+        }
+        return oldest;
+    }
+};
+
+pub fn owns(active: Active, subject: workspace.Subject) bool {
+    if (!same(&active.task, &subject.task)) return false;
+    return switch (active.subject) {
+        .root, .preparation => subject.work == null and subject.residual == null,
+        .work => |id| subject.work != null and std.meta.eql(id, subject.work.?),
+        .residual => |id| subject.residual != null and std.meta.eql(id, subject.residual.?),
+    };
+}
+
 pub const Resident = union(enum) {
     root: *evaluator.Root,
     work: *evaluator.Driver,
+
+    pub fn attemptOpen(self: Resident) bool {
+        return switch (self) {
+            .root => |root| root.attemptOpen(),
+            .work => |driver| driver.attemptOpen(),
+        };
+    }
 
     pub fn retire(self: Resident) !void {
         switch (self) {
@@ -770,6 +842,61 @@ pub const RuntimeCache = struct {
     guest: ?kosmos.Digest,
     hooks: kosmos.Instrumentation.Hooks,
     compiled: bool = false,
+    used: u64 = 0,
+};
+
+pub const runtime_cache_capacity = 16;
+
+pub const RuntimeCaches = struct {
+    entries: [runtime_cache_capacity]RuntimeCache = undefined,
+    count: usize = 0,
+    clock: u64 = 0,
+
+    pub fn find(self: *RuntimeCaches, identity: kosmos.Digest) ?*RuntimeCache {
+        for (self.entries[0..self.count]) |*entry| {
+            if (!std.meta.eql(entry.identity, identity)) continue;
+            self.clock += 1;
+            entry.used = self.clock;
+            return entry;
+        }
+        return null;
+    }
+
+    pub fn put(self: *RuntimeCaches, host: *kosmos.Host, entry: RuntimeCache) *RuntimeCache {
+        std.debug.assert(self.count <= runtime_cache_capacity);
+        const slot = if (self.find(entry.identity)) |stale| replaced: {
+            releaseRuntime(host, stale.artifact);
+            break :replaced stale;
+        } else if (self.count < runtime_cache_capacity) fresh: {
+            self.count += 1;
+            break :fresh &self.entries[self.count - 1];
+        } else oldest: {
+            var victim = &self.entries[0];
+            for (self.entries[1..]) |*candidate| {
+                if (candidate.used < victim.used) victim = candidate;
+            }
+            releaseRuntime(host, victim.artifact);
+            break :oldest victim;
+        };
+        self.clock += 1;
+        slot.* = entry;
+        slot.used = self.clock;
+        return slot;
+    }
+
+    pub fn latest(self: *RuntimeCaches) ?*RuntimeCache {
+        if (self.count == 0) return null;
+        var newest = &self.entries[0];
+        for (self.entries[1..self.count]) |*entry| {
+            if (entry.used > newest.used) newest = entry;
+        }
+        return newest;
+    }
+
+    pub fn release(self: *RuntimeCaches, host: *kosmos.Host) void {
+        for (self.entries[0..self.count]) |entry| releaseRuntime(host, entry.artifact);
+        self.count = 0;
+    }
 };
 
 pub fn packagedIdentity(roots: *evaluator.Roots) !kosmos.Digest {

@@ -63,7 +63,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             reference: ?state.Reference,
         ) !void {
             const ref = reference orelse return;
-            if (self.runtime_cache) |cached| if (cached.selection) |binding| {
+            for (self.runtime_cache.entries[0..self.runtime_cache.count]) |cached| {
+                const binding = cached.selection orelse continue;
                 if (store(self).acceptsValidation(cached.epoch) and
                     std.meta.eql(binding.task, task_id) and std.meta.eql(binding.reference, ref))
                     return requireSemanticPolicy(
@@ -71,7 +72,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         binding.root,
                         kosmos.Compiler.checker_identity,
                     );
-            };
+            }
             var selected = try workspaceRuntimeMetadata(self, a, task_id, ref.digest, null);
             defer selected.deinit();
             if (!std.meta.eql(ref, try workspace.runtimeSelection(a, selected.record.value)))
@@ -242,11 +243,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !kosmos.Manifest {
             const code = try store(self).object(a, reference, null);
             defer a.free(code);
-            if (self.runtime_cache) |cached| {
-                if (store(self).acceptsValidation(cached.epoch) and
-                    std.meta.eql(cached.identity, reference.digest))
-                    return self.recordingHost().runtimeManifest(cached.artifact, a);
-            }
+            if (Programs.cachedRuntime(self, reference.digest)) |cached|
+                return self.recordingHost().runtimeManifest(cached.artifact, a);
             const host = try build_job.inspectionHost(self.allocator, self.roots.checks());
             defer build_job.destroyHost(host);
             const admitted = try host.admitRuntime(self.allocator, code, reference.digest);

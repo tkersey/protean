@@ -9,6 +9,7 @@ const kosmos = @import("kosmos");
 const registry = @import("../registry.zig");
 const discovery = @import("../discovery.zig");
 const task_types = @import("types.zig");
+const workspace = @import("../workspace_state.zig");
 const certification = @import("../certification.zig");
 const Profile = task_types.Profile;
 const same = task_types.same;
@@ -193,6 +194,56 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn retire(self: *Self, a: std.mem.Allocator) !void {
             if (self.active != null) try release(self, a, .retire);
         }
+        pub fn retireAll(self: *Self, a: std.mem.Allocator) !void {
+            try retire(self, a);
+            while (self.residents.count != 0) try retireParked(self, self.residents.count - 1);
+        }
+        pub fn retireOwned(
+            self: *Self,
+            a: std.mem.Allocator,
+            subject: workspace.Subject,
+            comptime matches: fn (task_types.Active, workspace.Subject) bool,
+        ) !void {
+            if (self.active) |active| if (matches(active, subject)) try retire(self, a);
+            var index: usize = 0;
+            while (index < self.residents.count) {
+                if (matches(self.residents.entries[index].active, subject)) {
+                    try retireParked(self, index);
+                } else index += 1;
+            }
+        }
+        fn retireParked(self: *Self, index: usize) !void {
+            const parked = self.residents.entries[index].active;
+            std.debug.assert(parked.root_control == null);
+            self.scheduling.resident_releases +|= 1;
+            try parked.driver.retire();
+            _ = self.residents.take(index);
+            try parked.driver.destroy();
+        }
+        pub fn shelve(self: *Self, a: std.mem.Allocator) !void {
+            const active = self.active orelse return;
+            if (active.subject != .work or self.residents.limit < 2)
+                return release(self, a, .retire);
+            std.debug.assert(self.residents.limit <= task_types.resident_capacity);
+            if (self.residents.count + 1 >= self.residents.limit)
+                try retireParked(self, self.residents.victim());
+            self.residents.push(active);
+            self.active = null;
+        }
+        pub fn focus(self: *Self, a: std.mem.Allocator, subject: workspace.Subject) !void {
+            if (self.active) |active| if (task_types.owns(active, subject)) return;
+            const index = self.residents.owner(subject) orelse return shelve(self, a);
+            const recalled = self.residents.take(index);
+            errdefer self.residents.push(recalled);
+            try shelve(self, a);
+            std.debug.assert(self.active == null);
+            self.active = recalled;
+        }
+        pub fn install(self: *Self, active: task_types.Active) void {
+            std.debug.assert(self.active == null);
+            self.scheduling.resident_opens +|= 1;
+            self.active = active;
+        }
         pub fn release(self: *Self, a: std.mem.Allocator, ending: task_types.Release) !void {
             if (ending == .retire and !store(self).fenced) try retainRootOperation(self, a);
             const active = self.active.?;
@@ -211,6 +262,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn resident(self: *Self, a: std.mem.Allocator, value: state.Task) !*evaluator.Root {
             try compatible(self, value);
+            try focus(self, a, .{ .task = value.id });
             if (self.active) |active| {
                 if (reusableRoot(active, value)) return active.driver.root;
                 try retire(self, a);
@@ -295,13 +347,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer a.free(checkpoint);
                 break :restored try rootResident(self, a, value, .{ .state = checkpoint });
             };
-            self.active = .{
+            install(self, .{
                 .task = value.id,
                 .execution_revision = value.execution_revision,
                 .realization_revision = value.realization_revision,
                 .driver = .{ .root = root },
                 .root_control = root_control,
-            };
+            });
             if (pending) |saved| if (saved.value.pending) |operation_value| {
                 self.active.?.root_quantum = operation_value.guest_quantum;
                 self.active.?.outer_operation = operation_value.capsule;
@@ -324,11 +376,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 job.job.deinit();
                 self.placement_job = null;
             }
-            try retire(self, a);
-            if (self.runtime_cache) |cached| {
-                @import("types.zig").releaseRuntime(self.recordingHost(), cached.artifact);
-                self.runtime_cache = null;
-            }
+            try retireAll(self, a);
+            self.runtime_cache.release(self.recordingHost());
             if (self.certifier) |owner| {
                 try owner.deinit();
                 self.allocator.destroy(owner);
@@ -376,7 +425,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.runnable.clearRetainingCapacity();
             self.runnable_cursor = 0;
             self.resident_turns = 0;
-            try retire(self, a);
+            try retireAll(self, a);
         }
     };
 }

@@ -634,6 +634,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             value: state.ControllerResidual,
         ) !*evaluator.Driver {
+            try Lifecycle.focus(self, a, .{ .task = parent.id, .residual = value.id });
             if (self.active) |active| {
                 if (std.meta.eql(active.task, parent.id) and active.subject == .residual and
                     std.meta.eql(active.subject.residual, value.id) and
@@ -701,7 +702,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     self.execution(.{ .task = parent.id, .work = value.id }),
                 );
             };
-            self.active = .{
+            Lifecycle.install(self, .{
                 .task = parent.id,
                 .subject = .{ .residual = value.id },
                 .execution_revision = value.execution_revision,
@@ -709,7 +710,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .root_control = root_control,
                 .root_cut_ready = ready,
                 .root_quantum = if (value.outer_operation) |pending| pending.guest_quantum else 0,
-            };
+            });
             return driver;
         }
         pub fn pumpControllerResidual(

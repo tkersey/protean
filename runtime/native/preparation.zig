@@ -15,7 +15,11 @@ pub const entries_default: u32 = 256;
 const job_allocator = std.heap.smp_allocator;
 
 pub const Request = union(enum) {
-    compile: struct { image: []const u8, hooks: kosmos.Instrumentation.Hooks },
+    compile: struct {
+        image: []const u8,
+        hooks: kosmos.Instrumentation.Hooks,
+        checks: *kosmos.Checks,
+    },
     render: struct {
         runtime: []const u8,
         guest: state.Reference,
@@ -36,10 +40,15 @@ pub const Request = union(enum) {
 
     fn owned(borrowed: Request) !Request {
         return switch (borrowed) {
-            .compile => |item| .{ .compile = .{
-                .image = try job_allocator.dupe(u8, item.image),
-                .hooks = item.hooks,
-            } },
+            .compile => |item| {
+                const image = try job_allocator.dupe(u8, item.image);
+                errdefer job_allocator.free(image);
+                return .{ .compile = .{
+                    .image = image,
+                    .hooks = item.hooks,
+                    .checks = try item.checks.retain(),
+                } };
+            },
             .render => |item| {
                 const runtime = try job_allocator.dupe(u8, item.runtime);
                 errdefer job_allocator.free(runtime);
@@ -55,7 +64,10 @@ pub const Request = union(enum) {
 
     fn deinit(self: Request) void {
         switch (self) {
-            .compile => |item| job_allocator.free(item.image),
+            .compile => |item| {
+                job_allocator.free(item.image);
+                item.checks.release();
+            },
             .render => |item| {
                 job_allocator.free(item.runtime);
                 item.checks.release();
@@ -65,7 +77,7 @@ pub const Request = union(enum) {
 
     fn produce(self: Request, a: std.mem.Allocator) ![]u8 {
         return switch (self) {
-            .compile => |item| kosmos.Compiler.compile(a, item.image, .{ .hooks = item.hooks }),
+            .compile => |item| compileShared(a, item.image, item.hooks, item.checks),
             .render => |item| construction.semanticText(
                 a,
                 item.runtime,
@@ -92,6 +104,17 @@ pub const Request = union(enum) {
         return .{ .bytes = bytes };
     }
 };
+
+fn compileShared(
+    a: std.mem.Allocator,
+    image: []const u8,
+    hooks: kosmos.Instrumentation.Hooks,
+    checks: *kosmos.Checks,
+) ![]u8 {
+    const bytes = try kosmos.Compiler.compile(a, image, .{ .hooks = hooks });
+    @import("workspace_build.zig").warmPlan(a, checks, image, bytes);
+    return bytes;
+}
 
 fn ownedBytesOnly(comptime Root: type) void {
     comptime {

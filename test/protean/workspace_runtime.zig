@@ -2805,13 +2805,13 @@ fn runtimeSelectionSpecializeAlias(capture: anytype) !void {
     const specialized = capture.specialized.*;
     try std.testing.expectEqualDeep(
         capture.runtime_fact.*.input.digest,
-        service.runtime_cache.?.identity,
+        service.runtime_cache.latest().?.identity,
     );
     const admissions = service.execution_runtime_admissions;
-    const retained = service.runtime_cache.?.artifact;
+    const retained = service.runtime_cache.latest().?.artifact;
     try std.testing.expectEqual(
         fixture.namespace.*.store.validation_epoch,
-        service.runtime_cache.?.epoch,
+        service.runtime_cache.latest().?.epoch,
     );
     const duplicate = try service.workspaceSpecializeWithHooks(
         scratch,
@@ -2844,7 +2844,7 @@ fn runtimeSelectionSpecializeAlias(capture: anytype) !void {
         .{ .control = true, .storage = true },
     );
     try std.testing.expect(!alias_specialized.replayed);
-    try std.testing.expectEqual(retained, service.runtime_cache.?.artifact);
+    try std.testing.expectEqual(retained, service.runtime_cache.latest().?.artifact);
     try std.testing.expectEqual(admissions, service.execution_runtime_admissions);
     try std.testing.expectEqualDeep(
         specialized.receipt.workspace,
@@ -2964,11 +2964,11 @@ fn runtimeSelectionRejectAliasOrigin(capture: anytype) !void {
     }
     fixture.phase.* = "runtime cache invalidation";
     const host = service.roots.host();
-    const previous_artifact = service.runtime_cache.?.artifact;
+    const previous_artifact = service.runtime_cache.latest().?.artifact;
     const previous_root = try host.approvedRootIdentity(previous_artifact);
     const previous_epoch = namespace.store.integrity_epoch;
     namespace.store.invalidateIntegrity();
-    try std.testing.expectEqual(previous_epoch, service.runtime_cache.?.epoch);
+    try std.testing.expectEqual(previous_epoch, service.runtime_cache.latest().?.epoch);
     try std.testing.expectEqual(previous_epoch + 1, namespace.store.integrity_epoch);
     const runtime = try workspaceRef(scratch, .runtime, specialized.receipt.workspace.?);
     semantic_roots.*[0] = previous_root;
@@ -3146,8 +3146,9 @@ fn runtimeSelectionPublishSelection(capture: anytype) !void {
         namespace.store.validation_epoch,
         service.checked_workspace_runtimes.get(programs.runtime_fact.*).?,
     );
-    try std.testing.expectEqual(namespace.store.validation_epoch, service.runtime_cache.?.epoch);
-    try std.testing.expect(programs.previous_artifact.* != service.runtime_cache.?.artifact);
+    const latest = service.runtime_cache.latest().?;
+    try std.testing.expectEqual(namespace.store.validation_epoch, latest.epoch);
+    try std.testing.expect(programs.previous_artifact.* != latest.artifact);
     const replay = try service.workspaceRealize(scratch, "select", parent.receipt.task, selection);
     try std.testing.expect(replay.replayed);
     try std.testing.expectError(
@@ -5213,7 +5214,9 @@ fn placementSelectRuntime(comptime scenario: anytype, borrow: anytype) !void {
     const packaged_root = try support.packagedRoot(borrow.services.sender.*.roots);
     const semantic_roots = [_][32]u8{
         packaged_root,
-        try sender_host.approvedRootIdentity(borrow.services.sender.*.runtime_cache.?.artifact),
+        try sender_host.approvedRootIdentity(
+            borrow.services.sender.*.runtime_cache.latest().?.artifact,
+        ),
     };
     state_profile.*.*.semantic_construction = .{
         .roots = &semantic_roots,

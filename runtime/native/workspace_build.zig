@@ -9,6 +9,7 @@ const kosmos = @import("kosmos");
 const data = @import("horos_data");
 const state = @import("state.zig");
 const CompilerFact = @import("tasks/types.zig").CompilerFact;
+const releaseRuntime = @import("tasks/types.zig").releaseRuntime;
 
 pub const ProgramInput = struct {
     source: c.Bytes(null),
@@ -31,6 +32,7 @@ pub const DeriveInput = struct {
 pub const ValidateInput = struct {
     ancestor: c.Bytes(null),
     candidate: c.Bytes(null),
+    image: c.Bytes(null),
     candidate_ref: state.Reference,
     program: state.Digest,
     guest: state.Reference,
@@ -365,7 +367,38 @@ fn validate(ctx: registry.Context, input: ValidateInput) !void {
     }
     try host.validateRuntimeAgainst(candidate, ancestor, a, .{});
     try ctx.checkCancellation();
+    warmPlan(a, ctx.checks, input.image.bytes, input.candidate.bytes);
 }
+
+pub fn warmPlan(
+    a: std.mem.Allocator,
+    checks: *kosmos.Checks,
+    image: []const u8,
+    code: []const u8,
+) void {
+    if (comptime @import("builtin").is_test) {
+        if (building) |hook| hook();
+    }
+    sharePlan(a, checks, image, code) catch return;
+}
+
+fn sharePlan(
+    a: std.mem.Allocator,
+    checks: *kosmos.Checks,
+    image: []const u8,
+    code: []const u8,
+) !void {
+    const capacities: kosmos.Host.Capacities = .{ .prepared = 1, .resident = 0, .runtime = 1 };
+    const host = try kosmos.Host.createWithChecks(a, capacities, checks);
+    defer destroyHost(host);
+    const runtime = try admit(host, a, code);
+    defer releaseRuntime(host, runtime);
+    const prepared = try host.prepareWithRuntime(a, image, runtime, .{});
+    try host.releasePrepared(prepared);
+}
+
+pub var building: if (@import("builtin").is_test) ?*const fn () void else void =
+    if (@import("builtin").is_test) null else {};
 
 test "record only a propagated Kosmos refusal in the active workspace scope" {
     const Probe = struct {

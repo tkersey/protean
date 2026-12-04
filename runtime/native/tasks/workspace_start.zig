@@ -247,12 +247,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (selected) |value| value.admitted else packaged,
                 execution,
             );
-            self.active = .{
+            Lifecycle.install(self, .{
                 .task = start.task_id,
                 .subject = .{ .work = id },
                 .execution_revision = 0,
                 .driver = .{ .work = driver },
-            };
+            });
             return driver;
         }
         fn workspaceStartDelegation(
@@ -695,7 +695,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 freeControllerViewWorks(a, view.works);
             };
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
-            try retire(self, a);
+            try Lifecycle.shelve(self, a);
             const id = workIdentity(self, start, request);
             const heads = if (start.observer != null)
                 try observerHeadsAfter(

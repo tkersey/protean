@@ -325,6 +325,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             value: workspace.Work,
         ) !*evaluator.Driver {
+            try Lifecycle.focus(self, a, .{ .task = value.task, .work = value.id });
             if (self.active) |active| {
                 if (std.meta.eql(active.task, value.task) and active.subject == .work and
                     std.meta.eql(active.subject.work, value.id) and
@@ -379,14 +380,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 runtime,
                 self.execution(.{ .task = value.task, .work = value.id }),
             );
-            self.active = .{
+            Lifecycle.install(self, .{
                 .task = value.task,
                 .subject = .{ .work = value.id },
                 .execution_revision = value.execution_revision,
                 .realization_revision = value.realization_revision,
                 .outer_operation = if (value.outer_operation) |pending| pending.capsule else null,
                 .driver = .{ .work = driver },
-            };
+            });
             return driver;
         }
         fn workspaceResultValue(

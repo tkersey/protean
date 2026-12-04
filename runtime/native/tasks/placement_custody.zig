@@ -8,6 +8,7 @@ const workspace = @import("../workspace_state.zig");
 const archive_api = @import("../archive.zig");
 const task_types = @import("types.zig");
 const SelectedRuntime = task_types.SelectedRuntime;
+const Active = task_types.Active;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -214,10 +215,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             // Retire before publication. If retirement fails, nothing has been
             // offered and the sole source retains its prior ownership.
-            if (self.active) |active| if (std.meta.eql(active.task, subject.task) and
+            try Lifecycle.retireOwned(self, a, .{
+                .task = subject.task,
+                .work = subject.work,
+            }, placed);
+        }
+        fn placed(active: Active, subject: workspace.Subject) bool {
+            return std.meta.eql(active.task, subject.task) and
                 ((active.subject != .work and subject.work == null) or (active.subject == .work and
-                    std.meta.eql(@as(?state.Digest, active.subject.work), subject.work))))
-                try retire(self, a);
+                    std.meta.eql(@as(?state.Digest, active.subject.work), subject.work)));
         }
         fn requireSettledPlacementMoves(
             self: *Self,

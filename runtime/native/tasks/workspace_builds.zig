@@ -416,9 +416,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     defer a.free(ancestor);
                     const code = try store(self).object(a, d.code, null);
                     defer a.free(code);
+                    var program = try self.workspaceProgram(a, parent.id, candidate.value.program);
+                    defer program.deinit();
+                    const image = try store(self).object(a, program.value.description.image, null);
+                    defer a.free(image);
                     return contracts.encodeOwned(build_job.Input, a, .{ .validate = .{
                         .ancestor = .{ .bytes = ancestor },
                         .candidate = .{ .bytes = code },
+                        .image = .{ .bytes = image },
                         .candidate_ref = candidate.value.artifact,
                         .program = candidate.value.program,
                         .guest = d.guest,
@@ -922,7 +927,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 task_id,
                 value,
             );
-            try Programs.retainExecutionRuntime(self, admitted, manifest);
+            _ = try Programs.retainExecutionRuntime(self, admitted, manifest);
             return artifact;
         }
         fn semanticCandidateDescription(

@@ -277,7 +277,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const db = store(self);
             try db.writing();
             if ((placement == null and db.head.generation != 0) or
-                self.active != null or self.runnable.items.len != 0) return error.NonEmptyNamespace;
+                self.active != null or self.residents.count != 0 or
+                self.runnable.items.len != 0) return error.NonEmptyNamespace;
             var rows = try db.database.prepare("SELECT id FROM tasks LIMIT 2", &.{});
             defer rows.deinit();
             if (try rows.step() == .done) return .empty;

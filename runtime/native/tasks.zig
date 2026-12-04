@@ -44,7 +44,10 @@ const Active = task_types.Active;
 const CompilerFact = task_types.CompilerFact;
 const PlacementJob = task_types.PlacementJob;
 const PlacementPending = task_types.PlacementPending;
-const RuntimeCache = task_types.RuntimeCache;
+const RuntimeCaches = task_types.RuntimeCaches;
+
+const TestCount = if (@import("builtin").is_test) u64 else void;
+const test_count_zero: TestCount = if (@import("builtin").is_test) 0 else {};
 
 pub var isolated_checks: if (@import("builtin").is_test) ?*kosmos.Checks else void =
     if (@import("builtin").is_test) null else {};
@@ -65,6 +68,7 @@ pub fn Service(comptime Types: type) type {
         owns_roots: bool,
         certifier: ?*certification.Owner = null,
         active: ?Active = null,
+        residents: task_types.Residents = .{},
         /// Only this process's explicit admissions/resumes are runnable. Merely
         /// opening a namespace never resumes a persisted task.
         runnable: std.ArrayList(workspace.Subject) = .empty,
@@ -87,11 +91,9 @@ pub fn Service(comptime Types: type) type {
         placement_job: ?PlacementJob = null,
         checked_workspace_programs: std.AutoHashMapUnmanaged(state.Digest, u64) = .empty,
         checked_workspace_runtimes: std.AutoHashMapUnmanaged(CompilerFact, u64) = .empty,
-        runtime_cache: ?RuntimeCache = null,
-        execution_runtime_admissions: if (@import("builtin").is_test) u64 else void =
-            if (@import("builtin").is_test) 0 else {},
-        runtime_compiler_validations: if (@import("builtin").is_test) u64 else void =
-            if (@import("builtin").is_test) 0 else {},
+        runtime_cache: RuntimeCaches = .{},
+        execution_runtime_admissions: TestCount = test_count_zero,
+        runtime_compiler_validations: TestCount = test_count_zero,
         compiler_facts: ?*CompilerFacts = null,
         root_drive_probe: if (@import("builtin").is_test) ?*const fn () anyerror!void else void =
             if (@import("builtin").is_test) null else {},

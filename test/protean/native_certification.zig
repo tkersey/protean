@@ -5511,3 +5511,354 @@ test "native_certification. a superseding publication surrenders only its own su
     try std.testing.expectEqual(0, returned.spent);
     try std.testing.expectEqual(reserved.selections, returned.selections);
 }
+
+const raw_kosmos = @import("kosmos");
+
+const PlanHold = struct {
+    var released: std.atomic.Value(bool) = .init(true);
+    var entered: std.atomic.Value(u32) = .init(0);
+
+    fn hold() void {
+        _ = entered.fetchAdd(1, .acq_rel);
+        for (0..1 << 36) |_| {
+            if (released.load(.acquire)) return;
+            std.atomic.spinLoopHint();
+        }
+    }
+};
+
+fn planBuilds(service: *OwnerService) u64 {
+    return raw_kosmos.Diagnostics.checkStatistics(service.workChecks()).plans.builds;
+}
+
+fn listDocument(owned: *Owned, scratch: std.mem.Allocator) ![]u8 {
+    return native.source_records.encode(scratch, try workspace_sources.listLength(&owned.builder));
+}
+
+fn listInput(scratch: std.mem.Allocator, comptime length: usize) ![]u8 {
+    const input = try scratch.alloc(u8, length * 9 + 1);
+    var writer: horos.data.wire.Writer = .{ .output = input };
+    for (0..length) |index| {
+        try writer.natural(1);
+        try writer.fixed(u64, @intCast(index));
+    }
+    try writer.natural(0);
+    return input;
+}
+
+fn selectedPolicy(service: *OwnerService, roots: *[1][32]u8) void {
+    service.profile.semantic_construction = .{
+        .roots = roots,
+        .checkers = &.{raw_kosmos.Compiler.checker_identity},
+        .guard = true,
+    };
+}
+
+fn label(scratch: std.mem.Allocator, name: []const u8, index: usize) ![]u8 {
+    return std.fmt.allocPrint(scratch, "{s}-{d}", .{ name, index });
+}
+
+fn advanceWork(
+    service: *OwnerService,
+    scratch: std.mem.Allocator,
+    started: Started,
+    turn: usize,
+) !void {
+    const before = try service.workspaceWork(scratch, started.task, started.work);
+    _ = try service.workspaceControl(
+        scratch,
+        try label(scratch, "turn", turn),
+        started.task,
+        started.work,
+        before.value.execution_revision,
+        before.value.control_revision,
+        .advance,
+    );
+}
+
+fn finishWork(
+    service: *OwnerService,
+    scratch: std.mem.Allocator,
+    started: Started,
+    first: usize,
+) ![]const u8 {
+    for (first..first + 128) |turn| {
+        const current = try service.workspaceWork(scratch, started.task, started.work);
+        if (current.value.terminal()) {
+            const result = current.value.result orelse return error.WorkFailed;
+            return service.namespace.store.object(scratch, result, null);
+        }
+        try advanceWork(service, scratch, started, turn);
+    }
+    return error.WorkDidNotFinish;
+}
+
+fn selectedWork(
+    service: *OwnerService,
+    scratch: std.mem.Allocator,
+    started: Started,
+    name: []const u8,
+    program: [32]u8,
+    runtime: [32]u8,
+) !Started {
+    const base = try service.workspaceWork(scratch, started.task, started.work);
+    const input = base.value.input_value orelse return error.MissingInput;
+    const reply = try service.workspaceCommand(scratch, name, started.task, .{ .work = .{
+        .start = .{
+            .program = try workspace_support.workspaceRef(scratch, .program, program),
+            .input = .{
+                .reference = try workspace_support.workspaceRef(scratch, .value, input.digest),
+            },
+            .policy = .{},
+            .runtime = .{
+                .selected = try workspace_support.workspaceRef(scratch, .runtime, runtime),
+            },
+        },
+    } });
+    if (reply.disposition != .observed) return error.SelectedStartRejected;
+    const observed = reply.observation_json.bytes;
+    const json = (try native.json.parseAsset(scratch, observed, observed.len)).value;
+    const ref = try native.values.fromJson(
+        protean.contracts.workspace.Ref,
+        scratch,
+        json.object.get("work") orelse return error.MissingWork,
+    );
+    var work: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&work, ref.id.bytes);
+    return .{ .task = started.task, .work = work };
+}
+
+const Specialized = struct { base: Started, program: [32]u8, runtime: [32]u8 };
+
+fn specializedAgent(
+    service: *OwnerService,
+    scratch: std.mem.Allocator,
+    document: []const u8,
+    roots: *[1][32]u8,
+    index: usize,
+) !Specialized {
+    const submitted = try service.submit(scratch, try label(scratch, "agent", index), .{ 25, 5 });
+    const task = submitted.receipt.task;
+    var diagnostic: native.program_construction.Diagnostic = .{};
+    const built = try service.workspaceBuild(
+        scratch,
+        try label(scratch, "build", index),
+        task,
+        document,
+        &diagnostic,
+    );
+    const program = built.receipt.workspace.?;
+    const input = try listInput(scratch, 64);
+    const base = try service.workspaceStart(
+        scratch,
+        try label(scratch, "base", index),
+        task,
+        program,
+        input,
+        .{},
+    );
+    const specialized = try service.workspaceSpecialize(
+        scratch,
+        try label(scratch, "specialize", index),
+        task,
+        program,
+    );
+    const cached = service.runtime_cache.latest() orelse return error.MissingRuntime;
+    roots[0] = try service.roots.host().approvedRootIdentity(cached.artifact);
+    return .{
+        .base = .{ .task = task, .work = base.receipt.workspace.? },
+        .program = program,
+        .runtime = specialized.receipt.workspace.?,
+    };
+}
+
+fn awaitPlanHold() !void {
+    const io = std.testing.io;
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 300_000;
+    while (PlanHold.entered.load(.acquire) == 0) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline)
+            return error.PlanBuildDidNotStart;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
+fn settlePreparation(service: *OwnerService, subject: native.workspace.Subject) !void {
+    const io = std.testing.io;
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 300_000;
+    while (service.preparations.blocks(subject)) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline)
+            return error.PreparationDidNotFinish;
+        _ = try service.preparations.advance();
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
+test "native_certification. a held plan lets another subject run and is adopted by lookup" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    try heldPlanBuild(&service, &owned, arena.allocator());
+}
+
+fn heldPlanBuild(service: *OwnerService, owned: *Owned, scratch: std.mem.Allocator) !void {
+    var roots: [1][32]u8 = .{@splat(0)};
+    selectedPolicy(service, &roots);
+    const peer = try startWorkspace(service, owned, scratch);
+    const task = (try service.submit(scratch, "specializing", .{ 25, 5 })).receipt.task;
+    var diagnostic: native.program_construction.Diagnostic = .{};
+    const document = try listDocument(owned, scratch);
+    const built = try service.workspaceBuild(scratch, "build-held", task, document, &diagnostic);
+    const program = built.receipt.workspace.?;
+    const input = try listInput(scratch, 32);
+    const base = try service.workspaceStart(scratch, "start-held", task, program, input, .{});
+    const builds = planBuilds(service);
+    PlanHold.released.store(false, .release);
+    PlanHold.entered.store(0, .release);
+    native.testing.workspace_build.building = PlanHold.hold;
+    defer native.testing.workspace_build.building = null;
+    defer PlanHold.released.store(true, .release);
+    const subject: native.workspace.Subject = .{ .task = task };
+    service.preparations.current = subject;
+    const pending = service.workspaceSpecialize(scratch, "specialize-held", task, program);
+    service.preparations.current = null;
+    try std.testing.expectError(error.PreparationPending, pending);
+    _ = try service.preparations.advance();
+    try awaitPlanHold();
+    try advanceWork(service, scratch, peer, 0);
+    try std.testing.expect(service.preparations.blocks(subject));
+    try std.testing.expectEqual(builds, planBuilds(service));
+    PlanHold.released.store(true, .release);
+    try settlePreparation(service, subject);
+    const specialized = try service.workspaceSpecialize(scratch, "specialize-held", task, program);
+    try std.testing.expectEqual(builds + 1, planBuilds(service));
+    const hits = planHits(service);
+    const cached = service.runtime_cache.latest() orelse return error.MissingRuntime;
+    roots[0] = try service.roots.host().approvedRootIdentity(cached.artifact);
+    const started: Started = .{ .task = task, .work = base.receipt.workspace.? };
+    const runtime = specialized.receipt.workspace.?;
+    const selected = try selectedWork(service, scratch, started, "held-start", program, runtime);
+    try advanceWork(service, scratch, selected, 1);
+    try std.testing.expectEqual(builds + 1, planBuilds(service));
+    try std.testing.expect(planHits(service) > hits);
+    const active = service.active orelse return error.MissingResident;
+    try std.testing.expectEqualDeep(selected.work, active.subject.work);
+}
+
+fn planHits(service: *OwnerService) u64 {
+    return raw_kosmos.Diagnostics.checkStatistics(service.workChecks()).plans.hits;
+}
+
+test "native_certification. subjects alternating within the bound reopen and admit nothing" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    try alternatingResidents(&service, &owned, arena.allocator());
+}
+
+fn alternatingResidents(service: *OwnerService, owned: *Owned, scratch: std.mem.Allocator) !void {
+    var roots: [1][32]u8 = .{@splat(0)};
+    selectedPolicy(service, &roots);
+    const document = try listDocument(owned, scratch);
+    const admissions = service.execution_runtime_admissions;
+    var works: [2]Started = undefined;
+    for (&works, 0..) |*work, index| {
+        const agent = try specializedAgent(service, scratch, document, &roots, index);
+        const name = try label(scratch, "selected", index);
+        work.* = try selectedWork(service, scratch, agent.base, name, agent.program, agent.runtime);
+    }
+    try std.testing.expectEqual(admissions + 1, service.execution_runtime_admissions);
+    const releases = service.scheduling.resident_releases;
+    const opens = service.scheduling.resident_opens;
+    for (0..100) |turn| try advanceWork(service, scratch, works[turn % 2], turn);
+    try std.testing.expectEqual(releases, service.scheduling.resident_releases);
+    try std.testing.expectEqual(opens, service.scheduling.resident_opens);
+    try std.testing.expectEqual(admissions + 1, service.execution_runtime_admissions);
+}
+
+test "native_certification. a full resident table parks the oldest without an open attempt" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    try boundedResidents(&service, &owned, arena.allocator());
+}
+
+fn boundedResidents(service: *OwnerService, owned: *Owned, scratch: std.mem.Allocator) !void {
+    service.residents.limit = 3;
+    const attempted = try parkWorkspaceTurn(service, owned);
+    const opened = (service.active orelse return error.MissingResident).driver;
+    try std.testing.expect(opened.attemptOpen());
+    var diagnostic: native.program_construction.Diagnostic = .{};
+    const document = try listDocument(owned, scratch);
+    const task = attempted.task;
+    const built = try service.workspaceBuild(scratch, "build-bounded", task, document, &diagnostic);
+    const program = built.receipt.workspace.?;
+    var works: [3]Started = undefined;
+    works[0] = try listWork(service, scratch, task, program, 1);
+    works[1] = try listWork(service, scratch, task, program, 2);
+    const evicted = try service.namespace.store.recordBytes(
+        scratch,
+        "workspace_work",
+        works[0].work,
+        works[0].task,
+    ) orelse return error.MissingWork;
+    const kept = (service.active orelse return error.MissingResident).driver;
+    works[2] = try listWork(service, scratch, task, program, 3);
+    try advanceWork(service, scratch, works[2], 0);
+    try std.testing.expectEqual(service.residents.limit, service.residents.count + 1);
+    const second = service.residents.owner(.{ .task = works[1].task, .work = works[1].work }) orelse
+        return error.SecondParked;
+    try std.testing.expectEqual(kept, service.residents.entries[second].active.driver);
+    const held = service.residents.owner(.{ .task = attempted.task, .work = attempted.work }) orelse
+        return error.AttemptParked;
+    try std.testing.expectEqual(opened, service.residents.entries[held].active.driver);
+    try std.testing.expect(service.residents.owner(.{
+        .task = works[0].task,
+        .work = works[0].work,
+    }) == null);
+    const unchanged = try service.namespace.store.recordBytes(
+        scratch,
+        "workspace_work",
+        works[0].work,
+        works[0].task,
+    ) orelse return error.MissingWork;
+    try std.testing.expectEqualSlices(u8, evicted, unchanged);
+    _ = try drain(service);
+    try settleParkedTurn(service, attempted);
+    const reopened = try finishWork(service, scratch, works[0], 100);
+    const finished = try finishWork(service, scratch, works[1], 300);
+    try std.testing.expectEqualSlices(u8, finished, reopened);
+}
+
+fn listWork(
+    service: *OwnerService,
+    scratch: std.mem.Allocator,
+    task: [16]u8,
+    program: [32]u8,
+    index: usize,
+) !Started {
+    const input = try listInput(scratch, 32);
+    const name = try label(scratch, "start", index);
+    const started = try service.workspaceStart(scratch, name, task, program, input, .{});
+    return .{ .task = task, .work = started.receipt.workspace.? };
+}
