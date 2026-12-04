@@ -863,6 +863,7 @@ pub const Driver = opaque {
         kosmos.ownProducer(published.producer) catch |err| {
             output.free(published.outcome.encoded);
             owner.parent.free(checkpoint.state);
+            if (published.evidence) |sealed| owner.parent.free(sealed.record);
             return err;
         };
         self.clearReceipt();
@@ -885,7 +886,7 @@ pub const Driver = opaque {
             .trace = published.trace,
             .guest_work = published.guest_work,
             .segment = segment,
-            .certified = try self.certified(),
+            .certified = try self.certified(published.evidence),
         };
     }
 
@@ -1016,7 +1017,8 @@ pub const Driver = opaque {
         const owner = self.storage();
         const armed = owner.armed orelse return null;
         const host = owner.host();
-        const evidence_bytes = try Certification.evidence(host, owner.resident, output, armed.key);
+        const evidence_bytes =
+            try Certification.takeRecord(host, owner.resident, output, armed.key);
         owner.armed = null;
         const record = evidence_bytes orelse {
             defer self.relinquish();
@@ -1025,12 +1027,30 @@ pub const Driver = opaque {
         };
         return .{ .key = armed.key, .pair = armed.pair, .record = record };
     }
-    fn certified(self: *Driver) !?Certified {
+    fn handed(self: *Driver, handover: ?kosmos.Evidence) !?Attempt {
         const owner = self.storage();
-        if (owner.owned == null) return null;
+        const armed = owner.armed orelse {
+            std.debug.assert(handover == null);
+            return null;
+        };
+        owner.armed = null;
+        const record = handover orelse {
+            defer self.relinquish();
+            try self.surrender(armed.key);
+            return null;
+        };
+        std.debug.assert(std.meta.eql(record.key, armed.key));
+        return .{ .key = armed.key, .pair = armed.pair, .record = record.record };
+    }
+    fn certified(self: *Driver, handover: ?kosmos.Evidence) !?Certified {
+        const owner = self.storage();
+        if (owner.owned == null) {
+            std.debug.assert(handover == null);
+            return null;
+        }
         std.debug.assert(owner.evidence == null);
         defer owner.omission = null;
-        const attempt = try self.evidence(owner.parent);
+        const attempt = try self.handed(handover);
         if (attempt) |value| owner.evidence = value.record;
         if (attempt == null and try formOf(owner.host(), owner.resident) != .core) return null;
         const executing = try Certification.executing(owner.host(), owner.resident);

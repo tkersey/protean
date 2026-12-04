@@ -1730,8 +1730,10 @@ pub fn armedRecord(
     try owner.host.beginAdvance(resident, .none, 1, null).result;
     try std.testing.expectEqual(.suspended, try owner.host.pump(resident, 1).result);
     try std.testing.expect((try owner.host.pump(resident, std.math.maxInt(u64)).result) == .cut);
-    _ = try owner.host.publish(resident, .{ .encoded = a }, .none, .{ .quantum = 0 }).result;
-    return (try Certification.evidence(owner.host, resident, a, key)).?;
+    const published = try owner.host.publish(resident, .{ .encoded = a }, .none, .{
+        .quantum = 0,
+    }).result;
+    return published.evidence.?.record;
 }
 
 pub fn onlyJob(owner: *certification.Owner) !certification.Job {
@@ -4342,7 +4344,7 @@ fn capturedRefusal(
         if (published.checkpoint) |checkpoint| a.free(checkpoint.state);
         return error.ExpectedSemanticRefusal;
     } else |err| try std.testing.expectEqual(error.InvalidState, native.kosmos.Scope.code(err));
-    const bytes = (try Certification.evidence(owner.host, resident, a, key)).?;
+    const bytes = (try Certification.takeRecord(owner.host, resident, a, key)).?;
     try certifier.refuse(certifier.context, adaptive_subject, .{ .captured = .{
         .key = key,
         .pair = pair,

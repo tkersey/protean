@@ -3,39 +3,39 @@
   "status": "released-integration",
   "boundary": {
     "repository": "tkersey/horos",
-    "commit": "444e628ee61be62748a316c2f5fb6f95630df045",
-    "gitTree": "c6bad2d5e9e37443ac42794b1f316014ddc30cc2",
+    "commit": "b5e28c17fc54861e24f3b03f3e2242400a35ac70",
+    "gitTree": "6d068aa72bfa2d44d3eb1f5ce5cfa080a0f51ced",
     "version": "9.0.0",
     "source": {
-      "inventorySha256": "900aa082be2324805c5e02e616a327e397a314831fd58e971a45e98e25dbe104",
+      "inventorySha256": "7082a828fae5e2c1fd768dedccac0cc88ee0e3c62620d9ba3af0af01783e9a09",
       "entries": 500,
-      "bytes": 7107702
+      "bytes": 7114968
     },
     "archive": {
-      "url": "https://github.com/tkersey/horos/archive/444e628ee61be62748a316c2f5fb6f95630df045.tar.gz",
-      "sha256": "376e9420c30d01a569a2a080e48e8a80253b44a9a01851b3cf39873a6d4afd64",
-      "bytes": 1360886,
+      "url": "https://github.com/tkersey/horos/archive/b5e28c17fc54861e24f3b03f3e2242400a35ac70.tar.gz",
+      "sha256": "a49e4ff9607f43edf4b090f1a86467b68770303715002464a73662fa92b0685e",
+      "bytes": 1362337,
       "origin": "GitHub commit archive authenticated against the complete Git tree."
     },
     "authentication": "Complete public archive paths, Git blob identities and executable modes authenticated against the recorded Git tree.",
     "package": {
-      "zigHash": "horos-9.0.0-flclaKj_XwDb_3WCXnbI0xGjeKz9bLLktbKPbyreQR4F",
+      "zigHash": "horos-9.0.0-flclaAocYACbKaGyQz0Nmq36XpoBbGXdrnAUegDZPnyg",
       "defaultProfile": "zig-managed",
       "profiles": {
         "zig-managed": {
-          "inventorySha256": "a97c2f0dfa98ad728b03c0cd4f38894995aa4d2b1fe0138589c3bc09af52a3bb",
+          "inventorySha256": "a8a37ea1df0f4434652bcf6e7115c7ae6b7d74e0f59605307030316f9fb4d229",
           "entries": 484,
-          "bytes": 6291368
+          "bytes": 6298634
         },
         "archive-extracted": {
-          "inventorySha256": "96015f5b13e7564fe19a6914ffeed2fa39cfa8c72b1cfd1ee0f1478ab10757d0",
+          "inventorySha256": "83c0e3c0a6e6db14322dab1ce58328ecf94a68fd7371a89e4cf6d49933ca8e4f",
           "entries": 484,
-          "bytes": 6291368
+          "bytes": 6298634
         }
       },
       "archive": {
-        "sha256": "0d65831bf7fbdd3f9050b2f0b0eea442bad3aa26170ed1c23ef4591816ecece2",
-        "bytes": 1208576
+        "sha256": "84cb2fc977f76d8156e4c0ce395ef751df3dcd59e4759abca6fb1e6a5559298a",
+        "bytes": 1210080
       }
     },
     "api": {
@@ -129,34 +129,34 @@
   },
   "world": {
     "repository": "tkersey/kosmos",
-    "commit": "b70fe39ae3ed4dd4f4cc4f05a5247ce46bcfba5f",
-    "gitTree": "e1b4e463a089bbccfdd3998b1c46309f741f098d",
+    "commit": "63bb55f6de7cfa2b40bb78a675ccd88ec2795a28",
+    "gitTree": "35ba6631000b68f7c90803e7f4fc4a42ae2a88af",
     "version": "10.0.0",
     "source": {
-      "inventorySha256": "9f81c0f6dc84056ffd2ddf244db2497ecbf06c541fef89aeb9a934ec004066c8",
-      "entries": 525,
-      "bytes": 7768887
+      "inventorySha256": "f27671ac00a07b8fb6f287dd5e55c6b34075a68bb08e1936966c2643d50d6863",
+      "entries": 539,
+      "bytes": 7985403
     },
     "archive": {
-      "url": "https://github.com/tkersey/kosmos/archive/b70fe39ae3ed4dd4f4cc4f05a5247ce46bcfba5f.tar.gz",
-      "sha256": "fa98fcbedacd311ac6feb1866f0344335bb267a7114e3428f03bd4ea85f9a08e",
-      "bytes": 2032157,
+      "url": "https://github.com/tkersey/kosmos/archive/63bb55f6de7cfa2b40bb78a675ccd88ec2795a28.tar.gz",
+      "sha256": "06dcce316262634c40cf268d64e398b6e3b252d383f70ee78a29e1852c3ac49c",
+      "bytes": 2075550,
       "origin": "GitHub commit archive authenticated against the complete Git tree."
     },
     "authentication": "Complete public archive paths, Git blob identities and executable modes authenticated against the recorded Git tree.",
     "package": {
-      "zigHash": "kosmos-10.0.0-vcJNBxg_dAADxX5pbU-2BZD-vwSwkU4L7SVVuOSse6ux",
+      "zigHash": "kosmos-10.0.0-vcJNB5uLdwCizLbww_pdDyHbirS2q5Uap8oS898z5nkX",
       "defaultProfile": "zig-managed",
       "profiles": {
         "zig-managed": {
-          "inventorySha256": "74a7e514ecf0f5876f68cf9f8b8a8f73d861651bf2af0efa78224d72428e45ba",
-          "entries": 494,
-          "bytes": 7618328
+          "inventorySha256": "faeb4663554d593c806ac427d9f9cd8b5e899131135b9ff29e8d7c98cb835a60",
+          "entries": 507,
+          "bytes": 7834523
         },
         "archive-extracted": {
-          "inventorySha256": "c2a23239bd0655781bf2ac689451b11c85d2c65905e2445acb81ac7103f18d05",
-          "entries": 494,
-          "bytes": 7618328
+          "inventorySha256": "e278fb9809dd258c457cdf457a78bec61924a141b0262d5c9f9e3c2ec0048a1c",
+          "entries": 507,
+          "bytes": 7834523
         }
       }
     }
