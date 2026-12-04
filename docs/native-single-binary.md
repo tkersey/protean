@@ -331,6 +331,50 @@ Once Kosmos lists 65 fences it reports every pair fenced, so every unchecked
 exposure becomes suspect. Release builds compile Kosmos's packaged core ahead
 of time (`-Dahead`); other builds run it on the compiled tier.
 
+### Export promoted runtimes
+
+An operator can export the busiest eligible runtimes from a deployment's namespace:
+
+```sh
+protean promote export /absolute/path/to/promotions --offline --state-dir PATH
+```
+
+Each settled rewritten publication counts once for its runtime, including a
+publication released after a hold. Eligibility takes at least 1,000 such
+publications across at least two certification owner sessions. Existing
+namespaces start collecting session and usage counts with this version.
+At least one compiled pair must have finished 32 probation comparisons. That
+pair is evidence that Kosmos ran a compiled plan. A fence under any compiler
+or a suspect exposure disqualifies the runtime. At 65 fences Kosmos fences
+every pair. The stored runtime bytes must be available, and the packaged core
+is excluded because release builds already compile it. Selection takes up to
+four entries by publications since the preceding export, with ties broken by
+ascending SHA-256.
+
+The command prints one JSON line. An empty selection prints `{"entries":[]}`
+and leaves the destination and watermark untouched. Otherwise `generation`
+is the SHA-256 of the canonical `manifest.json`, `entries` lists artifact
+digests in rank order, and `roots` names the build input. Each generation holds
+`manifest.json` beside `roots/<sha256>.kar`. The manifest names the preceding
+generation and approved root and records the three counts for each entry.
+Only the operator command writes generations.
+
+Selection saves a pending manifest and opens the next counting interval in
+one transaction. That manifest fixes the eligibility and order for the pending
+generation. The command syncs the runtime files and manifest in a partial
+directory, renames it to the generation id, syncs the parent, then commits the
+watermark. After interruption, rerun the same command against the same directory.
+It rebuilds an unfinished directory or verifies the existing manifest, file
+set and hashes before committing. Publications settled during recovery count
+toward the next export. Two exporters sharing a destination take turns writing
+it. An operator receiving `Busy` can retry the pending export after the other
+writer finishes. Earlier generations remain available for builds.
+
+A promoted build points `-Dahead` at one generation's `roots`. Each derived
+runtime carries the task program used for its own-program proof. Captured
+turns stay in the deployment. A promoted build is for that operator's own
+deployment, whose 32 clean comparisons provide the probation evidence.
+
 A held request is staged under the control revision of the turn that produced
 it: the task revision for a root or a controller boot, and the control revision
 of a workspace work or a controller residual. A resume, message, park or any
@@ -737,7 +781,8 @@ reproduce required Linux CI through Rosetta, QEMU, or an emulated local containe
 Cross-compilation and local emulation do not substitute for the Linux CI result.
 Preserve execution tracing, user/mount/PID isolation, every required assertion,
 the 600-second limit for each local qualification lane, and CI's 900-second
-build and 600-second run stages.
+build and 600-second run stages. The lane that builds the AOT promotion proof
+may run 5,400 seconds so the proof can finish.
 
 `check-protean` checks reusable authoring, compile-time rejections, and independent
 wire fixtures. `check-native` checks native owners plus the adaptive and HTTPS

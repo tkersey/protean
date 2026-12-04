@@ -1171,6 +1171,7 @@ const BuildGraph = struct {
     fn recurrenceDriver(s: *BuildGraph) void {
         const root = s.b.allocator.create(std.Build.Module) catch @panic("out of memory");
         root.init(s.b, .{ .existing = s.adaptive_product.executable.root_module });
+        root.strip = s.optimize != .debug;
         root.import_table = root.import_table.clone(s.b.allocator) catch @panic("out of memory");
         s.studyAssets(root);
         root.addAnonymousImport("study_manifest", .{ .root_source_file = s.study_manifest });
@@ -1453,6 +1454,7 @@ const BuildGraph = struct {
                 s.nativeLaws(suite);
                 s.nativeOwnerRealization(suite);
                 s.nativeAhead(suite);
+                s.nativePromotion(suite);
             }
             s.retainedCheck("native-owner-" ++ group[0], tests);
             s.native_owner_integration.dependOn(checks);
@@ -1479,6 +1481,40 @@ const BuildGraph = struct {
         const tests = s.native_graph.testModuleFiltered(checks, suite, &.{"ahead_certification."});
         if (linuxX86(s.b.graph.host)) tests.use_llvm = false;
         s.retainedCheck("native-ahead", tests);
+    }
+
+    fn nativePromotion(s: *BuildGraph, owner: *std.Build.Module) void {
+        inline for (.{
+            .{ "fixture", "native_promotion. export one workspace child" },
+            .{ "proof", "native_promotion. execute one exported entry" },
+        }) |part| {
+            const name = "native-promotion-" ++ part[0];
+            const proof = comptime std.mem.eql(u8, part[0], "proof");
+            const suite = if (proof) s.b.createModule(.{
+                .root_source_file = s.b.path("test/protean/promotion_proof.zig"),
+                .target = s.native_graph.target orelse s.b.graph.host,
+                .optimize = s.optimize,
+                .strip = false,
+                .link_libc = true,
+                .imports = &.{
+                    .{ .name = "kosmos", .module = s.checked_kosmos },
+                    .{ .name = "horos_data", .module = s.native_graph.data },
+                    .{ .name = "protean_contracts", .module = s.native_graph.contracts },
+                },
+            }) else blk: {
+                const root = s.b.allocator.create(std.Build.Module) catch @panic("out of memory");
+                root.init(s.b, .{ .existing = owner });
+                root.root_source_file = s.b.path("test/protean/promotion_build.zig");
+                break :blk root;
+            };
+            const tests = s.native_graph.compileTests(suite, &.{part[1]});
+            if (linuxX86(s.b.graph.host)) tests.use_llvm = proof;
+            if (proof and s.ahead == null) {
+                const missing = s.b.addFail("promotion proof needs one exported -Dahead entry");
+                tests.step.dependOn(&missing.step);
+            }
+            s.retainedCheck(name, tests);
+        }
     }
 
     fn retainedCheck(s: *BuildGraph, name: []const u8, tests: *std.Build.Step.Compile) void {
@@ -1589,8 +1625,7 @@ const BuildGraph = struct {
     }
 
     fn launchModuleControl(s: *BuildGraph, blind: *std.Build.Step) void {
-        const native_scope = s.b.allocator.create(std.Build.Module) catch @panic("out of memory");
-        native_scope.init(s.b, .{ .existing = s.checked_environment });
+        const native_scope = s.nativeTestRoot(s.checked_environment);
         native_scope.root_source_file = s.b.path("test/compile_fail/realization_launch_module.zig");
         const launch_import = s.b.addObject(.{
             .name = "realization_launch_module",
@@ -1618,7 +1653,8 @@ const BuildGraph = struct {
             "read-only namespace task audit",
         });
         if (linuxX86(s.b.graph.host)) tests.use_llvm = false;
-        const audit = s.native_graph.testModuleFiltered(check, s.checked_environment, &.{
+        const root = s.nativeTestRoot(s.checked_environment);
+        const audit = s.native_graph.testModuleFiltered(check, root, &.{
             "namespace read-only audit",
             "non-transmission evidence",
         });
@@ -1707,25 +1743,20 @@ const BuildGraph = struct {
         return if (linuxX86(s.b.graph.host)) false else null;
     }
 
+    fn nativeTestRoot(s: *BuildGraph, source: *std.Build.Module) *std.Build.Module {
+        const root = s.b.allocator.create(std.Build.Module) catch @panic("out of memory");
+        root.init(s.b, .{ .existing = source });
+        root.strip = s.optimize != .debug;
+        return root;
+    }
+
     fn nativeCrash(s: *BuildGraph) void {
         // Zig does not collect test declarations from named dependency modules.
         // Run the runtime's own root explicitly; the integration root above
         // independently exercises its public task owner with authored programs.
-        const native_unit_tests = s.b.allocator.create(
-            std.Build.Module,
-        ) catch @panic(
-            "out of memory",
-        );
-        native_unit_tests.init(s.b, .{ .existing = s.checked_environment });
-        native_unit_tests.optimize = s.optimize;
+        const native_unit_tests = s.nativeTestRoot(s.checked_environment);
         _ = s.native_graph.testModule(s.native_owner_support, native_unit_tests);
-        const evaluator_unit_tests = s.b.allocator.create(
-            std.Build.Module,
-        ) catch @panic(
-            "out of memory",
-        );
-        evaluator_unit_tests.init(s.b, .{ .existing = s.checked_launch });
-        evaluator_unit_tests.optimize = s.optimize;
+        const evaluator_unit_tests = s.nativeTestRoot(s.checked_launch);
         _ = s.native_graph.testModule(s.native_owner_support, evaluator_unit_tests);
         const crash_module = s.native_graph.module("test/protean/native_recovery_crash.zig");
         crash_module.strip = s.optimize != .debug;
@@ -1896,7 +1927,6 @@ fn nativeEnvironment(
         .root_source_file = b.path("runtime/native/executor.zig"),
         .target = target,
         .optimize = optimize,
-        .strip = optimize != .debug,
         .imports = &.{
             .{ .name = "kosmos", .module = kosmos },
             .{ .name = "protean_launch", .module = launch },
@@ -1907,7 +1937,6 @@ fn nativeEnvironment(
         .root_source_file = b.path("runtime/native/root.zig"),
         .target = target,
         .optimize = optimize,
-        .strip = optimize != .debug,
         .link_libc = true,
         .imports = &.{
             .{ .name = "kosmos", .module = kosmos },
@@ -1977,7 +2006,6 @@ fn launchModule(
         .root_source_file = b.path("runtime/native/driver.zig"),
         .target = target,
         .optimize = optimize,
-        .strip = optimize != .debug,
         .imports = &.{
             .{ .name = "kosmos", .module = kosmos },
             .{ .name = "horos_data", .module = data },

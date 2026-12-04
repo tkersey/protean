@@ -32,11 +32,13 @@ const selection = flags.get('--group')?.split(',') ?? null;
 const laneName = flags.get('--lane') ?? null;
 const mode = flags.has('--build-only') ? 'build' : flags.has('--prebuilt') ? 'run' : 'full';
 const artifacts = mode === 'full' ? null : resolve(flags.get('--build-only') ?? flags.get('--prebuilt'));
-const budgetSeconds = Number(flags.get('--budget-seconds') ?? 600);
+const explicitBudget = flags.has('--budget-seconds') ? Number(flags.get('--budget-seconds')) : null;
+const promotionBuildBudget = 5400;
+const budgetSeconds = explicitBudget ?? 600;
 assert(!(selection && laneName) && !(flags.has('--build-only') && flags.has('--prebuilt')) &&
   (selection?.every(Boolean) ?? true) && Number.isInteger(budgetSeconds) && budgetSeconds > 0 &&
-  budgetSeconds <= 900, usage);
-const budget = budgetSeconds * 1000;
+  budgetSeconds <= promotionBuildBudget, usage);
+
 const source = realpathSync(resolve(import.meta.dirname, '../..'));
 const measuredHost = mac ? 'macOS arm64' : 'Linux x86-64';
 const recorded = JSON.parse(readFileSync(join(source, 'tools/native/qualification_groups.json')));
@@ -49,7 +51,7 @@ const controller = new AbortController();
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'])
   process.once(signal, () => controller.abort(new Error(signal)));
 
-function sharedDeadline() {
+function buildStart() {
   let pid = process.ppid, age = 0;
   while (pid > 1) {
     let row;
@@ -61,15 +63,14 @@ function sharedDeadline() {
     age = (Number(days ?? 0) * 86400 + time.split(':').reduce((a, b) => a * 60 + Number(b), 0) + 1) * 1000;
     pid = Number(match[1]);
   }
-  return started + budget - age;
+  return started - age;
 }
-const deadline = sharedDeadline();
-const origin = deadline - budget;
-let activeDeadline = deadline;
+const origin = buildStart();
+let activeDeadline = origin + (explicitBudget ?? 600) * 1000;
 const identityKeys = ['program_sha256', 'application_assets_sha256', 'dependencies', 'compiler', 'target',
   'artifact_zig_backend'];
 const git = (cwd, ...args) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-C', cwd, ...args],
-  {env, encoding: 'utf8', timeout: Math.max(1, Math.ceil(Math.min(budget, activeDeadline - performance.now())))}).trimEnd();
+  {env, encoding: 'utf8', timeout: Math.max(1, Math.ceil(activeDeadline - performance.now()))}).trimEnd();
 const clean = cwd => {
   assert.equal(git(cwd, 'status', '--porcelain', '--untracked-files=all',
     '--ignore-submodules=none'), '', 'qualification requires the complete committed candidate');
@@ -167,6 +168,23 @@ function inventory(work, prefix, outputs = artifacts ?? prefix) {
   ahead('product', buildIn(product, 'protean'));
   ahead('ahead-tests', buildIn(home('ahead-tests'), 'build-native-ahead-check'));
   add('ahead', grouped('ahead-tests', 'native-ahead', [['ahead_certification.', 'native_ahead_tests.']]), ['ahead-tests']);
+  const promotions = join(home('promotion-tests'), 'generations');
+  const fixture = join(prefix, 'promotion-fixture');
+  const fixtureCommand = [process.execPath, 'tools/native/qualification_tests.mjs',
+    join(fixture, 'verification/native-promotion-fixture'), JSON.stringify([['native_promotion.']])];
+  add('promotion-fixture', buildIn(fixture, 'build-native-promotion-fixture-check'), ['setup']);
+  add('promotion-export', fixtureCommand, ['promotion-fixture']);
+  add('promotion-tests', () => {
+    const generations = readdirSync(promotions);
+    assert.equal(generations.length, 1, 'the fixture must export one generation');
+    assert.match(generations[0], /^[0-9a-f]{64}$/);
+    const roots = join(promotions, generations[0], 'roots');
+    const names = readdirSync(roots);
+    assert.equal(names.length, 1, 'the promotion proof compiles one exported entry');
+    assert.match(names[0], /^[0-9a-f]{64}\.kar$/);
+    return buildIn(home('promotion-tests'), 'build-native-promotion-proof-check', '-Dahead=' + roots);
+  }, ['promotion-export'], home('promotion-tests'));
+  add('promotion', grouped('promotion-tests', 'native-promotion-proof', [['native_promotion.']]), ['promotion-tests']);
   built('laws-tests', buildIn(home('laws-tests'), 'build-native-laws-check', 'check-realization-blind'));
   add('laws', grouped('laws-tests', 'native-laws', groups.laws), ['laws-tests']);
   if (mac) add('native-build-and-tests', buildIn(home('native-checks'), 'check-protean', 'check-native-hash',
@@ -194,7 +212,7 @@ function inventory(work, prefix, outputs = artifacts ?? prefix) {
   const full = hostLanes.length ? hostLanes : [{name: 'full', groups: ['tigerstyle', 'tigerstyle-integration',
     'setup', 'authoring-https', 'product', 'laws', 'direct-product', 'direct-smoke', 'native-smoke',
     'native-placement', 'realization-placement', 'ahead', 'downstream-identity']}];
-  return {commands, full, product};
+  return {commands, full, product, promotions};
 }
 
 function selected(commands, names) {
@@ -249,7 +267,7 @@ try {
   const directory = join(slots, 'checkout-' + lease.slot);
   mkdirSync(directory, {recursive: true});
   const work = checkout(directory, candidate);
-  const {commands, full, product} = inventory(work, lease.path);
+  const {commands, full, product, promotions} = inventory(work, lease.path);
   const lanes = plan(commands, full);
   pending = lanes.flatMap(lane => lane.groups);
   planned = undefined;
@@ -261,33 +279,38 @@ try {
     assert(pending.some(name => commands.get(name).output), 'build-only selection builds nothing');
     mkdirSync(artifacts, {recursive: true});
   }
-  env.PROTEAN_QUALIFICATION_BUDGET_SECONDS = String(budgetSeconds);
-  console.log('Protean local qualification', candidate, process.platform, process.arch, mode,
-    budgetSeconds + ' s per lane');
+  console.log('Protean local qualification', candidate, process.platform, process.arch, mode);
   for (const [index, lane] of lanes.entries()) {
     const laneStart = performance.now();
-    const laneDeadline = index === 0 ? deadline : laneStart + budget;
+    const promotes = lane.groups.includes('promotion-tests');
+    const laneSeconds = explicitBudget ?? (promotes ? promotionBuildBudget : 600);
+    assert(promotes || laneSeconds <= 900, 'only the AOT promotion build has an extended budget');
+    const laneDeadline = (index === 0 ? origin : laneStart) + laneSeconds * 1000;
+    env.PROTEAN_QUALIFICATION_BUDGET_SECONDS = String(laneSeconds);
     activeDeadline = laneDeadline;
     const recordedLane = measured.get('lane-' + lane.name);
     console.log('Starting lane', lane.name,
       ...(recordedLane ? [`(recorded ${recordedLane.cold} s cold, ${recordedLane.warm} s warm)`] : []));
     for (const name of lane.groups) {
       if (ran.has(name)) { pending.shift(); continue; }
-      const [program, ...args] = commands.get(name).command;
+      const {command} = commands.get(name);
+      const [program, ...args] = typeof command === 'function' ? command() : command;
+      const groupEnv = ['promotion-export', 'promotion'].includes(name) ?
+        {...env, PROTEAN_PROMOTION_DIR: promotions} : env;
       const start = performance.now();
       const conditional = name === 'tigerstyle-integration' && !selection?.includes(name);
       if (name === 'setup') seedArchives(work);
       const recorded = measured.get(name);
       console.log('Starting', name,
         ...(recorded ? [`(recorded ${recorded.cold} s cold, ${recorded.warm} s warm)`] : []));
-      const code = await runQualificationCommand(program, args, {cwd: work, env, signal: controller.signal,
+      const code = await runQualificationCommand(program, args, {cwd: work, env: groupEnv, signal: controller.signal,
         deadline: laneDeadline, allowedExitCodes: conditional ? [0, 77] : [0]});
       if (code === 77) { skipped++; console.log('Skipped', name, '(launcher inputs unchanged)'); }
       else { passed++; console.log('Passed', name, seconds(performance.now() - start)); }
       ran.add(name);
       pending.shift();
     }
-    assert(performance.now() < laneDeadline, 'lane ' + lane.name + ' exceeded its ' + budgetSeconds + ' s deadline');
+    assert(performance.now() < laneDeadline, 'lane ' + lane.name + ' exceeded its ' + laneSeconds + ' s deadline');
     const laneOrigin = index === 0 ? origin : laneStart;
     console.log('Passed lane', lane.name, seconds(performance.now() - laneOrigin));
   }

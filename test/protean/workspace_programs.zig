@@ -5518,7 +5518,7 @@ fn expectAgainst(
     try std.testing.expectEqualStrings("InvalidAncestor", kosmos.Diagnostics.refusal());
 }
 
-fn deriveValidationCandidate(
+pub fn deriveValidationCandidate(
     service: anytype,
     a: std.mem.Allocator,
     task: [16]u8,

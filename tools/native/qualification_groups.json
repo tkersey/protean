@@ -7,7 +7,7 @@
       "resident computation yields", "undeclared core-only", "declared controller realization", "declared core episode",
       "handed program turn pumps"],
     ["executor transcripts agree"],
-    ["generated root workloads", "native_certification.", "native_owner_tests."],
+    ["generated root workloads", "native_certification.", "native_promotion.", "native_owner_tests."],
     ["replay teardown discards", "escaped terminal text", "receipt lookup retains", "pure recovery",
       "recursive participant native execution", "inbox identity cannot", "applied cancellation awaits",
       "terminal cleanup failures", "derived attempt index", "round robin progresses", "a loaded image",
@@ -49,7 +49,7 @@
   ],
   "lanes": [
     {"name": "native", "host": "macOS arm64", "groups": ["tigerstyle", "tigerstyle-integration",
-      "native-build-and-tests", "native-smoke", "native-placement", "realization-placement", "ahead"]},
+      "native-build-and-tests", "native-smoke", "native-placement", "realization-placement", "ahead", "promotion"]},
     {"name": "downstream", "host": "macOS arm64", "groups": ["downstream-identity"]},
     {"name": "realization-direct", "host": "macOS arm64", "groups": ["realization-direct"]},
     {"name": "realization-lockstep", "host": "macOS arm64", "groups": ["realization-lockstep"]}

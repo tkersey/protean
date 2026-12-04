@@ -60,6 +60,26 @@ pub const Kind = enum(u8) {
     report = 19,
     adaptive_surrender = 20,
     unpaired = 21,
+    artifact_usage = 22,
+    export_state = 23,
+    pending_manifest = 24,
+};
+
+pub const ExportState = extern struct {
+    pub const id = "export";
+
+    committed: u64 = 0,
+    pending: u64 = 0,
+    generation: state.Digest = @splat(0),
+};
+
+pub const ArtifactUsage = extern struct {
+    artifact: state.Digest,
+    publications: u64 = 0,
+    sessions: u64 = 0,
+    last_session: [16]u8 = @splat(0),
+    since: u64 = 0,
+    interval: u64 = 0,
 };
 
 pub const Code = extern struct {
@@ -1026,6 +1046,7 @@ pub const Owner = struct {
     host: *kosmos.Host,
     io: std.Io,
     hold: bool,
+    session: [16]u8,
     frozen: ?u64 = null,
     queued: u64 = 0,
     arrivals: ArrivalOwners = .{},
@@ -1057,8 +1078,10 @@ pub const Owner = struct {
             .host = host,
             .io = io,
             .hold = hold,
+            .session = undefined,
             .verifier = .init(io),
         };
+        try io.randomSecure(&self.session);
         try io.randomSecure(&self.epoch);
         errdefer self.closing.deinit(a);
         try self.importFences();
@@ -1168,6 +1191,42 @@ pub const Owner = struct {
         ) orelse return .{ .pair = code };
         defer self.allocator.free(bytes);
         return PairState.fromRow(self.allocator, &self.namespace.store, bytes);
+    }
+
+    pub fn exportState(self: *Owner) !ExportState {
+        const raw = try self.body(.export_state, ExportState.id, self.allocator) orelse return .{};
+        defer self.allocator.free(raw);
+        const value = try decode(ExportState, raw);
+        if (value.pending < value.committed or value.pending - value.committed > 1)
+            return error.CorruptState;
+        return value;
+    }
+
+    fn countPublication(self: *Owner, artifact: state.Digest) !void {
+        const raw = try self.body(.artifact_usage, &artifact, self.allocator);
+        defer if (raw) |bytes| self.allocator.free(bytes);
+        var usage: ArtifactUsage = if (raw) |bytes| try decode(ArtifactUsage, bytes) else .{
+            .artifact = artifact,
+        };
+        if (!std.meta.eql(usage.artifact, artifact)) return error.CorruptState;
+        const interval = (try self.exportState()).pending;
+        if (usage.interval != interval) usage.since = 0;
+        usage.interval = interval;
+        if (usage.sessions == 0 or !std.meta.eql(usage.last_session, self.session)) {
+            const db = self.namespace.store.database;
+            try db.exec(
+                "CREATE TEMP TABLE IF NOT EXISTS promotion_sessions(" ++
+                    "session BLOB, artifact BLOB, PRIMARY KEY(session,artifact)) WITHOUT ROWID",
+            );
+            try db.run("INSERT OR IGNORE INTO temp.promotion_sessions VALUES(?,?)", &.{
+                .{ .blob = &self.session }, .{ .blob = &artifact },
+            });
+            usage.sessions = try std.math.add(u64, usage.sessions, try db.changes());
+            usage.last_session = self.session;
+        }
+        usage.publications = try std.math.add(u64, usage.publications, 1);
+        usage.since = try std.math.add(u64, usage.since, 1);
+        try self.put(.artifact_usage, &artifact, usage);
     }
 
     fn put(self: *Owner, comptime kind: Kind, id: []const u8, value: anytype) !void {
@@ -2540,6 +2599,7 @@ pub const Owner = struct {
             if (adaptive_capture) .queue else .surrender,
         );
         const first32 = value.advance(outcome);
+        if (outcome == .publication) try self.countPublication(pair.artifact);
         if (held) |compared| {
             value.holds += 1;
             value.hold_nanoseconds +|= compared.cost;

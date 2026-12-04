@@ -40,6 +40,8 @@ directories are rechecked and never silently replaced.
 The offline demo uses recorded replies through the actual authored program.
 For configured operation, see [Protean](examples/adaptive/README.md)
 and the [native build and operations guide](docs/native-single-binary.md).
+Operators can export qualified runtimes for their own deployment with
+`protean promote export DIR --offline --state-dir PATH`, using an absolute DIR.
 Inference requires explicit configuration, authorization, and a credential file;
 there is no credential discovery or paid call in ordinary qualification.
 
@@ -106,8 +108,9 @@ directly.
 Use `zig build qualify -- --list` to see the inventory. To investigate groups
 with their prerequisites, run `zig build qualify -- --group NAME[,NAME...]`.
 Each lane has its own 600-second deadline, the per-lane budget the owner chose
-on 2026-11-26. On Linux the whole run is one lane, measured from the `zig build`
-invocation; on macOS full qualification runs the four fallback lanes in order,
+on 2026-11-26; a lane that builds the AOT promotion proof may run 5,400 seconds
+so the proof can finish. On Linux the whole run is one lane, measured from the
+`zig build` invocation; on macOS full qualification runs the four fallback lanes in order,
 the first measured from `zig build` start and each later one from its own start.
 On a translated x86-64 Linux guest on Apple silicon, export `ZIG_DEBUG_CMD=1`
 before invoking Zig.
@@ -128,7 +131,8 @@ CI runs the Linux groups, and the `realization-direct` and `realization-lockstep
 groups, in two stages beside TigerStyle: build jobs
 compile each product and test executable once, within 900 seconds of the run's
 start, and run jobs check the downloaded builds within 600 seconds of the last
-build. GitHub-hosted runners run it by default. When none of their jobs start, CI runs full macOS qualification on
+build. The native build also compiles the one-entry AOT promotion proof and has
+a longer job limit so it can finish. GitHub-hosted runners run it by default. When none of their jobs start, CI runs full macOS qualification on
 the Mac's self-hosted runner as a separate `macOS fallback` check, in four serial
 lanes that each must finish within their own 600 seconds. See
 [CI](.github/CI.md). Exact-head results belong to

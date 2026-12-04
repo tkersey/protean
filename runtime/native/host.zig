@@ -14,6 +14,8 @@ const Session = @import("session.zig").Session;
 const c = @import("native_c");
 const identity = @import("identity.zig");
 const certification = @import("certification.zig");
+const promotion = @import("promotion.zig");
+pub const testing_promotion = if (@import("builtin").is_test) promotion else void;
 const Shutdown = enum { park, cancel };
 /// One bounded, nonblocking fatal diagnostic. Error names contain no request,
 /// profile, credential, path or provider payload data.
@@ -510,6 +512,8 @@ fn runApplication(
     };
     if (namespace) |*owner| service =
         try tasks.Service(Types).init(a, init.io, owner, assets, &application, handlers, profile);
+    if (options.promotion_directory) |directory|
+        return promoteExport(Types, profile_allocator, &service.?, directory);
     var launch: Launch(Types, Environment) = .{
         .init = init,
         .assets = assets,
@@ -527,6 +531,27 @@ fn runApplication(
     if (try launch.configure()) |code| return code;
     if (try launch.finalize()) |code| return code;
     return launch.execute();
+}
+fn promoteExport(
+    comptime Types: type,
+    arena: std.mem.Allocator,
+    service: *tasks.Service(Types),
+    directory: []const u8,
+) !u8 {
+    const result = try promotion.exportGeneration(
+        arena,
+        service.certifier.?,
+        service.roots.source(),
+        directory,
+        .none,
+    );
+    const line = try std.json.Stringify.valueAlloc(arena, result, .{
+        .emit_null_optional_fields = false,
+    });
+    const stdout = std.Io.File.stdout();
+    try stdout.writeStreamingAll(service.io, line);
+    try stdout.writeStreamingAll(service.io, "\n");
+    return 0;
 }
 const OfflineProfile = struct { profile: tasks.Profile, grants: []registry.Grant };
 fn offlineProfile(
@@ -1918,7 +1943,8 @@ fn printHelp(comptime Environment: type, io: std.Io) !void {
             "-id ID --question-revision N --request-digest SHA256 --answer-json JSO" ++
             "N [--operation-id ID]\nexport-checkpoint --offline --state-dir PATH [-" ++
             "-task-id ID] --output FILE\nimport-checkpoint --offline --state-dir NE" ++
-            "W_PATH --input FILE [--operation-id ID]\n\nA state directory enables d" ++
+            "W_PATH --input FILE [--operation-id ID]\n" ++
+            "promote export DIR --offline --state-dir PATH\n\nA state directory enables d" ++
             "urable tasks. Without it, serve provides discovery only.\nTask selecti" ++
             "on is required when more than one applicable task exists.\nWith --oper" ++
             "ation-id, resume/cancel/respond require --task-id; resume also require" ++
@@ -1950,6 +1976,7 @@ const LaunchOptions = struct {
     serving: bool,
     validating: bool,
     human: ?HumanCommand,
+    promotion_directory: ?[]const u8 = null,
     offline: bool = false,
     test_provider: bool = false,
     stdio: bool = false,
@@ -1973,9 +2000,21 @@ const LaunchOptions = struct {
             .validating = std.mem.eql(u8, command, "validate"),
             .human = std.meta.stringToEnum(HumanCommand, command),
         };
-        if (!result.demo and !result.serving and !result.validating and result.human == null)
+        if (std.mem.eql(u8, command, "promote")) {
+            if (!std.mem.eql(u8, args.next() orelse return error.InvalidArguments, "export"))
+                return error.InvalidArguments;
+            const directory = args.next() orelse return error.InvalidArguments;
+            if (!std.fs.path.isAbsolute(directory)) return error.InvalidArguments;
+            result.promotion_directory = directory;
+        } else if (!result.demo and !result.serving and !result.validating and result.human == null)
             return error.InvalidArguments;
-        while (args.next()) |arg| try result.consume(arg, args);
+        while (args.next()) |arg| {
+            if (result.promotion_directory != null and
+                !std.mem.eql(u8, arg, "--offline") and !std.mem.eql(u8, arg, "--state-dir"))
+                return error.InvalidArguments;
+            try result.consume(arg, args);
+        }
+        if (result.promotion_directory != null and !result.offline) return error.InvalidArguments;
         try result.validate(Environment);
         return result;
     }

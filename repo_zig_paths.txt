@@ -56,6 +56,7 @@ runtime/native/placement_transport.zig
 runtime/native/preparation.zig
 runtime/native/program_construction.zig
 runtime/native/projection_proposal.zig
+runtime/native/promotion.zig
 runtime/native/protected_roots.zig
 runtime/native/protocol.zig
 runtime/native/realization.zig
@@ -226,6 +227,7 @@ test/protean/native_certification_ahead.zig
 test/protean/native_certification_transfer.zig
 test/protean/native_notification.zig
 test/protean/native_owner_tests.zig
+test/protean/native_promotion.zig
 test/protean/native_recovery_crash.zig
 test/protean/native_responses.zig
 test/protean/native_scheduler_benchmark.zig
@@ -238,6 +240,8 @@ test/protean/participant.zig
 test/protean/projection_failure_tests.zig
 test/protean/projection_late_recovery.zig
 test/protean/projection_recovery.zig
+test/protean/promotion_build.zig
+test/protean/promotion_proof.zig
 test/protean/prompt_unknown_field.zig
 test/protean/recursive_client_values.zig
 test/protean/recursive_participant.zig
