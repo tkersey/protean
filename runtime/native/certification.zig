@@ -2974,10 +2974,21 @@ pub const Owner = struct {
         const started = self.now();
         var selected = job;
         try self.start(&selected);
+        try self.verifyReserved(selected, resolved, started);
+        return true;
+    }
+
+    fn probateReserved(self: *Owner, selected: Job) !void {
+        const resolved = try self.resolve(selected);
+        if (resolved == .unavailable) return self.restoreProbation(selected, 0);
+        try self.verifyReserved(selected, resolved, self.now());
+    }
+
+    fn verifyReserved(self: *Owner, selected: Job, resolved: Resolved, started: u64) !void {
         const compared = switch (resolved) {
             .prepared => |prepared| try self.replayJob(prepared, selected),
             .lost => Compared{ .verdict = .{ .incomplete = .{
-                .key = job.key.toKey(),
+                .key = selected.key.toKey(),
                 .reason = .origin,
             } }, .cost = 0 },
             .unavailable => unreachable,
@@ -2985,7 +2996,6 @@ pub const Owner = struct {
         try self.finish(selected, compared);
         self.queued -|= 1;
         self.serve(@max(self.now() -| started, compared.cost));
-        return true;
     }
 
     fn issueProbation(self: *Owner, job: Job) !bool {
@@ -3002,15 +3012,16 @@ pub const Owner = struct {
             } }, .cost = 0 });
         const captured = try self.body(.evidence, std.mem.asBytes(&job.key), a) orelse
             return self.closeUnreplayable(job, .{ .verdict = null, .cost = 0 });
+        var selected = job;
+        try self.start(&selected);
         const launched = try self.verifier.start(.{
             .setup = 0,
             .issued = self.now(),
-            .run = .{ .probation = job },
-        }, self.wholeInput(key, job.pair.artifact, stored, captured)) orelse
-            return self.probate(job);
-        var selected = job;
-        try self.start(&selected);
-        launched.ticket.run = .{ .probation = selected };
+            .run = .{ .probation = selected },
+        }, self.wholeInput(key, job.pair.artifact, stored, captured)) orelse {
+            try self.probateReserved(selected);
+            return true;
+        };
         launched.ticket.setup = self.cpu() -| started;
         return true;
     }
@@ -3057,6 +3068,7 @@ pub const Owner = struct {
     }
 
     fn reserved(self: *Owner, job: Job) !bool {
+        if (job.phase != .running or !std.meta.eql(job.epoch, self.epoch)) return false;
         const id = std.mem.asBytes(&job.key);
         const bytes = try self.body(.job, id, self.allocator) orelse return false;
         defer self.allocator.free(bytes);

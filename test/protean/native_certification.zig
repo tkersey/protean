@@ -7216,3 +7216,38 @@ test "native_certification. a format 33 namespace with a pre-epoch job row refus
     try writeFormat33Job(&fixture, path);
     try std.testing.expectError(error.UnsupportedStateFormat, reopenedJobs(&fixture, path));
 }
+
+test "native_certification. a probation run whose reservation never committed credits nothing" {
+    const parent = std.testing.allocator;
+    var held: VerifierFixture = undefined;
+    try held.init("unreserved-probation");
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    _ = try complete(service, parent, "unreserved", text("unreserved"));
+    const target = try firstProbation(owner);
+    const pair = target.pair.toPair();
+    const before = try owner.pairState(pair);
+    var session = try native.Session(Types).init(service);
+    defer expectCleanup(session.deinit());
+    VerifyHold.arm();
+    defer VerifyHold.disarm();
+    owner.probe.crash = .start;
+    try std.testing.expectError(error.Crash, service.certify());
+    owner.probe.crash = null;
+    VerifyHold.release();
+    try awaitVerifier(service);
+    try std.testing.expectEqual(before.agreements, (try owner.pairState(pair)).agreements);
+    try std.testing.expectEqual(target, (try jobRow(owner, target.key)).?);
+    VerifyHold.arm();
+    try std.testing.expect(try service.certify());
+    try VerifyHold.reached();
+    const reserved = (try jobRow(owner, target.key)).?;
+    try std.testing.expectEqual(.running, reserved.phase);
+    try std.testing.expectEqual(owner.epoch, reserved.epoch);
+    try std.testing.expectEqual(target.runs + 1, reserved.runs);
+    VerifyHold.release();
+    try awaitVerifier(service);
+    try std.testing.expectEqual(before.agreements + 1, (try owner.pairState(pair)).agreements);
+    try std.testing.expectEqual(null, try jobRow(owner, target.key));
+}
