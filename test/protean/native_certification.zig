@@ -244,6 +244,41 @@ pub fn drain(service: anytype) !u64 {
     return count;
 }
 
+/// Drains until every adaptive job finishes, letting frozen time pass while a
+/// job waits for credit. A slice that exhausts its CPU doubles the right its
+/// next slice reserves, and a frozen clock never earns that credit by itself.
+/// Each wait advances the clock just far enough to fund the waiting right, as
+/// real time would. Returns the number of waits.
+fn drainFunded(service: anytype) !u64 {
+    const owner = service.certifier.?;
+    for (0..funded_waits + 1) |waits| {
+        _ = try drain(service);
+        const deficit = try creditDeficit(owner);
+        if (deficit == 0) return waits;
+        if (waits == funded_waits) break;
+        owner.frozen = owner.now() + deficit * 1000 / certification.sampling_permille;
+    }
+    return error.AdaptiveRightNeverFunded;
+}
+
+/// Four doublings fund a 24 s right, 23 s of child CPU for one replayed step.
+const funded_waits = 4;
+
+/// The largest credit a pending adaptive job still lacks for its next slice.
+fn creditDeficit(owner: *certification.Owner) !u64 {
+    const a = std.testing.allocator;
+    const queued = try owner.jobs(a);
+    defer a.free(queued);
+    var deficit: u64 = 0;
+    for (queued) |job| {
+        if (job.obligation != .adaptive or job.phase != .pending) continue;
+        const right = try owner.slice(job);
+        const unspent = (try owner.ledger(job.task)).unspent();
+        deficit = @max(deficit, right.nanoseconds -| unspent);
+    }
+    return deficit;
+}
+
 pub fn rewrittenPair(a: std.mem.Allocator, owner: *certification.Owner) !certification.Pair {
     const states = try owner.pairs(a);
     defer a.free(states);
@@ -1039,6 +1074,18 @@ fn delegateBurst(service: anytype, pair: certification.Pair) !certification.Key 
 }
 
 fn shortRewriteBurst(service: anytype, guest: *evaluator.Program) !void {
+    try acquireQueuedRight(service, guest, 0);
+}
+
+fn slowShortRewriteBurst(service: anytype, guest: *evaluator.Program) !void {
+    try acquireQueuedRight(service, guest, slow_replay_spin);
+}
+
+/// Child CPU in milliseconds that a slow host adds to every replay slice. It
+/// exceeds the first slice's half second of execution, so that slice exhausts.
+const slow_replay_spin = 800;
+
+fn acquireQueuedRight(service: anytype, guest: *evaluator.Program, spin: u64) !void {
     const a = std.testing.allocator;
     const ns = service.namespace;
     const owner = service.certifier.?;
@@ -1099,13 +1146,20 @@ fn shortRewriteBurst(service: anytype, guest: *evaluator.Program) !void {
     try std.testing.expect(try owner.work());
     try std.testing.expectEqual(1, (try owner.pairState(pair)).agreements);
     try std.testing.expectEqual(chosen.key, (try owner.ledger(task)).outstanding);
-    _ = try drain(service);
+    owner.probe.spin = spin;
+    const waits = try drainFunded(service);
+    owner.probe.spin = 0;
+    try std.testing.expect(spin == 0 or waits > 0);
     try std.testing.expect((try owner.ledger(task)).outstanding.empty());
     try std.testing.expectEqual(33, (try owner.pairState(pair)).agreements);
 }
 
 test "native_certification. a short rewrite burst can acquire the queued controller right" {
     try withGuestProgram(shortRewriteBurst);
+}
+
+test "native_certification. a short rewrite burst's job completes after its first slice exhausts" {
+    try withGuestProgram(slowShortRewriteBurst);
 }
 
 fn firstRewriteBurst(service: anytype, guest: *evaluator.Program) !void {
@@ -1135,7 +1189,7 @@ fn firstRewriteBurst(service: anytype, guest: *evaluator.Program) !void {
     const rewrite = try rewrittenPair(std.testing.allocator, owner);
     try std.testing.expectEqual(1, (try owner.pairState(rewrite)).selected);
     try expectBudget(owner, controller);
-    _ = try drain(service);
+    _ = try drainFunded(service);
     try std.testing.expectEqual(33, (try owner.pairState(rewrite)).agreements);
     try expectBudget(owner, controller);
 }
