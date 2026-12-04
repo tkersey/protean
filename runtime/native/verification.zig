@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const runner = @import("certification_runner.zig");
 const Mailbox = @import("worker.zig").Mailbox;
+const jobs = @import("protean_jobs");
 const assert = std.debug.assert;
 
 pub const allocator = std.heap.smp_allocator;
@@ -66,7 +67,7 @@ pub fn Verifications(comptime Ticket: type) type {
                 .thread_cpu = 0,
             },
             phase: std.atomic.Value(Phase) = .init(.running),
-            thread: ?std.Thread = null,
+            thread: ?jobs.Thread = null,
 
             fn run(job: *Job) void {
                 pass(.started);
@@ -147,7 +148,7 @@ pub fn Verifications(comptime Ticket: type) type {
             errdefer allocator.destroy(job);
             job.* = .{ .owner = self, .ticket = ticket, .input = try input.owned() };
             errdefer job.input.deinit();
-            job.thread = std.Thread.spawn(.{}, Job.run, .{job}) catch return error.Unthreaded;
+            job.thread = jobs.spawn(.verification, Job.run, job) catch return error.Unthreaded;
             slot.* = job;
             return job;
         }

@@ -42,6 +42,7 @@ runtime/native/host.zig
 runtime/native/https.zig
 runtime/native/identity.zig
 runtime/native/inbox.zig
+runtime/native/jobs.zig
 runtime/native/json.zig
 runtime/native/kosmos_refusal.zig
 runtime/native/namespace.zig

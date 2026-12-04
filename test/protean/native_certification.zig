@@ -6764,3 +6764,169 @@ test "native_certification. a message between hold issue and verdict settles not
     try std.testing.expectEqual(null, remaining);
     try std.testing.expectEqual(@as(u64, 1), (try owner.statistics(a)).holds);
 }
+
+const Jobs = native.testing.jobs;
+
+const JobThreads = struct {
+    const site_count = @typeInfo(Jobs.Site).@"enum".field_names.len;
+
+    var owner: std.Thread.Id = 0;
+    var refusing: [site_count]bool = @splat(false);
+    var started: [site_count]std.atomic.Value(u32) = @splat(.init(0));
+    var threaded: [site_count]std.atomic.Value(u32) = @splat(.init(0));
+    var owned: [site_count]std.atomic.Value(u32) = @splat(.init(0));
+
+    fn reset(refused: []const Jobs.Site) void {
+        owner = std.Thread.getCurrentId();
+        refusing = @splat(false);
+        for (refused) |site| refusing[@backingInt(site)] = true;
+        for (0..site_count) |index| {
+            started[index].store(0, .release);
+            threaded[index].store(0, .release);
+            owned[index].store(0, .release);
+        }
+    }
+
+    fn spawn(site: Jobs.Site) std.Thread.SpawnError!void {
+        _ = started[@backingInt(site)].fetchAdd(1, .acq_rel);
+        if (refusing[@backingInt(site)]) return error.SystemResources;
+    }
+
+    fn ran(site: Jobs.Site) void {
+        const index = @backingInt(site);
+        if (std.Thread.getCurrentId() == owner) {
+            _ = owned[index].fetchAdd(1, .acq_rel);
+        } else {
+            _ = threaded[index].fetchAdd(1, .acq_rel);
+        }
+    }
+
+    fn preparing(_: [32]u8) void {
+        ran(.preparation);
+    }
+
+    fn realizing(point: Switching.Point) void {
+        if (point == .started) ran(.realization);
+    }
+
+    fn verifying(point: native.testing.verification.Point) void {
+        ran(.verification);
+        VerifyHold.hold(point);
+    }
+
+    fn count(values: *const [site_count]std.atomic.Value(u32), site: Jobs.Site) u32 {
+        return values[@backingInt(site)].load(.acquire);
+    }
+};
+
+fn providerPreparation(refused: bool) !void {
+    const preparation = native.testing.preparation;
+    var pool = preparation.Preparations.init(std.testing.allocator);
+    defer pool.close();
+    preparation.gate = JobThreads.preparing;
+    defer preparation.gate = null;
+    const checks = try raw_kosmos.Checks.create(native.evaluator.check_capacities);
+    defer checks.release();
+    const key: [32]u8 = @splat(5);
+    pool.current = .{ .task = @splat(5) };
+    try pool.request(key, .{ .compile = .{
+        .image = "not an image",
+        .hooks = .{},
+        .checks = checks,
+    } });
+    pool.current = null;
+    try std.testing.expect(try pool.advance());
+    if (refused) {
+        _ = try pool.advance();
+        const ran = pool.lookup(key) orelse return error.PreparationNotInline;
+        try std.testing.expect(ran == .refused);
+        return;
+    }
+    const io = std.testing.io;
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 300_000;
+    while (pool.lookup(key) == null) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline)
+            return error.PreparationDidNotFinish;
+        _ = try pool.advance();
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(pool.lookup(key).? == .refused);
+}
+
+fn providerRealization(refused: bool) !void {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const scratch = fixture.arena.allocator();
+    const service = &fixture.service;
+    const agent = try fixture.agent(0);
+    const before = try fixture.work(agent.base);
+    const command = try realizeCommand(scratch, before, agent.runtime);
+    const issuer: native.workspace.Subject = .{ .task = agent.base.task };
+    Switching.gate = JobThreads.realizing;
+    defer Switching.gate = null;
+    if (!refused) {
+        try std.testing.expectError(
+            error.PreparationPending,
+            realizeDeferred(service, scratch, issuer, "approve-provider", command),
+        );
+        try settleRealization(service, scratch, issuer);
+    }
+    const admitted = try realizeDeferred(service, scratch, issuer, "approve-provider", command);
+    try std.testing.expect(!admitted.replayed);
+    const after = try fixture.work(agent.base);
+    try std.testing.expectEqual(before.realization_revision + 1, after.realization_revision);
+}
+
+fn providerVerification() !void {
+    const parent = std.testing.allocator;
+    var held: FairVerifier = undefined;
+    try held.init("provider-verify", true);
+    defer held.deinit();
+    const service = &held.service;
+    VerifyHold.arm();
+    defer VerifyHold.disarm();
+    native.testing.verification.gate = JobThreads.verifying;
+    const task = try submit(service, parent, "provider-verify", @as(u32, 1));
+    try pumpUntilVerifying(service, parent);
+    VerifyHold.release();
+    try finishVerified(service, parent, task);
+}
+
+test "native_certification. production jobs run on threads of their own" {
+    JobThreads.reset(&.{});
+    try providerPreparation(false);
+    try providerRealization(false);
+    try providerVerification();
+    for ([_]Jobs.Site{ .preparation, .realization, .verification }) |site| {
+        try std.testing.expect(JobThreads.count(&JobThreads.threaded, site) > 0);
+        try std.testing.expectEqual(0, JobThreads.count(&JobThreads.owned, site));
+    }
+}
+
+test "native_certification. every job start passes through the job provider" {
+    JobThreads.reset(&.{});
+    Jobs.probe = JobThreads.spawn;
+    defer Jobs.probe = null;
+    try providerPreparation(false);
+    try providerRealization(false);
+    try providerVerification();
+    for ([_]Jobs.Site{ .preparation, .realization, .verification }) |site| {
+        const started = JobThreads.count(&JobThreads.started, site);
+        try std.testing.expect(started > 0);
+        try std.testing.expectEqual(started, JobThreads.count(&JobThreads.threaded, site));
+        try std.testing.expectEqual(0, JobThreads.count(&JobThreads.owned, site));
+    }
+}
+
+test "native_certification. a refused job start prepares and realizes on the owner" {
+    JobThreads.reset(&.{ .preparation, .realization });
+    Jobs.probe = JobThreads.spawn;
+    defer Jobs.probe = null;
+    try providerPreparation(true);
+    try providerRealization(true);
+    for ([_]Jobs.Site{ .preparation, .realization }) |site| {
+        try std.testing.expectEqual(1, JobThreads.count(&JobThreads.started, site));
+        try std.testing.expectEqual(0, JobThreads.count(&JobThreads.threaded, site));
+    }
+}

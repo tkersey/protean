@@ -7,6 +7,7 @@ const state = @import("state.zig");
 const workspace = @import("workspace_state.zig");
 const preparation = @import("preparation.zig");
 const Mailbox = @import("worker.zig").Mailbox;
+const jobs = @import("protean_jobs");
 const Certification = kosmos.Diagnostics.Certification;
 const assert = std.debug.assert;
 
@@ -254,7 +255,7 @@ pub const Job = struct {
     outcome: Outcome = .{ .refused = .{ .plain = error.InvalidState } },
     receipt: ?[]u8 = null,
     phase: std.atomic.Value(Phase) = .init(.running),
-    thread: ?std.Thread = null,
+    thread: ?jobs.Thread = null,
 
     fn run(job: *Job) void {
         pass(.started);
@@ -420,7 +421,7 @@ pub const Realizations = struct {
             .input = try input.owned(),
         };
         errdefer job.input.deinit();
-        job.thread = std.Thread.spawn(.{}, Job.run, .{job}) catch return error.Unthreaded;
+        job.thread = jobs.spawn(.realization, Job.run, job) catch return error.Unthreaded;
         slot.* = job;
     }
 

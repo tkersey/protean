@@ -1911,6 +1911,18 @@ fn realizationOptions(b: *std.Build) Realizations {
     return .{ .product = product, .tests = tests };
 }
 
+fn jobsModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("runtime/native/jobs.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+}
+
 fn nativeKosmos(b: *std.Build, package: *std.Build.Module) *std.Build.Module {
     return b.createModule(.{
         .root_source_file = b.path("runtime/native/kosmos_refusal.zig"),
@@ -1966,6 +1978,7 @@ fn nativeEnvironment(
             .{ .name = "protean_contracts", .module = contracts },
             .{ .name = "horos", .module = horos },
             .{ .name = "protean", .module = protean },
+            .{ .name = "protean_jobs", .module = jobsModule(b, target, optimize) },
             .{ .name = "_native_dependency_admission", .module = admission },
             .{ .name = "native_c", .module = translated_module },
             .{ .name = "protean_evaluator", .module = evaluator },

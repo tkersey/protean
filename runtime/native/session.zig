@@ -3,6 +3,7 @@ const tasks = @import("tasks.zig");
 const worker_api = @import("worker.zig");
 const Worker = worker_api.Worker;
 const Mailbox = worker_api.Mailbox;
+const jobs = @import("protean_jobs");
 
 pub const Progress = enum { idle, progressed, waiting };
 pub const Completion = enum { none, completed, unknown };
@@ -84,7 +85,7 @@ pub fn Session(comptime Types: type) type {
                 std.math.maxInt(c_int);
             if (!self.busy() and !self.service.realizations.running() and !self.verifying())
                 return self.service.io.sleep(duration, .awake);
-            try self.mailbox.wait(milliseconds);
+            try jobs.wait(self.service.io, &self.mailbox, milliseconds);
         }
 
         fn verifying(self: *const Self) bool {

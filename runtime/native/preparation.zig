@@ -5,6 +5,7 @@ const contracts = @import("protean_contracts");
 const state = @import("state.zig");
 const workspace = @import("workspace_state.zig");
 const construction = @import("program_construction.zig");
+const jobs = @import("protean_jobs");
 const wc = contracts.workspace;
 const assert = std.debug.assert;
 
@@ -216,7 +217,7 @@ const Job = struct {
     bytes_max: u64,
     reader: std.atomic.Value(bool) = .init(false),
     direct: ?Outcome = null,
-    thread: ?std.Thread = null,
+    thread: ?jobs.Thread = null,
     phase: std.atomic.Value(Phase) = .init(.running),
 
     fn run(job: *Job) void {
@@ -513,7 +514,7 @@ pub const Preparations = struct {
         self.running.appendAssumeCapacity(job);
         self.started += 1;
         if (comptime builtin.single_threaded) return unstarted(job);
-        const thread = std.Thread.spawn(.{}, Job.run, .{job}) catch return unstarted(job);
+        const thread = jobs.spawn(.preparation, Job.run, job) catch return unstarted(job);
         job.thread = thread;
     }
 
