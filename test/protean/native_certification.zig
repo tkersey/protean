@@ -7178,3 +7178,41 @@ test "native_certification. a refused verifier start verifies inline as a sessio
         return err;
     };
 }
+
+fn writeFormat33Job(fixture: *IdentityFixture, path: []const u8) !void {
+    const parent = std.testing.allocator;
+    var namespace = try native.Namespace.open(parent, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    {
+        var service = try fixture.open(&namespace, false);
+        defer expectCleanup(service.close(fixture.arena.allocator()));
+        _ = try complete(&service, parent, "format-33", text("format-33"));
+        _ = try firstProbation(service.certifier.?);
+    }
+    try namespace.database.exec("PRAGMA ignore_check_constraints=ON; UPDATE meta SET format=33;");
+    try namespace.database.run(
+        "UPDATE certification SET body=substr(body,1,length(body)-16) WHERE kind=?",
+        &.{.{ .integer = @backingInt(certification.Kind.job) }},
+    );
+}
+
+fn reopenedJobs(fixture: *IdentityFixture, path: []const u8) !usize {
+    const parent = std.testing.allocator;
+    var namespace = try native.Namespace.open(parent, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const queued = try service.certifier.?.jobs(parent);
+    defer parent.free(queued);
+    return queued.len;
+}
+
+test "native_certification. a format 33 namespace with a pre-epoch job row refuses its format" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    const path = try fixture.path("format-33");
+    try writeFormat33Job(&fixture, path);
+    try std.testing.expectError(error.UnsupportedStateFormat, reopenedJobs(&fixture, path));
+}

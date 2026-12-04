@@ -756,7 +756,7 @@ quality adjudication explicit. No live model efficacy or token-saving percentage
 is claimed.
 
 Application 9.0.0 uses `protean-workspace/6`, context v8, output v5 and native
-state format 23. Older namespaces require their compatible executable. The
+state format 34. Older namespaces require their compatible executable. The
 [dependency lock](../conformance/protean/dependencies.lock.json) binds the selected Horos and Kosmos packages
 to their exact source archives. The
 [implementation report](semantic-construction-report.md) records the original
