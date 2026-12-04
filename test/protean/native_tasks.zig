@@ -12772,6 +12772,60 @@ fn legacyPark(fixture: *ControllerMicroprogressFixture) ![16]u8 {
     return id;
 }
 
+test "a retained root turn on a fenced pair restarts from its checkpoint" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    try legacyOwner(&fixture);
+    const id = try legacyPark(&fixture);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    const owner = service.certifier.?;
+    const identity = native.testing.state.controllerExecutionIdentity(id);
+    const stored =
+        (try fixture.namespace.store.recordBytes(frame, "root_operation", identity, id)).?;
+    const retained =
+        try protean.contracts.decodeOwned(native.testing.state.RootOperation, frame, stored);
+    try std.testing.expectEqual(true, retained.value.pending.?.attempt != null);
+    const attempt = retained.value.pending.?.attempt.?;
+    const pair: native.certification.Pair = .{
+        .artifact = attempt.artifact,
+        .compiler = attempt.compiler,
+        .code = attempt.code,
+    };
+    try fixture.namespace.store.begin();
+    try owner.importFence(pair, .{});
+    try fixture.namespace.commit("certification.test-fence");
+    try resumeParked(service, frame, id);
+    const fenced = try owner.pairState(pair);
+    // The first pump retires the stored operation with its attempt, durably.
+    try std.testing.expectEqual(.progressed, try service.pump(frame));
+    try std.testing.expectEqual(false, try rootPending(&fixture.namespace, frame, id));
+    if (service.active) |active| if (std.meta.eql(active.task, id))
+        try std.testing.expect(!active.driver.root.attemptOpen());
+    for (0..256) |_| {
+        if (try service.pump(frame) == .idle) break;
+        const active = service.active orelse continue;
+        if (std.meta.eql(active.task, id))
+            try std.testing.expect(!active.driver.root.attemptOpen());
+    } else return error.TurnNotSettled;
+    var finished = try service.task(frame, id);
+    defer finished.deinit();
+    try std.testing.expectEqual(.completed, finished.value.outcome_kind);
+    try std.testing.expect(!try rootPending(&fixture.namespace, frame, id));
+    // Nothing settled on the fenced pair, and no selection or job keeps the key.
+    const settled = try owner.pairState(pair);
+    try std.testing.expectEqual(fenced.ordinal, settled.ordinal);
+    try std.testing.expectEqual(fenced.publications, settled.publications);
+    const key: native.certification.Id = .{
+        .issuer = attempt.issuer,
+        .sequence = attempt.sequence,
+    };
+    if (try owner.selection(id)) |chosen| try std.testing.expect(!std.meta.eql(chosen.key, key));
+    const jobs = try owner.jobs(frame);
+    for (jobs) |job| try std.testing.expect(!std.meta.eql(job.key, key));
+    try std.testing.expectError(error.AttemptFenced, owner.reopen(frame, attempt));
+}
+
 fn legacyReopenTranscript(
     a: std.mem.Allocator,
     home: evaluator.Realization,

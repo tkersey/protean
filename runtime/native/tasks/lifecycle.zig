@@ -269,7 +269,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (reusableRoot(active, value)) return active.driver.root;
                 try retire(self, a);
             }
+            if (try restartFenced(self, a, value)) |root| return root;
             return openRoot(self, a, value);
+        }
+        fn restartFenced(self: *Self, a: std.mem.Allocator, value: state.Task) !?*evaluator.Root {
+            var saved = try rootOperation(self, a, value) orelse return null;
+            defer saved.deinit();
+            const operation = saved.value.pending orelse return null;
+            if (!try fencedAttempt(self, operation.attempt)) return null;
+            return try restartRetained(self, a, value, operation);
         }
         fn reusableRoot(active: task_types.Active, value: state.Task) bool {
             return active.subject == .root and same(&active.task, &value.id) and
@@ -370,6 +378,56 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const open = saved orelse return null;
             const owner = self.certifier orelse return null;
             return try owner.reopen(a, open);
+        }
+        /// A retained turn whose attempt is on a fenced pair cannot resume:
+        /// its publication would be refused as fenced on every attempt.
+        pub fn fencedAttempt(self: *Self, saved: ?state.OpenAttempt) !bool {
+            const open = saved orelse return false;
+            const owner = self.certifier orelse return false;
+            return owner.fencedAttempt(open);
+        }
+        /// A fenced restart of a retained root turn. One transaction retires the
+        /// stored operation with its attempt, so the next pump cannot restore
+        /// it; the same turn then restarts from the durable checkpoint with its
+        /// stored control, on a driver that arms afresh and so stays unarmed
+        /// for a fenced pair.
+        pub fn restartRetained(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: state.Task,
+            operation: state.OuterOperation,
+        ) !*evaluator.Root {
+            std.debug.assert(self.active == null);
+            if (operation.guest_quantum > @import("../root_turns.zig").guest_quantum)
+                return error.InvalidArchive;
+            const root_control = try store(self).object(self.allocator, operation.control, null);
+            errdefer self.allocator.free(root_control);
+            var control = try contracts.decodeOwned(data.invocation.Control, a, root_control);
+            defer control.deinit();
+            try store(self).begin();
+            defer store(self).rollback();
+            try Controller.putRootOperation(self, a, .{
+                .id = Controller.rootIdentity(value.id),
+                .task = value.id,
+                .execution_revision = value.execution_revision,
+                .pending = null,
+            });
+            if (operation.attempt) |attempt| if (self.certifier) |owner|
+                try owner.retireAttempt(.{ .task = value.id }, attempt);
+            try self.namespace.commit("controller.outer-restart");
+            const checkpoint = try store(self).object(a, value.checkpoint, null);
+            defer a.free(checkpoint);
+            const root = try rootResident(self, a, value, .{ .state = checkpoint });
+            install(self, .{
+                .task = value.id,
+                .execution_revision = value.execution_revision,
+                .realization_revision = value.realization_revision,
+                .driver = .{ .root = root },
+            });
+            try root.begin(.{ .control = control.value, .quantum = operation.guest_quantum });
+            self.active.?.root_control = root_control;
+            self.active.?.root_quantum = operation.guest_quantum;
+            return root;
         }
         pub fn close(self: *Self, a: std.mem.Allocator) !void {
             if (!self.attempts.idle() or self.session_attached) return error.Busy;

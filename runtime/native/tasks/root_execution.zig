@@ -146,7 +146,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer store(self).rollback();
             const cut = switch (gated) {
                 .release => |released| released,
-                .restart, .retry => return retryRoot(self, a, root, ending),
+                .restart => return restartRoot(self, a, initial, root, ending),
+                .retry => return retryRoot(self, a, root, ending),
                 .hold => |b| return rejectRoot(self, a, initial, root, ending, holdReason(b)),
             };
             var checked_output: ?Decoded(Types.Output) = null;
@@ -469,6 +470,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             std.debug.assert(self.active.?.driver.root == root);
             std.debug.assert(self.active.?.root_control == null);
             try release(self, a, ending);
+            return .progressed;
+        }
+        /// The gate refused the cut because its pair is fenced. A turn restored
+        /// from a stored operation would be restored again by the next pump,
+        /// so that operation is retired durably and the turn restarts from the
+        /// checkpoint. A turn begun from the checkpoint restarts there anyway.
+        fn restartRoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            root: *evaluator.Root,
+            ending: task_types.Release,
+        ) !Step {
+            _ = try retryRoot(self, a, root, ending);
+            var saved = try Controller.rootOperation(self, a, initial) orelse return .progressed;
+            defer saved.deinit();
+            const operation = saved.value.pending orelse return .progressed;
+            _ = try Lifecycle.restartRetained(self, a, initial, operation);
             return .progressed;
         }
         fn rejectRoot(

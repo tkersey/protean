@@ -1418,12 +1418,33 @@ pub const Owner = struct {
         };
     }
 
+    /// A fenced pair can never publish again, so its retained attempt is
+    /// never reinstated: the turn restarts from its durable state instead.
     pub fn reopen(self: *Owner, a: std.mem.Allocator, saved: state.OpenAttempt) !Attempt {
+        if (try self.fencedAttempt(saved)) return error.AttemptFenced;
         return .{
             .key = .{ .issuer = saved.issuer, .sequence = saved.sequence },
-            .pair = .{ .artifact = saved.artifact, .compiler = saved.compiler, .code = saved.code },
+            .pair = retainedPair(saved),
             .record = try self.namespace.store.object(a, saved.record, null),
         };
+    }
+
+    pub fn fencedAttempt(self: *Owner, saved: state.OpenAttempt) !bool {
+        return Certification.fenced(self.host, retainedPair(saved));
+    }
+
+    /// Closes a retained attempt that will never publish, inside the caller's
+    /// transaction: a selection it holds returns its right, and no later turn
+    /// can adopt its key.
+    pub fn retireAttempt(self: *Owner, subject: Subject, saved: state.OpenAttempt) !void {
+        std.debug.assert(self.namespace.store.transaction);
+        const key: Key = .{ .issuer = saved.issuer, .sequence = saved.sequence };
+        try self.namespace.refusals.flush(self.namespace);
+        _ = try self.takeSelection(subject, key, .attempt, .surrender);
+    }
+
+    fn retainedPair(saved: state.OpenAttempt) Pair {
+        return .{ .artifact = saved.artifact, .compiler = saved.compiler, .code = saved.code };
     }
 
     fn selectAttempt(

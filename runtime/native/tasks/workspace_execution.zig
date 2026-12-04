@@ -280,6 +280,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 null,
                 pending,
             );
+            if (try Lifecycle.fencedAttempt(self, pending.attempt)) {
+                const checkpoint = try store(self).object(a, value.checkpoint, null);
+                defer a.free(checkpoint);
+                const control_bytes = try store(self).object(a, pending.control, null);
+                defer a.free(control_bytes);
+                var control =
+                    try contracts.decodeOwned(data.invocation.Control, a, control_bytes);
+                defer control.deinit();
+                return evaluator.Driver.openRestarted(
+                    self.allocator,
+                    self.roots.host(),
+                    image,
+                    .{ .state = checkpoint },
+                    runtime,
+                    .{ .control = control.value, .quantum = pending.guest_quantum },
+                    self.execution(.{ .task = value.task, .work = value.id }),
+                );
+            }
             const bytes = try store(self).object(a, pending.capsule, null);
             defer a.free(bytes);
             const Owner = struct {

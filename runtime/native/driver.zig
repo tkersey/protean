@@ -476,6 +476,23 @@ pub const Driver = opaque {
         driver.storage().own_program = true;
         return driver;
     }
+    /// Restarts a retained turn from durable state with its stored control,
+    /// for a turn whose retained attempt cannot be reinstated. The driver arms
+    /// afresh, so a fenced pair leaves it unarmed.
+    pub fn openRestarted(
+        a: std.mem.Allocator,
+        host: *kosmos.PackageHost,
+        image: Content,
+        instance: data.invocation.Instance,
+        runtime: ?kosmos.RuntimeArtifact,
+        turn: Request,
+        execution: Execution,
+    ) !*Driver {
+        const driver = try openSelected(a, host, image, instance, runtime, execution);
+        errdefer discardUnadopted(driver);
+        try driver.beginAdvance(turn.control, turn.quantum);
+        return driver;
+    }
 
     /// The owning task supplies the authenticated capsule verifier. Content
     /// admission alone never installs a resident in the active owner.

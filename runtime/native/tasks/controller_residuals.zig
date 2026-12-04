@@ -628,6 +628,33 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try self.namespace.commit("controller.residual-suspend");
             self.active.?.outer_operation = saved.value.outer_operation.?.capsule;
         }
+        /// A residual turn whose retained attempt is on a fenced pair restarts
+        /// from the residual's checkpoint with its stored control.
+        fn restartResidual(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            value: state.ControllerResidual,
+            image: storage.Content,
+            runtime: kosmos.RuntimeArtifact,
+        ) !*evaluator.Driver {
+            const pending = value.outer_operation.?;
+            const checkpoint = try store(self).object(a, value.checkpoint, null);
+            defer a.free(checkpoint);
+            const control_bytes = try store(self).object(a, pending.control, null);
+            defer a.free(control_bytes);
+            var control = try contracts.decodeOwned(data.invocation.Control, a, control_bytes);
+            defer control.deinit();
+            return evaluator.Driver.openRestarted(
+                self.allocator,
+                self.recordingHost().package(),
+                image,
+                .{ .state = checkpoint },
+                runtime,
+                .{ .control = control.value, .quantum = pending.guest_quantum },
+                self.execution(.{ .task = parent.id, .work = value.id }),
+            );
+        }
         fn residualResident(
             self: *Self,
             a: std.mem.Allocator,
@@ -642,8 +669,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return active.driver.work;
                 try retire(self, a);
             }
-            const binding =
-                try controllerBinding(self, a, parent, value.controller);
+            const binding = try controllerBinding(self, a, parent, value.controller);
             const image = try store(self).objectContent(a, binding.image, null);
             defer a.free(image.bytes);
             const host = self.recordingHost();
@@ -653,8 +679,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer if (root_control) |bytes| self.allocator.free(bytes);
             var ready = false;
             const driver = if (value.outer_operation) |pending| blk: {
-                root_control =
-                    try store(self).object(self.allocator, pending.control, null);
+                root_control = try store(self).object(self.allocator, pending.control, null);
+                if (try Lifecycle.fencedAttempt(self, pending.attempt))
+                    break :blk try restartResidual(self, a, parent, value, image, runtime);
                 const capsule = try store(self).object(a, pending.capsule, null);
                 defer a.free(capsule);
                 ready = try validateControllerOperation(self, a, parent, pending, value, false);
