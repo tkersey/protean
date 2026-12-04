@@ -22,10 +22,11 @@
       "raced by a revision"],
     ["held realization lets", "realized switch stores", "switch queued before", "raced by a policy"],
     ["realization stopped before", "committed switch reopens", "raced by a cancel"],
-    ["generated root workloads", "native_certification_transfer.test.", "native_promotion.", "native_owner_tests."]
+    ["generated root workloads", "native_certification_transfer.test.", "native_promotion.", "native_owner_tests."],
+    ["native_jobs."]
   ],
   "realization_owner": [3, 4, 10],
-  "concurrency": [7, 8, 9],
+  "concurrency": [7, 8, 9, 11],
   "laws": [
     ["legacy outer operations finish"],
     ["direct root turns hand the resident"],

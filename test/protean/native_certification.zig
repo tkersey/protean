@@ -6893,7 +6893,7 @@ fn providerVerification() !void {
     try finishVerified(service, parent, task);
 }
 
-test "native_certification. production jobs run on threads of their own" {
+test "native_jobs. production jobs run on threads of their own" {
     JobThreads.reset(&.{});
     try providerPreparation(false);
     try providerRealization(false);
@@ -6904,7 +6904,7 @@ test "native_certification. production jobs run on threads of their own" {
     }
 }
 
-test "native_certification. every job start passes through the job provider" {
+test "native_jobs. every job start passes through the job provider" {
     JobThreads.reset(&.{});
     Jobs.probe = JobThreads.spawn;
     defer Jobs.probe = null;
@@ -6919,7 +6919,7 @@ test "native_certification. every job start passes through the job provider" {
     }
 }
 
-test "native_certification. a refused job start prepares and realizes on the owner" {
+test "native_jobs. a refused job start prepares and realizes on the owner" {
     JobThreads.reset(&.{ .preparation, .realization });
     Jobs.probe = JobThreads.spawn;
     defer Jobs.probe = null;
