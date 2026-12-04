@@ -1479,7 +1479,7 @@ const BuildGraph = struct {
         suite.init(s.b, .{ .existing = owner });
         suite.root_source_file = s.b.path("test/protean/native_ahead_tests.zig");
         const tests = s.native_graph.testModuleFiltered(checks, suite, &.{"ahead_certification."});
-        if (linuxX86(s.b.graph.host)) tests.use_llvm = false;
+        tests.use_llvm = true;
         s.retainedCheck("native-ahead", tests);
     }
 
