@@ -5,7 +5,6 @@ import {execFileSync, spawnSync} from 'node:child_process';
 import {copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync} from 'node:fs';
 import {basename, dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {aheadRoots} from '../../tools/native/ahead_roots.mjs';
 import {acquireWorkspace, gitEnvironment} from '../../tools/native/qualification_workspace.mjs';
 import {ProteanClient} from '../support/stdio-client.mts';
 
@@ -135,8 +134,7 @@ async function verify() {
     if (existsSync(join(seed, name))) copyFileSync(join(seed, name), join(inputs, name));
   run(zig, ['run', join(source, 'tools/native/dependencies.zig'), '--', 'setup', sourceLock, nativeLock, inputs, zig]);
   const prefixDir = join(scratch, 'installed');
-  const ahead = aheadRoots(join(inputs, 'kosmos'), join(scratch, 'ahead-roots'));
-  const buildArgs = ['build', '--fork', packageAlias, '-Doptimize=safe', `-Dsqlite-source=${join(inputs, 'sqlite')}`, `-Dahead=${sandboxPath(ahead)}`, '--prefix', prefixDir, '--prefix-exe-dir', 'executables', '--summary', 'all'];
+  const buildArgs = ['build', '--fork', packageAlias, '-Doptimize=safe', `-Dsqlite-source=${join(inputs, 'sqlite')}`, '--prefix', prefixDir, '--prefix-exe-dir', 'executables', '--summary', 'all'];
   run(zig, buildArgs, consumer, {timeout: budget - 120_000});
   for (const path of [join(consumer, 'zig-pkg', lock.boundary.package.zigHash, 'src/root.zig'),
     join(consumer, 'zig-pkg', lock.world.package.zigHash, 'build.zig')]) {
