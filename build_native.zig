@@ -151,7 +151,7 @@ pub fn addWithModules(b: *std.Build, modules: Modules, options: Options) Product
         .root_source_file = options.entry orelse modules.root.path(b, "runtime/native/entry.zig"),
         .target = target,
         .optimize = optimize,
-        .strip = false,
+        .strip = modules.native_direct,
         .imports = &.{
             .{ .name = "protean_native", .module = modules.native },
             .{ .name = "protean_launch", .module = modules.launch },
