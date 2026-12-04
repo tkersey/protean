@@ -128,6 +128,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.runnable_cursor += 1;
                 if (self.runnable_cursor == self.runnable.items.len) self.runnable_cursor = 0;
                 if (self.preparations.blocks(id) or self.realizations.blocks(id)) continue;
+                if (self.verifying(id)) continue;
                 const step = (if (id.residual) |residual_id|
                     pumpControllerResidual(self, a, id.task, residual_id)
                 else if (id.work) |work_id|

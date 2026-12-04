@@ -3963,6 +3963,7 @@ test "native_certification. sustained foreground load still certifies at the fai
         var frame = std.heap.ArenaAllocator.init(parent);
         defer frame.deinit();
         try std.testing.expectEqual(.progressed, try session.advance(frame.allocator()));
+        try awaitVerifier(&service);
         const certified = (try owner.statistics(parent)).agreements - before;
         if (!target_served and !try hasEvidence(owner, target.key)) {
             try std.testing.expectEqual(@as(u64, 1), certified);
@@ -6274,4 +6275,426 @@ test "native_certification. a committed switch reopens from the capsule the stor
     try advanceWork(&fixture.service, scratch, agent.base, 0);
     const turned = try fixture.work(agent.base);
     try std.testing.expectEqual(committed.execution_revision + 1, turned.execution_revision);
+}
+
+const VerifyHold = struct {
+    var released: std.atomic.Value(bool) = .init(true);
+    var entered: std.atomic.Value(u32) = .init(0);
+
+    fn hold(_: native.testing.verification.Point) void {
+        if (entered.fetchAdd(1, .acq_rel) != 0) return;
+        const io = std.testing.io;
+        while (!released.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch return;
+    }
+
+    fn arm() void {
+        entered.store(0, .release);
+        released.store(false, .release);
+        native.testing.verification.gate = hold;
+    }
+
+    fn release() void {
+        released.store(true, .release);
+    }
+
+    fn disarm() void {
+        released.store(true, .release);
+        native.testing.verification.gate = null;
+    }
+
+    fn reached() !void {
+        const io = std.testing.io;
+        const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 300_000;
+        while (entered.load(.acquire) == 0) {
+            if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline)
+                return error.VerifierDidNotStart;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+    }
+};
+
+fn awaitVerifier(service: anytype) !void {
+    const owner = service.certifier.?;
+    const io = std.testing.io;
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 300_000;
+    while (owner.verifier.running()) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline)
+            return error.VerifierDidNotFinish;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    _ = try service.serveVerifications();
+}
+
+fn pumpOnce(service: anytype, parent: std.mem.Allocator) !void {
+    var frame = std.heap.ArenaAllocator.init(parent);
+    defer frame.deinit();
+    switch (try service.pump(frame.allocator())) {
+        .work => |work| try perform(service, parent, frame.allocator(), work),
+        else => {},
+    }
+}
+
+fn finishVerified(service: anytype, parent: std.mem.Allocator, task: [16]u8) !void {
+    for (0..256) |_| {
+        try pumpOnce(service, parent);
+        try awaitVerifier(service);
+        var value = try service.task(parent, task);
+        defer value.deinit();
+        if (value.value.terminal()) return;
+    }
+    return error.UnfinishedTask;
+}
+
+fn pumpUntilVerifying(service: anytype, parent: std.mem.Allocator) !void {
+    for (0..64) |_| {
+        if (service.certifier.?.verifier.running()) return VerifyHold.reached();
+        try pumpOnce(service, parent);
+    }
+    return error.HoldNotIssued;
+}
+
+fn jobRow(owner: *certification.Owner, key: certification.Id) !?certification.Job {
+    const jobs = try owner.jobs(std.testing.allocator);
+    defer std.testing.allocator.free(jobs);
+    for (jobs) |job| if (std.meta.eql(job.key, key)) return job;
+    return null;
+}
+
+fn firstProbation(owner: *certification.Owner) !certification.Job {
+    const jobs = try owner.jobs(std.testing.allocator);
+    defer std.testing.allocator.free(jobs);
+    var first: ?certification.Job = null;
+    for (jobs) |job| {
+        if (job.obligation != .probation) continue;
+        if (first == null or job.key.sequence < first.?.key.sequence) first = job;
+    }
+    return first orelse error.MissingProbationJob;
+}
+
+fn burnOwner(owner: *certification.Owner, nanoseconds: u64) u64 {
+    const io = owner.io;
+    const begun = std.Io.Clock.cpu_thread.now(io).nanoseconds;
+    var spin: u64 = 0;
+    while (std.Io.Clock.cpu_thread.now(io).nanoseconds - begun < nanoseconds) spin +%= 1;
+    std.mem.doNotOptimizeAway(spin);
+    return @intCast(std.Io.Clock.cpu_thread.now(io).nanoseconds - begun);
+}
+
+fn Opened(comptime Opening: type) type {
+    const opened = @typeInfo(@TypeOf(Opening.open)).@"fn".return_type.?;
+    return @typeInfo(opened).error_union.payload;
+}
+
+const VerifierFixture = struct {
+    fixture: IdentityFixture,
+    namespace: native.Namespace,
+    service: Opened(IdentityFixture),
+
+    fn init(self: *VerifierFixture, name: []const u8) !void {
+        const parent = std.testing.allocator;
+        try self.fixture.init(parent, &.{});
+        errdefer self.fixture.deinit();
+        const path = try self.fixture.path(name);
+        self.namespace = try native.Namespace.open(parent, std.testing.io, path);
+        errdefer expectCleanup(self.namespace.close());
+        self.service = try self.fixture.open(&self.namespace, false);
+    }
+
+    fn deinit(self: *VerifierFixture) void {
+        expectCleanup(self.service.close(self.fixture.arena.allocator()));
+        expectCleanup(self.namespace.close());
+        self.fixture.deinit();
+    }
+};
+
+test "native_certification. a held probation replay lets peers publish and polls one run" {
+    const parent = std.testing.allocator;
+    var held: VerifierFixture = undefined;
+    try held.init("held-replay");
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    _ = try complete(service, parent, "replayed", text("replayed"));
+    const target = try firstProbation(owner);
+    const pair = target.pair.toPair();
+    const before = try owner.pairState(pair);
+    var session = try native.Session(Types).init(service);
+    defer expectCleanup(session.deinit());
+    VerifyHold.arm();
+    defer VerifyHold.disarm();
+    try std.testing.expect(try service.certify());
+    try VerifyHold.reached();
+    const issued = (try jobRow(owner, target.key)).?;
+    try std.testing.expectEqual(.running, issued.phase);
+    try std.testing.expectEqual(owner.epoch, issued.epoch);
+    for (0..16) |_| _ = try service.certify();
+    try std.testing.expectEqual(issued, (try jobRow(owner, target.key)).?);
+    _ = try complete(service, parent, "replayed-again", text("replayed-again"));
+    _ = try complete(service, parent, "peer", text("peer"));
+    try std.testing.expect(owner.verifier.running());
+    try std.testing.expectEqual(issued, (try jobRow(owner, target.key)).?);
+    VerifyHold.release();
+    try awaitVerifier(service);
+    try std.testing.expectEqual(null, try jobRow(owner, target.key));
+    const after = try owner.pairState(pair);
+    try std.testing.expectEqual(before.agreements + 1, after.agreements);
+    try std.testing.expect(after.replay_nanoseconds > before.replay_nanoseconds);
+    try std.testing.expect(after.publications >= before.publications + 2);
+}
+
+test "native_certification. a probation verdict for a run another owner took over credits nothing" {
+    const parent = std.testing.allocator;
+    var held: VerifierFixture = undefined;
+    try held.init("taken-replay");
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    _ = try complete(service, parent, "taken", text("taken"));
+    const target = try firstProbation(owner);
+    const pair = target.pair.toPair();
+    var session = try native.Session(Types).init(service);
+    defer expectCleanup(session.deinit());
+    VerifyHold.arm();
+    defer VerifyHold.disarm();
+    try std.testing.expect(try service.certify());
+    try VerifyHold.reached();
+    var taken = (try jobRow(owner, target.key)).?;
+    taken.epoch = @splat(0x5a);
+    taken.runs += 1;
+    const store = &held.namespace.store;
+    try store.begin();
+    const kind = @backingInt(certification.Kind.job);
+    try store.putCertification(kind, std.mem.asBytes(&taken.key), std.mem.asBytes(&taken));
+    try held.namespace.commit("test.taken-run");
+    const before = try owner.pairState(pair);
+    VerifyHold.release();
+    try awaitVerifier(service);
+    const after = try owner.pairState(pair);
+    try std.testing.expectEqual(before.agreements, after.agreements);
+    try std.testing.expectEqual(before.pending_publications, after.pending_publications);
+    try std.testing.expect(after.replay_nanoseconds > before.replay_nanoseconds);
+    try std.testing.expectEqual(taken, (try jobRow(owner, target.key)).?);
+}
+
+test "native_certification. an asynchronous slice charges its child, not other owner work" {
+    var held: VerifierFixture = undefined;
+    try held.init("async-meter");
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    const job = try enqueueSteps(&held.namespace, service);
+    var session = try native.Session(Types).init(service);
+    defer expectCleanup(session.deinit());
+    owner.probe.spin = 400;
+    const opened = try owner.ledger(job.task);
+    const children = childCpu();
+    VerifyHold.arm();
+    defer VerifyHold.disarm();
+    try std.testing.expect(try service.certify());
+    try VerifyHold.reached();
+    const reserved = try owner.ledger(job.task);
+    const burned = burnOwner(owner, 600 * std.time.ns_per_ms);
+    VerifyHold.release();
+    try awaitVerifier(service);
+    const child = childCpu() - children;
+    const settled = try owner.ledger(job.task);
+    const recorded = (settled.spent + settled.overrun) - (opened.spent + opened.overrun);
+    try std.testing.expect(child >= 400 * std.time.ns_per_ms);
+    if (recorded < child or recorded - child >= burned) {
+        std.debug.print("recorded {d} ns, child {d} ns, owner {d} ns, reserved {d} ns\n", .{
+            recorded,
+            child,
+            burned,
+            reserved.spent - opened.spent,
+        });
+        return error.ReplayCostMisattributed;
+    }
+}
+
+const SliceRun = struct {
+    held: VerifierFixture,
+    session: native.Session(Types),
+    job: certification.Job,
+
+    fn init(self: *SliceRun, name: []const u8) !void {
+        try self.held.init(name);
+        errdefer self.held.deinit();
+        self.job = try enqueueSteps(&self.held.namespace, &self.held.service);
+        self.session = try native.Session(Types).init(&self.held.service);
+    }
+
+    fn deinit(self: *SliceRun) void {
+        expectCleanup(self.session.deinit());
+        self.held.deinit();
+    }
+
+    fn issue(self: *SliceRun) !void {
+        const owner = self.held.service.certifier.?;
+        const job = try onlyJob(owner);
+        const grant = try owner.slice(job);
+        const balance = try owner.ledger(job.task);
+        owner.frozen = owner.now() + 10 * (grant.nanoseconds -| balance.available());
+        try std.testing.expect(try self.held.service.certify());
+    }
+
+    fn settled(self: *SliceRun) !bool {
+        try awaitVerifier(&self.held.service);
+        const jobs = try self.held.service.certifier.?.jobs(std.testing.allocator);
+        defer std.testing.allocator.free(jobs);
+        return jobs.len == 0;
+    }
+};
+
+fn slicesToVerdict() !usize {
+    var run: SliceRun = undefined;
+    try run.init("slice-count");
+    defer run.deinit();
+    for (1..64) |count| {
+        try run.issue();
+        if (try run.settled()) return count;
+    }
+    return error.ReplayDidNotFinish;
+}
+
+fn closeDuringLastSlice(name: []const u8, count: usize, mismatch: bool) !void {
+    var run: SliceRun = undefined;
+    try run.init(name);
+    defer run.deinit();
+    const owner = run.held.service.certifier.?;
+    for (1..count) |_| {
+        try run.issue();
+        try std.testing.expect(!try run.settled());
+    }
+    const pair = run.job.pair.toPair();
+    const before = try owner.pairState(pair);
+    VerifyHold.arm();
+    defer VerifyHold.disarm();
+    try run.issue();
+    try VerifyHold.reached();
+    const store = &run.held.namespace.store;
+    try store.begin();
+    try owner.close(run.job.task);
+    try run.held.namespace.commit("test.close-during-replay");
+    const closed = try owner.ledger(run.job.task);
+    try std.testing.expect(closed.closed != 0);
+    if (mismatch) owner.probe.slice_verdict = mismatched;
+    defer owner.probe.slice_verdict = null;
+    VerifyHold.release();
+    try std.testing.expect(try run.settled());
+    const after = try owner.pairState(pair);
+    const balance = try owner.ledger(run.job.task);
+    try std.testing.expectEqual(before.agreements, after.agreements);
+    try std.testing.expectEqual(closed.lost, balance.lost);
+    try std.testing.expect(balance.outstanding.empty());
+    try std.testing.expectEqual(@intFromBool(mismatch), after.fenced);
+    const fences = try owner.fences(std.testing.allocator);
+    defer std.testing.allocator.free(fences);
+    try std.testing.expectEqual(@as(usize, @intFromBool(mismatch)), fences.len);
+}
+
+test "native_certification. a close during a held adaptive replay credits nothing and fences" {
+    const count = try slicesToVerdict();
+    try closeDuringLastSlice("close-agreement", count, false);
+    try closeDuringLastSlice("close-mismatch", count, true);
+}
+
+const FairVerifier = struct {
+    fixture: FairFixture,
+    namespace: native.Namespace,
+    service: Opened(FairFixture),
+    session: native.Session(fair.FairTypes),
+
+    fn init(self: *FairVerifier, name: []const u8, hold: bool) !void {
+        const parent = std.testing.allocator;
+        try self.fixture.init(parent, &fairDeclarations());
+        errdefer self.fixture.deinit();
+        const path = try self.fixture.path(name);
+        self.namespace = try native.Namespace.open(parent, std.testing.io, path);
+        errdefer expectCleanup(self.namespace.close());
+        self.service = try self.fixture.open(&self.namespace, hold);
+        errdefer expectCleanup(self.service.close(self.fixture.arena.allocator()));
+        self.session = try native.Session(fair.FairTypes).init(&self.service);
+    }
+
+    fn deinit(self: *FairVerifier) void {
+        expectCleanup(self.session.deinit());
+        expectCleanup(self.service.close(self.fixture.arena.allocator()));
+        expectCleanup(self.namespace.close());
+        self.fixture.deinit();
+    }
+};
+
+fn finishBeside(held: *FairVerifier, parent: std.mem.Allocator, task: [16]u8) !void {
+    const io = std.testing.io;
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 60_000;
+    while (std.Io.Clock.awake.now(io).toMilliseconds() < deadline) {
+        var frame = std.heap.ArenaAllocator.init(parent);
+        defer frame.deinit();
+        const progress = try held.session.tick(frame.allocator());
+        var value = try held.service.task(parent, task);
+        defer value.deinit();
+        if (value.value.terminal()) return;
+        if (progress != .progressed) try held.session.idleWait(.fromMilliseconds(5));
+    }
+    return error.UnfinishedTask;
+}
+
+test "native_certification. a held hold comparison lets another task finish and releases once" {
+    const parent = std.testing.allocator;
+    var held: FairVerifier = undefined;
+    try held.init("held-hold", true);
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    VerifyHold.arm();
+    defer VerifyHold.disarm();
+    const task = try submit(service, parent, "held-async", @as(u32, 1));
+    try pumpUntilVerifying(service, parent);
+    try std.testing.expect(service.verifying(.{ .task = task }));
+    const peer = try submit(service, parent, "peer-async", @as(u32, 1));
+    try finishBeside(&held, parent, peer);
+    try std.testing.expect(owner.verifier.running());
+    try std.testing.expect(service.verifying(.{ .task = task }));
+    var waiting = try service.task(parent, task);
+    defer waiting.deinit();
+    try std.testing.expect(!waiting.value.terminal());
+    try std.testing.expectEqual(@as(u64, 1), (try owner.statistics(parent)).holds);
+    VerifyHold.release();
+    try finishVerified(service, parent, task);
+    try std.testing.expectEqual(@as(u64, 2), (try owner.statistics(parent)).holds);
+    try std.testing.expectEqual(@as(u64, 0), owner.stale_holds);
+    const remaining = try certification.request_stage.bytes(parent, &held.namespace.store, .{
+        .task = task,
+    });
+    try std.testing.expectEqual(null, remaining);
+}
+
+test "native_certification. a message between hold issue and verdict settles nothing" {
+    const parent = std.testing.allocator;
+    var held: FairVerifier = undefined;
+    try held.init("messaged-async", true);
+    defer held.deinit();
+    const a = held.fixture.arena.allocator();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    VerifyHold.arm();
+    defer VerifyHold.disarm();
+    const task = try submit(service, parent, "messaged-async", @as(u32, 1));
+    try pumpUntilVerifying(service, parent);
+    const key = try stagedRootKey(a, &held.namespace, task);
+    _ = try service.message(a, "message-async", task, 7);
+    VerifyHold.release();
+    try awaitVerifier(service);
+    try std.testing.expectEqual(@as(u64, 1), owner.stale_holds);
+    root_compared = null;
+    owner.probe.comparing = inspectSealedRoot;
+    defer owner.probe.comparing = null;
+    try finishVerified(service, parent, task);
+    const compared = root_compared orelse return error.MissingSealedRootRequest;
+    try std.testing.expect(!std.meta.eql(key, compared));
+    const remaining = try certification.request_stage.bytes(a, &held.namespace.store, .{
+        .task = task,
+    });
+    try std.testing.expectEqual(null, remaining);
+    try std.testing.expectEqual(@as(u64, 1), (try owner.statistics(a)).holds);
 }

@@ -9,6 +9,7 @@ const Namespace = @import("namespace.zig").Namespace;
 
 const runner = @import("certification_runner.zig");
 const replay_seam = @import("replay_seam.zig");
+const verification = @import("verification.zig");
 const Certification = kosmos.Diagnostics.Certification;
 pub const Key = Certification.Key;
 pub const Pair = Certification.Pair;
@@ -209,6 +210,7 @@ pub const Job = extern struct {
     runs: u64 = 0,
     bytes: u64,
     queued_at: u64 = 0,
+    epoch: [16]u8 = @splat(0),
 
     pub fn subject(self: Job) Subject {
         return .{ .task = self.task, .work = if (self.has_work != 0) self.work else null };
@@ -994,6 +996,27 @@ pub const Refusals = struct {
     }
 };
 const Compared = struct { verdict: ?Verdict, cost: u64 };
+
+const HoldRun = struct {
+    subject: Subject,
+    key: Key,
+    pair: Pair,
+    record: state.Digest,
+    binding: StageBinding,
+};
+
+const Adaptive = struct { job: Job, right: Slice, closed: u64 };
+
+pub const Ticket = struct {
+    setup: u64,
+    issued: u64,
+    run: union(enum) { probation: Job, adaptive: Adaptive, hold: HoldRun },
+};
+
+pub const Verifier = verification.Verifications(Ticket);
+
+const Decided = struct { pending: HoldRun, verdict: ?Verdict, cost: u64, wall: u64 };
+pub const decided_capacity = 8;
 const ReplayComparison = union(enum) { replayed: Compared, unreplayable: u64 };
 const Floor = struct { at: u64 = 0, owed: u64 = 0, overrun: u64 = 0 };
 
@@ -1011,6 +1034,10 @@ pub const Owner = struct {
     programs: [program_capacity]?Program = @splat(null),
     probe: if (builtin.is_test) Probe else void = if (builtin.is_test) .{} else {},
     observer: replay_seam.Hook = replay_seam.none,
+    epoch: [16]u8 = @splat(0),
+    verifier: Verifier,
+    decided: [decided_capacity]?Decided = @splat(null),
+    stale_holds: u64 = 0,
 
     pub fn init(
         a: std.mem.Allocator,
@@ -1030,7 +1057,9 @@ pub const Owner = struct {
             .host = host,
             .io = io,
             .hold = hold,
+            .verifier = .init(io),
         };
+        try io.randomSecure(&self.epoch);
         errdefer self.closing.deinit(a);
         try self.importFences();
         try self.importPolicies();
@@ -1057,6 +1086,7 @@ pub const Owner = struct {
     }
 
     fn releaseResources(self: *Owner) void {
+        self.discardVerifications();
         self.closing.deinit(self.allocator);
         for (&self.programs) |*slot| if (slot.*) |held| {
             if (held.owned) self.host.releasePrepared(held.prepared) catch |err| {
@@ -2038,6 +2068,8 @@ pub const Owner = struct {
             return .{ .decided = .incomplete };
         defer self.allocator.free(stage.bytes);
         if (builtin.is_test) if (self.probe.comparing) |probe| try probe(self, subject, certified);
+        if (subject.work == null and self.verifier.asynchronous())
+            if (try self.awaitHold(subject, source, stage)) |awaited| return awaited;
         const attempt = stage.attempt;
         const wall_started = self.now();
         const replayed = try self.foreground(attempt.pair.artifact, source, attempt.record);
@@ -2057,6 +2089,218 @@ pub const Owner = struct {
             },
             .verdict = compared.verdict,
         } };
+    }
+
+    fn awaitHold(
+        self: *Owner,
+        subject: Subject,
+        source: Source,
+        stage: StagedAttempt,
+    ) !?Foreground {
+        const attempt = stage.attempt;
+        if (self.recall(subject, attempt.key, stage.binding)) |decided| return .{ .compared = .{
+            .held = .{
+                .subject = subject,
+                .key = attempt.key,
+                .pair = attempt.pair,
+                .record = @import("protean_content").digest(attempt.record),
+                .cost = decided.cost,
+                .wall = decided.wall,
+                .stage = stage.binding,
+            },
+            .verdict = decided.verdict,
+        } };
+        if (self.verifying(subject.task)) return .{ .decided = .deferred };
+        if (!self.verifier.vacant()) return .{ .decided = .deferred };
+        if (!try self.issueHold(subject, source, stage)) return null;
+        return .{ .decided = .deferred };
+    }
+
+    fn issueHold(self: *Owner, subject: Subject, source: Source, stage: StagedAttempt) !bool {
+        const started = self.cpu();
+        const attempt = stage.attempt;
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const artifact = attempt.pair.artifact;
+        const image = source.image.digest;
+        const stored = try self.storedOrigin(scratch.allocator(), artifact, image) orelse
+            return false;
+        const pending: HoldRun = .{
+            .subject = subject,
+            .key = attempt.key,
+            .pair = attempt.pair,
+            .record = @import("protean_content").digest(attempt.record),
+            .binding = stage.binding,
+        };
+        const launched = try self.verifier.start(.{
+            .setup = 0,
+            .issued = self.now(),
+            .run = .{ .hold = pending },
+        }, self.wholeInput(attempt.key, artifact, stored, attempt.record));
+        launched.ticket.setup = self.cpu() -| started;
+        return true;
+    }
+
+    fn wholeInput(
+        self: *Owner,
+        key: Key,
+        artifact: state.Digest,
+        stored: Stored,
+        captured: []const u8,
+    ) verification.Input {
+        return .{
+            .replay = .{
+                .key = key,
+                .artifact = artifact,
+                .authorized = @splat(0),
+                .runtime = stored.runtime,
+                .image = stored.image,
+                .record = captured,
+                .cursor = &.{},
+                .fuel = std.math.maxInt(u64),
+                .measure = replay_seam.measuring(self.observer),
+            },
+            .cpu_us = verification.whole_cpu_us,
+            .stalls = 0,
+        };
+    }
+
+    fn currentStage(self: *Owner, pending: HoldRun) !bool {
+        const a = self.allocator;
+        const store = &self.namespace.store;
+        const raw = try request_stage.bytes(a, store, pending.subject) orelse return false;
+        defer a.free(raw);
+        const digest = @import("protean_content").digest(raw);
+        if (!std.meta.eql(digest, pending.binding.digest)) return false;
+        var decoded = try @import("protean_contracts").decodeBorrowed(RequestStage, a, raw);
+        defer decoded.deinit();
+        const revision = decoded.value.revision;
+        const subject = pending.subject;
+        const current = try request_stage.currentRevision(a, store, subject, revision) orelse
+            return false;
+        return current == pending.binding.revision;
+    }
+
+    fn remember(self: *Owner, decided: Decided) void {
+        for (&self.decided) |*slot| if (slot.*) |held| {
+            if (!std.meta.eql(held.pending.subject, decided.pending.subject)) continue;
+            slot.* = decided;
+            return;
+        };
+        for (&self.decided) |*slot| if (slot.* == null) {
+            slot.* = decided;
+            return;
+        };
+        self.decided[0] = decided;
+    }
+
+    fn recall(self: *Owner, subject: Subject, key: Key, binding: StageBinding) ?Decided {
+        for (&self.decided) |*slot| if (slot.*) |held| {
+            if (!std.meta.eql(held.pending.subject, subject)) continue;
+            slot.* = null;
+            if (!std.meta.eql(held.pending.key, key)) return null;
+            if (!std.meta.eql(held.pending.binding, binding)) return null;
+            return held;
+        };
+        return null;
+    }
+
+    pub fn verifying(self: *const Owner, task: state.TaskId) bool {
+        for (self.verifier.active()) |slot| if (slot) |job| switch (job.ticket.run) {
+            .hold => |pending| {
+                if (pending.subject.work == null and std.meta.eql(pending.subject.task, task))
+                    return true;
+            },
+            else => {},
+        };
+        return false;
+    }
+
+    fn reservedLive(self: *const Owner, job: Job) bool {
+        if (!std.meta.eql(job.epoch, self.epoch)) return false;
+        for (self.verifier.active()) |slot| if (slot) |live_job| switch (live_job.ticket.run) {
+            .probation => |run| if (std.meta.eql(run.key, job.key)) return true,
+            else => {},
+        };
+        return false;
+    }
+
+    fn backgroundVacant(self: *const Owner) bool {
+        var background: usize = 0;
+        for (self.verifier.active()) |slot| if (slot) |job| {
+            background += @intFromBool(job.ticket.run != .hold);
+        };
+        return background == 0 and self.verifier.vacant();
+    }
+
+    pub fn serveVerifications(self: *Owner) !bool {
+        if (!self.quiescent()) return false;
+        var served = false;
+        while (self.verifier.take()) |job| {
+            defer self.verifier.release(job);
+            served = true;
+            try self.settleRun(job.ticket, job.result);
+        }
+        return served;
+    }
+
+    pub fn drainVerifications(self: *Owner) !void {
+        self.verifier.join();
+        if (self.namespace.store.fenced) return self.discardVerifications();
+        _ = try self.serveVerifications();
+    }
+
+    fn discardVerifications(self: *Owner) void {
+        for (self.verifier.active()) |slot| if (slot) |job| {
+            if (job.ticket.run == .adaptive) self.namespace.replay_active.store(0, .release);
+        };
+        self.verifier.discard();
+    }
+
+    fn runCost(self: *Owner, setup: u64, result: verification.Result) u64 {
+        if (builtin.is_test) if (self.probe.cost) |cost| return cost;
+        return setup +| result.thread_cpu +| (result.finished.child_cpu orelse 0);
+    }
+
+    fn settleRun(self: *Owner, ticket: Ticket, result: verification.Result) !void {
+        const finished = result.finished;
+        switch (ticket.run) {
+            .probation => |job| {
+                try self.settleProbation(job, self.runCost(ticket.setup, result), finished);
+            },
+            .adaptive => |run| {
+                try self.settleSlice(run, ticket.setup +| result.thread_cpu, finished);
+            },
+            .hold => |pending| try self.settleHold(
+                pending,
+                self.runCost(ticket.setup, result),
+                self.now() -| ticket.issued,
+                finished,
+            ),
+        }
+    }
+
+    fn settleHold(
+        self: *Owner,
+        pending: HoldRun,
+        cost: u64,
+        elapsed: u64,
+        finished: runner.Finished,
+    ) !void {
+        const verdict: ?Verdict = switch (finished.output) {
+            .verdict => |known| if (matchesAttempt(known, pending.key, pending.pair))
+                known
+            else
+                .{ .incomplete = .{ .key = pending.key, .reason = .origin } },
+            .cursor, .retry => null,
+        };
+        if (verdict) |known| if (ruling(known) == .mismatch) try self.reject(known, pending.pair);
+        if (!try self.currentStage(pending)) {
+            self.stale_holds += 1;
+            return self.forwardSlice(finished.measured);
+        }
+        self.remember(.{ .pending = pending, .verdict = verdict, .cost = cost, .wall = elapsed });
+        try self.forwardSlice(finished.measured);
     }
 
     fn baseGate(self: *Owner, subject: Subject, holding: bool) !Gate {
@@ -2654,6 +2898,11 @@ pub const Owner = struct {
                 if (try self.advanceAdaptive(job)) return true;
                 continue;
             }
+            if (job.phase == .running and self.reservedLive(job)) continue;
+            if (self.verifier.asynchronous()) {
+                if (try self.issueProbation(job)) return true;
+                continue;
+            }
             const resolved = try self.resolve(job);
             if (resolved == .unavailable) continue;
             const started = self.now();
@@ -2673,6 +2922,86 @@ pub const Owner = struct {
             return true;
         }
         return false;
+    }
+
+    fn issueProbation(self: *Owner, job: Job) !bool {
+        if (!self.backgroundVacant()) return false;
+        const started = self.cpu();
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const key = job.key.toKey();
+        const stored = try self.storedOrigin(a, job.pair.artifact, job.image) orelse
+            return self.closeUnreplayable(job, .{ .verdict = .{ .incomplete = .{
+                .key = key,
+                .reason = .origin,
+            } }, .cost = 0 });
+        const captured = try self.body(.evidence, std.mem.asBytes(&job.key), a) orelse
+            return self.closeUnreplayable(job, .{ .verdict = null, .cost = 0 });
+        const launched = try self.verifier.start(.{
+            .setup = 0,
+            .issued = self.now(),
+            .run = .{ .probation = job },
+        }, self.wholeInput(key, job.pair.artifact, stored, captured));
+        var selected = job;
+        try self.start(&selected);
+        launched.ticket.run = .{ .probation = selected };
+        launched.ticket.setup = self.cpu() -| started;
+        return true;
+    }
+
+    fn closeUnreplayable(self: *Owner, job: Job, compared: Compared) !bool {
+        var selected = job;
+        try self.start(&selected);
+        try self.finish(selected, compared);
+        self.queued -|= 1;
+        return true;
+    }
+
+    fn settleProbation(self: *Owner, job: Job, cost: u64, finished: runner.Finished) !void {
+        const key = job.key.toKey();
+        const verdict: ?Verdict = switch (finished.output) {
+            .verdict => |known| if (matchesAttempt(known, key, job.pair.toPair()))
+                known
+            else
+                .{ .incomplete = .{ .key = key, .reason = .origin } },
+            .cursor, .retry => return self.restoreProbation(job, cost),
+        };
+        try self.finish(job, .{ .verdict = verdict, .cost = cost });
+        self.queued -|= 1;
+        self.serve(cost);
+        try self.forwardSlice(finished.measured);
+    }
+
+    fn restoreProbation(self: *Owner, job: Job, cost: u64) !void {
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        var value = try self.pairState(job.pair.toPair());
+        value.replay_nanoseconds +|= cost;
+        try self.put(.pair, std.mem.asBytes(&value.pair), value);
+        if (try self.reserved(job)) {
+            var restored = job;
+            restored.phase = .pending;
+            restored.spent +|= cost;
+            restored.charged = 0;
+            try self.put(.job, std.mem.asBytes(&job.key), restored);
+        }
+        try self.namespace.commit("certification.retry");
+        self.serve(cost);
+    }
+
+    fn reserved(self: *Owner, job: Job) !bool {
+        const id = std.mem.asBytes(&job.key);
+        const bytes = try self.body(.job, id, self.allocator) orelse return false;
+        defer self.allocator.free(bytes);
+        return std.mem.eql(u8, bytes, std.mem.asBytes(&job));
+    }
+
+    fn unreserved(self: *Owner, value: *PairState, compared: Compared) !void {
+        if (compared.verdict) |known| if (ruling(known) == .mismatch)
+            return self.suspect(value, known);
+        try self.put(.pair, std.mem.asBytes(&value.pair), value.*);
     }
 
     fn earlier(_: void, job: Job, other: Job) bool {
@@ -2741,10 +3070,13 @@ pub const Owner = struct {
     }
 
     fn advanceAdaptive(self: *Owner, selected: Job) !bool {
+        const asynchronous = self.verifier.asynchronous();
+        if (asynchronous and !self.backgroundVacant()) return false;
         const active = &self.namespace.replay_active;
         const occupied = active.cmpxchgStrong(0, selected.key.sequence, .acq_rel, .acquire);
         if (occupied != null) return false;
-        defer active.store(0, .release);
+        var issued = false;
+        defer if (!issued) active.store(0, .release);
         var job = selected;
         var right = try self.slice(job);
         switch (try self.reserve(&job, &right)) {
@@ -2753,7 +3085,13 @@ pub const Owner = struct {
             .issued => {},
         }
         if (builtin.is_test and self.probe.crash == .replay) return error.Crash;
+        const closed = (try self.loadLedger(job.task)).closed;
         const started = self.cpu();
+        if (asynchronous) {
+            const run: Adaptive = .{ .job = job, .right = right, .closed = closed };
+            issued = try self.issueSlice(run, started);
+            return true;
+        }
         const receiver = if (builtin.is_test)
             self.probe.response_allocator orelse self.allocator
         else
@@ -2776,7 +3114,7 @@ pub const Owner = struct {
             self.probe.slice_cost = (result.child_cpu orelse 0) +| (self.cpu() -| started);
             if (self.probe.crash == .verdict) return error.Crash;
         }
-        self.serve(try self.reconcile(&job, &right, result, started));
+        self.serve(try self.reconcile(&job, &right, result, self.cpu() -| started, closed));
         return true;
     }
 
@@ -2789,29 +3127,89 @@ pub const Owner = struct {
     ) !runner.Finished {
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
-        const a = scratch.allocator();
+        return switch (try self.sliceInput(scratch.allocator(), job, right, started)) {
+            .finished => |done| done,
+            .ready => |ready| runner.run(receiver, ready.replay, ready.cpu_us, ready.stalls),
+        };
+    }
+
+    fn issueSlice(self: *Owner, run: Adaptive, started: u64) !bool {
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        switch (try self.sliceInput(scratch.allocator(), run.job, run.right, started)) {
+            .finished => |done| {
+                var job = run.job;
+                var right = run.right;
+                const parent = self.cpu() -| started;
+                self.serve(try self.reconcile(&job, &right, done, parent, run.closed));
+                return false;
+            },
+            .ready => |ready| {
+                const launched = try self.verifier.start(.{
+                    .setup = 0,
+                    .issued = self.now(),
+                    .run = .{ .adaptive = run },
+                }, ready);
+                launched.ticket.setup = self.cpu() -| started;
+                return true;
+            },
+        }
+    }
+
+    fn settleSlice(self: *Owner, run: Adaptive, parent: u64, finished: runner.Finished) !void {
+        defer self.namespace.replay_active.store(0, .release);
+        var job = run.job;
+        var right = run.right;
+        var done = finished;
+        if (builtin.is_test) {
+            if (self.probe.slice_verdict) |change| if (done.output == .verdict) {
+                done.output.verdict = change(done.output.verdict);
+            };
+            self.probe.completed_cursor = done.output == .cursor;
+            self.probe.child_cpu = done.child_cpu;
+            self.probe.slice_cost = (done.child_cpu orelse 0) +| parent;
+        }
+        const cost = self.reconcile(&job, &right, done, parent, run.closed) catch |err| {
+            if (err != error.StaleSlice) return err;
+            return self.staleSlice(job, done);
+        };
+        self.serve(cost);
+    }
+
+    fn staleSlice(self: *Owner, job: Job, finished: runner.Finished) !void {
+        const verdict = switch (finished.output) {
+            .verdict => |known| known,
+            .cursor, .retry => return,
+        };
+        const pair = job.pair.toPair();
+        if (ruling(verdict) != .mismatch or !matchesAttempt(verdict, job.key.toKey(), pair)) return;
+        try self.reject(verdict, pair);
+    }
+
+    const SliceInput = union(enum) { finished: runner.Finished, ready: verification.Input };
+
+    fn sliceInput(
+        self: *Owner,
+        a: std.mem.Allocator,
+        job: Job,
+        right: Slice,
+        started: u64,
+    ) !SliceInput {
         const id = std.mem.asBytes(&job.key);
-        const absent: runner.Finished = .{ .output = .{ .verdict = .{ .incomplete = .{
-            .key = job.key.toKey(),
-            .reason = .origin,
-        } } }, .child_cpu = 0 };
-        const stored = try self.storedOrigin(a, job.pair.artifact, job.image) orelse return absent;
+        const key = job.key.toKey();
+        const stored = try self.storedOrigin(a, job.pair.artifact, job.image) orelse
+            return .{ .finished = incomplete(key, .origin) };
         const captured = try self.body(.evidence, id, a) orelse
-            return .{ .output = .{ .verdict = .{ .incomplete = .{
-                .key = job.key.toKey(),
-                .reason = .capture,
-            } } }, .child_cpu = 0 };
+            return .{ .finished = incomplete(key, .capture) };
         const cursor = try self.body(.adaptive_cursor, id, a) orelse "";
-        if (cursor.len != right.cursor_bytes) return .{ .output = .{ .verdict = .{ .incomplete = .{
-            .key = job.key.toKey(),
-            .reason = .restore,
-        } } }, .child_cpu = 0 };
+        if (cursor.len != right.cursor_bytes) return .{ .finished = incomplete(key, .restore) };
         if (builtin.is_test) burnSetup(self, started);
         const setup = self.cpu() -| started;
         const execution_ns = right.nanoseconds -| runner.accounting_margin -| setup;
         const cpu_us = execution_ns / std.time.ns_per_us;
-        if (cpu_us == 0) return .{ .output = .{ .retry = .exhausted }, .child_cpu = 0 };
-        return runner.run(receiver, .{
+        if (cpu_us == 0)
+            return .{ .finished = .{ .output = .{ .retry = .exhausted }, .child_cpu = 0 } };
+        return .{ .ready = .{ .replay = .{
             .key = job.key.toKey(),
             .artifact = job.pair.artifact,
             .runtime = stored.runtime,
@@ -2824,7 +3222,14 @@ pub const Owner = struct {
             .spin = if (builtin.is_test) self.probe.spin else 0,
             .kill = builtin.is_test and self.probe.kill,
             .measure = replay_seam.measuring(self.observer),
-        }, cpu_us, right.stalls);
+        }, .cpu_us = cpu_us, .stalls = right.stalls } };
+    }
+
+    fn incomplete(key: Key, reason: anytype) runner.Finished {
+        return .{
+            .output = .{ .verdict = .{ .incomplete = .{ .key = key, .reason = reason } } },
+            .child_cpu = 0,
+        };
     }
 
     fn burnSetup(self: *Owner, started: u64) void {
@@ -2839,7 +3244,8 @@ pub const Owner = struct {
         job: *Job,
         right: *Slice,
         result: runner.Finished,
-        started: u64,
+        parent: u64,
+        closed: u64,
     ) !u64 {
         const store = &self.namespace.store;
         try store.begin();
@@ -2866,7 +3272,7 @@ pub const Owner = struct {
             else => result.output,
         };
         try self.storeOutput(id, right, output);
-        const cost = sliceCost(job.charged, result, self.cpu() -| started);
+        const cost = sliceCost(job.charged, result, parent);
         const overrun = cost -| job.charged;
         value.spent -= job.charged - (cost - overrun);
         const covered = @min(overrun, value.available());
@@ -2881,7 +3287,9 @@ pub const Owner = struct {
             .verdict => |verdict| {
                 if (ruling(verdict) == .mismatch)
                     try Certification.importFence(self.host, job.pair.toPair());
-                try self.dispose(&pair, job.*, .{ .verdict = verdict, .cost = job.spent });
+                const credit = value.closed == closed;
+                const compared: Compared = .{ .verdict = verdict, .cost = job.spent };
+                try self.dispose(&pair, job.*, compared, credit);
                 value.outstanding = .{};
                 value.reserved = 0;
             },
@@ -2952,6 +3360,7 @@ pub const Owner = struct {
         job.charged = job.estimate;
         job.phase = .running;
         job.runs += 1;
+        job.epoch = self.epoch;
         try self.put(.job, std.mem.asBytes(&job.key), job.*);
         if (builtin.is_test) if (self.probe.crash == .start) return error.Crash;
         try self.namespace.commit("certification.start");
@@ -2994,7 +3403,11 @@ pub const Owner = struct {
         errdefer self.namespace.accounts.remove(self.namespace.allocator, job.task);
         var value = try self.pairState(job.pair.toPair());
         value.replay_nanoseconds +|= compared.cost;
-        try self.dispose(&value, job, compared);
+        if (!try self.reserved(job)) {
+            try self.unreserved(&value, compared);
+            return self.namespace.commit("certification.unreserved");
+        }
+        try self.dispose(&value, job, compared, true);
         std.debug.assert(job.obligation == .probation);
         const id = std.mem.asBytes(&job.key);
         try store.deleteCertification(@backingInt(Kind.job), id);
@@ -3002,7 +3415,13 @@ pub const Owner = struct {
         try self.namespace.commit("certification.verdict");
     }
 
-    fn dispose(self: *Owner, value: *PairState, job: Job, compared: Compared) !void {
+    fn dispose(
+        self: *Owner,
+        value: *PairState,
+        job: Job,
+        compared: Compared,
+        credit: bool,
+    ) !void {
         const verdict = compared.verdict orelse Verdict{ .incomplete = .{
             .key = job.key.toKey(),
             .reason = .capture,
@@ -3023,6 +3442,7 @@ pub const Owner = struct {
         }
         switch (ruled) {
             .agreement => {
+                if (!credit) return self.put(.pair, std.mem.asBytes(&value.pair), value.*);
                 value.agreements += 1;
                 value.estimate = (value.estimate +| compared.cost) / 2;
                 try self.put(.pair, std.mem.asBytes(&value.pair), value.*);

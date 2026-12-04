@@ -41,12 +41,17 @@ pub fn Session(comptime Types: type) type {
             errdefer mailbox.deinit();
             _ = try reserveSlot(service, slots);
             service.realizations.attach(mailbox);
+            if (service.certifier) |owner| owner.verifier.attach(mailbox);
             service.session_attached = true;
             return .{ .service = service, .slots = slots, .mailbox = mailbox };
         }
 
         pub fn deinit(self: *Self) !void {
             if (self.busy()) return error.Busy;
+            if (self.service.certifier) |owner| {
+                try owner.drainVerifications();
+                owner.verifier.attach(null);
+            }
             if (!self.service.namespace.store.fenced) try self.barrier();
             for (self.slots) |*slot| if (slot.worker) |held| {
                 try held.deinit(self.service.allocator);
@@ -77,9 +82,14 @@ pub fn Session(comptime Types: type) type {
             for (self.slots) |*slot| if (slot.ready()) return;
             const milliseconds = std.math.cast(c_int, duration.toMilliseconds()) orelse
                 std.math.maxInt(c_int);
-            if (!self.busy() and !self.service.realizations.running())
+            if (!self.busy() and !self.service.realizations.running() and !self.verifying())
                 return self.service.io.sleep(duration, .awake);
             try self.mailbox.wait(milliseconds);
+        }
+
+        fn verifying(self: *const Self) bool {
+            const owner = self.service.certifier orelse return false;
+            return owner.verifier.running();
         }
 
         pub fn collect(self: *Self, frame: std.mem.Allocator, cancel: bool) !Completion {
@@ -130,12 +140,17 @@ pub fn Session(comptime Types: type) type {
         pub fn advance(self: *Self, frame: std.mem.Allocator) !Progress {
             const prepared = try self.service.preparations.advance();
             const switched = self.service.serveRealizations(frame);
+            const verified = self.service.serveVerifications() catch |err| {
+                if (!self.service.namespace.store.fenced) try self.barrier();
+                return err;
+            };
             const progress = self.advanceRunnable(frame) catch |err| {
                 if (!self.service.namespace.store.fenced) try self.barrier();
                 return err;
             };
             if (progress != .progressed) try self.barrier();
-            return if ((prepared or switched) and progress == .idle) .progressed else progress;
+            const served = prepared or switched or verified;
+            return if (served and progress == .idle) .progressed else progress;
         }
 
         fn advanceRunnable(self: *Self, frame: std.mem.Allocator) !Progress {
@@ -174,6 +189,7 @@ pub fn Session(comptime Types: type) type {
 
         pub fn park(self: *Self, frame: std.mem.Allocator) !void {
             if (self.busy()) return error.Busy;
+            if (self.service.certifier) |owner| try owner.drainVerifications();
             try self.service.park(frame);
         }
     };

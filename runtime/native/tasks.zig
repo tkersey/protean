@@ -434,6 +434,16 @@ pub fn Service(comptime Types: type) type {
             if (self.namespace.store.fenced) return false;
             return owner.work();
         }
+        pub fn serveVerifications(self: *Self) !bool {
+            const owner = self.certifier orelse return false;
+            if (self.namespace.store.fenced) return false;
+            return owner.serveVerifications();
+        }
+        pub fn verifying(self: *const Self, subject: workspace.Subject) bool {
+            const owner = self.certifier orelse return false;
+            if (subject.work != null or subject.residual != null) return false;
+            return owner.verifying(subject.task);
+        }
         pub fn execution(self: *Self, subject: evaluator.Subject) evaluator.Execution {
             const owner = self.certifier orelse return .reference;
             return .{ .certified = .{ .certifier = owner.certifier(), .subject = subject } };

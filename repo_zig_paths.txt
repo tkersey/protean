@@ -138,6 +138,7 @@ runtime/native/tasks/workspace_waits.zig
 runtime/native/tool_construction.zig
 runtime/native/transport.zig
 runtime/native/values.zig
+runtime/native/verification.zig
 runtime/native/worker.zig
 runtime/native/workspace_build.zig
 runtime/native/workspace_driver.zig
