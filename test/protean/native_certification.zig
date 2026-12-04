@@ -5696,7 +5696,7 @@ fn settlePreparation(service: *OwnerService, subject: native.workspace.Subject) 
     }
 }
 
-test "native_certification. a held plan lets another subject run and is adopted by lookup" {
+test "native_concurrency. a held plan lets another subject run and is adopted by lookup" {
     const parent = std.testing.allocator;
     var owned: Owned = undefined;
     try owned.init(parent);
@@ -5758,7 +5758,7 @@ fn planHits(service: *OwnerService) u64 {
     return raw_kosmos.Diagnostics.checkStatistics(service.workChecks()).plans.hits;
 }
 
-test "native_certification. subjects alternating within the bound reopen and admit nothing" {
+test "native_concurrency. subjects alternating within the bound reopen and admit nothing" {
     const parent = std.testing.allocator;
     var owned: Owned = undefined;
     try owned.init(parent);
@@ -5792,7 +5792,7 @@ fn alternatingResidents(service: *OwnerService, owned: *Owned, scratch: std.mem.
     try std.testing.expectEqual(admissions + 1, service.execution_runtime_admissions);
 }
 
-test "native_certification. a full resident table parks the oldest without an open attempt" {
+test "native_concurrency. a full resident table parks the oldest without an open attempt" {
     const parent = std.testing.allocator;
     var owned: Owned = undefined;
     try owned.init(parent);
@@ -6029,7 +6029,7 @@ const SwitchFixture = struct {
     }
 };
 
-test "native_certification. a held realization lets another subject run and switches once" {
+test "native_concurrency. a held realization lets another subject run and switches once" {
     var fixture: SwitchFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -6090,7 +6090,7 @@ const SwitchOracle = struct {
     }
 };
 
-test "native_certification. a realized switch stores the capsules of the in-place switch" {
+test "native_concurrency. a realized switch stores the capsules of the in-place switch" {
     var fixture: SwitchFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -6170,11 +6170,11 @@ fn shutdownRace(order: ShutdownOrder) !void {
     try std.testing.expectEqualDeep(before, try fixture.work(agent.base));
 }
 
-test "native_certification. a switch enqueued after shutdown closes is rejected without waiting" {
+test "native_concurrency. a switch enqueued after shutdown closes is rejected without waiting" {
     try shutdownRace(.closed_first);
 }
 
-test "native_certification. a switch queued before shutdown is rejected before the join" {
+test "native_concurrency. a switch queued before shutdown is rejected before the join" {
     try shutdownRace(.queued_first);
 }
 
@@ -6225,16 +6225,26 @@ fn raceRejection(race: Race, during: bool) ![]const u8 {
     if (rejected) |_| return error.RaceSwitched else |err| return @errorName(err);
 }
 
-test "native_certification. a raced realization gives the rejection of the change made first" {
-    for ([_]Race{ .revision, .policy, .cancel }) |race| {
-        const first = try raceRejection(race, false);
-        const second = try raceRejection(race, true);
-        errdefer std.debug.print("{s}: {s} then {s}\n", .{ @tagName(race), first, second });
-        try std.testing.expectEqualStrings(first, second);
-    }
+fn expectRaceRejection(race: Race) !void {
+    const first = try raceRejection(race, false);
+    const second = try raceRejection(race, true);
+    errdefer std.debug.print("{s}: {s} then {s}\n", .{ @tagName(race), first, second });
+    try std.testing.expectEqualStrings(first, second);
 }
 
-test "native_certification. a realization stopped before its switch keeps the stored work" {
+test "native_concurrency. a realization raced by a revision gives the revision's rejection first" {
+    try expectRaceRejection(.revision);
+}
+
+test "native_concurrency. a realization raced by a policy revocation gives its rejection first" {
+    try expectRaceRejection(.policy);
+}
+
+test "native_concurrency. a realization raced by a cancel gives the cancel's rejection first" {
+    try expectRaceRejection(.cancel);
+}
+
+test "native_concurrency. a realization stopped before its switch keeps the stored work" {
     var fixture: SwitchFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -6259,7 +6269,7 @@ test "native_certification. a realization stopped before its switch keeps the st
     try std.testing.expectEqual(before.realization_revision + 1, after.realization_revision);
 }
 
-test "native_certification. a committed switch reopens from the capsule the store holds" {
+test "native_concurrency. a committed switch reopens from the capsule the store holds" {
     var fixture: SwitchFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
