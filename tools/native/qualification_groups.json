@@ -7,7 +7,7 @@
       "resident computation yields", "undeclared core-only", "declared controller realization", "declared core episode",
       "handed program turn pumps"],
     ["executor transcripts agree"],
-    ["generated root workloads", "test.native_certification.", "native_promotion.", "native_owner_tests."],
+    ["native_certification.test.native_certification."],
     ["replay teardown discards", "escaped terminal text", "receipt lookup retains", "pure recovery",
       "recursive participant native execution", "inbox identity cannot", "applied cancellation awaits",
       "terminal cleanup failures", "derived attempt index", "round robin progresses", "a loaded image",
@@ -21,9 +21,10 @@
     ["held plan lets", "alternating within the bound", "full resident table", "switch enqueued after",
       "raced by a revision"],
     ["held realization lets", "realized switch stores", "switch queued before", "raced by a policy"],
-    ["realization stopped before", "committed switch reopens", "raced by a cancel"]
+    ["realization stopped before", "committed switch reopens", "raced by a cancel"],
+    ["generated root workloads", "native_certification_transfer.test.", "native_promotion.", "native_owner_tests."]
   ],
-  "realization_owner": [3, 4],
+  "realization_owner": [3, 4, 10],
   "concurrency": [7, 8, 9],
   "laws": [
     ["legacy outer operations finish"],
