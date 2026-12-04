@@ -665,7 +665,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn realizeOrder(self: *Self, a: std.mem.Allocator, order: realization.Order) !Admission {
             const ticket = ticketOf(order);
-            if (try settled(self, a, ticket)) |admitted| return admitted;
+            if (try settled(self, order, ticket)) |admitted| return admitted;
             if (try replay(self, a, order.operation, order.request)) |prior| return prior;
             var view = try inspect(self, a, order);
             defer view.deinit();
@@ -714,10 +714,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             hash.final(&digest);
             return digest;
         }
-        fn settled(self: *Self, a: std.mem.Allocator, ticket: state.Digest) !?Admission {
+        fn settled(self: *Self, order: realization.Order, ticket: state.Digest) !?Admission {
             const job = self.realizations.find(ticket) orelse return null;
             if (!job.finished()) return error.PreparationPending;
             defer self.realizations.remove(job);
+            if (job.receipt) |receipt| return firstDelivery(receipt, order.operation);
             const decided = switch (job.outcome) {
                 .refused => |refusal| return refusal.raise(),
                 .decided => |value| value,
@@ -726,15 +727,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (err == error.StaleRealization) return null;
                 return err;
             }
-            if (decided.decision != .committed) return error.PublicationUncertain;
-            const bytes = job.receipt orelse return null;
-            var decoded = try contracts.decodeOwned(state.Receipt, a, bytes);
-            defer decoded.deinit();
-            var saved = decoded.value;
-            saved.client_operation_id = .{
-                .bytes = try a.dupe(u8, saved.client_operation_id.bytes),
-            };
-            return .{ .receipt = saved, .replayed = false };
+            std.debug.assert(decided.decision != .committed);
+            return error.PublicationUncertain;
+        }
+        fn firstDelivery(receipt: state.Receipt, operation_id: []const u8) Admission {
+            std.debug.assert(std.mem.eql(u8, receipt.client_operation_id.bytes, operation_id));
+            var delivered = receipt;
+            delivered.client_operation_id = .{ .bytes = operation_id };
+            return .{ .receipt = delivered, .replayed = false };
         }
         fn conclude(outcome: realization.Outcome, admitted: ?Admission) !Admission {
             const decided = switch (outcome) {
@@ -802,11 +802,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     };
                 return refused;
             };
-            const receipt = contracts.encodeOwned(state.Receipt, a, admitted.receipt) catch
-                return .{ .decision = .committed };
-            defer a.free(receipt);
-            job.keep(receipt);
-            return .{ .decision = .committed };
+            return job.committed(admitted.receipt);
         }
         fn commitJob(
             self: *Self,

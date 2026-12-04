@@ -253,7 +253,7 @@ pub const Job = struct {
     target: workspace.Subject,
     input: Input,
     outcome: Outcome = .{ .refused = .{ .plain = error.InvalidState } },
-    receipt: ?[]u8 = null,
+    receipt: ?state.Receipt = null,
     phase: std.atomic.Value(Phase) = .init(.running),
     thread: ?jobs.Thread = null,
 
@@ -280,14 +280,17 @@ pub const Job = struct {
         return job.phase.load(.acquire) == .finished;
     }
 
-    pub fn keep(job: *Job, receipt: []const u8) void {
+    pub fn committed(job: *Job, receipt: state.Receipt) Decision {
         assert(job.receipt == null);
-        job.receipt = job_allocator.dupe(u8, receipt) catch null;
+        assert(std.mem.eql(u8, receipt.client_operation_id.bytes, job.order.operation));
+        var kept = receipt;
+        kept.client_operation_id = .{ .bytes = job.order.operation };
+        job.receipt = kept;
+        return .{ .decision = .committed };
     }
 
     fn destroy(job: *Job) void {
         if (job.thread) |thread| thread.join();
-        if (job.receipt) |bytes| job_allocator.free(bytes);
         job.input.deinit();
         job.order.deinit();
         job_allocator.destroy(job);

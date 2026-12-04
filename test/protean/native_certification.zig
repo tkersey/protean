@@ -6930,3 +6930,68 @@ test "native_certification. a refused job start prepares and realizes on the own
         try std.testing.expectEqual(0, JobThreads.count(&JobThreads.threaded, site));
     }
 }
+
+const AfterCommit = struct {
+    parent: std.mem.Allocator,
+    head: *const u64,
+    committed: u64,
+    refused: u32 = 0,
+
+    fn allocator(self: *AfterCommit) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = allocate,
+            .free = release,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+        } };
+    }
+
+    fn allocate(
+        context: *anyopaque,
+        length: usize,
+        alignment: std.mem.Alignment,
+        ra: usize,
+    ) ?[*]u8 {
+        const self: *AfterCommit = @ptrCast(@alignCast(context));
+        if (self.head.* != self.committed) {
+            self.refused += 1;
+            return null;
+        }
+        return self.parent.rawAlloc(length, alignment, ra);
+    }
+
+    fn release(context: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *AfterCommit = @ptrCast(@alignCast(context));
+        self.parent.rawFree(bytes, alignment, ra);
+    }
+};
+
+test "native_concurrency. failed allocation after the switch commit keeps the first delivery" {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const scratch = fixture.arena.allocator();
+    const service = &fixture.service;
+    const agent = try fixture.agent(0);
+    const before = try fixture.work(agent.base);
+    const command = try realizeCommand(scratch, before, agent.runtime);
+    const issuer: native.workspace.Subject = .{ .task = agent.base.task };
+    try std.testing.expectError(
+        error.PreparationPending,
+        realizeDeferred(service, scratch, issuer, "approve-refused", command),
+    );
+    const job = try soleRealization(service);
+    try awaitQueued(service);
+    const head = &service.namespace.store.head.generation;
+    var refusal: AfterCommit = .{ .parent = scratch, .head = head, .committed = head.* };
+    errdefer std.debug.print("allocations refused after the commit: {d}\n", .{refusal.refused});
+    try std.testing.expect(service.serveRealizations(refusal.allocator()));
+    try std.testing.expect(head.* != refusal.committed);
+    try awaitJob(job);
+    const admitted = try realizeDeferred(service, scratch, issuer, "approve-refused", command);
+    try std.testing.expectEqual(false, admitted.replayed);
+    const after = try fixture.work(agent.base);
+    try std.testing.expectEqual(before.realization_revision + 1, after.realization_revision);
+    const replayed = try service.workspaceRealize(scratch, "approve-refused", issuer.task, command);
+    try std.testing.expect(replayed.replayed);
+}
