@@ -8,9 +8,11 @@ const QualificationGroups = struct {
     workspace: []const []const []const u8,
     measured: []const GroupSeconds,
     lanes: []const Lane,
+    omitted: []const Omitted,
 };
 const GroupSeconds = struct { group: []const u8, host: []const u8, cold: u32, warm: u32 };
 const Lane = struct { name: []const u8, host: []const u8, groups: []const []const u8 };
+const Omitted = struct { host: []const u8, groups: []const []const u8 };
 const Graph = struct {
     b: *std.Build,
     optimize: std.lang.Optimize,
@@ -1873,6 +1875,7 @@ const BuildGraph = struct {
             "test/protean/values.test.mjs",
             "test/protean/qualification_tests.test.mjs",
             "test/protean/qualification_process.test.mjs",
+            "test/protean/qualification_plan.test.mjs",
         });
         s.check.dependOn(&pure.step);
         s.aggregate.dependOn(s.check);

@@ -60,7 +60,19 @@
       "promotion"]},
     {"name": "downstream", "host": "macOS arm64", "groups": ["downstream-identity"]},
     {"name": "realization-direct", "host": "macOS arm64", "groups": ["realization-direct"]},
-    {"name": "realization-lockstep", "host": "macOS arm64", "groups": ["realization-lockstep"]}
+    {"name": "realization-lockstep", "host": "macOS arm64", "groups": ["realization-lockstep"]},
+    {"name": "native", "host": "Linux x86-64", "groups": ["tigerstyle", "tigerstyle-integration",
+      "authoring-https", "native-smoke", "native-placement", "realization-placement", "concurrency", "ahead"]},
+    {"name": "laws", "host": "Linux x86-64", "groups": ["laws"]},
+    {"name": "direct", "host": "Linux x86-64", "groups": ["direct-smoke"]},
+    {"name": "downstream", "host": "Linux x86-64", "groups": ["downstream-identity"]},
+    {"name": "realization-direct", "host": "Linux x86-64", "groups": ["realization-direct"]},
+    {"name": "realization-lockstep", "host": "Linux x86-64", "groups": ["realization-lockstep"]}
+  ],
+  "omitted": [
+    {"host": "macOS arm64", "groups": ["authoring-https", "laws-tests", "laws", "downstream"]},
+    {"host": "Linux x86-64", "groups": ["promotion-fixture", "promotion-export", "promotion-tests", "promotion",
+      "downstream"]}
   ],
   "measured": [
     {"group": "lane-native", "host": "macOS arm64", "cold": 551, "warm": 98},

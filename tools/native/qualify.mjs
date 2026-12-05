@@ -6,6 +6,7 @@ import {availableParallelism, totalmem} from 'node:os';
 import {basename, dirname, isAbsolute, join, resolve} from 'node:path';
 import {runQualificationCommand} from './qualification_process.mjs';
 import {acquireWorkspace, gitEnvironment} from './qualification_workspace.mjs';
+import {groupBudget, laneBudget, laneSeconds, promotionBuildSeconds} from './qualification_budget.mjs';
 
 const started = performance.now();
 const [cacheArg, globalArg, systemPackages, ...options] = process.argv.slice(2);
@@ -18,12 +19,13 @@ const localCache = resolve(cacheArg), globalCache = resolve(globalArg);
 const env = gitEnvironment({...process.env, ZIG_GLOBAL_CACHE_DIR: globalCache});
 delete env.ZIG_PROGRESS;
 delete env.ZIG_LOCAL_PKG_DIR;
-const usage = 'usage: zig build qualify [-- --list | -- [--budget-seconds SECONDS] ' +
+const usage = 'usage: zig build qualify [-- [--list] [--budget-seconds SECONDS] ' +
   '[--build-only DIRECTORY | --prebuilt DIRECTORY] [--group NAME[,NAME...] | --lane NAME]]';
-const listing = options.length === 1 && options[0] === '--list';
+const listing = options[0] === '--list';
+const flagged = listing ? options.slice(1) : options;
 const flags = new Map();
-for (let index = 0; !listing && index < options.length; index += 2) {
-  const [flag, value] = options.slice(index, index + 2);
+for (let index = 0; index < flagged.length; index += 2) {
+  const [flag, value] = flagged.slice(index, index + 2);
   assert(['--group', '--lane', '--budget-seconds', '--build-only', '--prebuilt'].includes(flag) && value &&
     !flags.has(flag), usage);
   flags.set(flag, value);
@@ -33,18 +35,17 @@ const laneName = flags.get('--lane') ?? null;
 const mode = flags.has('--build-only') ? 'build' : flags.has('--prebuilt') ? 'run' : 'full';
 const artifacts = mode === 'full' ? null : resolve(flags.get('--build-only') ?? flags.get('--prebuilt'));
 const explicitBudget = flags.has('--budget-seconds') ? Number(flags.get('--budget-seconds')) : null;
-const promotionBuildBudget = 5400;
-const budgetSeconds = explicitBudget ?? 600;
+const budgetSeconds = explicitBudget ?? laneSeconds;
 assert(!(selection && laneName) && !(flags.has('--build-only') && flags.has('--prebuilt')) &&
   (selection?.every(Boolean) ?? true) && Number.isInteger(budgetSeconds) && budgetSeconds > 0 &&
-  budgetSeconds <= promotionBuildBudget, usage);
+  budgetSeconds <= promotionBuildSeconds, usage);
 
 const source = realpathSync(resolve(import.meta.dirname, '../..'));
-const measuredHost = mac ? 'macOS arm64' : 'Linux x86-64';
+const supportedHosts = ['macOS arm64', 'Linux x86-64'];
+const measuredHost = mac ? supportedHosts[0] : supportedHosts[1];
 const recorded = JSON.parse(readFileSync(join(source, 'tools/native/qualification_groups.json')));
 const measured = new Map(recorded.measured.filter(entry => entry.host === measuredHost)
   .map(entry => [entry.group, entry]));
-const hostLanes = recorded.lanes.filter(lane => lane.host === measuredHost);
 const seconds = ms => (ms / 1000).toFixed(3) + 's';
 const inputs = '.protean-native/inputs';
 const controller = new AbortController();
@@ -66,7 +67,7 @@ function buildStart() {
   return started - age;
 }
 const origin = buildStart();
-let activeDeadline = origin + (explicitBudget ?? 600) * 1000;
+let activeDeadline = origin + budgetSeconds * 1000;
 const identityKeys = ['program_sha256', 'application_assets_sha256', 'dependencies', 'compiler', 'target',
   'artifact_zig_backend'];
 const git = (cwd, ...args) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-C', cwd, ...args],
@@ -136,8 +137,8 @@ function packQualifiedProduct(work, prefix, stage, archive) {
     'RUNBOOK.md', 'ADAPTIVE.md', 'adaptive-program', 'adaptive-example']);
 }
 
-function inventory(work, prefix, outputs = artifacts ?? prefix) {
-  const home = name => join(outputs, name);
+function inventory(work, prefix, host = measuredHost) {
+  const home = name => join(artifacts ?? prefix, name);
   const product = home('product');
   const groups = JSON.parse(readFileSync(join(work, 'tools/native/qualification_groups.json')));
   const direct = ['-Dtarget=x86_64-linux-musl', '-Dnative-direct=true'];
@@ -187,9 +188,9 @@ function inventory(work, prefix, outputs = artifacts ?? prefix) {
   add('promotion', grouped('promotion-tests', 'native-promotion-proof', [['native_promotion.']]), ['promotion-tests']);
   built('laws-tests', buildIn(home('laws-tests'), 'build-native-laws-check', 'check-realization-blind'));
   add('laws', grouped('laws-tests', 'native-laws', groups.laws), ['laws-tests']);
-  if (mac) add('native-build-and-tests', buildIn(home('native-checks'), 'check-protean', 'check-native-hash',
+  if (host === supportedHosts[0]) add('native-build-and-tests', buildIn(home('native-checks'), 'check-protean', 'check-native-hash',
     'check-native-https', 'check-native-laws'), ['setup']);
-  if (linux) {
+  if (host === supportedHosts[1]) {
     built('direct-product', buildIn(home('direct-product'), 'protean', 'check-native-direct-hash', ...direct));
     add('direct-smoke', smoke(home('direct-product'), 'stage2_x86_64'), ['direct-product']);
   }
@@ -212,23 +213,31 @@ function inventory(work, prefix, outputs = artifacts ?? prefix) {
   add('downstream-identity', [process.execPath, 'test/protean/installations.mjs', inputs, join(product, 'bin/protean')],
     ['product']);
   add('downstream', [process.execPath, 'test/protean/installations.mjs', inputs], ['setup']);
-  const full = hostLanes.length ? hostLanes : [{name: 'full', groups: ['tigerstyle', 'tigerstyle-integration',
-    'setup', 'authoring-https', 'product', 'laws', 'direct-product', 'direct-smoke', 'native-smoke',
-    'native-placement', 'realization-placement', 'concurrency', 'ahead', 'downstream-identity']}];
-  return {commands, full, product, promotions};
+  return {commands, full: fullLanes(host, commands), product, promotions};
 }
 
-function selected(commands, names) {
+function fullLanes(host, commands) {
+  const lanes = recorded.lanes.filter(lane => lane.host === host);
+  assert(lanes.length > 0, 'no full qualification lanes are recorded for ' + host);
+  const planned = new Set(lanes.flatMap(lane => selected(commands, lane.groups, 'full')));
+  const omitted = new Set(recorded.omitted.filter(entry => entry.host === host).flatMap(entry => entry.groups));
+  const unsettled = [...new Set([...commands.keys(), ...omitted])]
+    .filter(name => !commands.has(name) || planned.has(name) === omitted.has(name));
+  assert.deepEqual(unsettled, [], host + ' full qualification must run or explicitly omit each group');
+  return lanes;
+}
+
+function selected(commands, names, selectionMode = mode) {
   const result = new Set();
   function include(group, building) {
     assert(commands.has(group), 'unknown qualification group: ' + group);
     const {needs, output} = commands.get(group);
     if (result.has(group)) return;
-    if (mode === 'run' && output) {
+    if (selectionMode === 'run' && output) {
       assert(existsSync(output), 'prebuilt ' + group + ' is missing from ' + artifacts);
       return;
     }
-    const runs = mode !== 'build' || building || output !== null;
+    const runs = selectionMode !== 'build' || building || output !== null;
     for (const prerequisite of needs) include(prerequisite, runs);
     if (runs) result.add(group);
   }
@@ -243,11 +252,17 @@ function plan(commands, full) {
   return lanes.map(lane => ({name: lane.name, groups: selected(commands, lane.groups)}));
 }
 
+for (const host of supportedHosts) inventory(source, '', host);
+
 if (listing) {
   const {commands, full} = inventory(source, '');
-  for (const lane of plan(commands, full))
-    console.log('Full qualification lane', lane.name, 'runs', lane.groups.join(', '));
-  for (const name of commands.keys()) console.log('--group', name, 'runs', selected(commands, [name]).join(', '));
+  for (const lane of plan(commands, full)) {
+    const seconds = laneBudget(lane.groups, explicitBudget);
+    console.log(`Lane ${lane.name} (${seconds} s) runs ` +
+      lane.groups.map(name => `${name} (${groupBudget(name, seconds)} s)`).join(', '));
+  }
+  if (!selection && !laneName)
+    for (const name of commands.keys()) console.log('--group', name, 'runs', selected(commands, [name]).join(', '));
   process.exit(0);
 }
 
@@ -285,11 +300,8 @@ try {
   console.log('Protean local qualification', candidate, process.platform, process.arch, mode);
   for (const [index, lane] of lanes.entries()) {
     const laneStart = performance.now();
-    const promotes = lane.groups.includes('promotion-tests');
-    const laneSeconds = explicitBudget ?? (promotes ? promotionBuildBudget : 600);
-    assert(promotes || laneSeconds <= 900, 'only the AOT promotion build has an extended budget');
-    const laneDeadline = (index === 0 ? origin : laneStart) + laneSeconds * 1000;
-    env.PROTEAN_QUALIFICATION_BUDGET_SECONDS = String(laneSeconds);
+    const seconds = laneBudget(lane.groups, explicitBudget);
+    const laneDeadline = (index === 0 ? origin : laneStart) + seconds * 1000;
     activeDeadline = laneDeadline;
     const recordedLane = measured.get('lane-' + lane.name);
     console.log('Starting lane', lane.name,
@@ -298,8 +310,8 @@ try {
       if (ran.has(name)) { pending.shift(); continue; }
       const {command} = commands.get(name);
       const [program, ...args] = typeof command === 'function' ? command() : command;
-      const groupEnv = ['promotion-export', 'promotion'].includes(name) ?
-        {...env, PROTEAN_PROMOTION_DIR: promotions} : env;
+      const groupEnv = {...env, PROTEAN_QUALIFICATION_BUDGET_SECONDS: String(groupBudget(name, seconds)),
+        ...(['promotion-export', 'promotion'].includes(name) ? {PROTEAN_PROMOTION_DIR: promotions} : {})};
       const start = performance.now();
       const conditional = name === 'tigerstyle-integration' && !selection?.includes(name);
       if (name === 'setup') seedArchives(work);
@@ -313,7 +325,7 @@ try {
       ran.add(name);
       pending.shift();
     }
-    assert(performance.now() < laneDeadline, 'lane ' + lane.name + ' exceeded its ' + laneSeconds + ' s deadline');
+    assert(performance.now() < laneDeadline, 'lane ' + lane.name + ' exceeded its ' + seconds + ' s deadline');
     const laneOrigin = index === 0 ? origin : laneStart;
     console.log('Passed lane', lane.name, seconds(performance.now() - laneOrigin));
   }

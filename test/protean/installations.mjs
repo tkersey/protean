@@ -5,6 +5,7 @@ import {execFileSync, spawnSync} from 'node:child_process';
 import {copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync} from 'node:fs';
 import {basename, dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {admittedBudget} from '../../tools/native/qualification_budget.mjs';
 import {acquireWorkspace, gitEnvironment} from '../../tools/native/qualification_workspace.mjs';
 import {ProteanClient} from '../support/stdio-client.mts';
 
@@ -15,8 +16,7 @@ if (process.argv.length > 4 || process.argv.slice(2).some(arg => arg.startsWith(
 const root = resolve(import.meta.dirname, '../..');
 // Linux CI reserves its final minute for identity publication and cleanup.
 // macOS runs the same correctness checks without a wall-time performance gate.
-const budget = Number(process.env.PROTEAN_QUALIFICATION_BUDGET_SECONDS ?? 600) * 1000;
-assert(Number.isInteger(budget) && budget > 120_000 && budget <= 900_000, 'invalid qualification budget');
+const budget = admittedBudget(process.env.PROTEAN_QUALIFICATION_BUDGET_SECONDS, 120_000);
 const deadline = process.platform === 'linux' ? performance.now() + budget - 60_000 : null;
 const zig = realpathSync(process.env.PROTEAN_ZIG_EXE ?? execFileSync('which', ['zig'], {encoding: 'utf8'}).trim());
 const description = execFileSync(zig, ['env'], {encoding: 'utf8'});

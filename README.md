@@ -92,8 +92,10 @@ Use `qualify` on the committed release candidate on each supported host.
 The command checks out that commit in a private directory before running its checks.
 It runs only the essential set: TigerStyle and its launcher fixtures, setup,
 authoring and the bundled-Clang witness, SHA-256 for the baseline CPU against
-the software oracle, the native product with its smoke and placement checks, and
-an independent downstream consumer whose build identity must match the product.
+the software oracle, the realization laws, the native product with its smoke and
+placement checks, the owner laws and crash recovery on the `direct` and
+`lockstep` realizations, and an independent downstream consumer whose build
+identity must match the product.
 On Linux the baseline x86-64 check exercises runtime CPU dispatch; the Apple
 silicon baseline always has SHA-2, so macOS selects the accelerated path at
 compile time. On Linux it also builds and smokes the direct x86-64 product and
@@ -105,13 +107,16 @@ only while its scripts, auditor pin, workflow, build, and local toolchain inputs
 match. Run `bash tools/test-tiger-style.sh` to exercise the launcher fixtures
 directly.
 
-Use `zig build qualify -- --list` to see the inventory. To investigate groups
-with their prerequisites, run `zig build qualify -- --group NAME[,NAME...]`.
+Use `zig build qualify -- --list` to see the inventory, with each lane's budget
+and the budget each group receives; `--list` before `--group` or `--lane` shows
+that plan instead. To investigate groups with their prerequisites, run
+`zig build qualify -- --group NAME[,NAME...]`.
 Each lane has its own 600-second deadline, the per-lane budget the owner chose
 on 2026-11-26; a lane that builds the AOT promotion proof may run 5,400 seconds
-so the proof can finish. On Linux the whole run is one lane, measured from the
-`zig build` invocation; on macOS full qualification runs the four fallback lanes in order,
-the first measured from `zig build` start and each later one from its own start.
+so the proof can finish. Full qualification runs the host's lanes recorded in
+`tools/native/qualification_groups.json` in order, six on Linux and the four
+fallback lanes on macOS, the first measured from `zig build` start and each later
+one from its own start.
 On a translated x86-64 Linux guest on Apple silicon, export `ZIG_DEBUG_CMD=1`
 before invoking Zig.
 

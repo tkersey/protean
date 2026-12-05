@@ -147,7 +147,8 @@ per-lane budget the owner chose on 2026-11-26. The native lane also builds the
 one-entry AOT promotion proof, so its qualification deadline is 5,400 seconds
 and its job timeout 90 minutes; it exceeds the 600-second check. The stage
 budgets apply to the hosted workflow. The `lanes` list in
-`tools/native/qualification_groups.json` records the four fallback selections.
+`tools/native/qualification_groups.json` records the four fallback selections
+and the Linux lanes of local full qualification.
 
 | Lane | Groups | Checks |
 | --- | --- | --- |
@@ -807,8 +808,19 @@ including setup and compilation, the per-lane budget the owner chose on
 2026-11-26; a lane that builds the AOT promotion proof has 5,400 seconds so the
 compile and its tests can finish. `--budget-seconds SECONDS` sets another
 deadline of at most 900 seconds, or 5,400 seconds for the promotion build, as
-CI's build jobs do. On Linux full qualification is one lane; on macOS it is the
-four fallback lanes in order, and `--lane NAME` runs one of them.
+CI's build jobs do. Each group receives its lane's budget in
+`PROTEAN_QUALIFICATION_BUDGET_SECONDS`, at most 900 seconds for every group but
+the promotion build; `tools/native/qualification_budget.mjs` holds these bounds
+for `qualify` and the downstream witness. Full qualification runs the lanes that
+`tools/native/qualification_groups.json` records for the host, in order: on
+macOS the four fallback lanes, on Linux `native`, `laws`, `direct`,
+`downstream`, `realization-direct` and `realization-lockstep`. `--lane NAME` runs
+one of them. Each group of a host's inventory is either run by one of its lanes,
+directly or as a prerequisite, or listed under `omitted` for that host, and
+`zig build qualify` refuses a table that breaks this for either host. macOS
+omits `authoring-https`, `laws` and `downstream`, whose checks its
+`native-build-and-tests` and `downstream-identity` groups run; Linux omits the
+promotion proof and its fixture, as above, and `downstream`.
 The first lane's deadline counts from `zig build` start. `zig build qualify`
 terminates commands and descendants at the deadline and reports unfinished
 groups as incomplete.
