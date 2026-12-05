@@ -539,7 +539,14 @@ unless the environment ignores that signal. Its channel is close-on-exec before
 any other launch can fork: Linux creates it close-on-exec, and macOS creates
 launch descriptors and forks under one process-wide launch lock that replay,
 placement and helper launches share. No replay worker, placement peer or
-helper process inherits another launch's channel.
+helper process inherits another launch's channel. The worker's standard output
+is `/dev/null`; it keeps the daemon's standard error.
+
+At startup the executable binds the file it runs from: its resolved path on
+macOS and `/proc/self/exe` on Linux, with that file's device and inode. Each
+replay launch stats the bound path in the child before `execve`; when the path
+no longer names that file, the child exits with status 125 without executing it,
+and the replay settles as incomplete with reason `origin`.
 
 Freezing controller placement escrows the task ledger and selected replay
 in the source transaction. Its signed offer binds the budget, evidence and

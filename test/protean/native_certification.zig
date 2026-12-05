@@ -7467,6 +7467,75 @@ test "native_certification. a spawn holds back every launch descriptor until it 
     if (@import("builtin").os.tag == .macos) try std.testing.expect(!early);
 }
 
+fn launchBehindOutput(output: c_int, child: *Launch) !void {
+    const c = native.testing.native_c;
+    const saved = c.fcntl(c.STDOUT_FILENO, c.F_DUPFD_CLOEXEC, @as(c_int, 0));
+    if (saved < 0) return error.DescriptorUnavailable;
+    defer _ = c.close(saved);
+    if (c.dup2(output, c.STDOUT_FILENO) < 0) return error.DescriptorUnavailable;
+    defer _ = c.dup2(saved, c.STDOUT_FILENO);
+    if (c.protean_replay_launch(std.time.us_per_s, 4, child) != 0)
+        return error.WorkerUnavailable;
+}
+
+test "native_certification. a replay worker never holds the launcher's standard output open" {
+    const c = native.testing.native_c;
+    var fds: [2]c_int = .{ -1, -1 };
+    try std.testing.expectEqual(0, c.protean_native_pipe(&fds));
+    defer _ = c.close(fds[0]);
+    var child: Launch = undefined;
+    const launched = launchBehindOutput(fds[1], &child);
+    _ = c.close(fds[1]);
+    try launched;
+    defer {
+        _ = c.close(child.channel);
+        var cost: u64 = 0;
+        _ = c.protean_replay_wait(child.pid, &cost);
+    }
+    var ready: c.struct_pollfd = .{ .fd = fds[0], .events = c.POLLIN, .revents = 0 };
+    try std.testing.expectEqual(1, c.poll(&ready, 1, 2000));
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(0, c.read(fds[0], &byte, 1));
+}
+
+test "native_certification. a replay of a replaced bound executable settles incomplete for origin" {
+    const c = native.testing.native_c;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    try temporary.dir.writeFile(io, .{ .sub_path = "image", .data = "bound" });
+    try temporary.dir.writeFile(io, .{ .sub_path = "replacement", .data = "foreign" });
+    var buffer: [4096]u8 = undefined;
+    const length = try temporary.dir.realPath(io, &buffer);
+    var named: [2][4200]u8 = undefined;
+    const image = try std.fmt.bufPrintSentinel(&named[0], "{s}/image", .{buffer[0..length]}, 0);
+    const replacement =
+        try std.fmt.bufPrintSentinel(&named[1], "{s}/replacement", .{buffer[0..length]}, 0);
+    try std.testing.expectEqual(0, c.protean_replay_bind(image.ptr));
+    defer if (c.protean_replay_bind_running() != 0) @panic("replay image rebinding failed");
+    try std.testing.expectEqual(0, c.rename(replacement.ptr, image.ptr));
+    var child: Launch = undefined;
+    try std.testing.expectEqual(0, c.protean_replay_launch(std.time.us_per_s, 4, &child));
+    _ = c.close(child.channel);
+    var cost: u64 = 0;
+    try std.testing.expectEqual(c.PROTEAN_REPLAY_FOREIGN, c.protean_replay_wait(child.pid, &cost));
+    var stop: std.atomic.Value(bool) = .init(false);
+    const finished = try native.testing.certification_runner.runUntil(std.testing.allocator, .{
+        .key = .{ .issuer = 1, .sequence = 1 },
+        .artifact = @splat(0),
+        .authorized = @splat(0),
+        .runtime = "",
+        .image = "",
+        .record = "",
+        .cursor = "",
+        .fuel = 1,
+    }, std.time.us_per_s, 0, &stop);
+    const settled: native.testing.certification_runner.Output = .{ .verdict = .{
+        .incomplete = .{ .key = .{ .issuer = 1, .sequence = 1 }, .reason = .origin },
+    } };
+    try std.testing.expectEqualDeep(settled, finished.output);
+}
+
 test "native_certification. a verification finished before an idle wait wakes the session" {
     const parent = std.testing.allocator;
     var held: FairVerifier = undefined;

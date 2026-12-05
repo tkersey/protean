@@ -357,9 +357,59 @@ int protean_native_full_sync(int fd) {
 
 __attribute__((weak, noinline)) int protean_replay_worker(void) { return 126; }
 
+struct protean_replay_image { char *path; dev_t device; ino_t inode; };
+static pthread_mutex_t protean_replay_binding = PTHREAD_MUTEX_INITIALIZER;
+static struct protean_replay_image protean_replay_bound = { NULL, 0, 0 };
+
+int protean_replay_bind(const char *path) {
+    struct stat image;
+    char *copy = strdup(path);
+    if (copy == NULL || stat(copy, &image) != 0) {
+        free(copy);
+        return -1;
+    }
+    pthread_mutex_lock(&protean_replay_binding);
+    free(protean_replay_bound.path);
+    protean_replay_bound = (struct protean_replay_image){ copy, image.st_dev, image.st_ino };
+    pthread_mutex_unlock(&protean_replay_binding);
+    return 0;
+}
+
+int protean_replay_bind_running(void) {
+#ifdef __APPLE__
+    uint32_t size = 0;
+    if (_NSGetExecutablePath(NULL, &size) != -1 || size == 0) return -1;
+    char *named = malloc(size);
+    if (named == NULL) return -1;
+    if (_NSGetExecutablePath(named, &size) != 0) {
+        free(named);
+        return -1;
+    }
+    char *resolved = realpath(named, NULL);
+    free(named);
+    if (resolved == NULL) return -1;
+    int bound = protean_replay_bind(resolved);
+    free(resolved);
+    return bound;
+#else
+    return protean_replay_bind("/proc/self/exe");
+#endif
+}
+
+static int protean_replay_image_copy(struct protean_replay_image *image) {
+    pthread_mutex_lock(&protean_replay_binding);
+    *image = protean_replay_bound;
+    image->path = image->path == NULL ? NULL : strdup(image->path);
+    pthread_mutex_unlock(&protean_replay_binding);
+    return image->path == NULL ? -1 : 0;
+}
+
 __attribute__((constructor)) static void protean_replay_entry(void) {
     const char *mode = getenv("PROTEAN_CERTIFICATION_WORKER");
-    if (mode == NULL || strcmp(mode, "replay-v1") != 0) return;
+    if (mode == NULL || strcmp(mode, "replay-v1") != 0) {
+        (void)protean_replay_bind_running();
+        return;
+    }
     struct rlimit limit;
     struct itimerval cpu;
     if (getrlimit(RLIMIT_CPU, &limit) != 0 ||
@@ -424,15 +474,8 @@ int protean_replay_launch(uint64_t cpu_us, uint64_t watchdog, struct protean_rep
         seconds = inherited.rlim_cur;
         cpu_us = seconds * 1000000;
     }
-    const char *path = "/proc/self/exe";
-#ifdef __APPLE__
-    uint32_t size = 0;
-    if (_NSGetExecutablePath(NULL, &size) != -1 || size == 0) return -1;
-    char *allocated = malloc(size);
-    if (!allocated) return -1;
-    if (_NSGetExecutablePath(allocated, &size) != 0) { free(allocated); return -1; }
-    path = allocated;
-#endif
+    struct protean_replay_image image;
+    if (protean_replay_image_copy(&image) != 0) return -1;
     int fds[2], status = -1;
     protean_native_spawn_begin();
 #ifdef __APPLE__
@@ -459,7 +502,7 @@ int protean_replay_launch(uint64_t cpu_us, uint64_t watchdog, struct protean_rep
         struct sigaction action = { .sa_handler = SIG_DFL };
         sigset_t mask = previous;
         struct rlimit limit = { .rlim_cur = seconds, .rlim_max = seconds };
-        char *args[] = { (char *)path, NULL };
+        char *args[] = { image.path, NULL };
         char *env[] = { "PROTEAN_CERTIFICATION_WORKER=replay-v1", NULL };
         if (setrlimit(RLIMIT_CPU, &limit) != 0) _exit(126);
         close(fds[0]);
@@ -481,7 +524,15 @@ int protean_replay_launch(uint64_t cpu_us, uint64_t watchdog, struct protean_rep
         if (dup2(fds[1], STDIN_FILENO) == -1 ||
             fcntl(STDIN_FILENO, F_SETFD, 0) == -1) _exit(126);
         if (fds[1] != STDIN_FILENO) close(fds[1]);
-        execve(path, args, env);
+        int discard = open("/dev/null", O_WRONLY);
+        if (discard == -1 || (discard != STDOUT_FILENO && dup2(discard, STDOUT_FILENO) == -1))
+            _exit(126);
+        if (discard != STDOUT_FILENO) close(discard);
+        struct stat current;
+        if (stat(image.path, &current) != 0 ||
+            current.st_dev != image.device || current.st_ino != image.inode)
+            _exit(PROTEAN_REPLAY_FOREIGN_EXIT);
+        execve(image.path, args, env);
         _exit(126);
     }
     close(fds[1]);
@@ -494,9 +545,7 @@ fail:
     close(fds[1]);
 done:
     protean_native_spawn_end();
-#ifdef __APPLE__
-    free(allocated);
-#endif
+    free(image.path);
     return status;
 }
 
@@ -516,6 +565,8 @@ int protean_replay_wait(int pid, uint64_t *nanoseconds) {
     uint64_t micros = (uint64_t)usage.ru_utime.tv_usec + (uint64_t)usage.ru_stime.tv_usec;
     *nanoseconds = seconds * 1000000000 + micros * 1000;
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == PROTEAN_REPLAY_FOREIGN_EXIT)
+        return PROTEAN_REPLAY_FOREIGN;
     if (WIFSIGNALED(status) && (WTERMSIG(status) == SIGPROF ||
         WTERMSIG(status) == SIGXCPU || WTERMSIG(status) == SIGKILL))
         return 1;

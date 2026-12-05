@@ -106,6 +106,7 @@ pub const testing = if (@import("builtin").is_test) struct {
     pub const workspace_observers = @import("workspace_observers.zig");
     pub const replay_watchdog_factor = @import("certification_runner.zig").watchdog_factor;
     pub const replay_failure = @import("certification_runner.zig").failure;
+    pub const certification_runner = @import("certification_runner.zig");
     pub const replay_seam = @import("replay_seam.zig");
     pub const native_c = @import("native_c");
 } else struct {};

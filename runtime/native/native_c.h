@@ -40,6 +40,10 @@ void protean_native_spawn_begin(void);
 void protean_native_spawn_end(void);
 int protean_native_pipe(int *fds);
 struct protean_replay_child { int pid; int channel; int restricted; };
+#define PROTEAN_REPLAY_FOREIGN_EXIT 125
+#define PROTEAN_REPLAY_FOREIGN 4
+int protean_replay_bind(const char *path);
+int protean_replay_bind_running(void);
 int protean_replay_launch(uint64_t cpu_us, uint64_t watchdog, struct protean_replay_child *child);
 ssize_t protean_replay_send(int fd, const void *bytes, size_t size);
 int protean_replay_wait(int pid, uint64_t *nanoseconds);

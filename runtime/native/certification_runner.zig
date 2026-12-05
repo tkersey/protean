@@ -225,7 +225,11 @@ pub fn runUntil(
     const status = c.protean_replay_wait(child.pid, &cost);
     if (killed or status != 0) exchanged.release(a);
     if (killed) return error.Stopped;
-    if (status != 0) {
+    if (status == c.PROTEAN_REPLAY_FOREIGN) {
+        exchanged.output = .{ .verdict = .{
+            .incomplete = .{ .key = input.key, .reason = .origin },
+        } };
+    } else if (status != 0) {
         const restricted = child.restricted != 0;
         const granted = if (restricted) inherited.cur *| std.time.us_per_s else cpu_us;
         exchanged.output = .{ .retry = failure(status, restricted, cost, granted) };
