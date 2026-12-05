@@ -1127,6 +1127,7 @@ pub const Owner = struct {
     decided: [decided_capacity]?Decided = @splat(null),
     stale_holds: u64 = 0,
     fences_seen: u64 = 0,
+    waiting: std.AutoArrayHashMapUnmanaged(state.TaskId, void) = .empty,
 
     pub fn init(
         a: std.mem.Allocator,
@@ -1179,6 +1180,7 @@ pub const Owner = struct {
 
     fn releaseResources(self: *Owner) void {
         self.discardVerifications();
+        self.waiting.deinit(self.allocator);
         self.closing.deinit(self.allocator);
         for (&self.programs) |*slot| if (slot.*) |held| {
             if (held.owned) self.host.releasePrepared(held.prepared) catch |err| {
@@ -2269,7 +2271,10 @@ pub const Owner = struct {
             .verdict = decided.verdict,
         } };
         if (self.verifying(subject.task)) return .{ .decided = .deferred };
-        if (!self.verifier.vacant()) return .{ .decided = .deferred };
+        if (!self.verifier.vacant()) {
+            try self.waiting.put(self.allocator, subject.task, {});
+            return .{ .decided = .deferred };
+        }
         if (!try self.issueHold(subject, source, stage)) return null;
         return .{ .decided = .deferred };
     }
@@ -2366,6 +2371,7 @@ pub const Owner = struct {
     }
 
     pub fn verifying(self: *const Owner, task: state.TaskId) bool {
+        if (self.waiting.contains(task) and !self.verifier.vacant()) return true;
         for (self.verifier.active()) |slot| if (slot) |job| switch (job.ticket.run) {
             .hold => |pending| {
                 if (pending.subject.work == null and std.meta.eql(pending.subject.task, task))
@@ -2390,6 +2396,7 @@ pub const Owner = struct {
         while (self.verifier.take()) |job| {
             defer self.verifier.release(job);
             served = true;
+            self.waiting.clearRetainingCapacity();
             try self.settleRun(job.ticket, job.result);
         }
         return served;
@@ -2407,6 +2414,7 @@ pub const Owner = struct {
             .probation => |run| self.namespace.probations.release(run.key),
             .hold => {},
         };
+        self.waiting.clearRetainingCapacity();
         self.verifier.discard();
     }
 

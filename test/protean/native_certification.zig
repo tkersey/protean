@@ -7445,3 +7445,84 @@ test "native_certification. a probation replay closes incomplete once its limit 
     try std.testing.expectEqual(before.incomplete + 1, after.incomplete);
     try std.testing.expectEqual(before.agreements, after.agreements);
 }
+
+const FullVerifier = struct {
+    var released: std.atomic.Value(bool) = .init(true);
+
+    fn hold(_: verification_testing.Point) void {
+        const io = std.testing.io;
+        while (!released.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch return;
+    }
+
+    fn arm() void {
+        released.store(false, .release);
+        verification_testing.gate = hold;
+    }
+
+    fn disarm() void {
+        released.store(true, .release);
+        verification_testing.gate = null;
+    }
+};
+
+fn occupyVerifier(owner: *certification.Owner) !void {
+    for (0..verification_testing.jobs_max) |index| {
+        const key: certification.Key = .{ .issuer = 1, .sequence = index + 1 };
+        const ticket: certification.Ticket = .{ .setup = 0, .issued = owner.now(), .run = .{
+            .hold = .{
+                .subject = .{ .task = @splat(@intCast(0xc0 + index)) },
+                .key = key,
+                .pair = peerPair(@intCast(index)),
+                .record = @splat(0),
+                .binding = .{ .digest = @splat(0), .revision = 0 },
+            },
+        } };
+        const input: verification_testing.Input = .{
+            .replay = .{
+                .key = key,
+                .artifact = @splat(0),
+                .authorized = @splat(0),
+                .runtime = "",
+                .image = "",
+                .record = "",
+                .cursor = "",
+                .fuel = 1,
+            },
+            .cpu_us = 10 * std.time.us_per_ms,
+            .stalls = 0,
+        };
+        _ = (try owner.verifier.start(ticket, input)) orelse return error.VerifierUnavailable;
+    }
+    try std.testing.expect(!owner.verifier.vacant());
+}
+
+var deferred_turns: u32 = 0;
+
+fn countDeferredTurn(
+    _: *certification.Owner,
+    _: certification.Subject,
+    _: certification.Certified,
+) anyerror!void {
+    deferred_turns += 1;
+}
+
+test "native_certification. a root waiting for a verifier slot does not rerun its turn" {
+    const parent = std.testing.allocator;
+    var held: FairVerifier = undefined;
+    try held.init("full-verifier", true);
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    FullVerifier.arm();
+    defer FullVerifier.disarm();
+    try occupyVerifier(owner);
+    deferred_turns = 0;
+    owner.probe.comparing = countDeferredTurn;
+    defer owner.probe.comparing = null;
+    const task = try submit(service, parent, "full-verifier", @as(u32, 1));
+    for (0..16) |_| try pumpOnce(service, parent);
+    try std.testing.expectEqual(@as(u32, 1), deferred_turns);
+    FullVerifier.disarm();
+    try awaitVerifier(service);
+    try finishVerified(service, parent, task);
+}
