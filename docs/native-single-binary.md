@@ -413,8 +413,11 @@ Only the operator command writes generations.
 Selection saves a pending manifest and opens the next counting interval in
 one transaction. That manifest fixes the eligibility and order for the pending
 generation. The command full-syncs the runtime files, the manifest and the
-partial directory, renames it to the generation id, full-syncs the parent and
-every directory it created, then commits the watermark. After interruption, rerun the same command against the same directory.
+partial directory, renames it to the generation id, and full-syncs the
+destination and every directory it passed through to reach it from `/`,
+existing or created, before it commits the watermark. Every run syncs that
+whole path, so a rerun also syncs a directory that an interrupted run created
+but stopped before syncing. After interruption, rerun the same command against the same directory.
 It rebuilds an unfinished directory or verifies the existing manifest, file
 set and hashes before committing. Publications settled during recovery count
 toward the next export. Two exporters sharing a destination take turns writing

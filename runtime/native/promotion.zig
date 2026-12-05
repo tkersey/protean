@@ -275,8 +275,7 @@ fn locate(arena: Allocator, io: std.Io, path: []const u8) !Destination {
             },
             else => return err,
         };
-        found.close(io);
-        found = next;
+        try descend(&found, io, next);
         try names.append(arena, name);
         existing += 1;
     }

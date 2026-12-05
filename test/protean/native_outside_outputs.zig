@@ -3,7 +3,9 @@ const native = @import("protean_native");
 const base = @import("native_certification.zig");
 const expectCleanup = @import("workspace_test_support.zig").expectCleanup;
 const cert = native.certification;
-const Testing = native.testing.durability.Testing;
+const durability = native.testing.durability;
+const Testing = durability.Testing;
+const promotion = native.testing.promotion;
 const io = std.testing.io;
 const cwd = std.Io.Dir.cwd;
 
@@ -20,6 +22,29 @@ fn synced(trace: *const Testing) !Synced {
         if (event.point == .seal and event.action == .write) result.commit = index;
     }
     return result;
+}
+
+fn identity(path: []const u8) !durability.Node {
+    var dir = try cwd().openDir(io, path, .{});
+    defer dir.close(io);
+    return durability.identify(dir.handle);
+}
+
+fn expectPathSynced(trace: *const Testing, destination: []const u8) !usize {
+    const commit = (try synced(trace)).commit;
+    var directories: usize = 0;
+    var path: ?[]const u8 = destination;
+    while (path) |prefix| : (path = std.fs.path.dirname(prefix)) {
+        const node = try identity(prefix);
+        for (trace.events[0..commit]) |event| {
+            if (event.point == .external and std.meta.eql(event.node, node)) break;
+        } else {
+            std.debug.print("{s} is not full-synced before the commit\n", .{prefix});
+            return error.UnsyncedAncestor;
+        }
+        directories += 1;
+    }
+    return directories;
 }
 
 const Opened = struct {
@@ -42,13 +67,7 @@ const Opened = struct {
     }
 };
 
-test "outside outputs. a promotion export full-syncs its files and directories before committing" {
-    var fixture: base.IdentityFixture = undefined;
-    try fixture.init(std.testing.allocator, &.{});
-    defer fixture.deinit();
-    var opened: Opened = undefined;
-    try opened.open(&fixture);
-    defer opened.close(&fixture);
+fn eligible(opened: *Opened) !void {
     const store = &opened.namespace.store;
     try store.begin();
     defer store.rollback();
@@ -75,19 +94,62 @@ test "outside outputs. a promotion export full-syncs its files and directories b
         &state,
     ));
     try opened.namespace.commit("outside-outputs.test-eligible");
+}
+
+fn exportTo(
+    opened: *Opened,
+    a: std.mem.Allocator,
+    destination: []const u8,
+    fault: promotion.Fault,
+) !promotion.Result {
+    return promotion.exportGeneration(
+        a,
+        opened.service.certifier.?,
+        opened.service.roots.source(),
+        destination,
+        fault,
+    );
+}
+
+test "outside outputs. a promotion export full-syncs its files and directories before committing" {
+    var fixture: base.IdentityFixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    var opened: Opened = undefined;
+    try opened.open(&fixture);
+    defer opened.close(&fixture);
+    try eligible(&opened);
+    const destination = try fixture.path("exports/generations");
     var trace: Testing = .{};
     Testing.active = &trace;
     defer Testing.active = null;
-    const result = try native.testing.promotion.exportGeneration(
-        fixture.arena.allocator(),
-        opened.service.certifier.?,
-        opened.service.roots.source(),
-        try fixture.path("exports/generations"),
-        .none,
-    );
+    const result = try exportTo(&opened, fixture.arena.allocator(), destination, .none);
     try std.testing.expectEqual(1, result.entries.len);
     const counted = try synced(&trace);
-    try std.testing.expectEqual(7, counted.external);
+    const directories = try expectPathSynced(&trace, destination);
+    try std.testing.expectEqual(directories + 4, counted.external);
+    try std.testing.expect(counted.last < counted.commit);
+}
+
+test "outside outputs. a retried export full-syncs the destination directories a crash created" {
+    var fixture: base.IdentityFixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    var opened: Opened = undefined;
+    try opened.open(&fixture);
+    defer opened.close(&fixture);
+    try eligible(&opened);
+    const a = fixture.arena.allocator();
+    const destination = try fixture.path("exports/generations");
+    try std.testing.expectError(error.Crash, exportTo(&opened, a, destination, .created));
+    try cwd().access(io, try fixture.path("exports"), .{});
+    var trace: Testing = .{};
+    Testing.active = &trace;
+    defer Testing.active = null;
+    const result = try exportTo(&opened, a, destination, .none);
+    try std.testing.expectEqual(1, result.entries.len);
+    _ = try expectPathSynced(&trace, destination);
+    const counted = try synced(&trace);
     try std.testing.expect(counted.last < counted.commit);
 }
 

@@ -16,9 +16,11 @@ pub const Point = enum {
     keys,
     external,
 };
+pub const Node = struct { device: u64 = 0, inode: u64 = 0 };
 pub const Event = struct {
     point: Point,
     action: enum { stable, cached, declared, write },
+    node: Node = .{},
 };
 
 pub const Testing = if (builtin.is_test) struct {
@@ -52,10 +54,20 @@ fn attempt(fd: c_int, point: Point) c_int {
     return c.protean_native_sync(fd);
 }
 
+pub fn identify(fd: c_int) !Node {
+    var stat: c.struct_protean_native_stat = undefined;
+    if (c.protean_native_fstat(fd, &stat) != 0) return error.StorageUnavailable;
+    return .{ .device = stat.st_dev, .inode = stat.st_ino };
+}
+
 pub fn persist(fd: c_int) !void {
     const result = attempt(fd, .external);
     if (result < 0) return error.StorageUnavailable;
-    observe(.external, if (result == 0) .stable else .cached);
+    if (builtin.is_test) if (Testing.active) |trace| trace.record(.{
+        .point = .external,
+        .action = if (result == 0) .stable else .cached,
+        .node = try identify(fd),
+    });
 }
 
 pub const Device = struct {
