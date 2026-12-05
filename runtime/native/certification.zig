@@ -1254,12 +1254,12 @@ pub const Owner = struct {
     pub fn register(self: *Owner, artifact: state.Digest, source: Source) !bool {
         if (self.program(artifact, source.image.digest) != null) return true;
         const slot = (try self.vacantProgram()) orelse return false;
-        slot.* = .{
+        self.install(slot, .{
             .artifact = artifact,
             .image = source.image,
             .prepared = try self.host.derive(source.prepared, .core),
             .owned = true,
-        };
+        });
         return true;
     }
 
@@ -1267,12 +1267,12 @@ pub const Owner = struct {
         const described = try Certification.describePrepared(self.host, source.prepared);
         if (self.program(described.artifact, source.image.digest) != null) return;
         const slot = (try self.vacantProgram()) orelse return error.Capacity;
-        slot.* = .{
+        self.install(slot, .{
             .artifact = described.artifact,
             .image = source.image,
             .prepared = source.prepared,
             .owned = false,
-        };
+        });
     }
 
     fn cached(self: *Owner, artifact: state.Digest, image: state.Digest) ?*const Program {
@@ -1288,14 +1288,19 @@ pub const Owner = struct {
         return known.prepared;
     }
 
-    fn vacantProgram(self: *Owner) !?*?Program {
-        for (&self.programs) |*slot| if (slot.* == null) return slot;
+    fn install(self: *Owner, slot: usize, held: Program) void {
+        std.debug.assert(self.programs[slot] == null);
+        self.programs[slot] = held;
+    }
+
+    fn vacantProgram(self: *Owner) !?usize {
+        for (self.programs, 0..) |slot, index| if (slot == null) return index;
         const rows = try self.namespace.store.certifications(
             self.allocator,
             @backingInt(Kind.job),
         );
         defer free(self.allocator, rows);
-        slots: for (&self.programs) |*slot| {
+        slots: for (&self.programs, 0..) |*slot, index| {
             const held = slot.*.?;
             if (!held.owned) continue;
             for (rows) |row| {
@@ -1306,7 +1311,7 @@ pub const Owner = struct {
             }
             try self.host.releasePrepared(held.prepared);
             slot.* = null;
-            return slot;
+            return index;
         }
         return null;
     }
@@ -1398,12 +1403,12 @@ pub const Owner = struct {
         const prepared =
             self.host.prepareWithRuntime(self.allocator, stored.image, runtime, .{}) catch |err|
                 return unresolved(err);
-        slot.* = .{
+        self.install(slot, .{
             .artifact = artifact,
             .image = .{ .digest = job.image, .bytes = stored.image.len },
             .prepared = prepared,
             .owned = true,
-        };
+        });
         return .{ .prepared = prepared };
     }
 

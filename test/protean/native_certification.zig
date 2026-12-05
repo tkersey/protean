@@ -7251,3 +7251,34 @@ test "native_certification. a probation run whose reservation never committed cr
     try std.testing.expectEqual(before.agreements + 1, (try owner.pairState(pair)).agreements);
     try std.testing.expectEqual(null, try jobRow(owner, target.key));
 }
+
+test "native_certification. a failed program derivation leaves its slot empty" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    const path = try fixture.path("derive-fails");
+    var namespace = try native.Namespace.open(parent, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    const source = service.roots.source();
+    var held: [native.evaluator.host_capacities.prepared]@TypeOf(source.prepared) = undefined;
+    var count: usize = 0;
+    defer for (held[0..count]) |prepared| expectCleanup(owner.host.releasePrepared(prepared));
+    for (&held) |*slot| {
+        slot.* = owner.host.derive(source.prepared, .core) catch |err| {
+            if (err != error.RegistryFull) return err;
+            break;
+        };
+        count += 1;
+    }
+    try std.testing.expect(count > 0 and count < held.len);
+    const artifact: [32]u8 = @splat(0xd7);
+    try std.testing.expectError(error.RegistryFull, owner.register(artifact, source));
+    try std.testing.expectError(error.RegistryFull, owner.register(artifact, source));
+    count -= 1;
+    expectCleanup(owner.host.releasePrepared(held[count]));
+    try std.testing.expect(try owner.register(artifact, source));
+}
