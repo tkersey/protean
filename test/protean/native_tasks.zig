@@ -12688,6 +12688,65 @@ fn undeclaredFallback(strict: bool) !void {
     try std.testing.expectEqual(2, advanced.value.execution_revision);
 }
 
+test "an undeclared core-only root is detected before parkCapsule or realize declares its episode" {
+    try law(declaringFallbackLaw());
+}
+
+const Declaration = enum { park, realize };
+
+fn declaringFallbackLaw() !void {
+    for ([_]Declaration{ .park, .realize }) |declaration| {
+        for ([_]bool{ true, false }) |strict| try declaringFallback(declaration, strict);
+    }
+}
+
+fn declaringFallback(declaration: Declaration, strict: bool) !void {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fairRealizationOwner(&fixture, .direct);
+    const witness = fixture.launch.witness();
+    witness.require(strict);
+    _ = try directYielder(&fixture, "declaring-yielder");
+    const root = fixture.service.active.?.driver.root;
+    try witness.convertUndeclared(root);
+    try std.testing.expectEqual(.core, try witness.rootRealization(root));
+    const declared = declareEpisode(&fixture, root, declaration);
+    if (strict) {
+        witness.require(false);
+        try std.testing.expectError(error.UndeclaredRealizationFallback, declared);
+        try std.testing.expectEqual(0, witness.fallbacks());
+        return;
+    }
+    try declared;
+    try std.testing.expectEqual(1, witness.fallbacks());
+}
+
+fn declareEpisode(
+    fixture: *FairSchedulingFixture,
+    root: *evaluator.Root,
+    declaration: Declaration,
+) !void {
+    switch (declaration) {
+        .park => _ = try root.parkCapsule(fixture.frame, outward_provenance),
+        .realize => {
+            const roots = fixture.launch.launched.?.roots;
+            const runtime = try roots.retainRuntime();
+            defer roots.host().releaseRuntime(runtime) catch |err| {
+                std.debug.panic("declared runtime release failed: {s}", .{@errorName(err)});
+            };
+            var context: u8 = 0;
+            _ = try root.realize(runtime, outward_provenance, .{
+                .context = &context,
+                .publish = rejectSwitch,
+            });
+        },
+    }
+}
+
+fn rejectSwitch(_: *anyopaque, _: []const u8, _: []const u8) kosmos.Capsule.SwitchDecision {
+    return .rejected;
+}
+
 fn expectHostFallbacks(
     fixture: *FairSchedulingFixture,
     method: native.protocol.Method,

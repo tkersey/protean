@@ -1543,8 +1543,7 @@ pub const Root = opaque {
         const owner = self.storage();
         const current = owner.turn orelse return error.InvalidState;
         if (current.phase == .requested) {
-            try self.observeHome();
-            owner.core_episode = true;
+            try self.declareCoreEpisode();
             if (owner.origin == .program) try self.rebase();
             try self.hand();
         }
@@ -1570,7 +1569,7 @@ pub const Root = opaque {
     ) ![]u8 {
         const owner = self.storage();
         if (owner.turn != null) return error.InvalidState;
-        owner.core_episode = true;
+        try self.declareCoreEpisode();
         if (owner.origin == .program) try self.rebase();
         return (try owner.driver.publishCapsule(a, .outer_execution, provenance)).capsule;
     }
@@ -1582,7 +1581,7 @@ pub const Root = opaque {
     ) !kosmos.Capsule.SwitchDecision {
         const owner = self.storage();
         const identity = try owner.roots.host.artifactIdentity(selected);
-        owner.core_episode = true;
+        try self.declareCoreEpisode();
         if (owner.origin == .program) try self.rebase();
         var relay: Relay = .{ .publisher = publisher };
         const decision = try owner.driver.realize(
@@ -1637,6 +1636,10 @@ pub const Root = opaque {
         try owner.driver.destroy();
         owner.driver = next;
         owner.core_episode = false;
+    }
+    fn declareCoreEpisode(self: *Root) !void {
+        try self.observeHome();
+        self.storage().core_episode = true;
     }
     fn observeHome(self: *Root) !void {
         const owner = self.storage();

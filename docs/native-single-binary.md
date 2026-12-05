@@ -243,9 +243,10 @@ Allocation failure there remains `OutOfMemory`. Every root resident is checked
 when it retires, whether it is replaced by another task, parked, closed or
 finished, and when a reused root first steps or retains its next turn away from
 home. The root declares the core episodes its own core-only calls open
-(retaining an unpublished turn, switching its runtime); a root that has left
-its realization for the core outside such an episode fails test builds with
-`UndeclaredRealizationFallback`, and product services count it in
+(retaining an unpublished turn, parking its capsule, switching its runtime),
+and each declaration first checks for a conversion no episode declared; a root
+that has left its realization for the core outside such an episode fails test
+builds with `UndeclaredRealizationFallback`, and product services count it in
 `realization_fallbacks`. Either way the root returns home
 from its current state at the first step of its next requested turn. The count
 is product-observable: `initialize` reports it when the connection starts and

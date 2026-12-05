@@ -189,7 +189,7 @@ no law. The tests and the realizations they drive:
 - On a direct source with core and direct destinations: park, export and
   placement without an outer operation, import re-observation on the core and its
   allocation failures (`direct turns park`).
-- On direct only: the fallback detector (`undeclared core-only`, both tests),
+- On direct only: the fallback detector (`undeclared core-only`, all three tests),
   declared core episodes (`declared core episode`, `declared controller
   realization`) and a handed program turn pumping on the core under a direct
   home (`handed program turn pumps`).
@@ -241,7 +241,8 @@ outcome and checkpoint. Reuse is decided inside the executor: lifecycle reuses a
 root by task and revisions alone. The executor declares the core episodes its
 own core-only calls open; `UndeclaredRealizationFallback` remains for a
 conversion it did not declare, and `Root.step` and `Root.retainTurn` report it
-before they hand a turn.
+before they hand a turn, and `Root.parkCapsule` and `Root.realize` before they
+declare their own episode.
 
 The executor's boundary is behavioural. For the same calls in the same order it
 returns the same values, the same errors and the same pending flag on core,
