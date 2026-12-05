@@ -4291,6 +4291,141 @@ test "native_certification. a fenced workspace turn restarts on base instead of 
     try std.testing.expect(!try owner.suspected(.{ .task = parked.task, .work = parked.work }));
 }
 
+fn guardedQuestion(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    roots: *[1][32]u8,
+) !Started {
+    selectedPolicy(service, roots);
+    const task = (try service.submit(a, "guarded-parent", .{ 25, 5 })).receipt.task;
+    const program = try workspaceQuestion(service, a, task, true);
+    const code = try workspace_support.packagedRuntime(service.roots, a);
+    roots[0] = native.testing.digest(code);
+    const binding = try service.workspaceInstallRoot(a, task, program, code, roots[0]);
+    const policy: native.workspace.RunPolicy = .{
+        .stop = .terminal,
+        .continuation = .owner_scheduled,
+    };
+    const started = try service.workspaceStart(a, "guarded-start", task, program, &.{}, policy);
+    const id = started.receipt.workspace.?;
+    const work = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.yielded, work.outcome_kind);
+    _ = try service.workspaceGuard(a, "guard", task, .{ .guard = .{
+        .expected = .{
+            .work = try workspace_support.workspaceRef(a, .work, id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        },
+        .realization_revision = work.realization_revision,
+        .candidate = try workspace_support.workspaceRef(a, .runtime, binding.digest),
+    } });
+    return .{ .task = task, .work = id };
+}
+
+fn pumpGuarded(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    started: Started,
+    name: []const u8,
+    base_quantum: u64,
+) !native.workspace.Work {
+    const before = (try service.workspaceWork(a, started.task, started.work)).value;
+    _ = try service.workspacePump(a, name, started.task, .{
+        .expected = .{
+            .work = try workspace_support.workspaceRef(a, .work, started.work),
+            .execution_revision = before.execution_revision,
+            .control_revision = before.control_revision,
+        },
+        .base_quantum = base_quantum,
+    });
+    return (try service.workspaceWork(a, started.task, started.work)).value;
+}
+
+fn suspendGuardReference(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    started: Started,
+) !native.workspace.Work {
+    for (0..16) |round| {
+        const current = (try service.workspaceWork(a, started.task, started.work)).value;
+        const guard = current.guard orelse return error.GuardUnavailable;
+        if (guard.candidate_segment != null)
+            return pumpGuarded(service, a, started, "reference-slice", 1);
+        _ = try pumpGuarded(service, a, started, try label(a, "candidate", round), 1048576);
+    }
+    return error.CandidateSegmentMissing;
+}
+
+fn finishFencedReference(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    started: Started,
+    suspended: native.workspace.Work,
+) !native.workspace.Work {
+    for (0..16) |round| {
+        const current = (try service.workspaceWork(a, started.task, started.work)).value;
+        if (current.execution_revision != suspended.execution_revision) return current;
+        if (current.guard.?.reference_operation == null) return current;
+        _ = try pumpGuarded(service, a, started, try label(a, "fenced-reference", round), 65536);
+    }
+    return error.ReferenceDidNotFinish;
+}
+
+fn fencedGuardedRequest(phase: *[]const u8) !void {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    const owner = service.certifier.?;
+    var roots: [1][32]u8 = .{@splat(0)};
+    phase.* = "guard";
+    const started = try guardedQuestion(&service, a, &roots);
+    phase.* = "suspended reference";
+    const suspended = try suspendGuardReference(&service, a, started);
+    const guard = suspended.guard.?;
+    const pending = guard.reference_operation orelse return error.ReferenceNotSuspended;
+    const attempt = pending.attempt orelse return error.AttemptNotRetained;
+    const pair: certification.Pair = .{
+        .artifact = attempt.artifact,
+        .compiler = attempt.compiler,
+        .code = attempt.code,
+    };
+    try namespace.store.begin();
+    try owner.importFence(pair, .{});
+    try namespace.commit("certification.test-guard-fence");
+    const prior = try owner.pairState(pair);
+    phase.* = "fenced reference";
+    const after = try finishFencedReference(&service, a, started, suspended);
+    phase.* = "agreement";
+    try std.testing.expectEqual(suspended.execution_revision + 1, after.execution_revision);
+    try std.testing.expect(after.current_occurrence != null);
+    const agreed = after.guard orelse return error.GuardUnavailable;
+    try std.testing.expectEqual(.agreed, agreed.disposition);
+    try std.testing.expectEqual(guard.agreed_segments + 1, agreed.agreed_segments);
+    try std.testing.expect(agreed.candidate_segment == null);
+    try std.testing.expect(agreed.pending_control == null);
+    try std.testing.expect(agreed.reference_operation == null);
+    try std.testing.expectEqual(prior.publications, (try owner.pairState(pair)).publications);
+    try std.testing.expect(!namespace.store.fenced);
+    phase.* = "validation";
+    try service.validateWorkspace(a, started.task);
+}
+
+test "native_certification. a fenced guarded request compares its stored segment again" {
+    var phase: []const u8 = "setup";
+    fencedGuardedRequest(&phase) catch |err| {
+        std.debug.print("fenced guarded request: {s}: {s}\n", .{ phase, @errorName(err) });
+        return err;
+    };
+}
+
 const RefusalLimit = enum { pending_capture_capacity, probation_refusal_envelope };
 const excess_refusals = 6;
 

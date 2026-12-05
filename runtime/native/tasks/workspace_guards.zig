@@ -297,6 +297,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return if (guard.disposition == .diverged or guard.failure != null or
                 policy.continuation == .explicit_only) .parked else .queued;
         }
+        pub fn agreedGuard(guard: workspace.Guard) !workspace.Guard {
+            std.debug.assert(guard.candidate_segment != null);
+            var next = guard;
+            next.pending_control = null;
+            next.reference_operation = null;
+            next.candidate_segment = null;
+            next.disposition = .agreed;
+            next.revision = try std.math.add(u64, guard.revision, 1);
+            next.agreed_segments = try std.math.add(u64, guard.agreed_segments, 1);
+            return next;
+        }
         pub fn validateGuardProgress(
             item: state.WorkPublication,
             prior: ?state.WorkPublication,
@@ -879,12 +890,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 guard.disposition = .diverged;
                 return workspaceGuardRetain(self, a, parent, work, encoded, .{}, operation_value);
             }
-            guard.pending_control = null;
-            guard.reference_operation = null;
-            guard.candidate_segment = null;
-            guard.disposition = .agreed;
-            guard.revision = try std.math.add(u64, guard.revision, 1);
-            guard.agreed_segments = try std.math.add(u64, guard.agreed_segments, 1);
             errdefer self.namespace.fence();
             return workspaceFinish(
                 self,

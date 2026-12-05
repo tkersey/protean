@@ -22,6 +22,7 @@ const same = task_types.same;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
+        const agreedGuard = Guards.agreedGuard;
         const blockControllerRequest = Succession.blockControllerRequest;
         const blockedOccurrence = Root.blockedOccurrence;
         const capsuleDependencies = Realization.capsuleDependencies;
@@ -1447,6 +1448,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try retire(self, a);
             var restarted = initial;
             restarted.outer_operation = null;
+            if (restarted.guard) |*guard| guard.reference_operation = null;
             return restarted;
         }
         fn workspaceDelegatedResult(
@@ -1591,6 +1593,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const consumed = try workspaceConsumed(self, a, parent, initial, control, command);
             var value = initial;
             if (value.cancellation != null) value.guard = null;
+            if (value.guard) |guard| value.guard = try agreedGuard(guard);
             value.native_publication_nanoseconds +|= elapsed;
             if (control == .cancel) value.cancellation_applied = true;
             if (consumed != null) {
