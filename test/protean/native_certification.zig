@@ -7282,3 +7282,38 @@ test "native_certification. a failed program derivation leaves its slot empty" {
     expectCleanup(owner.host.releasePrepared(held[count]));
     try std.testing.expect(try owner.register(artifact, source));
 }
+
+fn peerPair(index: u8) certification.Pair {
+    var pair: certification.Pair = .{
+        .artifact = @splat(0x61),
+        .compiler = @splat(0x62),
+        .code = @splat(0x63),
+    };
+    pair.artifact[0] = index;
+    return pair;
+}
+
+test "native_certification. a peer's durable fences decide another service's release" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("peer-fences"));
+    defer expectCleanup(namespace.close());
+    var fencing = try fixture.open(&namespace, false);
+    defer expectCleanup(fencing.close(fixture.arena.allocator()));
+    var releasing = try fixture.open(&namespace, false);
+    defer expectCleanup(releasing.close(fixture.arena.allocator()));
+    try namespace.store.begin();
+    for (0..65) |index| try fencing.certifier.?.importFence(peerPair(@intCast(index)), .{});
+    try namespace.commit("test.peer-fences");
+    const owner = releasing.certifier.?;
+    const used: certification.Certified = .{ .pair = peerPair(65), .attempt = null };
+    const subject: certification.Subject = .{ .task = @splat(0x65) };
+    const source = releasing.roots.source();
+    const image = source.image.digest;
+    const released = try owner.checkRelease(subject, used, true, null, image, null);
+    try std.testing.expect(released == .fenced);
+    const gated = try owner.gate(subject, used, source, true, null);
+    try std.testing.expect(gated == .fenced);
+}

@@ -362,6 +362,7 @@ pub const Namespace = struct {
     database: *sqlite.Database,
     store: journal.Store,
     replay_active: std.atomic.Value(u64) = .init(0),
+    fence_generation: u64 = 0,
     identity: [32]u8,
     accounts: @import("certification.zig").Accounts = .{},
     held_tasks: std.AutoHashMapUnmanaged([16]u8, void) = .empty,

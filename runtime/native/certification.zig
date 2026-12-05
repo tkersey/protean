@@ -1059,6 +1059,7 @@ pub const Owner = struct {
     verifier: Verifier,
     decided: [decided_capacity]?Decided = @splat(null),
     stale_holds: u64 = 0,
+    fences_seen: u64 = 0,
 
     pub fn init(
         a: std.mem.Allocator,
@@ -1084,6 +1085,7 @@ pub const Owner = struct {
         try io.randomSecure(&self.session);
         try io.randomSecure(&self.epoch);
         errdefer self.closing.deinit(a);
+        self.fences_seen = namespace.fence_generation;
         try self.importFences();
         try self.importPolicies();
         try self.importClosing();
@@ -1135,6 +1137,15 @@ pub const Owner = struct {
 
     pub fn keyIssuer(self: *const Owner) u64 {
         return AttemptKeys.issuer(self.namespace);
+    }
+
+    pub fn fenced(self: *Owner, pair: Pair) !bool {
+        const generation = self.namespace.fence_generation;
+        if (generation != self.fences_seen) {
+            try self.importFences();
+            self.fences_seen = generation;
+        }
+        return Certification.fenced(self.host, pair);
     }
 
     fn importFences(self: *Owner) !void {
@@ -1435,7 +1446,7 @@ pub const Owner = struct {
     }
 
     pub fn fencedAttempt(self: *Owner, saved: state.OpenAttempt) !bool {
-        return Certification.fenced(self.host, retainedPair(saved));
+        return self.fenced(retainedPair(saved));
     }
 
     /// Closes a retained attempt that will never publish, inside the caller's
@@ -1459,8 +1470,8 @@ pub const Owner = struct {
         source: Source,
     ) anyerror!evaluator.CaptureSelection {
         const self: *Owner = @ptrCast(@alignCast(context));
+        if (try self.fenced(pair)) return .skipped;
         const value = try self.pairState(pair);
-        if (value.fenced != 0) return .skipped;
         const registered = try self.register(pair.artifact, source);
         if (value.needsPublication() and registered) return self.selectMandatory();
         const held = try self.currentHold(subject.task);
@@ -2063,11 +2074,6 @@ pub const Owner = struct {
         job.charged = 0;
     }
 
-    pub fn rejected(self: *Owner, used: ?Certified) !bool {
-        const certified = used orelse return false;
-        return Certification.fenced(self.host, certified.pair);
-    }
-
     pub fn gate(
         self: *Owner,
         subject: Subject,
@@ -2146,7 +2152,7 @@ pub const Owner = struct {
         const holding = requested and try self.currentHold(subject.task);
         if (holding and try self.suspected(subject)) return .{ .decided = .suspect };
         const certified = used orelse return .{ .decided = try self.baseGate(subject, holding) };
-        if (try Certification.fenced(self.host, certified.pair)) return .{ .decided = .fenced };
+        if (try self.fenced(certified.pair)) return .{ .decided = .fenced };
         if (!holding) return .{ .decided = .{ .release = null } };
         _ = self.namespace.sealedHead() catch return .{ .decided = .incomplete };
         const stage = try self.matchingStage(subject, certified, source.image.digest, head) orelse
@@ -2468,11 +2474,7 @@ pub const Owner = struct {
         const holding = requested and try self.currentHold(subject.task);
         if (holding and try self.suspected(subject)) return .suspect;
         const candidate = used orelse return self.baseGate(subject, holding);
-        if (try self.rejected(used)) return .fenced;
-        if (requested and (try self.pairState(candidate.pair)).fenced != 0) {
-            try Certification.importFence(self.host, candidate.pair);
-            return .fenced;
-        }
+        if (try self.fenced(candidate.pair)) return .fenced;
         if (compared) |held| {
             if (!held.authorizes(subject, candidate)) return .incomplete;
             const stage = try self.matchingStage(subject, candidate, image, head) orelse
@@ -2654,10 +2656,7 @@ pub const Owner = struct {
         } else value.unchecked += 1;
         try self.put(.pair, std.mem.asBytes(&value.pair), value);
         if (outcome == .publication)
-            try self.expose(subject, revision, pair, held != null, try Certification.fenced(
-                self.host,
-                pair,
-            ));
+            try self.expose(subject, revision, pair, held != null, try self.fenced(pair));
         return queued;
     }
 
@@ -2832,7 +2831,7 @@ pub const Owner = struct {
         revision: u64,
         pair: Pair,
         checked: bool,
-        fenced: bool,
+        covered: bool,
     ) !void {
         var value = (try self.exposure(subject, pair)) orelse Exposure{
             .task = subject.task,
@@ -2845,7 +2844,7 @@ pub const Owner = struct {
         if (!checked) {
             if (value.unchecked == 0) value.first = revision;
             value.unchecked += 1;
-            if (fenced) value.suspect = 1;
+            if (covered) value.suspect = 1;
         }
         try self.putExposure(subject, pair, value);
     }
@@ -2894,6 +2893,9 @@ pub const Owner = struct {
         value.witness = witness;
         try Certification.importFence(self.host, value.pair.toPair());
         try self.put(.pair, std.mem.asBytes(&value.pair), value.*);
+        const generation = &self.namespace.fence_generation;
+        if (self.fences_seen == generation.*) self.fences_seen +%= 1;
+        generation.* +%= 1;
         const store = &self.namespace.store;
         const rows = try store.certifications(self.allocator, @backingInt(Kind.exposure));
         defer free(self.allocator, rows);
@@ -2901,7 +2903,7 @@ pub const Owner = struct {
             var exposed = try decode(Exposure, row);
             if (exposed.unchecked == 0 or exposed.suspect != 0) continue;
             const pair = exposed.pair.toPair();
-            if (!try Certification.fenced(self.host, pair)) continue;
+            if (!try self.fenced(pair)) continue;
             exposed.suspect = 1;
             exposed.witness = witness;
             const subject: Subject = .{

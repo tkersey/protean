@@ -328,7 +328,10 @@ not only the fenced pair's own: a fence on a root's compiled pair also covers
 that root's ahead-of-time pair. Each exposure keeps its own pair, use and
 unchecked counts under its own key and records the triggering fence's witness.
 Once Kosmos lists 65 fences it reports every pair fenced, so every unchecked
-exposure becomes suspect. Release builds compile Kosmos's packaged core ahead
+exposure becomes suspect. Services that share a namespace decide from its stored
+fences: before a fence decision a service imports every fence another service
+stored since its previous decision, so the same coverage applies to the whole
+stored set. Release builds compile Kosmos's packaged core ahead
 of time (`-Dahead`); other builds run it on the compiled tier.
 
 ### Export promoted runtimes
