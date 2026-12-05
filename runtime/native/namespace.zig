@@ -433,7 +433,7 @@ pub const Namespace = struct {
         if (try exists(dir, "creating") or try exists(dir, "state.sqlite-journal"))
             return error.RecoveryRequired;
         const has_wal = try exists(dir, "state.sqlite-wal");
-        const wal_header = try admitDatabase(dir, false);
+        const wal_header = try admitDatabase(dir, .read);
         const name = try std.fmt.allocPrint(a, "{s}/state.sqlite", .{path});
         defer a.free(name);
         const database = if (has_wal)
@@ -484,7 +484,7 @@ pub const Namespace = struct {
         const identity = try acquireIdentity(io, dir, stat, fresh, &opening);
         if (@import("builtin").os.tag == .macos)
             try opening.stabilize(lock, dir, .probe);
-        _ = try admitDatabase(dir, fresh);
+        _ = try admitDatabase(dir, if (fresh) .create else .write);
         const name = try std.fmt.allocPrint(a, "{s}/state.sqlite", .{path});
         defer a.free(name);
         const fallback: ?sqlite.Database.Fallback = if (opening.degraded)
@@ -538,14 +538,15 @@ pub const Namespace = struct {
         return store;
     }
 
-    fn admitDatabase(dir: c_int, create: bool) !bool {
-        const fd = try openFile(
-            dir,
-            "state.sqlite",
-            c.O_RDWR | (if (create) @as(c_int, c.O_CREAT | c.O_EXCL) else 0),
-        );
+    fn admitDatabase(dir: c_int, access: enum { create, write, read }) !bool {
+        const flags: c_int = switch (access) {
+            .create => c.O_RDWR | c.O_CREAT | c.O_EXCL,
+            .write => c.O_RDWR,
+            .read => c.O_RDONLY,
+        };
+        const fd = try openFile(dir, "state.sqlite", flags);
         defer _ = c.close(fd);
-        if (create or (try regular(fd)).st_size < 20) return false;
+        if (access == .create or (try regular(fd)).st_size < 20) return false;
         var versions: [2]u8 = undefined;
         try readAt(fd, &versions, 18);
         return std.mem.eql(u8, &versions, &.{ 2, 2 });

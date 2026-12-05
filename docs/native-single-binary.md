@@ -150,8 +150,10 @@ inference attempt does not prove a billed call.
 
 `Namespace.audit` holds the owner lock and reads the WAL through an exclusive
 SQLite connection with query-only mode and checkpoint-on-close disabled. With a
-fully checkpointed database and no WAL, it opens an immutable snapshot under
-the same owner lock. It validates native retention and optionally calls historical
+fully checkpointed database and no WAL, it opens an immutable snapshot through a
+read-only SQLite connection under the same owner lock. Its own checks open the lock,
+identity, seal and database files read-only, so a write-protected checkpointed
+namespace remains auditable. It validates native retention and optionally calls historical
 application decoders on immutable input/result views. It creates no files,
 performs no startup recovery and does not repair a seal gap or hot journal;
 those require recovery by a compatible ordinary owner. Application readability

@@ -13490,3 +13490,29 @@ fn admitImageIdentity(a: std.mem.Allocator, owner: *ImageIdentityOwner) !void {
     try owner.admit(a, frame.allocator());
     owner.deinit();
 }
+
+test "a write-protected checkpointed namespace audits through read-only access" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var buffer: [4096]u8 = undefined;
+    const length = try temporary.dir.realPath(io, &buffer);
+    const path = try std.fmt.allocPrint(a, "{s}/protected", .{buffer[0..length]});
+    defer a.free(path);
+    var owner = try native.Namespace.open(a, io, path);
+    try owner.store.begin();
+    try owner.commit("before-protection");
+    try owner.database.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    try owner.close();
+    var dir = try temporary.dir.openDir(io, "protected", .{});
+    defer dir.close(io);
+    try dir.deleteFile(io, "state.sqlite-wal");
+    try dir.setFilePermissions(io, "state.sqlite", .fromMode(0o400), .{});
+    var handlers = try native.Registry.init(a, &.{});
+    defer handlers.deinit();
+    const report = try native.Namespace.audit(a, io, path, handlers, null);
+    try std.testing.expectEqual(0, report.tasks);
+    try std.testing.expectError(error.FileNotFound, dir.access(io, "state.sqlite-wal", .{}));
+    try std.testing.expectError(error.FileNotFound, dir.access(io, "state.sqlite-shm", .{}));
+}

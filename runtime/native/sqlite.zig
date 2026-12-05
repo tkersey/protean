@@ -127,7 +127,7 @@ pub const Database = opaque {
             } else try uri.appendSlice(a, &.{ '%', hex[byte >> 4], hex[byte & 15] });
         }
         try uri.appendSlice(a, "?immutable=1");
-        return openFlags(a, uri.items, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_URI, null);
+        return openFlags(a, uri.items, c.SQLITE_OPEN_READONLY | c.SQLITE_OPEN_URI, null);
     }
 
     pub fn configureNamespace(self: *Database, audit: bool) Error!void {
