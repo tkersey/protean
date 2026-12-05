@@ -181,9 +181,13 @@ pub fn Verifications(comptime Ticket: type) type {
             };
         }
 
-        pub fn discard(self: *Self) void {
+        pub fn halt(self: *Self) void {
             self.stopping.store(true, .release);
             self.join();
+        }
+
+        pub fn discard(self: *Self) void {
+            self.halt();
             for (&self.jobs) |*slot| if (slot.*) |job| {
                 slot.* = null;
                 job.destroy();

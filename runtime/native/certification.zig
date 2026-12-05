@@ -2438,6 +2438,7 @@ pub const Owner = struct {
     }
 
     pub fn discardVerifications(self: *Owner) void {
+        self.verifier.halt();
         for (self.verifier.active()) |slot| if (slot) |job| switch (job.ticket.run) {
             .adaptive => self.namespace.replay_active.store(0, .release),
             .probation => |run| self.namespace.probations.release(run.key),
