@@ -7062,6 +7062,30 @@ test "native_certification. a spawn holds back every launch descriptor until it 
     if (@import("builtin").os.tag == .macos) try std.testing.expect(!early);
 }
 
+test "native_certification. a verification finished before an idle wait wakes the session" {
+    const parent = std.testing.allocator;
+    var held: FairVerifier = undefined;
+    try held.init("idle-verify", true);
+    defer held.deinit();
+    const owner = held.service.certifier.?;
+    VerifyHold.arm();
+    defer VerifyHold.disarm();
+    _ = try submit(&held.service, parent, "idle-verify", @as(u32, 1));
+    try pumpUntilVerifying(&held.service, parent);
+    var frame = std.heap.ArenaAllocator.init(parent);
+    defer frame.deinit();
+    _ = try held.session.collect(frame.allocator(), false);
+    VerifyHold.release();
+    const limit = awakeMilliseconds() + 300_000;
+    while (owner.verifier.running()) {
+        if (awakeMilliseconds() >= limit) return error.VerifierDidNotFinish;
+        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    const waiting = awakeMilliseconds();
+    try held.session.idleWait(.fromMilliseconds(5000));
+    try std.testing.expect(awakeMilliseconds() - waiting < 1000);
+}
+
 const AfterCommit = struct {
     parent: std.mem.Allocator,
     head: *const u64,

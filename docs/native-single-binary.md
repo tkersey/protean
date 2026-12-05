@@ -67,8 +67,10 @@ address. The session owns the ordinary worker and publishes its captured result
 through that same service. Call `collect` and `advance`, or `tick`, from the
 serialized owner that admits client operations. After a completed `collect`,
 call `advance` or `idleWait(duration)` before blocking. A non-progress result
-from `advance` or `tick` seals staged transitions. `idleWait` seals them before
-waiting for worker completion or the supplied awake-clock timeout. Custom hosts
+from `advance` or `tick` seals staged transitions. `idleWait` seals them, then
+returns when the worker or a preparation, realization or certification job
+signals completion, or when the supplied awake-clock timeout passes. A
+completion signalled since the last `collect` ends the wait at once. Custom hosts
 call `session.barrier()` before reading state for a reply, notification,
 publication or export. In-process scheduling views can read the staged state.
 Discard derived views when the owning Store fences or its `validation_epoch`

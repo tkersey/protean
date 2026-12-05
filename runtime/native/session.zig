@@ -42,6 +42,7 @@ pub fn Session(comptime Types: type) type {
             errdefer mailbox.deinit();
             _ = try reserveSlot(service, slots);
             service.realizations.attach(mailbox);
+            service.preparations.attach(mailbox);
             if (service.certifier) |owner| owner.verifier.attach(mailbox);
             service.session_attached = true;
             return .{ .service = service, .slots = slots, .mailbox = mailbox };
@@ -60,6 +61,7 @@ pub fn Session(comptime Types: type) type {
             };
             self.service.allocator.free(self.slots);
             self.service.realizations.attach(null);
+            self.service.preparations.attach(null);
             self.mailbox.deinit();
             self.service.session_attached = false;
             self.* = undefined;
@@ -83,8 +85,6 @@ pub fn Session(comptime Types: type) type {
             for (self.slots) |*slot| if (slot.ready()) return;
             const milliseconds = std.math.cast(c_int, duration.toMilliseconds()) orelse
                 std.math.maxInt(c_int);
-            if (!self.busy() and !self.service.realizations.running() and !self.verifying())
-                return self.service.io.sleep(duration, .awake);
             try jobs.wait(self.service.io, &self.mailbox, milliseconds);
         }
 

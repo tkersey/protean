@@ -6,6 +6,7 @@ const state = @import("state.zig");
 const workspace = @import("workspace_state.zig");
 const construction = @import("program_construction.zig");
 const jobs = @import("protean_jobs");
+const Mailbox = @import("worker.zig").Mailbox;
 const wc = contracts.workspace;
 const assert = std.debug.assert;
 
@@ -184,6 +185,8 @@ pub const Prepared = struct {
 const Budget = struct {
     used: std.atomic.Value(u64) = .init(0),
     references: std.atomic.Value(usize) = .init(1),
+    waking: std.atomic.Mutex = .unlocked,
+    wake: ?Mailbox = null,
 
     fn take(self: *Budget, bytes: u64, limit: u64) bool {
         if (bytes > limit) return false;
@@ -198,6 +201,22 @@ const Budget = struct {
     fn give(self: *Budget, bytes: u64) void {
         const prior = self.used.fetchSub(bytes, .monotonic);
         assert(prior >= bytes);
+    }
+
+    fn retain(self: *Budget) void {
+        _ = self.references.fetchAdd(1, .monotonic);
+    }
+
+    fn attach(self: *Budget, wake: ?Mailbox) void {
+        while (!self.waking.tryLock()) std.atomic.spinLoopHint();
+        defer self.waking.unlock();
+        self.wake = wake;
+    }
+
+    fn notify(self: *Budget) void {
+        while (!self.waking.tryLock()) std.atomic.spinLoopHint();
+        defer self.waking.unlock();
+        if (self.wake) |mailbox| mailbox.signal();
     }
 
     fn drop(self: *Budget) void {
@@ -225,8 +244,11 @@ const Job = struct {
             if (gate) |hook| hook(job.key);
         }
         job.execute();
+        const budget = job.budget;
+        budget.retain();
+        defer budget.drop();
         const prior = job.phase.cmpxchgStrong(.running, .finished, .acq_rel, .acquire) orelse
-            return;
+            return budget.notify();
         assert(prior == .abandoned);
         job.destroy();
     }
@@ -285,6 +307,7 @@ pub const Preparations = struct {
     deliveries: std.ArrayList(Delivery) = .empty,
     bytes: u64 = 0,
     budget: ?*Budget = null,
+    wake: ?Mailbox = null,
     clock: u64 = 0,
     started: u64 = 0,
 
@@ -306,7 +329,10 @@ pub const Preparations = struct {
         self.ready.deinit(self.allocator);
         self.waiting.deinit(self.allocator);
         self.deliveries.deinit(self.allocator);
-        if (self.budget) |budget| budget.drop();
+        if (self.budget) |budget| {
+            budget.attach(null);
+            budget.drop();
+        }
         self.* = undefined;
     }
 
@@ -352,6 +378,11 @@ pub const Preparations = struct {
     fn find(self: *const Preparations, key: state.Digest) ?usize {
         for (self.ready.items, 0..) |item, index| if (std.meta.eql(item.key, key)) return index;
         return null;
+    }
+
+    pub fn attach(self: *Preparations, wake: ?Mailbox) void {
+        self.wake = wake;
+        if (self.budget) |budget| budget.attach(wake);
     }
 
     pub fn deferring(self: *const Preparations) bool {
@@ -643,7 +674,7 @@ pub const Preparations = struct {
         if (incoming > self.bytes_max) return false;
         if (self.budget == null) {
             const budget = try job_allocator.create(Budget);
-            budget.* = .{};
+            budget.* = .{ .wake = self.wake };
             self.budget = budget;
         }
         while (!self.budget.?.take(incoming, self.bytes_max)) {

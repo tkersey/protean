@@ -5929,6 +5929,57 @@ test "cancel shutdown settles a task waiting for a held source render before reo
     try std.testing.expect(!PreparationGate.released.load(.acquire));
 }
 
+fn awaitPreparationGate(io: std.Io) !void {
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 10_000;
+    while (PreparationGate.entered.load(.acquire) == 0) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline)
+            return error.PreparationDidNotStart;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
+test "public session wakes from an idle wait when a source render finishes" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssetsWith(ColdSection);
+    try fixture.initHandlersWith(.{
+        .identity = "cold-section",
+        .resource_role = "workspace",
+        .kind = .workspace,
+        .payload_schema = ColdSection.payload,
+        .resume_schema = ColdSection.replySchema,
+        .workspace = ColdSection.authorize,
+    });
+    try fixture.initOwner();
+    _ = (try fixture.service.submit(fixture.frame, "wake-cold-section", 0)).receipt.task;
+    PreparationGate.released.store(false, .release);
+    PreparationGate.entered.store(0, .release);
+    native.testing.preparation.gate = PreparationGate.hold;
+    defer native.testing.preparation.gate = null;
+    defer PreparationGate.released.store(true, .release);
+    var session = try native.Session(FairTypes).init(&fixture.service);
+    defer expectCleanup(session.deinit());
+    for (0..8) |_| {
+        _ = try session.advance(fixture.frame);
+        if (fixture.service.preparations.running.items.len != 0) break;
+    }
+    try std.testing.expectEqual(1, fixture.service.preparations.running.items.len);
+    const job = fixture.service.preparations.running.items[0];
+    try awaitPreparationGate(fixture.io);
+    _ = try session.collect(fixture.frame, false);
+    PreparationGate.released.store(true, .release);
+    const limit = std.Io.Clock.awake.now(fixture.io).toMilliseconds() + 10_000;
+    while (job.phase.load(.acquire) != .finished) {
+        if (std.Io.Clock.awake.now(fixture.io).toMilliseconds() >= limit)
+            return error.PreparationDidNotFinish;
+        try fixture.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    const waiting = std.Io.Clock.awake.now(fixture.io).toMilliseconds();
+    try session.idleWait(.fromMilliseconds(5000));
+    const waited = std.Io.Clock.awake.now(fixture.io).toMilliseconds() - waiting;
+    try std.testing.expect(waited < 1000);
+}
+
 fn collectPreparationJobs(pool: *native.testing.preparation.Preparations) !void {
     const io = std.testing.io;
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 10_000;
