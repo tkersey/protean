@@ -190,11 +190,14 @@ pub const Blocker = enum {
     certification_deferred,
 
     pub fn certification(blocker: ?Blocker) bool {
+        return blocker == .certification_deferred or certificationDecided(blocker);
+    }
+
+    pub fn certificationDecided(blocker: ?Blocker) bool {
         return switch (blocker orelse return false) {
             .certification_suspect,
             .certification_mismatch,
             .certification_incomplete,
-            .certification_deferred,
             => true,
             else => false,
         };

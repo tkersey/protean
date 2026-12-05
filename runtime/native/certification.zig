@@ -615,6 +615,7 @@ const Probe = struct {
     staged: ?*const fn () anyerror!void = null,
     comparing: ?*const fn (*Owner, Subject, Certified) anyerror!void = null,
     agreed: ?*const fn (*Owner, Held) anyerror!void = null,
+    releasing: ?*const fn () anyerror!void = null,
     burn: u64 = 0,
     spin: u64 = 0,
     kill: bool = false,
@@ -2569,6 +2570,7 @@ pub const Owner = struct {
         image: state.Digest,
         head: ?request_stage.Head,
     ) !Gate {
+        if (builtin.is_test) if (self.probe.releasing) |inject| try inject();
         const holding = requested and try self.currentHold(subject.task);
         if (holding and try self.suspected(subject)) return .suspect;
         const candidate = used orelse return self.baseGate(subject, holding);
