@@ -257,9 +257,9 @@ for (const host of supportedHosts) inventory(source, '', host);
 if (listing) {
   const {commands, full} = inventory(source, '');
   for (const lane of plan(commands, full)) {
-    const seconds = laneBudget(lane.groups, explicitBudget);
-    console.log(`Lane ${lane.name} (${seconds} s) runs ` +
-      lane.groups.map(name => `${name} (${groupBudget(name, seconds)} s)`).join(', '));
+    const limit = laneBudget(lane.groups, explicitBudget);
+    console.log(`Lane ${lane.name} (${limit} s) runs ` +
+      lane.groups.map(name => `${name} (${groupBudget(name, limit)} s)`).join(', '));
   }
   if (!selection && !laneName)
     for (const name of commands.keys()) console.log('--group', name, 'runs', selected(commands, [name]).join(', '));
@@ -300,8 +300,8 @@ try {
   console.log('Protean local qualification', candidate, process.platform, process.arch, mode);
   for (const [index, lane] of lanes.entries()) {
     const laneStart = performance.now();
-    const seconds = laneBudget(lane.groups, explicitBudget);
-    const laneDeadline = (index === 0 ? origin : laneStart) + seconds * 1000;
+    const limit = laneBudget(lane.groups, explicitBudget);
+    const laneDeadline = (index === 0 ? origin : laneStart) + limit * 1000;
     activeDeadline = laneDeadline;
     const recordedLane = measured.get('lane-' + lane.name);
     console.log('Starting lane', lane.name,
@@ -310,7 +310,7 @@ try {
       if (ran.has(name)) { pending.shift(); continue; }
       const {command} = commands.get(name);
       const [program, ...args] = typeof command === 'function' ? command() : command;
-      const groupEnv = {...env, PROTEAN_QUALIFICATION_BUDGET_SECONDS: String(groupBudget(name, seconds)),
+      const groupEnv = {...env, PROTEAN_QUALIFICATION_BUDGET_SECONDS: String(groupBudget(name, limit)),
         ...(['promotion-export', 'promotion'].includes(name) ? {PROTEAN_PROMOTION_DIR: promotions} : {})};
       const start = performance.now();
       const conditional = name === 'tigerstyle-integration' && !selection?.includes(name);
@@ -325,7 +325,7 @@ try {
       ran.add(name);
       pending.shift();
     }
-    assert(performance.now() < laneDeadline, 'lane ' + lane.name + ' exceeded its ' + seconds + ' s deadline');
+    assert(performance.now() < laneDeadline, 'lane ' + lane.name + ' exceeded its ' + limit + ' s deadline');
     const laneOrigin = index === 0 ? origin : laneStart;
     console.log('Passed lane', lane.name, seconds(performance.now() - laneOrigin));
   }
