@@ -969,7 +969,7 @@ pub const Driver = opaque {
         const described = try Certification.describeResident(host, owner.resident);
         if (described.executor == .direct) return null;
         if (described.pair) |pair| return pair;
-        return Certification.planned(host, owner.program.storage().prepared);
+        return Certification.planned(host, self.source().prepared);
     }
     fn reserveRefusal(self: *Driver) !void {
         const owner = self.storage();
@@ -2265,3 +2265,49 @@ const Recorded = struct {
         return .committed;
     }
 };
+
+const SkippedCapture = struct {
+    fn select(
+        _: *anyopaque,
+        _: Subject,
+        _: Certification.Pair,
+        _: Source,
+    ) anyerror!CaptureSelection {
+        return .skipped;
+    }
+    fn reserve(_: *anyopaque) anyerror!void {}
+    fn refuse(_: *anyopaque, _: Subject, _: Refusal, _: Source) anyerror!void {}
+};
+
+test "a core turn of a direct program plans its capture on the core reference" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .direct);
+    defer launched.close() catch |err| {
+        std.debug.panic("planned roots close failed: {s}", .{@errorName(err)});
+    };
+    const program = launched.roots.storage().program;
+    var context: u8 = 0;
+    const owned: Owned = .{ .certifier = .{
+        .context = &context,
+        .select = SkippedCapture.select,
+        .reserve_refusal = SkippedCapture.reserve,
+        .refuse = SkippedCapture.refuse,
+    }, .subject = .{ .task = @splat(3) } };
+    const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
+    const driver = try Driver.startReference(a, program, instance, .{ .certified = owned });
+    defer driver.destroy() catch |err| {
+        std.debug.panic("planned driver destruction failed: {s}", .{@errorName(err)});
+    };
+    defer driver.discard() catch |err| {
+        std.debug.panic("planned driver discard failed: {s}", .{@errorName(err)});
+    };
+    const host = program.storage().host;
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err| {
+        std.debug.panic("planned certifier detach failed: {s}", .{@errorName(err)});
+    };
+    const planned = try Certification.planned(host, program.reference());
+    try std.testing.expect(planned != null);
+    try std.testing.expectEqual(planned, try driver.pairOf());
+}
