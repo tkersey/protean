@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {mkdtempSync, rmSync} from 'node:fs';
+import {copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
@@ -62,5 +62,32 @@ test('every group a promotion lane runs receives a budget it admits', () => {
       assert(budget <= lane.seconds, group);
       if (group === 'downstream-identity') assert(admitted(budget), `${group} refuses ${budget} s`);
     }
+  }
+});
+
+test('a selected group passes through the real qualification loop', () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'protean-loop-'));
+  const repo = join(scratch, 'repo');
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    key === 'PROTEAN_QUALIFICATION_GROUPS' || !/^(GIT_|PROTEAN_(QUALIFICATION|PRODUCT|DOWNSTREAM|PROMOTION)_)/.test(key)));
+  try {
+    mkdirSync(join(repo, 'tools/native'), {recursive: true});
+    for (const file of readdirSync(join(root, 'tools/native')).filter(name => /\.(mjs|json)$/.test(name)))
+      copyFileSync(join(root, 'tools/native', file), join(repo, 'tools/native', file));
+    writeFileSync(join(repo, 'tools/tiger-style.sh'), 'test "$1 $2" = "--all HEAD"\n');
+    const git = (...args) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false',
+      '-c', 'user.name=qualification', '-c', 'user.email=qualification@example.invalid', '-C', repo, ...args], {env});
+    git('init', '--quiet');
+    git('add', '.');
+    git('commit', '--quiet', '-m', 'fixture');
+    const result = spawnSync(process.execPath, ['tools/native/qualify.mjs', join(scratch, 'local'),
+      join(scratch, 'global'), '', '--group', 'tigerstyle'],
+    {cwd: repo, encoding: 'utf8', timeout: 120_000, env: {...env, PROTEAN_ZIG_EXE: 'zig'}});
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /^Passed tigerstyle \d+\.\d{3}s$/m);
+    assert.match(result.stdout, /^Passed lane selected \d+\.\d{3}s$/m);
+    assert.match(result.stdout, /^Selected groups passed: tigerstyle$/m);
+  } finally {
+    rmSync(scratch, {recursive: true, force: true});
   }
 });
