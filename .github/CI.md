@@ -115,6 +115,16 @@ do not depend on `-Dtest-realization`: they run once, in `laws`. On Linux x86-64
 the recovery probe and other test binaries use Zig's self-hosted backend. The
 native promotion proof and the products of `native` and `downstream` use LLVM.
 
+Lanes select native task owner tests by group: `realization_owner` and
+`concurrency` in `tools/native/qualification_groups.json` name groups of
+`owner`, and a lane's test build compiles only the tests whose names match
+those groups' filters, so a test that no group names is compiled by no lane.
+`zig build check`, and with it `check-protean`, which the `authoring` lane and
+the macOS `native` lane run, derives the complete owner inventory from
+`test/protean/native_owner_tests.zig` and every Zig file it imports, and fails
+unless each test belongs to exactly one `owner` group. The same check compiles
+a fixture and confirms that the derived names equal the names Zig compiles.
+
 The `native` and `downstream` build jobs each upload a small build-identity
 file. The terminal gate requires the independently built downstream product's
 program, application-assets, dependency, compiler, target and backend

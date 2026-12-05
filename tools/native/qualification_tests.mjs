@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {appendFileSync} from 'node:fs';
+import {partition} from './qualification_inventory.mjs';
 
 const [executable, encodedGroups, encodedSelection] = process.argv.slice(2);
 const progress = process.env.PROTEAN_QUALIFICATION_PROGRESS;
@@ -103,13 +104,7 @@ try {
   const inventories = await Promise.all(clients.map(value => value.metadata()));
   const names = inventories[0];
   for (const inventory of inventories) assert.deepEqual(inventory, names);
-  const partitions = groups.map(() => []);
-  for (let index = 0; index < names.length; index += 1) {
-    const selected = groups.flatMap((filters, group) => filters.some(filter => names[index].includes(filter)) ? [group] : []);
-    assert.equal(selected.length, 1, `Zig test must belong to exactly one group: ${names[index]}`);
-    partitions[selected[0]].push(index);
-  }
-  assert(partitions.every(indices => indices.length > 0), 'empty Zig test group');
+  const partitions = partition(names, groups);
   const selectedCount = selectedGroups.reduce((sum, group) => sum + partitions[group].length, 0);
   const queue = clients.entries();
   const results = new Array(clients.length);

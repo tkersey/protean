@@ -1878,6 +1878,9 @@ const BuildGraph = struct {
             "test/protean/qualification_plan.test.mjs",
         });
         s.check.dependOn(&pure.step);
+        const inventory = nativeCheckCommand(s.b);
+        inventory.addArgs(&.{ "node", "--test", "test/protean/qualification_inventory.test.mjs" });
+        s.fast.dependOn(&inventory.step);
         s.aggregate.dependOn(s.check);
         s.b.step("check-authoring-core", "Check retained authoring contracts").dependOn(s.check);
         s.b.default_step = s.aggregate;

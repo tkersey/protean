@@ -1,0 +1,73 @@
+import assert from 'node:assert/strict';
+import {execFileSync, spawnSync} from 'node:child_process';
+import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import test, {after} from 'node:test';
+import {declaredTests, partition} from '../../tools/native/qualification_inventory.mjs';
+
+const groups = JSON.parse(readFileSync('tools/native/qualification_groups.json', 'utf8'));
+const directory = mkdtempSync(join(tmpdir(), 'protean-qualification-inventory-'));
+after(() => rmSync(directory, {recursive: true, force: true}));
+
+function fixture(name, files) {
+  const root = join(directory, name);
+  for (const [file, source] of Object.entries(files)) {
+    mkdirSync(join(root, file, '..'), {recursive: true});
+    writeFileSync(join(root, file), source);
+  }
+  return join(root, 'root.zig');
+}
+
+test('every declared owner test belongs to exactly one owner group', () => {
+  const names = declaredTests('test/protean/native_owner_tests.zig');
+  const partitions = partition(names, groups.owner);
+  assert.equal(partitions.flat().length, names.length);
+});
+
+test('the declared inventory equals the compiled inventory', () => {
+  const root = fixture('compiled', {
+    'root.zig': 'const child = @import("nested/child.zig");\n' +
+      'test "alpha\\x21 \\"quoted\\"" {}\n' +
+      'test { _ = child; }\n' +
+      'test "multi" { const text = \\\\test "hidden" {}\n; _ = text; }\n',
+    'nested/child.zig': '// test "commented" {}\n' +
+      'test "beta\\u{2014}" {}\n' +
+      'test { _ = \'}\'; }\n',
+  });
+  const names = declaredTests(root);
+  assert.deepEqual(names, ['root.test.alpha! "quoted"', 'root.test_0', 'root.test.multi',
+    'nested.child.test.beta—', 'nested.child.test_0']);
+  const binary = join(directory, 'compiled-tests');
+  execFileSync(process.env.PROTEAN_ZIG_EXE ?? 'zig', ['test', root, '--test-no-exec', `-femit-bin=${binary}`],
+    {timeout: 300_000});
+  const run = selection => spawnSync(process.execPath,
+    ['tools/native/qualification_tests.mjs', binary, JSON.stringify(selection)], {encoding: 'utf8', timeout: 60_000});
+  const exact = run(names.map(name => [name]));
+  assert.equal(exact.status, 0, exact.stderr);
+  assert.match(exact.stdout, /^5\/5 tests passed/);
+  const short = run(names.slice(1).map(name => [name]));
+  assert.notEqual(short.status, 0);
+  assert.match(short.stderr, /alpha! "quoted" \(no group\)/);
+});
+
+test('the derivation refuses forms it cannot name', () => {
+  const refusals = [
+    [{'root.zig': 'const outside = @import("../outside.zig");\n', '../outside.zig': 'test "x" {}\n'}, /outside the test module/],
+    [{'root.zig': 'const path = "a.zig";\nconst a = @import(path);\n'}, /@import needs a literal path/],
+    [{'root.zig': 'const S = struct {\n    test "inner" {}\n};\n'}, /inside a container is not inventoried/],
+    [{'root.zig': 'test name {}\n'}, /test declarations need a string name/],
+    [{'root.zig': 'test "open" {\n'}, /unbalanced braces/],
+    [{'root.zig': 'test "bad\\q" {}\n'}, /invalid escape/],
+  ];
+  for (const [index, [files, message]] of refusals.entries())
+    assert.throws(() => declaredTests(fixture('refused-' + index, files)), message);
+});
+
+test('the partition refuses omitted, overlapping and empty groups', () => {
+  const names = ['a.test.one', 'a.test.two'];
+  assert.deepEqual(partition(names, [['one'], ['two']]), [[0], [1]]);
+  assert.throws(() => partition(names, [['one']]), /a\.test\.two \(no group\)/);
+  assert.throws(() => partition(names, [['one', 'two'], ['two']]), /a\.test\.two \(groups 1, 2\)/);
+  assert.throws(() => partition(names, [['one'], ['two'], ['three']]), /empty Zig test group/);
+});
