@@ -1013,7 +1013,7 @@ test "native_certification. a retiring stream cannot take an unfundable first sl
     if (try owner.adaptive(adaptive_subject, pairs[0], estimate, owner.now())) |early| {
         const source = service.roots.source();
         try settleSelected(&namespace, owner, source, adaptive_subject, early, pairs[0]);
-        try std.testing.expect(!(try owner.work()));
+        try std.testing.expect(!(try owner.work(.due)));
         try std.testing.expectEqual(null, try owner.selection(work.task));
         try std.testing.expect(!(try owner.ledger(work.task)).outstanding.empty());
         owner.frozen = owner.now() + 10;
@@ -1029,14 +1029,14 @@ test "native_certification. a retiring stream cannot take an unfundable first sl
     try settleSelected(&namespace, owner, source, adaptive_subject, last, pairs[0]);
     try expectBudget(owner, work);
     try std.testing.expectEqual(null, try owner.adaptive(work, pairs[1], estimate, owner.now()));
-    try std.testing.expect(try owner.work());
+    try std.testing.expect(try owner.work(.due));
     const steady_cost = (try owner.ledger(work.task)).consumed();
     try std.testing.expect(steady_cost > 0);
     owner.frozen = owner.now() + 10 * steady_cost;
     const chosen = (try owner.adaptive(work, pairs[1], estimate, owner.now())) orelse
         return error.FundedBurstStarved;
     try settleSelected(&namespace, owner, source, work, chosen, pairs[1]);
-    try std.testing.expect(try owner.work());
+    try std.testing.expect(try owner.work(.due));
     try expectBudget(owner, work);
     try std.testing.expect((try owner.ledger(work.task)).consumed() > steady_cost);
 }
@@ -1066,7 +1066,7 @@ fn delegateBurst(service: anytype, pair: certification.Pair) !certification.Key 
     owner.frozen = 1 + 10 * slice_charge;
     const prior = (try owner.adaptive(controller, pair, estimate, owner.now())).?;
     try settleSelected(ns, owner, source, controller, prior, pair);
-    try std.testing.expect(try owner.work());
+    try std.testing.expect(try owner.work(.due));
     owner.frozen = owner.now() + 10 * (try owner.ledger(controller.task)).consumed();
     const chosen = (try owner.adaptive(controller, pair, estimate, owner.now())).?;
     try settleSelected(ns, owner, source, controller, chosen, pair);
@@ -1143,7 +1143,7 @@ fn acquireQueuedRight(service: anytype, guest: *evaluator.Program, spin: u64) !v
         const next = try owner.adaptive(controller, any_pair, retired.estimate, owner.now());
         try std.testing.expectEqual(null, next);
     }
-    try std.testing.expect(try owner.work());
+    try std.testing.expect(try owner.work(.due));
     try std.testing.expectEqual(1, (try owner.pairState(pair)).agreements);
     try std.testing.expectEqual(chosen.key, (try owner.ledger(task)).outstanding);
     owner.probe.spin = spin;
@@ -1212,7 +1212,7 @@ fn paidOpportunity(service: *IdentityFixture.Service, pair: certification.Pair, 
         try settleSelected(owner.namespace, owner, service.roots.source(), subject, chosen, pair);
         try expectBudget(owner, subject);
         try std.testing.expectEqual(estimate, (try owner.ledger(subject.task)).reserved);
-        try std.testing.expect(try owner.work());
+        try std.testing.expect(try owner.work(.due));
         try std.testing.expect((try owner.ledger(subject.task)).spent > before.spent);
     } else try surrenderBySettlement(owner.namespace, owner, service.roots.source(), subject, pair);
     try expectBudget(owner, subject);
@@ -1619,7 +1619,7 @@ test "native_certification. two local services serialize the outstanding adaptiv
     try settleSelected(&namespace, owners[0], source, adaptive_subject, chosen, pair);
     try retainLegacyReservation(&namespace, try owners[0].ledger(adaptive_subject.task));
     for (owners) |owner| {
-        try std.testing.expect(!try owner.work());
+        try std.testing.expect(!try owner.work(.due));
         const outstanding = try onlyJob(owner);
         try std.testing.expectEqual(0, outstanding.runs);
         try std.testing.expectEqual(chosen, outstanding.key.toKey());
@@ -1670,8 +1670,8 @@ fn checkLegacyCharge(
         std.mem.asBytes(&balance),
     );
     try namespace.commit("certification.test-legacy-charge");
-    try std.testing.expect(try owner.work());
-    try std.testing.expect(!try owner.work());
+    try std.testing.expect(try owner.work(.due));
+    try std.testing.expect(!try owner.work(.due));
     const restored = try owner.ledger(legacy.task);
     try std.testing.expectEqual(balance.spent, restored.spent);
     try std.testing.expectEqual(legacy.estimate, restored.lost);
@@ -5026,7 +5026,7 @@ fn finishEarlierMismatch(owner: *certification.Owner, agreed: certification.Held
     try std.testing.expect(!try Certification.fenced(owner.host, agreed.pair));
     owner.probe.verdict = mismatched;
     defer owner.probe.verdict = null;
-    try std.testing.expect(try owner.work());
+    try std.testing.expect(try owner.work(.due));
     const pair = try owner.pairState(agreed.pair);
     try std.testing.expectEqual(earlier.key.sequence, pair.witness.sequence);
     try std.testing.expectEqual(earlier.key.issuer, pair.witness.issuer);
@@ -7764,8 +7764,7 @@ fn failProbationRun(
     spin: u64,
     burn: u64,
 ) !void {
-    const owner = service.certifier.?;
-    const input: verification_testing.Input = .{
+    try runProbation(service, job, .{
         .replay = .{
             .key = job.key.toKey(),
             .artifact = job.pair.artifact,
@@ -7780,7 +7779,33 @@ fn failProbationRun(
         },
         .cpu_us = 10 * std.time.us_per_ms,
         .stalls = 0,
-    };
+    });
+}
+
+fn killProbationRun(service: anytype, job: certification.Job) !void {
+    try runProbation(service, job, .{
+        .replay = .{
+            .key = job.key.toKey(),
+            .artifact = job.pair.artifact,
+            .authorized = @splat(0),
+            .runtime = "",
+            .image = "",
+            .record = "",
+            .cursor = "",
+            .fuel = std.math.maxInt(u64),
+            .kill = true,
+        },
+        .cpu_us = verification_testing.whole_cpu_us,
+        .stalls = 0,
+    });
+}
+
+fn runProbation(
+    service: anytype,
+    job: certification.Job,
+    input: verification_testing.Input,
+) !void {
+    const owner = service.certifier.?;
     const ticket: certification.Ticket = .{
         .setup = 0,
         .issued = owner.now(),
@@ -7937,4 +7962,107 @@ test "native_certification. a root waiting for a verifier slot does not rerun it
     FullVerifier.disarm();
     try awaitVerifier(service);
     try finishVerified(service, parent, task);
+}
+
+fn laterProbation(owner: *certification.Owner, first: certification.Id) !certification.Job {
+    const jobs = try owner.jobs(std.testing.allocator);
+    defer std.testing.allocator.free(jobs);
+    var later: ?certification.Job = null;
+    for (jobs) |job| {
+        if (job.obligation != .probation or std.meta.eql(job.key, first)) continue;
+        if (later == null or job.key.sequence < later.?.key.sequence) later = job;
+    }
+    return later orelse error.MissingProbationJob;
+}
+
+test "native_certification. an operationally failing probation replay waits its turn and closes" {
+    const parent = std.testing.allocator;
+    var held: VerifierFixture = undefined;
+    try held.init("probation-operational");
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    _ = try complete(service, parent, "operational", text("operational"));
+    _ = try complete(service, parent, "operational-later", text("operational-later"));
+    const target = try firstProbation(owner);
+    const later = try laterProbation(owner, target.key);
+    const pair = target.pair.toPair();
+    const before = try owner.pairState(pair);
+    var session = try native.Session(Types).init(service);
+    defer expectCleanup(session.deinit());
+    try killProbationRun(service, try reserveProbation(owner, target.key));
+    try std.testing.expectEqual(.pending, (try jobRow(owner, target.key)).?.phase);
+    VerifyHold.arm();
+    defer VerifyHold.disarm();
+    try std.testing.expect(try service.certify());
+    try VerifyHold.reached();
+    try std.testing.expectEqual(later.key.toKey(), (try issuedRun(owner)).replay.key);
+    VerifyHold.release();
+    try awaitVerifier(service);
+    try std.testing.expectEqual(null, try jobRow(owner, later.key));
+    try killProbationRun(service, try reserveProbation(owner, target.key));
+    try std.testing.expectEqual(.pending, (try jobRow(owner, target.key)).?.phase);
+    try killProbationRun(service, try reserveProbation(owner, target.key));
+    try std.testing.expectEqual(null, try jobRow(owner, target.key));
+    const after = try owner.pairState(pair);
+    try std.testing.expectEqual(before.incomplete + 1, after.incomplete);
+}
+
+fn awaitStoppedVerifier(service: anytype) !void {
+    const owner = service.certifier.?;
+    owner.verifier.stopping.store(true, .release);
+    VerifyHold.release();
+    const io = std.testing.io;
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 300_000;
+    while (owner.verifier.running()) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline)
+            return error.VerifierDidNotFinish;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    owner.verifier.stopping.store(false, .release);
+    _ = try service.serveVerifications();
+}
+
+test "native_certification. a hold replay that fails operationally is issued again at the gate" {
+    const parent = std.testing.allocator;
+    var held: FairVerifier = undefined;
+    try held.init("hold-operational", true);
+    defer held.deinit();
+    const service = &held.service;
+    VerifyHold.arm();
+    defer VerifyHold.disarm();
+    const task = try submit(service, parent, "hold-operational", @as(u32, 1));
+    try pumpUntilVerifying(service, parent);
+    try awaitStoppedVerifier(service);
+    try std.testing.expect(!service.verifying(.{ .task = task }));
+    VerifyHold.arm();
+    try pumpUntilVerifying(service, parent);
+    VerifyHold.release();
+    try finishVerified(service, parent, task);
+    var finished = try service.task(parent, task);
+    defer finished.deinit();
+    try std.testing.expectEqual(.completed, finished.value.outcome_kind);
+}
+
+test "native_certification. a replay killed at a lower inherited CPU limit closes at once" {
+    const failure = native.testing.replay_failure;
+    const granted = 4 * std.time.us_per_s;
+    const spent = 3 * std.time.ns_per_s;
+    try std.testing.expectEqual(.restricted, failure(1, true, spent, granted));
+    try std.testing.expectEqual(.exhausted, failure(1, false, spent, granted));
+    try std.testing.expectEqual(.operational, failure(1, true, std.time.ns_per_ms, granted));
+    try std.testing.expectEqual(.hung, failure(3, true, spent, granted));
+    const a = std.testing.allocator;
+    var replays: certification.Replays = .{};
+    defer replays.deinit(a);
+    const pair = peerPair(3);
+    const key: certification.Key = .{ .issuer = 7, .sequence = 11 };
+    try std.testing.expect(try replays.settle(a, key, pair, .{ .retry = .operational }) == .retry);
+    const closed = try replays.settle(a, key, pair, .{ .retry = .restricted });
+    try std.testing.expect(closed == .decided);
+    try std.testing.expect(closed.decided == .incomplete);
+    try std.testing.expectEqual(key, closed.decided.incomplete.key);
+    try std.testing.expectEqual(.capture, closed.decided.incomplete.reason);
+    const fresh = try replays.settle(a, key, pair, .{ .retry = .operational });
+    try std.testing.expect(fresh == .retry);
 }

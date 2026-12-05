@@ -408,42 +408,59 @@ pub const AttemptKeys = struct {
 
 pub const Policy = extern struct { task: state.TaskId };
 
-pub const Probations = struct {
+pub const Replays = struct {
     runs: std.AutoHashMapUnmanaged(Id, Run) = .empty,
+
+    pub const failures_max = 3;
 
     pub const Run = struct {
         live: bool = false,
         cpu_us: u64 = verification.whole_cpu_us,
         stalls: u64 = 0,
+        failures: u64 = 0,
 
-        fn widened(self: Run, reason: @FieldType(runner.Output, "retry")) ?Run {
-            var next = self;
-            next.live = false;
+        pub fn next(self: Run, reason: runner.Retry) ?Run {
+            var run: Run = .{ .cpu_us = self.cpu_us, .stalls = self.stalls };
             switch (reason) {
-                .operational => {},
+                .operational => {
+                    if (self.failures + 1 >= failures_max) return null;
+                    run.failures = self.failures + 1;
+                },
                 .exhausted => {
                     if (self.cpu_us >= runner.cpu_us_max) return null;
-                    next.cpu_us = @min(runner.cpu_us_max, self.cpu_us *| 2);
+                    run.cpu_us = @min(runner.cpu_us_max, self.cpu_us *| 2);
                 },
                 .hung => {
                     if (!runner.widens(self.cpu_us, self.stalls)) return null;
-                    next.stalls += 1;
+                    run.stalls += 1;
                 },
+                .restricted => return null,
             }
-            return next;
+            return run;
         }
     };
 
-    pub fn deinit(self: *Probations, a: std.mem.Allocator) void {
+    pub const Next = union(enum) { decided: Verdict, retry };
+
+    pub fn deinit(self: *Replays, a: std.mem.Allocator) void {
         self.runs.deinit(a);
     }
 
-    fn live(self: *const Probations, key: Id) bool {
+    fn live(self: *const Replays, key: Id) bool {
         const run = self.runs.get(key) orelse return false;
         return run.live;
     }
 
-    fn reserve(self: *Probations, a: std.mem.Allocator, key: Id) !Run {
+    fn paced(self: *const Replays, key: Id) bool {
+        const run = self.runs.get(key) orelse return false;
+        return run.failures != 0;
+    }
+
+    fn grant(self: *const Replays, key: Id) Run {
+        return self.runs.get(key) orelse .{};
+    }
+
+    fn reserve(self: *Replays, a: std.mem.Allocator, key: Id) !Run {
         const entry = try self.runs.getOrPut(a, key);
         if (!entry.found_existing) entry.value_ptr.* = .{};
         std.debug.assert(!entry.value_ptr.live);
@@ -451,27 +468,38 @@ pub const Probations = struct {
         return entry.value_ptr.*;
     }
 
-    fn release(self: *Probations, key: Id) void {
+    fn release(self: *Replays, key: Id) void {
         if (self.runs.getPtr(key)) |run| run.live = false;
     }
 
-    fn widen(
-        self: *Probations,
-        a: std.mem.Allocator,
-        key: Id,
-        reason: @FieldType(runner.Output, "retry"),
-    ) !bool {
-        const entry = try self.runs.getOrPut(a, key);
-        if (!entry.found_existing) entry.value_ptr.* = .{};
-        entry.value_ptr.* = entry.value_ptr.widened(reason) orelse {
-            _ = self.runs.remove(key);
-            return false;
-        };
-        return true;
+    fn forget(self: *Replays, key: Id) void {
+        _ = self.runs.remove(key);
     }
 
-    fn forget(self: *Probations, key: Id) void {
-        _ = self.runs.remove(key);
+    pub fn settle(
+        self: *Replays,
+        a: std.mem.Allocator,
+        key: Key,
+        pair: Pair,
+        output: runner.Output,
+    ) !Next {
+        const id: Id = .of(key);
+        const reason: runner.Retry = switch (output) {
+            .verdict => |known| {
+                self.forget(id);
+                if (matchesAttempt(known, key, pair)) return .{ .decided = known };
+                return .{ .decided = .{ .incomplete = .{ .key = key, .reason = .origin } } };
+            },
+            .cursor => .operational,
+            .retry => |reason| reason,
+        };
+        const entry = try self.runs.getOrPut(a, id);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        entry.value_ptr.* = entry.value_ptr.next(reason) orelse {
+            self.forget(id);
+            return .{ .decided = .{ .incomplete = .{ .key = key, .reason = .capture } } };
+        };
+        return .retry;
     }
 };
 
@@ -1130,7 +1158,7 @@ pub const Ticket = struct {
 
 pub const Verifier = verification.Verifications(Ticket);
 
-const Decided = struct { pending: HoldRun, verdict: ?Verdict, cost: u64, wall: u64 };
+const Decided = struct { pending: HoldRun, verdict: Verdict, cost: u64, wall: u64 };
 pub const decided_capacity = 8;
 const ReplayComparison = union(enum) { replayed: Compared, unreplayable: u64 };
 const Floor = struct { at: u64 = 0, owed: u64 = 0, overrun: u64 = 0 };
@@ -2322,8 +2350,13 @@ pub const Owner = struct {
             .setup = 0,
             .issued = self.now(),
             .run = .{ .hold = pending },
-        }, self.wholeInput(attempt.key, artifact, stored, attempt.record, .{})) orelse
-            return false;
+        }, self.wholeInput(
+            attempt.key,
+            artifact,
+            stored,
+            attempt.record,
+            self.namespace.replays.grant(.of(attempt.key)),
+        )) orelse return false;
         launched.ticket.setup = self.cpu() -| started;
         return true;
     }
@@ -2334,7 +2367,7 @@ pub const Owner = struct {
         artifact: state.Digest,
         stored: Stored,
         captured: []const u8,
-        grant: Probations.Run,
+        grant: Replays.Run,
     ) verification.Input {
         return .{
             .replay = .{
@@ -2435,7 +2468,7 @@ pub const Owner = struct {
         self.verifier.halt();
         for (self.verifier.active()) |slot| if (slot) |job| switch (job.ticket.run) {
             .adaptive => self.namespace.replay_active.store(0, .release),
-            .probation => |run| self.namespace.probations.release(run.key),
+            .probation => |run| self.namespace.replays.release(run.key),
             .hold => {},
         };
         self.waiting.clearRetainingCapacity();
@@ -2472,19 +2505,22 @@ pub const Owner = struct {
         elapsed: u64,
         finished: runner.Finished,
     ) !void {
-        const verdict: ?Verdict = switch (finished.output) {
-            .verdict => |known| if (matchesAttempt(known, pending.key, pending.pair))
-                known
-            else
-                .{ .incomplete = .{ .key = pending.key, .reason = .origin } },
-            .cursor, .retry => null,
-        };
-        if (verdict) |known| if (ruling(known) == .mismatch) try self.reject(known, pending.pair);
+        const replays = &self.namespace.replays;
+        const a = self.namespace.allocator;
+        const next = try replays.settle(a, pending.key, pending.pair, finished.output);
+        if (next == .decided and ruling(next.decided) == .mismatch)
+            try self.reject(next.decided, pending.pair);
         if (!try self.currentStage(pending)) {
+            replays.forget(.of(pending.key));
             self.stale_holds += 1;
             return self.forwardSlice(finished.measured);
         }
-        self.remember(.{ .pending = pending, .verdict = verdict, .cost = cost, .wall = elapsed });
+        if (next == .decided) self.remember(.{
+            .pending = pending,
+            .verdict = next.decided,
+            .cost = cost,
+            .wall = elapsed,
+        });
         try self.forwardSlice(finished.measured);
     }
 
@@ -3068,7 +3104,9 @@ pub const Owner = struct {
         if (self.quiescent()) try self.namespace.barrier();
     }
 
-    pub fn work(self: *Owner) !bool {
+    pub const Turn = enum { idle, due };
+
+    pub fn work(self: *Owner, turn: Turn) !bool {
         if (!self.quiescent()) return false;
         try self.reclaimClosed();
         const queued = try self.jobs(self.allocator);
@@ -3084,7 +3122,8 @@ pub const Owner = struct {
                 if (try self.advanceAdaptive(job)) return true;
                 continue;
             }
-            if (self.namespace.probations.live(job.key)) continue;
+            const replays = &self.namespace.replays;
+            if (replays.live(job.key) or (turn == .idle and replays.paced(job.key))) continue;
             if (self.verifier.asynchronous()) {
                 if (try self.issueProbation(job)) return true;
                 continue;
@@ -3138,9 +3177,9 @@ pub const Owner = struct {
             } }, .cost = 0 });
         const captured = try self.body(.evidence, std.mem.asBytes(&job.key), a) orelse
             return self.closeUnreplayable(job, .{ .verdict = null, .cost = 0 });
-        const probations = &self.namespace.probations;
-        const grant = try probations.reserve(self.namespace.allocator, job.key);
-        errdefer probations.release(job.key);
+        const replays = &self.namespace.replays;
+        const grant = try replays.reserve(self.namespace.allocator, job.key);
+        errdefer replays.release(job.key);
         var selected = job;
         try self.start(&selected);
         const launched = try self.verifier.start(.{
@@ -3148,7 +3187,7 @@ pub const Owner = struct {
             .issued = self.now(),
             .run = .{ .probation = selected },
         }, self.wholeInput(key, job.pair.artifact, stored, captured, grant)) orelse {
-            probations.release(job.key);
+            replays.release(job.key);
             try self.probateReserved(selected);
             return true;
         };
@@ -3165,21 +3204,14 @@ pub const Owner = struct {
     }
 
     fn settleProbation(self: *Owner, job: Job, cost: u64, finished: runner.Finished) !void {
-        const key = job.key.toKey();
-        const probations = &self.namespace.probations;
-        probations.release(job.key);
-        const verdict: ?Verdict = switch (finished.output) {
-            .verdict => |known| if (matchesAttempt(known, key, job.pair.toPair()))
-                known
-            else
-                .{ .incomplete = .{ .key = key, .reason = .origin } },
-            .cursor => return self.restoreProbation(job, cost),
-            .retry => |reason| if (try probations.widen(self.namespace.allocator, job.key, reason))
-                return self.restoreProbation(job, cost)
-            else
-                .{ .incomplete = .{ .key = key, .reason = .capture } },
+        const replays = &self.namespace.replays;
+        replays.release(job.key);
+        const a = self.namespace.allocator;
+        const next = try replays.settle(a, job.key.toKey(), job.pair.toPair(), finished.output);
+        const verdict = switch (next) {
+            .decided => |known| known,
+            .retry => return self.restoreProbation(job, cost),
         };
-        probations.forget(job.key);
         try self.finish(job, .{ .verdict = verdict, .cost = cost });
         self.queued -|= 1;
         self.serve(cost);
@@ -3559,7 +3591,7 @@ pub const Owner = struct {
                 right.stalls = 0;
             },
             .retry => |reason| switch (reason) {
-                .operational => {},
+                .operational, .restricted => {},
                 .hung => right.stalls +|= 1,
                 .exhausted => right.nanoseconds = std.math.mul(u64, right.nanoseconds, 2) catch
                     runner.maximum_charge,

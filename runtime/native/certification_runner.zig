@@ -46,10 +46,11 @@ const Header = extern struct {
 };
 
 const Cursor = struct { bytes: []u8, digest: [32]u8 };
+pub const Retry = enum { operational, exhausted, hung, restricted };
 pub const Output = union(enum) {
     verdict: C.Verdict,
     cursor: Cursor,
-    retry: enum { operational, exhausted, hung },
+    retry: Retry,
 };
 pub const Finished = struct { output: Output, child_cpu: ?u64, measured: ?[]u8 = null };
 pub const Measured = struct {
@@ -212,6 +213,7 @@ pub fn runUntil(
 ) !Finished {
     std.debug.assert(cpu_us > 0 and cpu_us <= cpu_us_max);
     if (stop.load(.acquire)) return error.Stopped;
+    const inherited = std.posix.getrlimit(.CPU) catch return error.WorkerUnavailable;
     var child: c.struct_protean_replay_child = undefined;
     if (c.protean_replay_launch(cpu_us, watchdog(secondsOf(cpu_us), stalls), &child) != 0)
         return error.WorkerUnavailable;
@@ -224,17 +226,21 @@ pub fn runUntil(
     if (killed or status != 0) exchanged.release(a);
     if (killed) return error.Stopped;
     if (status != 0) {
-        const spent = status == 1 and child.restricted == 0 and
-            cost >= cpu_us * std.time.ns_per_us / 2;
-        exchanged.output = .{
-            .retry = if (status == 3) .hung else if (spent) .exhausted else .operational,
-        };
+        const restricted = child.restricted != 0;
+        const granted = if (restricted) inherited.cur *| std.time.us_per_s else cpu_us;
+        exchanged.output = .{ .retry = failure(status, restricted, cost, granted) };
     }
     return .{
         .output = exchanged.output,
         .child_cpu = if (status >= 0) cost else null,
         .measured = exchanged.measured,
     };
+}
+
+pub fn failure(status: c_int, restricted: bool, cost: u64, granted_us: u64) Retry {
+    if (status == 3) return .hung;
+    if (status != 1 or cost < granted_us *| std.time.ns_per_us / 2) return .operational;
+    return if (restricted) .restricted else .exhausted;
 }
 
 fn secondsOf(cpu_us: u64) u64 {

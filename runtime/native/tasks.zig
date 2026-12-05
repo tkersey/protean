@@ -432,7 +432,7 @@ pub fn Service(comptime Types: type) type {
         pub fn certify(self: *Self) !bool {
             const owner = self.certifier orelse return false;
             if (self.namespace.store.fenced) return false;
-            return owner.work();
+            return owner.work(.idle);
         }
         pub fn serveVerifications(self: *Self) !bool {
             const owner = self.certifier orelse return false;
@@ -457,7 +457,7 @@ pub fn Service(comptime Types: type) type {
                 .boundary => if (store.batch != null) return false,
                 .starved => {},
             }
-            return owner.work();
+            return owner.work(.due);
         }
         pub fn adoptController(
             self: *Self,

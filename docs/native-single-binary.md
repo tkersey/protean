@@ -488,17 +488,32 @@ second for kernel accounting granularity, deducts measured setup CPU, and arms
 the worker's profiling timer with the remaining execution allowance rounded down
 to microseconds. The hard CPU limit rounds that allowance up to whole seconds.
 Exhaustion retains the preceding cursor
-and doubles the grant required for the same step. A background mandatory
-comparison replays the whole capture under a 600-second CPU limit and a
-wall-clock watchdog of four limits. Exhaustion doubles that limit for its next
-run and a watchdog kill doubles its next watchdog; the namespace keeps the
-widened limits in memory, so they start again when it reopens. A run whose
-limit can no longer grow ends the comparison as incomplete. The owner reconciles the
-child's user and system CPU from `wait4` together with the parent thread CPU
-used to load the replay inputs, exchange the result and store the cursor. An
-operational failure keeps the evidence and last settled cursor for another
-slice. Losing settlement burns the entire grant. Probation and request holds
-draw on separate mandatory allocations.
+and doubles the grant required for the same step.
+
+A background mandatory comparison, for a probation or a request hold, replays
+the whole capture under a 600-second CPU limit and a wall-clock watchdog of four
+limits. One rule decides what follows each replay, from its outcome and the
+run history the namespace keeps for its key. A verdict settles the comparison.
+Exhaustion doubles the CPU limit for the next run and a watchdog kill doubles
+the next watchdog, while that limit can still grow; otherwise the comparison
+closes as incomplete. A kill at a CPU limit the replay inherited below its grant
+closes the comparison as incomplete at once, since a wider grant cannot raise
+it. An operational failure runs the replay again, and the third consecutive
+operational failure for one key closes the comparison as incomplete with reason
+`capture`; any other outcome resets that count. A probation's next run waits
+for the fairness floor's next due turn, so an idle session does not start it
+again at once, and later probations are served meanwhile. A request hold's
+outcome is remembered only when it is a verdict or the final incomplete; after
+any other outcome its task is issued the hold again, under the widened limits,
+when it next reaches the gate. The run history lives in memory, so it starts
+again when the namespace reopens. A stopped replay is not an outcome: it leaves
+the history unchanged.
+
+The owner reconciles the child's user and system CPU from `wait4` together with
+the parent thread CPU used to load the replay inputs, exchange the result and
+store the cursor. An operational failure keeps the evidence and last settled
+cursor for another slice. Losing settlement burns the entire grant. Probation
+and request holds draw on separate mandatory allocations.
 
 The worker starts with the launching thread's signal mask and with default
 actions for the signals the daemon catches, so an interrupt, hang-up or

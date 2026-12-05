@@ -390,7 +390,7 @@ pub const Namespace = struct {
     store: journal.Store,
     replay_active: std.atomic.Value(u64) = .init(0),
     fence_generation: u64 = 0,
-    probations: @import("certification.zig").Probations = .{},
+    replays: @import("certification.zig").Replays = .{},
     identity: [32]u8,
     accounts: @import("certification.zig").Accounts = .{},
     held_tasks: std.AutoHashMapUnmanaged([16]u8, void) = .empty,
@@ -793,7 +793,7 @@ pub const Namespace = struct {
             self.refusals.deinit(self.allocator);
             self.accounts.deinit(self.allocator);
             self.held_tasks.deinit(self.allocator);
-            self.probations.deinit(self.allocator);
+            self.replays.deinit(self.allocator);
             self.custody.deinit(self.allocator);
             _ = c.close(self.lock);
             _ = c.close(self.directory);
