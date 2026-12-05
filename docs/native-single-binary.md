@@ -412,9 +412,12 @@ does any control that runs a work its hold parked. The re-executed turn stages
 its own attempt, compares it in the foreground and only then sends; a turn that
 stages no attempt of its own deletes the stale stage without a comparison.
 A turn retried under the same control revision, after a deferred comparison or
-a crash, compares the original attempt. A workspace turn or start deferred before
-it saved a stage stays parked only until its next advance, which runs it
-through the gate again.
+a crash, compares the original attempt. A fenced pair can never publish again,
+so a retained attempt on a fenced pair is never reinstated: the turn restarts
+from its durable state, and retiring the attempt inside that turn's transaction
+returns any selection it holds and leaves its key to no later turn. A workspace
+turn or start deferred before it saved a stage stays parked only until its next
+advance, which runs it through the gate again.
 
 Each rewritten pair stays in probation until 32 publications have completed a
 mandatory comparison with agreement or mismatch, or received a matching hold

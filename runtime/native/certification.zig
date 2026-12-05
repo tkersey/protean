@@ -1,4 +1,3 @@
-//! Owner of rewritten-execution certification for one native namespace.
 const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("native_c");
@@ -1532,8 +1531,6 @@ pub const Owner = struct {
         };
     }
 
-    /// A fenced pair can never publish again, so its retained attempt is
-    /// never reinstated: the turn restarts from its durable state instead.
     pub fn reopen(self: *Owner, a: std.mem.Allocator, saved: state.OpenAttempt) !Attempt {
         if (try self.fencedAttempt(saved)) return error.AttemptFenced;
         return .{
@@ -1547,9 +1544,6 @@ pub const Owner = struct {
         return self.fenced(retainedPair(saved));
     }
 
-    /// Closes a retained attempt that will never publish, inside the caller's
-    /// transaction: a selection it holds returns its right, and no later turn
-    /// can adopt its key.
     pub fn retireAttempt(self: *Owner, subject: Subject, saved: state.OpenAttempt) !void {
         std.debug.assert(self.namespace.store.transaction);
         const key: Key = .{ .issuer = saved.issuer, .sequence = saved.sequence };
