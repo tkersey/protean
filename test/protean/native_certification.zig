@@ -8044,6 +8044,31 @@ test "native_certification. a hold replay that fails operationally is issued aga
     try std.testing.expectEqual(.completed, finished.value.outcome_kind);
 }
 
+test "native_certification. a fence import that rolls back leaves the live host unchanged" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("rolled-fence"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    const rolled = peerPair(1);
+    const kept = peerPair(2);
+    try namespace.store.begin();
+    try owner.importFence(rolled, .{ .issuer = 3, .sequence = 4 });
+    namespace.store.rollback();
+    try std.testing.expect(!try Certification.fenced(owner.host, rolled));
+    try std.testing.expect(!try owner.fenced(rolled));
+    try namespace.store.begin();
+    try owner.importFence(kept, .{ .issuer = 3, .sequence = 5 });
+    try namespace.commit("test.kept-fence");
+    try std.testing.expect(try owner.fenced(kept));
+    try std.testing.expect(!try owner.fenced(rolled));
+    try std.testing.expect(!try Certification.fenced(owner.host, rolled));
+}
+
 test "native_certification. a replay killed at a lower inherited CPU limit closes at once" {
     const failure = native.testing.replay_failure;
     const granted = 4 * std.time.us_per_s;

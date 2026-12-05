@@ -343,12 +343,21 @@ shutdown remain distinct from application failure.
 A fence marks every unchecked exposure whose pair Kosmos then reports fenced,
 not only the fenced pair's own: a fence on a root's compiled pair also covers
 that root's ahead-of-time pair. Each exposure keeps its own pair, use and
-unchecked counts under its own key and records the triggering fence's witness.
-Once Kosmos lists 65 fences it reports every pair fenced, so every unchecked
-exposure becomes suspect. Services that share a namespace decide from its stored
-fences: before a fence decision a service imports every fence another service
-stored since its previous decision, so the same coverage applies to the whole
-stored set. Release builds compile Kosmos's packaged core ahead
+unchecked counts under its own key and records the witness of the fence that
+covered it. Once Kosmos lists 65 fences it reports every pair fenced, so every
+unchecked exposure becomes suspect. Fences that arrive with a transferred task,
+an admitted checkpoint or a fence notice follow the same rule: the import writes
+the fence rows, then decides coverage on a fresh Kosmos host that takes the
+namespace's stored fences in store order, so every unchecked exposure those
+fences cover, imported or local, becomes suspect with the witness of the first
+fence that covers it, whether or not its own pair's row is fenced. An import
+writes only the store. Apart from its own mismatch verdicts, a service's live
+Kosmos host takes fences only from committed rows: the namespace's fence
+generation moves when a transaction that wrote a fence row stages, and before a
+fence decision a service imports every stored fence when the generation has
+moved since its previous decision. An import that rolls back leaves every live
+host's fence decisions unchanged, and services that share a namespace decide
+from the same stored set. Release builds compile Kosmos's packaged core ahead
 of time (`-Dahead`); other builds run it on the compiled tier.
 
 ### Export promoted runtimes

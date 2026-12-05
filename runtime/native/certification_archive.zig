@@ -54,16 +54,15 @@ pub fn admit(
     try validate(facts);
     for (facts.exposures.items) |carried| try inherit(owner, task, carried);
     try fence(owner, facts.fences.items);
-    for (facts.exposures.items) |carried| {
-        const value = try owner.pairState(codeOf(carried.pair).toPair());
-        if (value.fenced != 0) try owner.importFence(value.pair.toPair(), value.witness);
-    }
     if (facts.hold) try owner.adoptHold(task);
 }
 
-pub fn fence(owner: *certification.Owner, notice: []const state.ArchiveFence) !void {
-    for (notice) |carried|
-        try owner.importFence(codeOf(carried.pair).toPair(), witnessFrom(carried.witness));
+pub fn fence(owner: *certification.Owner, carried: []const state.ArchiveFence) !void {
+    const notice = try owner.allocator.alloc(certification.Owner.Notice, carried.len);
+    defer owner.allocator.free(notice);
+    for (carried, notice) |sent, *item|
+        item.* = .{ .pair = codeOf(sent.pair).toPair(), .witness = witnessFrom(sent.witness) };
+    try owner.admitFences(notice);
 }
 
 pub fn fences(a: std.mem.Allocator, owner: *certification.Owner) ![]state.ArchiveFence {

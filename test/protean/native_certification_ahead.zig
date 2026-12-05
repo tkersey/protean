@@ -143,7 +143,7 @@ test "ahead_certification. an ahead fence leaves the compiled pair its own count
         try namespace.store.begin();
         try owner.importFence(pairs.ahead, triggering);
         try namespace.commit("certification.test-ahead-fence");
-        try std.testing.expect(!try Certification.fenced(owner.host, pairs.compiled));
+        try std.testing.expect(!try owner.fenced(pairs.compiled));
         compiled_subject = .{ .task = try base.complete(&service, parent, "c", base.text("c")) };
     }
     var namespace = try native.Namespace.open(parent, std.testing.io, path);
@@ -185,7 +185,7 @@ fn expectListed(
     subject: certification.Subject,
     saturated: bool,
 ) !void {
-    try std.testing.expectEqual(saturated, try Certification.fenced(owner.host, probe));
+    try std.testing.expectEqual(saturated, try owner.fenced(probe));
     const stored = (try owner.exposure(subject, probe)).?;
     try std.testing.expectEqual(@intFromBool(saturated), stored.suspect);
 }

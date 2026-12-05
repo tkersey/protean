@@ -408,6 +408,29 @@ pub const AttemptKeys = struct {
 
 pub const Policy = extern struct { task: state.TaskId };
 
+pub const FenceLog = struct {
+    generation: u64 = 0,
+    written: std.AutoArrayHashMapUnmanaged(Code, void) = .empty,
+
+    pub fn deinit(self: *FenceLog, a: std.mem.Allocator) void {
+        self.written.deinit(a);
+    }
+
+    pub fn staged(self: *FenceLog) void {
+        if (self.written.count() == 0) return;
+        self.generation +%= 1;
+        self.written.clearRetainingCapacity();
+    }
+
+    fn write(self: *FenceLog, a: std.mem.Allocator, pair: Pair) !void {
+        try self.written.put(a, .of(pair), {});
+    }
+
+    fn unstaged(self: *const FenceLog, pair: Pair) bool {
+        return self.written.contains(.of(pair));
+    }
+};
+
 pub const Replays = struct {
     runs: std.AutoHashMapUnmanaged(Id, Run) = .empty,
 
@@ -1209,7 +1232,7 @@ pub const Owner = struct {
         try io.randomSecure(&self.session);
         try io.randomSecure(&self.epoch);
         errdefer self.closing.deinit(a);
-        self.fences_seen = namespace.fence_generation;
+        self.fences_seen = namespace.fences.generation;
         try self.importFences();
         try self.importPolicies();
         try self.importClosing();
@@ -1265,7 +1288,7 @@ pub const Owner = struct {
     }
 
     pub fn fenced(self: *Owner, pair: Pair) !bool {
-        const generation = self.namespace.fence_generation;
+        const generation = self.namespace.fences.generation;
         if (generation != self.fences_seen) {
             try self.importFences();
             self.fences_seen = generation;
@@ -1279,7 +1302,8 @@ pub const Owner = struct {
         defer free(self.allocator, rows);
         for (rows) |row| {
             const value = try PairState.fromRow(self.allocator, store, row);
-            if (value.fenced != 0) try Certification.importFence(self.host, value.pair.toPair());
+            if (value.fenced == 0 or self.namespace.fences.unstaged(value.pair.toPair())) continue;
+            try Certification.importFence(self.host, value.pair.toPair());
         }
     }
 
@@ -3015,29 +3039,57 @@ pub const Owner = struct {
         try self.putExposure(subject, pair, value);
     }
 
-    fn suspect(self: *Owner, value: *PairState, verdict: ?Verdict) !void {
-        const witness: Witness = if (value.fenced != 0) value.witness else if (verdict) |known|
-            switch (known) {
-                .mismatch => witnessOf(known),
-                else => value.witness,
-            }
-        else
-            value.witness;
+    fn suspect(self: *Owner, value: *PairState, verdict: Verdict) !void {
+        const witness: Witness = if (value.fenced != 0) value.witness else switch (verdict) {
+            .mismatch => witnessOf(verdict),
+            else => value.witness,
+        };
+        try self.fenceRow(value, witness);
+        var candidates = try self.uncovered(self.allocator);
+        defer candidates.deinit(self.allocator);
+        try self.markCovered(&candidates, .live, witness);
+    }
+
+    fn fenceRow(self: *Owner, value: *PairState, witness: Witness) !void {
+        if (value.fenced == 0)
+            try self.namespace.fences.write(self.namespace.allocator, value.pair.toPair());
         value.fenced = 1;
         value.witness = witness;
-        try Certification.importFence(self.host, value.pair.toPair());
         try self.put(.pair, std.mem.asBytes(&value.pair), value.*);
-        const generation = &self.namespace.fence_generation;
-        if (self.fences_seen == generation.*) self.fences_seen +%= 1;
-        generation.* +%= 1;
-        const store = &self.namespace.store;
-        const rows = try store.certifications(self.allocator, @backingInt(Kind.exposure));
-        defer free(self.allocator, rows);
+    }
+
+    const Coverage = union(enum) { live, staged: *kosmos.Host };
+
+    fn uncovered(self: *Owner, a: std.mem.Allocator) !std.ArrayList(Exposure) {
+        const rows = try self.namespace.store.certifications(a, @backingInt(Kind.exposure));
+        defer free(a, rows);
+        var list: std.ArrayList(Exposure) = .empty;
+        errdefer list.deinit(a);
         for (rows) |row| {
-            var exposed = try decode(Exposure, row);
-            if (exposed.unchecked == 0 or exposed.suspect != 0) continue;
+            const value = try decode(Exposure, row);
+            if (value.unchecked != 0 and value.suspect == 0) try list.append(a, value);
+        }
+        return list;
+    }
+
+    fn markCovered(
+        self: *Owner,
+        candidates: *std.ArrayList(Exposure),
+        decision: Coverage,
+        witness: Witness,
+    ) !void {
+        var index: usize = 0;
+        while (index < candidates.items.len) {
+            var exposed = candidates.items[index];
             const pair = exposed.pair.toPair();
-            if (!try self.fenced(pair)) continue;
+            const covered = switch (decision) {
+                .live => try self.fenced(pair),
+                .staged => |decider| try Certification.fenced(decider, pair),
+            };
+            if (!covered) {
+                index += 1;
+                continue;
+            }
             exposed.suspect = 1;
             exposed.witness = witness;
             const subject: Subject = .{
@@ -3045,16 +3097,40 @@ pub const Owner = struct {
                 .work = if (exposed.has_work != 0) exposed.work else null,
             };
             try self.putExposure(subject, pair, exposed);
+            _ = candidates.swapRemove(index);
         }
     }
 
+    pub const Notice = struct { pair: Pair, witness: Witness };
+
     pub fn importFence(self: *Owner, pair: Pair, witness: Witness) !void {
-        var value = try self.pairState(pair);
-        if (value.fenced == 0) {
-            value.witness = witness;
-            try Certification.importFence(self.host, pair);
+        try self.admitFences(&.{.{ .pair = pair, .witness = witness }});
+    }
+
+    pub fn admitFences(self: *Owner, notice: []const Notice) !void {
+        if (!self.namespace.store.transaction) return error.InvalidState;
+        for (notice) |carried| {
+            var value = try self.pairState(carried.pair);
+            if (value.fenced == 0) try self.fenceRow(&value, carried.witness);
         }
-        try self.suspect(&value, null);
+        var candidates = try self.uncovered(self.allocator);
+        defer candidates.deinit(self.allocator);
+        if (candidates.items.len == 0) return;
+        const staged = try kosmos.Host.create(self.allocator, .{
+            .prepared = 0,
+            .resident = 0,
+            .runtime = 0,
+        });
+        defer staged.destroy() catch |err| {
+            std.debug.panic("certification fence host destruction failed: {s}", .{@errorName(err)});
+        };
+        try Certification.attach(staged, self.keyIssuer());
+        const fenced_pairs = try self.fences(self.allocator);
+        defer self.allocator.free(fenced_pairs);
+        for (fenced_pairs) |value| {
+            try Certification.importFence(staged, value.pair.toPair());
+            try self.markCovered(&candidates, .{ .staged = staged }, value.witness);
+        }
     }
 
     fn reserveRefusal(context: *anyopaque) !void {

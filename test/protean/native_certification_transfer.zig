@@ -116,6 +116,7 @@ test "native_certification. an archive carries exposure, suspect marks, fences a
         try importTask(&fixture, &destination, bundle);
         const owner = destination.owner();
         try std.testing.expect(try owner.suspected(.{ .task = task }));
+        try std.testing.expect(try owner.fenced(pair));
         try std.testing.expect(try Certification.fenced(owner.host, pair));
         try std.testing.expectEqual(witness, (try owner.pairState(pair)).witness);
         try std.testing.expect(owner.holds(task));
@@ -191,6 +192,33 @@ test "native_certification. inherited exposure survives an agreeing suffix and l
         try later.fence(exported.pair, .{ .issuer = 5, .sequence = 7 });
         try std.testing.expect(try owner.suspected(.{ .task = exported.task }));
     }
+}
+
+fn unrelatedPair(index: u8) certification.Pair {
+    return .{ .artifact = @splat(0xd0), .compiler = @splat(index), .code = @splat(index) };
+}
+
+test "native_certification. an imported exposure the destination's fences cover arrives suspect" {
+    const parent = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    const exported = try uncheckedExport(&fixture);
+    var destination: Site = undefined;
+    try destination.open(&fixture, "covered-destination", false);
+    defer destination.close(&fixture);
+    const witness: certification.Witness = .{ .issuer = 9, .sequence = 65 };
+    for (0..65) |index| try destination.fence(unrelatedPair(@intCast(index)), witness);
+    const owner = destination.owner();
+    try std.testing.expectEqual(@as(u64, 0), (try owner.pairState(exported.pair)).fenced);
+    try std.testing.expect(try owner.fenced(exported.pair));
+    try importTask(&fixture, &destination, exported.bundle);
+    try std.testing.expect(try owner.suspected(.{ .task = exported.task }));
+    const carried = try exposures(parent, &destination, exported.task);
+    defer parent.free(carried);
+    try std.testing.expectEqual(@as(usize, 1), carried.len);
+    try std.testing.expectEqual(@as(u64, 1), carried[0].suspect);
+    try std.testing.expectEqual(witness, carried[0].witness);
 }
 
 const Placed = struct {
@@ -306,6 +334,7 @@ test "native_certification. a placement move carries suspect marks, fences and t
     try accept(&fixture, &placed, &destination, offered);
     const owner = destination.owner();
     try std.testing.expect(try owner.suspected(.{ .task = task }));
+    try std.testing.expect(try owner.fenced(pair));
     try std.testing.expect(try Certification.fenced(owner.host, pair));
     try std.testing.expect(owner.holds(task));
 }
@@ -560,6 +589,7 @@ test "native_certification. a returned task finishes at home and carries its exp
     try std.testing.expectEqual(closed, try third.owner().ledger(task));
     try expectInherited(a, sent, third, task);
     try std.testing.expectEqual(witness, (try third.owner().pairState(pair)).witness);
+    try std.testing.expect(try third.owner().fenced(pair));
     try std.testing.expect(try Certification.fenced(third.owner().host, pair));
 }
 
@@ -839,6 +869,7 @@ test "native_certification. a later source fence reaches a moved subject through
     try p.verify(p.Notice, a, answer, placed.destination_peers[0].site);
     const owner = destination.owner();
     try std.testing.expect(try owner.suspected(.{ .task = task }));
+    try std.testing.expect(try owner.fenced(pair));
     try std.testing.expect(try Certification.fenced(owner.host, pair));
     try std.testing.expectEqual(witness, (try owner.pairState(pair)).witness);
     _ = try noticed(a, &destination, notice);

@@ -389,7 +389,7 @@ pub const Namespace = struct {
     database: *sqlite.Database,
     store: journal.Store,
     replay_active: std.atomic.Value(u64) = .init(0),
-    fence_generation: u64 = 0,
+    fences: @import("certification.zig").FenceLog = .{},
     replays: @import("certification.zig").Replays = .{},
     identity: [32]u8,
     accounts: @import("certification.zig").Accounts = .{},
@@ -733,6 +733,7 @@ pub const Namespace = struct {
         try self.refusals.flush(self);
         try self.store.stage(transition);
         self.refusals.acceptStage();
+        self.fences.staged();
     }
 
     pub const Sealed = struct { head: journal.Head };
@@ -794,6 +795,7 @@ pub const Namespace = struct {
             self.accounts.deinit(self.allocator);
             self.held_tasks.deinit(self.allocator);
             self.replays.deinit(self.allocator);
+            self.fences.deinit(self.allocator);
             self.custody.deinit(self.allocator);
             _ = c.close(self.lock);
             _ = c.close(self.directory);

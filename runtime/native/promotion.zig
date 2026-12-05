@@ -91,7 +91,7 @@ fn qualifications(arena: Allocator, owner: *cert.Owner) !Qualifications {
         const qualification = found.value_ptr;
         if (value.executor == .compiled and value.compared_publications >= cert.probation)
             qualification.compiled = true;
-        if (value.fenced != 0 or try Certification.fenced(owner.host, value.pair.toPair()))
+        if (value.fenced != 0 or try owner.fenced(value.pair.toPair()))
             qualification.excluded = true;
     }
     var query = try store.database.prepare("SELECT body FROM certification WHERE kind=?", &.{
