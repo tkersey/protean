@@ -65,6 +65,16 @@ test('every group a promotion lane runs receives a budget it admits', () => {
   }
 });
 
+test('only the promotion proof receives the extended budget', () => {
+  const proof = new Set(['setup', 'promotion-fixture', 'promotion-export', 'promotion-tests', 'promotion']);
+  for (const host of hosts) for (const lane of lanes(list(host))) {
+    const extended = lane.groups.some(({group}) => group === 'promotion-tests');
+    assert.equal(lane.seconds, extended ? 5400 : 600, lane.name);
+    if (extended) assert.deepEqual(lane.groups.map(({group}) => group).filter(group => !proof.has(group)), [],
+      `${lane.name} runs more than the promotion proof in its extended budget`);
+  }
+});
+
 test('a selected group passes through the real qualification loop', () => {
   const scratch = mkdtempSync(join(tmpdir(), 'protean-loop-'));
   const repo = join(scratch, 'repo');

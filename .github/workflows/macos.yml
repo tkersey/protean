@@ -8,12 +8,12 @@ jobs:
   lane:
     name: macOS fallback / ${{ matrix.lane }}
     runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: ${{ matrix.lane == 'native' && 90 || 10 }}
+    timeout-minutes: ${{ matrix.lane == 'promotion' && 90 || 10 }}
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
-        lane: [native, downstream, realization-direct, realization-lockstep]
+        lane: [native, promotion, downstream, realization-direct, realization-lockstep]
     steps:
       - name: Record the lane start
         run: echo "LANE_STARTED=$(date +%s)" >> "$GITHUB_ENV"
@@ -38,17 +38,23 @@ jobs:
             export ZIG_GLOBAL_CACHE_DIR="$PROTEAN_CI_CACHE/zig-global" ZIG_LOCAL_CACHE_DIR="$PROTEAN_CI_CACHE/zig-local"
           fi
           zig build qualify -- --lane "${{ matrix.lane }}"
-      - name: Require the lane within ten minutes
+      - name: Require the lane within its budget
         env:
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          LANE: ${{ matrix.lane }}
         run: |
           if [ "$RUN_ATTEMPT" != 1 ]; then
             echo 'Qualification requires the first attempt of its run.'
             exit 1
           fi
+          if [ "$LANE" = promotion ]; then
+            budget=5400 decision='for the promotion proof, owner decision 2026-12-05'
+          else
+            budget=600 decision='per lane, owner decision 2026-11-26'
+          fi
           elapsed=$(( $(date +%s) - LANE_STARTED ))
-          echo "Lane ${{ matrix.lane }} from its start through qualification: ${elapsed}s (maximum 600s per lane, owner decision 2026-11-26)" | tee -a "$GITHUB_STEP_SUMMARY"
-          test "$elapsed" -le 600
+          echo "Lane $LANE from its start through qualification: ${elapsed}s (maximum ${budget}s $decision)" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$elapsed" -le "$budget"
   macos:
     name: macOS fallback
     needs: lane
