@@ -153,6 +153,33 @@ fn trustedAncestry(start: c_int) !void {
     return error.UnsafeStatePath;
 }
 
+pub fn contains(directory: c_int, candidate: c_int) !bool {
+    var boundary: c.struct_protean_native_stat = undefined;
+    if (c.protean_native_fstat(directory, &boundary) != 0) return error.StorageUnavailable;
+    var current = c.openat(candidate, ".", c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC);
+    if (current < 0) return error.StorageUnavailable;
+    defer _ = c.close(current);
+    for (0..4096) |_| {
+        var stat: c.struct_protean_native_stat = undefined;
+        if (c.protean_native_fstat(current, &stat) != 0) return error.StorageUnavailable;
+        if (stat.st_dev == boundary.st_dev and stat.st_ino == boundary.st_ino) return true;
+        const parent = c.openat(current, "..", c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC);
+        if (parent < 0) return error.StorageUnavailable;
+        var parent_stat: c.struct_protean_native_stat = undefined;
+        if (c.protean_native_fstat(parent, &parent_stat) != 0) {
+            _ = c.close(parent);
+            return error.StorageUnavailable;
+        }
+        if (parent_stat.st_dev == stat.st_dev and parent_stat.st_ino == stat.st_ino) {
+            _ = c.close(parent);
+            return false;
+        }
+        _ = c.close(current);
+        current = parent;
+    }
+    return error.UnsafeStatePath;
+}
+
 const Opening = struct {
     device: durability.Device = .{},
     degraded: bool = false,

@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const c = @import("native_c");
 const cert = @import("certification.zig");
 const storage = @import("store.zig");
+const namespace = @import("namespace.zig");
 const Sha256 = @import("protean_content").Sha256;
 const Certification = @import("kosmos").Diagnostics.Certification;
 const Allocator = std.mem.Allocator;
@@ -182,6 +183,9 @@ pub fn exportGeneration(
     fault: Fault,
 ) !Result {
     if (!std.fs.path.isAbsolute(directory)) return error.InvalidArguments;
+    var located = try locate(arena, owner.io, directory);
+    defer located.found.close(owner.io);
+    try outside(owner, located.found);
     const pending = try reserve(arena, owner, source) orelse return .{};
     if (builtin.is_test and fault == .pending) return error.Crash;
     const digest = storage.digest(pending.bytes);
@@ -197,8 +201,9 @@ pub fn exportGeneration(
         name.* = entry.name;
     }
     const roots = try std.fs.path.join(arena, &.{ directory, id, "roots" });
-    const parent = try destination(arena, owner.io, directory);
-    defer parent.close(owner.io);
+    try located.create(owner.io);
+    try outside(owner, located.found);
+    const parent = located.found;
     if (c.flock(parent.handle, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
     try publish(owner, parent, id, pending.bytes, entries, fault);
     if (builtin.is_test and fault == .renamed) return error.Crash;
@@ -206,33 +211,54 @@ pub fn exportGeneration(
     return .{ .entries = entries, .generation = id, .roots = roots };
 }
 
-fn destination(arena: Allocator, io: std.Io, path: []const u8) !Dir {
+fn outside(owner: *cert.Owner, dir: Dir) !void {
+    if (try namespace.contains(owner.namespace.directory, dir.handle))
+        return error.InvalidArguments;
+}
+
+const Destination = struct {
+    found: Dir,
+    missing: []const []const u8,
+
+    fn create(self: *Destination, io: std.Io) !void {
+        for (self.missing) |name| {
+            self.found.createDir(io, name, .fromMode(0o700)) catch |err| switch (err) {
+                error.PathAlreadyExists => {},
+                else => return err,
+            };
+            try syncDir(self.found);
+            const next = try self.found.openDir(io, name, open_directory);
+            self.found.close(io);
+            self.found = next;
+        }
+        self.missing = &.{};
+    }
+};
+
+fn locate(arena: Allocator, io: std.Io, path: []const u8) !Destination {
+    var found = try Dir.openDirAbsolute(io, "/", .{ .iterate = true });
+    errdefer found.close(io);
     var missing: std.ArrayList([]const u8) = .empty;
-    var ancestor = path;
-    const options: Dir.OpenOptions = .{ .iterate = true };
-    var dir = while (ancestor.len > 0) {
-        const found = Dir.openDirAbsolute(io, ancestor, options) catch |err| switch (err) {
+    var names = std.mem.tokenizeScalar(u8, path, '/');
+    while (names.next()) |name| {
+        if (std.mem.eql(u8, name, ".")) continue;
+        if (missing.items.len != 0) {
+            if (std.mem.eql(u8, name, "..")) {
+                _ = missing.pop();
+            } else try missing.append(arena, name);
+            continue;
+        }
+        const next = found.openDir(io, name, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => {
-                try missing.append(arena, std.fs.path.basename(ancestor));
-                ancestor = std.fs.path.dirname(ancestor) orelse return err;
+                try missing.append(arena, name);
                 continue;
             },
             else => return err,
         };
-        break found;
-    } else return error.InvalidArguments;
-    errdefer dir.close(io);
-    while (missing.pop()) |name| {
-        dir.createDir(io, name, .fromMode(0o700)) catch |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => return err,
-        };
-        try syncDir(dir);
-        const next = try dir.openDir(io, name, options);
-        dir.close(io);
-        dir = next;
+        found.close(io);
+        found = next;
     }
-    return dir;
+    return .{ .found = found, .missing = missing.items };
 }
 
 fn publish(

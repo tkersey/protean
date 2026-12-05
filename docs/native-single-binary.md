@@ -349,6 +349,12 @@ An operator can export the busiest eligible runtimes from a deployment's namespa
 protean promote export /absolute/path/to/promotions --offline --state-dir PATH
 ```
 
+The destination must lie outside the state directory. Before it creates a
+directory or reserves a generation, the command resolves the destination's
+existing ancestors, following symbolic links and `..` components, and refuses
+with invalid arguments a destination that is the state directory or lies
+beneath it.
+
 Each settled rewritten publication counts once for its runtime, including a
 publication released after a hold. Eligibility takes at least 1,000 such
 publications across at least two certification owner sessions. Existing

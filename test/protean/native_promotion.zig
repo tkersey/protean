@@ -400,6 +400,46 @@ test "native_promotion. crash boundaries repair one generation and preserve inte
         try crashBoundary(fault, expected);
 }
 
+fn refuseInside(site: *Site, destinations: []const []const u8) !void {
+    for (destinations) |destination| {
+        site.directory = destination;
+        try std.testing.expectError(error.InvalidArguments, site.run(.none));
+        try std.testing.expect(try site.get(.export_state, cert.ExportState.id) == null);
+        try std.testing.expect(try site.get(.pending_manifest, cert.ExportState.id) == null);
+    }
+}
+
+test "native_promotion. destinations within the state directory are refused before reserving" {
+    var fixture: base.IdentityFixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const path = try fixture.path("state");
+    try fixture.temporary.dir.symLink(io, path, "alias", .{ .is_directory = true });
+    {
+        var site: Site = undefined;
+        try site.open(&fixture, path, false);
+        defer site.close();
+        _ = try seedCrash(&site);
+        try refuseInside(&site, &.{
+            path,
+            try fixture.path("state/exports"),
+            try fixture.path("alias"),
+            try fixture.path("alias/nested/exports"),
+            try fixture.path("absent/missing/../../state/exports"),
+        });
+        try std.testing.expectError(
+            error.FileNotFound,
+            cwd().access(io, try fixture.path("absent"), .{}),
+        );
+        site.directory = try fixture.path("state/../exports");
+        const exported = try site.run(.none);
+        try checkWatermark(&site, 1, exported.generation.?);
+        try std.testing.expectEqual(1, try directoryCount(try fixture.path("exports")));
+    }
+    var reopened = try native.Namespace.open(std.testing.allocator, io, path);
+    try reopened.close();
+}
+
 fn expectPendingMismatch(site: *Site, manifest: []const u8) !void {
     try std.testing.expectError(error.GenerationMismatch, site.run(.none));
     const watermark = try site.state();

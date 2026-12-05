@@ -107,15 +107,7 @@ const Output = struct {
             _ = c.close(location.fd);
             a.free(location.name);
         }
-        var source: c.struct_protean_native_stat = undefined;
-        var destination: c.struct_protean_native_stat = undefined;
-        if (c.protean_native_fstat(state_directory, &source) != 0 or c.protean_native_fstat(
-            location.fd,
-            &destination,
-        ) != 0) return error.StorageUnavailable;
-        if (source.st_dev == destination.st_dev and
-            source.st_ino == destination.st_ino)
-            return error.UnsafeStatePath;
+        if (try namespace.contains(state_directory, location.fd)) return error.UnsafeStatePath;
         var random: [16]u8 = undefined;
         try io.randomSecure(&random);
         var temporary: [temporary_length:0]u8 = undefined;
