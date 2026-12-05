@@ -477,9 +477,6 @@ pub const Driver = opaque {
         driver.storage().own_program = true;
         return driver;
     }
-    /// Restarts a retained turn from durable state with its stored control,
-    /// for a turn whose retained attempt cannot be reinstated. The driver arms
-    /// afresh, so a fenced pair leaves it unarmed.
     pub fn openRestarted(
         a: std.mem.Allocator,
         host: *kosmos.PackageHost,
