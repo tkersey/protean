@@ -6946,6 +6946,61 @@ test "native_certification. interrupt, hang-up and termination signals stop a re
     }
 }
 
+const Launch = native.testing.native_c.struct_protean_replay_child;
+
+fn launchReplay(child: *Launch, done: *std.atomic.Value(bool)) void {
+    const c = native.testing.native_c;
+    if (c.protean_replay_launch(std.time.us_per_s, 4, child) == 0) done.store(true, .release);
+}
+
+fn openPipe(fds: *[2]c_int, done: *std.atomic.Value(bool)) void {
+    if (native.testing.native_c.protean_native_pipe(fds) == 0) done.store(true, .release);
+}
+
+fn createDuringSpawn(
+    child: *Launch,
+    fds: *[2]c_int,
+    launched: *std.atomic.Value(bool),
+    opened: *std.atomic.Value(bool),
+) !bool {
+    const c = native.testing.native_c;
+    c.protean_native_spawn_begin();
+    var threads: [2]?std.Thread = .{ null, null };
+    defer for (threads) |held| if (held) |thread| thread.join();
+    defer c.protean_native_spawn_end();
+    threads[0] = try std.Thread.spawn(.{}, launchReplay, .{ child, launched });
+    threads[1] = try std.Thread.spawn(.{}, openPipe, .{ fds, opened });
+    try std.testing.io.sleep(.fromMilliseconds(100), .awake);
+    return launched.load(.acquire) or opened.load(.acquire);
+}
+
+fn expectCloseOnExec(fd: c_int) !void {
+    const c = native.testing.native_c;
+    const flags = c.fcntl(fd, c.F_GETFD);
+    try std.testing.expect(flags >= 0 and flags & c.FD_CLOEXEC != 0);
+}
+
+test "native_certification. a spawn holds back every launch descriptor until it forks" {
+    const c = native.testing.native_c;
+    var child: Launch = undefined;
+    var fds: [2]c_int = .{ -1, -1 };
+    var launched: std.atomic.Value(bool) = .init(false);
+    var opened: std.atomic.Value(bool) = .init(false);
+    const early = try createDuringSpawn(&child, &fds, &launched, &opened);
+    defer if (opened.load(.acquire)) for (fds) |fd| {
+        _ = c.close(fd);
+    };
+    defer if (launched.load(.acquire)) {
+        _ = c.close(child.channel);
+        var cost: u64 = 0;
+        _ = c.protean_replay_wait(child.pid, &cost);
+    };
+    try std.testing.expect(launched.load(.acquire) and opened.load(.acquire));
+    for (fds) |fd| try expectCloseOnExec(fd);
+    try expectCloseOnExec(child.channel);
+    if (@import("builtin").os.tag == .macos) try std.testing.expect(!early);
+}
+
 const AfterCommit = struct {
     parent: std.mem.Allocator,
     head: *const u64,

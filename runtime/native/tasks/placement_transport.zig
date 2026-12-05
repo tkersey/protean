@@ -314,7 +314,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.namespace.directory,
                 &owner,
             ) != 0) return error.StorageUnavailable;
-            var cursor = c.dup(dir);
+            var cursor = c.fcntl(dir, c.F_DUPFD_CLOEXEC, @as(c_int, 0));
             if (cursor < 0) return error.StorageUnavailable;
             defer _ = c.close(cursor);
             var reached_root = false;

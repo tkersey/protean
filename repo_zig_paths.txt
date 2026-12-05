@@ -77,6 +77,7 @@ runtime/native/siwc_process.zig
 runtime/native/siwc_protocol.zig
 runtime/native/source_preflight.zig
 runtime/native/source_records.zig
+runtime/native/spawn.zig
 runtime/native/sqlite.zig
 runtime/native/state.zig
 runtime/native/store.zig

@@ -369,6 +369,39 @@ __attribute__((constructor)) static void protean_replay_entry(void) {
     _exit(protean_replay_worker());
 }
 
+#ifdef __APPLE__
+static pthread_mutex_t protean_spawn_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+void protean_native_spawn_begin(void) {
+#ifdef __APPLE__
+    pthread_mutex_lock(&protean_spawn_lock);
+#endif
+}
+
+void protean_native_spawn_end(void) {
+#ifdef __APPLE__
+    pthread_mutex_unlock(&protean_spawn_lock);
+#endif
+}
+
+int protean_native_pipe(int *fds) {
+#ifdef __APPLE__
+    protean_native_spawn_begin();
+    int status = pipe(fds);
+    if (status == 0 && (fcntl(fds[0], F_SETFD, FD_CLOEXEC) == -1 ||
+                        fcntl(fds[1], F_SETFD, FD_CLOEXEC) == -1)) {
+        close(fds[0]);
+        close(fds[1]);
+        status = -1;
+    }
+    protean_native_spawn_end();
+    return status;
+#else
+    return pipe2(fds, O_CLOEXEC);
+#endif
+}
+
 static int protean_replay_default_handlers(const struct sigaction *action) {
     for (int number = 1; number < NSIG; number++) {
         struct sigaction current;
@@ -401,13 +434,16 @@ int protean_replay_launch(uint64_t cpu_us, uint64_t watchdog, struct protean_rep
     path = allocated;
 #endif
     int fds[2], status = -1;
+    protean_native_spawn_begin();
+#ifdef __APPLE__
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == -1) goto done;
     if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) == -1 ||
         fcntl(fds[1], F_SETFD, FD_CLOEXEC) == -1) goto fail;
-#ifdef __APPLE__
     int yes = 1;
     if (setsockopt(fds[0], SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)) ||
         setsockopt(fds[1], SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes))) goto fail;
+#else
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) == -1) goto done;
 #endif
     sigset_t blocked, previous;
     sigfillset(&blocked);
@@ -457,6 +493,7 @@ fail:
     close(fds[0]);
     close(fds[1]);
 done:
+    protean_native_spawn_end();
 #ifdef __APPLE__
     free(allocated);
 #endif

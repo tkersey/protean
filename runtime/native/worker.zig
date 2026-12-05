@@ -14,7 +14,7 @@ pub const Mailbox = struct {
 
     pub fn init() !Mailbox {
         var fds: [2]c_int = undefined;
-        if (c.pipe(&fds) != 0) return error.IoUnavailable;
+        if (c.protean_native_pipe(&fds) != 0) return error.IoUnavailable;
         errdefer {
             _ = c.close(fds[0]);
             _ = c.close(fds[1]);
@@ -23,7 +23,6 @@ pub const Mailbox = struct {
             const flags = c.fcntl(fd, c.F_GETFL);
             if (flags < 0 or c.fcntl(fd, c.F_SETFL, flags | c.O_NONBLOCK) < 0)
                 return error.IoUnavailable;
-            if (c.fcntl(fd, c.F_SETFD, c.FD_CLOEXEC) < 0) return error.IoUnavailable;
         }
         return .{ .read_fd = fds[0], .write_fd = fds[1] };
     }

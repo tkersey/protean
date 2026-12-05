@@ -32,7 +32,7 @@ pub const Connection = struct {
     ) !Connection {
         const channel = peer.channel orelse return error.UnsupportedCapability;
         if (channel.argv.len == 0 or channel.timeout_ms == 0) return error.InvalidConfiguration;
-        var child = try std.process.spawn(io, .{
+        var child = try @import("spawn.zig").child(io, .{
             .argv = channel.argv,
             .stdin = .pipe,
             .stdout = .pipe,

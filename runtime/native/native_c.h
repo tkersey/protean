@@ -36,6 +36,9 @@ int protean_checked_vfs_fallback(sqlite3 *db, int directory, int witness,
                                  protean_fallback_sync_fn, void *device);
 int protean_native_full_sync(int fd);
 #endif
+void protean_native_spawn_begin(void);
+void protean_native_spawn_end(void);
+int protean_native_pipe(int *fds);
 struct protean_replay_child { int pid; int channel; int restricted; };
 int protean_replay_launch(uint64_t cpu_us, uint64_t watchdog, struct protean_replay_child *child);
 ssize_t protean_replay_send(int fd, const void *bytes, size_t size);
