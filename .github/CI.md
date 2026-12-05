@@ -287,7 +287,7 @@ this hold depend only on facts that are identical on every form:
   was retained before it was stepped finishes on the core, and its root returns
   home when the following turn is first stepped.
 - A `Turned` stays valid until the root's next `step`, `complete`, `retainTurn`,
-  `realize`, `retire`, `close` or `destroy`, on every form.
+  `parkCapsule`, `realize`, `retire`, `close` or `destroy`, on every form.
 
 The boundary does not hide the form from every observer. These residuals are
 accepted:
