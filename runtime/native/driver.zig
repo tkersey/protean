@@ -1087,16 +1087,13 @@ pub const Driver = opaque {
     fn refuse(self: *Driver, err: anyerror) !void {
         const owner = self.storage();
         const owned = owner.owned orelse return;
+        if (physical(err)) {
+            _ = try self.overflowed(err);
+            return;
+        }
         const armed = owner.armed;
         const attempt = try self.evidence(owner.parent);
         defer if (armed != null) self.relinquish();
-        if (physical(err)) {
-            if (attempt) |held| {
-                defer owner.parent.free(held.record);
-                try self.surrender(held.key);
-            }
-            return;
-        }
         const refusal: Refusal = if (attempt) |held|
             .{ .captured = held }
         else if (owner.omission) |omitted|
@@ -2316,4 +2313,82 @@ test "a core turn of a direct program plans its capture on the core reference" {
     const planned = try Certification.planned(host, program.reference());
     try std.testing.expect(planned != null);
     try std.testing.expectEqual(planned, try driver.pairOf());
+}
+
+const CountedCapture = struct {
+    reserved: u32 = 0,
+    surrendered: u32 = 0,
+    released: u32 = 0,
+    refused: u32 = 0,
+
+    fn certifier(self: *CountedCapture) Certifier {
+        return .{
+            .context = self,
+            .select = select,
+            .surrender = surrender,
+            .release = releaseKey,
+            .reserve_refusal = reserve,
+            .refuse = refuse,
+        };
+    }
+    fn counted(context: *anyopaque) *CountedCapture {
+        return @ptrCast(@alignCast(context));
+    }
+    fn select(
+        _: *anyopaque,
+        _: Subject,
+        _: Certification.Pair,
+        _: Source,
+    ) anyerror!CaptureSelection {
+        return .{ .selected = .{ .issuer = 9, .sequence = 1 } };
+    }
+    fn surrender(context: *anyopaque, _: Subject, _: Certification.Key) anyerror!void {
+        counted(context).surrendered += 1;
+    }
+    fn releaseKey(context: *anyopaque, _: Certification.Key) void {
+        counted(context).released += 1;
+    }
+    fn reserve(context: *anyopaque) anyerror!void {
+        counted(context).reserved += 1;
+    }
+    fn refuse(context: *anyopaque, _: Subject, _: Refusal, _: Source) anyerror!void {
+        counted(context).refused += 1;
+    }
+};
+
+test "a physical failure drops an armed capture as an omission and reserves its refusal again" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .direct);
+    defer launched.close() catch |err| {
+        std.debug.panic("dropped roots close failed: {s}", .{@errorName(err)});
+    };
+    const program = launched.roots.storage().program;
+    var capture: CountedCapture = .{};
+    const owned: Owned = .{ .certifier = capture.certifier(), .subject = .{ .task = @splat(4) } };
+    const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
+    const driver = try Driver.startReference(a, program, instance, .{ .certified = owned });
+    defer driver.destroy() catch |err| {
+        std.debug.panic("dropped driver destruction failed: {s}", .{@errorName(err)});
+    };
+    defer driver.discard() catch |err| {
+        std.debug.panic("dropped driver discard failed: {s}", .{@errorName(err)});
+    };
+    const host = program.storage().host;
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err| {
+        std.debug.panic("dropped certifier detach failed: {s}", .{@errorName(err)});
+    };
+    try driver.arm();
+    const armed = driver.storage().armed orelse return error.CaptureNotArmed;
+    try std.testing.expectEqual(1, capture.reserved);
+    try driver.refuse(error.OutOfMemory);
+    try std.testing.expectEqual(null, driver.storage().armed);
+    const omission = driver.storage().omission orelse return error.OmissionNotRecorded;
+    try std.testing.expectEqual(armed.pair, omission.pair);
+    try std.testing.expectEqual(.evidence_unavailable, omission.reason);
+    try std.testing.expectEqual(2, capture.reserved);
+    try std.testing.expectEqual(1, capture.surrendered);
+    try std.testing.expectEqual(1, capture.released);
+    try std.testing.expectEqual(0, capture.refused);
 }
