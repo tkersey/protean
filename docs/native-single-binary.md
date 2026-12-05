@@ -469,6 +469,11 @@ operational failure keeps the evidence and last settled cursor for another
 slice. Losing settlement burns the entire grant. Probation and request holds
 draw on separate mandatory allocations.
 
+The worker starts with the launching thread's signal mask and with default
+actions for the signals the daemon catches, so an interrupt, hang-up or
+termination signal sent to the daemon's process group also ends the worker
+unless the environment ignores that signal.
+
 Freezing controller placement escrows the task ledger and selected replay
 in the source transaction. Its signed offer binds the budget, evidence and
 saved cursor. Acceptance restores that right at the destination. Aborting an

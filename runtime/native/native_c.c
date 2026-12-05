@@ -369,6 +369,18 @@ __attribute__((constructor)) static void protean_replay_entry(void) {
     _exit(protean_replay_worker());
 }
 
+static int protean_replay_default_handlers(const struct sigaction *action) {
+    for (int number = 1; number < NSIG; number++) {
+        struct sigaction current;
+        if (number == SIGKILL || number == SIGSTOP || sigaction(number, NULL, &current) != 0)
+            continue;
+        if (!(current.sa_flags & SA_SIGINFO) &&
+            (current.sa_handler == SIG_DFL || current.sa_handler == SIG_IGN)) continue;
+        if (sigaction(number, action, NULL) != 0) return -1;
+    }
+    return 0;
+}
+
 int protean_replay_launch(uint64_t cpu_us, uint64_t watchdog, struct protean_replay_child *child) {
     if (cpu_us == 0) return -1;
     uint64_t seconds = 1 + (cpu_us - 1) / 1000000;
@@ -409,20 +421,20 @@ int protean_replay_launch(uint64_t cpu_us, uint64_t watchdog, struct protean_rep
     if (pid == -1) goto fail;
     if (pid == 0) {
         struct sigaction action = { .sa_handler = SIG_DFL };
-        sigset_t mask;
+        sigset_t mask = previous;
         struct rlimit limit = { .rlim_cur = seconds, .rlim_max = seconds };
         char *args[] = { (char *)path, NULL };
         char *env[] = { "PROTEAN_CERTIFICATION_WORKER=replay-v1", NULL };
         if (setrlimit(RLIMIT_CPU, &limit) != 0) _exit(126);
         close(fds[0]);
         sigemptyset(&action.sa_mask);
-        sigemptyset(&mask);
-        sigaddset(&mask, SIGXCPU);
-        sigaddset(&mask, SIGPROF);
-        sigaddset(&mask, SIGALRM);
+        if (protean_replay_default_handlers(&action) != 0) _exit(126);
+        sigdelset(&mask, SIGXCPU);
+        sigdelset(&mask, SIGPROF);
+        sigdelset(&mask, SIGALRM);
         if (sigaction(SIGXCPU, &action, NULL) || sigaction(SIGPROF, &action, NULL) ||
             sigaction(SIGALRM, &action, NULL) ||
-            sigprocmask(SIG_UNBLOCK, &mask, NULL)) _exit(126);
+            sigprocmask(SIG_SETMASK, &mask, NULL)) _exit(126);
         struct itimerval cpu = { .it_value = {
             .tv_sec = (time_t)(cpu_us / 1000000),
             .tv_usec = (suseconds_t)(cpu_us % 1000000),

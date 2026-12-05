@@ -6931,6 +6931,21 @@ test "native_jobs. a refused job start prepares and realizes on the owner" {
     }
 }
 
+test "native_certification. interrupt, hang-up and termination signals stop a replay worker" {
+    const c = native.testing.native_c;
+    for ([_]std.c.SIG{ .INT, .HUP, .TERM }) |signal| {
+        var child: c.struct_protean_replay_child = undefined;
+        try std.testing.expectEqual(0, c.protean_replay_launch(std.time.us_per_s, 4, &child));
+        defer _ = c.close(child.channel);
+        try std.testing.expectEqual(0, std.c.kill(child.pid, signal));
+        var status: c_int = 0;
+        try std.testing.expectEqual(child.pid, std.c.waitpid(child.pid, &status, 0));
+        const raw: u32 = @bitCast(status);
+        try std.testing.expect(std.c.W.IFSIGNALED(raw));
+        try std.testing.expectEqual(signal, std.c.W.TERMSIG(raw));
+    }
+}
+
 const AfterCommit = struct {
     parent: std.mem.Allocator,
     head: *const u64,
