@@ -88,7 +88,8 @@ fn qualifications(arena: Allocator, owner: *cert.Owner) !Qualifications {
         const found = try result.getOrPut(value.pair.artifact);
         if (!found.found_existing) found.value_ptr.* = .{};
         const qualification = found.value_ptr;
-        if (value.compared_publications >= cert.probation) qualification.compiled = true;
+        if (value.executor == .compiled and value.compared_publications >= cert.probation)
+            qualification.compiled = true;
         if (value.fenced != 0 or try Certification.fenced(owner.host, value.pair.toPair()))
             qualification.excluded = true;
     }

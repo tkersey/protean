@@ -198,6 +198,7 @@ pub const Diagnostics = struct {
         pub const Position = Raw.Position;
         pub const End = Raw.End;
         pub const Description = Raw.Description;
+        pub const Executor = Raw.Executor;
         pub const attach = adapted(Raw.attach);
         pub const detach = adapted(Raw.detach);
         pub const arm = adapted(Raw.arm);

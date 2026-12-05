@@ -154,7 +154,7 @@ fn prepare(
             const image = source.image.digest;
             if (!requested or !saved.value.matches(basis, image, cut.publication, cut.outer))
                 return .{ .hold = .certification_incomplete };
-            cut.publication.certified = saved.value.certified();
+            cut.publication.certified = saved.value.certified(cut.publication.certified);
         } else if (!stale and state.Blocker.certification(basis.blocker)) {
             return .{ .hold = basis.blocker.? };
         } else if (requested and cut.publication.certified != null and

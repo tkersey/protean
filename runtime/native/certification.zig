@@ -117,6 +117,23 @@ pub const Witness = extern struct {
     field: u64 = 0,
 };
 
+pub const Executor = enum(u64) {
+    unobserved,
+    compiled,
+    ahead,
+    generated,
+    _,
+
+    pub fn of(reported: ?Certification.Executor) Executor {
+        return switch (reported orelse return .unobserved) {
+            .compiled => .compiled,
+            .ahead => .ahead,
+            .generated => .generated,
+            .base, .direct, .pending => .unobserved,
+        };
+    }
+};
+
 pub const PairState = extern struct {
     pair: Code,
     ordinal: u64 = 0,
@@ -146,6 +163,7 @@ pub const PairState = extern struct {
     first32_refusals_compared: u64 = 0,
 
     pending_publications: u64 = 0,
+    executor: Executor = .unobserved,
 
     fn probationary(self: *const PairState) bool {
         return self.compared_publications < probation;
@@ -161,10 +179,13 @@ pub const PairState = extern struct {
         bytes: []const u8,
     ) !PairState {
         if (bytes.len == @sizeOf(PairState)) return std.mem.bytesToValue(PairState, bytes);
+        const unobserved_size = @offsetOf(PairState, "executor");
         const legacy_size = @offsetOf(PairState, "pending_publications");
-        if (bytes.len != legacy_size) return error.CorruptState;
+        if (bytes.len != unobserved_size and bytes.len != legacy_size) return error.CorruptState;
         var value: PairState = undefined;
-        @memcpy(std.mem.asBytes(&value)[0..legacy_size], bytes);
+        @memcpy(std.mem.asBytes(&value)[0..bytes.len], bytes);
+        value.executor = .unobserved;
+        if (bytes.len == unobserved_size) return value;
         value.pending_publications = 0;
         if (value.mandatory == 0) return value;
         const jobs = try store.certifications(a, @backingInt(Kind.job));
@@ -175,6 +196,12 @@ pub const PairState = extern struct {
                 std.meta.eql(job.pair, value.pair)) value.pending_publications += 1;
         }
         return value;
+    }
+
+    pub fn observe(self: *PairState, executor: Executor) !void {
+        if (executor == .unobserved or executor == self.executor) return;
+        if (self.executor != .unobserved) return error.CorruptState;
+        self.executor = executor;
     }
 
     fn advance(self: *PairState, outcome: Outcome) bool {
@@ -795,6 +822,7 @@ const Pending = struct {
                     self.subject,
                     0,
                     refusal.pair,
+                    .unobserved,
                     refusal.arrival,
                     refusal.image,
                     .refusal,
@@ -2512,7 +2540,7 @@ pub const Owner = struct {
         owned = null;
         return .{
             .bytes = raw,
-            .attempt = saved.certified().attempt.?,
+            .attempt = saved.certified(null).attempt.?,
             .binding = .{ .digest = @import("protean_content").digest(raw), .revision = current },
         };
     }
@@ -2648,6 +2676,7 @@ pub const Owner = struct {
             subject,
             revision,
             certified.pair,
+            .of(certified.executor),
             if (certified.attempt) |attempt|
                 .{ .capture = Capture.of(attempt) }
             else
@@ -2673,6 +2702,7 @@ pub const Owner = struct {
         subject: Subject,
         revision: u64,
         pair: Pair,
+        executor: Executor,
         arrival: Arrival,
         image: state.Digest,
         outcome: Outcome,
@@ -2680,6 +2710,7 @@ pub const Owner = struct {
     ) !bool {
         try self.persistObservation(subject.task, pair);
         var value = try self.pairState(pair);
+        try value.observe(executor);
         var queued = false;
         const probationary = switch (outcome) {
             .publication => value.needsPublication(),

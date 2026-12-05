@@ -185,13 +185,17 @@ pub const Stage = struct {
         try store.putCertification(@backingInt(cert.Kind.request_stage), id.slice(), raw);
     }
 
-    pub fn certified(self: Stage) cert.Certified {
+    pub fn certified(self: Stage, observed: ?cert.Certified) cert.Certified {
         const pair = self.pair.toPair();
+        const executor = if (observed) |fresh|
+            if (std.meta.eql(fresh.pair, pair)) fresh.executor else null
+        else
+            null;
         return .{ .pair = pair, .attempt = if (self.key) |key| .{
             .key = key.toKey(),
             .pair = pair,
             .record = @constCast(self.record.bytes),
-        } else null, .missing = self.missing };
+        } else null, .executor = executor, .missing = self.missing };
     }
 };
 

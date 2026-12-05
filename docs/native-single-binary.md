@@ -360,7 +360,10 @@ publication released after a hold. Eligibility takes at least 1,000 such
 publications across at least two certification owner sessions. Existing
 namespaces start collecting session and usage counts with this version.
 At least one compiled pair must have finished 32 probation comparisons. That
-pair is evidence that Kosmos ran a compiled plan. A fence under any compiler
+pair is evidence that Kosmos ran a compiled plan. The owner records a pair's
+executor when Kosmos reports the resident running it, and only a pair recorded
+on the compiled tier counts: probation comparisons of an ahead-of-time pair, or
+of a pair whose executor was never reported, do not qualify a runtime. A fence under any compiler
 or a suspect exposure disqualifies the runtime. At 65 fences Kosmos fences
 every pair. The stored runtime bytes must be available, and the packaged core
 is excluded because release builds already compile it. Selection takes up to

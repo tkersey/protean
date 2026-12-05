@@ -85,6 +85,7 @@ const Site = struct {
             .publications = publications,
             .compared_publications = cert.probation,
             .agreements = cert.probation,
+            .executor = .compiled,
         };
         try self.put(.pair, std.mem.asBytes(&pair), pair_state);
     }
@@ -96,7 +97,7 @@ const Site = struct {
         for (0..count) |index| try self.owner().settle(
             .{ .task = @splat(11) },
             index + 1,
-            .{ .pair = pair, .attempt = null },
+            .{ .pair = pair, .attempt = null, .executor = .compiled },
             self.service.roots.source(),
             null,
         );
@@ -325,6 +326,56 @@ test "native_promotion. fence saturation vetoes a qualified and individually unl
     try Certification.importFence(site.owner().host, code(@splat(64)).toPair());
     try std.testing.expect(try Certification.fenced(site.owner().host, qualified.toPair()));
     try expectEmpty(&site);
+}
+
+test "native_promotion. probation of a pair whose executor was never observed does not qualify" {
+    var fixture: base.IdentityFixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    var site: Site = undefined;
+    try site.open(&fixture, try fixture.path("state"), false);
+    defer site.close();
+    try site.namespace.store.begin();
+    defer site.namespace.store.rollback();
+    const artifact = (try site.namespace.store.putObject("unobserved executor")).digest;
+    try site.seedRows(artifact, 1_000);
+    const pair = code(artifact);
+    try site.put(.pair, std.mem.asBytes(&pair), cert.PairState{
+        .pair = pair,
+        .ordinal = 1_000,
+        .publications = 1_000,
+        .compared_publications = cert.probation,
+        .agreements = cert.probation,
+    });
+    try site.namespace.commit("promotion.test-unobserved");
+    try expectEmpty(&site);
+}
+
+test "native_promotion. probation counts only for pairs Kosmos ran on the compiled tier" {
+    var fixture: base.IdentityFixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    var site: Site = undefined;
+    try site.open(&fixture, try fixture.path("state"), false);
+    defer site.close();
+    _ = try base.complete(&site.service, site.a, "observed", base.text("observed"));
+    const rewritten = try site.owner().pairState(try base.rewrittenPair(site.a, site.owner()));
+    try std.testing.expectEqual(cert.Executor.compiled, rewritten.executor);
+    const earlier = std.mem.asBytes(&rewritten)[0..@offsetOf(cert.PairState, "executor")];
+    const upgraded = try cert.PairState.fromRow(site.a, &site.namespace.store, earlier);
+    try std.testing.expectEqual(cert.Executor.unobserved, upgraded.executor);
+    try std.testing.expectEqual(rewritten.publications, upgraded.publications);
+    try site.namespace.store.begin();
+    defer site.namespace.store.rollback();
+    const ahead = code(try site.seed("ahead of time only", 1_000));
+    var only_ahead = try site.owner().pairState(ahead.toPair());
+    only_ahead.executor = .ahead;
+    try site.put(.pair, std.mem.asBytes(&ahead), only_ahead);
+    const compiled = try site.seed("compiled tier", 1_000);
+    try site.namespace.commit("promotion.test-executors");
+    const result = try site.run(.none);
+    try std.testing.expectEqual(1, result.entries.len);
+    try std.testing.expectEqualStrings(&std.fmt.bytesToHex(compiled, .lower), result.entries[0]);
 }
 
 fn seedCrash(site: *Site) !Digest {
@@ -594,7 +645,11 @@ test "native_promotion. rollback and overlapping owners count each committed ses
     defer expectCleanup(second.close(site.a));
     const artifact = native.testing.digest("interleaved");
     const first = &site.service;
-    const certified: cert.Certified = .{ .pair = code(artifact).toPair(), .attempt = null };
+    const certified: cert.Certified = .{
+        .pair = code(artifact).toPair(),
+        .attempt = null,
+        .executor = .compiled,
+    };
     const task: cert.Subject = .{ .task = @splat(32) };
     try site.namespace.store.begin();
     try first.certifier.?.settle(task, 1, certified, first.roots.source(), null);

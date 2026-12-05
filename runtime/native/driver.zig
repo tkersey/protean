@@ -185,6 +185,7 @@ pub const Certifier = struct {
 pub const Certified = struct {
     pair: Certification.Pair,
     attempt: ?Attempt,
+    executor: ?Certification.Executor = null,
     missing: MissingCapture = .evidence_unavailable,
 };
 
@@ -1076,7 +1077,12 @@ pub const Driver = opaque {
             if (std.meta.eql(pair, omitted.pair)) omitted.reason else .evidence_unavailable
         else
             MissingCapture.evidence_unavailable;
-        return .{ .pair = pair, .attempt = attempt, .missing = missing };
+        const described = try Certification.describeResident(owner.host(), owner.resident);
+        const executor = if (std.meta.eql(described.pair, @as(?Certification.Pair, pair)))
+            described.executor
+        else
+            null;
+        return .{ .pair = pair, .attempt = attempt, .executor = executor, .missing = missing };
     }
     fn refuse(self: *Driver, err: anyerror) !void {
         const owner = self.storage();

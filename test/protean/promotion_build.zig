@@ -64,6 +64,7 @@ fn qualify(namespace: *native.Namespace, pair: cert.Pair) !void {
         .publications = usage.publications,
         .compared_publications = cert.probation,
         .agreements = cert.probation,
+        .executor = .compiled,
     };
     const db = &namespace.store;
     try db.begin();
