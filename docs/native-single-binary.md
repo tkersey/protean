@@ -391,7 +391,9 @@ a crash, compares the original attempt.
 Each rewritten pair stays in probation until 32 publications have completed a
 mandatory comparison with agreement or mismatch, or received a matching hold
 comparison. Pending mandatory publications reserve slots until their comparisons
-finish. Publications continue
+finish. A service skips a mandatory comparison that another service of the
+namespace is replaying; a comparison found started with no replay running in
+the namespace is charged and run again. Publications continue
 when all prepared program slots are pinned. The next available capture resumes
 probation immediately, even while earlier jobs await comparison. Certification
 buffers at most 64 arrival records and 16 refusal payloads per namespace, plus
@@ -455,7 +457,12 @@ second for kernel accounting granularity, deducts measured setup CPU, and arms
 the worker's profiling timer with the remaining execution allowance rounded down
 to microseconds. The hard CPU limit rounds that allowance up to whole seconds.
 Exhaustion retains the preceding cursor
-and doubles the grant required for the same step. The owner reconciles the
+and doubles the grant required for the same step. A background mandatory
+comparison replays the whole capture under a 600-second CPU limit and a
+wall-clock watchdog of four limits. Exhaustion doubles that limit for its next
+run and a watchdog kill doubles its next watchdog; the namespace keeps the
+widened limits in memory, so they start again when it reopens. A run whose
+limit can no longer grow ends the comparison as incomplete. The owner reconciles the
 child's user and system CPU from `wait4` together with the parent thread CPU
 used to load the replay inputs, exchange the result and store the cursor. An
 operational failure keeps the evidence and last settled cursor for another

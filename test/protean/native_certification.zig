@@ -7317,3 +7317,131 @@ test "native_certification. a peer's durable fences decide another service's rel
     const gated = try owner.gate(subject, used, source, true, null);
     try std.testing.expect(gated == .fenced);
 }
+
+test "native_certification. a peer service leaves an in-flight probation replay alone" {
+    const parent = std.testing.allocator;
+    var held: VerifierFixture = undefined;
+    try held.init("peer-probation");
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    _ = try complete(service, parent, "peer-probation", text("peer-probation"));
+    const target = try firstProbation(owner);
+    var peer = try held.fixture.open(&held.namespace, false);
+    defer expectCleanup(peer.close(held.fixture.arena.allocator()));
+    var session = try native.Session(Types).init(service);
+    defer expectCleanup(session.deinit());
+    VerifyHold.arm();
+    defer VerifyHold.disarm();
+    try std.testing.expect(try service.certify());
+    try VerifyHold.reached();
+    const issued = (try jobRow(owner, target.key)).?;
+    try std.testing.expectEqual(.running, issued.phase);
+    for (0..4) |_| _ = try peer.certify();
+    try std.testing.expectEqual(@as(?certification.Job, issued), try jobRow(owner, target.key));
+    VerifyHold.release();
+    try awaitVerifier(service);
+    try std.testing.expectEqual(null, try jobRow(owner, target.key));
+}
+
+const verification_testing = native.testing.verification;
+
+fn failProbationRun(
+    service: anytype,
+    job: certification.Job,
+    spin: u64,
+    burn: u64,
+) !void {
+    const owner = service.certifier.?;
+    const input: verification_testing.Input = .{
+        .replay = .{
+            .key = job.key.toKey(),
+            .artifact = job.pair.artifact,
+            .authorized = @splat(0),
+            .runtime = "",
+            .image = "",
+            .record = "",
+            .cursor = "",
+            .fuel = std.math.maxInt(u64),
+            .spin = spin,
+            .burn = burn,
+        },
+        .cpu_us = 10 * std.time.us_per_ms,
+        .stalls = 0,
+    };
+    const ticket: certification.Ticket = .{
+        .setup = 0,
+        .issued = owner.now(),
+        .run = .{ .probation = job },
+    };
+    _ = (try owner.verifier.start(ticket, input)) orelse return error.VerifierUnavailable;
+    try awaitVerifier(service);
+}
+
+fn reserveProbation(owner: *certification.Owner, key: certification.Id) !certification.Job {
+    var running = (try jobRow(owner, key)) orelse return error.MissingProbationJob;
+    running.phase = .running;
+    running.epoch = owner.epoch;
+    running.runs += 1;
+    running.charged = running.estimate;
+    const store = &owner.namespace.store;
+    try store.begin();
+    const kind = @backingInt(certification.Kind.job);
+    try store.putCertification(kind, std.mem.asBytes(&running.key), std.mem.asBytes(&running));
+    try owner.namespace.commit("test.reserve-probation");
+    return running;
+}
+
+fn issuedRun(owner: *certification.Owner) !verification_testing.Input {
+    for (owner.verifier.active()) |slot| if (slot) |run| return run.input;
+    return error.MissingProbationRun;
+}
+
+test "native_certification. a probation replay that exhausts or hangs retries wider" {
+    const parent = std.testing.allocator;
+    var held: VerifierFixture = undefined;
+    try held.init("probation-escalation");
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    _ = try complete(service, parent, "escalation", text("escalation"));
+    const target = try firstProbation(owner);
+    var session = try native.Session(Types).init(service);
+    defer expectCleanup(session.deinit());
+    try failProbationRun(service, target, 200, 0);
+    try failProbationRun(service, target, 0, 10 * std.time.ms_per_s);
+    try std.testing.expectEqual(target.key, (try firstProbation(owner)).key);
+    VerifyHold.arm();
+    defer VerifyHold.disarm();
+    try std.testing.expect(try service.certify());
+    try VerifyHold.reached();
+    const reissued = try issuedRun(owner);
+    try std.testing.expectEqual(2 * verification_testing.whole_cpu_us, reissued.cpu_us);
+    try std.testing.expectEqual(@as(u64, 1), reissued.stalls);
+    VerifyHold.release();
+    try awaitVerifier(service);
+    try std.testing.expectEqual(null, try jobRow(owner, target.key));
+}
+
+test "native_certification. a probation replay closes incomplete once its limit stops growing" {
+    const parent = std.testing.allocator;
+    var held: VerifierFixture = undefined;
+    try held.init("probation-ceiling");
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    _ = try complete(service, parent, "ceiling", text("ceiling"));
+    const target = try firstProbation(owner);
+    const pair = target.pair.toPair();
+    const before = try owner.pairState(pair);
+    var session = try native.Session(Types).init(service);
+    defer expectCleanup(session.deinit());
+    for (0..64) |_| {
+        if (try jobRow(owner, target.key) == null) break;
+        try failProbationRun(service, try reserveProbation(owner, target.key), 200, 0);
+    }
+    try std.testing.expectEqual(null, try jobRow(owner, target.key));
+    const after = try owner.pairState(pair);
+    try std.testing.expectEqual(before.incomplete + 1, after.incomplete);
+    try std.testing.expectEqual(before.agreements, after.agreements);
+}

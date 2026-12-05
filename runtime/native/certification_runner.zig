@@ -10,6 +10,7 @@ const cpu_quantum = std.time.ns_per_s / 2;
 pub const accounting_margin = std.time.ns_per_s;
 pub const minimum_charge = cpu_quantum + accounting_margin;
 pub const maximum_charge = std.math.maxInt(u64) / cpu_quantum * cpu_quantum;
+pub const cpu_us_max = maximum_charge / std.time.ns_per_us;
 pub const watchdog_factor: u64 = 4;
 const watchdog_limit: u64 = 100_000_000;
 
@@ -134,10 +135,9 @@ fn trailer(a: std.mem.Allocator, fd: c_int) !?[]u8 {
 }
 
 pub fn run(a: std.mem.Allocator, input: Input, cpu_us: u64, stalls: u64) !Finished {
-    std.debug.assert(cpu_us > 0);
-    const seconds = 1 + (cpu_us - 1) / std.time.us_per_s;
+    std.debug.assert(cpu_us > 0 and cpu_us <= cpu_us_max);
     var child: c.struct_protean_replay_child = undefined;
-    if (c.protean_replay_launch(cpu_us, watchdog(seconds, stalls), &child) != 0)
+    if (c.protean_replay_launch(cpu_us, watchdog(secondsOf(cpu_us), stalls), &child) != 0)
         return error.WorkerUnavailable;
     var measured: ?[]u8 = null;
     var output: Output = output: {
@@ -165,6 +165,15 @@ pub fn run(a: std.mem.Allocator, input: Input, cpu_us: u64, stalls: u64) !Finish
         .child_cpu = if (status >= 0) cost else null,
         .measured = measured,
     };
+}
+
+fn secondsOf(cpu_us: u64) u64 {
+    return 1 + (cpu_us - 1) / std.time.us_per_s;
+}
+
+pub fn widens(cpu_us: u64, stalls: u64) bool {
+    const seconds = secondsOf(cpu_us);
+    return watchdog(seconds, stalls +| 1) > watchdog(seconds, stalls);
 }
 
 fn watchdog(seconds: u64, stalls: u64) u64 {
