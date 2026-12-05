@@ -27,6 +27,8 @@ pub fn reportFailure(err: anyerror) u8 {
     const message = switch (err) {
         error.UnsupportedStateFormat => "protean: unsupported state format; " ++
             "use a fresh state directory for this release\n",
+        error.MissingNamespace => "protean: --state-dir names no namespace; " ++
+            "promote export reads an existing deployment's state directory\n",
         error.MissingCredentialSource => "protean: select --credential-file FILE " ++
             "or --chatgpt-account LABEL\n",
         error.ConflictingCredentialSources => "protean: --credential-file and " ++
@@ -488,7 +490,7 @@ fn runApplication(
         _ = reportFailure(err);
     };
     if (options.state_path) |path|
-        namespace = Namespace.open(a, init.io, path) catch |err| return namespaceCode(err);
+        namespace = options.openState(a, init.io, path) catch |err| return namespaceCode(err);
     var profile_arena = std.heap.ArenaAllocator.init(a);
     defer profile_arena.deinit();
     const profile_allocator = profile_arena.allocator();
@@ -2042,6 +2044,15 @@ const LaunchOptions = struct {
         try result.validate(Environment);
         return result;
     }
+    fn openState(
+        self: LaunchOptions,
+        a: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+    ) !Namespace {
+        if (self.promotion_directory != null) return Namespace.openExisting(a, io, path);
+        return Namespace.open(a, io, path);
+    }
     fn consume(self: *LaunchOptions, arg: []const u8, args: anytype) !void {
         if (std.mem.eql(
             u8,
@@ -2308,7 +2319,7 @@ fn namespaceCode(err: anyerror) !u8 {
     return switch (err) {
         error.Busy => 75,
         error.UnsafeStatePath, error.ForeignNamespace => 64,
-        error.UnsupportedStateFormat => err,
+        error.UnsupportedStateFormat, error.MissingNamespace => err,
         else => 74,
     };
 }

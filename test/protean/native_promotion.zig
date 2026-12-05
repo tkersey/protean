@@ -500,6 +500,30 @@ fn expectPendingMismatch(site: *Site, manifest: []const u8) !void {
     try std.testing.expectEqualStrings(manifest, pending);
 }
 
+test "native_promotion. an export opens only an existing namespace and creates none" {
+    var fixture: base.IdentityFixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = std.testing.allocator;
+    const missing = try fixture.path("missing");
+    try std.testing.expectError(
+        error.MissingNamespace,
+        native.Namespace.openExisting(a, io, missing),
+    );
+    try std.testing.expectError(error.FileNotFound, cwd().access(io, missing, .{}));
+    try fixture.temporary.dir.createDir(io, "empty", .fromMode(0o700));
+    const empty = try fixture.path("empty");
+    try std.testing.expectError(
+        error.MissingNamespace,
+        native.Namespace.openExisting(a, io, empty),
+    );
+    try std.testing.expectEqual(0, try directoryCount(empty));
+    var created = try native.Namespace.open(a, io, empty);
+    try created.close();
+    var existing = try native.Namespace.openExisting(a, io, empty);
+    try existing.close();
+}
+
 test "native_promotion. two namespaces sharing a destination serialize the same generation" {
     var fixture: base.IdentityFixture = undefined;
     try fixture.init(std.testing.allocator, &.{});

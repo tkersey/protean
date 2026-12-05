@@ -376,7 +376,10 @@ The destination must lie outside the state directory. Before it creates a
 directory or reserves a generation, the command resolves the destination's
 existing ancestors, following symbolic links and `..` components, and refuses
 with invalid arguments a destination that is the state directory or lies
-beneath it.
+beneath it. The command opens the state directory's namespace without creating
+it: when the directory is missing or holds no namespace whose creation finished,
+it exits with status 74 and creates neither the state directory nor the
+destination.
 
 Each settled rewritten publication counts once for its runtime, including a
 publication released after a hold. Eligibility takes at least 1,000 such

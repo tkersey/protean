@@ -198,7 +198,8 @@ pub fn openDirectory(
     private_final: bool,
 ) !c_int {
     var opening: Opening = .{};
-    return walkDirectory(a, path, create_final, private_final, &opening);
+    return walkDirectory(a, path, create_final, private_final, &opening) catch |err|
+        if (err == error.FileNotFound) error.UnsafeStatePath else err;
 }
 
 fn walkDirectory(
@@ -238,7 +239,10 @@ fn walkDirectory(
                     c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC,
                 );
             }
-            if (child < 0) return error.UnsafeStatePath;
+            if (child < 0) {
+                const absent = next == null and std.c.errno(child) == .NOENT;
+                return if (absent) error.FileNotFound else error.UnsafeStatePath;
+            }
             errdefer _ = c.close(child);
             if (create_final and next == null) {
                 try opening.stabilize(dir, dir, .opening);
@@ -469,17 +473,35 @@ pub const Namespace = struct {
     }
 
     pub fn open(a: std.mem.Allocator, io: std.Io, path: []const u8) !Namespace {
+        return openAdmitting(a, io, path, .create);
+    }
+
+    pub fn openExisting(a: std.mem.Allocator, io: std.Io, path: []const u8) !Namespace {
+        return openAdmitting(a, io, path, .existing);
+    }
+
+    fn openAdmitting(
+        a: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        admission: enum { create, existing },
+    ) !Namespace {
         var opening: Opening = .{};
-        const dir = try walkDirectory(a, path, true, true, &opening);
+        const creating = admission == .create;
+        const dir = walkDirectory(a, path, creating, true, &opening) catch |err|
+            return if (err == error.FileNotFound) error.MissingNamespace else err;
         errdefer _ = c.close(dir);
         var stat: c.struct_protean_native_stat = undefined;
         if (c.protean_native_fstat(dir, &stat) != 0) return error.StorageUnavailable;
         _ = try inspectDirectory(a, io, dir, false);
-        const lock = try openFile(dir, "owner.lock", c.O_RDWR | c.O_CREAT);
+        const lock_flags: c_int = if (creating) c.O_RDWR | c.O_CREAT else c.O_RDWR;
+        const lock = openFile(dir, "owner.lock", lock_flags) catch |err|
+            return if (err == error.FileNotFound) error.MissingNamespace else err;
         errdefer _ = c.close(lock);
         if (c.flock(lock, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
         _ = try inspectDirectory(a, io, dir, true);
         try refusePreviousSeal(dir);
+        if (!creating and !try created(dir, lock)) return error.MissingNamespace;
         const fresh = try prepareCreation(dir, lock, &opening);
         const identity = try acquireIdentity(io, dir, stat, fresh, &opening);
         if (@import("builtin").os.tag == .macos)
@@ -552,16 +574,21 @@ pub const Namespace = struct {
         return std.mem.eql(u8, &versions, &.{ 2, 2 });
     }
 
-    fn prepareCreation(dir: c_int, lock: c_int, opening: *Opening) !bool {
+    fn created(dir: c_int, lock: c_int) !bool {
         const lock_size = (try regular(lock)).st_size;
         if (lock_size == 8) {
             var marker: [8]u8 = undefined;
             try readExact(lock, &marker);
-            if (std.mem.eql(u8, &marker, "AGNREADY")) return false;
+            if (std.mem.eql(u8, &marker, "AGNREADY")) return true;
         }
+        if (try exists(dir, "creating")) return false;
+        if (lock_size != 0) return error.CorruptState;
+        return exists(dir, "identity");
+    }
+
+    fn prepareCreation(dir: c_int, lock: c_int, opening: *Opening) !bool {
+        if (try created(dir, lock)) return false;
         const partial = try exists(dir, "creating");
-        if (!partial and lock_size != 0) return error.CorruptState;
-        if (!partial and try exists(dir, "identity")) return false;
         for ([_][:0]const u8{
             "identity",
             "state.sqlite",
