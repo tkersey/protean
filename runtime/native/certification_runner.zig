@@ -60,35 +60,63 @@ pub const Measured = struct {
     records: []C.Measured,
 };
 const Response = extern struct { cursor_bytes: u64, verdict_bytes: u64 };
+const poll_ms = 100;
+const unstoppable: std.atomic.Value(bool) = .init(false);
+const worker_port: Port = .{ .fd = 0 };
 
-fn receive(fd: c_int, bytes: []u8) !void {
+const Port = struct {
+    fd: c_int,
+    stop: ?*const std.atomic.Value(bool) = null,
+
+    fn ready(port: Port, events: c_short) !void {
+        const stop = port.stop orelse return error.WorkerDisconnected;
+        while (!stop.load(.acquire)) {
+            var descriptor: c.struct_pollfd = .{ .fd = port.fd, .events = events, .revents = 0 };
+            const count = c.poll(&descriptor, 1, poll_ms);
+            if (count > 0) return;
+            if (count < 0 and std.c.errno(count) != .INTR) return error.WorkerDisconnected;
+        }
+        return error.Stopped;
+    }
+
+    fn settle(port: Port, count: isize, events: c_short) !void {
+        if (count == 0) return error.WorkerDisconnected;
+        switch (std.c.errno(count)) {
+            .INTR => {},
+            .AGAIN => try port.ready(events),
+            else => return error.WorkerDisconnected,
+        }
+    }
+};
+
+fn receive(port: Port, bytes: []u8) !void {
     var offset: usize = 0;
     while (offset < bytes.len) {
-        const count = c.read(fd, bytes[offset..].ptr, bytes.len - offset);
-        if (count < 0 and std.c.errno(count) == .INTR) continue;
-        if (count <= 0) return error.WorkerDisconnected;
-        offset += @intCast(count);
+        const count = c.read(port.fd, bytes[offset..].ptr, bytes.len - offset);
+        if (count > 0) {
+            offset += @intCast(count);
+        } else try port.settle(count, c.POLLIN);
     }
 }
 
-fn send(fd: c_int, bytes: []const u8) !void {
+fn send(port: Port, bytes: []const u8) !void {
     var offset: usize = 0;
     while (offset < bytes.len) {
-        const count = c.protean_replay_send(fd, bytes[offset..].ptr, bytes.len - offset);
-        if (count < 0 and std.c.errno(count) == .INTR) continue;
-        if (count <= 0) return error.WorkerDisconnected;
-        offset += @intCast(count);
+        const count = c.protean_replay_send(port.fd, bytes[offset..].ptr, bytes.len - offset);
+        if (count > 0) {
+            offset += @intCast(count);
+        } else try port.settle(count, c.POLLOUT);
     }
 }
 
-fn recvAllocated(a: std.mem.Allocator, fd: c_int, size: u64) ![]u8 {
+fn recvAllocated(a: std.mem.Allocator, port: Port, size: u64) ![]u8 {
     const bytes = try a.alloc(u8, std.math.cast(usize, size) orelse return error.Overflow);
     errdefer a.free(bytes);
-    try receive(fd, bytes);
+    try receive(port, bytes);
     return bytes;
 }
 
-fn transmit(fd: c_int, input: Input) !void {
+fn transmit(port: Port, input: Input) !void {
     const header: Header = .{
         .issuer = input.key.issuer,
         .sequence = input.key.sequence,
@@ -100,70 +128,112 @@ fn transmit(fd: c_int, input: Input) !void {
         .spin = input.spin,
         .kill = @intFromBool(input.kill),
     };
-    try send(fd, std.mem.asBytes(&header));
+    try send(port, std.mem.asBytes(&header));
     if (comptime replay_seam.enabled) {
         const measure: u64 = @intFromBool(input.measure);
-        try send(fd, std.mem.asBytes(&measure));
+        try send(port, std.mem.asBytes(&measure));
     }
     for ([4][]const u8{ input.runtime, input.image, input.record, input.cursor }) |part|
-        try send(fd, part);
+        try send(port, part);
 }
 
-fn response(a: std.mem.Allocator, fd: c_int) !Output {
+fn response(a: std.mem.Allocator, port: Port) !Output {
     var sizes: Response = undefined;
-    try receive(fd, std.mem.asBytes(&sizes));
+    try receive(port, std.mem.asBytes(&sizes));
     if (sizes.cursor_bytes > 0) {
         if (sizes.verdict_bytes != 0) return error.InvalidResponse;
-        const bytes = try recvAllocated(a, fd, sizes.cursor_bytes);
+        const bytes = try recvAllocated(a, port, sizes.cursor_bytes);
         const digest = @import("protean_content").digest(bytes);
         return .{ .cursor = .{ .bytes = bytes, .digest = digest } };
     }
     if (sizes.verdict_bytes == 0) return error.InvalidResponse;
-    const bytes = try recvAllocated(a, fd, sizes.verdict_bytes);
+    const bytes = try recvAllocated(a, port, sizes.verdict_bytes);
     defer a.free(bytes);
     var parsed = try std.json.parseFromSlice(C.Verdict, a, bytes, .{});
     defer parsed.deinit();
     return .{ .verdict = parsed.value };
 }
 
-fn trailer(a: std.mem.Allocator, fd: c_int) !?[]u8 {
+fn trailer(a: std.mem.Allocator, port: Port) !?[]u8 {
     if (comptime !replay_seam.enabled) return null;
     var size: u64 = undefined;
-    try receive(fd, std.mem.asBytes(&size));
+    try receive(port, std.mem.asBytes(&size));
     if (size == 0) return null;
-    return try recvAllocated(a, fd, size);
+    return try recvAllocated(a, port, size);
+}
+
+const Exchanged = struct {
+    output: Output = .{ .retry = .operational },
+    measured: ?[]u8 = null,
+
+    fn release(self: *Exchanged, a: std.mem.Allocator) void {
+        if (self.output == .cursor) a.free(self.output.cursor.bytes);
+        if (self.measured) |bytes| a.free(bytes);
+        self.* = .{};
+    }
+};
+
+fn exchange(a: std.mem.Allocator, port: Port, input: Input) Exchanged {
+    const flags = c.fcntl(port.fd, c.F_GETFL);
+    if (flags < 0 or c.fcntl(port.fd, c.F_SETFL, flags | c.O_NONBLOCK) < 0) return .{};
+    transmit(port, input) catch return .{};
+    const answered = response(a, port) catch return .{};
+    const measured = trailer(a, port) catch {
+        if (answered == .cursor) a.free(answered.cursor.bytes);
+        return .{};
+    };
+    return .{ .output = answered, .measured = measured };
+}
+
+fn conclude(port: Port, pid: c_int) bool {
+    var scratch: [256]u8 = undefined;
+    while (!port.stop.?.load(.acquire)) {
+        const count = c.read(port.fd, &scratch, scratch.len);
+        if (count > 0) continue;
+        port.settle(count, c.POLLIN) catch |err| {
+            if (err != error.Stopped) return false;
+            break;
+        };
+    }
+    _ = std.c.kill(pid, .KILL);
+    return true;
 }
 
 pub fn run(a: std.mem.Allocator, input: Input, cpu_us: u64, stalls: u64) !Finished {
+    return runUntil(a, input, cpu_us, stalls, &unstoppable);
+}
+
+pub fn runUntil(
+    a: std.mem.Allocator,
+    input: Input,
+    cpu_us: u64,
+    stalls: u64,
+    stop: *const std.atomic.Value(bool),
+) !Finished {
     std.debug.assert(cpu_us > 0 and cpu_us <= cpu_us_max);
+    if (stop.load(.acquire)) return error.Stopped;
     var child: c.struct_protean_replay_child = undefined;
     if (c.protean_replay_launch(cpu_us, watchdog(secondsOf(cpu_us), stalls), &child) != 0)
         return error.WorkerUnavailable;
-    var measured: ?[]u8 = null;
-    var output: Output = output: {
-        transmit(child.channel, input) catch break :output .{ .retry = .operational };
-        const answered = response(a, child.channel) catch break :output .{ .retry = .operational };
-        measured = trailer(a, child.channel) catch {
-            if (answered == .cursor) a.free(answered.cursor.bytes);
-            break :output .{ .retry = .operational };
-        };
-        break :output answered;
-    };
+    const port: Port = .{ .fd = child.channel, .stop = stop };
+    var exchanged = exchange(a, port, input);
+    const killed = conclude(port, child.pid);
     _ = c.close(child.channel);
     var cost: u64 = 0;
     const status = c.protean_replay_wait(child.pid, &cost);
+    if (killed or status != 0) exchanged.release(a);
+    if (killed) return error.Stopped;
     if (status != 0) {
-        if (output == .cursor) a.free(output.cursor.bytes);
-        if (measured) |bytes| a.free(bytes);
-        measured = null;
         const spent = status == 1 and child.restricted == 0 and
             cost >= cpu_us * std.time.ns_per_us / 2;
-        output = .{ .retry = if (status == 3) .hung else if (spent) .exhausted else .operational };
+        exchanged.output = .{
+            .retry = if (status == 3) .hung else if (spent) .exhausted else .operational,
+        };
     }
     return .{
-        .output = output,
+        .output = exchanged.output,
         .child_cpu = if (status >= 0) cost else null,
-        .measured = measured,
+        .measured = exchanged.measured,
     };
 }
 
@@ -191,9 +261,9 @@ fn verify(context: *anyopaque, digest: [32]u8) error{UnauthorizedCapsule}!void {
 fn worker() !void {
     const a = std.heap.c_allocator;
     var header: Header = undefined;
-    try receive(0, std.mem.asBytes(&header));
+    try receive(worker_port, std.mem.asBytes(&header));
     var measure: u64 = 0;
-    if (comptime replay_seam.enabled) try receive(0, std.mem.asBytes(&measure));
+    if (comptime replay_seam.enabled) try receive(worker_port, std.mem.asBytes(&measure));
     if (builtin.is_test and header.spin > 0) spinCpu(header.spin);
     if (builtin.is_test and header.kill == 1) _ = std.c.raise(.KILL);
     if (builtin.is_test and header.burn == 1) {
@@ -210,7 +280,7 @@ fn worker() !void {
         for (0..64) |_| if (std.c.nanosleep(&stall, &stall) == 0) break;
     }
     var parts: [4][]u8 = undefined;
-    for (&parts, header.sizes) |*part, size| part.* = try recvAllocated(a, 0, size);
+    for (&parts, header.sizes) |*part, size| part.* = try recvAllocated(a, worker_port, size);
     const host = try C.createHost(a, .{
         .prepared = 1,
         .runtime = 1,
@@ -242,8 +312,8 @@ fn worker() !void {
     if (result.verdict) |verdict| return sendVerdict(a, verdict, measured);
     const cursor = try C.saveReplay(host, replay, a);
     const reply: Response = .{ .cursor_bytes = cursor.len, .verdict_bytes = 0 };
-    try send(0, std.mem.asBytes(&reply));
-    try send(0, cursor);
+    try send(worker_port, std.mem.asBytes(&reply));
+    try send(worker_port, cursor);
     try sendTrailer(a, measured);
 }
 
@@ -266,8 +336,8 @@ fn sendVerdict(a: std.mem.Allocator, verdict: C.Verdict, measured: ?Measured) !v
     const bytes = try std.json.Stringify.valueAlloc(a, verdict, .{});
     defer a.free(bytes);
     const reply: Response = .{ .cursor_bytes = 0, .verdict_bytes = bytes.len };
-    try send(0, std.mem.asBytes(&reply));
-    try send(0, bytes);
+    try send(worker_port, std.mem.asBytes(&reply));
+    try send(worker_port, bytes);
     try sendTrailer(a, measured);
 }
 
@@ -275,13 +345,13 @@ fn sendTrailer(a: std.mem.Allocator, measured: ?Measured) !void {
     if (comptime !replay_seam.enabled) return;
     const slice = measured orelse {
         const empty: u64 = 0;
-        return send(0, std.mem.asBytes(&empty));
+        return send(worker_port, std.mem.asBytes(&empty));
     };
     const bytes = try std.json.Stringify.valueAlloc(a, slice, .{});
     defer a.free(bytes);
     const size: u64 = bytes.len;
-    try send(0, std.mem.asBytes(&size));
-    try send(0, bytes);
+    try send(worker_port, std.mem.asBytes(&size));
+    try send(worker_port, bytes);
 }
 
 export fn protean_replay_worker() callconv(.c) c_int {

@@ -88,7 +88,7 @@ pub fn Session(comptime Types: type) type {
             try jobs.wait(self.service.io, &self.mailbox, milliseconds);
         }
 
-        fn verifying(self: *const Self) bool {
+        pub fn verifying(self: *const Self) bool {
             const owner = self.service.certifier orelse return false;
             return owner.verifier.running();
         }
@@ -188,9 +188,13 @@ pub fn Session(comptime Types: type) type {
             return if (completion != .none and progress == .idle) .progressed else progress;
         }
 
+        pub fn stop(self: *Self) void {
+            if (!self.verifying()) return;
+            self.service.certifier.?.discardVerifications();
+        }
+
         pub fn park(self: *Self, frame: std.mem.Allocator) !void {
             if (self.busy()) return error.Busy;
-            if (self.service.certifier) |owner| try owner.drainVerifications();
             try self.service.park(frame);
         }
     };

@@ -74,11 +74,12 @@ pub fn Verifications(comptime Ticket: type) type {
                 const io = job.owner.io;
                 const started = threadCpu(io);
                 const input = job.input;
-                const done = runner.run(
+                const done = runner.runUntil(
                     allocator,
                     input.replay,
                     input.cpu_us,
                     input.stalls,
+                    &job.owner.stopping,
                 ) catch runner.Finished{ .output = .{ .retry = .operational }, .child_cpu = 0 };
                 job.result = .{ .finished = done, .thread_cpu = threadCpu(io) -| started };
                 job.phase.store(.finished, .release);
@@ -102,6 +103,7 @@ pub fn Verifications(comptime Ticket: type) type {
         io: std.Io,
         lock: std.Io.Mutex = .init,
         wake: ?Mailbox = null,
+        stopping: std.atomic.Value(bool) = .init(false),
         jobs: [jobs_max]?*Job = @splat(null),
 
         pub fn init(io: std.Io) Self {
@@ -180,11 +182,13 @@ pub fn Verifications(comptime Ticket: type) type {
         }
 
         pub fn discard(self: *Self) void {
+            self.stopping.store(true, .release);
             self.join();
             for (&self.jobs) |*slot| if (slot.*) |job| {
                 slot.* = null;
                 job.destroy();
             };
+            self.stopping.store(false, .release);
         }
     };
 }

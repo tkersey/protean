@@ -6931,6 +6931,67 @@ test "native_jobs. a refused job start prepares and realizes on the owner" {
     }
 }
 
+fn awakeMilliseconds() i64 {
+    return std.Io.Clock.awake.now(std.testing.io).toMilliseconds();
+}
+
+fn stalledSlice(run: *SliceRun) !certification.Slice {
+    const owner = run.held.service.certifier.?;
+    owner.probe.burn = 60 * std.time.ms_per_s;
+    VerifyHold.arm();
+    defer VerifyHold.disarm();
+    try run.issue();
+    try VerifyHold.reached();
+    const issued = try owner.slice(try onlyJob(owner));
+    VerifyHold.release();
+    try std.testing.io.sleep(.fromMilliseconds(300), .awake);
+    try std.testing.expect(owner.verifier.running());
+    return issued;
+}
+
+test "native_certification. the shutdown deadline kills a running replay and keeps its slice" {
+    const parent = std.testing.allocator;
+    var run: SliceRun = undefined;
+    try run.init("deadline-replay");
+    defer run.deinit();
+    const owner = run.held.service.certifier.?;
+    defer owner.probe.burn = 0;
+    const issued = try stalledSlice(&run);
+    var client: native.client.Client(Types) = .{ .service = &run.held.service };
+    var connection: native.testing.Connection(Types) = .{
+        .application = &run.held.fixture.application,
+        .instance = "deadline-replay",
+        .artifact_identity = @splat(0),
+        .client = &client,
+        .shutdown = .park,
+    };
+    var transport = try native.testing.Transport.init(parent, std.testing.io, connection.limits);
+    defer transport.deinit();
+    const start = transport.now();
+    var loop: native.testing.HostLoop(Types) = .{
+        .connection = &connection,
+        .transport = &transport,
+        .worker = &run.session,
+        .shutdown_at = start,
+        .writable = false,
+    };
+    var frame = std.heap.ArenaAllocator.init(parent);
+    defer frame.deinit();
+    try loop.progress(frame.allocator(), start, .park);
+    try std.testing.expect(loop.parked);
+    try std.testing.expectEqual(null, try loop.shutdown(frame.allocator(), start, .park));
+    const stopping = awakeMilliseconds();
+    const deadline = start + connection.limits.output_stall_ms;
+    try std.testing.expect(try loop.shutdown(frame.allocator(), deadline, .park) != null);
+    try std.testing.expect(awakeMilliseconds() - stopping < 3000);
+    try std.testing.expect(!owner.verifier.running());
+    for (owner.verifier.active()) |slot| try std.testing.expectEqual(null, slot);
+    const job = try onlyJob(owner);
+    try std.testing.expectEqual(.running, job.phase);
+    try std.testing.expectEqual(issued, try owner.slice(job));
+    try std.testing.expectEqual(issued.key, (try owner.ledger(job.task)).outstanding);
+}
+
 test "native_certification. interrupt, hang-up and termination signals stop a replay worker" {
     const c = native.testing.native_c;
     for ([_]std.c.SIG{ .INT, .HUP, .TERM }) |signal| {

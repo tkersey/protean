@@ -1158,6 +1158,7 @@ fn driveHuman(
     var session = try Session(Types).init(service);
     const slot = &session;
     defer {
+        slot.stop();
         if (slot.busy()) std.process.exit(2);
         slot.deinit() catch |err| {
             _ = reportFailure(err);
@@ -1170,9 +1171,10 @@ fn driveHuman(
         const frame = arena.allocator();
         const signals = interrupts.load(.acquire);
         const time = std.Io.Clock.awake.now(service.io).toMilliseconds();
-        if (signals > 1 or (shutdown_at != null and time - shutdown_at.? >= 5000)) std.process.exit(
-            2,
-        );
+        if (signals > 1 or (shutdown_at != null and time - shutdown_at.? >= 5000)) {
+            slot.stop();
+            std.process.exit(2);
+        }
         if (signals != 0 and shutdown_at == null) {
             shutdown_at = time;
             const digest = @import("store.zig").digest(operation_id);
@@ -1194,10 +1196,20 @@ fn driveHuman(
                     if (step == .idle) try slot.idleWait(.fromMilliseconds(20));
                     continue;
                 }
-                try service.park(frame);
-                return shutdown_at != null and try service.shutdownIncomplete(frame);
+                try slot.park(frame);
+                const incomplete = shutdown_at != null and try service.shutdownIncomplete(frame);
+                try awaitReplays(Types, slot, shutdown_at orelse time);
+                return incomplete;
             },
         }
+    }
+}
+fn awaitReplays(comptime Types: type, slot: *Session(Types), started: i64) !void {
+    while (slot.verifying()) {
+        const time = std.Io.Clock.awake.now(slot.service.io).toMilliseconds();
+        if (interrupts.load(.acquire) > 1 or time - started >= 5000) return slot.stop();
+        slot.mailbox.drain();
+        try slot.idleWait(.fromMilliseconds(20));
     }
 }
 var interrupts: std.atomic.Value(u32) = .init(0);
@@ -1578,6 +1590,7 @@ fn serve(
     defer if (worker) |slot| {
         // Unexpected failure with live I/O uses process-crash recovery. Never
         // release the namespace while a thread can still dispatch or publish.
+        slot.stop();
         if (slot.busy()) std.process.exit(74);
         slot.deinit() catch |err| {
             _ = reportFailure(err);
@@ -1655,7 +1668,10 @@ pub fn HostLoop(comptime Types: type) type {
                 self.shutdown_at = time;
                 self.connection.shutdown = .cancel;
             }
-            if (signals > 1) std.process.exit(2);
+            if (signals > 1) {
+                if (self.worker) |slot| slot.stop();
+                std.process.exit(2);
+            }
             // Owner work can take longer than the output stall interval. Give the
             // nonblocking writer an opportunity before classifying elapsed time as
             // backpressure. A blocked writer makes no progress and still expires.
@@ -1814,7 +1830,7 @@ pub fn HostLoop(comptime Types: type) type {
                         service.placementActive(),
                     ))
                 {
-                    if (!service.namespace.store.fenced) try service.park(frame);
+                    if (!service.namespace.store.fenced) try slot.park(frame);
                     self.parked = true;
                     if (self.code == 0 and try service.shutdownIncomplete(frame)) self.code = 2;
                 }
@@ -1858,12 +1874,18 @@ pub fn HostLoop(comptime Types: type) type {
             if (step != .idle) self.progressed = true;
             return step == .idle;
         }
-        fn shutdown(self: *@This(), frame: std.mem.Allocator, time: i64, mode: Shutdown) !?u8 {
+        pub fn shutdown(
+            self: *@This(),
+            frame: std.mem.Allocator,
+            time: i64,
+            mode: Shutdown,
+        ) !?u8 {
             if (self.shutdown_at) |start| {
                 if (time - start >= self.connection.limits.output_stall_ms) {
                     // A joined worker is the only ordinary path to releasing the
                     // lock. At the hard deadline process exit terminates all native
                     // threads together; durable DISPATCHING recovers as UNKNOWN.
+                    if (self.worker) |slot| slot.stop();
                     const worker_live = if (self.worker) |slot| slot.busy() else false;
                     const notice_pending = self.parked and
                         self.writable and
@@ -1895,6 +1917,8 @@ pub fn HostLoop(comptime Types: type) type {
                             self.code,
                         );
                     }
+                    const replaying = if (self.worker) |slot| slot.verifying() else false;
+                    if (replaying) return null;
                     if (!self.writable or self.transport.count == 0) return self.code;
                 }
             }

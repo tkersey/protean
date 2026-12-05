@@ -74,7 +74,12 @@ publication or export. In-process scheduling views can read the staged state.
 Discard derived views when the owning Store fences or its `validation_epoch`
 changes on rollback. One session may attach at a time. It must finish
 collecting its worker before `park` or `deinit`, and
-must be released before closing the service. Transport threads may queue inputs
+must be released before closing the service. `park` does not wait for
+certification replays; `verifying()` reports one still running. `deinit` waits
+for running replays and settles them. `stop()` kills and reaps running replays
+first and drops every unsettled verifier result: a probation or adaptive job is
+charged for the lost run and runs again, and a request hold is issued again when
+its task next reaches the gate. Transport threads may queue inputs
 but must not call owner operations concurrently.
 
 After the service closes, call `namespace.close()`. Its `close_status` tag
@@ -672,6 +677,14 @@ only `server.closed`. Pages contain at most the advertised `recovery_task_page`
 IDs and advance only after entering the output queue. Frame limits, backpressure,
 and the existing shutdown delivery deadline remain physical transport boundaries;
 they do not limit retained task count or remove durable recovery records.
+Parking does not wait for certification replays. After `server.closed` the
+stdio host stays up while a replay worker runs, until the shutdown delivery
+deadline; it then kills and reaps the worker and exits. The `run`, `resume`,
+`respond` and `cancel` commands wait for their replays at most 5 seconds from an
+interrupt, or from parking when there was none, and then stop them the same way.
+A stopped probation or adaptive job is charged for the lost run and runs again
+after restart; a stopped request hold is issued again when its task next reaches
+the gate.
 
 ### Explicit recovery
 
