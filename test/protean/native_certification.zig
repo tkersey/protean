@@ -6728,6 +6728,46 @@ test "native_concurrency. a realization stopped before its switch keeps the stor
     try std.testing.expectEqual(before.realization_revision + 1, after.realization_revision);
 }
 
+fn releaseHoldLater(io: std.Io) void {
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 10_000;
+    while (!SwitchHold.released.load(.acquire)) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) break;
+        io.sleep(.fromMilliseconds(1), .awake) catch break;
+    }
+    SwitchHold.released.store(true, .release);
+}
+
+test "native_concurrency. a realization running at park is abandoned and switches after reopen" {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const scratch = fixture.arena.allocator();
+    const io = std.testing.io;
+    const agent = try fixture.agent(0);
+    const before = try fixture.work(agent.base);
+    const command = try realizeCommand(scratch, before, agent.runtime);
+    const issuer: native.workspace.Subject = .{ .task = agent.base.task };
+    SwitchHold.arm(.started);
+    defer SwitchHold.disarm();
+    try std.testing.expectError(
+        error.PreparationPending,
+        realizeDeferred(&fixture.service, scratch, issuer, "approve-abandoned", command),
+    );
+    try SwitchHold.reached();
+    const releaser = try std.Thread.spawn(.{}, releaseHoldLater, .{io});
+    defer releaser.join();
+    const started = std.Io.Clock.awake.now(io).toMilliseconds();
+    try fixture.service.park(scratch);
+    const parked = std.Io.Clock.awake.now(io).toMilliseconds() - started;
+    SwitchHold.disarm();
+    try std.testing.expect(parked < 5_000);
+    try fixture.reopen();
+    try std.testing.expectEqualDeep(before, try fixture.work(agent.base));
+    _ = try fixture.service.workspaceRealize(scratch, "approve-abandoned", issuer.task, command);
+    const after = try fixture.work(agent.base);
+    try std.testing.expectEqual(before.realization_revision + 1, after.realization_revision);
+}
+
 test "native_concurrency. a committed switch reopens from the capsule the store holds" {
     var fixture: SwitchFixture = undefined;
     try fixture.init();

@@ -21,7 +21,8 @@
     ["held plan lets", "alternating within the bound", "full resident table", "switch enqueued after",
       "raced by a revision"],
     ["held realization lets", "realized switch stores", "switch queued before", "raced by a policy"],
-    ["realization stopped before", "committed switch reopens", "raced by a cancel"],
+    ["realization stopped before", "committed switch reopens", "raced by a cancel",
+      "realization running at park"],
     ["generated root workloads", "native_certification_transfer.test.", "native_promotion.", "native_owner_tests."],
     ["native_jobs."]
   ],

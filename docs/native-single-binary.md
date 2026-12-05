@@ -649,9 +649,12 @@ The issuing subject waits and the switched subject takes no turn meanwhile;
 other subjects keep running. After a commit the subject reopens from its
 committed checkpoint on the new runtime, never from the switch capsule, so its
 next turn is armed for certification. Shutdown closes the switch mailbox under its
-lock, answers every queued switch rejected and joins the jobs; a switch sent after
-that is rejected without waiting. Without a session the job runs on the owner
-thread.
+lock, answers every queued switch rejected and abandons the jobs still running
+without waiting for them; a switch sent after that is rejected without waiting.
+An abandoned job finishes on its own thread over its own copies of the inputs and
+frees itself; nothing it did is committed, so its command runs again when it is
+next issued, after the namespace reopens. Without a session the job runs on the
+owner thread.
 
 A held leaf does not prevent another task's pure steps, questions, inbox,
 saved replies, or legal cancellation. A ready leaf waits for the worker without

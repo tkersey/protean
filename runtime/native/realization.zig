@@ -242,10 +242,12 @@ pub const Order = struct {
     }
 };
 
-const Phase = enum(u8) { running, finished };
+const Phase = enum(u8) { running, finished, abandoned };
 
 pub const Job = struct {
     owner: *Realizations,
+    io: std.Io,
+    link: std.Io.Mutex = .init,
     order: Order,
     ticket: state.Digest,
     key: state.Digest,
@@ -260,20 +262,43 @@ pub const Job = struct {
     fn run(job: *Job) void {
         pass(.started);
         job.outcome = realize(job_allocator, job.input, .{ .context = job, .publish = relay });
+        job.link.lockUncancelable(job.io);
+        if (job.phase.load(.acquire) == .abandoned) {
+            job.link.unlock(job.io);
+            return job.destroy();
+        }
         job.phase.store(.finished, .release);
         job.owner.signal();
+        job.link.unlock(job.io);
     }
 
     fn relay(context: *anyopaque, publication: Publication) Decision {
         const job: *Job = @ptrCast(@alignCast(context));
         pass(.publishing);
         var request: Switch = .{ .job = job, .publication = publication };
-        if (!job.owner.enqueue(&request)) return .{
+        if (!job.enqueue(&request)) return .{
             .decision = .rejected,
             .failure = error.Shutdown,
         };
-        request.answered.waitUncancelable(job.owner.io);
+        request.answered.waitUncancelable(job.io);
         return request.answer;
+    }
+
+    fn enqueue(job: *Job, request: *Switch) bool {
+        job.link.lockUncancelable(job.io);
+        defer job.link.unlock(job.io);
+        if (job.phase.load(.acquire) == .abandoned) return false;
+        return job.owner.enqueue(request);
+    }
+
+    fn abandon(job: *Job) bool {
+        job.link.lockUncancelable(job.io);
+        defer job.link.unlock(job.io);
+        if (job.phase.load(.acquire) == .finished) return false;
+        if (job.thread) |thread| thread.detach();
+        job.thread = null;
+        job.phase.store(.abandoned, .release);
+        return true;
     }
 
     pub fn finished(job: *const Job) bool {
@@ -416,6 +441,7 @@ pub const Realizations = struct {
         errdefer owned.deinit();
         job.* = .{
             .owner = self,
+            .io = self.io,
             .order = owned,
             .ticket = ticket,
             .key = key,
@@ -454,7 +480,7 @@ pub const Realizations = struct {
         self.close();
         for (&self.jobs) |*slot| if (slot.*) |job| {
             slot.* = null;
-            job.destroy();
+            if (!job.abandon()) job.destroy();
         };
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
