@@ -447,8 +447,34 @@ fn crashBoundary(fault: promotion.Fault, expected: []const u8) !void {
 test "native_promotion. crash boundaries repair one generation and preserve intervening uses" {
     const expected = try cleanGeneration(std.testing.allocator);
     defer std.testing.allocator.free(expected);
-    for ([_]promotion.Fault{ .pending, .files, .renamed }) |fault|
+    for ([_]promotion.Fault{ .pending, .created, .files, .renamed }) |fault|
         try crashBoundary(fault, expected);
+}
+
+test "native_promotion. the returned roots path opens every exported entry" {
+    var fixture: base.IdentityFixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    var site: Site = undefined;
+    try site.open(&fixture, try fixture.path("state"), false);
+    defer site.close();
+    const artifact = try seedCrash(&site);
+    site.directory = try fixture.path("state/./../absent/../exports");
+    const exported = try site.run(.none);
+    try std.testing.expectError(
+        error.FileNotFound,
+        cwd().access(io, try fixture.path("absent"), .{}),
+    );
+    var roots = try cwd().openDir(io, exported.roots.?, .{ .iterate = true });
+    defer roots.close(io);
+    var entries = roots.iterate();
+    const expected = std.fmt.bytesToHex(artifact, .lower) ++ ".kar";
+    const entry = (try entries.next(io)) orelse return error.MissingRoot;
+    try std.testing.expectEqual(.file, entry.kind);
+    try std.testing.expectEqualStrings(expected, entry.name);
+    try std.testing.expect(try entries.next(io) == null);
+    const bytes = try read(site.a, roots, expected);
+    try std.testing.expectEqualSlices(u8, &artifact, &native.testing.digest(bytes));
 }
 
 fn refuseInside(site: *Site, destinations: []const []const u8) !void {

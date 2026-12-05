@@ -400,7 +400,12 @@ ascending SHA-256.
 The command prints one JSON line. An empty selection prints `{"entries":[]}`
 and leaves the destination and watermark untouched. Otherwise `generation`
 is the SHA-256 of the canonical `manifest.json`, `entries` lists artifact
-digests in rank order, and `roots` names the build input. Each generation holds
+digests in rank order, and `roots` names the build input. `roots` is an
+absolute path built from the components the command resolved: it drops `.`,
+drops each missing directory together with the `..` that follows it, and keeps
+the spelling of existing components, so it opens the directory the command
+wrote even when the destination names a missing directory and then leaves it,
+as `/srv/absent/../promotions` does. Each generation holds
 `manifest.json` beside `roots/<sha256>.kar`. The manifest names the preceding
 generation and approved root and records the three counts for each entry.
 Only the operator command writes generations.

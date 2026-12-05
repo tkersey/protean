@@ -16,7 +16,10 @@ const create_file: Dir.CreateFileOptions = .{ .exclusive = true, .permissions = 
 pub const promotion_limit = 4;
 pub const promotion_publications = 1_000;
 pub const promotion_sessions = 2;
-pub const Fault = if (builtin.is_test) enum { none, pending, files, renamed } else enum { none };
+pub const Fault = if (builtin.is_test)
+    enum { none, pending, created, files, renamed }
+else
+    enum { none };
 
 pub const Result = struct {
     entries: []const []const u8 = &.{},
@@ -202,8 +205,8 @@ pub fn exportGeneration(
             if (std.mem.eql(u8, prior, entry.name)) return error.InvalidManifest;
         name.* = entry.name;
     }
-    const roots = try std.fs.path.join(arena, &.{ directory, id, "roots" });
-    try located.create(owner.io);
+    const roots = try located.roots(arena, id);
+    try located.create(owner.io, fault);
     try outside(owner, located.found);
     const parent = located.found;
     if (c.flock(parent.handle, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
@@ -220,47 +223,64 @@ fn outside(owner: *cert.Owner, dir: Dir) !void {
 
 const Destination = struct {
     found: Dir,
-    missing: []const []const u8,
+    names: []const []const u8,
+    existing: usize,
 
-    fn create(self: *Destination, io: std.Io) !void {
-        for (self.missing) |name| {
+    fn roots(self: *const Destination, arena: Allocator, id: []const u8) ![]const u8 {
+        var parts: std.ArrayList([]const u8) = .empty;
+        try parts.append(arena, "/");
+        try parts.appendSlice(arena, self.names);
+        try parts.appendSlice(arena, &.{ id, "roots" });
+        return std.fs.path.join(arena, parts.items);
+    }
+
+    fn create(self: *Destination, io: std.Io, fault: Fault) !void {
+        for (self.names[self.existing..]) |name| {
             self.found.createDir(io, name, .fromMode(0o700)) catch |err| switch (err) {
                 error.PathAlreadyExists => {},
                 else => return err,
             };
-            try durability.persist(self.found.handle);
-            const next = try self.found.openDir(io, name, open_directory);
-            self.found.close(io);
-            self.found = next;
+            if (builtin.is_test and fault == .created) return error.Crash;
+            try descend(&self.found, io, try self.found.openDir(io, name, open_directory));
+            self.existing += 1;
         }
-        self.missing = &.{};
     }
 };
+
+fn descend(found: *Dir, io: std.Io, child: Dir) !void {
+    errdefer child.close(io);
+    try durability.persist(found.handle);
+    found.close(io);
+    found.* = child;
+}
 
 fn locate(arena: Allocator, io: std.Io, path: []const u8) !Destination {
     var found = try Dir.openDirAbsolute(io, "/", .{ .iterate = true });
     errdefer found.close(io);
-    var missing: std.ArrayList([]const u8) = .empty;
-    var names = std.mem.tokenizeScalar(u8, path, '/');
-    while (names.next()) |name| {
+    var names: std.ArrayList([]const u8) = .empty;
+    var existing: usize = 0;
+    var components = std.mem.tokenizeScalar(u8, path, '/');
+    while (components.next()) |name| {
         if (std.mem.eql(u8, name, ".")) continue;
-        if (missing.items.len != 0) {
+        if (names.items.len != existing) {
             if (std.mem.eql(u8, name, "..")) {
-                _ = missing.pop();
-            } else try missing.append(arena, name);
+                _ = names.pop();
+            } else try names.append(arena, name);
             continue;
         }
         const next = found.openDir(io, name, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => {
-                try missing.append(arena, name);
+                try names.append(arena, name);
                 continue;
             },
             else => return err,
         };
         found.close(io);
         found = next;
+        try names.append(arena, name);
+        existing += 1;
     }
-    return .{ .found = found, .missing = missing.items };
+    return .{ .found = found, .names = names.items, .existing = existing };
 }
 
 fn publish(
