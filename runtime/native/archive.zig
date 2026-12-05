@@ -6,6 +6,7 @@ const storage = @import("store.zig");
 const values = @import("values.zig");
 const json = @import("json.zig");
 const namespace = @import("namespace.zig");
+const durability = @import("durability.zig");
 const c = @import("native_c");
 const Sha256 = @import("protean_content").Sha256;
 
@@ -152,15 +153,14 @@ const Output = struct {
         self.bytes = next;
     }
     fn finish(self: *Output) !Exported {
-        if (c.fsync(self.fd) != 0) return error.StorageUnavailable;
+        try durability.persist(self.fd);
         // Atomic, no-replace publication on the same filesystem. A crash may
         // retain the private temporary hard link, not a partial final archive.
         if (c.linkat(self.directory, &self.temporary, self.directory, self.name.ptr, 0) != 0)
             return if (std.c.errno(-1) == .EXIST) error.AlreadyExists else error.StorageUnavailable;
-        if (c.fsync(self.directory) != 0) return error.StorageUnavailable;
-        if (c.unlinkat(self.directory, &self.temporary, 0) != 0 or
-            c.fsync(self.directory) != 0)
-            return error.StorageUnavailable;
+        try durability.persist(self.directory);
+        if (c.unlinkat(self.directory, &self.temporary, 0) != 0) return error.StorageUnavailable;
+        try durability.persist(self.directory);
         var digest: state.Digest = undefined;
         self.hash.final(&digest);
         return .{ .sha256 = digest, .bytes = self.bytes };
@@ -1678,9 +1678,8 @@ fn finishArchive(a: std.mem.Allocator, path: []const u8, output: *Output, replay
         ) or retained.bytes != output.bytes) return error.InvalidTransfer;
         // The interrupted writer may have linked before syncing the directory.
         // The offer can become durable only after both retained bytes and name.
-        if (c.fsync(retained.fd) != 0 or
-            c.fsync(output.directory) != 0)
-            return error.StorageUnavailable;
+        try durability.persist(retained.fd);
+        try durability.persist(output.directory);
         return .{ .sha256 = expected, .bytes = output.bytes };
     };
 }

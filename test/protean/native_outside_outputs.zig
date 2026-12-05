@@ -1,0 +1,145 @@
+const std = @import("std");
+const native = @import("protean_native");
+const base = @import("native_certification.zig");
+const expectCleanup = @import("workspace_test_support.zig").expectCleanup;
+const cert = native.certification;
+const Testing = native.testing.durability.Testing;
+const io = std.testing.io;
+const cwd = std.Io.Dir.cwd;
+
+const Synced = struct { external: usize, last: usize, commit: usize };
+
+fn synced(trace: *const Testing) !Synced {
+    var result: Synced = .{ .external = 0, .last = 0, .commit = 0 };
+    for (trace.events[0..trace.count], 1..) |event, index| {
+        if (std.mem.eql(u8, @tagName(event.point), "external")) {
+            try std.testing.expectEqual(.stable, event.action);
+            result.external += 1;
+            result.last = index;
+        }
+        if (event.point == .seal and event.action == .write) result.commit = index;
+    }
+    return result;
+}
+
+const Opened = struct {
+    namespace: native.Namespace,
+    service: base.IdentityFixture.Service,
+
+    fn open(self: *Opened, fixture: *base.IdentityFixture) !void {
+        self.namespace = try native.Namespace.open(
+            std.testing.allocator,
+            io,
+            try fixture.path("state"),
+        );
+        errdefer expectCleanup(self.namespace.close());
+        self.service = try fixture.open(&self.namespace, false);
+    }
+
+    fn close(self: *Opened, fixture: *base.IdentityFixture) void {
+        expectCleanup(self.service.close(fixture.arena.allocator()));
+        expectCleanup(self.namespace.close());
+    }
+};
+
+test "outside outputs. a promotion export full-syncs its files and directories before committing" {
+    var fixture: base.IdentityFixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    var opened: Opened = undefined;
+    try opened.open(&fixture);
+    defer opened.close(&fixture);
+    const store = &opened.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const artifact = (try store.putObject("durable export")).digest;
+    const pair: cert.Code = .{ .artifact = artifact, .compiler = @splat(4), .code = @splat(9) };
+    try store.putCertification(@backingInt(cert.Kind.artifact_usage), &artifact, std.mem.asBytes(
+        &cert.ArtifactUsage{
+            .artifact = artifact,
+            .publications = 1_000,
+            .sessions = 2,
+            .since = 1_000,
+            .last_session = @splat(23),
+        },
+    ));
+    const state: cert.PairState = .{
+        .pair = pair,
+        .ordinal = 1_000,
+        .publications = 1_000,
+        .compared_publications = cert.probation,
+        .agreements = cert.probation,
+        .executor = .compiled,
+    };
+    try store.putCertification(@backingInt(cert.Kind.pair), std.mem.asBytes(&pair), std.mem.asBytes(
+        &state,
+    ));
+    try opened.namespace.commit("outside-outputs.test-eligible");
+    var trace: Testing = .{};
+    Testing.active = &trace;
+    defer Testing.active = null;
+    const result = try native.testing.promotion.exportGeneration(
+        fixture.arena.allocator(),
+        opened.service.certifier.?,
+        opened.service.roots.source(),
+        try fixture.path("exports/generations"),
+        .none,
+    );
+    try std.testing.expectEqual(1, result.entries.len);
+    const counted = try synced(&trace);
+    try std.testing.expectEqual(7, counted.external);
+    try std.testing.expect(counted.last < counted.commit);
+}
+
+test "outside outputs. a checkpoint archive full-syncs its file and directory" {
+    var fixture: base.IdentityFixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    var opened: Opened = undefined;
+    try opened.open(&fixture);
+    defer opened.close(&fixture);
+    const service = &opened.service;
+    const task = try base.complete(service, fixture.parent, "archived", base.text("archived"));
+    var trace: Testing = .{};
+    Testing.active = &trace;
+    defer Testing.active = null;
+    var frame = std.heap.ArenaAllocator.init(fixture.parent);
+    defer frame.deinit();
+    _ = try opened.service.exportCheckpoint(
+        frame.allocator(),
+        task,
+        try fixture.path("checkpoint.par"),
+    );
+    try std.testing.expectEqual(3, (try synced(&trace)).external);
+}
+
+test "outside outputs. product code syncs only through the durability module" {
+    const a = std.testing.allocator;
+    const inventory = try cwd().readFileAlloc(io, "repo_zig_paths.txt", a, .unlimited);
+    defer a.free(inventory);
+    var paths = std.mem.tokenizeScalar(u8, inventory, '\n');
+    var scanned: usize = 0;
+    while (paths.next()) |path| {
+        if (!std.mem.startsWith(u8, path, "runtime/native/") or
+            std.mem.eql(u8, path, "runtime/native/durability.zig")) continue;
+        const source = try cwd().readFileAllocOptions(io, path, a, .unlimited, .of(u8), 0);
+        defer a.free(source);
+        var tokens = std.zig.Tokenizer.init(source);
+        var previous: std.zig.Token.Tag = .invalid;
+        var token = tokens.next();
+        while (token.tag != .eof) : (token = tokens.next()) {
+            const text = source[token.loc.start..token.loc.end];
+            if (token.tag == .identifier and (std.mem.eql(u8, text, "fsync") or
+                std.mem.eql(u8, text, "fdatasync") or
+                (previous == .period and std.mem.eql(u8, text, "sync"))))
+            {
+                const line = std.mem.count(u8, source[0..token.loc.start], "\n") + 1;
+                std.debug.print("{s}:{d} syncs outside durability.zig\n", .{ path, line });
+                return error.UnownedSync;
+            }
+            previous = token.tag;
+        }
+        scanned += 1;
+    }
+    try std.testing.expect(scanned > 0);
+}

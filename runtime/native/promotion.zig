@@ -4,6 +4,7 @@ const c = @import("native_c");
 const cert = @import("certification.zig");
 const storage = @import("store.zig");
 const namespace = @import("namespace.zig");
+const durability = @import("durability.zig");
 const Sha256 = @import("protean_content").Sha256;
 const Certification = @import("kosmos").Diagnostics.Certification;
 const Allocator = std.mem.Allocator;
@@ -227,7 +228,7 @@ const Destination = struct {
                 error.PathAlreadyExists => {},
                 else => return err,
             };
-            try syncDir(self.found);
+            try durability.persist(self.found.handle);
             const next = try self.found.openDir(io, name, open_directory);
             self.found.close(io);
             self.found = next;
@@ -289,11 +290,7 @@ fn publish(
         if (builtin.is_test and fault == .files) return error.Crash;
         try parent.renamePreserve(partial, parent, id, io);
     }
-    try syncDir(parent);
-}
-
-fn syncDir(dir: Dir) !void {
-    if (c.fsync(dir.handle) != 0) return error.StorageUnavailable;
+    try durability.persist(parent.handle);
 }
 
 const Sink = struct {
@@ -322,14 +319,14 @@ fn writeGeneration(
         const file = try roots.createFile(io, filename, create_file);
         defer file.close(io);
         try store.writeObject(ref, Sink{ .file = file, .io = io });
-        try file.sync(io);
+        try durability.persist(file.handle);
     }
-    try syncDir(roots);
+    try durability.persist(roots.handle);
     const file = try generation.createFile(io, "manifest.json", create_file);
     defer file.close(io);
     try file.writeStreamingAll(io, manifest);
-    try file.sync(io);
-    try syncDir(generation);
+    try durability.persist(file.handle);
+    try durability.persist(generation.handle);
 }
 
 fn verify(io: std.Io, generation: Dir, manifest: []const u8, names: []const []const u8) !void {

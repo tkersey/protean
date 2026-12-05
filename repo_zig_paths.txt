@@ -228,6 +228,7 @@ test/protean/native_certification.zig
 test/protean/native_certification_ahead.zig
 test/protean/native_certification_transfer.zig
 test/protean/native_notification.zig
+test/protean/native_outside_outputs.zig
 test/protean/native_owner_tests.zig
 test/protean/native_promotion.zig
 test/protean/native_recovery_crash.zig

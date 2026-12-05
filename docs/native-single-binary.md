@@ -289,6 +289,14 @@ its directory entry on creation. It rewrites and syncs the ready marker, removes
 any creation marker and syncs the directory before publishing the head. The
 read-only audit leaves recovery to a writer.
 
+Outputs written outside the namespace, namely promotion generations, checkpoint
+and placement archives and staged placement transfers, use one durability
+primitive for their files and the directories that name them: `F_FULLFSYNC` on
+macOS and `fsync` elsewhere. It runs before the operation that wrote them
+returns and before the namespace records them. If the file system refuses
+`F_FULLFSYNC`, that output falls back to a plain `fsync` without declaring
+degraded durability; a failed sync fails the operation.
+
 One durable SQLite commit advances the generation by one. The head is the SHA-256 of the domain
 `agent.native.store.batch.v1` followed by a zero byte, the parent head digest,
 the new generation, and the ordered transition labels. The generation and each
@@ -380,9 +388,9 @@ Only the operator command writes generations.
 
 Selection saves a pending manifest and opens the next counting interval in
 one transaction. That manifest fixes the eligibility and order for the pending
-generation. The command syncs the runtime files and manifest in a partial
-directory, renames it to the generation id, syncs the parent, then commits the
-watermark. After interruption, rerun the same command against the same directory.
+generation. The command full-syncs the runtime files, the manifest and the
+partial directory, renames it to the generation id, full-syncs the parent and
+every directory it created, then commits the watermark. After interruption, rerun the same command against the same directory.
 It rebuilds an unfinished directory or verifies the existing manifest, file
 set and hashes before committing. Publications settled during recovery count
 toward the next export. Two exporters sharing a destination take turns writing

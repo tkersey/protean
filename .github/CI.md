@@ -792,7 +792,9 @@ Each distinct image reopens through a new Protean process. The oracle checks
 the logical SQLite contents against the uninterrupted commit, the head and
 seal relation, and every acknowledgement and dispatched attempt observed in
 the trace. The replay samples pending-write combinations when more than three
-operations remain.
+operations remain. It models namespace storage only; promotion generations,
+archives and staged placement transfers written outside the namespace use the
+namespace's full sync but are not replayed.
 
 The scale matrix seeds 100 tasks per namespace, sends three SIGKILLs at
 seeded times for each of ten seeds, and allows 20 seconds for each reopen.

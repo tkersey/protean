@@ -14,6 +14,7 @@ pub const Point = enum {
     witness,
     held,
     keys,
+    external,
 };
 pub const Event = struct {
     point: Point,
@@ -49,6 +50,12 @@ fn attempt(fd: c_int, point: Point) c_int {
         }
     };
     return c.protean_native_sync(fd);
+}
+
+pub fn persist(fd: c_int) !void {
+    const result = attempt(fd, .external);
+    if (result < 0) return error.StorageUnavailable;
+    observe(.external, if (result == 0) .stable else .cached);
 }
 
 pub const Device = struct {
