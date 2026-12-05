@@ -83,8 +83,8 @@ pub fn Session(comptime Types: type) type {
         pub fn idleWait(self: *Self, duration: std.Io.Duration) !void {
             try self.barrier();
             for (self.slots) |*slot| if (slot.ready()) return;
-            const milliseconds = std.math.cast(c_int, duration.toMilliseconds()) orelse
-                std.math.maxInt(c_int);
+            const bounded = std.math.clamp(duration.toMilliseconds(), 0, std.math.maxInt(c_int));
+            const milliseconds: c_int = @intCast(bounded);
             try jobs.wait(self.service.io, &self.mailbox, milliseconds);
         }
 

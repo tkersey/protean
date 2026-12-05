@@ -6057,6 +6057,36 @@ test "public session wakes from an idle wait when a source render finishes" {
     try std.testing.expect(waited < 1000);
 }
 
+test "public session returns from an idle wait whose duration is negative" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    var session = try native.Session(FairTypes).init(&fixture.service);
+    defer expectCleanup(session.deinit());
+    const Mailbox = @TypeOf(session.mailbox);
+    const Wake = struct {
+        returned: std.atomic.Value(bool) = .init(false),
+
+        fn later(wake: *@This(), io: std.Io, mailbox: *const Mailbox) void {
+            for (0..2000) |_| {
+                if (wake.returned.load(.acquire)) break;
+                io.sleep(.fromMilliseconds(1), .awake) catch break;
+            }
+            mailbox.signal();
+        }
+    };
+    var wake: Wake = .{};
+    const waker = try std.Thread.spawn(.{}, Wake.later, .{ &wake, fixture.io, &session.mailbox });
+    defer waker.join();
+    defer wake.returned.store(true, .release);
+    const waiting = std.Io.Clock.awake.now(fixture.io).toMilliseconds();
+    try session.idleWait(.fromMilliseconds(-5));
+    const waited = std.Io.Clock.awake.now(fixture.io).toMilliseconds() - waiting;
+    try std.testing.expect(waited < 1000);
+}
+
 fn collectPreparationJobs(pool: *native.testing.preparation.Preparations) !void {
     const io = std.testing.io;
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 10_000;
