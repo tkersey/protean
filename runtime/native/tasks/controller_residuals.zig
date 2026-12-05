@@ -4,10 +4,11 @@ const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
 const kosmos = @import("kosmos");
 const json = @import("../json.zig");
 const values = @import("../values.zig");
+const cuts = @import("certified_publication.zig");
 const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
@@ -25,6 +26,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const controllerBinding = ControllerState.controllerBinding;
         const controllerRuntime = ControllerState.controllerRuntime;
         const controllerRuntimeAt = Realization.controllerRuntimeAt;
+        const Root = @import("root_execution.zig").Operations(Types, Self);
+        const blockedOccurrence = Root.blockedOccurrence;
         const dispatch = Worker.dispatch;
         const ensureOwnershipCapacity = Scheduling.ensureOwnershipCapacity;
         const interpretCapture = Worker.interpretCapture;
@@ -35,6 +38,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const replay = Records.replay;
         const requireArchiveRecord = Occurrences.requireArchiveRecord;
         const requireCustody = Lifecycle.requireCustody;
+        const release = Lifecycle.release;
         const retire = Lifecycle.retire;
         const snapshotRecord = Records.snapshotRecord;
         const store = Lifecycle.store;
@@ -146,15 +150,34 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             const binding =
                 try controllerBinding(self, a, parent, residual.controller);
-            const image = try store(self).object(a, binding.image, null);
-            var prepared = try self.program.prepare(self.allocator, image);
-            defer prepared.deinit();
+            const host = self.recordingHost();
+            const prepared = try self.prepareStoredProgram(a, binding.image);
+            defer task_types.releasePrepared(host, prepared);
             const checkpoint = try store(self).object(a, residual.checkpoint, null);
-            var candidate = try kosmos.Session.restore(self.allocator, &prepared, checkpoint);
-            defer candidate.deinit();
-            var actual = try kosmos.invocation.finishPublication(a, &candidate, .receipt, null);
-            defer actual.outcome.deinit();
-            defer self.allocator.free(actual.checkpoint.?);
+            const candidate = try host.restore(
+                prepared,
+                self.allocator,
+                checkpoint,
+                kosmos.stored_producer,
+                null,
+            ).result;
+            defer host.discardResident(candidate) catch @panic("invalid validation candidate");
+            const published = try host.publish(
+                candidate,
+                .{ .encoded = a },
+                .none,
+                .{ .quantum = 0, .checkpoint = .receipt },
+            ).result;
+            defer a.free(published.outcome.encoded);
+            const receipt = published.checkpoint.?;
+            defer self.allocator.free(receipt.state);
+            var outcome =
+                try data.invocation.decode(data.invocation.Outcome, a, published.outcome.encoded);
+            defer outcome.deinit();
+            const actual = .{
+                .outcome = .{ .record = outcome.value },
+                .checkpoint = @as(?[]const u8, receipt.state),
+            };
             try validateResidualOutcome(
                 self,
                 a,
@@ -334,7 +357,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             id: state.Digest,
             execution: u64,
             control: u64,
-            command: workspace.Command,
+            command: workspace.ResidualCommand,
         ) !Admission {
             const request = try operation(workspace.ResidualControlRequest, a, .{
                 .task = task_id,
@@ -375,13 +398,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             task_id: state.TaskId,
             value: state.ControllerResidual,
-            command: workspace.Command,
+            command: workspace.ResidualCommand,
         ) !?occurrence.Occurrence {
             var rearmed: ?occurrence.Occurrence = null;
+            if (command == .dispose and
+                (!value.cancellation_applied or value.current_occurrence == null))
+                return error.InvalidControl;
             if (value.current_occurrence) |current| {
                 var pending =
                     try record(self, occurrence.Occurrence, a, "occurrence", current, task_id);
                 defer pending.deinit();
+                if (command == .dispose) return try disposedCleanup(
+                    self,
+                    a,
+                    value,
+                    pending.value,
+                    command.dispose,
+                );
+                if (pending.value.state == .refused) return pending.value;
                 if (pending.value.state == .unknown or pending.value.state == .dispatching)
                     return error.UnsettledOccurrence;
                 if (command != .park and
@@ -398,6 +432,87 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
             return rearmed;
         }
+        pub fn disposedCleanup(
+            self: *Self,
+            a: std.mem.Allocator,
+            residual: anytype,
+            pending: occurrence.Occurrence,
+            disposition: workspace.ResidualDisposition,
+        ) !occurrence.Occurrence {
+            if (!residual.cancellation_applied or !std.meta.eql(
+                residual.current_occurrence,
+                disposition.occurrence,
+            ) or !std.meta.eql(pending.residual, residual.id) or
+                !std.meta.eql(pending.task, residual.task) or pending.work != null or
+                !std.meta.eql(pending.id, disposition.occurrence)) return error.StaleOccurrence;
+            if (pending.state != .refused or
+                !std.meta.eql(pending.state.refused.id, disposition.attempt))
+                return error.UnsettledOccurrence;
+            const encoded = try store(self).object(a, pending.request_object, null);
+            defer a.free(encoded);
+            var request = try data.invocation.decode(data.invocation.Request, a, encoded);
+            defer request.deinit();
+            if (!std.meta.eql(request.value.request_identity, pending.request))
+                return error.CorruptState;
+            var parent = try self.task(a, pending.task);
+            defer parent.deinit();
+            const image = try Root.occurrenceImage(self, a, parent.value, pending);
+            const entry = try self.handlers.resolve(request.value, image);
+            if (entry.declaration.kind != .leaf or entry.declaration.inference or
+                entry.declaration.capture == null) return error.InvalidControl;
+            var schema = try data.schema.decode(a, entry.resume_schema);
+            defer schema.deinit();
+            try data.schema.validateValue(a, schema.descriptor, disposition.value.bytes);
+            const bound = try data.invocation.encodeOwned(data.invocation.Result, a, .{
+                .request_identity = pending.request,
+                .value = disposition.value.bytes,
+            });
+            defer a.free(bound);
+            var next = pending;
+            next.state = .{ .settled_reply = .{
+                .attempt = disposition.attempt,
+                .reply = storage.digest(bound),
+            } };
+            return next;
+        }
+
+        fn retainDisposition(
+            self: *Self,
+            a: std.mem.Allocator,
+            next: occurrence.Occurrence,
+            disposition: workspace.ResidualDisposition,
+        ) !void {
+            const bound = try data.invocation.encodeOwned(data.invocation.Result, a, .{
+                .request_identity = next.request,
+                .value = disposition.value.bytes,
+            });
+            defer a.free(bound);
+            const reply = try store(self).putObject(bound);
+            if (!std.meta.eql(next.state.settled_reply.reply, reply.digest))
+                return error.CorruptState;
+            var saved = try record(
+                self,
+                state.Capture,
+                a,
+                "capture",
+                disposition.attempt,
+                next.task,
+            );
+            defer saved.deinit();
+            var capture = saved.value;
+            if (capture.disposition != .complete or capture.projection != null or
+                capture.response == null or !std.meta.eql(capture.occurrence, next.id))
+                return error.CorruptState;
+            capture.disposition = .operator_disposed;
+            try store(self).putRecord(
+                state.Capture,
+                "capture",
+                disposition.attempt,
+                next.task,
+                capture,
+            );
+        }
+
         fn commitResidualControl(
             self: *Self,
             a: std.mem.Allocator,
@@ -405,7 +520,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_id: []const u8,
             request: state.Digest,
             initial: state.ControllerResidual,
-            command: workspace.Command,
+            command: workspace.ResidualCommand,
             rearmed: ?occurrence.Occurrence,
         ) !Admission {
             var value = initial;
@@ -416,10 +531,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try ensureOwnershipCapacity(self, task_id);
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             value.control_revision = try std.math.add(u64, value.control_revision, 1);
-            value.schedule = if (command == .park) .parked else .queued;
-            value.blocker = null;
+            const refused = if (rearmed) |pending| pending.state == .refused else false;
+            value.schedule = if (command == .park or refused) .parked else .queued;
+            value.blocker = if (refused) .unavailable_environment else null;
             try store(self).begin();
             defer store(self).rollback();
+            if (command == .dispose) try retainDisposition(self, a, rearmed.?, command.dispose);
             if (rearmed) |pending| try store(self).putRecord(
                 occurrence.Occurrence,
                 "occurrence",
@@ -457,14 +574,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 } },
             );
             const subject: workspace.Subject = .{ .task = task_id, .residual = id };
-            if (command == .park) subjectRemove(self, subject) else {
+            if (value.schedule == .parked) subjectRemove(self, subject) else {
                 Scheduling.claim(self, task_id);
             }
             return admitted;
         }
         pub fn residualProvenance(
             value: state.ControllerResidual,
-        ) kosmos.RuntimeCapsule.Provenance {
+        ) kosmos.Capsule.Provenance {
             return .{ .execution = value.id, .custody = value.controller, .publication = .{
                 .digest = value.checkpoint.digest,
                 .bytes = value.checkpoint.bytes,
@@ -483,10 +600,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer saved.deinit();
             if (saved.value.execution_revision != active.execution_revision)
                 return error.CorruptState;
-            const capsule = try active.driver.retainCapsule(residualProvenance(saved.value));
+            const capsule = try active.driver.work.retainCapsule(residualProvenance(saved.value));
+            const attempt = try active.driver.work.openAttempt(self.allocator);
+            defer if (attempt) |held| self.allocator.free(held.record);
             const dependencies = try capsuleDependencies(a, capsule);
             defer a.free(dependencies);
-            const code = try active.driver.runtimeBytes(a);
+            const code = try active.driver.work.runtimeBytes(a);
             defer a.free(code);
             try store(self).begin();
             defer store(self).rollback();
@@ -496,6 +615,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .dependencies = .{ .items = dependencies },
                 .control = try store(self).putObject(active.root_control.?),
                 .guest_quantum = active.root_quantum,
+                .attempt = if (attempt) |held| try self.certifier.?.retain(held) else null,
+                .omission = active.driver.work.omission(),
             };
             try store(self).putRecord(
                 state.ControllerResidual,
@@ -507,30 +628,60 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try self.namespace.commit("controller.residual-suspend");
             self.active.?.outer_operation = saved.value.outer_operation.?.capsule;
         }
+        /// A residual turn whose retained attempt is on a fenced pair restarts
+        /// from the residual's checkpoint with its stored control.
+        fn restartResidual(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            value: state.ControllerResidual,
+            image: storage.Content,
+            runtime: kosmos.RuntimeArtifact,
+        ) !*evaluator.Driver {
+            const pending = value.outer_operation.?;
+            const checkpoint = try store(self).object(a, value.checkpoint, null);
+            defer a.free(checkpoint);
+            const control_bytes = try store(self).object(a, pending.control, null);
+            defer a.free(control_bytes);
+            var control = try contracts.decodeOwned(data.invocation.Control, a, control_bytes);
+            defer control.deinit();
+            return evaluator.Driver.openRestarted(
+                self.allocator,
+                self.recordingHost().package(),
+                image,
+                .{ .state = checkpoint },
+                runtime,
+                .{ .control = control.value, .quantum = pending.guest_quantum },
+                self.execution(.{ .task = parent.id, .work = value.id }),
+            );
+        }
         fn residualResident(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
             value: state.ControllerResidual,
         ) !*evaluator.Driver {
+            try Lifecycle.focus(self, a, .{ .task = parent.id, .residual = value.id });
             if (self.active) |active| {
                 if (std.meta.eql(active.task, parent.id) and active.subject == .residual and
                     std.meta.eql(active.subject.residual, value.id) and
-                    active.execution_revision == value.execution_revision) return active.driver;
+                    active.execution_revision == value.execution_revision)
+                    return active.driver.work;
                 try retire(self, a);
             }
-            const binding =
-                try controllerBinding(self, a, parent, value.controller);
+            const binding = try controllerBinding(self, a, parent, value.controller);
             const image = try store(self).objectContent(a, binding.image, null);
             defer a.free(image.bytes);
-            var runtime = try controllerRuntime(self, a, parent.id, binding.image, value.runtime);
-            defer runtime.deinit();
+            const host = self.recordingHost();
+            const runtime = try controllerRuntime(self, a, parent.id, binding.image, value.runtime);
+            defer task_types.releaseRuntime(host, runtime);
             var root_control: ?[]u8 = null;
             errdefer if (root_control) |bytes| self.allocator.free(bytes);
             var ready = false;
             const driver = if (value.outer_operation) |pending| blk: {
-                root_control =
-                    try store(self).object(self.allocator, pending.control, null);
+                root_control = try store(self).object(self.allocator, pending.control, null);
+                if (try Lifecycle.fencedAttempt(self, pending.attempt))
+                    break :blk try restartResidual(self, a, parent, value, image, runtime);
                 const capsule = try store(self).object(a, pending.capsule, null);
                 defer a.free(capsule);
                 ready = try validateControllerOperation(self, a, parent, pending, value, false);
@@ -538,10 +689,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     value: state.ControllerResidual,
                     fn claim(
                         context: *anyopaque,
-                        ref: kosmos.RuntimeCapsule.Reference,
-                        record_value: kosmos.RuntimeCapsule.Record,
-                        _: kosmos.RuntimeCapsule.Reference,
-                    ) !void {
+                        ref: kosmos.Capsule.Reference,
+                        record_value: kosmos.Capsule.Record,
+                        _: kosmos.Capsule.Reference,
+                    ) kosmos.Capsule.ClaimError!void {
                         const owner: *@This() = @ptrCast(@alignCast(context));
                         if (!std.meta.eql(
                             ref.digest,
@@ -549,36 +700,44 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ) or !std.meta.eql(
                             record_value.provenance,
                             residualProvenance(owner.value),
-                        )) return error.InvalidArchive;
+                        )) return error.UnauthorizedCapsule;
                     }
                 };
                 var owner: Owner = .{ .value = value };
+                const attempt = try Lifecycle.openAttempt(self, a, pending.attempt);
+                defer if (attempt) |held| a.free(held.record);
                 break :blk try evaluator.Driver.openCapsule(
                     self.allocator,
+                    host.package(),
                     image,
-                    &runtime,
+                    runtime,
                     capsule,
                     .{ .context = &owner, .claim = Owner.claim },
+                    attempt,
+                    pending.omission,
+                    self.execution(.{ .task = parent.id, .work = value.id }),
                 );
             } else blk: {
                 const checkpoint = try store(self).object(a, value.checkpoint, null);
                 defer a.free(checkpoint);
                 break :blk try evaluator.Driver.openSelected(
                     self.allocator,
+                    host.package(),
                     image,
                     .{ .state = checkpoint },
-                    &runtime,
+                    runtime,
+                    self.execution(.{ .task = parent.id, .work = value.id }),
                 );
             };
-            self.active = .{
+            Lifecycle.install(self, .{
                 .task = parent.id,
                 .subject = .{ .residual = value.id },
                 .execution_revision = value.execution_revision,
-                .driver = driver,
+                .driver = .{ .work = driver },
                 .root_control = root_control,
                 .root_cut_ready = ready,
                 .root_quantum = if (value.outer_operation) |pending| pending.guest_quantum else 0,
-            };
+            });
             return driver;
         }
         pub fn pumpControllerResidual(
@@ -628,6 +787,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             } else if (current) |item| switch (item.value.state) {
                 .ready => return try dispatch(self, a, parent, item.value),
                 .captured => return try interpretCapture(self, a, parent, item.value),
+                .refused => return try blockedOccurrence(
+                    self,
+                    a,
+                    parent,
+                    item.value,
+                    .unavailable_environment,
+                ),
                 .settled_reply => |reply| control = .{
                     .reply = try store(self).acquiredObject(a, reply.reply, null),
                 },
@@ -800,10 +966,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             driver: *evaluator.Driver,
             control: data.invocation.Control,
             consumed: ?occurrence.Occurrence,
-            publication: anytype,
+            released: cuts.Released,
             outcome: data.invocation.Outcome,
         ) !Step {
+            const publication = released.publication;
             var residual = initial;
+            residual.blocker = null;
             const task_id = parent.id;
             const id = residual.id;
             residual.cancellation_applied = residual.cancellation_applied or control == .cancel;
@@ -813,8 +981,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             residual.schedule = .queued;
             var value = parent;
             value.revision = try std.math.add(u64, value.revision, 1);
-            try store(self).begin();
-            defer store(self).rollback();
             residual.checkpoint = try store(self).putObject(publication.checkpoint);
             residual.outcome = try store(self).putObject(publication.outcome);
             if (consumed) |item| try store(self).putRecord(
@@ -825,6 +991,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 item,
             );
             try storeResidualOutcome(self, a, value, &residual, outcome);
+            if (self.certifier) |owner| try owner.settle(
+                .{ .task = task_id, .work = id },
+                residual.execution_revision,
+                publication.certified,
+                driver.source(),
+                released.comparison,
+            );
 
             const terminal = residual.outcome_kind == .completed or
                 residual.outcome_kind == .failed or
@@ -842,11 +1015,43 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.active.?.execution_revision = residual.execution_revision;
             if (terminal) {
                 subjectRemove(self, .{ .task = task_id, .residual = id });
-                try driver.close();
-                try driver.destroy();
-                self.active = null;
+                std.debug.assert(self.active.?.driver.work == driver);
+                try release(self, a, .close);
             }
             return .progressed;
+        }
+        fn rejectResidual(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: state.ControllerResidual,
+            decision: cuts.Decision,
+        ) !Step {
+            try retire(self, a);
+            var residual = initial;
+            residual.outer_operation = null;
+            if (decision == .restart or decision == .retry) {
+                _ = try residualResident(self, a, parent, residual);
+                return .progressed;
+            }
+            residual.blocker = decision.hold;
+            residual.schedule = .parked;
+            var value = parent;
+            value.revision = try std.math.add(u64, value.revision, 1);
+            try store(self).begin();
+            defer store(self).rollback();
+            try requireCustody(self, a, parent.id, null);
+            try store(self).putRecord(
+                state.ControllerResidual,
+                "controller_residual",
+                residual.id,
+                parent.id,
+                residual,
+            );
+            try residualProgressEvent(self, a, &value, residual);
+            try persist(self, a, value, parent.revision, "controller.residual-held", .preserve);
+            subjectRemove(self, .{ .task = parent.id, .residual = residual.id });
+            return .waiting;
         }
         fn advanceResidualController(
             self: *Self,
@@ -858,16 +1063,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             consumed: ?occurrence.Occurrence,
         ) !Step {
             if (!self.active.?.root_cut_ready) {
-                var progress = try driver.pump(65536);
-                defer progress.deinit();
+                const progress = try driver.pump(self.roots.baseQuantum());
                 if (progress == .suspended) return .progressed;
-                if (progress != .event or progress.event.value != .cut)
-                    return error.InvalidRuntimeProgress;
+                if (progress != .cut) return error.InvalidRuntimeProgress;
                 self.active.?.root_cut_ready = true;
             }
             const publication = try driver.drive(a, .none, 0);
             defer a.free(publication.outcome);
-            errdefer store(self).fence();
+            errdefer self.namespace.fence();
             self.allocator.free(self.active.?.root_control.?);
             self.active.?.root_control = null;
             self.active.?.root_cut_ready = false;
@@ -875,6 +1078,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try data.invocation.decode(data.invocation.Outcome, a, publication.outcome);
             defer outcome.deinit();
             if (outcome.value == .needs_capacity) return error.Capacity;
+            var decision = try cuts.begin(Types, self, a, .{
+                .task = parent.id,
+                .work = residual.id,
+            }, null, publication, false, .{
+                .revision = residual.execution_revision,
+                .control = evaluator.recordDigest(data.invocation.Control, control),
+                .control_revision = residual.control_revision,
+                .blocker = residual.blocker,
+                .cancel = control == .cancel,
+            });
+            defer decision.deinit();
+            defer store(self).rollback();
+            if (decision != .release)
+                return rejectResidual(self, a, parent, residual, decision);
             return publishResidualAdvance(
                 self,
                 a,
@@ -883,7 +1100,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 driver,
                 control,
                 consumed,
-                publication,
+                decision.release,
                 outcome.value,
             );
         }

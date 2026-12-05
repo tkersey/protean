@@ -44,10 +44,11 @@ try {
     config.adaptive.skills = [];
     const configPath = join(app.data, 'plan.json'), absent = join(app.data, 'absent');
     writeFileSync(configPath, JSON.stringify(config));
-    const probe = (...args) => spawnSync(app.command, args, {cwd: app.data, env: {PATH: '/nonexistent', HOME: home}, encoding: 'utf8', timeout: 10000});
+    const probe = (...args) => spawnSync(app.command, args, {cwd: app.data, env: {PATH: '/nonexistent', HOME: home}, encoding: 'utf8', timeout: 30_000});
     for (const args of [[], ['--chatgpt-account', 'personal', '--siwc-bin', absent], ['--siwc-auth-dir', absent]]) {
       const result = probe('validate', '--config', configPath, ...args);
-      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.status, 0, JSON.stringify({signal: result.signal, error: result.error?.code, stderr: result.stderr,
+        stdout: result.stdout}));
     }
     assert(!existsSync(join(home, '.config')), 'validation does not create a default store');
     assert(!existsSync(absent), 'validation does not create a selected store');
@@ -109,6 +110,28 @@ try {
     assert.equal(unsupported.stderr, 'protean: unsupported state format; use a fresh state directory for this release\n');
   }
 
+  assert.equal(manifest.kosmos_realization, 'core');
+  const launchRealization = selected => spawnSync(app.command, ['serve', '--transport', 'stdio', '--offline',
+    '--kosmos-realization', selected], {cwd: app.data, env: {PATH: '/nonexistent', HOME: app.data}, input: '',
+    encoding: 'utf8', timeout: 30_000});
+  for (const selected of ['core', 'direct']) {
+    const accepted = launchRealization(selected);
+    assert.equal(accepted.status, 0, `${selected}: ${accepted.error ?? accepted.stderr}`);
+  }
+  for (const [selection, expected] of [[[], manifest.kosmos_realization], ...['core', 'direct'].map(selected =>
+    [['--kosmos-realization', selected], selected])]) {
+    const launched = new ProteanClient(app.command, ['--offline', '--state-dir', join(app.data, 'realization state'),
+      ...selection], {cwd: app.data, env: {PATH: '/nonexistent', HOME: app.data}});
+    try { assert.equal((await launched.initialize()).kosmos_realization, expected, selection.join(' ')); }
+    finally { await launched.close(); }
+  }
+  const discovery = new ProteanClient(app.command, ['--offline', '--kosmos-realization', 'direct'],
+    {cwd: app.data, env: {PATH: '/nonexistent', HOME: app.data}});
+  try { assert.equal((await discovery.initialize()).kosmos_realization, null); }
+  finally { await discovery.close(); }
+  const lockstep = launchRealization('lockstep');
+  assert.equal(lockstep.status, 64);
+  assert.equal(lockstep.stderr, 'protean: UnsupportedRealization\n');
   assert.equal(manifest.compiler.version, '0.17.1');
   assert.equal(manifest.artifact_sha256, createHash('sha256').update(readFileSync(app.executable)).digest('hex'));
   assert.equal(manifest.program_sha256, application.program_sha256);

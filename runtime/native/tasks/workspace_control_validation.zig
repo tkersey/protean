@@ -26,7 +26,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             Observers.validateObserverSuccessionPublication;
         const validateRuntimeSwitch = Realization.validateRuntimeSwitch;
         const validateWorkspaceGuestWork = GuestValidation.validateWorkspaceGuestWork;
-        const workspaceRuntime = Programs.workspaceRuntime;
+        const workspaceRuntime = Programs.workspaceRuntimeMetadata;
         const workspaceStoppedAt = Access.workspaceStoppedAt;
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Access = @import("workspace_access.zig").Operations(Types, Self);
@@ -156,7 +156,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 null,
                             );
                             defer selected.deinit();
-                            required = selected.admitted.content.value.hooks.enabled();
+                            required = selected.hooks.enabled();
                         }
                         if (ctx.item.runtime_trace != required) return error.InvalidArchive;
                     } else if (ctx.command != null and ctx.command.? == .realize) {
@@ -179,10 +179,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                         try store(ctx.self).object(ctx.a, current_capsule, null);
                                     defer ctx.a.free(after_bytes);
                                     var previous =
-                                        try kosmos.RuntimeCapsule.read(ctx.a, before_bytes);
+                                        try task_types.readCapsule(ctx.a, before_bytes);
                                     defer previous.deinit();
                                     var current =
-                                        try kosmos.RuntimeCapsule.read(ctx.a, after_bytes);
+                                        try task_types.readCapsule(ctx.a, after_bytes);
                                     defer current.deinit();
                                     if (current.value.record.outer_revision <=
                                         previous.value.record.outer_revision or
@@ -198,7 +198,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             } else if (ctx.command == null or ctx.command.? != .pump)
                                 return error.InvalidArchive;
                         } else return error.InvalidArchive;
-                    } else if (!ctx.execution_changed and ctx.prior != null and
+                    } else if (!ctx.execution_changed and
+                        !state.Blocker.certification(ctx.actual.blocker) and ctx.prior != null and
                         ctx.prior.?.outer_operation != null)
                         return error.InvalidArchive;
                 }
@@ -224,7 +225,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.expected.policy = before.control.policy;
                         ctx.expected.cancellation = before.control.cancellation;
                         ctx.expected.blocker = before.control.blocker;
-                        if (ctx.execution_changed and ctx.expected.blocker == .observation_blocked)
+                        const cleared = ctx.expected.blocker == .observation_blocked or
+                            state.Blocker.certification(ctx.expected.blocker);
+                        if (ctx.execution_changed and cleared)
                             ctx.expected.blocker = null;
                         ctx.expected.schedule = before.control.schedule;
                         if (ctx.actual.instrument != before.control.instrument or
@@ -347,7 +350,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const capsule_bytes =
                         try store(ctx.self).object(ctx.a, ctx.item.runtime_capsule.?, null);
                     defer ctx.a.free(capsule_bytes);
-                    var capsule = try kosmos.RuntimeCapsule.read(ctx.a, capsule_bytes);
+                    var capsule = try task_types.readCapsule(ctx.a, capsule_bytes);
                     defer capsule.deinit();
                     if (!same(@tagName(capsule.value.record.kind), @tagName(selection.level)))
                         return error.InvalidArchive;
@@ -367,6 +370,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         selection.base_quantum == 0 or
                         selection.base_quantum > 1048576)
                         return error.InvalidArchive;
+                    if (ctx.held(before)) return;
                     if (ctx.execution_changed) {
                         ctx.expected.schedule = publicationSchedule(ctx.expected);
                     } else if (ctx.guarded_progress) {
@@ -424,11 +428,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
                 fn commandGuard(ctx: *@This(), decoded: workspace.PublicationCommand) !void {
                     const before = ctx.prior orelse return error.InvalidArchive;
-                    try validateGuardSelection(ctx.item, before, decoded);
+                    try validateGuardSelection(
+                        ctx.self,
+                        ctx.a,
+                        ctx.parent.id,
+                        ctx.item,
+                        before,
+                        decoded,
+                    );
                 }
 
                 fn spontaneous(ctx: *@This()) !void {
                     const before = ctx.prior orelse return error.InvalidArchive;
+                    if (ctx.item.control_revision == before.control_revision and
+                        ctx.held(before)) return;
                     if (ctx.item.execution_revision > before.execution_revision) {
                         if (ctx.item.control_revision != before.control_revision)
                             return error.InvalidArchive;
@@ -490,7 +503,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     }
                 }
 
+                fn held(ctx: *@This(), before: state.WorkPublication) bool {
+                    if (!state.Blocker.certification(ctx.actual.blocker) or ctx.execution_changed or
+                        ctx.item.outer_operation != null or
+                        ctx.actual.delivery != before.control.delivery) return false;
+                    ctx.expected.blocker = ctx.actual.blocker;
+                    ctx.expected.schedule = .parked;
+                    return true;
+                }
+
                 fn equalObservation(ctx: *@This()) !void {
+                    if (ctx.prior == null and state.Blocker.certification(ctx.actual.blocker)) {
+                        if (ctx.actual.outcome != .progressed or ctx.item.guest_work != 0 or
+                            ctx.actual.delivery != null) return error.InvalidArchive;
+                        ctx.expected.blocker = ctx.actual.blocker;
+                        ctx.expected.schedule = .parked;
+                    }
                     const expected_bytes = try contracts.encodeOwned(
                         workspace.ControlObservation,
                         ctx.a,
@@ -507,6 +535,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     before: state.WorkPublication,
                     advanced: bool,
                 ) !void {
+                    if (ctx.item.control_revision == before.control_revision and
+                        ctx.held(before)) return;
                     if (!advanced and ctx.guarded_progress) {
                         if (ctx.item.control_revision != before.control_revision or
                             ctx.actual.delivery != before.control.delivery)
@@ -561,9 +591,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             ctx.expected.delivery = delegated.delivery;
                             ctx.expected.schedule = delegated.schedule;
                         },
+                        .cancel_unknown => |selected| {
+                            if (before.control.delivery != .unknown) return error.InvalidArchive;
+                            if (ctx.expected.cancellation == null)
+                                ctx.expected.cancellation = selected.reason;
+                            if (ctx.held(before)) return;
+                            if (!advanced) return error.InvalidArchive;
+                            ctx.expected.schedule = publicationSchedule(ctx.expected);
+                        },
                         .cancel => |reason| {
                             if (ctx.expected.cancellation == null)
                                 ctx.expected.cancellation = reason;
+                            if (ctx.held(before)) return;
                             if (advanced) {
                                 ctx.expected.schedule = publicationSchedule(ctx.expected);
                             } else if (ctx.actual.blocker == .observation_blocked) {
@@ -609,7 +648,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         // A dispatch/interpretation rejection records an actual
                         // environmental diagnostic, not an execution result.
                         if (ctx.actual.delivery != .ready and ctx.actual.delivery != .captured and
-                            ctx.actual.delivery != .unknown)
+                            ctx.actual.delivery != .unknown and ctx.actual.delivery != .refused)
                             return error.InvalidArchive;
                         ctx.expected.blocker = ctx.actual.blocker;
                         ctx.expected.schedule = .parked;
@@ -617,6 +656,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .dispatching => {
                             ctx.expected.schedule = .active;
                             ctx.expected.blocker = null;
+                        },
+                        .refused => {
+                            if (before.control.delivery != .captured) return error.InvalidArchive;
+                            const cancel = ctx.actual.cancellation != null and
+                                !ctx.actual.cancellation_applied;
+                            ctx.expected.schedule =
+                                if (cancel and before.control.schedule != .parked)
+                                    .queued
+                                else
+                                    .parked;
+                            ctx.expected.blocker = if (cancel) null else .unavailable_environment;
                         },
                         .captured, .settled_reply => {
                             ctx.expected.schedule =

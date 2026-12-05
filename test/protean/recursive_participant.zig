@@ -570,75 +570,132 @@ fn checkExecutionRequest(
     try std.testing.expectEqualSlices(u8, payload, request.binding.payload);
 }
 
+fn publishExecution(
+    comptime kosmos: type,
+    host: *kosmos.Host,
+    arena: std.mem.Allocator,
+    resident: kosmos.Resident,
+    control: data.invocation.Control,
+    options: kosmos.Publish,
+) !data.invocation.Outcome {
+    const published = try host.publish(resident, .{ .encoded = arena }, control, options).result;
+    const outcome = try data.invocation.decode(
+        data.invocation.Outcome,
+        arena,
+        published.outcome.encoded,
+    );
+    return outcome.value;
+}
+
 fn restoreExecution(
     comptime kosmos: type,
     allocator: std.mem.Allocator,
-    prepared: *const kosmos.Prepared,
-    session: *?kosmos.Session,
+    arena: std.mem.Allocator,
+    host: *kosmos.Host,
+    prepared: kosmos.Prepared,
+    resident: *kosmos.Resident,
+    original: data.invocation.Request,
 ) ![32]u8 {
-    var original = try session.*.?.pendingRequest(allocator);
-    defer original.deinit();
-    const checkpoint = try session.*.?.checkpoint(allocator);
+    const checkpoint = (try host.takeCheckpoint(resident.*, allocator, null).result).state;
     defer allocator.free(checkpoint);
-    session.*.?.deinit();
-    session.* = null;
-    session.* = try kosmos.Session.restore(allocator, prepared, checkpoint);
-    var restored = try session.*.?.pendingRequest(allocator);
-    defer restored.deinit();
-    try std.testing.expectEqualDeep(original.request, restored.request);
-    try std.testing.expectEqualSlices(u8, checkpoint, restored.state);
-    return restored.request.request_identity;
+    resident.* = try host.restore(
+        prepared,
+        allocator,
+        checkpoint,
+        kosmos.packaged_root,
+        null,
+    ).result;
+    try std.testing.expectEqualStrings(
+        @tagName(@import("fixture_lane").realization),
+        @tagName(try kosmos.Diagnostics.realization(host, resident.*)),
+    );
+    const observed = try publishExecution(
+        kosmos,
+        host,
+        arena,
+        resident.*,
+        .none,
+        .{ .quantum = 0, .checkpoint = .inline_state },
+    );
+    if (observed != .requested) return error.UnexpectedRecursiveOutcome;
+    const restored = try data.invocation.decode(
+        data.invocation.Request,
+        arena,
+        observed.requested.request,
+    );
+    try std.testing.expectEqualDeep(original, restored.value);
+    try std.testing.expectEqualSlices(u8, checkpoint, observed.requested.state.?);
+    return restored.value.request_identity;
 }
 
 fn runExecution(
     comptime kosmos: type,
     allocator: std.mem.Allocator,
-    prepared: *const kosmos.Prepared,
+    host: *kosmos.Host,
+    prepared: kosmos.Prepared,
     repeated: bool,
     restore: bool,
 ) !u64 {
     const arguments = try protean.contracts.encodeOwned(Input, allocator, executionInput());
     defer allocator.free(arguments);
-    var session: ?kosmos.Session = try kosmos.Session.start(allocator, prepared, arguments);
-    defer if (session) |*live| live.deinit();
+    var resident = try host.start(prepared, allocator, arguments, null).result;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
     const requests: []const ExecutionRequest = if (repeated)
         &.{ .first_read, .first_model, .second_read, .second_model, .idle }
     else
         &.{ .first_read, .first_model, .idle };
     var answered: usize = 0;
-    for (0..128) |_| switch (try session.?.run(65536)) {
-        .progressed => {},
-        .requested => {
-            try std.testing.expect(answered < requests.len);
-            var request = try session.?.pendingRequest(allocator);
-            defer request.deinit();
-            try checkExecutionRequest(allocator, requests[answered], request.request);
-            const identity = if (restore)
-                try restoreExecution(kosmos, allocator, prepared, &session)
-            else
-                request.request.request_identity;
-            const reply = try executionReply(allocator, requests[answered]);
-            defer allocator.free(reply);
-            const response = try data.invocation.encodeOwned(data.invocation.Result, allocator, .{
-                .request_identity = identity,
-                .value = reply,
-            });
-            defer allocator.free(response);
-            try session.?.answer(response);
-            answered += 1;
-        },
-        .completed => |value| {
-            try std.testing.expectEqual(requests.len, answered);
-            var result = try protean.contracts.decodeOwned(
-                u64,
-                allocator,
-                try session.?.bytes(&value),
-            );
-            defer result.deinit();
-            return result.value;
-        },
-        else => return error.UnexpectedRecursiveOutcome,
-    };
+    var control: data.invocation.Control = .none;
+    for (0..128) |_| {
+        const outcome = try publishExecution(
+            kosmos,
+            host,
+            arena.allocator(),
+            resident,
+            control,
+            .{ .quantum = 65536 },
+        );
+        control = .none;
+        switch (outcome) {
+            .progressed => {},
+            .requested => |pending| {
+                try std.testing.expect(answered < requests.len);
+                const request = try data.invocation.decode(
+                    data.invocation.Request,
+                    arena.allocator(),
+                    pending.request,
+                );
+                try checkExecutionRequest(allocator, requests[answered], request.value);
+                const identity = if (restore) try restoreExecution(
+                    kosmos,
+                    allocator,
+                    arena.allocator(),
+                    host,
+                    prepared,
+                    &resident,
+                    request.value,
+                ) else request.value.request_identity;
+                const reply = try executionReply(allocator, requests[answered]);
+                defer allocator.free(reply);
+                const response = try data.invocation.encodeOwned(
+                    data.invocation.Result,
+                    arena.allocator(),
+                    .{ .request_identity = identity, .value = reply },
+                );
+                control = .{ .reply = response };
+                answered += 1;
+            },
+            .completed => |value| {
+                try std.testing.expectEqual(requests.len, answered);
+                var result = try protean.contracts.decodeOwned(u64, allocator, value);
+                defer result.deinit();
+                try host.close(resident);
+                return result.value;
+            },
+            else => return error.UnexpectedRecursiveOutcome,
+        }
+    }
     return error.RecursiveExecutionBudgetExceeded;
 }
 
@@ -655,17 +712,24 @@ pub fn nativeExecution(comptime kosmos: type) !void {
         defer compiled.deinit();
         const image = try allocator.alloc(
             u8,
-            try data.program_image.encodedLength(compiled.program),
+            try data.program_image.encodedLength(compiled.image()),
         );
         defer allocator.free(image);
-        _ = try compiled.encode(allocator, image);
-        var prepared = try kosmos.Prepared.init(allocator, image);
-        defer prepared.deinit();
-        const uninterrupted = try runExecution(kosmos, allocator, &prepared, repeated, false);
+        _ = try data.program_image.encode(allocator, compiled.image(), image);
+        const host = try kosmos.Host.create(allocator, .{
+            .prepared = 1,
+            .resident = 2,
+            .runtime = 0,
+        });
+        defer host.destroy() catch |err| {
+            std.debug.panic("recursive host destruction failed: {s}", .{@errorName(err)});
+        };
+        const prepared = try @import("invocation.zig").prepare(host, allocator, image);
+        const uninterrupted = try runExecution(kosmos, allocator, host, prepared, repeated, false);
         try std.testing.expectEqual(@as(u64, if (repeated) 59 else 33), uninterrupted);
         try std.testing.expectEqual(
             uninterrupted,
-            try runExecution(kosmos, allocator, &prepared, repeated, true),
+            try runExecution(kosmos, allocator, host, prepared, repeated, true),
         );
     }
 }

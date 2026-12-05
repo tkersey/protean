@@ -6,7 +6,8 @@ const contracts = @import("protean_contracts");
 const values = @import("values.zig");
 const json = @import("json.zig");
 const state = @import("state.zig");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
+const kosmos = @import("kosmos");
 pub const ObjectReference = state.Reference;
 
 /// Read-only projection interface. Generic readers cannot establish retention
@@ -186,6 +187,170 @@ pub const ProjectionReferences = struct {
 pub fn opaqueProjection(_: std.mem.Allocator, _: []const []const u8) ![]Dependency {
     return &.{};
 }
+pub const CaptureVerdict = union(enum) {
+    accepted: Projection,
+    refused,
+
+    pub fn decodingFailure(err: contracts.Error) contracts.Error!CaptureVerdict {
+        return switch (err) {
+            error.Truncated,
+            error.InvalidLength,
+            error.InvalidValue,
+            error.InvalidUtf8,
+            error.InvalidTag,
+            error.NonCanonical,
+            => .refused,
+            else => err,
+        };
+    }
+};
+
+pub const SendGate = struct {
+    const staged = 0;
+    const fenced = std.math.maxInt(u64);
+    const Signal = enum(u32) { held, waiting, released };
+    handoff: std.Io.RwLock = .init,
+    generation: u64 = staged,
+    signal: std.atomic.Value(Signal) = .init(.held),
+    io: ?std.Io = null,
+    authorized: ?*Send = null,
+
+    pub const Send = struct {
+        gate: ?*SendGate = null,
+        attempt: [32]u8 = undefined,
+        handed: bool = false,
+        next: ?*Send = null,
+
+        pub fn retire(send: *Send) void {
+            const gate = send.gate orelse return;
+            var link = &gate.authorized;
+            while (link.*) |item| : (link = &item.next) {
+                if (item != send) continue;
+                link.* = send.next;
+                break;
+            }
+            send.* = .{};
+        }
+    };
+
+    pub fn authorize(self: *SendGate, send: *Send, attempt: [32]u8) void {
+        send.retire();
+        send.* = .{ .gate = self, .attempt = attempt, .next = self.authorized };
+        self.authorized = send;
+    }
+
+    pub fn hold(self: *SendGate) void {
+        self.publish(staged);
+    }
+
+    fn publish(self: *SendGate, next: u64) void {
+        if (self.generation == fenced or self.generation == next) return;
+        if (self.io) |io| self.handoff.lockUncancelable(io);
+        defer if (self.io) |io| self.handoff.unlock(io);
+        self.advance(next);
+    }
+
+    fn advance(self: *SendGate, next: u64) void {
+        self.generation = next;
+        if (self.signal.swap(if (next == staged) .held else .released, .release) == .waiting)
+            self.io.?.futexWake(Signal, &self.signal.raw, std.math.maxInt(u32));
+    }
+
+    pub fn close(self: *SendGate, held: [][32]u8) usize {
+        if (self.generation == fenced) return 0;
+        if (self.io) |io| self.handoff.lockUncancelable(io);
+        defer if (self.io) |io| self.handoff.unlock(io);
+        self.advance(fenced);
+        var count: usize = 0;
+        var item = self.authorized;
+        while (item) |send| : (item = send.next) {
+            if (send.handed or count == held.len) continue;
+            held[count] = send.attempt;
+            count += 1;
+        }
+        return count;
+    }
+
+    pub fn seal(self: *SendGate, generation: u64) void {
+        std.debug.assert(generation <= std.math.maxInt(i64));
+        self.publish(generation + 1);
+    }
+
+    pub fn deliver(
+        self: *SendGate,
+        call: OriginalCall,
+        ctx: Context,
+        sealed_at: u64,
+        send: *Send,
+        invoked: *bool,
+        observed_hold: ?*std.Io.Event,
+    ) !Acquisition {
+        std.debug.assert(sealed_at > 0 and send.gate == self);
+        const io = ctx.io;
+        while (true) { // tiger: event-loop
+            try self.handoff.lockShared(io);
+            const value = self.generation;
+            if (value != staged and value != fenced and value - 1 >= sealed_at)
+                return call.receive(ctx, &self.handoff, send, invoked);
+            if (value == staged) self.signal.store(.waiting, .release);
+            self.handoff.unlockShared(io);
+            if (value == fenced) return error.StorageUnavailable;
+            if (value != staged) return error.Unsealed;
+            if (observed_hold) |event| event.set(io);
+            try io.futexWait(Signal, &self.signal.raw, .waiting);
+        }
+    }
+};
+
+pub const OriginalCall = struct {
+    adapter: union(enum) {
+        capture: @TypeOf(@as(CaptureAdapter, undefined).acquire),
+        invoke: *const fn (Context, []const u8) anyerror![]u8,
+    },
+    bytes: []const u8,
+
+    pub fn init(
+        decl: *const Declaration,
+        prepared: ?[]const u8,
+        payload: []const u8,
+    ) !OriginalCall {
+        if (decl.capture) |capture| return .{
+            .adapter = .{ .capture = capture.acquire },
+            .bytes = prepared orelse return error.InvalidPreparedRequest,
+        };
+        return .{ .adapter = .{ .invoke = decl.invoke.? }, .bytes = prepared orelse payload };
+    }
+
+    fn receive(
+        call: OriginalCall,
+        ctx: Context,
+        handoff: *std.Io.RwLock,
+        send: *SendGate.Send,
+        invoked: *bool,
+    ) !Acquisition {
+        return switch (call.adapter) {
+            .capture => |capture| capture(accept(ctx, handoff, send, invoked), call.bytes),
+            .invoke => |invoke| .{ .captured = try invoke(
+                accept(ctx, handoff, send, invoked),
+                call.bytes,
+            ) },
+        };
+    }
+
+    fn accept(
+        ctx: Context,
+        handoff: *std.Io.RwLock,
+        send: *SendGate.Send,
+        invoked: *bool,
+    ) Context {
+        std.debug.assert(!invoked.* and !send.handed);
+        send.handed = true;
+        invoked.* = true;
+        handoff.unlockShared(ctx.io);
+        return ctx;
+    }
+};
+
 pub const CaptureAdapter = struct {
     dependencies: DependencyDecoder,
     prepare: *const fn (ProjectionContext, []const u8) anyerror![]u8,
@@ -196,7 +361,14 @@ pub const CaptureAdapter = struct {
         []const u8,
         []const u8,
         []const u8,
-    ) anyerror!Projection,
+    ) anyerror!CaptureVerdict,
+
+    pub fn operation(self: CaptureAdapter) state.AttemptOperation {
+        return if (self.acquire == @import("workspace_instrument.zig").acquireFrozen)
+            .frozen_capture
+        else
+            .environment;
+    }
 };
 pub const Acquisition = union(enum) {
     captured: []const u8,
@@ -365,8 +537,9 @@ pub const Context = struct {
     authority: *const Authority,
     task_id: []const u8,
     profile: []const u8,
-    /// Application/environment handles only; no evaluator handle is supplied.
     environment: ?*anyopaque,
+    checks: *kosmos.Checks,
+    tools: ?*@import("tool_construction.zig").Runner = null,
     cancellation: ?*const std.atomic.Value(bool) = null,
     pub fn checkCancellation(self: Context) error{Canceled}!void {
         if (self.cancellation) |flag| if (flag.load(.acquire)) return error.Canceled;

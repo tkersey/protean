@@ -1,11 +1,11 @@
 //! Sole native task/occurrence mutation owner. Front ends submit ordinary typed
-//! inputs; workers return acquired bytes. Neither can drive a Kosmos resident.
+//! inputs; workers return acquired bytes.
 const std = @import("std");
 const contracts = @import("protean_contracts");
 const state = @import("state.zig");
 const occurrence = @import("occurrence.zig");
 const Namespace = @import("namespace.zig").Namespace;
-const evaluator = @import("driver.zig");
+const evaluator = @import("protean_evaluator");
 const kosmos = @import("kosmos");
 const registry = @import("registry.zig");
 const discovery = @import("discovery.zig");
@@ -15,6 +15,7 @@ const workspace = @import("workspace_state.zig");
 const wc = contracts.workspace;
 const construction = @import("program_construction.zig");
 const archive_api = @import("archive.zig");
+const certification = @import("certification.zig");
 
 const task_types = @import("tasks/types.zig");
 
@@ -26,6 +27,7 @@ pub const Admission = task_types.Admission;
 pub const RecoveryAvailability = task_types.RecoveryAvailability;
 pub const Status = task_types.Status;
 pub const Work = task_types.Work;
+pub const Attempts = task_types.Attempts;
 pub const WorkResult = task_types.WorkResult;
 pub const Step = task_types.Step;
 pub const DispatchGate = task_types.DispatchGate;
@@ -42,11 +44,18 @@ const Active = task_types.Active;
 const CompilerFact = task_types.CompilerFact;
 const PlacementJob = task_types.PlacementJob;
 const PlacementPending = task_types.PlacementPending;
-const RuntimeCache = task_types.RuntimeCache;
+const RuntimeCaches = task_types.RuntimeCaches;
+
+const TestCount = if (@import("builtin").is_test) u64 else void;
+const test_count_zero: TestCount = if (@import("builtin").is_test) 0 else {};
+
+pub var isolated_checks: if (@import("builtin").is_test) ?*kosmos.Checks else void =
+    if (@import("builtin").is_test) null else {};
 
 pub fn Service(comptime Types: type) type {
     return struct {
         const Self = @This();
+        pub const ApplicationTypes = Types;
         allocator: std.mem.Allocator,
         io: std.Io,
         namespace: *Namespace,
@@ -54,8 +63,12 @@ pub fn Service(comptime Types: type) type {
         application: *const discovery.Application,
         handlers: registry.Registry,
         profile: Profile,
-        program: *evaluator.Program,
+        profile_objects: task_types.ProfileObjects,
+        roots: *evaluator.Roots,
+        owns_roots: bool,
+        certifier: ?*certification.Owner = null,
         active: ?Active = null,
+        residents: task_types.Residents = .{},
         /// Only this process's explicit admissions/resumes are runnable. Merely
         /// opening a namespace never resumes a persisted task.
         runnable: std.ArrayList(workspace.Subject) = .empty,
@@ -69,15 +82,28 @@ pub fn Service(comptime Types: type) type {
         shutdown_cancel_requested: bool = false,
         remote_stopped_parent: ?state.TaskId = null,
         owner_epoch: state.Digest = undefined,
-        work: ?Work = null,
+        attempts: Attempts = .{},
+        scheduling: task_types.Scheduling = .{},
+        preparations: @import("preparation.zig").Preparations = undefined,
+        realizations: *@import("realization.zig").Realizations = undefined,
         session_attached: bool = false,
         dispatch_gate: DispatchGate = .unrestricted,
         placement_pending: std.ArrayList(PlacementPending) = .empty,
         placement_job: ?PlacementJob = null,
         checked_workspace_programs: std.AutoHashMapUnmanaged(state.Digest, u64) = .empty,
         checked_workspace_runtimes: std.AutoHashMapUnmanaged(CompilerFact, u64) = .empty,
-        runtime_cache: ?RuntimeCache = null,
+        runtime_cache: RuntimeCaches = .{},
+        execution_runtime_admissions: TestCount = test_count_zero,
+        runtime_compiler_validations: TestCount = test_count_zero,
         compiler_facts: ?*CompilerFacts = null,
+        root_drive_probe: if (@import("builtin").is_test) ?*const fn () anyerror!void else void =
+            if (@import("builtin").is_test) null else {},
+        import_validation_probe: if (@import("builtin").is_test)
+            ?*const fn (*evaluator.Driver) anyerror!void
+        else
+            void = if (@import("builtin").is_test) null else {},
+        work_identity_probe: if (@import("builtin").is_test) ?state.Digest else void =
+            if (@import("builtin").is_test) null else {},
         // Import may use ordinary mutation projections only through an existing
         // matching receipt. Missing receipts must never execute a new mutation.
         workspace_replay: ?struct {
@@ -93,6 +119,14 @@ pub fn Service(comptime Types: type) type {
             Types,
             Self,
         ).SnapshotValidation;
+        pub fn resourceIdentity(self: *const Self, a: std.mem.Allocator) !state.Digest {
+            return self.profile.boundResources(
+                a,
+                self.application.image_identity,
+                self.profile_objects,
+            );
+        }
+
         pub fn init(
             a: std.mem.Allocator,
             io: std.Io,
@@ -112,6 +146,28 @@ pub fn Service(comptime Types: type) type {
         ) !contracts.Decoded(state.Task) {
             const domain = @import("tasks/task_queries.zig").Operations(Types, Self);
             return domain.task(self, a, id);
+        }
+        pub fn recordingHost(self: *Self) *kosmos.Host {
+            return kosmos.recordingHost(self.roots.host());
+        }
+        pub fn workChecks(self: *Self) *kosmos.Checks {
+            if (comptime @import("builtin").is_test) if (isolated_checks) |held| return held;
+            return self.roots.checks();
+        }
+        pub fn prepareStoredProgram(
+            self: *Self,
+            scratch: std.mem.Allocator,
+            ref: state.Reference,
+        ) !kosmos.Prepared {
+            const store = &self.namespace.store;
+            const origin = self.roots.origin(.{ .digest = ref.digest, .bytes = ref.bytes }, null);
+            if (origin == .program) {
+                try store.objectRange(ref, 0, &.{});
+                return self.roots.deriveProgram();
+            }
+            const image = try store.object(scratch, ref, null);
+            defer scratch.free(image);
+            return self.roots.prepare(self.allocator, image);
         }
         pub fn schemaArtifact(self: *Self, id: state.Digest) !discovery.Artifact {
             const domain = @import("tasks/task_queries.zig").Operations(Types, Self);
@@ -255,6 +311,28 @@ pub fn Service(comptime Types: type) type {
             const domain = @import("tasks/cancellation.zig").Operations(Types, Self);
             return domain.requestCancel(self, a, id, task_id, reason);
         }
+        pub fn disposeCapture(
+            self: *Self,
+            a: std.mem.Allocator,
+            operation_id: []const u8,
+            task_id: state.TaskId,
+            residual: state.Digest,
+            execution_revision: u64,
+            control: u64,
+            disposition: workspace.ResidualDisposition,
+        ) !Admission {
+            const owner = @import("tasks/controller_residuals.zig").Operations(Types, Self);
+            return owner.controllerResidualControl(
+                self,
+                a,
+                operation_id,
+                task_id,
+                residual,
+                execution_revision,
+                control,
+                .{ .dispose = disposition },
+            );
+        }
         pub fn resumeTask(
             self: *Self,
             a: std.mem.Allocator,
@@ -351,6 +429,36 @@ pub fn Service(comptime Types: type) type {
             const domain = @import("tasks/scheduling.zig").Operations(Types, Self);
             return domain.pump(self, a);
         }
+        pub fn certify(self: *Self) !bool {
+            const owner = self.certifier orelse return false;
+            if (self.namespace.store.fenced) return false;
+            return owner.work();
+        }
+        pub fn serveVerifications(self: *Self) !bool {
+            const owner = self.certifier orelse return false;
+            if (self.namespace.store.fenced) return false;
+            return owner.serveVerifications();
+        }
+        pub fn verifying(self: *const Self, subject: workspace.Subject) bool {
+            const owner = self.certifier orelse return false;
+            if (subject.work != null or subject.residual != null) return false;
+            return owner.verifying(subject.task);
+        }
+        pub fn execution(self: *Self, subject: evaluator.Subject) evaluator.Execution {
+            const owner = self.certifier orelse return .reference;
+            return .{ .certified = .{ .certifier = owner.certifier(), .subject = subject } };
+        }
+        pub fn certifyDue(self: *Self) !bool {
+            const owner = self.certifier orelse return false;
+            const store = &self.namespace.store;
+            if (store.fenced) return false;
+            switch (owner.due()) {
+                .none => return false,
+                .boundary => if (store.batch != null) return false,
+                .starved => {},
+            }
+            return owner.work();
+        }
         pub fn adoptController(
             self: *Self,
             a: std.mem.Allocator,
@@ -372,6 +480,9 @@ pub fn Service(comptime Types: type) type {
         pub fn shouldCancelWork(self: *Self, work: Work) !bool {
             const domain = @import("tasks/worker_execution.zig").Operations(Types, Self);
             return domain.shouldCancelWork(self, work);
+        }
+        pub fn holdsAttempt(self: *const Self, work: Work) bool {
+            return self.attempts.holds(work);
         }
         pub fn completeWork(
             self: *Self,
@@ -564,6 +675,13 @@ pub fn Service(comptime Types: type) type {
             const domain = @import("tasks/placement_custody.zig").Operations(Types, Self);
             return domain.placementApplyDecision(self, a, subject, signed);
         }
+        pub fn placementNotice(
+            self: *Self,
+            a: std.mem.Allocator,
+        ) !@import("placement.zig").Signed(@import("placement.zig").Notice) {
+            const domain = @import("tasks/placement_transport.zig").Operations(Types, Self);
+            return domain.placementNotice(self, a);
+        }
         pub fn placementRefuse(
             self: *Self,
             a: std.mem.Allocator,
@@ -632,6 +750,17 @@ pub fn Service(comptime Types: type) type {
             const domain = @import("tasks/workspace_interaction.zig").Operations(Types, Self);
             return domain.workspaceInteract(self, allocator, operation_id, task_id, interaction);
         }
+        pub fn workspaceInstallRoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            program: state.Digest,
+            bytes: []const u8,
+            expected: state.Digest,
+        ) !state.Reference {
+            const domain = @import("tasks/workspace_programs.zig").Operations(Types, Self);
+            return domain.workspaceInstallRoot(self, a, task_id, program, bytes, expected);
+        }
         pub fn workspaceSpecialize(
             self: *Self,
             a: std.mem.Allocator,
@@ -699,6 +828,10 @@ pub fn Service(comptime Types: type) type {
         ) !Admission {
             const domain = @import("tasks/workspace_realization.zig").Operations(Types, Self);
             return domain.workspaceRealize(self, a, operation_id, task_id, command);
+        }
+        pub fn serveRealizations(self: *Self, a: std.mem.Allocator) bool {
+            const domain = @import("tasks/workspace_realization.zig").Operations(Types, Self);
+            return domain.serveRealizations(self, a);
         }
         pub fn workspaceProgram(
             self: *Self,

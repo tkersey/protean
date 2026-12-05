@@ -3,7 +3,7 @@ const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
+const root_turns = @import("../root_turns.zig");
 const discovery = @import("../discovery.zig");
 const construction = @import("../program_construction.zig");
 const task_types = @import("types.zig");
@@ -69,7 +69,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try ensureOwnershipCapacity(self, null);
             // Reserve scheduling capacity before making acceptance durable.
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
-            try retire(self, a);
+            try Lifecycle.shelve(self, a);
             var task_id: state.TaskId = undefined;
             try self.io.randomSecure(&task_id);
             const input_bytes = try contracts.encodeOwned(Types.Input, a, input);
@@ -82,18 +82,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const execution_input =
                 try submissionExecutionInput(self, a, task_id, input, input_bytes);
             defer a.free(execution_input);
-            const driver = try evaluator.Driver.start(self.allocator, self.program, .{
+            const root = try self.roots.start(self.allocator, task_id, .{
                 .initial_args = execution_input,
+            }, self.execution(.{ .task = task_id }));
+            Lifecycle.install(self, .{
+                .task = task_id,
+                .execution_revision = 0,
+                .driver = .{ .root = root },
             });
-            self.active = .{ .task = task_id, .execution_revision = 0, .driver = driver };
             errdefer if (!store(self).fenced) {
                 retire(self, a) catch {
-                    store(self).fence();
+                    self.namespace.fence();
                 };
             };
-            const publication = try driver.drive(a, .none, 0);
+            const publication = try root.complete(a, root_turns.admission);
             // Retain the new receipt if durable admission fails after publish.
-            errdefer store(self).fence();
+            errdefer self.namespace.fence();
             const outcome = publication.outcome;
             defer a.free(outcome);
             const checkpoint = publication.checkpoint;
@@ -101,6 +105,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(resources);
             try store(self).begin();
             defer store(self).rollback();
+            if (self.certifier) |owner| {
+                try owner.admit(task_id);
+                const certified = publication.certified;
+                try owner.settle(.{ .task = task_id }, 0, certified, root.source(), null);
+            }
             return persistSubmittedTask(
                 self,
                 a,
@@ -119,7 +128,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             id: []const u8,
         ) !state.Digest {
-            var profile_digest = storage.digest(self.profile.bytes);
+            var profile_digest = self.profile_objects.policyFor(self.profile).reference.digest;
             const key = try operationKey(self, a, id);
             if (try store(self).savedReceipt(a, &key)) |bytes| {
                 defer a.free(bytes);
@@ -174,7 +183,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .principal = try name(self.profile.authority.principal),
                 .tenant = try name(self.profile.authority.tenant),
                 .profile_id = try name(self.profile.id),
-                .profile = try store(self).putObject(self.profile.bytes),
+                .profile = try store(self).putContent(self.profile_objects.policyFor(self.profile)),
                 .resources = .{ .items = resources },
                 .image = try store(self).putContent(self.application.image),
                 .controller = controller_id,
@@ -210,7 +219,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             controller_id: state.Digest,
             image_ref: state.Reference,
             seed: discovery.SeedController,
-        ) !void {
+        ) !state.Digest {
             var seed_arena = std.heap.ArenaAllocator.init(self.allocator);
             defer seed_arena.deinit();
             const seed_allocator = seed_arena.allocator();
@@ -258,11 +267,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .predecessor = null,
                 },
             );
-            try self.checked_workspace_programs.put(
-                self.allocator,
-                artifact.digest,
-                store(self).integrity_epoch,
-            );
+            try self.checked_workspace_programs.ensureUnusedCapacity(self.allocator, 1);
+            return artifact.digest;
         }
         fn persistSubmittedTask(
             self: *Self,
@@ -276,9 +282,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             checkpoint: []const u8,
             outcome: []const u8,
         ) !Admission {
-            for (self.profile.resources, resources) |bytes, *reference|
-                reference.* =
-                    try store(self).putObject(bytes);
+            for (resources, 0..) |*reference, i| {
+                const content = self.profile_objects.resourceFor(self.profile, i);
+                reference.* = try store(self).putContent(content);
+            }
             const value = try submittedTask(
                 self,
                 task_id,
@@ -290,9 +297,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             // Establish the referenced task before its foreign-keyed events.
             try store(self).putTask(value, null);
-            if (self.application.controller) |seed| {
-                try seedSubmittedController(self, a, task_id, controller_id.?, value.image, seed);
-            }
+            const program = if (self.application.controller) |seed|
+                try seedSubmittedController(self, a, task_id, controller_id.?, value.image, seed)
+            else
+                null;
             try createCustody(self, a, task_id, null);
             try store(self).putEvent(.{
                 .task = task_id,
@@ -304,6 +312,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const admitted =
                 try receipt(self, a, .submit, id, request, value, .accepted, null, null);
             try self.namespace.commit("task.submit");
+            if (program) |key|
+                self.checked_workspace_programs.putAssumeCapacity(
+                    key,
+                    store(self).validationStamp(),
+                );
             runnableAppendAssumeCapacity(self, task_id);
             claim(self, task_id);
             return admitted;

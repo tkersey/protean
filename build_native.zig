@@ -1,7 +1,7 @@
 //! Build/environmental API. No target program executes while generating assets.
 const std = @import("std");
 /// One packaging constant supplies both the namespace reader and manifest.
-pub const state_format: u32 = 22;
+pub const state_format: u32 = 34;
 pub const sqlite_flags: []const []const u8 = &.{
     "-std=c99",
     "-ffile-compilation-dir=.",
@@ -45,7 +45,13 @@ pub const Assets = struct {
     application: std.Build.LazyPath,
     types: std.Build.LazyPath,
 };
-pub const Source = struct { definition: std.Build.LazyPath, types: std.Build.LazyPath };
+pub const Source = struct {
+    definition: std.Build.LazyPath,
+    types: std.Build.LazyPath,
+    /// Horos's compile contract and objective for the application image.
+    contract: enum { structural, semantic } = .structural,
+    objective: enum { size, balanced, speed } = .balanced,
+};
 pub const Options = struct {
     name: []const u8,
     environment: std.Build.LazyPath,
@@ -66,11 +72,14 @@ pub const Product = struct {
 pub fn addNativeSystem(b: *std.Build, dependency: *std.Build.Dependency, options: Options) Product {
     const product = addWithModules(b, .{
         .root = dependency.path("."),
+        .horos_license = dependency.namedLazyPath("horos-license"),
+        .kosmos_license = dependency.namedLazyPath("kosmos-license"),
         .protean = dependency.module("protean_host_authoring"),
         .horos = dependency.module("horos_host_authoring"),
         .data = dependency.module("horos_data_host"),
         .contracts = dependency.module("protean_contracts_host"),
         .native = dependency.module("protean_native"),
+        .launch = dependency.module("protean_launch"),
         .native_contracts = dependency.module("protean_native_contracts"),
         .native_protean = dependency.module("protean_native_types"),
         .native_data = dependency.module("protean_native_data"),
@@ -87,11 +96,14 @@ pub fn addNativeSystem(b: *std.Build, dependency: *std.Build.Dependency, options
 // select the identical builder. Module identities come from one admitted graph.
 pub const Modules = struct {
     root: std.Build.LazyPath,
+    horos_license: std.Build.LazyPath,
+    kosmos_license: std.Build.LazyPath,
     protean: *std.Build.Module,
     horos: *std.Build.Module,
     data: *std.Build.Module,
     contracts: *std.Build.Module,
     native: *std.Build.Module,
+    launch: *std.Build.Module,
     native_contracts: *std.Build.Module,
     native_protean: *std.Build.Module,
     native_data: *std.Build.Module,
@@ -139,9 +151,10 @@ pub fn addWithModules(b: *std.Build, modules: Modules, options: Options) Product
         .root_source_file = options.entry orelse modules.root.path(b, "runtime/native/entry.zig"),
         .target = target,
         .optimize = optimize,
-        .strip = optimize != .debug,
+        .strip = modules.native_direct,
         .imports = &.{
             .{ .name = "protean_native", .module = modules.native },
+            .{ .name = "protean_launch", .module = modules.launch },
             .{ .name = "environment", .module = environment },
             .{ .name = "application_types", .module = types },
             .{ .name = "protean_contracts", .module = modules.native_contracts },
@@ -184,15 +197,8 @@ pub fn createManifest(
     manifest.addFileArg2(inputs.addCopyFile(locks.path(b, "dependencies.lock.json"), "lock"), .{});
     const protean_license = inputs.addCopyFile(modules.root.path(b, "LICENSE"), "protean-license");
     manifest.addFileArg2(protean_license, .{});
-    const kosmos = modules.native.import_table.get(
-        "kosmos",
-    ) orelse @panic(
-        "missing admitted Kosmos module",
-    );
-    const kosmos_root = kosmos.root_source_file.?.dirname().dirname();
-    const horos_root = modules.native_data.root_source_file.?.dirname().dirname().dirname();
-    manifest.addFileArg2(inputs.addCopyFile(kosmos_root.path(b, "LICENSE"), "kosmos-license"), .{});
-    manifest.addFileArg2(inputs.addCopyFile(horos_root.path(b, "LICENSE"), "horos-license"), .{});
+    manifest.addFileArg2(inputs.addCopyFile(modules.kosmos_license, "kosmos-license"), .{});
+    manifest.addFileArg2(inputs.addCopyFile(modules.horos_license, "horos-license"), .{});
     manifest.addDirectoryArg2(modules.sqlite_source, .{ .make_absolute = true });
     manifest.addArg("system");
     manifest.addArg(std.json.Stringify.valueAlloc(b.allocator, sqliteFlags(optimize), .{}) catch
@@ -273,11 +279,10 @@ fn generate(b: *std.Build, modules: Modules, source: Source) Assets {
         }),
     });
     const run = b.addRunArtifact(emitter);
-    return .{
-        .image = run.addOutputFileArg2("program.bpi3", .{}),
-        .application = run.addOutputFileArg2("application.json", .{}),
-        .types = source.types,
-    };
+    const image = run.addOutputFileArg2("program.bpi3", .{});
+    const application = run.addOutputFileArg2("application.json", .{});
+    run.addArgs(&.{ @tagName(source.contract), @tagName(source.objective) });
+    return .{ .image = image, .application = application, .types = source.types };
 }
 
 fn linuxX86(target: std.Build.ResolvedTarget) bool {

@@ -8,12 +8,14 @@ const kosmos = @import("kosmos");
 const json = @import("../json.zig");
 const values = @import("../values.zig");
 const workspace = @import("../workspace_state.zig");
+const build_job = @import("../workspace_build.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
 const construction = @import("../program_construction.zig");
 const task_types = @import("types.zig");
 const CompilerFact = task_types.CompilerFact;
 const SemanticRuntime = task_types.SemanticRuntime;
+const releaseRuntime = task_types.releaseRuntime;
 const Work = task_types.Work;
 const cleanupComplete = task_types.cleanupComplete;
 const same = task_types.same;
@@ -23,7 +25,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const compilerFact = Compiler.compilerFact;
         const compilerReference = Compiler.compilerReference;
         const controllerBinding = Controller.controllerBinding;
-        const controllerRuntime = Controller.controllerRuntime;
         const freezeWorkspaceWork = Access.freezeWorkspaceWork;
         const record = Records.record;
         const renderConsumer = Compiler.renderConsumer;
@@ -33,7 +34,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceContentCustody = Programs.workspaceContentCustody;
         const workspaceInteractionAllowed = Access.workspaceInteractionAllowed;
         const workspaceProposal = Builds.workspaceProposal;
-        const workspaceRuntime = Programs.workspaceRuntime;
+        const workspaceRuntimeMetadata = Programs.workspaceRuntimeMetadata;
         const workspaceStoppedAt = Access.workspaceStoppedAt;
         const Compiler = @import("compiler_preparation.zig").Operations(Types, Self);
         const Controller = @import("controller_state.zig").Operations(Types, Self);
@@ -62,21 +63,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             reference: ?state.Reference,
         ) !void {
             const ref = reference orelse return;
-            if (self.runtime_cache) |*cached| {
-                if (cached.epoch == store(self).integrity_epoch and
-                    std.meta.eql(cached.artifact.identity, ref.digest))
+            for (self.runtime_cache.entries[0..self.runtime_cache.count]) |cached| {
+                const binding = cached.selection orelse continue;
+                if (store(self).acceptsValidation(cached.epoch) and
+                    std.meta.eql(binding.task, task_id) and std.meta.eql(binding.reference, ref))
                     return requireSemanticPolicy(
                         self,
-                        kosmos.RuntimeCompiler.approvedRootIdentity(&cached.artifact),
-                        kosmos.RuntimeCompiler.checker_identity,
+                        binding.root,
+                        kosmos.Compiler.checker_identity,
                     );
             }
-            var selected = try workspaceRuntime(self, a, task_id, ref.digest, null);
+            var selected = try workspaceRuntimeMetadata(self, a, task_id, ref.digest, null);
             defer selected.deinit();
+            if (!std.meta.eql(ref, try workspace.runtimeSelection(a, selected.record.value)))
+                return error.InvalidRuntime;
             try requireSemanticPolicy(
                 self,
-                kosmos.RuntimeCompiler.approvedRootIdentity(&selected.admitted),
-                kosmos.RuntimeCompiler.checker_identity,
+                try selected.host.approvedRootIdentity(selected.admitted),
+                kosmos.Compiler.checker_identity,
             );
         }
         pub fn workspaceSemanticPolicy(
@@ -111,7 +115,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(schema);
             try json.put(a, &result, "contract", json.string("protean-semantic-candidate/1"));
             try json.put(a, &result, "checker_identity", json.string(
-                kosmos.RuntimeCompiler.checker_identity,
+                kosmos.Compiler.checker_identity,
             ));
             try json.put(a, &result, "proposal_schema", json.string(try a.dupe(u8, schema)));
             const indexed_schema = try @import("../source_records.zig").describeRecord(
@@ -158,49 +162,94 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             digest: state.Digest,
         ) !contracts.Decoded(workspace.Candidate) {
-            const id = try workspaceContentCustody(a, task_id, digest);
-            var saved =
-                try record(self, workspace.Candidate, a, "workspace_candidate", id, task_id);
+            var saved = try retainedCandidate(self, a, task_id, digest);
+            errdefer saved.deinit();
+            const d = saved.value.description;
+            try requireSemanticPolicy(self, d.root, d.checker.bytes);
+            return saved;
+        }
+        pub fn findCandidateRow(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            digest: state.Digest,
+        ) !?contracts.Decoded(workspace.Candidate) {
+            const key = try workspaceContentCustody(a, task_id, digest);
+            const bytes = try store(self).recordBytes(a, "workspace_candidate", key, task_id) orelse
+                return null;
+            defer a.free(bytes);
+            var row = try contracts.decodeOwned(workspace.Candidate, a, bytes);
+            errdefer row.deinit();
+            if (!std.meta.eql(row.value.task, task_id) or !std.meta.eql(row.value.id, key) or
+                !std.meta.eql(row.value.artifact.digest, digest)) return error.InvalidCandidate;
+            return row;
+        }
+        pub fn retainedCandidate(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            digest: state.Digest,
+        ) !contracts.Decoded(workspace.Candidate) {
+            var saved = try findCandidateRow(self, a, task_id, digest) orelse
+                return error.CorruptState;
             errdefer saved.deinit();
             const value = saved.value;
             const bytes =
                 try contracts.encodeOwned(workspace.CandidateArtifact, a, value.description);
             defer a.free(bytes);
-            if (!std.meta.eql(value.task, task_id) or !std.meta.eql(value.id, id) or
-                !std.meta.eql(value.artifact, state.Reference{
-                    .digest = storage.digest(bytes),
-                    .bytes = bytes.len,
-                }) or !std.meta.eql(value.artifact.digest, digest) or
-                value.description.version != 1) return error.InvalidCandidate;
+            if (!std.meta.eql(value.artifact, state.Reference{
+                .digest = storage.digest(bytes),
+                .bytes = bytes.len,
+            }) or value.description.version != 1) return error.InvalidCandidate;
             var program = try self.workspaceProgram(a, task_id, value.program);
             defer program.deinit();
             if (!std.meta.eql(program.value.description.image, value.description.guest))
                 return error.InvalidCandidate;
-            const code = try store(self).object(a, value.description.code, null);
-            defer a.free(code);
-            var admitted = try kosmos.RuntimeArtifact.init(a, code, value.description.code.digest);
-            defer admitted.deinit();
-            const lineage = admitted.content.value.lineage orelse return error.InvalidCandidate;
-            if (!std.meta.eql(lineage.parent, value.description.ancestor.digest))
+            const manifest = try candidateManifest(self, a, value.description.code);
+            defer a.free(manifest.text);
+            const lineage = manifest.lineage orelse return error.InvalidCandidate;
+            if (!std.meta.eql(lineage.parent, value.description.ancestor.digest) or
+                !same(lineage.checker, value.description.checker.bytes))
                 return error.InvalidCandidate;
             const guest = try store(self).object(a, value.description.guest, null);
             defer a.free(guest);
             const guest_image = try data.program_image.Admitted.decode(a, guest);
             defer guest_image.deinit();
-            if (!std.meta.eql(
-                admitted.content.value.guest,
-                @as(?state.Digest, guest_image.identity()),
-            ) or
-                !std.meta.eql(
-                    kosmos.RuntimeCompiler.approvedRootIdentity(&admitted),
-                    value.description.root,
-                ) or
-                !same(
-                    admitted.content.value.manifest.compiler.policy,
-                    value.description.checker.bytes,
-                ))
+            if (manifest.guest) |guest_id| {
+                if (!std.meta.eql(guest_id, guest_image.identity())) return error.InvalidCandidate;
+            } else if (lineage.input != .program_and_initial or manifest.specialization != null)
+                return error.InvalidCandidate;
+            if (!same(manifest.horos_package, kosmos.Compiler.horos_package) or
+                !std.meta.eql(lineage.root, value.description.root) or
+                !same(manifest.policy, value.description.checker.bytes))
+                return error.InvalidCandidate;
+            const parent = try candidateManifest(self, a, value.description.ancestor);
+            defer a.free(parent.text);
+            const root = if (parent.lineage) |prior|
+                prior.root
+            else
+                value.description.ancestor.digest;
+            if (!std.meta.eql(root, lineage.root) or
+                !same(parent.horos_package, kosmos.Compiler.horos_package))
+                return error.InvalidCandidate;
+            if (parent.guest) |bound| if (!std.meta.eql(bound, guest_image.identity()))
                 return error.InvalidCandidate;
             return saved;
+        }
+        fn candidateManifest(
+            self: *Self,
+            a: std.mem.Allocator,
+            reference: state.Reference,
+        ) !kosmos.Manifest {
+            const code = try store(self).object(a, reference, null);
+            defer a.free(code);
+            if (Programs.cachedRuntime(self, reference.digest)) |cached|
+                return self.recordingHost().runtimeManifest(cached.artifact, a);
+            const host = try build_job.inspectionHost(self.allocator, self.roots.checks());
+            defer build_job.destroyHost(host);
+            const admitted = try host.admitRuntime(self.allocator, code, reference.digest);
+            defer releaseRuntime(host, admitted);
+            return host.runtimeManifest(admitted, a);
         }
         pub fn validateCandidateProduction(
             self: *Self,
@@ -238,12 +287,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (try compilerFact(self, fact)) return;
             const ancestor_bytes = try source.object(a, d.ancestor, null);
             defer a.free(ancestor_bytes);
-            var ancestor = try kosmos.RuntimeArtifact.init(a, ancestor_bytes, d.ancestor.digest);
-            defer ancestor.deinit();
+            const host = try build_job.inspectionHost(self.allocator, self.roots.checks());
+            defer build_job.destroyHost(host);
+            const ancestor =
+                try host.admitRuntime(self.allocator, ancestor_bytes, d.ancestor.digest);
+            defer releaseRuntime(host, ancestor);
             const guest_bytes = try source.object(a, d.guest, null);
             defer a.free(guest_bytes);
-            const guest = try data.program_image.Admitted.decode(a, guest_bytes);
-            defer guest.deinit();
             const proposal_bytes = try source.object(a, d.proposal, null);
             defer a.free(proposal_bytes);
             var document = try @import("../source_records.zig").decodeRecord(
@@ -253,12 +303,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             defer document.deinit();
             if (document.value.version != 1) return error.InvalidCandidate;
-            const code = try kosmos.RuntimeCompiler.deriveRecord(
+            const code = try host.deriveRecord(
+                ancestor,
                 a,
-                &ancestor,
-                guest,
+                guest_bytes,
                 document.value.proposal,
-                .{ .horos_package = @import("native_options").horos_identity },
+                .{},
             );
             defer a.free(code);
             if (!std.meta.eql(d.code, state.Reference{
@@ -309,22 +359,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !json.Value {
             var resolved = try semanticRuntime(self, a, task_id, selection.subject, basis);
             defer resolved.deinit();
+            const runtime = try resolved.host.encodeRuntime(resolved.admitted, a);
+            defer a.free(runtime);
             var result = try renderSemanticSource(
                 self,
                 a,
-                &resolved.admitted,
+                runtime,
                 resolved.guest,
                 selection.section,
                 page,
             );
-            const subject: wc.SemanticTarget = if (resolved.reference) |identity| blk: {
-                const ref = try wp.reference(a, .runtime, identity);
+            const subject: wc.SemanticTarget = if (resolved.reference) |reference| blk: {
+                const ref = try wp.reference(a, .runtime, reference.digest);
                 try json.put(a, &result, "runtime", try values.toJson(wc.Ref, a, ref));
                 break :blk .{ .runtime = ref };
             } else selection.subject;
             try json.put(a, &result, "subject", try values.toJson(wc.SemanticTarget, a, subject));
             try json.put(a, &result, "runtime_identity", json.string(
-                try a.dupe(u8, &std.fmt.bytesToHex(resolved.admitted.identity, .lower)),
+                try a.dupe(u8, &std.fmt.bytesToHex(storage.digest(runtime), .lower)),
             ));
             try json.put(a, &result, "guest_image", try values.toJson(
                 state.Reference,
@@ -347,7 +399,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     frozen.works.works.items[0] == null) return error.InvalidArchive,
             };
             switch (subject) {
-                .runtime => |ref| return semanticSelectedRuntime(self, a, task_id, ref),
+                .runtime => |ref| return semanticSelectedRuntime(
+                    self,
+                    a,
+                    task_id,
+                    try wp.identity(ref, .runtime),
+                ),
                 .work => |selection| return semanticWorkRuntime(self, a, task_id, selection, basis),
                 .controller => |selection| {
                     return semanticControllerRuntime(self, a, task_id, selection, basis);
@@ -358,19 +415,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             task_id: state.TaskId,
-            ref: wc.Ref,
+            digest: state.Digest,
         ) !SemanticRuntime {
-            var selected =
-                try workspaceRuntime(self, a, task_id, try wp.identity(ref, .runtime), null);
-            errdefer selected.admitted.deinit();
-            defer selected.record.deinit();
+            var selected = try workspaceRuntimeMetadata(self, a, task_id, digest, null);
+            errdefer selected.deinit();
             var program =
                 try self.workspaceProgram(a, task_id, selected.record.value.program);
             defer program.deinit();
+            const reference = try workspace.runtimeSelection(a, selected.record.value);
+            selected.record.deinit();
             return .{
+                .host = selected.host,
                 .admitted = selected.admitted,
+                .owns_host = selected.owns_host,
                 .guest = program.value.description.image,
-                .reference = selected.admitted.identity,
+                .reference = reference,
             };
         }
         fn semanticWorkRuntime(
@@ -394,19 +453,33 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             var program = try self.workspaceProgram(a, task_id, work.program);
             defer program.deinit();
-            if (work.runtime) |ref| {
-                var selected =
-                    try workspaceRuntime(self, a, task_id, ref.digest, work.program);
-                selected.record.deinit();
-                return .{
-                    .admitted = selected.admitted,
-                    .guest = program.value.description.image,
-                    .reference = selected.admitted.identity,
-                };
+            return semanticBoundRuntime(
+                self,
+                a,
+                task_id,
+                work.runtime,
+                program.value.description.image,
+            );
+        }
+        fn semanticBoundRuntime(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            reference: ?state.Reference,
+            guest: state.Reference,
+        ) !SemanticRuntime {
+            if (reference) |ref| {
+                var selected = try semanticSelectedRuntime(self, a, task_id, ref.digest);
+                errdefer selected.deinit();
+                if (!std.meta.eql(selected.guest, guest) or
+                    !std.meta.eql(selected.reference, reference))
+                    return error.InvalidRuntime;
+                return selected;
             }
             return .{
-                .admitted = try self.program.retainRuntime(),
-                .guest = program.value.description.image,
+                .host = self.recordingHost(),
+                .admitted = try self.roots.retainRuntime(),
+                .guest = guest,
             };
         }
         fn semanticControllerRuntime(
@@ -458,11 +531,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     frozen.controller.runtime
                 else
                     parent.controller_runtime;
-            return .{
-                .admitted = try controllerRuntime(self, a, task_id, guest, runtime),
-                .guest = guest,
-                .reference = if (runtime) |ref| ref.digest else null,
-            };
+            return semanticBoundRuntime(self, a, task_id, runtime, guest);
         }
         pub fn workspaceConsumer(
             self: *Self,
@@ -725,7 +794,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 result,
                 "runtime_trace",
                 try values.toJson(
-                    ?kosmos.RuntimeInstrumentation.Output,
+                    ?kosmos.Instrumentation.Output,
                     a,
                     if (value.runtime_trace) |trace| trace.output else null,
                 ),

@@ -314,3 +314,106 @@ fn retainDecision(
         .blob = &signed.value.transfer,
     }, .{ .blob = bytes } });
 }
+
+pub const RemoteWorkState = struct {
+    latest: ?contracts.Decoded(p.ControlRecord) = null,
+    pending: bool = false,
+    retry_pending: ?state.Digest = null,
+    pub fn deinit(self: *@This()) void {
+        if (self.latest) |*saved| saved.deinit();
+    }
+};
+
+pub fn remoteWorkState(
+    store: *storage.Store,
+    a: std.mem.Allocator,
+    task_id: state.TaskId,
+    work_id: state.Digest,
+) !RemoteWorkState {
+    var result: RemoteWorkState = .{};
+    errdefer result.deinit();
+    var executor =
+        try custody(store, a, .{
+            .task = task_id,
+            .work = work_id,
+        }) orelse return result;
+    defer executor.deinit();
+    if (executor.value.phase != .away) return result;
+    var controller_custody = try custody(
+        store,
+        a,
+        .{ .task = task_id },
+    ) orelse return result;
+    defer controller_custody.deinit();
+    var query = try store.database.prepare(
+        "SELECT id FROM records WHERE task=? AND kind='placement_control' ORDER BY id",
+        &.{.{ .blob = &task_id }},
+    );
+    defer query.deinit();
+    while (try query.step() == .row) {
+        const bytes = try query.bytes(0);
+        if (bytes.len != 32) return error.CorruptState;
+        try observeRemoteControl(
+            store,
+            a,
+            task_id,
+            work_id,
+            bytes[0..32].*,
+            executor.value,
+            controller_custody.value,
+            &result,
+        );
+    }
+    return result;
+}
+
+fn observeRemoteControl(
+    store: *storage.Store,
+    a: std.mem.Allocator,
+    task_id: state.TaskId,
+    work_id: state.Digest,
+    id: state.Digest,
+    executor: p.Custody,
+    controller_custody: p.Custody,
+    result: *RemoteWorkState,
+) !void {
+    var saved = try control(store, a, task_id, id) orelse return error.CorruptState;
+    errdefer saved.deinit();
+    const command = saved.value.control.value;
+    if (!std.meta.eql(command.subject.task, task_id) or
+        !std.meta.eql(command.subject.work, work_id) or !std.meta.eql(
+        command.controller,
+        controller_custody.owner,
+    ) or command.controller_epoch != controller_custody.epoch) {
+        saved.deinit();
+        return;
+    }
+    if (saved.value.report) |report| {
+        if (!std.meta.eql(report.value.executor, executor.owner) or
+            report.value.custody_epoch != executor.epoch)
+        {
+            saved.deinit();
+            return;
+        }
+        if (report.value.work_state) |observed| {
+            try p.matchReport(a, command, saved.value.route.items, report);
+            if (!std.meta.eql(report.value.control, try p.digest(p.Control, a, command)) or
+                report.value.custody_epoch != executor.epoch)
+            {
+                return error.InvalidRemoteCommand;
+            }
+            if (result.latest == null or
+                observed.observed_at >=
+                    result.latest.?.value.report.?.value.work_state.?.observed_at)
+            {
+                if (result.latest) |*old| old.deinit();
+                result.latest = saved;
+                return;
+            }
+        }
+    } else {
+        result.pending = true;
+        if (saved.value.last_error == null) result.retry_pending = saved.value.id;
+    }
+    saved.deinit();
+}

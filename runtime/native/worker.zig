@@ -1,21 +1,76 @@
 //! One environmental or pure recovery slot. Its private region and immutable
 //! request outlive join; it never holds a Store or a Resident pointer.
 const std = @import("std");
+const c = @import("native_c");
 const data = @import("horos_data");
 const tasks = @import("tasks.zig");
 const registry = @import("registry.zig");
+const tools = @import("tool_construction.zig");
+const kosmos = @import("kosmos");
+
+pub const Mailbox = struct {
+    read_fd: c_int,
+    write_fd: c_int,
+
+    pub fn init() !Mailbox {
+        var fds: [2]c_int = undefined;
+        if (c.protean_native_pipe(&fds) != 0) return error.IoUnavailable;
+        errdefer {
+            _ = c.close(fds[0]);
+            _ = c.close(fds[1]);
+        }
+        for (fds) |fd| {
+            const flags = c.fcntl(fd, c.F_GETFL);
+            if (flags < 0 or c.fcntl(fd, c.F_SETFL, flags | c.O_NONBLOCK) < 0)
+                return error.IoUnavailable;
+        }
+        return .{ .read_fd = fds[0], .write_fd = fds[1] };
+    }
+
+    pub fn deinit(self: *Mailbox) void {
+        _ = c.close(self.read_fd);
+        _ = c.close(self.write_fd);
+        self.* = undefined;
+    }
+
+    pub fn signal(self: *const Mailbox) void {
+        const byte = [1]u8{1};
+        for (0..8) |_| {
+            const written = c.write(self.write_fd, &byte, byte.len);
+            if (written >= 0 or std.c.errno(written) != .INTR) return;
+        }
+    }
+
+    pub fn drain(self: *const Mailbox) void {
+        var bytes: [64]u8 = undefined;
+        while (c.read(self.read_fd, &bytes, bytes.len) > 0) {}
+    }
+
+    pub fn wait(self: *const Mailbox, milliseconds: c_int) !void {
+        var fds = [_]c.struct_pollfd{.{ .fd = self.read_fd, .events = c.POLLIN, .revents = 0 }};
+        const count = c.poll(&fds, fds.len, milliseconds);
+        if (count < 0 and std.c.errno(count) != .INTR) return error.IoUnavailable;
+    }
+};
 
 pub const Worker = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
+    tools: tools.WorkerTools,
     arena: std.heap.ArenaAllocator = undefined,
     work: tasks.Work = undefined,
+    send_gate: *registry.SendGate = undefined,
+    send: registry.SendGate.Send = .{},
+    send_probe: if (@import("builtin").is_test) ?*SendProbe else void =
+        if (@import("builtin").is_test) null else {},
     authority: registry.Authority = undefined,
     environment: ?*anyopaque = null,
+    checks: ?*kosmos.Checks = null,
+    mailbox: ?*const Mailbox = null,
     future: ?std.Io.Future(void) = null,
     cancel_future: ?std.Io.Future(void) = null,
-    done: std.atomic.Value(bool) = .init(false),
-    joined: std.atomic.Value(bool) = .init(false),
+    done: std.Io.Event = .unset,
+    joined: std.Io.Event = .unset,
     cancellation: std.atomic.Value(bool) = .init(false),
     invoked: bool = false,
     result: ?tasks.WorkResult = null,
@@ -23,38 +78,66 @@ pub const Worker = struct {
     /// not sent. The tagged result alone controls durable publication.
     failure: ?anyerror = null,
 
+    pub const SendProbe = struct {
+        before: std.Io.Event = .unset,
+        proceed: std.Io.Event = .unset,
+        held: std.Io.Event = .unset,
+    };
+
     pub fn init(a: std.mem.Allocator, io: std.Io) !*Worker {
         const self = try a.create(Worker);
         errdefer a.destroy(self);
-        self.* = .{ .io = io, .allocator = a };
+        self.* = .{ .io = io, .allocator = a, .tools = .{ .allocator = a } };
         return self;
     }
     pub fn deinit(self: *Worker, a: std.mem.Allocator) !void {
         if (self.future != null) return error.Busy;
+        self.send.retire();
+        try self.tools.deinit();
         a.destroy(self);
     }
     pub fn start(
         self: *Worker,
         work: tasks.Work,
-        authority: registry.Authority,
-        environment: ?*anyopaque,
+        service: anytype,
+        mailbox: ?*const Mailbox,
     ) !void {
         if (self.future != null) return error.Busy;
+        const owner: *tasks.Service(@TypeOf(service.*).ApplicationTypes) = service;
+        const head = try owner.namespace.sealedHead();
+        const issued = try owner.attempts.retained(work);
+        if (issued.sealed_at == 0 or issued.sealed_at > head.head.generation)
+            return error.Unsealed;
+        if (issued.started) return error.Busy;
+        const checks = try owner.workChecks().retain();
+        errdefer checks.release();
         self.arena = .init(self.allocator);
-        self.work = work;
-        self.authority = authority;
-        self.environment = environment;
+        self.work = issued.*;
+        self.send_gate = &owner.namespace.store.send_gate;
+        self.authority = owner.profile.authority;
+        self.environment = owner.profile.environment;
+        self.checks = checks;
+        self.mailbox = mailbox;
         self.result = null;
         self.failure = null;
         self.invoked = false;
-        self.done.store(false, .release);
-        self.joined.store(false, .release);
+        self.done.reset();
+        self.joined.reset();
         self.cancellation.store(false, .release);
         self.cancel_future = null;
+        if (handsOriginal(issued.*)) self.send_gate.authorize(&self.send, issued.attempt);
         self.future = self.io.concurrent(execute, .{self}) catch |err| {
+            self.checks = null;
+            self.send.retire();
             self.arena.deinit();
             return err;
         };
+        issued.started = true;
+    }
+
+    fn handsOriginal(work: tasks.Work) bool {
+        return work.recovery == null and work.operation != .workspace_build and
+            work.operation != .frozen_capture;
     }
     fn rederiveWork(
         self: *Worker,
@@ -142,6 +225,8 @@ pub const Worker = struct {
             .task_id = &id,
             .profile = self.work.profile,
             .environment = self.environment,
+            .checks = self.checks.?,
+            .tools = self.tools.runner(),
             .cancellation = &self.cancellation,
         };
         try ctx.checkCancellation();
@@ -155,31 +240,49 @@ pub const Worker = struct {
                 ),
             };
         }
-        self.invoked = true;
-        if (self.work.recovery) |item|
-            return self.lookupWork(ctx, request.value, payload, item.body);
-        if (self.work.entry.declaration.capture) |adapter| {
-            return switch (try adapter.acquire(
-                ctx,
+        if (self.work.operation == .frozen_capture and self.work.recovery == null) return .{
+            .acquired = try @import("workspace_instrument.zig").frozenCapture(
+                a,
                 self.work.prepared orelse return error.InvalidPreparedRequest,
-            )) {
-                .captured => |bytes| .{ .acquired = bytes },
-                .definitely_not_sent => |err| blk: {
-                    self.invoked = false;
-                    break :blk err;
-                },
-                .unknown => |err| err,
-            };
-        }
-        return .{
-            .acquired = try self.work.entry.declaration.invoke.?(
-                ctx,
-                self.work.prepared orelse payload,
             ),
+        };
+        if (self.work.recovery) |item| {
+            self.invoked = true;
+            return self.lookupWork(ctx, request.value, payload, item.body);
+        }
+        return self.original(ctx, payload);
+    }
+
+    fn original(self: *Worker, ctx: registry.Context, payload: []const u8) !tasks.WorkResult {
+        const probe: ?*SendProbe = if (@import("builtin").is_test) self.send_probe else null;
+        if (probe) |control| {
+            control.before.set(self.io);
+            try control.proceed.wait(self.io);
+        }
+        const send = try registry.OriginalCall.init(
+            &self.work.entry.declaration,
+            self.work.prepared,
+            payload,
+        );
+        const acquired = try self.send_gate.deliver(
+            send,
+            ctx,
+            self.work.sealed_at,
+            &self.send,
+            &self.invoked,
+            if (probe) |control| &control.held else null,
+        );
+        return switch (acquired) {
+            .captured => |bytes| .{ .acquired = bytes },
+            .definitely_not_sent => |err| blk: {
+                self.invoked = false;
+                break :blk err;
+            },
+            .unknown => |err| err,
         };
     }
     fn execute(self: *Worker) void {
-        defer self.done.store(true, .release);
+        defer self.notify(&self.done);
         self.result = self.invoke() catch |err| blk: {
             self.failure = err;
             // Failure decoding retained recovery inputs is operational, not
@@ -194,9 +297,13 @@ pub const Worker = struct {
             break :blk .not_sent;
         };
     }
+    fn notify(self: *Worker, event: *std.Io.Event) void {
+        event.set(self.io);
+        if (self.mailbox) |mailbox| mailbox.signal();
+    }
     fn cancelJoin(self: *Worker) void {
         self.future.?.cancel(self.io);
-        self.joined.store(true, .release);
+        self.notify(&self.joined);
     }
     /// Cancellation itself may wait for an I/O cancellation point, so joining
     /// runs outside the control-plane loop. The host retains its hard deadline.
@@ -207,9 +314,10 @@ pub const Worker = struct {
     }
     pub fn finished(self: *Worker) bool {
         if (self.future == null) return false;
-        return if (self.cancel_future != null) self.joined.load(
-            .acquire,
-        ) else self.done.load(.acquire);
+        return self.completion().isSet();
+    }
+    pub fn completion(self: *Worker) *std.Io.Event {
+        return if (self.cancel_future != null) &self.joined else &self.done;
     }
     pub fn join(self: *Worker) !void {
         if (!self.finished()) return error.Busy;
@@ -220,6 +328,9 @@ pub const Worker = struct {
     /// Called after join and durable result/unknown publication by the owner.
     pub fn release(self: *Worker) !void {
         if (self.future != null) return error.Busy;
+        self.send.retire();
+        if (self.checks) |held| held.release();
+        self.checks = null;
         self.arena.deinit();
         self.result = null;
         self.failure = null;

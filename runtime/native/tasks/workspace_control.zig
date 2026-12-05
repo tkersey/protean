@@ -75,11 +75,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try snapshotRecord(self, workspace.Work, a, "workspace_work", value.id, value.task),
                 command,
             );
-            if (self.work) |*active| if (std.meta.eql(active.subject_work, value.id) and
-                std.meta.eql(active.task, value.task))
-            {
+            if (self.attempts.find(.{ .task = value.task, .work = value.id })) |active|
                 active.cancel_requested = true;
-            };
             return admitted;
         }
         fn workspaceCancelPending(
@@ -124,11 +121,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ),
                     publication_command,
                 );
-                if (self.work) |*active| if (std.meta.eql(active.subject_work, value.id) and
-                    std.meta.eql(active.task, value.task))
-                {
+                if (self.attempts.find(.{ .task = value.task, .work = value.id })) |active|
                     active.cancel_requested = true;
-                };
                 return admitted;
             }
             return null;
@@ -298,7 +292,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .delegate => |policy| {
                     rearmed = try workspaceDelegateControl(self, a, &value, policy);
                 },
-                .advance, .cancel => unreachable,
+                .advance, .cancel, .cancel_unknown => unreachable,
             }
             try store(self).begin();
             defer store(self).rollback();
@@ -393,6 +387,36 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 publication_command,
             );
         }
+        fn cancelUnknownChild(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            operation_id: []const u8,
+            request: state.Digest,
+            command: workspace.PublicationCommand,
+        ) !Admission {
+            const disposition = command.control.command.cancel_unknown;
+            if (!std.meta.eql(initial.current_occurrence, disposition.occurrence) or
+                initial.outer_operation != null) return error.StaleOccurrence;
+            const reason = disposition.reason;
+            if (reason.bytes.len > 256 or !std.unicode.utf8ValidateSlice(reason.bytes))
+                return error.InvalidParams;
+            var child = initial;
+            child.guard = null;
+            if (child.cancellation == null) child.cancellation = reason;
+            child.control_revision = try std.math.add(u64, child.control_revision, 1);
+            return workspaceAdvance(
+                self,
+                a,
+                parent,
+                child,
+                .{ .cancel = .{ .text = child.cancellation.?.bytes } },
+                operation_id,
+                request,
+                command,
+            );
+        }
         pub fn workspaceControl(
             self: *Self,
             a: std.mem.Allocator,
@@ -428,9 +452,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.control_revision != expected_control)
                 return error.StaleRevision;
             if (value.terminal()) return error.InvalidState;
+            if (command == .cancel_unknown) return cancelUnknownChild(
+                self,
+                a,
+                parent.value,
+                value,
+                operation_id,
+                request,
+                publication_command,
+            );
             if (command != .park and command != .cancel and
                 workspaceParentStopped(self, parent.value)) return error.InvalidState;
-            return workspaceControlAdmitted(
+            const admitted = try workspaceControlAdmitted(
                 self,
                 a,
                 parent.value,
@@ -440,6 +473,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 request,
                 publication_command,
             );
+            if (command == .cancel)
+                self.preparations.cancelWait(.{ .task = task_id, .work = work_id });
+            return admitted;
         }
         pub fn parkWorkspaceOnClose(
             self: *Self,

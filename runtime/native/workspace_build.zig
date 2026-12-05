@@ -1,12 +1,15 @@
 //! Frozen compiler work for the existing acquisition slot. No Store or Resident
 //! crosses the worker boundary; only the owner can publish program custody.
 const std = @import("std");
+const RefusalScope = @import("kosmos").Scope;
 const c = @import("protean_contracts");
 const construction = @import("program_construction.zig");
 const registry = @import("registry.zig");
 const kosmos = @import("kosmos");
 const data = @import("horos_data");
 const state = @import("state.zig");
+const CompilerFact = @import("tasks/types.zig").CompilerFact;
+const releaseRuntime = @import("tasks/types.zig").releaseRuntime;
 
 pub const ProgramInput = struct {
     source: c.Bytes(null),
@@ -29,6 +32,7 @@ pub const DeriveInput = struct {
 pub const ValidateInput = struct {
     ancestor: c.Bytes(null),
     candidate: c.Bytes(null),
+    image: c.Bytes(null),
     candidate_ref: state.Reference,
     program: state.Digest,
     guest: state.Reference,
@@ -89,6 +93,50 @@ pub const Output = union(enum) {
     }
 };
 
+pub const DecodedOutput = struct {
+    arena: std.heap.ArenaAllocator,
+    value: Output,
+    reason: ?c.Utf8,
+
+    pub fn deinit(self: *DecodedOutput) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub fn decodeOutput(a: std.mem.Allocator, bytes: []const u8) !DecodedOutput {
+    var consumed: usize = 0;
+    var decoded = try c.decodePrefixOwned(Output, a, bytes, &consumed);
+    errdefer decoded.deinit();
+    const reason: ?c.Utf8 = if (consumed == bytes.len) null else blk: {
+        const code = switch (decoded.value) {
+            .rejected => |r| r.code,
+            .validation => |v| if (v.outcome == .validated) return error.InvalidArchive else v.code,
+            else => return error.InvalidArchive,
+        };
+        try kosmos.Report.validate(code.bytes, true);
+        var text = try c.decodeBorrowed(c.Utf8, a, bytes[consumed..]);
+        defer text.deinit();
+        break :blk .{ .bytes = try decoded.arena.allocator().dupe(u8, text.value.bytes) };
+    };
+    return .{ .arena = decoded.arena, .value = decoded.value, .reason = reason };
+}
+
+pub fn decodable(a: std.mem.Allocator, bytes: []const u8) !bool {
+    var output = decodeOutput(a, bytes) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return false;
+    };
+    output.deinit();
+    return true;
+}
+
+fn encodeOutput(a: std.mem.Allocator, output: Output, reason: ?[]const u8) ![]u8 {
+    const detail = reason orelse return c.encodeOwned(Output, a, output);
+    const Report = struct { output: Output, reason: c.Utf8 };
+    return c.encodeOwned(Report, a, .{ .output = output, .reason = .{ .bytes = detail } });
+}
+
 pub fn run(ctx: registry.Context, bytes: []const u8) ![]u8 {
     try ctx.checkCancellation();
     var input = try c.decodeOwned(Input, ctx.allocator, bytes);
@@ -100,13 +148,38 @@ pub fn run(ctx: registry.Context, bytes: []const u8) ![]u8 {
     }
 }
 
+pub fn validatedRuntime(
+    a: std.mem.Allocator,
+    prepared: []const u8,
+    response: []const u8,
+) !?CompilerFact {
+    var input = try c.decodeOwned(Input, a, prepared);
+    defer input.deinit();
+    const selected = switch (input.value) {
+        .validate => |value| value,
+        .program, .derive => return null,
+    };
+    var output = try decodeOutput(a, response);
+    defer output.deinit();
+    if (output.value != .validation) return null;
+    if (output.value.validation.outcome != .validated) return null;
+    const content = @import("store.zig").Content;
+    return .derivedRuntime(
+        content.of(selected.candidate.bytes).reference,
+        content.of(selected.ancestor.bytes).reference,
+        selected.checker.bytes,
+    );
+}
+
 fn runProgram(ctx: registry.Context, input: ProgramInput) ![]u8 {
     var diagnostic: construction.Diagnostic = .{};
     const started = std.Io.Clock.awake.now(ctx.io);
-    var built = compile(ctx, input, &diagnostic) catch |err| {
+    var refusal: RefusalScope = .{};
+    var built = refusal.run(compile, .{ ctx, input, &diagnostic }) catch |err| {
         if (err == error.Canceled or err == error.OutOfMemory) return err;
+        const failure = refusal.caught(err);
         var rejection: Rejection = .{
-            .code = .{ .bytes = @errorName(err) },
+            .code = .{ .bytes = failure.name() },
             .phase = .{ .bytes = @tagName(diagnostic.phase) },
             .function = diagnostic.source.function,
             .term = diagnostic.source.term,
@@ -125,7 +198,7 @@ fn runProgram(ctx: registry.Context, input: ProgramInput) ![]u8 {
                 .compiler_nanoseconds = duration,
             } });
         rejection.compiler_nanoseconds = duration;
-        return c.encodeOwned(Output, ctx.allocator, .{ .rejected = rejection });
+        return encodeOutput(ctx.allocator, .{ .rejected = rejection }, failure.reason);
     };
     defer built.deinit();
     try ctx.checkCancellation();
@@ -192,16 +265,18 @@ fn compile(
 
 fn runDerive(ctx: registry.Context, input: DeriveInput) ![]u8 {
     const started = std.Io.Clock.awake.now(ctx.io);
-    const bytes = derive(ctx, input) catch |err| {
+    var refusal: RefusalScope = .{};
+    const bytes = refusal.run(derive, .{ ctx, input }) catch |err| {
         if (err == error.Canceled or err == error.OutOfMemory) return err;
-        return c.encodeOwned(Output, ctx.allocator, .{ .rejected = .{
-            .code = .{ .bytes = @errorName(err) },
+        const failure = refusal.caught(err);
+        return encodeOutput(ctx.allocator, .{ .rejected = .{
+            .code = .{ .bytes = failure.name() },
             .phase = .{ .bytes = "construction" },
             .function = null,
             .term = null,
             .value = null,
             .compiler_nanoseconds = elapsed(ctx.io, started),
-        } });
+        } }, failure.reason);
     };
     defer ctx.allocator.free(bytes);
     return c.encodeOwned(Output, ctx.allocator, .{ .derived = .{
@@ -210,19 +285,30 @@ fn runDerive(ctx: registry.Context, input: DeriveInput) ![]u8 {
     } });
 }
 
+pub fn inspectionHost(a: std.mem.Allocator, checks: *kosmos.Checks) !*kosmos.Host {
+    const capacities: kosmos.Host.Capacities = .{ .prepared = 0, .resident = 0, .runtime = 2 };
+    return kosmos.Host.createWithChecks(a, capacities, checks);
+}
+
+pub fn destroyHost(host: *kosmos.Host) void {
+    host.destroy() catch |err| {
+        std.debug.panic("worker host destruction failed: {s}", .{@errorName(err)});
+    };
+}
+
+fn admit(host: *kosmos.Host, a: std.mem.Allocator, bytes: []const u8) !kosmos.RuntimeArtifact {
+    return host.admitRuntime(a, bytes, @import("store.zig").digest(bytes));
+}
+
 fn derive(ctx: registry.Context, input: DeriveInput) ![]u8 {
     const a = ctx.allocator;
     try ctx.checkCancellation();
-    var ancestor = try kosmos.RuntimeArtifact.init(
-        a,
-        input.ancestor.bytes,
-        @import("store.zig").digest(input.ancestor.bytes),
-    );
-    defer ancestor.deinit();
-    if (!std.meta.eql(kosmos.RuntimeCompiler.approvedRootIdentity(&ancestor), input.root))
+    const host = try inspectionHost(a, ctx.checks);
+    defer destroyHost(host);
+    const ancestor = try admit(host, a, input.ancestor.bytes);
+    const root = try host.approvedRootIdentity(ancestor);
+    if (!std.meta.eql(root, input.root))
         return error.InvalidRuntime;
-    const guest = try data.program_image.Admitted.decode(a, input.guest.bytes);
-    defer guest.deinit();
     var proposal = try @import("source_records.zig").decodeRecord(
         construction.CandidateDocument,
         a,
@@ -230,12 +316,12 @@ fn derive(ctx: registry.Context, input: DeriveInput) ![]u8 {
     );
     defer proposal.deinit();
     if (proposal.value.version != 1) return error.UnsupportedVersion;
-    const bytes = try kosmos.RuntimeCompiler.deriveRecord(
+    const bytes = try host.deriveRecord(
+        ancestor,
         a,
-        &ancestor,
-        guest,
+        input.guest.bytes,
         proposal.value.proposal,
-        .{ .horos_package = @import("native_options").horos_identity },
+        .{},
     );
     errdefer a.free(bytes);
     try ctx.checkCancellation();
@@ -244,65 +330,127 @@ fn derive(ctx: registry.Context, input: DeriveInput) ![]u8 {
 
 fn runValidate(ctx: registry.Context, input: ValidateInput) ![]u8 {
     const started = std.Io.Clock.awake.now(ctx.io);
-    const result: struct { c.workspace.ValidationOutcome, []const u8 } =
-        if (validate(ctx, input)) |_| .{ .validated, "" } else |err| switch (@as(anyerror, err)) {
-            error.OutOfMemory => .{ .resource_exhausted, @errorName(err) },
-            error.Canceled => .{ .interrupted, @errorName(err) },
-            error.UnsupportedRelation => .{ .unsupported_relation, @errorName(err) },
-            error.Capacity, error.RelationLimit, error.WorkLimit, error.SpecializationLimit => .{
-                .resource_exhausted,
-                @errorName(err),
-            },
-            error.ArtifactUnavailable => .{ .unavailable_dependency, @errorName(err) },
-            else => .{ .rejected, @errorName(err) },
+    var refusal: RefusalScope = .{ .capture_allocation = true };
+    var code: []const u8 = "";
+    var outcome: c.workspace.ValidationOutcome = .validated;
+    refusal.run(validate, .{ ctx, input }) catch |err| {
+        code = refusal.caught(err).name();
+        outcome = switch (@as(anyerror, err)) {
+            error.OutOfMemory, error.Capacity, error.Limit => .resource_exhausted,
+            error.Canceled => .interrupted,
+            error.Unsupported => .unsupported_relation,
+            error.ArtifactUnavailable => .unavailable_dependency,
+            else => .rejected,
         };
-    return c.encodeOwned(Output, ctx.allocator, .{ .validation = .{
-        .outcome = result[0],
-        .code = .{ .bytes = result[1] },
+    };
+    return encodeOutput(ctx.allocator, .{ .validation = .{
+        .outcome = outcome,
+        .code = .{ .bytes = code },
         .compiler_nanoseconds = elapsed(ctx.io, started),
-    } });
+    } }, refusal.reason);
 }
 
 fn validate(ctx: registry.Context, input: ValidateInput) !void {
     const a = ctx.allocator;
     try ctx.checkCancellation();
-    var ancestor = try kosmos.RuntimeArtifact.init(
-        a,
-        input.ancestor.bytes,
-        @import("store.zig").digest(input.ancestor.bytes),
-    );
-    defer ancestor.deinit();
-    var candidate = try kosmos.RuntimeArtifact.init(
-        a,
-        input.candidate.bytes,
-        @import("store.zig").digest(input.candidate.bytes),
-    );
-    defer candidate.deinit();
-    if (!std.meta.eql(kosmos.RuntimeCompiler.approvedRootIdentity(&ancestor), input.root) or
-        !std.mem.eql(u8, candidate.content.value.manifest.compiler.policy, input.checker.bytes))
+    const host = try inspectionHost(a, ctx.checks);
+    defer destroyHost(host);
+    const ancestor = try admit(host, a, input.ancestor.bytes);
+    const candidate = try admit(host, a, input.candidate.bytes);
+    const manifest = try host.runtimeManifest(candidate, a);
+    defer a.free(manifest.text);
+    const root = try host.approvedRootIdentity(ancestor);
+    if (!std.meta.eql(root, input.root) or
+        !std.mem.eql(u8, manifest.policy, input.checker.bytes))
     {
         return error.InvalidRuntime;
     }
-    try kosmos.RuntimeCompiler.validateAgainst(a, &candidate, &ancestor);
+    try host.validateRuntimeAgainst(candidate, ancestor, a, .{});
     try ctx.checkCancellation();
+    warmPlan(a, ctx.checks, input.image.bytes, input.candidate.bytes);
 }
 
-test "semantic derivation interruption does not become a compiler rejection" {
+pub fn warmPlan(
+    a: std.mem.Allocator,
+    checks: *kosmos.Checks,
+    image: []const u8,
+    code: []const u8,
+) void {
+    if (comptime @import("builtin").is_test) {
+        if (building) |hook| hook();
+    }
+    sharePlan(a, checks, image, code) catch return;
+}
+
+fn sharePlan(
+    a: std.mem.Allocator,
+    checks: *kosmos.Checks,
+    image: []const u8,
+    code: []const u8,
+) !void {
+    const capacities: kosmos.Host.Capacities = .{ .prepared = 1, .resident = 0, .runtime = 1 };
+    const host = try kosmos.Host.createWithChecks(a, capacities, checks);
+    defer destroyHost(host);
+    const runtime = try admit(host, a, code);
+    defer releaseRuntime(host, runtime);
+    const prepared = try host.prepareWithRuntime(a, image, runtime, .{});
+    try host.releasePrepared(prepared);
+}
+
+pub var building: if (@import("builtin").is_test) ?*const fn () void else void =
+    if (@import("builtin").is_test) null else {};
+
+test "record only a propagated Kosmos refusal in the active workspace scope" {
+    const Probe = struct {
+        fn invalid() !void {
+            _ = try kosmos.Capsule.read(std.testing.allocator, "");
+        }
+        fn recovered() !void {
+            invalid() catch return error.InvalidInput;
+        }
+        fn nested() !void {
+            {
+                const prior = RefusalScope.exchange(null);
+                defer _ = RefusalScope.exchange(prior);
+                try std.testing.expectError(error.InvalidInput, invalid());
+            }
+            var inner: RefusalScope = .{};
+            try std.testing.expectError(error.InvalidInput, inner.run(invalid, .{}));
+            try std.testing.expect(inner.reason != null);
+            return invalid();
+        }
+    };
+    var scope: RefusalScope = .{};
+    try std.testing.expectError(error.InvalidInput, scope.run(Probe.nested, .{}));
+    try std.testing.expectEqualStrings(kosmos.Diagnostics.refusal(), scope.reason.?);
+    try std.testing.expectError(error.InvalidInput, scope.run(Probe.recovered, .{}));
+    try std.testing.expect(scope.reason == null);
+    try std.testing.expectError(error.InvalidInput, Probe.invalid());
+}
+
+test "semantic derivation distinguishes cancellation and stable refusal from diagnostic text" {
+    const a = std.testing.allocator;
     var cancelled = std.atomic.Value(bool).init(true);
+    const checks = try kosmos.Checks.create(
+        @import("protean_evaluator").check_capacities,
+    );
+    defer checks.release();
     const authority: registry.Authority = .{
         .grants = &.{},
         .principal = "test",
         .tenant = "test",
     };
-    try std.testing.expectError(error.Canceled, runDerive(.{
+    const ctx: registry.Context = .{
         .allocator = std.testing.allocator,
         .io = std.testing.io,
         .authority = &authority,
         .task_id = "test",
         .profile = "test",
         .environment = null,
+        .checks = checks,
         .cancellation = &cancelled,
-    }, .{
+    };
+    const input: DeriveInput = .{
         .ancestor = .{ .bytes = "" },
         .guest = .{ .bytes = "" },
         .program = @splat(0),
@@ -312,7 +460,21 @@ test "semantic derivation interruption does not become a compiler rejection" {
         .checker = .{ .bytes = "test" },
         .subject = .{ .controller = .{ .cut = .{ .epoch = 0, .execution_revision = 0 } } },
         .basis = .immutable,
-    }));
+    };
+    try std.testing.expectError(error.Canceled, runDerive(ctx, input));
+    cancelled.store(false, .release);
+    const bytes = try runDerive(ctx, input);
+    defer a.free(bytes);
+    var saved = try decodeOutput(a, bytes);
+    defer saved.deinit();
+    try std.testing.expectEqualStrings("InvalidInput", saved.value.rejected.code.bytes);
+    try std.testing.expect(saved.reason.?.bytes.len > 0);
+    try std.testing.expectEqualStrings(kosmos.Diagnostics.refusal(), saved.reason.?.bytes);
+    const revised = try encodeOutput(a, saved.value, "another diagnostic");
+    defer a.free(revised);
+    var replayed = try decodeOutput(a, revised);
+    defer replayed.deinit();
+    try std.testing.expectEqualDeep(saved.value, replayed.value);
 }
 
 test "construction worker preserves continuation details and prior rejection encoding" {
@@ -368,6 +530,10 @@ test "construction worker preserves continuation details and prior rejection enc
 fn constructionTestOutput(a: std.mem.Allocator, module: @import("horos").source.Module) ![]u8 {
     const text = try @import("source_records.zig").encode(a, module);
     defer a.free(text);
+    const checks = try kosmos.Checks.create(
+        @import("protean_evaluator").check_capacities,
+    );
+    defer checks.release();
     const authority: registry.Authority = .{
         .grants = &.{},
         .principal = "test",
@@ -380,6 +546,7 @@ fn constructionTestOutput(a: std.mem.Allocator, module: @import("horos").source.
         .task_id = "test",
         .profile = "test",
         .environment = null,
+        .checks = checks,
     }, .{
         .source = .{ .bytes = text },
         .kind = .source_records,

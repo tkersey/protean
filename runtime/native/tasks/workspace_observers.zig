@@ -3,7 +3,6 @@ const contracts = @import("protean_contracts");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const kosmos = @import("kosmos");
 const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
@@ -413,7 +412,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(operation_id);
             _ = workspaceObserve(self, a, operation_id, work.task, selection) catch |err| {
                 const diagnostic: @FieldType(workspace.Observer.Incomplete, "diagnostic") =
-                    switch (err) {
+                    switch (@import("kosmos").Scope.code(err)) {
                         error.InvalidDisclosure => .invalid_disclosure,
                         error.OuterCutUnavailable => .outer_cut_unavailable,
                         else => return err,
@@ -440,9 +439,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             revision: u64,
             diagnostic: @FieldType(workspace.Observer.Incomplete, "diagnostic"),
         ) !Step {
-            var prepared = try inspectionRuntime(self, a, source);
-            defer prepared.deinit();
-            const code = try prepared.runtime.encode(a);
+            const code = try Inspection.inspectionCode(self, a, source);
             defer a.free(code);
             var pending: ?contracts.Decoded(occurrence.Occurrence) = null;
             defer if (pending) |*value| value.deinit();
@@ -593,11 +590,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             source: workspace.WorkObservation,
         ) !void {
             const incomplete = observer.incomplete.?;
-            var prepared = try inspectionRuntime(self, a, source.work);
-            defer prepared.deinit();
+            const host = self.recordingHost();
+            const prepared = try inspectionRuntime(self, a, source.work);
+            defer task_types.releasePrepared(host, prepared);
             const code = try store(self).object(a, incomplete.runtime_code, null);
             defer a.free(code);
-            if (!std.meta.eql(prepared.runtime.identity, incomplete.runtime_code.digest))
+            const identity = try task_types.preparedIdentity(host, prepared);
+            if (!std.meta.eql(identity, incomplete.runtime_code.digest))
                 return error.InvalidArchive;
             if (incomplete.diagnostic == .outer_cut_unavailable) {
                 if (observer.selection.source.level != .outer_execution or
@@ -606,7 +605,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (source.work.runtime_capsule) |ref| {
                     const bytes = try store(self).object(a, ref, null);
                     defer a.free(bytes);
-                    var capsule = try kosmos.RuntimeCapsule.read(a, bytes);
+                    var capsule = try task_types.readCapsule(a, bytes);
                     defer capsule.deinit();
                     if (capsule.value.record.kind != .guest_cut) return error.InvalidArchive;
                 }
@@ -618,7 +617,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .nodes = observer.selection.source.nodes,
                 .disclosure = observer.selection.source.disclosure,
                 .runtime_code = incomplete.runtime_code,
-            }) catch |err| switch (err) {
+            }) catch |err| switch (@import("kosmos").Scope.code(err)) {
                 error.InvalidDisclosure => return,
                 else => return err,
             };
@@ -1003,7 +1002,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (!activeObserver(self, work.value)) return error.CorruptState;
                 if (observer.selection.source.level != .outer_execution or
                     !std.meta.eql(observer.source_work, value.id)) continue;
-                const driver = self.active.?.driver;
+                const driver = self.active.?.driver.work;
                 const capsule = try driver.retainCapsule(runtimeProvenance(value.*));
                 const code = try driver.runtimeBytes(a);
                 defer a.free(code);

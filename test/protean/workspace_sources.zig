@@ -1286,7 +1286,7 @@ pub const Reconstruction = struct {
 
 pub fn cutObserver(b: *source.Builder, fails: bool) !source.Module {
     const data = @import("horos_data");
-    const views = @import("kosmos").RuntimeViews;
+    const views = @import("kosmos").Views;
     const view = try data.schema.native.lower(data.schema.native.info(views.GuestView), b);
     const envelope = try data.schema.native.lower(
         data.schema.native.info(@import("protean_native").workspace.ObserverEnvelope),
@@ -1327,20 +1327,37 @@ pub fn cutObserver(b: *source.Builder, fails: bool) !source.Module {
 pub const RetentionObservation = struct {
     target: u64,
     emitted: struct {
-        relation: @import("kosmos").RuntimeViews.queries.RetentionResult,
+        relation: @import("kosmos").Programs.RetentionResult,
         request_all_nodes: bool,
     },
 };
 
+pub fn seedLibrary(b: *source.Builder, library: source.Module) !source.Id {
+    @import("std").debug.assert(b.functions.items.len == 0 and b.schemas.items.len == 0);
+    const a = b.allocator();
+    try b.schemas.appendSlice(a, library.schemas);
+    try b.constants.appendSlice(a, library.constants);
+    try b.effects.appendSlice(a, library.effects);
+    try b.handlers.appendSlice(a, library.handlers);
+    try b.resources.appendSlice(a, library.resources);
+    try b.variables.appendSlice(a, library.variables);
+    try b.values.appendSlice(a, library.values);
+    try b.terms.appendSlice(a, library.terms);
+    try b.functions.appendSlice(a, library.functions);
+    b.region_count = library.region_count;
+    return library.entry;
+}
+
 pub fn retentionObserver(b: *source.Builder) !source.Module {
     const data = @import("horos_data");
     const c = @import("protean_contracts");
-    const query = try @import("kosmos").RuntimeViews.queries.retention(b);
-    const query_function = b.functions.items[@intCast(query.entry)];
+    const query = try @import("kosmos").Programs.retentionQuery(b.allocator());
+    const query_entry = try seedLibrary(b, query);
+    const query_function = b.functions.items[@intCast(query_entry)];
     const query_input = b.variables.items[@intCast(query_function.parameters[0])];
     const query_result = query_function.result;
     const view = try data.schema.native.lower(
-        data.schema.native.info(@import("kosmos").RuntimeViews.GuestView),
+        data.schema.native.info(@import("kosmos").Views.GuestView),
         b,
     );
     const envelope = try c.schema(@import("protean_native").workspace.ObserverEnvelope, b);
@@ -1351,7 +1368,7 @@ pub fn retentionObserver(b: *source.Builder) !source.Module {
     const output = try c.schema(RetentionObservation, b);
     const emitted = try c.schema(@FieldType(RetentionObservation, "emitted"), b);
     const Conclusion = @FieldType(
-        @import("kosmos").RuntimeViews.queries.RetentionResult,
+        @import("kosmos").Programs.RetentionResult,
         "conclusion",
     );
     const conclusion = try c.schema(Conclusion, b);
@@ -1369,7 +1386,7 @@ pub fn retentionObserver(b: *source.Builder) !source.Module {
     const request = try b.primitive(boolean, .equal, &.{ tag, unknown }, 0);
     const observation = try b.primitive(emitted, .product, &.{ relation, request }, 0);
     try b.define(entry, try b.bind(result, try b.term(.{ .call = .{
-        .function = query.entry,
+        .function = query_entry,
         .arguments = &.{try b.primitive(query_input, .product, &.{ cut, target }, 0)},
     } }), try b.pure(try b.primitive(output, .product, &.{ target, observation }, 0))));
     return b.module(entry, query.failure);
@@ -1378,7 +1395,7 @@ pub fn retentionObserver(b: *source.Builder) !source.Module {
 pub fn outerCutObserver(b: *source.Builder) !source.Module {
     const data = @import("horos_data");
     const view = try data.schema.native.lower(
-        data.schema.native.info(@import("kosmos").RuntimeCapsule.OuterView),
+        data.schema.native.info(@import("kosmos").Capsule.OuterView),
         b,
     );
     const envelope = try data.schema.native.lower(

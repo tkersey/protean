@@ -9,25 +9,50 @@ const key = reference => Buffer.from(reference[0]).toString('hex');
 const taskFields = ['id', 'application_id', 'input_schema_id', 'output_schema_id', 'failure_schema_id', 'message_schema_id', 'principal', 'tenant', 'profile_id', 'profile', 'resources', 'image', 'controller', 'controller_epoch', 'controller_interaction', 'controller_succession', 'runtime_identity', 'input', 'checkpoint', 'outcome', 'outcome_kind', 'current_occurrence', 'revision', 'execution_revision', 'schedule', 'cancellation', 'cancellation_applied', 'blocker', 'result', 'client_result', 'result_artifact', 'event_floor', 'event_high', 'next_message', 'messages', 'inference_attempts', 'inference_request_bytes', 'inference_output_tokens', 'evidence_bytes', 'controller_runtime', 'realization_revision', 'observers_present', 'observer_heads'];
 
 export function readArchive(bytes) {
-  assert.equal(bytes.subarray(0, 8).toString(), 'AGNX0001');
+  const grantLength = bytes.readUInt32LE(20);
+  assert.equal(bytes.subarray(0, 8).toString(), grantLength ? 'AGNX0002' : 'AGNX0001');
   const schemaLength = bytes.readUInt32LE(8), manifestLength = bytes.readUInt32LE(12);
-  assert(32 + schemaLength + manifestLength <= bytes.length);
-  assert.equal(bytes.readUInt32LE(20), 0);
+  assert(32 + schemaLength + manifestLength + grantLength <= bytes.length);
   const schemaBytes = bytes.subarray(32, 32 + schemaLength);
   const schema = decodeSchema(schemaBytes);
   const manifest = decodeValue(schema, bytes.subarray(32 + schemaLength, 32 + schemaLength + manifestLength));
-  assert.equal(manifest.length, 10);
-  assert.deepEqual(manifest.slice(0, 3), [2, 0, 0]);
-  const [,,, taskReference, buildReference, definitions,,,, references] = manifest;
-  assert.equal(references.length, bytes.readUInt32LE(16));
+  assert.equal(manifest.length, 11);
+  assert.deepEqual(manifest.slice(0, 3), [3, 0, 0]);
+  const [,,, taskReference, buildReference, definitions,,,, references, certification] = manifest;
+  assert.equal(certification.length, 3);
   let offset = 32 + schemaLength + manifestLength;
+  const transport = [...references];
+  let grant = null;
+  if (grantLength) {
+    const frame = bytes.subarray(offset, offset + grantLength);
+    const size = frame.readUInt32LE(0);
+    assert(size <= frame.length - 4);
+    grant = decodeValue(decodeSchema(frame.subarray(4, 4 + size)), frame.subarray(4 + size));
+    assert.equal(grant.length, 3);
+    const selected = grant[2];
+    if (selected.tag === 1) {
+      const [,, evidence, cursor, origin] = selected.value;
+      const extra = [evidence, cursor].filter(v => v.tag === 1).map(v => v.value);
+      if (origin.tag === 1) {
+        const [,image, imageBytes, runtime, runtimeBytes] = origin.value;
+        extra.push([image, imageBytes], [runtime, runtimeBytes]);
+      }
+      for (const ref of extra) {
+        const present = transport.find(r => key(r) === key(ref));
+        if (present) assert.deepEqual(present, ref);
+        else transport.push(ref);
+      }
+    }
+    offset += grantLength;
+  }
+  assert.equal(transport.length, bytes.readUInt32LE(16));
   assert.equal(BigInt(bytes.length - offset), bytes.readBigUInt64LE(24));
   const objects = new Map();
   let previous = '';
-  for (const reference of references) {
+  for (const [index, reference] of transport.entries()) {
     const digest = key(reference), length = Number(reference[1]);
     assert(Number.isSafeInteger(length) && length >= 0 && length <= bytes.length - offset);
-    assert(previous < digest);
+    if (index < references.length) assert(previous < digest);
     const value = bytes.subarray(offset, offset + length);
     assert.equal(value.length, length);
     assert.equal(hash(value).toString('hex'), digest);
@@ -52,7 +77,7 @@ export function readArchive(bytes) {
   assert.equal(object(task.checkpoint).subarray(0, 8).toString(), 'ABL_PST3');
   assert.equal(object(task.outcome).subarray(0, 8).toString(), 'ABL_PKO3');
   assert.equal(key(task.image), build.program_sha256);
-  return {schemaBytes, schema, manifest, objects, schemas, taskValue, task, build, object};
+  return {schemaBytes, schema, manifest, objects, schemas, taskValue, task, build, object, grant};
 }
 
 function encode(archive) {

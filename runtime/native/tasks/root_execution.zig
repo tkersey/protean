@@ -3,7 +3,7 @@ const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
 const json = @import("../json.zig");
 const values = @import("../values.zig");
 const workspace = @import("../workspace_state.zig");
@@ -14,6 +14,9 @@ const OccurrenceSubject = task_types.OccurrenceSubject;
 const Step = task_types.Step;
 const name = task_types.name;
 const same = task_types.same;
+const root_turns = @import("../root_turns.zig");
+const certification = @import("../certification.zig");
+const cuts = @import("certified_publication.zig");
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -41,10 +44,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const hasLocalCustody = Lifecycle.hasLocalCustody;
         const messageEvent = Records.messageEvent;
         const persist = Records.persist;
-        const persistScheduled = Records.persistScheduled;
         const publicationEvent = Records.publicationEvent;
         const putRootOperation = Controller.putRootOperation;
         const record = Records.record;
+        const release = Lifecycle.release;
         const resident = Lifecycle.resident;
         const residualProgressEvent = Residuals.residualProgressEvent;
         const retainedWorkspaceWork = Programs.retainedWorkspaceWork;
@@ -55,6 +58,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const rootRouteImage = Controller.rootRouteImage;
         const runnableRemove = Scheduling.runnableRemove;
         const store = Lifecycle.store;
+        const persistTransition = Records.persistTransition;
         const subjectPublicationEvent = Records.subjectPublicationEvent;
         const subjectRemove = Scheduling.subjectRemove;
         const task = Tasks.task;
@@ -62,13 +66,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const toJson = values.toJson;
         const unclaim = Scheduling.unclaim;
         const workspaceContentCustody = Programs.workspaceContentCustody;
+        const findCandidateRow = Observations.findCandidateRow;
+        const findRuntimeRow = Programs.findRuntimeRow;
         const workspaceIds = Recovery.workspaceIds;
         const workspaceProgram = Programs.workspaceProgram;
         const workspaceValueReference = Contexts.workspaceValueReference;
         const workspaceWork = Programs.workspaceWork;
         const writeWorkspaceWork = publication_ops.writeWorkspaceWork;
         const equal = std.meta.eql;
-        const freezeWorkspaceWork = Access.freezeWorkspaceWork;
         pub fn pumpRoot(self: *Self, a: std.mem.Allocator, initial: state.Task) anyerror!Step {
             if (initial.cancellation == null) try Observations.requireRuntimePolicy(
                 self,
@@ -76,7 +81,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 initial.id,
                 initial.controller_runtime,
             );
-            const driver = try resident(self, a, initial);
+            const root = try resident(self, a, initial);
             var decoded = try decodeOwned(
                 data.invocation.Control,
                 a,
@@ -85,21 +90,66 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer decoded.deinit();
             const control = decoded.value;
             const consumed = try rootConsumed(self, a, initial, control);
-            if (!try rootCutReady(self, driver)) return .progressed;
-            // Publication is transactional too. Keep the completed-cut phase
-            // on failure so retry cannot apply the accepted command twice.
-            const publication = try driver.drive(a, .none, 0);
+            const publication = try root.step(a) orelse return .progressed;
             self.allocator.free(self.active.?.root_control.?);
             self.active.?.root_control = null;
-            self.active.?.root_cut_ready = false;
-            const encoded = publication.outcome;
-            defer a.free(encoded);
+            return finishRoot(self, a, initial, root, control, consumed, publication);
+        }
+        fn gateRoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            root: *evaluator.Root,
+            publication: evaluator.Turned,
+            outcome: data.invocation.Outcome,
+            control: data.invocation.Control,
+        ) !cuts.Decision {
+            const requested = outcome == .requested;
+            const journal = store(self);
+            const inspect = try journal.root_stages.contains(journal, initial.id) or
+                (requested and publication.certified != null and self.certifier != null and
+                    self.certifier.?.holds(initial.id));
+            return cuts.beginCut(Types, self, a, .{ .task = initial.id }, null, .{
+                .checkpoint = publication.checkpoint,
+                .outcome = publication.outcome,
+                .certified = publication.certified,
+            }, false, if (inspect) .{
+                .revision = initial.execution_revision,
+                .control = evaluator.recordDigest(data.invocation.Control, control),
+                .control_revision = initial.revision,
+                .cancel = control == .cancel,
+            } else null, root.source(), requested);
+        }
+        fn finishRoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            root: *evaluator.Root,
+            control: data.invocation.Control,
+            consumed: ?occurrence.Occurrence,
+            publication: evaluator.Turned,
+        ) anyerror!Step {
             // Kosmos may now be ahead of storage. Any failure below fences all
             // further effects; restart uses the old checkpoint and saved reply.
-            errdefer store(self).fence();
+            errdefer self.namespace.fence();
+            std.debug.assert(self.active.?.driver.root == root);
+            std.debug.assert(self.active.?.root_control == null);
+            const encoded = publication.outcome;
+            defer a.free(encoded);
+            try probeRootDrive(self);
             var outcome = try data.invocation.decode(data.invocation.Outcome, a, encoded);
             defer outcome.deinit();
             if (outcome.value == .needs_capacity) return error.Capacity;
+            const ending = endingOf(outcome.value);
+            var gated = try gateRoot(self, a, initial, root, publication, outcome.value, control);
+            defer gated.deinit();
+            defer store(self).rollback();
+            const cut = switch (gated) {
+                .release => |released| released,
+                .restart => return restartRoot(self, a, initial, root, ending),
+                .retry => return retryRoot(self, a, root, ending),
+                .hold => |b| return rejectRoot(self, a, initial, root, ending, holdReason(b)),
+            };
             var checked_output: ?Decoded(Types.Output) = null;
             defer if (checked_output) |*checked| checked.deinit();
             var checked_failure: ?Decoded(Types.Failure) = null;
@@ -109,21 +159,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 checked_output =
                     decodeRootResult(self, Types.Output, a, initial, output) catch |err| {
                         if (err != error.InvalidResultReference) return err;
-                        return rejectResult(self, a, initial, driver);
+                        return rejectRoot(self, a, initial, root, .close, "InvalidResultReference");
                     };
             } else if (outcome.value == .failed) {
                 const failure = outcome.value.failed.value;
                 checked_failure =
                     decodeRootResult(self, Types.Failure, a, initial, failure) catch |err| {
                         if (err != error.InvalidResultReference) return err;
-                        return rejectResult(self, a, initial, driver);
+                        return rejectRoot(self, a, initial, root, .close, "InvalidResultReference");
                     };
             }
             return publishRootCut(
                 self,
                 a,
                 initial,
-                driver,
+                root,
                 control,
                 consumed,
                 publication.checkpoint,
@@ -131,20 +181,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 outcome.value,
                 checked_output,
                 checked_failure,
+                .{
+                    .certified = cut.publication.certified,
+                    .source = root.source(),
+                    .held = cut.comparison,
+                },
             );
         }
-        fn rootCutReady(self: *Self, driver: *evaluator.Driver) !bool {
-            // Physical pumping is transactional. An allocation failure leaves
-            // the accepted operation live and retryable without fencing storage.
-            if (!self.active.?.root_cut_ready) {
-                var progress = try driver.pump(65536);
-                defer progress.deinit();
-                if (progress == .suspended) return false;
-                if (progress != .event or progress.event.value != .cut)
-                    return error.InvalidRuntimeProgress;
-                self.active.?.root_cut_ready = true;
-            }
-            return true;
+        fn holdReason(blocker: state.Blocker) []const u8 {
+            return switch (blocker) {
+                .certification_mismatch => "CertificationMismatch",
+                .certification_suspect => "CertificationSuspect",
+                else => "CertificationIncomplete",
+            };
+        }
+        fn probeRootDrive(self: *Self) !void {
+            if (comptime @import("builtin").is_test) if (self.root_drive_probe) |probe| try probe();
         }
         fn decodeRootResult(
             self: *Self,
@@ -174,6 +226,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const question_id: ?state.Digest = switch (prior.state.admitted) {
                 .reply => |acquired| if (acquired.answer) |answer| answer.question else null,
                 .cancelled => |waiting| if (waiting) |question| question.question else null,
+                .disposed, .cancelled_unknown => null,
             };
             if (question_id) |id| {
                 var saved = try record(self, state.Question, a, "question", id, value.id);
@@ -317,7 +370,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             initial: state.Task,
-            driver: *evaluator.Driver,
+            root: *evaluator.Root,
             control: data.invocation.Control,
             consumed: ?occurrence.Occurrence,
             checkpoint: []const u8,
@@ -325,6 +378,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             outcome: data.invocation.Outcome,
             checked_output: ?Decoded(Types.Output),
             checked_failure: ?Decoded(Types.Failure),
+            settled: Settled,
         ) !Step {
             var value = initial;
             value.revision = try std.math.add(u64, value.revision, 1);
@@ -333,8 +387,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.schedule = .active;
             value.blocker = null;
             if (control == .cancel) value.cancellation_applied = true;
-            try store(self).begin();
-            defer store(self).rollback();
             value.checkpoint = try store(self).putObject(checkpoint);
             value.outcome = try store(self).putObject(encoded);
             try subjectPublicationEvent(
@@ -351,15 +403,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .after = .from(value),
                 },
             );
+            try settleCertification(self, value, settled, endingOf(outcome) == .close);
             // Terminal state has no remaining guest cleanup. Its checkpoint
             // and outcome are now owned by the transaction, so release the
             // physical evaluator before materializing potentially much larger
             // client JSON. Failure below still fences the uncommitted owner;
             // restart uses the prior durable cut and acquired reply.
             if (outcome == .completed or outcome == .failed or outcome == .cancelled) {
-                try driver.close();
-                try driver.destroy();
-                self.active = null;
+                std.debug.assert(self.active.?.driver.root == root);
+                try release(self, a, .close);
             }
             if (consumed) |prior| try consumeRootOccurrence(self, a, &value, prior);
             try publishRootOutcome(self, a, &value, outcome, checked_output, checked_failure);
@@ -370,7 +422,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = value.execution_revision,
                 .pending = null,
             });
-            try persist(self, a, value, initial.revision, "world.advance", .preserve);
+            const transition: @import("records.zig").Transition = switch (outcome) {
+                .requested, .progressed => .root_cut,
+                else => .{ .durable = "world.advance" },
+            };
+            try persistTransition(self, a, value, initial.revision, transition, .preserve, &.{});
             if (self.active) |*active| {
                 active.outer_operation = null;
                 active.execution_revision = value.execution_revision;
@@ -378,15 +434,74 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (value.terminal()) try settleTerminalRoot(self, a, value);
             return .progressed;
         }
-        fn rejectResult(
+        const Settled = struct {
+            certified: ?evaluator.Certified,
+            source: evaluator.Source,
+            held: ?certification.Held,
+        };
+        fn settleCertification(
+            self: *Self,
+            value: state.Task,
+            settled: Settled,
+            terminal: bool,
+        ) !void {
+            const owner = self.certifier orelse return;
+            try owner.settle(
+                .{ .task = value.id },
+                value.execution_revision,
+                settled.certified,
+                settled.source,
+                settled.held,
+            );
+            if (terminal) try owner.close(value.id);
+        }
+        fn endingOf(outcome: data.invocation.Outcome) task_types.Release {
+            return switch (outcome) {
+                .completed, .failed, .cancelled => .close,
+                else => .retire,
+            };
+        }
+        fn retryRoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            root: *evaluator.Root,
+            ending: task_types.Release,
+        ) !Step {
+            std.debug.assert(self.active.?.driver.root == root);
+            std.debug.assert(self.active.?.root_control == null);
+            try release(self, a, ending);
+            return .progressed;
+        }
+        /// The gate refused the cut because its pair is fenced. A turn restored
+        /// from a stored operation would be restored again by the next pump,
+        /// so that operation is retired durably and the turn restarts from the
+        /// checkpoint. A turn begun from the checkpoint restarts there anyway.
+        fn restartRoot(
             self: *Self,
             a: std.mem.Allocator,
             initial: state.Task,
-            driver: *evaluator.Driver,
+            root: *evaluator.Root,
+            ending: task_types.Release,
         ) !Step {
-            try driver.close();
-            try driver.destroy();
-            self.active = null;
+            _ = try retryRoot(self, a, root, ending);
+            var saved = try Controller.rootOperation(self, a, initial) orelse return .progressed;
+            defer saved.deinit();
+            const operation = saved.value.pending orelse return .progressed;
+            _ = try Lifecycle.restartRetained(self, a, initial, operation);
+            return .progressed;
+        }
+        fn rejectRoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            root: *evaluator.Root,
+            ending: task_types.Release,
+            reason: []const u8,
+        ) !Step {
+            store(self).rollback();
+            std.debug.assert(self.active.?.driver.root == root);
+            std.debug.assert(self.active.?.root_control == null);
+            try release(self, a, ending);
             var value = initial;
             value.revision = try std.math.add(u64, value.revision, 1);
             value.blocker = .denied;
@@ -399,7 +514,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = value.execution_revision,
                 .pending = null,
             });
-            try event(self, &value, .blocked, "{\"reason\":\"InvalidResultReference\"}");
+            const detail = try std.fmt.allocPrint(a, "{{\"reason\":\"{s}\"}}", .{reason});
+            defer a.free(detail);
+            try event(self, &value, .blocked, detail);
             try persist(self, a, value, initial.revision, "task.blocked", .preserve);
             runnableRemove(self, value.id);
             return .waiting;
@@ -495,42 +612,48 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     kind: @FieldType(wc.Ref, "kind"),
                 ) !void {
                     const id = wp.identity(ref, kind) catch return error.InvalidResultReference;
-                    const custody_id =
-                        try workspaceContentCustody(this.allocator, this.task, id);
-                    switch (kind) {
-                        .program => {
-                            const bytes = (try store(this.service).recordBytes(
-                                this.allocator,
-                                "workspace_program",
-                                custody_id,
-                                this.task,
-                            )) orelse return error.InvalidResultReference;
-                            this.allocator.free(bytes);
-                            var program = try workspaceProgram(
-                                this.service,
-                                this.allocator,
-                                this.task,
-                                id,
-                            );
-                            defer program.deinit();
-                        },
-                        .value => {
-                            const bytes = (try store(this.service).recordBytes(
-                                this.allocator,
-                                "workspace_value",
-                                custody_id,
-                                this.task,
-                            )) orelse return error.InvalidResultReference;
-                            this.allocator.free(bytes);
-                            _ = try workspaceValueReference(
-                                this.service,
-                                this.allocator,
-                                this.task,
-                                ref,
-                            );
-                        },
-                        else => return error.InvalidResultReference,
+                    const a = this.allocator;
+                    const host = this.service;
+                    if (kind == .program) {
+                        try this.requireContentRecord("workspace_program", id);
+                        var program = try workspaceProgram(host, a, this.task, id);
+                        defer program.deinit();
+                        return;
                     }
+                    switch (try ref.evidenceKind()) {
+                        .value => {
+                            try this.requireContentRecord("workspace_value", id);
+                            _ = try workspaceValueReference(host, a, this.task, ref);
+                        },
+                        .runtime => {
+                            var row = (findRuntimeRow(host, a, this.task, id) catch |err|
+                                switch (err) {
+                                    error.InvalidRuntime => return error.InvalidResultReference,
+                                    else => return err,
+                                }) orelse return error.InvalidResultReference;
+                            row.deinit();
+                        },
+                        .candidate => {
+                            var row = (findCandidateRow(host, a, this.task, id) catch |err|
+                                switch (err) {
+                                    error.InvalidCandidate => return error.InvalidResultReference,
+                                    else => return err,
+                                }) orelse return error.InvalidResultReference;
+                            row.deinit();
+                        },
+                    }
+                }
+                fn requireContentRecord(
+                    this: @This(),
+                    comptime record_kind: []const u8,
+                    id: state.Digest,
+                ) !void {
+                    const a = this.allocator;
+                    const key = try workspaceContentCustody(a, this.task, id);
+                    const db = store(this.service);
+                    const bytes = try db.recordBytes(a, record_kind, key, this.task) orelse
+                        return error.InvalidResultReference;
+                    a.free(bytes);
                 }
             };
         }
@@ -727,8 +850,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 std.fmt.bytesToHex(id, .lower),
             });
             defer a.free(event_data);
-            const observed =
-                try freezeWorkspaceWork(self, a, parent.id, try wp.reference(a, .work, id), true);
+            var published =
+                try record(self, occurrence.Occurrence, a, "occurrence", pending.id, parent.id);
+            defer published.deinit();
+            const observed: workspace.WorkObservation = .{
+                .work = work.value,
+                .occurrence = published.value,
+            };
             const snapshot = try contracts.encodeOwned(workspace.WorkObservation, a, observed);
             defer a.free(snapshot);
             _ = try store(self).putObject(snapshot);
@@ -746,7 +874,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             parent: state.Task,
             previous: u64,
-            transition: []const u8,
+            transition: @import("records.zig").Transition,
             pending: occurrence.Occurrence,
             wake: bool,
         ) !void {
@@ -772,7 +900,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             } else {
                 subject = .{ .task = parent.id };
             };
-            try persistScheduled(
+            try Records.persistTransition(
                 self,
                 a,
                 parent,

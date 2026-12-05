@@ -246,6 +246,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ) catch return error.InvalidArchive,
                         .not_sent => |attempt| try ctx.deliveryNotSent(attempt),
                         .captured => |attempt| try ctx.deliveryCaptured(attempt),
+                        .refused => |attempt| occurrence.refused(
+                            ctx.before,
+                            ctx.binding,
+                            attempt.id,
+                        ) catch return error.InvalidArchive,
                         .settled_reply => |reply| try ctx.deliverySettledReply(reply),
                         .ready, .admitted => return error.InvalidArchive,
                     };
@@ -511,12 +516,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.expected.control_revision,
                         1,
                     ) catch return error.InvalidArchive;
+                    const refused = if (before.occurrence) |old|
+                        old.state == .refused and selected.residual.command != .dispose
+                    else
+                        false;
                     ctx.expected.schedule =
-                        if (selected.residual.command == .park) .parked else .queued;
-                    ctx.expected.blocker = null;
+                        if (selected.residual.command == .park or refused) .parked else .queued;
+                    ctx.expected.blocker = if (refused) .unavailable_environment else null;
                     if (!std.meta.eql(ctx.expected, ctx.value)) return error.InvalidArchive;
+                    if (selected.residual.command == .dispose and before.occurrence == null)
+                        return error.InvalidArchive;
                     var pending = before.occurrence;
                     if (pending) |*old| {
+                        if (selected.residual.command == .dispose) old.* =
+                            try Residuals.disposedCleanup(
+                                ctx.self,
+                                ctx.a,
+                                before.value,
+                                old.*,
+                                selected.residual.command.dispose,
+                            );
                         if (old.state == .unknown or old.state == .dispatching)
                             return error.InvalidArchive;
                         if (old.state == .not_sent and
@@ -550,7 +569,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     );
                     if (ctx.value.blocker != null) {
                         if (pending.state != .ready and pending.state != .captured and
-                            pending.state != .unknown and pending.state != .not_sent)
+                            pending.state != .unknown and pending.state != .not_sent and
+                            pending.state != .refused)
                             return error.InvalidArchive;
                         ctx.expected.schedule = .parked;
                         ctx.expected.blocker = ctx.value.blocker;
@@ -619,6 +639,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (ctx.item.occurrence) |pending| if (pending.state != .ready)
                             return error.InvalidArchive;
                         try validateResidualObservation(ctx.self, ctx.a, ctx.value);
+                    } else if (state.Blocker.certification(ctx.value.blocker)) {
+                        ctx.expected.schedule = .parked;
+                        ctx.expected.blocker = ctx.value.blocker;
+                        if (!std.meta.eql(ctx.expected, ctx.value) or
+                            !std.meta.eql(before.occurrence, ctx.item.occurrence))
+                            return error.InvalidArchive;
                     } else {
                         try ctx.deliveryProgress(before);
                     }

@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
+import {appendFileSync} from 'node:fs';
 
 const [executable, encodedGroups, encodedSelection] = process.argv.slice(2);
+const progress = process.env.PROTEAN_QUALIFICATION_PROGRESS;
+function report(line) {
+  process.stderr.write(line);
+  if (progress) appendFileSync(progress, line);
+}
 const groups = JSON.parse(encodedGroups);
 assert(groups.length > 0 && groups.every(group => group.length > 0 && group.every(filter => typeof filter === 'string' && filter.length > 0)));
 const selectedGroups = encodedSelection === undefined ? groups.map((_, index) => index) : JSON.parse(encodedSelection);
@@ -66,7 +72,7 @@ function client(group) {
     let passed = 0;
     for (const index of indices) {
       const started = performance.now();
-      process.stderr.write(`Running Zig test ${names[index]}\n`);
+      report(`Running Zig test ${names[index]}\n`);
       const request = Buffer.alloc(4);
       request.writeUInt32LE(index);
       await send(5, request);
@@ -75,9 +81,9 @@ function client(group) {
       assert.equal(result.length, 12);
       assert.equal(result.readUInt32LE(0), index);
       const flags = result.readBigUInt64LE(4);
-      process.stderr.write(`Finished Zig test ${names[index]}: ${Math.round(performance.now() - started)} ms, flags=${flags}\n`);
+      report(`Finished Zig test ${names[index]}: ${Math.round(performance.now() - started)} ms, flags=${flags}\n`);
       if ((flags & ~4n) === 0n) passed += 1;
-      else process.stderr.write(`Failed Zig test ${names[index]} (group ${group + 1}): flags=${flags}\n`);
+      else report(`Failed Zig test ${names[index]} (group ${group + 1}): flags=${flags}\n`);
     }
     await send(0);
     const exit = await closed;

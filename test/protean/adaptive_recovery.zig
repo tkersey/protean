@@ -5,6 +5,7 @@ const protean = @import("protean");
 const native = @import("protean_native");
 const horos = @import("horos");
 const kosmos = @import("kosmos");
+const AllocationBudget = @import("allocation_budget.zig").Budget;
 const t = @import("adaptive_types");
 const environment = @import("adaptive_environment");
 const protocol = horos.data.invocation;
@@ -314,6 +315,7 @@ fn checkForbiddenCatalog(a: std.mem.Allocator, catalog: wire.Catalog) !void {
 }
 
 fn checkExecutionFailures(
+    runner: *engine.Runner,
     a: std.mem.Allocator,
     encoded_catalog: []const u8,
     product: wire.Program,
@@ -330,6 +332,7 @@ fn checkExecutionFailures(
     try std.testing.expectError(
         error.InvalidDerivation,
         engine.execute(
+            runner,
             a,
             a,
             null,
@@ -343,6 +346,7 @@ fn checkExecutionFailures(
     try std.testing.expectError(
         error.IncompatibleInterface,
         engine.run(
+            runner,
             a,
             a,
             null,
@@ -354,6 +358,7 @@ fn checkExecutionFailures(
     try std.testing.expectError(
         error.OutOfMemory,
         engine.run(
+            runner,
             a,
             std.testing.failing_allocator,
             null,
@@ -365,11 +370,12 @@ fn checkExecutionFailures(
     var cancelled: std.atomic.Value(bool) = .init(true);
     try std.testing.expectError(
         error.Canceled,
-        engine.run(a, a, &cancelled, tool, schema, admitted_input.value.bytes),
+        engine.run(runner, a, a, &cancelled, tool, schema, admitted_input.value.bytes),
     );
 }
 
 fn checkReverseCatalog(
+    runner: *engine.Runner,
     a: std.mem.Allocator,
     scratch: std.mem.Allocator,
     catalog: wire.Catalog,
@@ -392,6 +398,7 @@ fn checkReverseCatalog(
         t.tool_types.Table,
         a,
         try engine.run(
+            runner,
             a,
             a,
             null,
@@ -408,44 +415,212 @@ fn checkReverseCatalog(
     try std.testing.expectEqual(1, grouped.value.rows.items[1].value);
 }
 
+const ReusedTool = struct {
+    catalog: []const u8,
+    program: wire.Program,
+    input: wire.Input,
+
+    fn invoke(ctx: native.Context, fail_output: bool) !u64 {
+        const self: *const ReusedTool = @ptrCast(@alignCast(ctx.environment.?));
+        const bytes = try engine.execute(
+            ctx.tools orelse return error.MissingWorkerTools,
+            if (fail_output) std.testing.failing_allocator else ctx.allocator,
+            ctx.allocator,
+            ctx.cancellation,
+            catalog_task,
+            ctx.profile,
+            self.catalog,
+            self.program,
+            self.input,
+        );
+        var result = try protean.contracts.decodeOwned(t.tool_types.Table, ctx.allocator, bytes);
+        defer result.deinit();
+        try std.testing.expectEqual(1, result.value.rows.items.len);
+        try std.testing.expectEqual(1, result.value.rows.items[0].status);
+        return result.value.rows.items[0].id;
+    }
+};
+
 fn checkCatalogReuse(
     a: std.mem.Allocator,
     encoded_catalog: []const u8,
     product: wire.Program,
     schema: []const u8,
 ) !void {
-    const task = catalog_task;
-    const next: t.tool_types.Table = .{
+    const value = try protean.contracts.encodeOwned(t.tool_types.Table, a, .{
         .rows = .{ .items = &.{auditRow(80, 20, 201, 9)} },
         .relation = catalog_input.relation,
         .selected = .{ .items = &.{20} },
+    });
+    var tool: ReusedTool = .{
+        .catalog = encoded_catalog,
+        .program = product,
+        .input = .{ .schema = .{ .bytes = schema }, .value = .{ .bytes = value } },
     };
-    var reused = try protean.contracts.decodeOwned(
-        t.tool_types.Table,
-        a,
-        try engine.execute(
+    const declaration = native.leaf(
+        bool,
+        u64,
+        .{ .identity = "test.tool.run", .resource_role = "catalog" },
+        ReusedTool.invoke,
+    );
+    var registry = try native.Registry.init(a, &.{declaration});
+    defer registry.deinit();
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var buffer: [4096]u8 = undefined;
+    const directory = buffer[0..try temporary.dir.realPath(std.testing.io, &buffer)];
+    const path = try std.fmt.allocPrint(a, "{s}/worker", .{directory});
+    var namespace = try native.Namespace.open(a, std.testing.io, path);
+    defer expectCleanup("tool namespace.close", namespace.close());
+    var service = try ToolOwner.open(a, &namespace, registry, &tool);
+    defer expectCleanup("tool service.close", service.close(a));
+    var memory: AllocationBudget = .{
+        .parent = std.testing.allocator,
+        .limit = std.math.maxInt(usize),
+    };
+    {
+        const worker = try native.testing.Worker.init(memory.allocator(), std.testing.io);
+        defer expectCleanup("tool worker deinit", worker.deinit(memory.allocator()));
+        try std.testing.expect(worker.tools.host == null);
+        var held: ?*kosmos.Host = null;
+        for ([_]bool{ false, true, false }, 1..) |fail_output, serial| {
+            try checkToolOccurrence(a, worker, &service, fail_output, serial);
+            const host = worker.tools.host orelse return error.MissingWorkerHost;
+            if (held) |previous| try std.testing.expect(previous == host);
+            held = host;
+            const census = try kosmos.Diagnostics.census(host);
+            try std.testing.expectEqual(0, census.resident);
+            try std.testing.expectEqual(0, census.prepared);
+        }
+        memory.limit = memory.live;
+        try std.testing.expectError(error.OutOfMemory, engine.run(
+            worker.tools.runner(),
             a,
             a,
             null,
-            task,
-            "frozen-policy",
-            encoded_catalog,
-            product,
-            .{
-                .schema = .{ .bytes = schema },
-                .value = .{
-                    .bytes = try protean.contracts.encodeOwned(t.tool_types.Table, a, next),
-                },
-            },
-        ),
-    );
-    defer reused.deinit();
-    try std.testing.expectEqual(1, reused.value.rows.items.len);
-    try std.testing.expectEqual(80, reused.value.rows.items[0].id);
-    try std.testing.expectEqual(1, reused.value.rows.items[0].status);
+            product.built,
+            schema,
+            value,
+        ));
+        try std.testing.expect(memory.failed);
+    }
+    try std.testing.expectEqual(0, memory.live);
+}
+
+const ToolOwner = struct {
+    pub const Input = bool;
+    pub const Output = u64;
+    pub const Failure = void;
+    pub const Message = void;
+    pub const application_id = "worker-tool-test";
+    pub const input_schema_id = "worker-tool.input";
+    pub const output_schema_id = "worker-tool.output";
+    pub const failure_schema_id = "worker-tool.failure";
+    pub const message_schema_id = "worker-tool.message";
+
+    pub fn emit(ctx: protean.Context) !horos.source.Module {
+        const b = ctx.builder;
+        const tool = try ctx.external(
+            "test.tool.run",
+            try ctx.schema(bool),
+            try ctx.schema(u64),
+            .read,
+        );
+        const effect = try horos.authoring.interop.operationId(ctx.author, tool);
+        const entry = try b.declare(&.{try b.scalar(bool)}, try b.scalar(u64), &.{effect}, &.{});
+        try b.define(entry, try b.term(.{ .perform = .{
+            .effect = effect,
+            .payload = try b.reference(b.parameter(entry, 0)),
+        } }));
+        return b.module(entry, try b.scalar(void));
+    }
+
+    fn open(
+        a: std.mem.Allocator,
+        namespace: *native.Namespace,
+        registry: native.Registry,
+        tool: *ReusedTool,
+    ) !native.tasks.Service(ToolOwner) {
+        var compiled = try protean.compile(a, protean.system(.{
+            .InitialArgs = Input,
+            .Result = Output,
+            .Failure = Failure,
+            .application = ToolOwner,
+        }));
+        defer compiled.deinit();
+        const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.image()));
+        _ = try horos.data.program_image.encode(a, compiled.image(), image);
+        var admitted = try horos.data.program_image.Admitted.decode(a, image);
+        defer admitted.deinit();
+        const manifest = try @import("native_test_support.zig").ownerManifest(
+            a,
+            image,
+            admitted.identity(),
+            application_id,
+        );
+        const app = try a.create(native.discovery.Application);
+        app.* = .{
+            .arena = .init(a),
+            .metadata = .null,
+            .manifest = (try native.json.parse(a, manifest, .{})).value,
+            .manifest_id = "unit",
+            .image = .of(image),
+            .image_identity = admitted.identity(),
+        };
+        var profile: native.tasks.Profile = .{
+            .id = "tool-policy",
+            .bytes = "frozen-policy",
+            .runtime_identity = @splat(1),
+            .environment = tool,
+            .authority = .{ .grants = &.{}, .principal = "test", .tenant = "test" },
+        };
+        const grant = try a.alloc(native.registry.Grant, 1);
+        grant[0] = .{
+            .identity = "test.tool.run",
+            .resource_role = "catalog",
+            .resource_identity = try profile.resourceIdentity(a, admitted.identity()),
+        };
+        profile.authority.grants = grant;
+        return native.tasks.Service(ToolOwner).init(a, std.testing.io, namespace, .{
+            .image = image,
+            .application = application_id,
+            .manifest = manifest,
+        }, app, registry, profile);
+    }
+};
+
+fn checkToolOccurrence(
+    a: std.mem.Allocator,
+    worker: *native.testing.Worker,
+    service: *native.tasks.Service(ToolOwner),
+    fail_output: bool,
+    serial: usize,
+) !void {
+    const operation = try std.fmt.allocPrint(a, "tool-{d}", .{serial});
+    _ = try service.submit(a, operation, fail_output);
+    const work = for (0..32) |_| {
+        const step = try service.pump(a);
+        if (step == .work) break step.work;
+    } else return error.MissingToolWork;
+    try worker.start(work, service, null);
+    while (!worker.finished()) try worker.io.sleep(.fromMilliseconds(1), .awake);
+    try worker.join();
+    defer expectCleanup("tool worker release", worker.release());
+    try service.completeWork(a, work, worker.result.?);
+    if (fail_output) {
+        try std.testing.expectEqual(error.OutOfMemory, worker.failure.?);
+        try std.testing.expect(worker.result.? == .unknown);
+    } else {
+        try std.testing.expectEqualSlices(
+            u8,
+            try protean.contracts.encodeOwned(u64, a, 80),
+            worker.result.?.acquired,
+        );
+    }
 }
 
 fn checkCatalogExecution(
+    runner: *engine.Runner,
     a: std.mem.Allocator,
     encoded_catalog: []const u8,
     product: wire.Program,
@@ -457,6 +632,7 @@ fn checkCatalogExecution(
     try std.testing.expectError(
         error.UnauthorizedProgram,
         engine.execute(
+            runner,
             a,
             a,
             null,
@@ -470,6 +646,7 @@ fn checkCatalogExecution(
     try std.testing.expectError(
         error.UnauthorizedProgram,
         engine.execute(
+            runner,
             a,
             a,
             null,
@@ -481,6 +658,7 @@ fn checkCatalogExecution(
         ),
     );
     const first = try engine.execute(
+        runner,
         a,
         a,
         null,
@@ -501,7 +679,7 @@ fn checkCatalogExecution(
         .selected = catalog_input.selected,
     };
     const large_bytes = try protean.contracts.encodeOwned(t.tool_types.Table, a, large);
-    const unchanged = try engine.run(a, a, null, many_instances, schema, large_bytes);
+    const unchanged = try engine.run(runner, a, a, null, many_instances, schema, large_bytes);
     try std.testing.expectEqualSlices(u8, large_bytes, unchanged);
     for (result.value.rows.items, [_]u64{ 1, 2, 3, 4 }, 1..) |row, status, id| {
         try std.testing.expectEqual(id, row.id);
@@ -522,7 +700,7 @@ test "compiled catalog composes coverage and orphan grouping and reuses exact BP
         .{ .component = "map", .operation = "join" },
         .{ .component = "map", .operation = "classify" },
     });
-    var scratch: kosmos.AllocationBudget = .{ .parent = a, .limit = 16 * 1024 * 1024 };
+    var scratch: AllocationBudget = .{ .parent = a, .limit = 16 * 1024 * 1024 };
     const product = try engine.construct(
         a,
         scratch.allocator(),
@@ -550,7 +728,11 @@ test "compiled catalog composes coverage and orphan grouping and reuses exact BP
             .bytes = try protean.contracts.encodeOwned(t.tool_types.Table, a, catalog_input),
         },
     };
+    var tools: engine.WorkerTools = .{ .allocator = std.testing.allocator };
+    defer expectCleanup("tool host deinit", tools.deinit());
+    const runner = tools.runner();
     try checkCatalogExecution(
+        runner,
         a,
         encoded_catalog,
         recovered.value,
@@ -559,10 +741,11 @@ test "compiled catalog composes coverage and orphan grouping and reuses exact BP
         schema,
     );
     try checkCatalogReuse(a, encoded_catalog, recovered.value, schema);
-    try checkReverseCatalog(a, scratch.allocator(), catalog.value, product.built, schema);
+    try checkReverseCatalog(runner, a, scratch.allocator(), catalog.value, product.built, schema);
     try checkCatalogRejections(a, scratch.allocator(), catalog.value);
     try checkForbiddenCatalog(a, catalog.value);
     try checkExecutionFailures(
+        runner,
         a,
         encoded_catalog,
         recovered.value,
@@ -608,8 +791,13 @@ test "adaptive workspace reconstructed controller cannot publish invalid output"
     }) |check| try workspaceRecovery(false, false, check);
 }
 
+test "adaptive workspace build output that fails to decode is refused" {
+    try workspaceRecovery(false, false, .truncated_build);
+}
+
 const OutputCheck = enum {
     none,
+    truncated_build,
     origin,
     citation,
     foreign_value,
@@ -825,7 +1013,7 @@ fn workspaceRecovery(
         assets,
         temporary.dir,
         directory,
-        output_check != .none,
+        output_check != .none and output_check != .truncated_build,
     );
     var grants: [environment.handlers.len]native.registry.Grant = undefined;
     const profile = try recoveryProfile(a, configured, handlers, &application, &grants);
@@ -906,13 +1094,15 @@ fn workspaceRecoveryLoop(
         if (step != .work) continue;
         const work = step.work;
         if (work.operation == .workspace_build) {
+            if (output_check == .truncated_build)
+                return refuseTruncatedBuild(fixture, frame, task, work);
             try workspaceBuild(interrupted, reframing, fixture, state, frame, task, work);
             continue;
         }
         if (work.entry.declaration.inference) {
             var prepared = try c.decodeOwned(t.P.AdaptivePrepared, frame, work.prepared.?);
             defer prepared.deinit();
-            if (output_check != .none) {
+            if (output_check != .none and output_check != .truncated_build) {
                 try invalidWorkspaceOutput(
                     fixture,
                     frame,
@@ -1125,7 +1315,7 @@ fn installInvalidOutput(
 }
 
 fn adaptiveRecovery(comptime correction: bool, comptime recovery_probe: RecoveryProbe) !void {
-    var budget: kosmos.AllocationBudget = .{
+    var budget: AllocationBudget = .{
         .parent = std.testing.allocator,
         .limit = 64 * 1024 * 1024,
     };
@@ -1191,9 +1381,8 @@ fn adaptiveRecovery(comptime correction: bool, comptime recovery_probe: Recovery
 
 const long_task: [2048]u8 = @splat('T');
 const long_followup: [2048]u8 = @splat('F');
-const RecoveryProbe = enum { none, imported, snapshot, provider, malformed };
+const RecoveryProbe = enum { snapshot, provider, malformed };
 const RecoveryProgress = enum { next, completed, handled };
-const CaptureRestart = struct { attempt: [32]u8, capture: []const u8, archive: ?[]const u8 };
 const AdaptiveProgress = struct {
     model_calls: usize = 0,
     last_model_capture: ?[32]u8 = null,
@@ -1304,15 +1493,12 @@ fn checkAdaptiveRestart(
 
 fn adaptiveReply(
     comptime correction: bool,
-    comptime recovery_probe: RecoveryProbe,
     fixture: anytype,
     state: *AdaptiveProgress,
-    scratch: *kosmos.AllocationBudget,
     frame: std.mem.Allocator,
     task: [16]u8,
     work: anytype,
     request: anytype,
-    saved: anytype,
 ) ![]const u8 {
     const context: native.Context = .{
         .allocator = frame,
@@ -1321,21 +1507,10 @@ fn adaptiveReply(
         .task_id = &std.fmt.bytesToHex(task, .lower),
         .profile = fixture.profile.bytes,
         .environment = fixture.profile.environment,
+        .checks = fixture.service.workChecks(),
     };
     return if (work.entry.declaration.capture) |adapter| blk: {
         state.maximum_prepared = @max(state.maximum_prepared, work.prepared.?.len);
-        if (recovery_probe == .imported and state.restarted and work.entry.declaration.inference)
-            try checkImportedPreparation(
-                fixture,
-                state,
-                scratch,
-                frame,
-                task,
-                work,
-                request,
-                saved,
-                adapter,
-            );
         if (work.entry.declaration.inference and state.model_calls == 8)
             try checkLongRecoveryInput(frame, work);
         if (correction and work.entry.declaration.inference and state.model_calls >= 13)
@@ -1427,9 +1602,8 @@ fn reconcileCapture(
 fn restartAdaptiveCapture(
     fixture: anytype,
     state: *AdaptiveProgress,
-    scratch: *kosmos.AllocationBudget,
+    scratch: *AllocationBudget,
     task: [16]u8,
-    pending: CaptureRestart,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(scratch.allocator());
     defer arena.deinit();
@@ -1438,32 +1612,6 @@ fn restartAdaptiveCapture(
     (fixture.service_live.*) = false;
     try fixture.namespace.close();
     (fixture.namespace_live.*) = false;
-    if (pending.archive) |archive_path| {
-        var capture = try protean.contracts.decodeOwned(CaptureRecord, frame, pending.capture);
-        defer capture.deinit();
-        const copied_path = try std.fmt.allocPrint(
-            fixture.permanent,
-            "{s}/imported",
-            .{fixture.directory},
-        );
-        var copied_namespace = try native.Namespace.open(fixture.a, fixture.io, copied_path);
-        defer expectCleanup("copied_namespace.close", copied_namespace.close());
-        var copied = try recoveryService(fixture, &copied_namespace);
-        defer expectCleanup("copied.close", copied.close(frame));
-        _ = try copied.importCheckpoint(frame, "adaptive-capture-import", archive_path);
-        var copied_capture = try protean.contracts.decodeOwned(
-            CaptureRecord,
-            frame,
-            (try copied_namespace.store.recordBytes(frame, "capture", pending.attempt, task)).?,
-        );
-        defer copied_capture.deinit();
-        try std.testing.expectEqualDeep(capture.value, copied_capture.value);
-        try std.testing.expectError(
-            error.CustodyNotLocal,
-            copied.resumeTask(frame, "copy-capture-resume", task, 1),
-        );
-        try std.testing.expectEqual(.idle, try copied.pump(frame));
-    }
     (fixture.namespace.*) = try native.Namespace.open(fixture.a, fixture.io, fixture.path);
     (fixture.namespace_live.*) = true;
     (fixture.service.*) = try recoveryService(fixture, fixture.namespace);
@@ -1550,9 +1698,9 @@ fn adaptiveRecoveryFrame(
     comptime recovery_probe: RecoveryProbe,
     fixture: anytype,
     state: *AdaptiveProgress,
-    scratch: *kosmos.AllocationBudget,
+    scratch: *AllocationBudget,
     task: [16]u8,
-    restart: *?CaptureRestart,
+    restart: *bool,
 ) !RecoveryProgress {
     var arena = std.heap.ArenaAllocator.init(scratch.allocator());
     defer arena.deinit();
@@ -1572,7 +1720,6 @@ fn adaptiveRecoveryFrame(
             recovery_probe,
             fixture,
             state,
-            scratch,
             frame,
             task,
             restart,
@@ -1621,8 +1768,8 @@ fn adaptiveRecoveryLoop(
     );
     // Preserve the complete recovery trace across evaluator micro-suspensions.
     for (0..4096) |_| {
-        var restart: ?CaptureRestart = null;
-        var scratch: kosmos.AllocationBudget = .{ .parent = fixture.a, .limit = 64 * 1024 * 1024 };
+        var restart = false;
+        var scratch: AllocationBudget = .{ .parent = fixture.a, .limit = 64 * 1024 * 1024 };
         defer state.maximum_scratch = @max(state.maximum_scratch, scratch.peak);
         switch (try adaptiveRecoveryFrame(
             correction,
@@ -1637,7 +1784,7 @@ fn adaptiveRecoveryLoop(
             .completed => break,
             .handled => return,
         }
-        if (restart) |pending| try restartAdaptiveCapture(fixture, state, &scratch, task, pending);
+        if (restart) try restartAdaptiveCapture(fixture, state, &scratch, task);
     }
     try finishAdaptiveRecovery(correction, fixture, state, task);
 }
@@ -1782,7 +1929,7 @@ fn retainInvalidOutputHandoff(
                         active.subject == .root and std.meta.eql(active.task, task),
                     );
                     try std.testing.expect(
-                        active.root_control == null and !active.root_cut_ready,
+                        active.root_control == null and !active.driver.root.awaitingPublication(),
                     );
                     try std.testing.expectEqual(
                         before.value.execution_revision,
@@ -1803,7 +1950,7 @@ fn retainInvalidOutputHandoff(
                         fixture.service.allocator,
                         control,
                     );
-                    active.driver.beginAdvance(control, 256) catch |err| {
+                    active.driver.root.begin(.{ .control = control, .quantum = 256 }) catch |err| {
                         fixture.service.allocator.free(encoded);
                         return err;
                     };
@@ -2271,7 +2418,7 @@ fn runRecoveryDerivation(comptime _: RecoveryProbe, context: anytype) !void {
     const computation = (try fixture.service.pump(frame)).work;
     const worker = try native.testing.Worker.init(fixture.a, fixture.io);
     defer expectCleanup("worker.deinit", worker.deinit(fixture.a));
-    try worker.start(computation, fixture.profile.authority, null);
+    try worker.start(computation, fixture.service, null);
     const deadline = std.Io.Clock.awake.now(fixture.io).toMilliseconds() + 5000;
     while (!worker.finished()) {
         if (std.Io.Clock.awake.now(
@@ -2439,77 +2586,6 @@ fn submitRecoveryTask(service: *native.tasks.Service(t), permanent: std.mem.Allo
     );
 
     return task;
-}
-
-fn checkImportedPreparation(
-    fixture: anytype,
-    state: *AdaptiveProgress,
-    scratch: *kosmos.AllocationBudget,
-    frame: std.mem.Allocator,
-    task: [16]u8,
-    work: anytype,
-    request: anytype,
-    saved: anytype,
-    adapter: native.registry.CaptureAdapter,
-) !void {
-    errdefer expectCleanup("fixture.service.unknown", fixture.service.unknown(frame, work));
-    var probe_arena = std.heap.ArenaAllocator.init(scratch.allocator());
-    defer probe_arena.deinit();
-    const probe = probe_arena.allocator();
-    const projection = struct {
-        adapter: native.registry.CaptureAdapter,
-        payload: []const u8,
-        pub fn run(this: @This(), ctx: native.registry.ProjectionContext) ![]u8 {
-            return this.adapter.prepare(ctx, this.payload);
-        }
-    }{ .adapter = adapter, .payload = try work.entry.payload(
-        probe,
-        request.value.binding.payload,
-    ) };
-    const binding: native.registry.ProjectionBinding = .{
-        .task = task,
-        .tenant = fixture.profile.authority.tenant,
-        .profile = fixture.profile.bytes,
-        .application = fixture.application.image_identity,
-        .resources = saved.value.resources.items,
-        .controller = work.controller_projection,
-    };
-    _ = try fixture.namespace.store.project(
-        []u8,
-        probe,
-        fixture.handlers,
-        binding,
-        projection,
-    );
-    const cache = &fixture.namespace.store.context_cache;
-    cache.hits = 0;
-    cache.misses = 0;
-    cache.ancestry_bytes = 0;
-    cache.object_reads = 0;
-    cache.object_bytes = 0;
-    const repeated = try fixture.namespace.store.project(
-        []u8,
-        probe,
-        fixture.handlers,
-        binding,
-        projection,
-    );
-    try std.testing.expectEqualSlices(u8, work.prepared.?, repeated);
-    std.debug.print(
-        "same-service import model_calls={d} hits={d} misses={d} ancestry_" ++
-            "bytes={d} reads={d} bytes={d}\n",
-        .{
-            state.model_calls,
-            cache.hits,
-            cache.misses,
-            cache.ancestry_bytes,
-            cache.object_reads,
-            cache.object_bytes,
-        },
-    );
-    try std.testing.expectEqual(@as(u64, 1), cache.hits);
-    try std.testing.expectEqual(@as(u64, 0), cache.misses);
-    try std.testing.expectEqual(@as(u64, 0), cache.ancestry_bytes);
 }
 
 fn checkLongRecoveryInput(frame: std.mem.Allocator, work: anytype) !void {
@@ -3077,6 +3153,7 @@ fn acquireWorkspaceEffect(
         .task_id = &std.fmt.bytesToHex(task, .lower),
         .profile = fixture.profile.bytes,
         .environment = fixture.profile.environment,
+        .checks = fixture.service.workChecks(),
     };
     const reply = if (work.entry.declaration.capture) |adapter| blk: {
         const acquired = try adapter.acquire(ctx, work.prepared.?);
@@ -3084,6 +3161,50 @@ fn acquireWorkspaceEffect(
         break :blk acquired.captured;
     } else try work.entry.declaration.invoke.?(ctx, request.value.binding.payload);
     try fixture.service.acquire(frame, work, reply);
+}
+
+fn refuseTruncatedBuild(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    task: [16]u8,
+    work: anytype,
+) !void {
+    const worker = try native.testing.Worker.init(fixture.a, fixture.io);
+    defer expectCleanup("worker.deinit", worker.deinit(fixture.a));
+    try worker.start(work, fixture.service, null);
+    while (!worker.finished()) try fixture.io.sleep(.fromMilliseconds(1), .awake);
+    try worker.join();
+    defer expectCleanup("worker.release", worker.release());
+    const complete = worker.result.?.acquired;
+    try std.testing.expect(complete.len > 1);
+    try fixture.service.completeWork(frame, work, .{ .acquired = complete[0 .. complete.len / 2] });
+    for (0..8) |_| _ = try fixture.service.pump(frame);
+    const store = &fixture.namespace.store;
+    const bytes = (try store.recordBytes(frame, "occurrence", work.occurrence, task)).?;
+    const Occurrence = native.testing.occurrence.Occurrence;
+    var settled = try protean.contracts.decodeOwned(Occurrence, frame, bytes);
+    defer settled.deinit();
+    try std.testing.expect(settled.value.state == .refused);
+    const captured = (try store.recordBytes(frame, "capture", work.attempt, task)).?;
+    const archive_path = try std.fmt.allocPrint(frame, "{s}/refused.agnx", .{fixture.directory});
+    _ = try fixture.service.exportCheckpoint(frame, task, archive_path);
+    try fixture.service.close(frame);
+    try fixture.namespace.close();
+    {
+        const copied_path = try std.fmt.allocPrint(frame, "{s}/refused", .{fixture.directory});
+        var copied_namespace = try native.Namespace.open(fixture.a, fixture.io, copied_path);
+        defer expectCleanup("copied_namespace.close", copied_namespace.close());
+        var copied = try recoveryService(fixture, &copied_namespace);
+        defer expectCleanup("copied.close", copied.close(frame));
+        _ = try copied.importCheckpoint(frame, "import-refused", archive_path);
+        const copy = &copied_namespace.store;
+        const imported = (try copy.recordBytes(frame, "occurrence", work.occurrence, task)).?;
+        try std.testing.expectEqualSlices(u8, bytes, imported);
+        const kept = (try copy.recordBytes(frame, "capture", work.attempt, task)).?;
+        try std.testing.expectEqualSlices(u8, captured, kept);
+    }
+    fixture.namespace.* = try native.Namespace.open(fixture.a, fixture.io, fixture.path);
+    fixture.service.* = try recoveryService(fixture, fixture.namespace);
 }
 
 fn captureWorkspaceBuild(
@@ -3095,7 +3216,7 @@ fn captureWorkspaceBuild(
     const c = protean.contracts;
     const worker = try native.testing.Worker.init(fixture.a, fixture.io);
     defer expectCleanup("worker.deinit", worker.deinit(fixture.a));
-    try worker.start(work, fixture.profile.authority, null);
+    try worker.start(work, fixture.service, null);
     while (!worker.finished()) try fixture.io.sleep(.fromMilliseconds(1), .awake);
     try worker.join();
     defer expectCleanup("worker.release", worker.release());
@@ -3448,12 +3569,11 @@ fn checkUnknownRecovery(
 }
 
 fn retainCaptureRestart(
-    comptime recovery_probe: RecoveryProbe,
     fixture: anytype,
     frame: std.mem.Allocator,
     task: [16]u8,
     work: anytype,
-    restart: *?CaptureRestart,
+    restart: *bool,
 ) !void {
     // No interpretation, receipt publication or Kosmos successor has
     // run after the raw control response became durable.
@@ -3466,19 +3586,7 @@ fn retainCaptureRestart(
     var capture = try protean.contracts.decodeOwned(CaptureRecord, frame, raw);
     defer capture.deinit();
     try std.testing.expect(capture.value.projection == null);
-    const imported_archive: ?[]const u8 = if (recovery_probe == .imported) try std.fmt.allocPrint(
-        fixture.permanent,
-        "{s}/captured.agnx",
-        .{fixture.directory},
-    ) else null;
-    if (imported_archive) |archive_path| {
-        _ = try fixture.service.exportCheckpoint(frame, task, archive_path);
-    }
-    restart.* = .{
-        .attempt = work.attempt,
-        .capture = try fixture.permanent.dupe(u8, raw),
-        .archive = imported_archive,
-    };
+    restart.* = true;
 }
 
 fn checkImportedRecoveryAdmission(
@@ -3732,27 +3840,15 @@ fn acquireRecoveryWork(
     comptime recovery_probe: RecoveryProbe,
     fixture: anytype,
     state: *AdaptiveProgress,
-    scratch: *kosmos.AllocationBudget,
     frame: std.mem.Allocator,
     task: [16]u8,
-    restart: *?CaptureRestart,
+    restart: *bool,
     work: anytype,
     saved: anytype,
 ) !RecoveryProgress {
     var request = try protocol.decode(protocol.Request, frame, work.request);
     defer request.deinit();
-    const reply = try adaptiveReply(
-        correction,
-        recovery_probe,
-        fixture,
-        state,
-        scratch,
-        frame,
-        task,
-        work,
-        request,
-        saved,
-    );
+    const reply = try adaptiveReply(correction, fixture, state, frame, task, work, request);
     const inference = work.entry.declaration.inference;
     if (recovery_probe == .malformed and inference) {
         try malformedCapture(fixture, frame, task, work);
@@ -3777,7 +3873,7 @@ fn acquireRecoveryWork(
     try fixture.service.acquire(frame, work, reply);
     if (inference) state.last_model_capture = work.attempt;
     if (inference and state.model_calls == 8 and !state.restarted)
-        try retainCaptureRestart(recovery_probe, fixture, frame, task, work, restart);
+        try retainCaptureRestart(fixture, frame, task, work, restart);
 
     return .next;
 }
@@ -3832,6 +3928,7 @@ fn continuedAttemptLoop(fixture: anytype) !void {
                 .task_id = "continued-attempts",
                 .profile = profile.bytes,
                 .environment = profile.environment,
+                .checks = service.workChecks(),
             };
             const reply = if (work.entry.declaration.capture) |adapter| (try adapter.acquire(
                 ctx,
@@ -4066,6 +4163,159 @@ fn submitWorkspaceRecovery(
 }
 
 const ProviderFixture = @import("projection_recovery.zig").Fixture;
+
+test "adaptive workspace reply evidence kinds preserve the wire contract" {
+    const c = protean.contracts;
+    const a = std.testing.allocator;
+    for (std.enums.values(@FieldType(c.workspace.Ref, "kind"))) |kind| {
+        const reply: c.workspace.Reply = .{
+            .disposition = .observed,
+            .observation_json = .{ .bytes = "{}" },
+            .evidence = .{ .kind = kind, .id = .{ .bytes = &(@as([64]u8, @splat('0'))) } },
+        };
+        switch (kind) {
+            .value, .runtime, .candidate => {
+                const bytes = try reply.encodeOwned(a);
+                defer a.free(bytes);
+                const wire_bytes = try c.encodeOwned(c.workspace.Reply, a, reply);
+                defer a.free(wire_bytes);
+                try std.testing.expectEqualSlices(u8, wire_bytes, bytes);
+            },
+            else => try std.testing.expectError(error.InvalidResultReference, reply.encodeOwned(a)),
+        }
+    }
+}
+
+test "adaptive workspace runtime evidence survives stop" {
+    try finishWithRuntimeEvidence(false);
+}
+
+test "adaptive workspace runtime evidence supports a report" {
+    try finishWithRuntimeEvidence(true);
+}
+
+fn finishWithRuntimeEvidence(report: bool) !void {
+    const support = @import("workspace_test_support.zig");
+    var f: ProviderFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const roots = [_][32]u8{try support.packagedRoot(f.service.roots)};
+    f.service.profile.semantic_construction = .{
+        .roots = &roots,
+        .checkers = &.{kosmos.Compiler.checker_identity},
+    };
+    const sibling = try @import("projection_recovery.zig").sibling(&f);
+    const derived = try f.perform(.{ .program = .{ .command = .{ .derive = .{
+        .ancestor = .{ .work = .{
+            .expected = .{
+                .work = try support.workspaceRef(f.permanent, .work, sibling.id),
+                .execution_revision = sibling.execution_revision,
+                .control_revision = sibling.control_revision,
+            },
+            .realization_revision = sibling.realization_revision,
+        } },
+        .program = try support.workspaceRef(f.permanent, .program, sibling.program),
+        .proposal = .{ .json_text = .{ .bytes = try packagedCandidateProposal(&f) } },
+    } } } });
+    const candidate = try f.ref(derived, "candidate");
+    try std.testing.expectEqual(.candidate, candidate.kind);
+    const validated = try f.attempt(.{ .program = .{ .command = .{ .validate = .{
+        .candidate = candidate,
+    } } } });
+    const runtime = try f.ref(validated.object.get("observation").?, "runtime");
+    try std.testing.expectEqual(.runtime, runtime.kind);
+    const index = try native.json.numberInteger(u64, try native.json.canonical(
+        f.permanent,
+        validated.object.get("evidence_index") orelse return error.MissingRuntimeEvidence,
+    ));
+    const statement = "The derived runtime passed validation.";
+    try f.send(if (report) .{ .report = .{
+        .summary = .{ .bytes = statement },
+        .claims = .{ .items = &.{.{
+            .kind = .observation,
+            .statement = .{ .bytes = statement },
+            .reasoning = .{ .bytes = "" },
+            .evidence_indices = .{ .items = &.{index} },
+        }} },
+        .limitations = .{ .items = &.{} },
+    } } else .{ .stop = .{ .reason = .{ .bytes = statement } } });
+    const output = providerOutput(&f) catch |err| {
+        try printLastTaskEvent(&f);
+        return err;
+    };
+    try std.testing.expectEqual(2, output.evidence.items.len);
+    try std.testing.expectEqualDeep(candidate, output.evidence.items[0].workspace);
+    try std.testing.expectEqual(1, index);
+    try std.testing.expectEqualDeep(runtime, output.evidence.items[index].workspace);
+    if (report) {
+        const indices = output.result.report.claims.items[0].evidence_indices.items;
+        try std.testing.expectEqualSlices(u64, &.{index}, indices);
+    } else {
+        try std.testing.expectEqualStrings(statement, output.result.no_result.bytes);
+        try checkRuntimeEvidenceCustody(&f, output);
+    }
+}
+
+fn checkRuntimeEvidenceCustody(f: *ProviderFixture, output: t.Output) !void {
+    const Root = native.testing.root_execution.Operations(t, @TypeOf(f.service));
+    const a = f.permanent;
+    var owner = try f.service.task(a, f.task);
+    defer owner.deinit();
+    const second = try f.service.submit(a, "second-owner", .{ .task = .{
+        .bytes = "Independent",
+    } });
+    var foreign = try f.service.task(a, second.receipt.task);
+    defer foreign.deinit();
+    var isolated = output;
+    isolated.programs.items = &.{};
+    isolated.receipts.items = &.{};
+    for (output.evidence.items) |ref| {
+        var item = [_]t.EvidenceReference{ref};
+        isolated.evidence.items = &item;
+        try Root.validateResult(&f.service, t.Output, a, owner.value, isolated);
+        try std.testing.expectError(
+            error.InvalidResultReference,
+            Root.validateResult(&f.service, t.Output, a, foreign.value, isolated),
+        );
+        item[0].workspace.id.bytes = &(@as([64]u8, @splat('0')));
+        try std.testing.expectError(
+            error.InvalidResultReference,
+            Root.validateResult(&f.service, t.Output, a, owner.value, isolated),
+        );
+    }
+    isolated.evidence.items = &.{.{ .workspace = output.programs.items[0] }};
+    try std.testing.expectError(
+        error.InvalidResultReference,
+        Root.validateResult(&f.service, t.Output, a, owner.value, isolated),
+    );
+}
+
+fn printLastTaskEvent(f: *ProviderFixture) !void {
+    const task = (try f.service.task(f.permanent, f.task)).value;
+    const tail = try f.namespace.store.eventsAfter(f.permanent, f.task, task.event_high - 1, 1);
+    const event = (try protean.contracts.decodeOwned(
+        native.testing.state.Event,
+        f.permanent,
+        tail[0],
+    )).value;
+    std.debug.print("schedule={s} blocker={any} event={s} {s}\n", .{
+        @tagName(task.schedule), task.blocker, @tagName(event.kind), event.data.bytes,
+    });
+}
+
+fn packagedCandidateProposal(f: *ProviderFixture) ![]const u8 {
+    var arena = std.heap.ArenaAllocator.init(f.a);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = try @import("workspace_test_support.zig").packagedRuntime(f.service.roots, a);
+    const digest = native.evaluator.referenceOf(bytes).digest;
+    const exported = try kosmos.Compiler.exportSource(a, bytes, digest, .{});
+    const document: native.program_construction.CandidateDocument = .{ .version = 1, .proposal = .{
+        .selected = exported.source.lowering.selected.module,
+        .steps = &.{},
+    } };
+    return native.source_records.encodeRecord(@TypeOf(document), f.permanent, document);
+}
 
 fn providerQuestion(f: *ProviderFixture) !native.testing.state.Question {
     for (0..16384) |_| {
@@ -4368,4 +4618,67 @@ fn expectFailedStreamProjection(
     try std.testing.expectEqual(.unsupported, reply.value.replay_status);
     try std.testing.expectEqual(@as(?u64, 7), reply.value.usage.?.output_tokens);
     try std.testing.expect(reply.value.usage.?.input_tokens == null);
+}
+
+fn providerRecord(
+    f: *ProviderFixture,
+    comptime T: type,
+    comptime table: []const u8,
+    id: [32]u8,
+) !T {
+    const bytes = (try f.namespace.store.recordBytes(f.permanent, table, id, f.task)).?;
+    return (try protean.contracts.decodeOwned(T, f.permanent, bytes)).value;
+}
+
+test "adaptive cancellation retries the same capture after output allocation fails" {
+    var f: ProviderFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = f.permanent;
+    const pending = f.pending;
+    const raw = try protean.contracts.encodeOwned(native.responses.Raw, a, .{
+        .status = 200,
+        .identity_encoding = true,
+        .request_id = null,
+        .body = .{ .bytes = "{\"status\":\"completed\",\"error\":null,\"output\":[{" ++
+            "\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\"," ++
+            "\"content\":[{\"type\":\"output_text\",\"text\":\"\"}]}]}" },
+    });
+    try f.service.acquire(a, pending, raw);
+    _ = try f.service.requestCancel(a, "cancel-captured-message", f.task, "cancel");
+    const Adapter = native.adaptive_responses.Adapter(t.P);
+    {
+        var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        Adapter.normalization_allocator = exhausted.allocator();
+        defer Adapter.normalization_allocator = null;
+        const step = try f.service.pump(a);
+        try std.testing.expect(exhausted.has_induced_failure);
+        try std.testing.expectEqual(.waiting, std.meta.activeTag(step));
+    }
+    const Occurrence = native.testing.occurrence.Occurrence;
+    const before = try providerRecord(&f, Occurrence, "occurrence", pending.occurrence);
+    try std.testing.expectEqual(.captured, std.meta.activeTag(before.state));
+    try std.testing.expectEqual(pending.attempt, before.state.captured.id);
+    const Capture = native.testing.state.Capture;
+    const capture = try providerRecord(&f, Capture, "capture", pending.attempt);
+    try std.testing.expectEqual(null, capture.projection);
+    try std.testing.expectEqualSlices(u8, raw, try f.namespace.store.object(
+        a,
+        capture.response.?,
+        null,
+    ));
+    const parked = (try f.service.task(a, f.task)).value;
+    _ = try f.service.resumeTask(a, "retry-captured-message", f.task, parked.revision);
+    try std.testing.expectEqual(.progressed, std.meta.activeTag(try f.service.pump(a)));
+    const settled = try providerRecord(&f, Capture, "capture", pending.attempt);
+    try std.testing.expectEqual(capture.response, settled.response);
+    const bound = try protocol.decode(
+        protocol.Result,
+        a,
+        try f.namespace.store.object(a, settled.projection.?.reply, null),
+    );
+    const result = try protean.contracts.decodeOwned(t.P.AdaptiveResult, a, bound.value.value);
+    const reply = result.value;
+    try std.testing.expectEqual(.complete, reply.replay_status);
+    try std.testing.expectEqual(.message, std.meta.activeTag(reply.result.output.items.items[0]));
 }

@@ -3,7 +3,7 @@ const data = @import("horos_data");
 const kosmos = @import("kosmos");
 const c = @import("protean_contracts");
 const w = c.workspace;
-const views = kosmos.RuntimeViews;
+const views = kosmos.Views;
 const state = @import("state.zig");
 const projection = @import("workspace_projection.zig");
 

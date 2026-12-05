@@ -47,9 +47,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Replay = @import("workspace_replay.zig").Operations(Types, Self);
         const Snapshots = @import("workspace_snapshots.zig").Operations(Types, Self);
         const Worker = @import("worker_execution.zig").Operations(Types, Self);
-        pub fn archiveAccess(self: *Self) !void {
+        pub fn archiveAccess(self: *Self, task_id: ?state.TaskId) !void {
             try allowed(self);
-            if (self.work != null) return error.UnsettledOccurrence;
+            if (task_id) |id| {
+                if (self.attempts.holdsTask(id)) return error.UnsettledOccurrence;
+            } else if (!self.attempts.idle()) return error.UnsettledOccurrence;
         }
         pub fn requireArchiveRecord(
             records: []const state.ArchiveRecord,
@@ -423,9 +425,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const acquired: ?occurrence.Acquired = switch (validation.pending.state) {
                         .ready => null,
                         .settled_reply => |reply| reply,
-                        .admitted => |admitted| if (admitted ==
-                            .reply) admitted.reply else if (admitted.cancelled ==
-                            null) null else return error.InvalidArchive,
+                        .admitted => |admitted| switch (admitted) {
+                            .reply => |reply| reply,
+                            .cancelled => |waiting| if (waiting == null)
+                                null
+                            else
+                                return error.InvalidArchive,
+                            .disposed, .cancelled_unknown => return error.InvalidArchive,
+                        },
                         else => return error.InvalidArchive,
                     };
                     if (acquired) |reply| try validation.validateReply(port, work.value, reply);
@@ -753,7 +760,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         try data.invocation.decode(data.invocation.Request, temporary, encoded);
                     defer request.deinit();
                     try proof.requestIdentity(
-                        temporary,
                         saved,
                         route.value,
                         expected_image,
@@ -848,17 +854,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 fn requestIdentity(
                     proof: *@This(),
-                    temporary: std.mem.Allocator,
                     saved: occurrence.Occurrence,
                     route: workspace.ExecutionRoute,
                     expected_image: state.Reference,
                     request: data.invocation.Request,
                 ) !void {
                     const identity = proof.images.get(expected_image) orelse identity: {
-                        var image = try data.program_image.decode(
-                            temporary,
-                            try store(proof.service).object(temporary, expected_image, null),
-                        );
+                        const a = proof.service.allocator;
+                        const bytes = try store(proof.service).object(a, expected_image, null);
+                        defer a.free(bytes);
+                        var image = try data.program_image.decode(a, bytes);
                         defer image.deinit();
                         try proof.images.put(expected_image, image.identity);
                         break :identity image.identity;
@@ -909,6 +914,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                     pending.question
                                 else
                                     null,
+                                .disposed, .cancelled_unknown => null,
                             },
                             else => null,
                         };
@@ -942,6 +948,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return;
                     }
                     try evidence.delegation();
+                    if (evidence.saved.state == .admitted and
+                        evidence.saved.state.admitted == .cancelled_unknown)
+                        try evidence.unknownCancellation(
+                            evidence.saved.state.admitted.cancelled_unknown,
+                        );
                     // Cancellation can retire READY before a handler is available.
                     // Neither that state nor READY claims any acquisition.
                     if (evidence.saved.state == .ready or
@@ -962,7 +973,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const acquired: ?occurrence.Acquired = switch (evidence.saved.state) {
                         .settled_reply => |reply| reply,
                         .admitted => |admitted| if (admitted == .reply) admitted.reply else null,
-                        .awaiting, .not_sent, .unknown, .captured => null,
+                        .awaiting, .not_sent, .unknown, .captured, .refused => null,
                         else => return error.UnsettledOccurrence,
                     };
                     const reply_value = try evidence.replyValue(entry, acquired);
@@ -1045,6 +1056,46 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     a.free(prepared);
                     return error.InvalidArchive;
                 }
+                fn unknownCancellation(
+                    evidence: *@This(),
+                    disposition: occurrence.UnknownCancellation,
+                ) !void {
+                    const saved = evidence.saved;
+                    const work = saved.work orelse return error.InvalidArchive;
+                    const owner = store(evidence.proof.service);
+                    var query = try owner.database.prepare(
+                        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body " ++
+                            "WHERE e.task=? AND e.seq=?",
+                        &.{ .{ .blob = &saved.task }, .{
+                            .integer = std.math.cast(i64, disposition.publication) orelse
+                                return error.InvalidArchive,
+                        } },
+                    );
+                    defer query.deinit();
+                    if (try query.step() != .row) return error.InvalidArchive;
+                    const a = evidence.temporary;
+                    var event = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
+                    defer event.deinit();
+                    const value = event.value;
+                    if (value.kind != .workspace or value.workspace_publications.items.len != 1 or
+                        !std.meta.eql(value.workspace_publications.items[0].work, work))
+                        return error.InvalidArchive;
+                    const ref = value.workspace_command orelse return error.InvalidArchive;
+                    var command = try contracts.decodeOwned(
+                        workspace.PublicationCommand,
+                        a,
+                        try owner.object(a, ref, null),
+                    );
+                    defer command.deinit();
+                    if (command.value != .control or
+                        command.value.control.command != .cancel_unknown)
+                        return error.InvalidArchive;
+                    const selected = command.value.control.command.cancel_unknown;
+                    if (!std.meta.eql(selected.occurrence, saved.id) or
+                        !std.meta.eql(selected.attempt, disposition.id))
+                        return error.InvalidArchive;
+                }
+
                 fn delegation(evidence: *@This()) !void {
                     if (evidence.saved.work) |id| {
                         var work = try workspaceWork(
@@ -1195,11 +1246,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     entry: registry.Entry,
                     acquired: ?occurrence.Acquired,
                 ) !void {
+                    const captured = occurrence.uninterpretedCapture(evidence.saved.state);
                     const attempt_id =
                         if (acquired) |reply|
                             reply.attempt
+                        else if (captured) |attempt|
+                            attempt
                         else switch (evidence.saved.state) {
-                            .not_sent, .unknown, .captured => |attempt| attempt.id,
+                            .not_sent => |attempt| attempt.id,
+                            .unknown => |unknown| unknown.id,
+                            .admitted => |done| if (done == .cancelled_unknown)
+                                done.cancelled_unknown.id
+                            else
+                                return error.InvalidArchive,
                             else => return error.InvalidArchive,
                         };
                     if (acquired) |reply| if (reply.answer != null) return error.InvalidArchive;
@@ -1217,10 +1276,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         attempt.value.request,
                         evidence.saved.request_object,
                     )) return error.InvalidArchive;
-                    if (evidence.saved.state == .captured and entry.declaration.capture == null)
+                    if (captured != null and entry.declaration.capture == null)
                         return error.InvalidArchive;
                     if ((acquired != null and entry.declaration.capture != null) or
-                        evidence.saved.state == .captured)
+                        captured != null)
                     {
                         try requireArchiveRecord(evidence.proof.records, .capture, attempt_id);
                         var raw_capture = try Records.record(
@@ -1243,8 +1302,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     reply_value: ?[]const u8,
                 ) !void {
                     if (acquired == null) {
-                        const attempt_id = switch (evidence.saved.state) {
-                            .captured, .unknown, .not_sent => |attempt| attempt.id,
+                        const captured = occurrence.uninterpretedCapture(evidence.saved.state);
+                        const attempt_id = captured orelse switch (evidence.saved.state) {
+                            .unknown, .not_sent => |attempt| attempt.id,
                             else => return error.InvalidArchive,
                         };
                         try requireArchiveRecord(evidence.proof.records, .attempt, attempt_id);
@@ -1261,7 +1321,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             attempt.value.request,
                             evidence.saved.request_object,
                         )) return error.InvalidArchive;
-                        if (evidence.saved.state == .captured)
+                        if (captured != null)
                             try requireArchiveRecord(evidence.proof.records, .capture, attempt_id);
                         return;
                     }

@@ -114,8 +114,20 @@ pub fn capabilityMetadata(
 
 const ControllerMetadata = struct { source_records: []const u8, descriptor_base64url: []const u8 };
 const Emitted = struct { image: []const u8, controller: ?ControllerMetadata = null };
-fn emitProgram(comptime definition: type, a: std.mem.Allocator) !Emitted {
+const closed_compilation = horos.data.closed_compilation;
+pub const Compilation = struct {
+    contract: closed_compilation.Contract = .structural,
+    objective: closed_compilation.Objective = .balanced,
+};
+
+fn named(comptime E: type, argument: ?[]const u8, default: E) !E {
+    const text = argument orelse return default;
+    return std.meta.stringToEnum(E, text) orelse error.InvalidCompilationOption;
+}
+
+fn emitProgram(comptime definition: type, a: std.mem.Allocator, compilation: Compilation) !Emitted {
     if (comptime @hasDecl(definition, "ControllerSystem")) {
+        if (!std.meta.eql(compilation, Compilation{})) return error.UnsupportedCompilationOption;
         const construction = @import("construction");
         var builder = horos.source.Builder.init(a);
         defer builder.deinit();
@@ -161,10 +173,13 @@ fn emitProgram(comptime definition: type, a: std.mem.Allocator) !Emitted {
             .descriptor_base64url = try base64(a, descriptor),
         } };
     }
-    var compiled = try protean.compile(a, definition.System);
+    var compiled = try protean.compileObserved(a, definition.System, .{ .horos_options = .{
+        .contract = compilation.contract,
+        .objective = compilation.objective,
+    } });
     defer compiled.deinit();
-    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.program));
-    _ = try compiled.encode(a, image);
+    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.image()));
+    _ = try horos.data.program_image.encode(a, compiled.image(), image);
     return .{ .image = image };
 }
 
@@ -188,11 +203,15 @@ pub fn write(comptime definition: type, comptime types: type, init: std.process.
     _ = args.next();
     const image_path = args.next() orelse return error.ExpectedImagePath;
     const application_path = args.next() orelse return error.ExpectedApplicationPath;
+    const compilation: Compilation = .{
+        .contract = try named(closed_compilation.Contract, args.next(), .structural),
+        .objective = try named(closed_compilation.Objective, args.next(), .balanced),
+    };
     if (args.next() != null) return error.UnexpectedArgument;
     var arena = std.heap.ArenaAllocator.init(init.gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const emitted = try emitProgram(definition, a);
+    const emitted = try emitProgram(definition, a, compilation);
     const image = emitted.image;
     var compiled = try horos.data.program_image.decode(a, image);
     defer compiled.deinit();
@@ -205,7 +224,7 @@ pub fn write(comptime definition: type, comptime types: type, init: std.process.
         .program_sha256 = try digest(a, image),
         .program_identity = try a.dupe(
             u8,
-            &std.fmt.bytesToHex(try horos.data.program_image.identity(a, compiled.program), .lower),
+            &std.fmt.bytesToHex(try horos.data.program_image.identity(a, compiled.image()), .lower),
         ),
         .client_mapping = json_schema.client_mapping,
         .input = try schema(types.Input, a, types.input_schema_id),

@@ -6,6 +6,7 @@ const occurrence = @import("../occurrence.zig");
 const json = @import("../json.zig");
 const workspace = @import("../workspace_state.zig");
 const task_types = @import("types.zig");
+const root_turns = @import("../root_turns.zig");
 const Step = task_types.Step;
 const same = task_types.same;
 
@@ -118,12 +119,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn pumpRunnable(self: *Self, a: std.mem.Allocator) !Step {
             // Scan one round, without charging or preparing blocked leaves.
             // Each actual transition yields back to the host control channel.
+            self.preparations.retain(self.runnable.items);
+            self.realizations.retain(self.runnable.items);
             const count = self.runnable.items.len;
             for (0..count) |_| {
                 if (self.runnable.items.len == 0) break;
                 const id = self.runnable.items[self.runnable_cursor];
                 self.runnable_cursor += 1;
                 if (self.runnable_cursor == self.runnable.items.len) self.runnable_cursor = 0;
+                if (self.preparations.blocks(id) or self.realizations.blocks(id)) continue;
+                if (self.verifying(id)) continue;
                 const step = (if (id.residual) |residual_id|
                     pumpControllerResidual(self, a, id.task, residual_id)
                 else if (id.work) |work_id|
@@ -133,6 +138,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     error.ObservationBlocked,
                     error.SemanticPolicyDenied,
                     error.GuardPolicyDenied,
+                    error.PreparationPending,
                     => .idle,
                     else => return err,
                 };
@@ -148,7 +154,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             if (step != .progressed or subject.work != null or subject.residual != null or
                 active.subject != .root or !same(&active.task, &subject.task) or
-                active.root_control == null or active.root_cut_ready or self.resident_turns == 7)
+                active.root_control == null or active.driver.root.awaitingPublication() or
+                self.resident_turns == 7)
             {
                 self.resident_turns = 0;
                 return;
@@ -200,7 +207,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     continue;
                 if (residual.schedule != .parked) {
                     try subjectAdd(self, .{ .task = parent.id, .residual = id });
-                } else if (parent.cancellation != null and
+                } else if (!state.Blocker.certification(residual.blocker) and
+                    parent.cancellation != null and
                     try residualCancellationPending(self, a, parent.id, id))
                 {
                     const operation_id = try std.fmt.allocPrint(a, "residual-cancel-{s}-{d}", .{
@@ -376,9 +384,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .dispatching => |attempt| {
                     // This worker still owns the attempt even when another
                     // task now owns the sole physical Kosmos resident.
-                    if (self.work) |work| if (same(&work.task, &id) and
-                        same(&work.occurrence, &pending.id) and same(&work.attempt, &attempt.id))
-                        return .idle;
+                    if (self.attempts.find(.{ .task = id })) |work| {
+                        if (same(&work.occurrence, &pending.id) and
+                            same(&work.attempt, &attempt.id)) return .idle;
+                    }
                     return blocked(self, a, value, .unavailable_environment);
                 },
                 .settled_reply => |acquired| {
@@ -391,10 +400,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     );
                     control = .{ .reply = reply.? };
                 },
-                .ready, .awaiting, .not_sent => {
+                .ready, .awaiting, .not_sent, .refused => {
                     if (value.cancellation != null and !value.cancellation_applied) {
                         consumed = try occurrence.consumed(pending, binding, .cancel, true);
                         control = .{ .cancel = .{ .text = value.cancellation.?.bytes } };
+                    } else if (pending.state == .refused) {
+                        return blocked(self, a, value, .unavailable_environment);
                     } else if (pending.state == .awaiting or pending.state == .not_sent) {
                         runnableRemove(self, id);
                         try retire(self, a);
@@ -412,7 +423,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
             attempt: anytype,
         ) !Step {
-            if (self.work) |work| if (work.recovery != null and same(&work.task, &value.id) and
+            if (self.attempts.find(.{ .task = value.id })) |work| if (work.recovery != null and
                 same(&work.occurrence, &pending.id) and same(&work.attempt, &attempt.id))
                 return .idle;
             if (try pendingRecovery(
@@ -438,18 +449,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 initial.controller_runtime,
             );
             try requireCustody(self, a, initial.id, null);
-            const driver = try resident(self, a, initial);
-            const quantum: u64 = if (control == .reply and initial.cancellation != null and
-                !initial.cancellation_applied) 0 else 256;
+            const root = try resident(self, a, initial);
+            const cancelling = initial.cancellation != null and !initial.cancellation_applied;
+            const applied = root_turns.request(control, cancelling);
+            std.debug.assert(self.active.?.driver.root == root);
             _ = consumed;
             const encoded_control =
-                try contracts.encodeOwned(data.invocation.Control, self.allocator, control);
-            driver.beginAdvance(control, quantum) catch |err| {
+                try contracts.encodeOwned(data.invocation.Control, self.allocator, applied.control);
+            root.begin(applied) catch |err| {
                 self.allocator.free(encoded_control);
                 return err;
             };
             self.active.?.root_control = encoded_control;
-            self.active.?.root_quantum = quantum;
+            self.active.?.root_quantum = applied.quantum;
             return pumpRoot(self, a, initial);
         }
     };

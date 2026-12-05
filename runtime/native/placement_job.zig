@@ -18,19 +18,35 @@ pub const Job = struct {
     io: std.Io,
     peer: p.Peer,
     owned_input: []u8,
+    owned_notice: []u8,
+    received: ?[]u8 = null,
     future: std.Io.Future(void) = undefined,
     finished: std.atomic.Value(bool) = .init(false),
     cancelled: std.atomic.Value(bool) = .init(false),
     result: anyerror!Result = error.NotReady,
 
-    pub fn start(a: std.mem.Allocator, io: std.Io, peer: p.Peer, input: Input) !*Job {
+    pub fn start(
+        a: std.mem.Allocator,
+        io: std.Io,
+        peer: p.Peer,
+        input: Input,
+        notice: p.Signed(p.Notice),
+    ) !*Job {
         const self = try a.create(Job);
         errdefer a.destroy(self);
         const owned = try contracts.encodeOwned(Input, a, input);
         errdefer a.free(owned);
+        const owned_notice = try contracts.encodeOwned(p.Signed(p.Notice), a, notice);
+        errdefer a.free(owned_notice);
         // Decode inside the worker's arena; no borrowed command payload crosses
         // the caller's scratch lifetime.
-        self.* = .{ .allocator = a, .io = io, .peer = peer, .owned_input = owned };
+        self.* = .{
+            .allocator = a,
+            .io = io,
+            .peer = peer,
+            .owned_input = owned,
+            .owned_notice = owned_notice,
+        };
         self.future = try io.concurrent(run, .{self});
         return self;
     }
@@ -44,6 +60,7 @@ pub const Job = struct {
             &self.cancelled,
         );
         defer connection.deinit();
+        try self.reconcile(arena.allocator(), &connection);
         var input = try contracts.decodeOwned(Input, arena.allocator(), self.owned_input);
         defer input.deinit();
         return switch (input.value) {
@@ -70,6 +87,12 @@ pub const Job = struct {
                 selected,
             ),
         };
+    }
+    fn reconcile(self: *Job, a: std.mem.Allocator, connection: *transport.Connection) !void {
+        var notice = try contracts.decodeOwned(p.Signed(p.Notice), a, self.owned_notice);
+        defer notice.deinit();
+        const received = try connection.reconcile(a, notice.value);
+        self.received = try contracts.encodeOwned(p.Signed(p.Notice), self.allocator, received);
     }
     fn exchangeControl(
         self: *Job,
@@ -136,6 +159,8 @@ pub const Job = struct {
             .decision => {},
         } else |_| {}
         self.allocator.free(self.owned_input);
+        self.allocator.free(self.owned_notice);
+        if (self.received) |bytes| self.allocator.free(bytes);
         self.allocator.destroy(self);
     }
 };
@@ -165,6 +190,7 @@ test "placement transport cancellation joins without claiming a decision" {
         .{ .move = .{ .offer = std.mem.zeroes(
             p.Signed(p.Offer),
         ), .path = .{ .bytes = "unused" } } },
+        std.mem.zeroes(p.Signed(p.Notice)),
     );
     job.deinit();
 }

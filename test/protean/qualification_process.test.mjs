@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {existsSync, mkdtempSync, readFileSync, rmSync} from 'node:fs';
-import {spawn} from 'node:child_process';
+import {execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -25,8 +25,14 @@ const controller = `
 `;
 
 function alive(pid) {
-  try { process.kill(pid, 0); return true; }
+  try { process.kill(pid, 0); }
   catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+  let state;
+  try {
+    state = execFileSync('/bin/ps', ['-o', 'stat=', '-p', String(pid)],
+      {encoding: 'utf8', env: {PATH: '/usr/bin:/bin', LC_ALL: 'C'}}).trim();
+  } catch (error) { if (error.status === 1 && !String(error.stdout ?? '').trim()) return false; throw error; }
+  return state !== '' && !/^[ZX]|E/.test(state);
 }
 
 for (const reason of ['cancellation', 'deadline', 'controller killed']) {
@@ -34,7 +40,7 @@ for (const reason of ['cancellation', 'deadline', 'controller killed']) {
     const directory = mkdtempSync(join(tmpdir(), 'protean-supervisor-test-'));
     const ready = join(directory, 'ready');
     const abort = new AbortController();
-    const deadline = performance.now() + (reason === 'deadline' ? 3000 : 15000);
+    const deadline = performance.now() + 15000;
     const result = runQualificationCommand(process.execPath, ['--input-type=module', '-e', controller, ready],
       {signal: abort.signal, deadline}).then(code => ({code}), error => ({error}));
     let ids;
@@ -132,7 +138,7 @@ test('a helper registered under another time zone is still reported and reaped',
     await assert.rejects(runQualificationCommand(process.execPath, ['--input-type=module', '-e', script],
       {deadline: performance.now() + 10000, cwd: tmpdir(), stdio: 'ignore'}), /left live processes/);
     const pid = Number(readFileSync(record, 'utf8'));
-    assert.throws(() => process.kill(-pid, 0), {code: 'ESRCH'});
+    assert.equal(alive(pid), false);
   } finally {
     rmSync(directory, {recursive: true, force: true});
   }

@@ -70,7 +70,7 @@ pub fn next(
         const step = try service.pump(a);
         if (step != .work) continue;
         if (step.work.entry.declaration.inference) return step.work;
-        try worker.start(step.work, service.profile.authority, service.profile.environment);
+        try worker.start(step.work, service, null);
         for (0..30_000) |_| {
             if (worker.finished()) break;
             try service.io.sleep(.fromMilliseconds(1), .awake);

@@ -187,6 +187,7 @@ const MissingView = struct {
     record_id: ns.Digest,
     after: u64,
     observations: u64 = 0,
+    unavailable_captures: u64 = 0,
 
     fn prepare(ctx: native.registry.ProjectionContext, bytes: []const u8) ![]u8 {
         const self = active orelse return error.MissingFaultFixture;
@@ -200,10 +201,28 @@ const MissingView = struct {
         request: []const u8,
         prepared: []const u8,
         captured: []const u8,
-    ) !native.registry.Projection {
+    ) !native.registry.CaptureVerdict {
         const self = active orelse return error.MissingFaultFixture;
+        const ready = try self.original.prepare(ctx, request);
         const hidden = try self.hide(ctx, request);
         defer if (hidden) self.restore();
+        if (hidden and !std.mem.eql(u8, ready, prepared)) {
+            const f = self.fixture;
+            const acquisition = try self.original.acquire(.{
+                .allocator = ctx.allocator,
+                .io = f.io,
+                .authority = &f.profile.authority,
+                .task_id = &std.fmt.bytesToHex(f.task, .lower),
+                .profile = f.profile.bytes,
+                .environment = f.profile.environment,
+                .checks = f.service.workChecks(),
+            }, ready);
+            try std.testing.expectError(
+                error.ProjectionUnavailable,
+                self.original.interpret(ctx, request, ready, acquisition.captured),
+            );
+            self.unavailable_captures += 1;
+        }
         return self.original.interpret(ctx, request, prepared, captured);
     }
 
@@ -310,18 +329,18 @@ const PreparationModes = struct {
         const full_capture = try self.replay(ctx, full_input, full);
         const compact_capture = try self.replay(ctx, bytes, compact);
         if (!self.capacity) {
-            try std.testing.expectError(error.InvalidCapture, self.original.interpret(
+            try std.testing.expect((try self.original.interpret(
                 ctx,
                 bytes,
                 full,
                 full_capture,
-            ));
-            try std.testing.expectError(error.InvalidCapture, self.original.interpret(
+            )) == .refused);
+            try std.testing.expect((try self.original.interpret(
                 ctx,
                 full_input,
                 compact,
                 compact_capture,
-            ));
+            )) == .refused);
         }
     }
 
@@ -374,9 +393,15 @@ const PreparationModes = struct {
             .task_id = &std.fmt.bytesToHex(f.task, .lower),
             .profile = f.profile.bytes,
             .environment = f.profile.environment,
+            .checks = f.service.workChecks(),
         }, prepared);
         try std.testing.expect(acquired == .captured);
-        const projected = try self.original.interpret(ctx, input, prepared, acquired.captured);
+        const projected = (try self.original.interpret(
+            ctx,
+            input,
+            prepared,
+            acquired.captured,
+        )).accepted;
         var product = try contracts.decodeOwned(t.PreparationProduct, ctx.allocator, prepared);
         defer product.deinit();
         try std.testing.expectEqualSlices(
@@ -413,6 +438,7 @@ fn missingDependency(f: *Fixture, result: wc.Ref) !void {
     const calls = f.calls;
     _ = try f.perform(.{ .context = .{ .command = .{ .inspect = .{ .page = .{} } } } });
     try std.testing.expect(fault.observations != 0);
+    try std.testing.expect(fault.unavailable_captures != 0);
     try std.testing.expectEqual(calls + 1, f.calls);
     try std.testing.expectEqual(.projection_recovery, f.prepared.request.plan.reason);
     try std.testing.expect(f.prepared.selected_view == null);

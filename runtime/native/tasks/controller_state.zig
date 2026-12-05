@@ -4,10 +4,11 @@ const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
 const kosmos = @import("kosmos");
 const json = @import("../json.zig");
 const workspace = @import("../workspace_state.zig");
+const wp = @import("../workspace_projection.zig");
 const task_types = @import("types.zig");
 const operation = task_types.operation;
 const same = task_types.same;
@@ -34,16 +35,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn compatible(self: *Self, value: state.Task) !void {
             try compatibleApplication(self, value);
-            if (!same(&value.profile.digest, &storage.digest(self.profile.bytes)) or
+            const policy = self.profile_objects.policyFor(self.profile);
+            if (!same(&value.profile.digest, &policy.reference.digest) or
                 !same(&value.runtime_identity, &self.profile.runtime_identity))
                 return error.IncompatibleProfile;
             if (value.resources.items.len != self.profile.resources.len)
                 return error.IncompatibleProfile;
-            for (value.resources.items, self.profile.resources) |reference, bytes| {
-                if (reference.bytes != bytes.len or !same(
-                    &reference.digest,
-                    &storage.digest(bytes),
-                )) return error.IncompatibleProfile;
+            for (value.resources.items, 0..) |reference, i| {
+                const content = self.profile_objects.resourceFor(self.profile, i);
+                if (!std.meta.eql(reference, content.reference)) return error.IncompatibleProfile;
             }
         }
         pub fn controllerBinding(
@@ -200,21 +200,65 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.CorruptState;
             return value.image;
         }
-        pub fn rootDriver(
+        pub fn programRoot(self: *Self, a: std.mem.Allocator, value: state.Task) !bool {
+            if (value.controller_runtime != null) return false;
+            const image = try rootImage(self, a, value);
+            return self.roots.origin(
+                .{ .digest = image.digest, .bytes = image.bytes },
+                null,
+            ) == .program;
+        }
+        pub fn rootResident(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: state.Task,
+            instance: data.invocation.Instance,
+        ) !*evaluator.Root {
+            if (try programRoot(self, a, value))
+                return self.roots.start(
+                    self.allocator,
+                    value.id,
+                    instance,
+                    self.execution(.{ .task = value.id }),
+                );
+            const reference = try rootImage(self, a, value);
+            const image = try store(self).objectContent(a, reference, null);
+            defer a.free(image.bytes);
+            const runtime =
+                try controllerRuntime(self, a, value.id, reference, value.controller_runtime);
+            defer task_types.releaseRuntime(self.recordingHost(), runtime);
+            return self.roots.startSelected(
+                self.allocator,
+                value.id,
+                image,
+                instance,
+                runtime,
+                self.execution(.{ .task = value.id }),
+            );
+        }
+        pub fn referenceRootDriver(
             self: *Self,
             a: std.mem.Allocator,
             value: state.Task,
             instance: data.invocation.Instance,
         ) !*evaluator.Driver {
+            if (try programRoot(self, a, value))
+                return self.roots.reference(self.allocator, instance);
             const reference = try rootImage(self, a, value);
-            if (value.controller_runtime == null and std.meta.eql(reference, value.image))
-                return evaluator.Driver.start(self.allocator, self.program, instance);
             const image = try store(self).objectContent(a, reference, null);
             defer a.free(image.bytes);
-            var runtime =
+            const host = self.recordingHost();
+            const runtime =
                 try controllerRuntime(self, a, value.id, reference, value.controller_runtime);
-            defer runtime.deinit();
-            return evaluator.Driver.openSelected(self.allocator, image, instance, &runtime);
+            defer task_types.releaseRuntime(host, runtime);
+            return evaluator.Driver.openSelected(
+                self.allocator,
+                host.package(),
+                image,
+                instance,
+                runtime,
+                .reference,
+            );
         }
         pub fn controllerRuntime(
             self: *Self,
@@ -223,21 +267,62 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             image: state.Reference,
             reference: ?state.Reference,
         ) !kosmos.RuntimeArtifact {
-            const ref = reference orelse return self.program.retainRuntime();
+            const ref = reference orelse return self.roots.retainRuntime();
             var selected = try workspaceRuntime(self, a, task_id, ref.digest, null);
             defer selected.record.deinit();
-            errdefer selected.admitted.deinit();
+            errdefer task_types.releaseRuntime(selected.host, selected.admitted);
             var program =
                 try self.workspaceProgram(a, task_id, selected.record.value.program);
             defer program.deinit();
-            if (!std.meta.eql(ref, selected.record.value.artifact) or
+            if (!std.meta.eql(ref, try workspace.runtimeSelection(a, selected.record.value)) or
                 !std.meta.eql(image, program.value.description.image)) return error.InvalidRuntime;
             return selected.admitted;
+        }
+        pub const SuccessorBinding = struct { program: state.Digest, runtime: ?state.Reference };
+        pub fn successorBinding(
+            self: *Self,
+            a: std.mem.Allocator,
+            task: state.TaskId,
+            successor: contracts.workspace.Ref,
+        ) !SuccessorBinding {
+            if (successor.kind != .runtime) return .{
+                .program = try wp.identity(successor, .program),
+                .runtime = null,
+            };
+            const id = try wp.identity(successor, .runtime);
+            var row = try Programs.workspaceRuntimeMetadata(self, a, task, id, null);
+            defer row.deinit();
+            const policy = @import("workspace_observations.zig").Operations(Types, Self);
+            const root = try row.host.approvedRootIdentity(row.admitted);
+            try policy.requireSemanticPolicy(self, root, kosmos.Compiler.checker_identity);
+            return .{
+                .program = row.record.value.program,
+                .runtime = try workspace.runtimeSelection(a, row.record.value),
+            };
+        }
+        pub fn successionRuntime(
+            self: *Self,
+            a: std.mem.Allocator,
+            succession: state.ControllerSuccession,
+        ) !?state.Reference {
+            const bytes = try store(self).object(a, succession.command, null);
+            defer a.free(bytes);
+            var command = try contracts.decodeOwned(contracts.workspace.Adoption, a, bytes);
+            defer command.deinit();
+            const selection = try successorBinding(
+                self,
+                a,
+                succession.task,
+                command.value.successor,
+            );
+            if (!std.meta.eql(succession.successor, @as(?state.Digest, selection.program)))
+                return error.InvalidControllerBinding;
+            return selection.runtime;
         }
         pub fn rootIdentity(id: state.TaskId) state.Digest {
             return state.controllerExecutionIdentity(id);
         }
-        pub fn rootProvenance(value: state.Task) kosmos.RuntimeCapsule.Provenance {
+        pub fn rootProvenance(value: state.Task) kosmos.Capsule.Provenance {
             return .{
                 .execution = rootIdentity(value.id),
                 .custody = storage.digest(&value.id),
@@ -316,10 +401,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer saved.deinit();
             if (saved.value.execution_revision != active.execution_revision)
                 return error.CorruptState;
-            const capsule = try active.driver.retainCapsule(rootProvenance(saved.value));
+            const root = active.driver.root;
+            const suspension = try root.retainTurn(rootProvenance(saved.value));
+            defer if (suspension.attempt) |attempt| self.allocator.free(attempt.record);
+            const capsule = suspension.capsule;
+            const control =
+                try contracts.encodeOwned(data.invocation.Control, a, suspension.control);
+            defer a.free(control);
             const dependencies = try capsuleDependencies(a, capsule);
             defer a.free(dependencies);
-            const code = try active.driver.runtimeBytes(a);
+            const code = try root.runtimeBytes(a);
             defer a.free(code);
             try store(self).begin();
             defer store(self).rollback();
@@ -327,8 +418,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const pending: state.OuterOperation = .{
                 .capsule = try store(self).putObject(capsule),
                 .dependencies = .{ .items = dependencies },
-                .control = try store(self).putObject(active.root_control.?),
-                .guest_quantum = active.root_quantum,
+                .control = try store(self).putObject(control),
+                .guest_quantum = suspension.quantum,
+                .omission = suspension.omission,
+                .attempt = if (suspension.attempt) |attempt|
+                    try self.certifier.?.retain(attempt)
+                else
+                    null,
             };
             try putRootOperation(self, a, .{
                 .id = rootIdentity(active.task),
@@ -364,7 +460,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (value.terminal() or pending.guest_quantum > 256) return error.InvalidArchive;
             const bytes = try store(self).object(a, pending.capsule, null);
             defer a.free(bytes);
-            var envelope = try kosmos.RuntimeCapsule.read(a, bytes);
+            var envelope = try task_types.readCapsule(a, bytes);
             defer envelope.deinit();
             const record_value = envelope.value.record;
             const effective_image = try validateControllerCapsule(
@@ -378,27 +474,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             const image = try store(self).object(a, effective_image, null);
             defer a.free(image);
-            var runtime = try controllerRuntime(
+            const host = self.recordingHost();
+            const runtime = try controllerRuntime(
                 self,
                 a,
                 parent.id,
                 effective_image,
                 if (residual) |retired| retired.runtime else value.controller_runtime,
             );
-            defer runtime.deinit();
-            var prepared = try kosmos.Prepared.initWithRuntime(a, image, &runtime);
-            defer prepared.deinit();
-            if (!std.meta.eql(record_value.artifact.digest, prepared.runtime.identity) or
-                record_value.artifact.bytes != prepared.runtime.core.?.encoded_length)
+            defer task_types.releaseRuntime(host, runtime);
+            const prepared = try host.prepareWithRuntime(self.allocator, image, runtime, .{});
+            defer task_types.releasePrepared(host, prepared);
+            const stored = try store(self).objectReference(record_value.artifact.digest, null);
+            if (!std.meta.eql(record_value.artifact.digest, try host.artifactIdentity(runtime)) or
+                record_value.artifact.bytes != stored.bytes)
                 return error.InvalidArchive;
-            const code = try store(self).object(
-                a,
-                .{
-                    .digest = record_value.artifact.digest,
-                    .bytes = record_value.artifact.bytes,
-                },
-                null,
-            );
+            try Realization.validateProducer(self, a, runtime, record_value);
+            const code = try store(self).object(a, stored, null);
             defer a.free(code);
             try validateControllerCommand(
                 self,
@@ -412,20 +504,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const Inspect = struct {
                 fn claim(
                     _: *anyopaque,
-                    _: kosmos.RuntimeCapsule.Reference,
-                    _: kosmos.RuntimeCapsule.Record,
-                    _: kosmos.RuntimeCapsule.Reference,
-                ) !void {}
+                    _: kosmos.Capsule.Reference,
+                    _: kosmos.Capsule.Record,
+                    _: kosmos.Capsule.Reference,
+                ) kosmos.Capsule.ClaimError!void {}
             };
             var context: u8 = 0;
-            var candidate = try kosmos.RuntimeCapsule.restore(
-                a,
-                &prepared.guest,
-                &prepared.runtime,
+            const candidate = try host.restoreCapsule(
+                prepared,
+                self.allocator,
                 bytes,
                 .{ .context = &context, .claim = Inspect.claim },
-            );
-            defer candidate.deinit();
+                null,
+                .{},
+                null,
+            ).result;
+            defer host.discardResident(candidate) catch @panic("invalid validation candidate");
             return record_value.operation == null;
         }
         fn controllerOperationTask(
@@ -450,7 +544,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value: state.Task,
             pending: state.OuterOperation,
             residual: ?state.ControllerResidual,
-            record_value: kosmos.RuntimeCapsule.Record,
+            record_value: kosmos.Capsule.Record,
         ) !state.Reference {
             const effective_image = if (residual) |retired| (try controllerBinding(
                 self,
@@ -489,7 +583,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(control_bytes);
             var accepted = try contracts.decodeOwned(data.invocation.Control, a, control_bytes);
             defer accepted.deinit();
-            var command = try kosmos.RuntimeCapsule.readCommand(a, command_bytes);
+            var command = try task_types.readCapsuleCommand(a, command_bytes);
             defer command.deinit();
             if (command.value != .advance or
                 command.value.advance.quantum != pending.guest_quantum or

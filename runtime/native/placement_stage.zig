@@ -4,6 +4,7 @@ const std = @import("std");
 const c = @import("native_c");
 const p = @import("placement.zig");
 const namespace = @import("namespace.zig");
+const durability = @import("durability.zig");
 
 pub fn path(a: std.mem.Allocator, directory: []const u8, offer: p.Offer) ![]u8 {
     return std.fmt.allocPrint(a, "{s}/placement-{s}.par", .{
@@ -88,7 +89,8 @@ pub fn retire(
     defer _ = c.close(fd);
     if (c.flock(fd, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
     _ = try size(fd);
-    if (c.unlinkat(dir, name.ptr, 0) != 0 or c.fsync(dir) != 0) return error.StorageUnavailable;
+    if (c.unlinkat(dir, name.ptr, 0) != 0) return error.StorageUnavailable;
+    try durability.persist(dir);
 }
 
 pub fn write(
@@ -138,7 +140,8 @@ pub fn write(
     }
     if (c.flock(fd, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
     try writeRange(fd, offset, bytes, current_size);
-    if (c.fsync(fd) != 0 or c.fsync(dir) != 0) return error.StorageUnavailable;
+    try durability.persist(fd);
+    try durability.persist(dir);
     return next_size;
 }
 

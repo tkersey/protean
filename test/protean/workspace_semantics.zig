@@ -4,9 +4,11 @@ const std = @import("std");
 const horos = @import("horos");
 const native = @import("protean_native");
 const kosmos = @import("kosmos");
+const kosmos_invocation = @import("invocation.zig");
 const c = @import("protean_contracts");
 const sources = @import("workspace_sources.zig");
 const driver = native.program_construction.driver;
+const mobility = @import("runtime_mobility_peer.zig");
 
 pub fn main(init: std.process.Init) !void {
     var args = std.process.Args.Iterator.init(init.minimal.args);
@@ -43,7 +45,11 @@ fn invoke(a: std.mem.Allocator, io: std.Io, output: *std.Io.Writer) !void {
     var input_buffer: [4096]u8 = undefined;
     var input = std.Io.File.stdin().reader(io, &input_buffer);
     const bytes = try input.interface.allocRemaining(a, .unlimited);
-    try output.writeAll(try kosmos.invocation.invokeBytes(a, bytes));
+    const protocol = horos.data.invocation;
+    const command = try protocol.decode(protocol.Input, a, bytes);
+    var outcome = try kosmos_invocation.invoke(a, command.value);
+    defer outcome.deinit();
+    try output.writeAll(outcome.encoded);
 }
 
 fn exportCapsule(a: std.mem.Allocator, output: *std.Io.Writer) !void {
@@ -54,56 +60,74 @@ fn exportCapsule(a: std.mem.Allocator, output: *std.Io.Writer) !void {
     defer builder.deinit();
     var compiled = try horos.source.lower(a, try horos.source.examples.cloned(&builder));
     defer compiled.deinit();
-    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.program));
-    _ = try compiled.encode(a, image);
-    var prepared = try kosmos.Prepared.init(a, image);
-    defer prepared.deinit();
-    var original = try kosmos.Session.start(a, &prepared, &.{});
-    defer original.deinit();
-    try findClonePhase(&original, &prepared);
-    if (original.driver.checkpoint(a)) |_| return error.FalseGuestCut else |err| {
+    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.image()));
+    _ = try horos.data.program_image.encode(a, compiled.image(), image);
+    const host = try kosmos.Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 1 });
+    defer host.destroy() catch |err|
+        std.debug.panic("export host destroy: {s}", .{@errorName(err)});
+    const prepared = try kosmos_invocation.prepare(host, a, image);
+    const original = try host.start(prepared, a, &.{}, null).result;
+    const runtime_bytes = try host.encodeRuntime(try host.retainRuntime(prepared), a);
+    var runtime = try mobility.Runtime.init(a, runtime_bytes);
+    defer runtime.deinit();
+    const capsule = try findClonePhase(a, host, original, &runtime);
+    if (host.checkpoint(original, a, null).result) |_| return error.FalseGuestCut else |err| {
         if (err != error.GuestCutUnavailable) return err;
     }
-    const capsule = try kosmos.RuntimeCapsule.publish(a, &original.driver, .outer_execution, .{
-        .execution = @splat(31),
-        .custody = @splat(32),
-        .publication = null,
-    });
     const packet: CapsulePacket = .{
         .image = image,
-        .runtime = try prepared.runtime.encode(a),
+        .runtime = runtime_bytes,
         .capsule = capsule,
-        .outer = try original.driver.outer.checkpoint(a),
+        .outer = try continuedCut(a, host, original),
     };
     try output.writeAll(
         try std.json.Stringify.valueAlloc(a, packet, .{ .emit_strings_as_arrays = true }),
     );
 }
 
-fn findClonePhase(original: *kosmos.Session, prepared: *kosmos.Prepared) !void {
+const custody_provenance: kosmos.Capsule.Provenance = .{
+    .execution = @splat(31),
+    .custody = @splat(32),
+    .publication = null,
+};
+
+fn findClonePhase(
+    a: std.mem.Allocator,
+    host: *kosmos.Host,
+    original: kosmos.Resident,
+    runtime: *const mobility.Runtime,
+) ![]u8 {
+    var control: horos.data.invocation.Control = .none;
     for (0..400) |_| {
-        const yielded = original.driver.last_cut.?.status == .yielded;
-        try original.driver.submit(.{ .advance = .{
-            .control = if (yielded) .resume_yield else .none,
-            .quantum = 1,
-        } });
+        try host.beginAdvance(original, control, 1, null).result;
         while (true) { // tiger: event-loop
-            var step = try original.driver.pump(16);
-            if (step == .event) {
-                step.event.deinit();
-                break;
+            switch (try host.pump(original, 16).result) {
+                .suspended => {},
+                .cut => |cut| {
+                    if (cut.status == .completed) return error.MissingClonePhase;
+                    control = if (cut.status == .yielded) .resume_yield else .none;
+                    break;
+                },
+                else => return error.InvalidPhase,
             }
-            if (step != .suspended) return error.InvalidPhase;
-            const current = original.driver.outer.roots.current orelse continue;
-            const frame = try original.driver.outer.frames.get(current.id);
-            if (frame.position == 0) continue;
-            for (prepared.runtime.content.value.recovery.anchors) |anchor| {
-                if (anchor.role == .clone_rebase and anchor.function == frame.function) return;
-            }
+            const receipt =
+                try host.publishCapsule(
+                    original,
+                    a,
+                    .outer_execution,
+                    custody_provenance,
+                    null,
+                ).result;
+            const envelope = try kosmos.Capsule.read(a, receipt.capsule);
+            if (try runtime.rebasing(a, envelope.checkpoint)) return receipt.capsule;
         }
-        if (original.driver.last_cut.?.status == .completed) return error.MissingClonePhase;
     }
     return error.MissingClonePhase;
+}
+
+fn continuedCut(a: std.mem.Allocator, host: *kosmos.Host, resident: kosmos.Resident) ![]u8 {
+    if (try host.pump(resident, std.math.maxInt(u64)).result != .cut) return error.InvalidPhase;
+    return (try host.checkpoint(resident, a, null).result).state;
 }
 
 fn importCapsule(a: std.mem.Allocator, io: std.Io, output: *std.Io.Writer) !void {
@@ -111,41 +135,24 @@ fn importCapsule(a: std.mem.Allocator, io: std.Io, output: *std.Io.Writer) !void
     var input = std.Io.File.stdin().reader(io, &input_buffer);
     const bytes = try input.interface.allocRemaining(a, .unlimited);
     const packet = (try std.json.parseFromSlice(CapsulePacket, a, bytes, .{})).value;
-    var selected = try kosmos.RuntimeArtifact.init(
+    const host = try kosmos.Host.create(a, .{ .prepared = 1, .resident = 2, .runtime = 1 });
+    defer host.destroy() catch |err|
+        std.debug.panic("import host destroy: {s}", .{@errorName(err)});
+    const selected = try host.admitRuntime(
         a,
         packet.runtime,
-        kosmos.RuntimeCapsule.reference(packet.runtime).digest,
+        native.evaluator.referenceOf(packet.runtime).digest,
     );
-    defer selected.deinit();
-    try kosmos.RuntimeCompiler.validate(a, &selected);
-    var prepared = try kosmos.Prepared.initWithRuntime(a, packet.image, &selected);
-    defer prepared.deinit();
-    var custody: CapsuleCustody = .{ .expected = kosmos.RuntimeCapsule.reference(packet.capsule) };
-    var restored = try kosmos.RuntimeCapsule.restore(
-        a,
-        &prepared.guest,
-        &selected,
-        packet.capsule,
-        custody.verifier(),
-    );
-    defer restored.deinit();
-    if (!std.mem.eql(u8, packet.outer, try restored.outer.checkpoint(a)))
-        return error.ChangedOuterState;
-    if (kosmos.RuntimeCapsule.restore(
-        a,
-        &prepared.guest,
-        &selected,
-        packet.capsule,
-        custody.verifier(),
-    )) |value| {
-        var unexpected = value;
-        unexpected.deinit();
+    try host.validateRuntime(selected, a, .{});
+    const prepared = try host.prepareWithRuntime(a, packet.image, selected, .{});
+    var custody: CapsuleCustody = .{ .expected = native.evaluator.referenceOf(packet.capsule) };
+    const restored = try restoreClaim(host, a, prepared, packet.capsule, custody.verifier());
+    if (restoreClaim(host, a, prepared, packet.capsule, custody.verifier())) |_| {
         return error.ReusedCustody;
     } else |err| if (err != error.UnauthorizedCapsule) return err;
-    var completed = try restored.pump(null);
-    defer if (completed == .event) completed.event.deinit();
-    if (completed != .event or completed.event.value != .cut) return error.InvalidPhase;
-    try output.writeAll(try restored.checkpoint(a));
+    const cut = try continuedCut(a, host, restored);
+    if (!std.mem.eql(u8, packet.outer, cut)) return error.ChangedOuterState;
+    try output.writeAll(cut);
 }
 
 const Fixture = enum {
@@ -223,8 +230,8 @@ fn emitFixture(
     // image; an independent source cannot merely share an expected answer.
     var compiled = try horos.source.lowerObserved(a, interpreted, .{ .contract = .structural });
     defer compiled.deinit();
-    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.program));
-    _ = try compiled.encode(a, image);
+    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.image()));
+    _ = try horos.data.program_image.encode(a, compiled.image(), image);
     if (!std.mem.eql(u8, built.image, image)) return error.SourceImageMismatch;
     var document = try fixtureDocument(a, transport, interpreted, image, compile_ns);
     try native.json.put(
@@ -344,14 +351,14 @@ const CapsulePacket = struct {
     outer: []const u8,
 };
 const CapsuleCustody = struct {
-    expected: kosmos.RuntimeCapsule.Reference,
+    expected: kosmos.Capsule.Reference,
     consumed: bool = false,
     fn claim(
         context: *anyopaque,
-        actual: kosmos.RuntimeCapsule.Reference,
-        record: kosmos.RuntimeCapsule.Record,
-        target: kosmos.RuntimeCapsule.Reference,
-    ) !void {
+        actual: kosmos.Capsule.Reference,
+        record: kosmos.Capsule.Record,
+        target: kosmos.Capsule.Reference,
+    ) kosmos.Capsule.ClaimError!void {
         const self: *CapsuleCustody = @ptrCast(@alignCast(context));
         if (self.consumed or !std.meta.eql(self.expected, actual) or
             !std.meta.eql(record.provenance.execution, @as([32]u8, @splat(31))) or
@@ -359,7 +366,7 @@ const CapsuleCustody = struct {
             !std.meta.eql(record.artifact, target)) return error.UnauthorizedCapsule;
         self.consumed = true;
     }
-    fn verifier(self: *CapsuleCustody) kosmos.RuntimeCapsule.Verifier {
+    fn verifier(self: *CapsuleCustody) kosmos.Capsule.Verifier {
         return .{ .context = self, .claim = claim };
     }
 };
@@ -389,4 +396,14 @@ fn example(
         try native.values.toJson(c.Bytes(null), a, .{ .bytes = expected }),
     );
     return value;
+}
+
+fn restoreClaim(
+    host: *kosmos.Host,
+    a: std.mem.Allocator,
+    prepared: kosmos.Prepared,
+    capsule: []const u8,
+    verifier: kosmos.Capsule.Verifier,
+) kosmos.Error!kosmos.Resident {
+    return host.restoreCapsule(prepared, a, capsule, verifier, null, .{}, null).result;
 }

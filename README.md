@@ -32,14 +32,16 @@ zig build protean -Doptimize=safe
 ./zig-out/bin/protean demo --offline --state-dir ./adaptive-demo
 ```
 
-Setup authenticates complete source inventories, seeds Zig's pinned Horos
-package, and retains only native Kosmos source and SQLite inputs. Append
+Setup authenticates complete source inventories, seeds Zig’s pinned Horos and
+Kosmos packages, and prepares SQLite for the native build. Append
 `--offline` to setup to require previously cached archives. Existing dependency
 directories are rechecked and never silently replaced.
 
 The offline demo uses recorded replies through the actual authored program.
 For configured operation, see [Protean](examples/adaptive/README.md)
 and the [native build and operations guide](docs/native-single-binary.md).
+Operators can export qualified runtimes for their own deployment with
+`protean promote export DIR --offline --state-dir PATH`, using an absolute DIR.
 Inference requires explicit configuration, authorization, and a credential file;
 there is no credential discovery or paid call in ordinary qualification.
 
@@ -90,8 +92,10 @@ Use `qualify` on the committed release candidate on each supported host.
 The command checks out that commit in a private directory before running its checks.
 It runs only the essential set: TigerStyle and its launcher fixtures, setup,
 authoring and the bundled-Clang witness, SHA-256 for the baseline CPU against
-the software oracle, the native product with its smoke and placement checks, and
-an independent downstream consumer whose build identity must match the product.
+the software oracle, the realization laws, the native product with its smoke and
+placement checks, the owner laws and crash recovery on the `direct` and
+`lockstep` realizations, and an independent downstream consumer whose build
+identity must match the product.
 On Linux the baseline x86-64 check exercises runtime CPU dispatch; the Apple
 silicon baseline always has SHA-2, so macOS selects the accelerated path at
 compile time. On Linux it also builds and smokes the direct x86-64 product and
@@ -103,11 +107,18 @@ only while its scripts, auditor pin, workflow, build, and local toolchain inputs
 match. Run `bash tools/test-tiger-style.sh` to exercise the launcher fixtures
 directly.
 
-Use `zig build qualify -- --list` to see the inventory. To investigate groups
-with their prerequisites, run `zig build qualify -- --group NAME[,NAME...]`.
-Every run shares one 600-second deadline, measured from the `zig build`
-invocation. On a translated x86-64 Linux guest on Apple silicon, export
-`ZIG_DEBUG_CMD=1` before invoking Zig.
+Use `zig build qualify -- --list` to see the inventory, with each lane's budget
+and the budget each group receives; `--list` before `--group` or `--lane` shows
+that plan instead. To investigate groups with their prerequisites, run
+`zig build qualify -- --group NAME[,NAME...]`.
+Each lane has its own 600-second deadline, the per-lane budget the owner chose
+on 2026-11-26; a lane that builds the AOT promotion proof may run 5,400 seconds
+so the proof can finish. Full qualification runs the host's lanes recorded in
+`tools/native/qualification_groups.json` in order, six on Linux and the four
+fallback lanes on macOS, the first measured from `zig build` start and each later
+one from its own start.
+On a translated x86-64 Linux guest on Apple silicon, export `ZIG_DEBUG_CMD=1`
+before invoking Zig.
 
 Owner, workspace, correspondence and recurrence suites are diagnostics, not
 qualification. Run them directly with their build steps, for example
@@ -121,10 +132,14 @@ Python during acquisition, authoring, public-API building, installation, inspect
 and offline execution. Source and compiler caches are authenticated or reused
 without deleting unrelated local data.
 
-CI runs the same groups on Linux in four parallel lanes plus TigerStyle. The
-complete workflow must finish within 600 seconds. GitHub-hosted runners run it
-by default. When none of their jobs start, CI runs full macOS qualification on
-the Mac's self-hosted runner as a separate `macOS fallback` check. See
+CI runs the Linux groups, and the `realization-direct` and `realization-lockstep`
+groups, in two stages beside TigerStyle: build jobs
+compile each product and test executable once, within 900 seconds of the run's
+start, and run jobs check the downloaded builds within 600 seconds of the last
+build. The native build also compiles the one-entry AOT promotion proof and has
+a longer job limit so it can finish. GitHub-hosted runners run it by default. When none of their jobs start, CI runs full macOS qualification on
+the Mac's self-hosted runner as a separate `macOS fallback` check, in four serial
+lanes that each must finish within their own 600 seconds. See
 [CI](.github/CI.md). Exact-head results belong to
 the PR; a previous run does not qualify a changed candidate.
 

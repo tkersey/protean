@@ -2,10 +2,15 @@
     .name = .protean,
     .version = "9.2.0",
     .dependencies = .{
+        .kosmos = .{
+            .lazy = true,
+            .url = "https://github.com/tkersey/kosmos/archive/570419bc3e20e4a4061dced168540881d88b3b8e.tar.gz",
+            .hash = "kosmos-10.0.0-vcJNB13PdQBbT-QTsTpdYQK8GoxajGVK3l6iPuRr7xgg",
+        },
         .horos = .{
             .lazy = true,
-            .url = "git+https://github.com/tkersey/horos#c4a5650bfd4cc829c6c6127ad3c8f541ddb21d86",
-            .hash = "horos-8.1.0-flclaFUyWwCl9i01zOWnYBP9dkda_CL0XC7trjnM4E_O",
+            .url = "git+https://github.com/tkersey/horos#b5e28c17fc54861e24f3b03f3e2242400a35ac70",
+            .hash = "horos-9.0.0-flclaAocYACbKaGyQz0Nmq36XpoBbGXdrnAUegDZPnyg",
         },
     },
     .minimum_zig_version = "0.17.1",

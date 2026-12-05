@@ -215,10 +215,10 @@ fn interpret(
     request: []const u8,
     prepared: []const u8,
     captured: []const u8,
-) !native.registry.Projection {
+) !native.registry.CaptureVerdict {
     if (!same(prepared, captured) or
         !same(try prepare(ctx, request), prepared))
-        return error.InvalidCapture;
+        return .refused;
     var record = try contracts.decodeOwned(t.WorkArtifact, ctx.allocator, prepared);
     defer record.deinit();
     const ref = reference(prepared);
@@ -236,10 +236,10 @@ fn interpret(
     };
     const objects = try ctx.allocator.alloc([]const u8, 1);
     objects[0] = try ctx.allocator.dupe(u8, prepared);
-    return .{
+    return .{ .accepted = .{
         .reply = try contracts.encodeOwned(t.WorkReply, ctx.allocator, reply),
         .objects = objects,
-    };
+    } };
 }
 pub fn declaration() native.Declaration {
     return .{

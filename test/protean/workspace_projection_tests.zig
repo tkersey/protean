@@ -230,6 +230,29 @@ fn rejectLateViewAsInitial(f: *Fixture, first: t.P.AdaptiveRequest) !void {
             .next_message = task.value.next_message,
         },
     };
+    const store = &f.namespace.store;
+    const current: projection = .{ .input = f.prepared.request };
+    var cut = binding;
+    cut.consumer_cut = null;
+    _ = try store.project([]u8, f.permanent, f.handlers, cut, current);
+    cut = binding;
+    cut.consumer_cut.?.event_watermark = 0;
+    try std.testing.expectError(error.ProjectionUnavailable, store.project(
+        []u8,
+        f.permanent,
+        f.handlers,
+        cut,
+        current,
+    ));
+    cut = binding;
+    cut.consumer_cut.?.next_message ^= 1;
+    try std.testing.expectError(error.StaleConsumer, store.project(
+        []u8,
+        f.permanent,
+        f.handlers,
+        cut,
+        current,
+    ));
     var input = first;
     input.plan.research = f.prepared.request.plan.research.?;
     input.plan.research.?.selected_at = 0;
@@ -1827,13 +1850,13 @@ fn assertPlanAnswerAccounting(f: *Fixture, prepared: []const u8, mode: PlanAnswe
     };
     const adapter = native.workspace_instrument.declaration(.model).capture.?;
     for ([_]?u64{ null, 0, 7 }) |tokens| {
-        const projection = try adapter.interpret(.{
+        const projection = (try adapter.interpret(.{
             .allocator = f.permanent,
             .task = f.task,
             .tenant = "fixture",
             .profile = "fixture",
             .objects = .validating(f, reader.read),
-        }, &.{}, prepared, try planAnswerCapture(f, mode, tokens));
+        }, &.{}, prepared, try planAnswerCapture(f, mode, tokens))).accepted;
         try std.testing.expectEqual(tokens, projection.output_tokens);
         var output = try contracts.decodeOwned(
             native.workspace_instrument.Output,

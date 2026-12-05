@@ -4,7 +4,7 @@ const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
 const json = @import("../json.zig");
 const values = @import("../values.zig");
 const workspace = @import("../workspace_state.zig");
@@ -276,18 +276,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const initial = try std.mem.concat(a, u8, &.{ anchor, converted });
                 const image =
                     try store(self).objectContent(a, successor.description.image, null);
-                var runtime = try self.program.retainRuntime();
-                defer runtime.deinit();
+                const host = self.recordingHost();
+                const reference = try Controller.successionRuntime(self, a, operation_value);
+                const runtime = try Controller.controllerRuntime(
+                    self,
+                    a,
+                    parent.id,
+                    successor.description.image,
+                    reference,
+                );
+                defer @import("types.zig").releaseRuntime(host, runtime);
                 const driver = try evaluator.Driver.openSelected(
                     self.allocator,
+                    host.package(),
                     image,
                     .{ .initial_args = initial },
-                    &runtime,
+                    runtime,
+                    .reference,
                 );
-                defer {
-                    driver.retire() catch store(self).fence();
-                    driver.destroy() catch store(self).fence();
-                }
+                defer driver.destroy() catch self.namespace.fence();
+                defer driver.discard() catch self.namespace.fence();
                 const actual = try driver.drive(a, .none, 256);
                 if (!std.meta.eql(boot.checkpoint, state.Reference{
                     .digest = storage.digest(actual.checkpoint),
@@ -373,7 +381,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             const successor_id = operation_value.successor orelse return error.InvalidArchive;
             const converter_id = operation_value.converter orelse return error.InvalidArchive;
-            if (!std.meta.eql(successor_id, try wp.identity(selected.successor, .program)) or
+            const binding = try Controller.successorBinding(self, a, parent.id, selected.successor);
+            if (!std.meta.eql(successor_id, binding.program) or
                 !std.meta.eql(converter_id, try wp.identity(selected.converter, .program)) or
                 selected.expected_controller_epoch != try controllerEpochAt(
                     self,
