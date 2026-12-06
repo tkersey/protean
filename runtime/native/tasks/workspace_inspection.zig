@@ -48,11 +48,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var selected =
                     try workspaceRuntime(self, a, work.task, ref.digest, work.program);
                 defer selected.deinit();
+                const approval = try selected.host.approval(selected.admitted, a);
                 return selected.host.prepareWithRuntime(
                     self.allocator,
                     image,
                     selected.admitted,
-                    .{},
+                    approval.policy(),
                 );
             }
             return self.prepareStoredProgram(a, program.value.description.image);

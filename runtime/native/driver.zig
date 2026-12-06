@@ -291,10 +291,11 @@ pub const Program = opaque {
         std.debug.assert(runtime == null or selected == .core);
         const owner = try a.create(ProgramStorage);
         errdefer a.destroy(owner);
-        const prepared = if (runtime) |artifact|
-            try host.prepareWithRuntime(a, image.bytes, artifact, .{})
-        else
-            try prepareOn(host, a, image.bytes, selected);
+        const prepared = if (runtime) |artifact| admitted: {
+            const approval = try host.approval(artifact, a);
+            const policy = approval.policy();
+            break :admitted try host.prepareWithRuntime(a, image.bytes, artifact, policy);
+        } else try prepareOn(host, a, image.bytes, selected);
         errdefer release(host, prepared);
         const artifact = try host.retainRuntime(prepared);
         errdefer releaseRuntime(host, artifact);
@@ -369,7 +370,12 @@ pub const Program = opaque {
     /// environmental authority is shared.
     pub fn prepare(self: *Program, a: std.mem.Allocator, image: []const u8) !kosmos.Prepared {
         const owner = self.storage();
-        return owner.host.prepareWithRuntime(a, image, owner.artifact, .{});
+        const approval = try self.rootApproval(a);
+        return owner.host.prepareWithRuntime(a, image, owner.artifact, approval.policy());
+    }
+    pub fn rootApproval(self: *Program, a: std.mem.Allocator) !kosmos.Approval {
+        const owner = self.storage();
+        return owner.host.approval(owner.artifact, a);
     }
     pub fn retainRuntime(self: *Program) !kosmos.RuntimeArtifact {
         const owner = self.storage();
@@ -538,6 +544,7 @@ pub const Driver = opaque {
         const owner = try a.create(Storage);
         errdefer a.destroy(owner);
         const prepared = try program.executable(execution);
+        const approval = try program.rootApproval(a);
         var meter: Meter = .{};
         const resident = meter.charge(kosmos.recordingHost(host).restoreCapsule(
             prepared,
@@ -545,7 +552,7 @@ pub const Driver = opaque {
             bytes,
             verifier,
             null,
-            .{},
+            approval.policy(),
             meter.remaining,
         )) catch |err|
             return if (kosmos.Scope.code(err) == error.UnauthorizedCapsule)
@@ -668,6 +675,7 @@ pub const Driver = opaque {
         const owner = self.storage();
         if (!owner.live) return error.InvalidState;
         owner.segment_origin = null;
+        const approval = try owner.host().approval(selected, owner.parent);
         const decision =
             try owner.meter.charge(owner.host().realize(
                 owner.resident,
@@ -675,7 +683,7 @@ pub const Driver = opaque {
                 selected,
                 provenance,
                 publisher,
-                .{},
+                approval.policy(),
                 owner.meter.remaining,
             ));
         switch (decision) {

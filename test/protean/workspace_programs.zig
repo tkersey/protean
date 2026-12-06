@@ -4768,7 +4768,7 @@ fn compiledPair(
     validated: Validated,
     work: native.workspace.Work,
 ) !kosmos.Diagnostics.Certification.Pair {
-    const start = try selectedStart(a, validated, work);
+    const start = try selectedStart(a, validated, work, validated.runtime);
     const started = try service.workspaceCommand(a, "probe-start", validated.task, start);
     try std.testing.expectEqual(.observed, started.disposition);
     const active = service.active orelse return error.MissingResident;
@@ -4836,10 +4836,11 @@ fn switchedTurn(service: anytype, a: std.mem.Allocator, validated: Validated, id
     );
 }
 
-fn validatedPolicy(service: anytype) !void {
+fn validatedPolicy(service: anytype, authored: ?[32]u8) !void {
     const root = try support.packagedRoot(service.roots);
-    const roots = try service.allocator.alloc([32]u8, 1);
+    const roots = try service.allocator.alloc([32]u8, if (authored == null) 1 else 2);
     roots[0] = root;
+    if (authored) |identity| roots[1] = identity;
     service.profile.semantic_construction = .{
         .roots = roots,
         .checkers = &.{kosmos.Compiler.checker_identity},
@@ -4850,7 +4851,7 @@ fn heldFencedSwitch(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
     const profile = service.profile;
-    try validatedPolicy(service);
+    try validatedPolicy(service, null);
     defer {
         service.allocator.free(service.profile.semantic_construction.?.roots);
         service.profile = profile;
@@ -4899,7 +4900,7 @@ fn packagedReturnAfterRevocation(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
     const profile = service.profile;
-    try validatedPolicy(service);
+    try validatedPolicy(service, null);
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
@@ -4909,7 +4910,7 @@ fn packagedReturnAfterRevocation(fixture: anytype) !void {
     const work = try gcdWork(service, a, validated, "base-return");
     const approve = try switchCommand(a, work, validated.runtime);
     _ = try service.workspaceRealize(a, "approve-derived", validated.task, approve);
-    const start = try selectedStart(a, validated, work);
+    const start = try selectedStart(a, validated, work, validated.runtime);
     const started = try service.workspaceCommand(a, "selected-start", validated.task, start);
     try std.testing.expect(started.disposition != .rejected);
     const derived = (try service.workspaceWork(a, validated.task, work.id)).value;
@@ -4924,7 +4925,7 @@ fn packagedReturnAfterRevocation(fixture: anytype) !void {
     try std.testing.expect(
         std.mem.indexOf(u8, restarted.observation_json.bytes, "\"replayed\":true") != null,
     );
-    try expectRevokedUse(service, a, validated, derived, start);
+    try expectRevokedUse(service, a, validated.task, derived, start);
     var command = try switchCommand(a, derived, validated.runtime);
     command.runtime = .{ .packaged = .{} };
     _ = try service.workspaceRealize(a, "return-packaged", validated.task, command);
@@ -4941,7 +4942,8 @@ fn cancelledAfterRevocation(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
     const profile = service.profile;
-    try validatedPolicy(service);
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
@@ -4965,10 +4967,64 @@ fn cancelledAfterRevocation(fixture: anytype) !void {
     const derived = (try service.workspaceWork(a, validated.task, work.id)).value;
     try std.testing.expect(derived.runtime != null);
     try parkAtOuterOperation(service, a, validated.task, held.id);
+    const start = try authoredStart(service, a, validated, derived, authored);
     try service.park(a);
     service.profile.semantic_construction = null;
+    service.checked_workspace_runtimes.clearRetainingCapacity();
+    try inspectAuthored(service, a, validated.task, start, "revoked-inspect-authored");
+    const denied = try service.workspaceCommand(a, "revoked-authored", validated.task, start);
+    try std.testing.expectEqual(.rejected, denied.disposition);
+    try std.testing.expect(
+        std.mem.indexOf(u8, denied.observation_json.bytes, "SemanticPolicyDenied") != null,
+    );
     try cancelRevoked(service, a, validated.task, work.id);
     try cancelRevoked(service, a, validated.task, held.id);
+}
+
+fn authoredRoot(service: anytype, a: std.mem.Allocator) ![]u8 {
+    const packaged = try support.packagedRuntime(service.roots, a);
+    const exported =
+        try kosmos.Compiler.exportSource(a, packaged, native.testing.digest(packaged), .{});
+    const lowering = exported.source.lowering;
+    var helpers: [4]u64 = undefined;
+    for (lowering.helpers, &helpers) |helper, *entry| entry.* = helper.source.module.entry;
+    return kosmos.Compiler.compileRoot(a, .{
+        .module = lowering.generic.module,
+        .roles = lowering.generic_roles,
+        .entries = lowering.generic_entries,
+        .helpers = helpers,
+    }, .{});
+}
+
+fn authoredStart(
+    service: anytype,
+    a: std.mem.Allocator,
+    validated: Validated,
+    input: native.workspace.Work,
+    authored: []const u8,
+) !contracts.workspace.Command {
+    const identity = native.testing.digest(authored);
+    const task = validated.task;
+    const binding =
+        try service.workspaceInstallRoot(a, task, validated.program, authored, identity);
+    const runtime = try workspaceRef(a, .runtime, binding.digest);
+    const start = try selectedStart(a, validated, input, runtime);
+    try inspectAuthored(service, a, task, start, "inspect-authored");
+    return start;
+}
+
+fn inspectAuthored(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    start: contracts.workspace.Command,
+    id: []const u8,
+) !void {
+    const runtime = start.work.start.runtime.selected;
+    const inspected = try service.workspaceCommand(a, id, task, .{
+        .program = .{ .inspect = .{ .target = .{ .program = runtime }, .page = .{} } },
+    });
+    try std.testing.expectEqual(.observed, inspected.disposition);
 }
 
 fn cancelRevoked(
@@ -5011,11 +5067,12 @@ fn selectedStart(
     a: std.mem.Allocator,
     validated: Validated,
     work: native.workspace.Work,
+    runtime: contracts.workspace.Ref,
 ) !contracts.workspace.Command {
     return .{ .work = .{ .start = .{
         .program = try workspaceRef(a, .program, validated.program),
         .input = .{ .reference = try workspaceRef(a, .value, work.input_value.?.digest) },
-        .runtime = .{ .selected = validated.runtime },
+        .runtime = .{ .selected = runtime },
         .policy = .{},
     } } };
 }
@@ -5023,18 +5080,19 @@ fn selectedStart(
 fn expectRevokedUse(
     service: anytype,
     a: std.mem.Allocator,
-    validated: Validated,
+    task: [16]u8,
     derived: native.workspace.Work,
     start: contracts.workspace.Command,
 ) !void {
-    const denied = try service.workspaceCommand(a, "revoked-start", validated.task, start);
+    const id = try std.fmt.allocPrint(a, "revoked-start-{x}", .{derived.id[0..4]});
+    const denied = try service.workspaceCommand(a, id, task, start);
     try std.testing.expectEqual(.rejected, denied.disposition);
     try std.testing.expect(
         std.mem.indexOf(u8, denied.observation_json.bytes, "SemanticPolicyDenied") != null,
     );
     try std.testing.expectError(
         error.SemanticPolicyDenied,
-        service.workspacePump(a, "revoked-pump", validated.task, .{ .expected = .{
+        service.workspacePump(a, "revoked-pump", task, .{ .expected = .{
             .work = try workspaceRef(a, .work, derived.id),
             .execution_revision = derived.execution_revision,
             .control_revision = derived.control_revision,
@@ -5050,7 +5108,7 @@ fn switchedTurnArmed(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
     const profile = service.profile;
-    try validatedPolicy(service);
+    try validatedPolicy(service, null);
     defer {
         service.allocator.free(service.profile.semantic_construction.?.roots);
         service.profile = profile;

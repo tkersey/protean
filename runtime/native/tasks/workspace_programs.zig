@@ -252,7 +252,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ));
             } else {
                 if (validation != null) return error.InvalidRuntime;
-                try host.validateRuntime(admitted, a, .{});
+                const approval = try host.approval(admitted, a);
+                try host.validateRuntime(admitted, a, approval.policy());
             }
             try retainCompilerFact(self, fact);
         }
@@ -800,7 +801,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 manifest.lineage != null or
                 !same(manifest.horos_package, kosmos.Compiler.horos_package))
                 return error.InvalidRuntime;
-            try host.validateRuntime(admitted, a, .{});
+            const approval = try host.approval(admitted, a);
+            try host.validateRuntime(admitted, a, approval.policy());
             const artifact: state.Reference = .{ .digest = expected, .bytes = bytes.len };
             _ = try retainValidatedRuntime(self, admitted, manifest, try runtimeCompilerFact(
                 a,

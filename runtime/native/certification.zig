@@ -1584,8 +1584,11 @@ pub const Owner = struct {
         defer self.host.releaseRuntime(runtime) catch |err| {
             std.log.err("certification runtime release failed: {s}", .{@errorName(err)});
         };
+        const approval = self.host.approval(runtime, self.allocator) catch |err|
+            return unresolved(err);
+        const policy = approval.policy();
         const prepared =
-            self.host.prepareWithRuntime(self.allocator, stored.image, runtime, .{}) catch |err|
+            self.host.prepareWithRuntime(self.allocator, stored.image, runtime, policy) catch |err|
                 return unresolved(err);
         self.install(slot, .{
             .artifact = artifact,

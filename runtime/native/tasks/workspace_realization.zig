@@ -416,7 +416,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer releaseRuntime(host, runtime);
                 if (!std.meta.eql(try host.artifactIdentity(runtime), code_ref.digest))
                     return error.InvalidArchive;
-                const prepared = try host.prepareWithRuntime(self.allocator, bytes, runtime, .{});
+                const approval = try host.approval(runtime, a);
+                const policy = approval.policy();
+                const prepared =
+                    try host.prepareWithRuntime(self.allocator, bytes, runtime, policy);
                 defer releasePrepared(host, prepared);
                 const capsule = try store(self).object(a, capsule_ref, null);
                 defer a.free(capsule);
@@ -437,7 +440,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     capsule,
                     .{ .context = &context, .claim = inspectCapsule },
                     null,
-                    .{},
+                    policy,
                     null,
                 ).result;
                 defer host.discardResident(candidate) catch @panic("invalid validation candidate");
@@ -1404,16 +1407,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer envelope.deinit();
             const record_value = envelope.value.record;
             try validateCapsuleProvenance(work, record_value);
-            var program = try self.workspaceProgram(a, work.task, work.program);
-            defer program.deinit();
-            if (!std.meta.eql(
-                record_value.guest.image.digest,
-                program.value.description.image.digest,
-            ) or
-                record_value.guest.image.bytes != program.value.description.image.bytes)
-                return error.InvalidArchive;
-            const image =
-                try store(self).object(a, program.value.description.image, null);
+            const image = try capsuleImage(self, a, work, record_value);
             defer a.free(image);
             const runtime_ref: state.Reference = .{
                 .digest = record_value.artifact.digest,
@@ -1425,7 +1419,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const selected = try selectCapsuleRuntime(self, a, work, runtime_ref, expected_runtime);
             defer releaseRuntime(host, selected);
             try validateProducer(self, a, selected, record_value);
-            const prepared = try host.prepareWithRuntime(self.allocator, image, selected, .{});
+            const approval = try host.approval(selected, a);
+            const policy = approval.policy();
+            const prepared = try host.prepareWithRuntime(self.allocator, image, selected, policy);
             defer releasePrepared(host, prepared);
             try validateCapsuleOperation(
                 self,
@@ -1444,7 +1440,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 bytes,
                 .{ .context = &context, .claim = inspectCapsule },
                 null,
-                .{},
+                policy,
                 null,
             ).result;
             defer host.discardResident(candidate) catch @panic("invalid validation candidate");
@@ -1458,6 +1454,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 record_value,
                 trace,
             );
+        }
+        fn capsuleImage(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: workspace.Work,
+            capsule: kosmos.Capsule.Record,
+        ) ![]u8 {
+            var program = try self.workspaceProgram(a, work.task, work.program);
+            defer program.deinit();
+            const image = program.value.description.image;
+            if (!std.meta.eql(capsule.guest.image.digest, image.digest) or
+                capsule.guest.image.bytes != image.bytes)
+                return error.InvalidArchive;
+            return store(self).object(a, image, null);
         }
         pub fn validateOuterControl(
             self: *Self,

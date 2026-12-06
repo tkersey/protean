@@ -262,9 +262,26 @@ pub fn recordingHost(host: *PackageHost) *Host {
     return @ptrCast(host);
 }
 
+pub const Approval = struct {
+    roots: [1]Digest = undefined,
+    count: u1 = 0,
+
+    pub fn policy(self: *const Approval) Compiler.ValidationPolicy {
+        return .{ .approved_roots = self.roots[0..self.count] };
+    }
+};
+
 pub const Host = opaque {
     pub fn package(self: *Host) *PackageHost {
         return @ptrCast(self);
+    }
+
+    pub fn approval(self: *Host, runtime: RuntimeArtifact, scratch: std.mem.Allocator) !Approval {
+        const manifest = try self.runtimeManifest(runtime, scratch);
+        defer scratch.free(manifest.text);
+        if (manifest.lineage != null or !std.mem.eql(u8, manifest.policy, "kosmos.source-root/1"))
+            return .{};
+        return .{ .roots = .{try self.approvedRootIdentity(runtime)}, .count = 1 };
     }
 
     pub const Capacities = raw.Host.Capacities;

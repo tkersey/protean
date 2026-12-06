@@ -480,7 +480,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (residual) |retired| retired.runtime else value.controller_runtime,
             );
             defer task_types.releaseRuntime(host, runtime);
-            const prepared = try host.prepareWithRuntime(self.allocator, image, runtime, .{});
+            const approval = try host.approval(runtime, a);
+            const policy = approval.policy();
+            const prepared = try host.prepareWithRuntime(self.allocator, image, runtime, policy);
             defer task_types.releasePrepared(host, prepared);
             const stored = try store(self).objectReference(record_value.artifact.digest, null);
             if (!std.meta.eql(record_value.artifact.digest, try host.artifactIdentity(runtime)) or
@@ -513,7 +515,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 bytes,
                 .{ .context = &context, .claim = Inspect.claim },
                 null,
-                .{},
+                policy,
                 null,
             ).result;
             defer host.discardResident(candidate) catch @panic("invalid validation candidate");

@@ -294,7 +294,9 @@ fn worker() !void {
     const key: C.Key = .{ .issuer = header.issuer, .sequence = header.sequence };
     const runtime = host.admitRuntime(a, parts[0], header.artifact) catch |err|
         return settle(a, key, err, .origin);
-    const prepared = host.prepareWithRuntime(a, parts[1], runtime, .{}) catch |err|
+    const approval = host.approval(runtime, a) catch |err| return settle(a, key, err, .origin);
+    const policy = approval.policy();
+    const prepared = host.prepareWithRuntime(a, parts[1], runtime, policy) catch |err|
         return settle(a, key, err, .origin);
     const replay = if (parts[3].len == 0)
         C.openReplay(host, prepared, a, parts[2]) catch |err| return settle(a, key, err, .capture)

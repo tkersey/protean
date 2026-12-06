@@ -170,7 +170,9 @@ fn switchOn(a: std.mem.Allocator, input: Input, relayed: *Relayed) !void {
     defer releaseRuntime(host, source);
     const target = try host.admitRuntime(a, input.target, storage.digest(input.target));
     defer releaseRuntime(host, target);
-    try host.releasePrepared(try host.prepareWithRuntime(a, input.image.bytes, target, .{}));
+    const approval = try host.approval(target, a);
+    const policy = approval.policy();
+    try host.releasePrepared(try host.prepareWithRuntime(a, input.image.bytes, target, policy));
     var claim: Claim = .{
         .reference = .{ .digest = storage.digest(input.parked), .bytes = input.parked.len },
         .provenance = input.provenance,
