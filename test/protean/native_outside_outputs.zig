@@ -131,6 +131,46 @@ test "outside outputs. a promotion export full-syncs its files and directories b
     try std.testing.expect(counted.last < counted.commit);
 }
 
+fn printed(fixture: *base.IdentityFixture, name: []const u8) !std.json.ObjectMap {
+    const a = fixture.arena.allocator();
+    const line = try cwd().readFileAlloc(io, try fixture.path(name), a, .unlimited);
+    return (try std.json.parseFromSliceLeaky(std.json.Value, a, line, .{})).object;
+}
+
+fn declares(result: std.json.ObjectMap) bool {
+    const value = result.get("degraded_durability") orelse return false;
+    return value == .bool and value.bool;
+}
+
+fn promoted(opened: *Opened, fixture: *base.IdentityFixture, destination: []const u8) !u8 {
+    const out = try cwd().createFile(io, try fixture.path("promoted.json"), .{});
+    defer out.close(io);
+    return native.testing.promoteExport(
+        base.Types,
+        fixture.arena.allocator(),
+        &opened.service,
+        destination,
+        out,
+    );
+}
+
+fn checkpointed(opened: *Opened, fixture: *base.IdentityFixture, task: [16]u8) !u8 {
+    const out = try cwd().createFile(io, try fixture.path("checkpointed.json"), .{});
+    defer out.close(io);
+    var client: native.client.Client(base.Types) = .{ .service = &opened.service };
+    const id = std.fmt.bytesToHex(task, .lower);
+    return native.testing.humanCommand(
+        base.Types,
+        fixture.parent,
+        &opened.service,
+        &client,
+        .@"export-checkpoint",
+        .{ .task_id = &id, .checkpoint_output = try fixture.path("refused.par") },
+        "refused-checkpoint",
+        out,
+    );
+}
+
 fn refusedExport(witnessed: bool) !void {
     var fixture: base.IdentityFixture = undefined;
     try fixture.init(std.testing.allocator, &.{});
@@ -145,11 +185,13 @@ fn refusedExport(witnessed: bool) !void {
     trace = .{ .always = !witnessed };
     if (witnessed) trace.refuse = .initMany(&.{ .external, .witness });
     const destination = try fixture.path("exports/refused");
-    const exported = exportTo(&opened, fixture.arena.allocator(), destination, .none);
+    const exported = promoted(&opened, &fixture, destination);
     trace.always = false;
     if (witnessed) return std.testing.expectError(error.StorageUnavailable, exported);
-    try std.testing.expectEqual(1, (try exported).entries.len);
-    try std.testing.expect(opened.namespace.degraded_durability);
+    try std.testing.expectEqual(0, try exported);
+    const result = try printed(&fixture, "promoted.json");
+    try std.testing.expectEqual(1, result.get("entries").?.array.items.len);
+    try std.testing.expect(declares(result));
     var declared: usize = 0;
     var cached: usize = 0;
     for (trace.events[0..trace.count]) |event| if (event.point == .external) switch (event.action) {
@@ -161,10 +203,28 @@ fn refusedExport(witnessed: bool) !void {
     try std.testing.expectEqual(cached, declared);
 }
 
+fn refusedCheckpoint() !void {
+    var fixture: base.IdentityFixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    var opened: Opened = undefined;
+    try opened.open(&fixture);
+    defer opened.close(&fixture);
+    const service = &opened.service;
+    const task = try base.complete(service, fixture.parent, "refused", base.text("refused"));
+    try std.testing.expect(!opened.namespace.degraded_durability);
+    var trace: Testing = .{ .refuse = .initOne(.external) };
+    Testing.active = &trace;
+    defer Testing.active = null;
+    try std.testing.expectEqual(0, try checkpointed(&opened, &fixture, task));
+    try std.testing.expect(declares(try printed(&fixture, "checkpointed.json")));
+}
+
 test "outside outputs. an injected F_FULLFSYNC refusal on an outside output" {
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     try refusedExport(true);
     try refusedExport(false);
+    try refusedCheckpoint();
 }
 
 test "outside outputs. a retried export full-syncs the destination directories a crash created" {

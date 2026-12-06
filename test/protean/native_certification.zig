@@ -16,6 +16,7 @@ pub const Types = struct {
     pub const output_schema_id = "certification.output.v1";
     pub const failure_schema_id = "certification.failure.v1";
     pub const message_schema_id = "certification.message.v1";
+    pub const answer_schema_id = "certification.answer.v1";
     pub const Input = protean.contracts.Utf8;
     pub const Output = Input;
     pub const Failure = void;

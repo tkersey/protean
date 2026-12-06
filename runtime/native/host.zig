@@ -515,7 +515,7 @@ fn runApplication(
     if (namespace) |*owner| service =
         try tasks.Service(Types).init(a, init.io, owner, assets, &application, handlers, profile);
     if (options.promotion_directory) |directory|
-        return promoteExport(Types, profile_allocator, &service.?, directory);
+        return promoteExport(Types, profile_allocator, &service.?, directory, .stdout());
     var launch: Launch(Types, Environment) = .{
         .init = init,
         .assets = assets,
@@ -534,25 +534,26 @@ fn runApplication(
     if (try launch.finalize()) |code| return code;
     return launch.execute();
 }
-fn promoteExport(
+pub fn promoteExport(
     comptime Types: type,
     arena: std.mem.Allocator,
     service: *tasks.Service(Types),
     directory: []const u8,
+    out: std.Io.File,
 ) !u8 {
-    const result = try promotion.exportGeneration(
+    var result = try promotion.exportGeneration(
         arena,
         service.certifier.?,
         service.roots.source(),
         directory,
         .none,
     );
+    if (service.namespace.degraded_durability) result.degraded_durability = true;
     const line = try std.json.Stringify.valueAlloc(arena, result, .{
         .emit_null_optional_fields = false,
     });
-    const stdout = std.Io.File.stdout();
-    try stdout.writeStreamingAll(service.io, line);
-    try stdout.writeStreamingAll(service.io, "\n");
+    try out.writeStreamingAll(service.io, line);
+    try out.writeStreamingAll(service.io, "\n");
     return 0;
 }
 const OfflineProfile = struct { profile: tasks.Profile, grants: []registry.Grant };
@@ -732,6 +733,7 @@ fn Launch(comptime Types: type, comptime Environment: type) type {
                 selected,
                 self.options.human_options,
                 self.instance,
+                .stdout(),
             ) catch |err| return self.humanFailure(err);
             if (self.options.demo) return self.demo(&self.service.*.?, &client.?);
             var connection: Connection(Types) = .{
@@ -865,7 +867,7 @@ fn selectTask(
 }
 /// CLI selection and rendering only. All admissions and execution use the same
 /// client mapping, task owner and isolated I/O slot as the protocol front end.
-fn humanCommand(
+pub fn humanCommand(
     comptime Types: type,
     a: std.mem.Allocator,
     service: *tasks.Service(Types),
@@ -873,6 +875,7 @@ fn humanCommand(
     command: HumanCommand,
     options: HumanOptions,
     fallback_operation_id: []const u8,
+    out: std.Io.File,
 ) !u8 {
     const operation_id = options.operation_id orelse fallback_operation_id;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -887,6 +890,7 @@ fn humanCommand(
         .options = options,
         .params = &params,
         .operation_id = operation_id,
+        .out = out,
     };
     var id: [16]u8 = undefined;
     var imported: ?tasks.Admission = null;
@@ -922,6 +926,7 @@ fn HumanOperation(comptime Types: type) type {
         options: HumanOptions,
         params: *json.Value,
         operation_id: []const u8,
+        out: std.Io.File,
         fn finish(
             self: *@This(),
             a: std.mem.Allocator,
@@ -952,11 +957,11 @@ fn HumanOperation(comptime Types: type) type {
                 if (command == .status) .@"task.status" else .@"task.result",
                 self.params.*,
             );
-            try std.Io.File.stdout().writeStreamingAll(
+            try self.out.writeStreamingAll(
                 self.service.io,
                 try json.canonical(self.frame, result),
             );
-            try std.Io.File.stdout().writeStreamingAll(self.service.io, "\n");
+            try self.out.writeStreamingAll(self.service.io, "\n");
             if (command != .status and command != .result and command != .@"import-checkpoint") {
                 return executionExit(result, shutdown_incomplete);
             }
@@ -998,6 +1003,8 @@ fn HumanOperation(comptime Types: type) type {
                 self.options.checkpoint_output.?,
             );
             var result = json.object();
+            if (self.service.namespace.degraded_durability)
+                try json.put(self.frame, &result, "degraded_durability", .{ .bool = true });
             try json.put(self.frame, &result, "format", json.string("agent-native-checkpoint/1"));
             try json.put(self.frame, &result, "task_id", self.params.object.get("task_id").?);
             try json.put(
@@ -1012,11 +1019,11 @@ fn HumanOperation(comptime Types: type) type {
                 "bytes",
                 json.string(try std.fmt.allocPrint(self.frame, "{d}", .{exported.bytes})),
             );
-            try std.Io.File.stdout().writeStreamingAll(
+            try self.out.writeStreamingAll(
                 self.service.io,
                 try json.canonical(self.frame, result),
             );
-            try std.Io.File.stdout().writeStreamingAll(self.service.io, "\n");
+            try self.out.writeStreamingAll(self.service.io, "\n");
             return 0;
         }
         fn update(self: *@This(), command: HumanCommand, id: [16]u8) !void {

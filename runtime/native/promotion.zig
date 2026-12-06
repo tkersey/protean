@@ -24,6 +24,7 @@ pub const Result = struct {
     entries: []const []const u8 = &.{},
     generation: ?[]const u8 = null,
     roots: ?[]const u8 = null,
+    degraded_durability: ?bool = null,
 };
 
 const Entry = struct {
