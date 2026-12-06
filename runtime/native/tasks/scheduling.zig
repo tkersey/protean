@@ -442,15 +442,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             control: data.invocation.Control,
             consumed: ?occurrence.Occurrence,
         ) !Step {
-            const use = task_types.RuntimeUse.turn(initial.cancellation != null);
-            if (use.governed()) try requireRuntimePolicy(
+            if (initial.cancellation == null) try requireRuntimePolicy(
                 self,
                 a,
                 initial.id,
                 initial.controller_runtime,
             );
             try requireCustody(self, a, initial.id, null);
-            const root = try resident(self, a, initial, use);
+            const root = try resident(self, a, initial);
             const cancelling = initial.cancellation != null and !initial.cancellation_applied;
             const applied = root_turns.request(control, cancelling);
             std.debug.assert(self.active.?.driver.root == root);

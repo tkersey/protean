@@ -213,7 +213,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             value: state.Task,
             instance: data.invocation.Instance,
-            use: task_types.RuntimeUse,
         ) !*evaluator.Root {
             if (try programRoot(self, a, value))
                 return self.roots.start(
@@ -226,7 +225,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const image = try store(self).objectContent(a, reference, null);
             defer a.free(image.bytes);
             const runtime =
-                try controllerRuntime(self, a, value.id, reference, value.controller_runtime, use);
+                try controllerRuntime(self, a, value.id, reference, value.controller_runtime);
             defer task_types.releaseRuntime(self.recordingHost(), runtime);
             return self.roots.startSelected(
                 self.allocator,
@@ -249,14 +248,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const image = try store(self).objectContent(a, reference, null);
             defer a.free(image.bytes);
             const host = self.recordingHost();
-            const runtime = try controllerRuntime(
-                self,
-                a,
-                value.id,
-                reference,
-                value.controller_runtime,
-                .execution,
-            );
+            const runtime =
+                try controllerRuntime(self, a, value.id, reference, value.controller_runtime);
             defer task_types.releaseRuntime(host, runtime);
             return evaluator.Driver.openSelected(
                 self.allocator,
@@ -273,10 +266,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             image: state.Reference,
             reference: ?state.Reference,
-            use: task_types.RuntimeUse,
         ) !kosmos.RuntimeArtifact {
             const ref = reference orelse return self.roots.retainRuntime();
-            var selected = try Programs.selectRuntime(self, a, task_id, ref.digest, null, use);
+            var selected = try workspaceRuntime(self, a, task_id, ref.digest, null);
             defer selected.record.deinit();
             errdefer task_types.releaseRuntime(selected.host, selected.admitted);
             var program =
@@ -300,9 +292,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const id = try wp.identity(successor, .runtime);
             var row = try Programs.workspaceRuntimeMetadata(self, a, task, id, null);
             defer row.deinit();
-            const policy = @import("workspace_observations.zig").Operations(Types, Self);
-            const root = try row.host.approvedRootIdentity(row.admitted);
-            try policy.requireSemanticPolicy(self, root, kosmos.Compiler.checker_identity);
             return .{
                 .program = row.record.value.program,
                 .runtime = try workspace.runtimeSelection(a, row.record.value),
@@ -489,7 +478,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 parent.id,
                 effective_image,
                 if (residual) |retired| retired.runtime else value.controller_runtime,
-                .execution,
             );
             defer task_types.releaseRuntime(host, runtime);
             const prepared = try host.prepareWithRuntime(self.allocator, image, runtime, .{});

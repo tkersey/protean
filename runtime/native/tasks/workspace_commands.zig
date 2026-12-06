@@ -46,7 +46,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspacePayloadBytesPage = Observations.workspacePayloadBytesPage;
         const workspacePayloadPage = Observations.workspacePayloadPage;
         const workspaceProgramObservation = Observations.workspaceProgramObservation;
-        const workspaceRuntime = Programs.workspaceRuntime;
         const workspaceRuntimeObservation = Programs.workspaceRuntimeObservation;
         const workspaceScopeAt = Access.workspaceScopeAt;
         const workspaceSemanticCommand = Builds.workspaceSemanticCommand;
@@ -659,17 +658,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
             };
             defer a.free(input);
-            const selected: ?state.Reference = if (request.runtime == .selected) blk: {
-                var selected = try workspaceRuntime(
+            const selected: ?state.Reference = if (request.runtime == .selected)
+                try Programs.runtimeReference(
                     self,
                     a,
                     task_id,
                     try wp.identity(request.runtime.selected, .runtime),
                     program_id,
-                );
-                defer selected.deinit();
-                break :blk try workspace.runtimeSelection(a, selected.record.value);
-            } else null;
+                )
+            else
+                null;
             return .{
                 .admitted = try workspaceStartAdmitted(
                     self,

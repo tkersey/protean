@@ -262,44 +262,29 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (active.root_control) |bytes| self.allocator.free(bytes);
             self.active = null;
         }
-        pub fn resident(
-            self: *Self,
-            a: std.mem.Allocator,
-            value: state.Task,
-            use: task_types.RuntimeUse,
-        ) !*evaluator.Root {
+        pub fn resident(self: *Self, a: std.mem.Allocator, value: state.Task) !*evaluator.Root {
             try compatible(self, value);
             try focus(self, a, .{ .task = value.id });
             if (self.active) |active| {
                 if (reusableRoot(active, value)) return active.driver.root;
                 try retire(self, a);
             }
-            if (try restartFenced(self, a, value, use)) |root| return root;
-            return openRoot(self, a, value, use);
+            if (try restartFenced(self, a, value)) |root| return root;
+            return openRoot(self, a, value);
         }
-        fn restartFenced(
-            self: *Self,
-            a: std.mem.Allocator,
-            value: state.Task,
-            use: task_types.RuntimeUse,
-        ) !?*evaluator.Root {
+        fn restartFenced(self: *Self, a: std.mem.Allocator, value: state.Task) !?*evaluator.Root {
             var saved = try rootOperation(self, a, value) orelse return null;
             defer saved.deinit();
             const operation = saved.value.pending orelse return null;
             if (!try fencedAttempt(self, operation.attempt)) return null;
-            return try restartRetained(self, a, value, operation, use);
+            return try restartRetained(self, a, value, operation);
         }
         fn reusableRoot(active: task_types.Active, value: state.Task) bool {
             return active.subject == .root and same(&active.task, &value.id) and
                 active.execution_revision == value.execution_revision and
                 active.realization_revision == value.realization_revision;
         }
-        fn openRoot(
-            self: *Self,
-            a: std.mem.Allocator,
-            value: state.Task,
-            use: task_types.RuntimeUse,
-        ) !*evaluator.Root {
+        fn openRoot(self: *Self, a: std.mem.Allocator, value: state.Task) !*evaluator.Root {
             std.debug.assert(self.active == null);
             var pending = try rootOperation(self, a, value);
             defer if (pending) |*saved| saved.deinit();
@@ -338,7 +323,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var owner: Owner = .{ .task = value, .reference = operation_value.capsule };
                 const ref = try rootImage(self, a, value);
                 const runtime =
-                    try controllerRuntime(self, a, value.id, ref, value.controller_runtime, use);
+                    try controllerRuntime(self, a, value.id, ref, value.controller_runtime);
                 defer @import("types.zig").releaseRuntime(self.recordingHost(), runtime);
                 const image = try store(self).objectContent(a, ref, null);
                 defer a.free(image.bytes);
@@ -363,7 +348,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             } else restored: {
                 const checkpoint = try store(self).object(a, value.checkpoint, null);
                 defer a.free(checkpoint);
-                break :restored try rootResident(self, a, value, .{ .state = checkpoint }, use);
+                break :restored try rootResident(self, a, value, .{ .state = checkpoint });
             };
             install(self, .{
                 .task = value.id,
@@ -397,7 +382,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             value: state.Task,
             operation: state.OuterOperation,
-            use: task_types.RuntimeUse,
         ) !*evaluator.Root {
             std.debug.assert(self.active == null);
             if (operation.guest_quantum > @import("../root_turns.zig").guest_quantum)
@@ -419,7 +403,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try self.namespace.commit("controller.outer-restart");
             const checkpoint = try store(self).object(a, value.checkpoint, null);
             defer a.free(checkpoint);
-            const root = try rootResident(self, a, value, .{ .state = checkpoint }, use);
+            const root = try rootResident(self, a, value, .{ .state = checkpoint });
             install(self, .{
                 .task = value.id,
                 .execution_revision = value.execution_revision,
@@ -452,6 +436,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.owned.deinit(self.allocator);
             self.checked_workspace_programs.deinit(self.allocator);
             self.checked_workspace_runtimes.deinit(self.allocator);
+            self.runtime_cache.families.deinit(self.allocator);
             self.attempts.deinit(self.allocator);
             self.preparations.close();
             self.realizations.destroy(self.allocator);

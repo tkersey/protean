@@ -25,12 +25,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const controllerView = Context.controllerView;
         const createCustody = Lifecycle.createCustody;
         const freeControllerViewWorks = Context.freeControllerViewWorks;
+        const governedRuntime = Programs.governedRuntime;
         const observerHeadIndex = Observers.observerHeadIndex;
         const observerHeadsAfter = Observers.observerHeadsAfter;
         const record = Records.record;
         const replay = Records.replay;
         const requireCustody = Lifecycle.requireCustody;
-        const requireSemanticPolicy = Observations.requireSemanticPolicy;
         const retire = Lifecycle.retire;
         const snapshotRecord = Records.snapshotRecord;
         const store = Lifecycle.store;
@@ -39,7 +39,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceParentStopped = Access.workspaceParentStopped;
         const workspacePublication = Execution.workspacePublication;
         const workspacePublishValue = Inspection.workspacePublishValue;
-        const workspaceRuntime = Programs.workspaceRuntime;
         const workspaceValueReference = Contexts.workspaceValueReference;
         const writeWorkspaceWork = publication_ops.writeWorkspaceWork;
         const Context = @import("controller_context.zig").Operations(Types, Self);
@@ -216,7 +215,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             image: storage.Content,
             execution: evaluator.Execution,
         ) !*evaluator.Driver {
-            var selected: ?SelectedRuntime = if (start.runtime) |ref| try workspaceRuntime(
+            var selected: ?SelectedRuntime = if (start.runtime) |ref| try governedRuntime(
                 self,
                 a,
                 start.task_id,
@@ -224,18 +223,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 start.program_id,
             ) else null;
             defer if (selected) |*value| value.deinit();
-            if (selected) |value| {
-                if (!std.meta.eql(start.runtime.?, try workspace.runtimeSelection(
-                    a,
-                    value.record.value,
-                )))
-                    return error.InvalidRuntime;
-                try requireSemanticPolicy(
-                    self,
-                    try value.host.approvedRootIdentity(value.admitted),
-                    kosmos.Compiler.checker_identity,
-                );
-            }
+            if (selected) |value| if (!std.meta.eql(start.runtime.?, try workspace.runtimeSelection(
+                a,
+                value.record.value,
+            ))) return error.InvalidRuntime;
             const host = self.recordingHost();
             const packaged = try self.roots.retainRuntime();
             defer task_types.releaseRuntime(host, packaged);

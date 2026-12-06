@@ -197,6 +197,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             validation.a,
                             validation.value,
                             authorized.value,
+                            .preserve,
                         )
                     else
                         try workspacePrepareSemanticBuild(
@@ -205,6 +206,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             validation.value,
                             authorized.value.command.program,
                             if (job.value == .derive) job.value.derive.basis else null,
+                            .preserve,
                         );
                     if (!same(
                         frozen,

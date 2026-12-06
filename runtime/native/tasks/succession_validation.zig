@@ -284,7 +284,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     parent.id,
                     successor.description.image,
                     reference,
-                    .execution,
                 );
                 defer @import("types.zig").releaseRuntime(host, runtime);
                 const driver = try evaluator.Driver.openSelected(

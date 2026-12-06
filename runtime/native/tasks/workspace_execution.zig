@@ -343,7 +343,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             value: workspace.Work,
-            use: task_types.RuntimeUse,
         ) !*evaluator.Driver {
             try Lifecycle.focus(self, a, .{ .task = value.task, .work = value.id });
             if (self.active) |active| {
@@ -367,13 +366,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(image.bytes);
             const checkpoint = try store(self).object(a, value.checkpoint, null);
             defer a.free(checkpoint);
-            var selected: ?SelectedRuntime = if (value.runtime) |ref| try Programs.selectRuntime(
+            var selected: ?SelectedRuntime = if (value.runtime) |ref| try Programs.workspaceRuntime(
                 self,
                 a,
                 value.task,
                 ref.digest,
                 value.program,
-                use,
             ) else null;
             defer if (selected) |*item| item.deinit();
             if (selected) |item| if (!std.meta.eql(
@@ -1270,8 +1268,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: state.Digest,
             command: ?workspace.PublicationCommand,
         ) !Admission {
-            const use = task_types.RuntimeUse.turn(initial.cancellation != null);
-            if (use.governed()) try requireRuntimePolicy(self, a, initial.task, initial.runtime);
+            if (initial.cancellation == null)
+                try requireRuntimePolicy(self, a, initial.task, initial.runtime);
             try requireCustody(self, a, initial.task, initial.id);
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             var control = workspaceContinuation(initial);
@@ -1298,7 +1296,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     request,
                     command,
                 );
-            const driver = try workspaceResident(self, a, initial, use);
+            const driver = try workspaceResident(self, a, initial);
             if (initial.outer_operation) |pending| {
                 const bytes = try store(self).object(a, pending.control, null);
                 defer a.free(bytes);
@@ -1375,8 +1373,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: state.Digest,
             command: ?workspace.PublicationCommand,
         ) !Admission {
-            const use = task_types.RuntimeUse.turn(initial.cancellation != null);
-            if (use.governed()) try requireRuntimePolicy(self, a, initial.task, initial.runtime);
+            if (initial.cancellation == null)
+                try requireRuntimePolicy(self, a, initial.task, initial.runtime);
             try requireCustody(self, a, initial.task, initial.id);
             try observerAdvanceAllowed(self, a, initial);
             if (initial.guard != null and initial.cancellation == null)
@@ -1403,7 +1401,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 command,
             );
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
-            const driver = try workspaceResident(self, a, initial, use);
+            const driver = try workspaceResident(self, a, initial);
             _ = try workspaceConsumed(self, a, parent, initial, control, command);
             const native_started = std.Io.Clock.awake.now(self.io);
             const publication = try driver.drive(

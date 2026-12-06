@@ -73,15 +73,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         kosmos.Compiler.checker_identity,
                     );
             }
-            var selected = try workspaceRuntimeMetadata(self, a, task_id, ref.digest, null);
+            var selected =
+                try Programs.selectRuntime(self, a, task_id, ref.digest, null, .inspection, .admit);
             defer selected.deinit();
             if (!std.meta.eql(ref, try workspace.runtimeSelection(a, selected.record.value)))
                 return error.InvalidRuntime;
-            try requireSemanticPolicy(
-                self,
-                try selected.host.approvedRootIdentity(selected.admitted),
-                kosmos.Compiler.checker_identity,
-            );
         }
         pub fn workspaceSemanticPolicy(
             self: *Self,
@@ -162,11 +158,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             digest: state.Digest,
         ) !contracts.Decoded(workspace.Candidate) {
-            var saved = try retainedCandidate(self, a, task_id, digest);
-            errdefer saved.deinit();
-            const d = saved.value.description;
-            try requireSemanticPolicy(self, d.root, d.checker.bytes);
-            return saved;
+            return retainedCandidate(self, a, task_id, digest);
         }
         pub fn findCandidateRow(
             self: *Self,

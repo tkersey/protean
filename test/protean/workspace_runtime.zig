@@ -581,6 +581,9 @@ fn finishGuardedReply(
     try assertWrongReplyState(a, service, answered, acquired.reply);
     phase.* = "owner restart";
     try restartGuardOwner(a, service);
+    const policy = service.profile.semantic_construction;
+    defer service.profile.semantic_construction = policy;
+    service.profile.semantic_construction = null;
     phase.* = "reply replay and cancellation";
     try std.testing.expect(
         (try service.workspaceInteract(a, "guard-reply-capture", task, interaction)).replayed,

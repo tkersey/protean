@@ -789,23 +789,25 @@ pub const SelectedRuntime = struct {
     }
 };
 
+pub const Decision = enum { admit, preserve };
+
 pub const RuntimeUse = enum {
     execution,
     inspection,
-    preserved,
-    provenance,
-
-    pub fn turn(cancelling: bool) RuntimeUse {
-        return if (cancelling) .preserved else .execution;
-    }
 
     pub fn isolated(use: RuntimeUse) bool {
-        return use == .inspection or use == .provenance;
+        return use == .inspection;
     }
+};
 
-    pub fn governed(use: RuntimeUse) bool {
-        return use == .execution or use == .inspection;
-    }
+pub const RootFamily = union(enum) {
+    packaged,
+    authored: state.Digest,
+};
+
+pub const CheckedFamily = struct {
+    family: RootFamily,
+    stamp: u64,
 };
 
 pub const ControllerRuntimeCut = struct {
@@ -870,6 +872,7 @@ pub const RuntimeCaches = struct {
     entries: [runtime_cache_capacity]RuntimeCache = undefined,
     count: usize = 0,
     clock: u64 = 0,
+    families: std.AutoHashMapUnmanaged(state.Digest, CheckedFamily) = .empty,
 
     pub fn find(self: *RuntimeCaches, identity: kosmos.Digest) ?*RuntimeCache {
         for (self.entries[0..self.count]) |*entry| {

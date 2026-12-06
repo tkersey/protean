@@ -138,7 +138,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             })) return .idle;
             var refusal: RefusalScope = .{};
             const prepared = refusal.run(workspacePrepareBuild, .{
-                self, a, initial, command,
+                self, a, initial, command, .admit,
             }) catch |err| return rejectWorkspace(
                 self,
                 a,
@@ -342,6 +342,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             parent: state.Task,
             authorized: workspace.Authorized,
+            comptime use: task_types.Decision,
         ) ![]u8 {
             if (authorized.command.program != .build) {
                 return workspacePrepareSemanticBuild(
@@ -350,6 +351,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     parent,
                     authorized.command.program,
                     null,
+                    use,
                 );
             }
             const build = authorized.command.program.build;
@@ -395,6 +397,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             command: wc.Program,
             frozen: ?workspace.ReadObservation,
+            comptime use: task_types.Decision,
         ) ![]u8 {
             switch (command) {
                 .derive => |selected| return workspacePrepareDerivation(
@@ -403,6 +406,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     parent,
                     selected,
                     frozen,
+                    use,
                 ),
                 .validate => |selected| {
                     var candidate = try self.workspaceCandidate(
@@ -412,6 +416,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     );
                     defer candidate.deinit();
                     const d = candidate.value.description;
+                    if (use == .admit) try requireSemanticPolicy(self, d.root, d.checker.bytes);
                     const ancestor = try store(self).object(a, d.ancestor, null);
                     defer a.free(ancestor);
                     const code = try store(self).object(a, d.code, null);
@@ -440,6 +445,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             selected: @FieldType(wc.Program, "derive"),
             frozen: ?workspace.ReadObservation,
+            comptime use: task_types.Decision,
         ) ![]u8 {
             const inspect: wc.Command = .{ .program = .{ .inspect = .{
                 .target = .{ .semantic_source = .{
@@ -459,7 +465,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer ancestor.deinit();
             const root = try ancestor.host.approvedRootIdentity(ancestor.admitted);
             const checker = kosmos.Compiler.checker_identity;
-            try requireSemanticPolicy(self, root, checker);
+            if (use == .admit) try requireSemanticPolicy(self, root, checker);
             return freezeSemanticDerive(
                 self,
                 a,
@@ -631,6 +637,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 parent,
                 selected.command,
                 if (input.value == .derive) input.value.derive.basis else null,
+                .preserve,
             );
             defer a.free(frozen);
             if (!same(frozen, input_bytes)) return error.InvalidArchive;
@@ -787,7 +794,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer parent.deinit();
             if (workspaceParentStopped(self, parent.value)) return error.InvalidState;
             const input_bytes =
-                try workspacePrepareSemanticBuild(self, a, parent.value, command, null);
+                try workspacePrepareSemanticBuild(self, a, parent.value, command, null, .admit);
             defer a.free(input_bytes);
             const task_name = std.fmt.bytesToHex(task_id, .lower);
             if (store(self).transaction) return error.CompilerPreparationRequired;

@@ -60,6 +60,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
         const Control = @import("workspace_control.zig").Operations(Types, Self);
+        const Observations = @import("workspace_observations.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
         const Start = @import("workspace_start.zig").Operations(Types, Self);
         fn saveControllerSuccession(
@@ -415,13 +416,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try Lifecycle.shelve(self, a);
             const host = self.recordingHost();
             const reference = try ControllerState.successionRuntime(self, a, operation_value);
+            try Observations.requireRuntimePolicy(self, a, parent.id, reference);
             const runtime = try ControllerState.controllerRuntime(
                 self,
                 a,
                 parent.id,
                 image.reference,
                 reference,
-                .execution,
             );
             defer @import("types.zig").releaseRuntime(host, runtime);
             const driver = evaluator.Driver.openSelected(
@@ -512,6 +513,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 parent.id,
                 command.successor,
             );
+            try Observations.requireRuntimePolicy(self, a, parent.id, binding.runtime);
             const successor_id = binding.program;
             const converter_id = try wp.identity(command.converter, .program);
             var successor = try self.workspaceProgram(a, parent.id, successor_id);

@@ -670,8 +670,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const binding = try controllerBinding(self, a, parent, value.controller);
             const image = try store(self).objectContent(a, binding.image, null);
             defer a.free(image.bytes);
-            const runtime =
-                try controllerRuntime(self, a, parent.id, binding.image, value.runtime, .execution);
+            const runtime = try controllerRuntime(self, a, parent.id, binding.image, value.runtime);
             defer task_types.releaseRuntime(self.recordingHost(), runtime);
             var root_control: ?[]u8 = null;
             errdefer if (root_control) |bytes| self.allocator.free(bytes);

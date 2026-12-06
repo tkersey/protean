@@ -146,7 +146,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const policy = self.profile.semantic_construction orelse
                 return error.SemanticPolicyDenied;
             if (!policy.guard) return error.GuardPolicyDenied;
-            const resolved = try guardTarget(self, a, work, candidate_ref, true);
+            const resolved = try guardTarget(self, a, work, candidate_ref, .establish);
             return initialGuard(resolved.reference, resolved.code);
         }
         const GuardTarget = struct {
@@ -155,13 +155,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             row: state.Digest,
             kind: state.RecordKind,
         };
+        const GuardUse = enum { establish, execute, validate };
         fn guardTarget(
             self: *Self,
             a: std.mem.Allocator,
             work: workspace.Work,
             selection: wc.Ref,
-            establish: bool,
+            comptime use: GuardUse,
         ) !GuardTarget {
+            const governed = use != .validate;
             const origin = try Realization.selectionRoot(
                 self,
                 a,
@@ -169,6 +171,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 work.runtime,
                 work.program,
             );
+            if (governed and work.runtime != null)
+                try requireSemanticPolicy(self, origin, kosmos.Compiler.checker_identity);
             if (selection.kind == .runtime) {
                 const id = try wp.identity(selection, .runtime);
                 var selected = try Programs.workspaceRuntimeMetadata(
@@ -183,7 +187,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const ref = try workspace.runtimeSelection(a, row);
                 if (!std.meta.eql(ref.digest, id)) return error.InvalidRuntime;
                 const root = try selected.host.approvedRootIdentity(selected.admitted);
-                try requireSemanticPolicy(self, root, kosmos.Compiler.checker_identity);
+                if (governed)
+                    try requireSemanticPolicy(self, root, kosmos.Compiler.checker_identity);
                 try Realization.requireCompatibleRoots(self, a, origin, root);
                 return .{
                     .reference = ref,
@@ -196,9 +201,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var candidate = try self.workspaceCandidate(a, work.task, id);
             defer candidate.deinit();
             const description = candidate.value.description;
-            try requireSemanticPolicy(self, description.root, description.checker.bytes);
+            if (governed)
+                try requireSemanticPolicy(self, description.root, description.checker.bytes);
             try Realization.requireCompatibleRoots(self, a, origin, description.root);
-            if (establish) try Observations.validateCandidateProduction(self, a, candidate.value);
+            if (use == .establish)
+                try Observations.validateCandidateProduction(self, a, candidate.value);
             var program = try self.workspaceProgram(a, work.task, work.program);
             defer program.deinit();
             if (!std.meta.eql(program.value.description.image, description.guest))
@@ -210,13 +217,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .kind = .workspace_candidate,
             };
         }
-        fn savedGuardTarget(self: *Self, a: std.mem.Allocator, work: workspace.Work) !GuardTarget {
+        fn savedGuardTarget(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: workspace.Work,
+            comptime use: GuardUse,
+        ) !GuardTarget {
             const guard = work.guard orelse return error.GuardUnavailable;
             const digest = guard.candidate.digest;
             const kind = try guardKind(self, a, work.task, digest);
             const ref = try wp.reference(a, kind, digest);
             defer a.free(ref.id.bytes);
-            const target = try guardTarget(self, a, work, ref, false);
+            const target = try guardTarget(self, a, work, ref, use);
             if (!std.meta.eql(target.reference, guard.candidate) or
                 !std.meta.eql(target.code, guard.code)) return error.InvalidArchive;
             return target;
@@ -385,12 +397,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             if (work.outer_operation != null or work.cancellation != null)
                 return error.InvalidArchive;
-            const target = try savedGuardTarget(self, a, work);
-            var current = try self.workspaceWork(a, work.task, work.id);
-            defer current.deinit();
-            if (current.value.guard) |active|
-                if (std.meta.eql(active.candidate, guard.candidate))
-                    try requireGuardPolicy(self, a, current.value);
+            const target = try savedGuardTarget(self, a, work, .validate);
             try requireArchiveRecord(records, target.kind, target.row);
             if (guard.initialized and guard.continuation == null) return error.InvalidArchive;
             if (guard.continuation != null and guard.disposition != .agreed) {
@@ -505,7 +512,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn requireGuardPolicy(self: *Self, a: std.mem.Allocator, work: workspace.Work) !void {
             const policy = self.profile.semantic_construction orelse return error.GuardPolicyDenied;
             if (!policy.guard) return error.GuardPolicyDenied;
-            _ = try savedGuardTarget(self, a, work);
+            _ = try savedGuardTarget(self, a, work, .execute);
         }
         fn workspaceGuardExperiment(
             self: *Self,
@@ -805,7 +812,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const guard = &work.guard.?;
             var provisional = work;
             provisional.outer_operation = guard.reference_operation;
-            const driver = try workspaceResident(self, a, provisional, .execution);
+            const driver = try workspaceResident(self, a, provisional);
             errdefer kosmos.Scope.unrecorded(retire, .{ self, a }) catch self.namespace.fence();
             const started = std.Io.Clock.awake.now(self.io);
             if (guard.reference_operation == null)

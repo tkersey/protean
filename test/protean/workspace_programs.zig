@@ -4391,10 +4391,8 @@ fn coldSemanticCode(
     defer input.deinit();
     if (input.value == .validate) {
         const reference = input.value.validate.candidate_ref;
-        try std.testing.expectError(
-            error.SemanticPolicyDenied,
-            service.workspaceCandidate(a, captured.task, reference.digest),
-        );
+        var retained = try service.workspaceCandidate(a, captured.task, reference.digest);
+        retained.deinit();
         const previous = service.profile.semantic_construction;
         service.profile.semantic_construction = approved;
         defer service.profile.semantic_construction = previous;
@@ -4540,10 +4538,8 @@ fn validatedSelection(
     task: native.testing.state.TaskId,
     selected: native.testing.workspace_build.ValidateInput,
 ) !contracts.workspace.Ref {
-    try std.testing.expectError(
-        error.SemanticPolicyDenied,
-        service.workspaceCandidate(a, task, selected.candidate_ref.digest),
-    );
+    var retained = try service.workspaceCandidate(a, task, selected.candidate_ref.digest);
+    retained.deinit();
     const code = selected.candidate.bytes;
     const binding = native.workspace.runtimeBinding(
         task,
@@ -4772,14 +4768,8 @@ fn compiledPair(
     validated: Validated,
     work: native.workspace.Work,
 ) !kosmos.Diagnostics.Certification.Pair {
-    const started = try service.workspaceCommand(a, "probe-start", validated.task, .{
-        .work = .{ .start = .{
-            .program = try workspaceRef(a, .program, validated.program),
-            .input = .{ .reference = try workspaceRef(a, .value, work.input_value.?.digest) },
-            .runtime = .{ .selected = validated.runtime },
-            .policy = .{},
-        } },
-    });
+    const start = try selectedStart(a, validated, work);
+    const started = try service.workspaceCommand(a, "probe-start", validated.task, start);
     try std.testing.expectEqual(.observed, started.disposition);
     const active = service.active orelse return error.MissingResident;
     const described = try active.driver.work.description();
@@ -4917,16 +4907,24 @@ fn packagedReturnAfterRevocation(fixture: anytype) !void {
     }
     const validated = try validatedRuntime(fixture);
     const work = try gcdWork(service, a, validated, "base-return");
-    _ = try service.workspaceRealize(
-        a,
-        "approve-derived",
-        validated.task,
-        try switchCommand(a, work, validated.runtime),
-    );
+    const approve = try switchCommand(a, work, validated.runtime);
+    _ = try service.workspaceRealize(a, "approve-derived", validated.task, approve);
+    const start = try selectedStart(a, validated, work);
+    const started = try service.workspaceCommand(a, "selected-start", validated.task, start);
+    try std.testing.expect(started.disposition != .rejected);
     const derived = (try service.workspaceWork(a, validated.task, work.id)).value;
     try std.testing.expect(derived.runtime != null);
     try service.park(a);
     service.profile.semantic_construction = null;
+    try std.testing.expect(
+        (try service.workspaceRealize(a, "approve-derived", validated.task, approve)).replayed,
+    );
+    const restarted = try service.workspaceCommand(a, "selected-start", validated.task, start);
+    try std.testing.expectEqual(started.disposition, restarted.disposition);
+    try std.testing.expect(
+        std.mem.indexOf(u8, restarted.observation_json.bytes, "\"replayed\":true") != null,
+    );
+    try expectRevokedUse(service, a, validated, derived, start);
     var command = try switchCommand(a, derived, validated.runtime);
     command.runtime = .{ .packaged = .{} };
     _ = try service.workspaceRealize(a, "return-packaged", validated.task, command);
@@ -4951,39 +4949,97 @@ fn cancelledAfterRevocation(fixture: anytype) !void {
     }
     const validated = try validatedRuntime(fixture);
     const work = try gcdWork(service, a, validated, "base-cancel");
+    const held = try gcdWork(service, a, validated, "base-held");
     _ = try service.workspaceRealize(
         a,
         "approve-cancel",
         validated.task,
         try switchCommand(a, work, validated.runtime),
     );
+    _ = try service.workspaceRealize(
+        a,
+        "approve-held",
+        validated.task,
+        try switchCommand(a, held, validated.runtime),
+    );
     const derived = (try service.workspaceWork(a, validated.task, work.id)).value;
     try std.testing.expect(derived.runtime != null);
+    try parkAtOuterOperation(service, a, validated.task, held.id);
     try service.park(a);
     service.profile.semantic_construction = null;
-    _ = try service.workspaceControl(
-        a,
-        "cancel-derived",
-        validated.task,
-        work.id,
-        derived.execution_revision,
-        derived.control_revision,
-        .{ .cancel = .{ .bytes = "policy revoked" } },
-    );
-    for (0..8) |step| {
-        const current = (try service.workspaceWork(a, validated.task, work.id)).value;
+    try cancelRevoked(service, a, validated.task, work.id);
+    try cancelRevoked(service, a, validated.task, held.id);
+}
+
+fn cancelRevoked(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !void {
+    for (0..9) |step| {
+        const current = (try service.workspaceWork(a, task, id)).value;
         if (current.terminal()) return;
         _ = try service.workspaceControl(
             a,
-            try std.fmt.allocPrint(a, "cancel-advance-{d}", .{step}),
-            validated.task,
-            work.id,
+            try std.fmt.allocPrint(a, "cancel-{x}-{d}", .{ id[0..4], step }),
+            task,
+            id,
             current.execution_revision,
             current.control_revision,
-            .advance,
+            if (step == 0) .{ .cancel = .{ .bytes = "policy revoked" } } else .advance,
         );
     }
     return error.CancellationDidNotSettle;
+}
+
+fn parkAtOuterOperation(service: anytype, a: std.mem.Allocator, task: [16]u8, id: [32]u8) !void {
+    const before = (try service.workspaceWork(a, task, id)).value;
+    _ = try service.workspacePump(a, "held-bounded", task, .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = before.execution_revision,
+            .control_revision = before.control_revision,
+        },
+        .base_quantum = 1,
+    });
+    const parked = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(parked.outer_operation != null);
+}
+
+fn selectedStart(
+    a: std.mem.Allocator,
+    validated: Validated,
+    work: native.workspace.Work,
+) !contracts.workspace.Command {
+    return .{ .work = .{ .start = .{
+        .program = try workspaceRef(a, .program, validated.program),
+        .input = .{ .reference = try workspaceRef(a, .value, work.input_value.?.digest) },
+        .runtime = .{ .selected = validated.runtime },
+        .policy = .{},
+    } } };
+}
+
+fn expectRevokedUse(
+    service: anytype,
+    a: std.mem.Allocator,
+    validated: Validated,
+    derived: native.workspace.Work,
+    start: contracts.workspace.Command,
+) !void {
+    const denied = try service.workspaceCommand(a, "revoked-start", validated.task, start);
+    try std.testing.expectEqual(.rejected, denied.disposition);
+    try std.testing.expect(
+        std.mem.indexOf(u8, denied.observation_json.bytes, "SemanticPolicyDenied") != null,
+    );
+    try std.testing.expectError(
+        error.SemanticPolicyDenied,
+        service.workspacePump(a, "revoked-pump", validated.task, .{ .expected = .{
+            .work = try workspaceRef(a, .work, derived.id),
+            .execution_revision = derived.execution_revision,
+            .control_revision = derived.control_revision,
+        } }),
+    );
 }
 
 test "workspace commands cancel a derived runtime's work after revocation" {

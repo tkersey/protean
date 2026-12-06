@@ -48,6 +48,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const controllerBinding = Controller.controllerBinding;
         const controllerEpochAt = Controller.controllerEpochAt;
         const controllerRuntime = Controller.controllerRuntime;
+        const governedRuntime = Programs.governedRuntime;
         const observerAdvanceAllowed = Observers.observerAdvanceAllowed;
         const observerAdvanceAllowedFor = Observers.observerAdvanceAllowedFor;
         const observerSourceRevision = Observers.observerSourceRevision;
@@ -55,7 +56,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const record = Records.record;
         const replay = Records.replay;
         const requireCustody = Lifecycle.requireCustody;
-        const requireSemanticPolicy = Observations.requireSemanticPolicy;
         const resident = Lifecycle.resident;
         const rootIdentity = Controller.rootIdentity;
         const rootImage = Controller.rootImage;
@@ -72,7 +72,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceCommit = Publication.workspaceCommit;
         const workspaceParentStopped = Access.workspaceParentStopped;
         const workspaceResident = Execution.workspaceResident;
-        const workspaceRuntime = Programs.workspaceRuntime;
         const writeWorkspaceWork = Publication.writeWorkspaceWork;
         const Controller = @import("controller_state.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
@@ -94,13 +93,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             reference: ?state.Reference,
             program: ?state.Digest,
         ) !state.Digest {
-            const root = try producerRoot(self, a, task, reference, program, .inspection);
-            if (reference != null) try requireSemanticPolicy(
-                self,
-                root,
-                kosmos.Compiler.checker_identity,
-            );
-            return root;
+            return producerRoot(self, a, task, reference, program, .inspection);
         }
         fn producerRoot(
             self: *Self,
@@ -111,7 +104,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             use: task_types.RuntimeUse,
         ) !state.Digest {
             if (reference) |ref| {
-                var row = try Programs.selectRuntime(self, a, task, ref.digest, program, use);
+                var row =
+                    try Programs.selectRuntime(self, a, task, ref.digest, program, use, .preserve);
                 defer row.deinit();
                 if (!std.meta.eql(ref, try workspace.runtimeSelection(a, row.record.value)))
                     return error.InvalidRuntime;
@@ -137,14 +131,29 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const to = try rootFamily(self, a, family, target);
             if (!std.meta.eql(from, to)) return error.IncompatibleRuntime;
         }
-        const Family = union(enum) { packaged, authored: state.Digest };
         fn rootFamily(
             self: *Self,
             a: std.mem.Allocator,
             packaged: state.Digest,
             root: state.Digest,
-        ) !Family {
+        ) !task_types.RootFamily {
             if (std.meta.eql(root, packaged)) return .packaged;
+            if (self.runtime_cache.families.get(root)) |checked|
+                if (store(self).acceptsValidation(checked.stamp)) return checked.family;
+            const family = try classifyRoot(self, a, root);
+            self.runtime_cache.families.put(self.allocator, root, .{
+                .family = family,
+                .stamp = store(self).validationStamp(),
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return family,
+            };
+            return family;
+        }
+        fn classifyRoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            root: state.Digest,
+        ) !task_types.RootFamily {
             const ref = try store(self).objectReference(root, null);
             const code = try store(self).object(a, ref, null);
             defer a.free(code);
@@ -159,10 +168,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 manifest.horos_package,
                 kosmos.Compiler.horos_package,
             )) return error.IncompatibleRuntime;
-            if (same(manifest.policy, "kosmos.source-root/1")) {
-                try requireSemanticPolicy(self, root, kosmos.Compiler.checker_identity);
+            if (same(manifest.policy, "kosmos.source-root/1"))
                 return .{ .authored = manifest.source };
-            }
             if (!same(manifest.policy, "kosmos.source-lower/2") and
                 !same(manifest.policy, "kosmos.source-lower/3"))
                 return error.IncompatibleRuntime;
@@ -194,15 +201,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             const host = self.recordingHost();
             const root = try host.approvedRootIdentity(runtime);
+            const packaged = try packagedRoot(self);
             if (rec.dependencies.len == 2) {
-                if (std.meta.eql(root, try packagedRoot(self))) return;
+                if (std.meta.eql(root, packaged)) return;
                 const manifest = try host.runtimeManifest(runtime, a);
                 defer a.free(manifest.text);
                 if (manifest.lineage == null) {
                     if (same(manifest.policy, "kosmos.source-root/1")) return error.InvalidArchive;
                     return;
                 }
-                if (try rootFamily(self, a, try packagedRoot(self), root) != .packaged)
+                if (try rootFamily(self, a, packaged, root) != .packaged)
                     return error.InvalidArchive;
                 return;
             }
@@ -210,7 +218,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!std.meta.eql(root, producer.digest)) return error.InvalidArchive;
             const ref = try store(self).objectReference(root, null);
             if (ref.bytes != producer.bytes or
-                try rootFamily(self, a, try packagedRoot(self), root) != .authored)
+                try rootFamily(self, a, packaged, root) != .authored)
                 return error.InvalidArchive;
         }
         pub fn workspaceRequestCut(
@@ -232,7 +240,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var work = try runtimeWork(self, a, task_id, command.expected);
             defer work.deinit();
             try Observations.requireRuntimePolicy(self, a, task_id, work.value.runtime);
-            const driver = try workspaceResident(self, a, work.value, .execution);
+            const driver = try workspaceResident(self, a, work.value);
             const capsule_receipt = try driver.publishCapsule(a, switch (command.level) {
                 .guest_cut => .guest_cut,
                 .outer_execution => .outer_execution,
@@ -404,7 +412,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const capsules = [_]state.Reference{ selected.source, selected.target };
             const host = self.recordingHost();
             for (refs, capsules, selected.dependencies.items[0..2]) |ref, capsule_ref, code_ref| {
-                const runtime = try controllerRuntime(self, a, parent.id, guest, ref, .execution);
+                const runtime = try controllerRuntime(self, a, parent.id, guest, ref);
                 defer releaseRuntime(host, runtime);
                 if (!std.meta.eql(try host.artifactIdentity(runtime), code_ref.digest))
                     return error.InvalidArchive;
@@ -660,9 +668,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !?state.Reference {
             if (command.runtime != .selected) return null;
             const id = try wp.identity(command.runtime.selected, .runtime);
-            var selected = try workspaceRuntime(self, a, task_id, id, null);
-            defer selected.deinit();
-            return try workspace.runtimeSelection(a, selected.record.value);
+            return try Programs.runtimeReference(self, a, task_id, id, null);
         }
         fn realizeOrder(self: *Self, a: std.mem.Allocator, order: realization.Order) !Admission {
             const ticket = ticketOf(order);
@@ -976,7 +982,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             command: WorkCommand,
         ) !WorkView {
-            var selected: ?SelectedRuntime = if (command.runtime == .selected) try workspaceRuntime(
+            var selected: ?SelectedRuntime = if (command.runtime == .selected) try governedRuntime(
                 self,
                 a,
                 task_id,
@@ -984,11 +990,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 null,
             ) else null;
             errdefer if (selected) |*item| item.deinit();
-            if (selected) |item| try requireSemanticPolicy(
-                self,
-                try item.host.approvedRootIdentity(item.admitted),
-                kosmos.Compiler.checker_identity,
-            );
             var parent = try self.task(a, task_id);
             errdefer parent.deinit();
             if (workspaceParentStopped(self, parent.value)) return error.InvalidState;
@@ -1007,7 +1008,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 task_id,
                 work.value.runtime,
                 work.value.program,
-                .provenance,
+                .inspection,
             );
             try requireCompatibleRoots(self, a, prior, try host.approvedRootIdentity(artifact));
             return .{
@@ -1067,7 +1068,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             eligible: Eligibility,
         ) !realization.Input {
             const work = view.work.value;
-            const driver = try workspaceResident(self, a, work, .preserved);
+            const driver = try workspaceResident(self, a, work);
             if (driver.attemptOpen()) return error.GuestCutUnavailable;
             const provenance = runtimeProvenance(work);
             var program = try self.workspaceProgram(a, work.task, work.program);
@@ -1172,7 +1173,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const cut = try requireControllerCut(self, a, order.operation, parent.value, command);
             const image = try rootImage(self, a, parent.value);
             var selected: ?SelectedRuntime = if (command.runtime == .selected)
-                try workspaceRuntime(
+                try governedRuntime(
                     self,
                     a,
                     order.task,
@@ -1187,18 +1188,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             else
                 null;
             const host = self.recordingHost();
-            const artifact = try controllerRuntime(self, a, order.task, image, target, .execution);
+            const artifact = try controllerRuntime(self, a, order.task, image, target);
             errdefer releaseRuntime(host, artifact);
             const next = try host.approvedRootIdentity(artifact);
-            if (target != null)
-                try requireSemanticPolicy(self, next, kosmos.Compiler.checker_identity);
             const prior = try producerRoot(
                 self,
                 a,
                 order.task,
                 parent.value.controller_runtime,
                 null,
-                .provenance,
+                .inspection,
             );
             try requireCompatibleRoots(self, a, prior, next);
             return .{
@@ -1269,7 +1268,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             view: *ControllerView,
             eligible: Eligibility,
         ) !realization.Input {
-            const root = try resident(self, a, view.parent.value, .preserved);
+            const root = try resident(self, a, view.parent.value);
             if (root.attemptOpen()) return error.GuestCutUnavailable;
             const provenance = rootProvenance(view.parent.value);
             const image = try store(self).objectContent(a, view.image, null);
