@@ -58,8 +58,8 @@
   ],
   "lanes": [
     {"name": "native", "host": "macOS arm64", "groups": ["tigerstyle", "tigerstyle-integration",
-      "native-build-and-tests", "native-smoke", "native-placement", "realization-placement", "concurrency", "ahead",
-      "promotion"]},
+      "native-build-and-tests", "native-smoke", "native-placement", "realization-placement", "concurrency", "ahead"]},
+    {"name": "promotion", "host": "macOS arm64", "groups": ["promotion"]},
     {"name": "downstream", "host": "macOS arm64", "groups": ["downstream-identity"]},
     {"name": "realization-direct", "host": "macOS arm64", "groups": ["realization-direct"]},
     {"name": "realization-lockstep", "host": "macOS arm64", "groups": ["realization-lockstep"]},

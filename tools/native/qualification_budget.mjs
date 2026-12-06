@@ -8,9 +8,11 @@ export const productBuild = 'product';
 export const productBuildSeconds = 1500;
 const extendedBuilds = new Map([[promotionBuild, promotionBuildSeconds], [productBuild, productBuildSeconds]]);
 
-export function laneBudget(groups, explicit) {
+export function laneBudget(groups, explicit, proof) {
+  const proving = groups.includes(promotionBuild);
+  assert(!proving || groups.every(name => proof.has(name)), 'the promotion proof runs in a lane of its own');
   const ceiling = Math.max(groupSecondsMax, ...groups.map(name => extendedBuilds.get(name) ?? 0));
-  const seconds = explicit ?? (groups.includes(promotionBuild) ? promotionBuildSeconds : laneSeconds);
+  const seconds = explicit ?? (proving ? promotionBuildSeconds : laneSeconds);
   assert(Number.isInteger(seconds) && seconds > 0 && seconds <= ceiling,
     'only the product and AOT promotion builds have extended budgets');
   return seconds;

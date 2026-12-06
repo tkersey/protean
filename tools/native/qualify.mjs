@@ -256,8 +256,9 @@ for (const host of supportedHosts) inventory(source, '', host);
 
 if (listing) {
   const {commands, full} = inventory(source, '');
+  const proof = new Set(selected(commands, ['promotion'], 'full'));
   for (const lane of plan(commands, full)) {
-    const limit = laneBudget(lane.groups, explicitBudget);
+    const limit = laneBudget(lane.groups, explicitBudget, proof);
     console.log(`Lane ${lane.name} (${limit} s) runs ` +
       lane.groups.map(name => `${name} (${groupBudget(name, limit)} s)`).join(', '));
   }
@@ -287,6 +288,7 @@ try {
   const work = checkout(directory, candidate);
   const {commands, full, product, promotions} = inventory(work, lease.path);
   const lanes = plan(commands, full);
+  const proof = new Set(selected(commands, ['promotion'], 'full'));
   pending = lanes.flatMap(lane => lane.groups);
   planned = undefined;
   assert(pending.length > 0, 'the selection runs nothing in ' + mode + ' mode');
@@ -300,7 +302,7 @@ try {
   console.log('Protean local qualification', candidate, process.platform, process.arch, mode);
   for (const [index, lane] of lanes.entries()) {
     const laneStart = performance.now();
-    const limit = laneBudget(lane.groups, explicitBudget);
+    const limit = laneBudget(lane.groups, explicitBudget, proof);
     const laneDeadline = (index === 0 ? origin : laneStart) + limit * 1000;
     activeDeadline = laneDeadline;
     const recordedLane = measured.get('lane-' + lane.name);

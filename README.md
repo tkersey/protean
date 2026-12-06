@@ -114,7 +114,7 @@ that plan instead. To investigate groups with their prerequisites, run
 Each lane has its own 600-second deadline, the per-lane budget the owner chose
 on 2026-11-26; a lane that builds the AOT promotion proof may run 5,400 seconds
 so the proof can finish. Full qualification runs the host's lanes recorded in
-`tools/native/qualification_groups.json` in order, six on Linux and the four
+`tools/native/qualification_groups.json` in order, six on Linux and the five
 fallback lanes on macOS, the first measured from `zig build` start and each later
 one from its own start.
 On a translated x86-64 Linux guest on Apple silicon, export `ZIG_DEBUG_CMD=1`
@@ -140,8 +140,8 @@ build. Two compiles have budgets of their own, the owner's decisions of
 2026-12-05, and run in jobs of their own beside the others: the product build,
 1,500 seconds, and the one-entry AOT promotion proof, 5,400 seconds to build and
 600 to run. GitHub-hosted runners run it by default. When none of their jobs start, CI runs full macOS qualification on
-the Mac's self-hosted runner as a separate `macOS fallback` check, in four serial
-lanes that each must finish within their own 600 seconds, except the native
+the Mac's self-hosted runner as a separate `macOS fallback` check, in five serial
+lanes that each must finish within their own 600 seconds, except the promotion
 lane, which builds the proof and has 5,400. See
 [CI](.github/CI.md). Exact-head results belong to
 the PR; a previous run does not qualify a changed candidate.

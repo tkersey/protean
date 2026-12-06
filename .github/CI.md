@@ -36,7 +36,7 @@ seconds now runs in a build job of its own, beside the other lanes:
 | --- | --- | --- |
 | `Build / native`: the product | 1,500 s | 35 minutes |
 | `Build / concurrency` and `Build / ahead` | 900 s | 15 minutes |
-| `Proof build / promotion` | 5,400 s | 90 minutes |
+| `Proof build / promotion` | 5,400 s | 100 minutes |
 
 A job stopped before its tests finish has not passed. When one native build
 job compiled all four, in hosted run 47604508627 at b7353028 on an AMD EPYC 9V45
@@ -175,23 +175,22 @@ runs from other repositories. `workflow_run` uses the workflow from the default
 branch. Dispatch the macOS workflow manually to cover a hosted queue that never
 starts.
 
-The macOS workflow runs four lanes on the self-hosted runner, one job each and
+The macOS workflow runs five lanes on the self-hosted runner, one job each and
 one at a time (`max-parallel: 1`), then a terminal `macOS fallback` job that
-requires all four. Each lane runs `zig build qualify -- --lane NAME`, and its
+requires all five. Each lane runs `zig build qualify -- --lane NAME`, and its
 job fails unless it finishes within 600 seconds of the lane's own start, the
-per-lane budget the owner chose on 2026-11-26. The native lane also builds the
+per-lane budget the owner chose on 2026-11-26. The `promotion` lane builds the
 one-entry AOT promotion proof, so under the budget the owner gave that build on
 2026-12-05 its job fails unless it finishes within 5,400 seconds of its start,
-its qualification deadline is 5,400 seconds and its job timeout 90 minutes. In
-macOS fallback run 47444351168 at bf8836de it took 643 seconds, 152 of them for
-the proof's groups, with the runner's caches warm. The stage
+its qualification deadline is 5,400 seconds and its job timeout 100 minutes. The stage
 budgets apply to the hosted workflow. The `lanes` list in
-`tools/native/qualification_groups.json` records the four fallback selections
+`tools/native/qualification_groups.json` records the five fallback selections
 and the Linux lanes of local full qualification.
 
 | Lane | Groups | Checks |
 | --- | --- | --- |
-| `native` | `tigerstyle`, `tigerstyle-integration`, `native-build-and-tests`, `native-smoke`, `native-placement`, `realization-placement`, `concurrency`, `ahead`, `promotion` | TigerStyle and its launcher fixtures; authoring, the bundled-Clang witness, baseline-CPU SHA-256, the HTTPS endpoint and the realization laws; one build of the LLVM product with the packaged core compiled ahead of time; the product smoke; placement on the default realization and launched with `--kosmos-realization direct`; the plan, runtime-switch and job-provider tests; the ahead-of-time certification checks and one-entry promotion proof. |
+| `native` | `tigerstyle`, `tigerstyle-integration`, `native-build-and-tests`, `native-smoke`, `native-placement`, `realization-placement`, `concurrency`, `ahead` | TigerStyle and its launcher fixtures; authoring, the bundled-Clang witness, baseline-CPU SHA-256, the HTTPS endpoint and the realization laws; one build of the LLVM product with the packaged core compiled ahead of time; the product smoke; placement on the default realization and launched with `--kosmos-realization direct`; the plan, runtime-switch and job-provider tests; the ahead-of-time certification checks. |
+| `promotion` | `promotion` | The one-entry AOT promotion proof. |
 | `downstream` | `downstream-identity` | The downstream consumer built from fresh sources and its identity comparison with the product. |
 | `realization-direct` | `realization-direct` | The hosted lane's build and run in one job: the owner-realization test executable and the recovery probe built with `-Dtest-realization=direct`, then the kill/reopen recovery fixture and the owner groups. |
 | `realization-lockstep` | `realization-lockstep` | The same with `-Dtest-realization=lockstep`. |
@@ -199,7 +198,7 @@ and the Linux lanes of local full qualification.
 So the fallback runs the owner laws, certification, recovery-crash and placement
 groups on direct and lockstep, the same groups as the hosted `native`, `laws`,
 `realization-direct` and `realization-lockstep` lanes. Full local qualification
-on macOS runs the same four lanes in this order with their fallback deadlines.
+on macOS runs the same five lanes in this order with their fallback deadlines.
 The first lane's deadline counts from `zig build` start. A fallback lane builds
 and runs on the same Mac. Each realization lane builds its test executables,
 runs the recovery fixture, then runs its owner groups.
@@ -859,7 +858,7 @@ jobs do. Each group receives its lane's budget in
 the product build (1,500) and the promotion build; `tools/native/qualification_budget.mjs` holds these bounds
 for `qualify` and the downstream witness. Full qualification runs the lanes that
 `tools/native/qualification_groups.json` records for the host, in order: on
-macOS the four fallback lanes, on Linux `native`, `laws`, `direct`,
+macOS the five fallback lanes, on Linux `native`, `laws`, `direct`,
 `downstream`, `realization-direct` and `realization-lockstep`. `--lane NAME` runs
 one of them. Each group of a host's inventory is either run by one of its lanes,
 directly or as a prerequisite, or listed under `omitted` for that host, and

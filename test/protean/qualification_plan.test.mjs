@@ -46,29 +46,23 @@ for (const host of hosts) {
   });
 }
 
-function admitted(seconds) {
-  const result = spawnSync(process.execPath, ['test/protean/installations.mjs'], {cwd: root, encoding: 'utf8',
-    env: {...process.env, PROTEAN_QUALIFICATION_BUDGET_SECONDS: String(seconds),
-      PROTEAN_ZIG_EXE: join(tmpdir(), 'protean-absent-zig')}});
-  assert.notEqual(result.status, 0);
-  return !result.stderr.includes('invalid qualification budget');
-}
-
 test('every group a promotion lane runs receives a budget it admits', () => {
   for (const host of hosts) {
-    const [lane] = lanes(list(host, '--group', 'promotion,downstream-identity'));
+    const [lane] = lanes(list(host, '--group', 'promotion'));
     assert.equal(lane.seconds, 5400);
-    for (const {group, budget} of lane.groups) {
-      assert(budget <= lane.seconds, group);
-      if (group === 'downstream-identity') assert(admitted(budget), `${group} refuses ${budget} s`);
-    }
+    for (const {group, budget} of lane.groups)
+      assert(budget <= (group === 'promotion-tests' ? lane.seconds : 900), group);
   }
 });
 
 test('only a lane that builds the promotion proof receives the extended budget', () => {
-  for (const host of hosts) for (const lane of lanes(list(host))) {
-    const extended = lane.groups.some(({group}) => group === 'promotion-tests');
-    assert.equal(lane.seconds, extended ? 5400 : 600, lane.name);
+  for (const host of hosts) {
+    const [proof] = lanes(list(host, '--group', 'promotion'));
+    const proven = new Set(proof.groups.map(({group}) => group));
+    for (const lane of lanes(list(host))) {
+      const extended = lane.groups.every(({group}) => proven.has(group));
+      assert.equal(lane.seconds, extended ? 5400 : 600, lane.name);
+    }
   }
 });
 
@@ -80,6 +74,7 @@ test('a hosted build job may extend its lane only to the budget of the build it 
   assert(product.groups.some(({group, budget}) => group === 'product' && budget === 1500));
   assert.equal(budget(5400, 'promotion').seconds, 5400);
   assert.equal(budget(900, 'concurrency').seconds, 900);
+  assert.throws(() => list(linux, '--budget-seconds', '901', '--group', 'promotion,concurrency'));
   assert.throws(() => list(linux, '--budget-seconds', '1501', '--group', 'native-smoke'));
   for (const groups of ['concurrency', 'ahead', 'laws'])
     assert.throws(() => list(linux, '--budget-seconds', '901', '--group', groups), groups);
