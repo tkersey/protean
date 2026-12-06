@@ -162,15 +162,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.allocator,
                 checkpoint,
                 (try host.approval(producing, a)).producer,
-                executable.grant(),
-            ).result;
+            );
             defer host.discardResident(candidate) catch @panic("invalid validation candidate");
             const published = try host.publish(
                 candidate,
                 .{ .encoded = a },
                 .none,
-                .{ .quantum = 0, .checkpoint = .receipt, .base_transitions = executable.grant() },
-            ).result;
+                .{ .quantum = 0, .checkpoint = .receipt },
+            );
             defer a.free(published.outcome.encoded);
             const receipt = published.checkpoint.?;
             defer self.allocator.free(receipt.state);

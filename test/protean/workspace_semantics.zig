@@ -66,12 +66,12 @@ fn exportCapsule(a: std.mem.Allocator, output: *std.Io.Writer) !void {
     defer host.destroy() catch |err|
         std.debug.panic("export host destroy: {s}", .{@errorName(err)});
     const prepared = try kosmos_invocation.prepare(host, a, image);
-    const original = try host.start(prepared, a, &.{}, null).result;
+    const original = try host.start(prepared, a, &.{});
     const runtime_bytes = try host.encodeRuntime(try host.retainRuntime(prepared), a);
     var runtime = try mobility.Runtime.init(a, runtime_bytes);
     defer runtime.deinit();
     const capsule = try findClonePhase(a, host, original, &runtime);
-    if (host.checkpoint(original, a, null).result) |_| return error.FalseGuestCut else |err| {
+    if (host.checkpoint(original, a)) |_| return error.FalseGuestCut else |err| {
         if (err != error.GuestCutUnavailable) return err;
     }
     const packet: CapsulePacket = .{
@@ -99,9 +99,9 @@ fn findClonePhase(
 ) ![]u8 {
     var control: horos.data.invocation.Control = .none;
     for (0..400) |_| {
-        try host.beginAdvance(original, control, 1, null).result;
+        try host.beginAdvance(original, control, 1);
         while (true) { // tiger: event-loop
-            switch (try host.pump(original, 16).result) {
+            switch (try host.pump(original, 16)) {
                 .suspended => {},
                 .cut => |cut| {
                     if (cut.status == .completed) return error.MissingClonePhase;
@@ -116,8 +116,7 @@ fn findClonePhase(
                     a,
                     .outer_execution,
                     custody_provenance,
-                    null,
-                ).result;
+                );
             const envelope = try kosmos.Capsule.read(a, receipt.capsule);
             if (try runtime.rebasing(a, envelope.checkpoint)) return receipt.capsule;
         }
@@ -126,8 +125,8 @@ fn findClonePhase(
 }
 
 fn continuedCut(a: std.mem.Allocator, host: *kosmos.Host, resident: kosmos.Resident) ![]u8 {
-    if (try host.pump(resident, std.math.maxInt(u64)).result != .cut) return error.InvalidPhase;
-    return (try host.checkpoint(resident, a, null).result).state;
+    if (try host.pump(resident, std.math.maxInt(u64)) != .cut) return error.InvalidPhase;
+    return (try host.checkpoint(resident, a)).state;
 }
 
 fn importCapsule(a: std.mem.Allocator, io: std.Io, output: *std.Io.Writer) !void {
@@ -405,5 +404,5 @@ fn restoreClaim(
     capsule: []const u8,
     verifier: kosmos.Capsule.Verifier,
 ) kosmos.Error!kosmos.Resident {
-    return host.restoreCapsule(prepared, a, capsule, verifier, null, .{}, null).result;
+    return host.restoreCapsule(prepared, a, capsule, verifier, null, .{});
 }

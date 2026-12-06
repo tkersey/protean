@@ -310,7 +310,7 @@ pub fn run(
     defer host.releasePrepared(prepared) catch |err| {
         std.debug.panic("tool preparation release failed: {s}", .{@errorName(err)});
     };
-    const resident = try host.start(prepared, retained, input, null).result;
+    const resident = try host.start(prepared, retained, input);
     defer host.discardResident(resident) catch |err| {
         std.debug.panic("tool resident discard failed: {s}", .{@errorName(err)});
     };
@@ -324,7 +324,7 @@ pub fn run(
             .{ .encoded = step.allocator() },
             control,
             .{ .quantum = 256 },
-        ).result;
+        );
         if (cancellation) |flag| if (flag.load(.acquire)) return error.Canceled;
         const outcome = try data.invocation.decode(
             data.invocation.Outcome,

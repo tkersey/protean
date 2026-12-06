@@ -12515,7 +12515,7 @@ fn executorOutward(a: std.mem.Allocator, selected: evaluator.Realization) !Execu
     };
     var result: ExecutorOutward = undefined;
     const prepared = try roots.prepare(std.testing.allocator, &image);
-    const probe = try host.start(prepared, std.testing.allocator, &.{ 1, 42 }, null).result;
+    const probe = try host.start(prepared, std.testing.allocator, &.{ 1, 42 });
     result.prepared = try kosmos.Diagnostics.realization(host, probe);
     try host.releaseResident(probe);
     try host.releasePrepared(prepared);
@@ -13687,7 +13687,7 @@ test "a service derives its stored guest from the matching launch" {
         try namespace.commit("test.programs");
         const alternate = (try service.prepareStoredProgram(frame, other_ref)).prepared;
         defer expectCleanup(host.releasePrepared(alternate));
-        const resident = try host.start(alternate, a, &.{ 1, 42 }, null).result;
+        const resident = try host.start(alternate, a, &.{ 1, 42 });
         try host.releaseResident(resident);
         blocked.fail_index = blocked.alloc_index;
         defer blocked.fail_index = std.math.maxInt(usize);
@@ -13701,7 +13701,7 @@ test "a service derives its stored guest from the matching launch" {
     };
     defer expectCleanup(host.releasePrepared(prepared));
     const input = try protean.contracts.encodeOwned(FairTypes.Input, frame, 0);
-    const resident = try host.start(prepared, a, input, null).result;
+    const resident = try host.start(prepared, a, input);
     try host.releaseResident(resident);
 }
 

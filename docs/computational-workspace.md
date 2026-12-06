@@ -401,8 +401,10 @@ The operator's current application configuration may contain:
 Omission or `null` grants no selected-runtime trust, including built-in
 specializations. Roots come from operator approval of the actual source summary;
 proposals cannot select new trust roots.
-Each Kosmos call on an approved source root gets a fresh allowance of 4,194,304
-base transitions.
+Protean passes Kosmos no allowance. Kosmos never bounds pumped guest work; it
+bounds each call on an approved source root that cannot pause, such as a
+checkpoint or publication, by `kosmos.authoredCallLimit` of its state size, and
+refuses it with `Limit` beyond that.
 Guest work on an approved source root runs only in pausable slices of 65,536 base
 transitions, one per owner step, so a long or looping turn shares the owner with
 other work. Its start replies at revision 1, `progressed` and `queued`, with no

@@ -105,10 +105,6 @@ pub const Scope = struct {
 
 pub const Failure = raw.Error || error{CapturedWorkspaceRefusal};
 
-pub fn Metered(comptime T: type) type {
-    return struct { result: Failure!T, remaining: ?u64, work: u64 };
-}
-
 pub const CapsuleReceipt = raw.CapsuleReceipt;
 pub const Checkpoint = raw.Checkpoint;
 pub const ProducingRoot = raw.ProducingRoot;
@@ -364,11 +360,9 @@ fn adapted(comptime operation: anytype) @TypeOf(Adapter(operation).function) {
 fn Adapter(comptime operation: anytype) type {
     const signature = @typeInfo(@TypeOf(operation)).@"fn";
     const Returned = signature.return_type.?;
-    const metered = @typeInfo(Returned) == .@"struct";
-    const Outcome = if (metered) @FieldType(Returned, "result") else Returned;
-    const Payload = @typeInfo(Outcome).error_union.payload;
-    const Errors = @typeInfo(Scope.Tracked(Outcome)).error_union.error_set;
-    const Result = if (metered) Metered(Payload) else Errors!native(Payload);
+    const Payload = @typeInfo(Returned).error_union.payload;
+    const Errors = @typeInfo(Scope.Tracked(Returned)).error_union.error_set;
+    const Result = Errors!native(Payload);
     return struct {
         fn Arg(comptime i: usize) type {
             return native(signature.param_types[i].?);
@@ -378,14 +372,6 @@ fn Adapter(comptime operation: anytype) type {
             var inputs: std.meta.ArgsTuple(@TypeOf(operation)) = undefined;
             inline for (args, 0..) |value, i| {
                 inputs[i] = if (@TypeOf(value) == *Host) @ptrCast(value) else value;
-            }
-            if (comptime metered) {
-                const value = @call(.auto, operation, inputs);
-                return .{
-                    .result = Scope.track(value.result),
-                    .remaining = value.remaining,
-                    .work = value.work,
-                };
             }
             const value = try Scope.track(@call(.auto, operation, inputs));
             return if (Payload == *raw.Host) @ptrCast(value) else value;

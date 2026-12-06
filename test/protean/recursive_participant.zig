@@ -578,7 +578,7 @@ fn publishExecution(
     control: data.invocation.Control,
     options: kosmos.Publish,
 ) !data.invocation.Outcome {
-    const published = try host.publish(resident, .{ .encoded = arena }, control, options).result;
+    const published = try host.publish(resident, .{ .encoded = arena }, control, options);
     const outcome = try data.invocation.decode(
         data.invocation.Outcome,
         arena,
@@ -596,15 +596,14 @@ fn restoreExecution(
     resident: *kosmos.Resident,
     original: data.invocation.Request,
 ) ![32]u8 {
-    const checkpoint = (try host.takeCheckpoint(resident.*, allocator, null).result).state;
+    const checkpoint = (try host.takeCheckpoint(resident.*, allocator)).state;
     defer allocator.free(checkpoint);
     resident.* = try host.restore(
         prepared,
         allocator,
         checkpoint,
         kosmos.packaged_root,
-        null,
-    ).result;
+    );
     try std.testing.expectEqualStrings(
         @tagName(@import("fixture_lane").realization),
         @tagName(try kosmos.Diagnostics.realization(host, resident.*)),
@@ -638,7 +637,7 @@ fn runExecution(
 ) !u64 {
     const arguments = try protean.contracts.encodeOwned(Input, allocator, executionInput());
     defer allocator.free(arguments);
-    var resident = try host.start(prepared, allocator, arguments, null).result;
+    var resident = try host.start(prepared, allocator, arguments);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const requests: []const ExecutionRequest = if (repeated)

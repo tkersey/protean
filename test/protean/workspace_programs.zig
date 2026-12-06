@@ -9219,14 +9219,14 @@ fn forgeAlternativeInstrumentCheckpoint(
     const prepared =
         try host.prepare(a, try store.object(a, program.value.image, null), .core);
     const input = try store.object(a, child.input, null);
-    const resident = try host.start(prepared, a, input, null).result;
+    const resident = try host.start(prepared, a, input);
     defer support.expectCleanup(host.close(resident));
     const requested = try host.publish(
         resident,
         .{ .encoded = a },
         .none,
         .{ .quantum = 256, .checkpoint = .receipt },
-    ).result;
+    );
     defer a.free(requested.checkpoint.?.state);
     var initial = try data.invocation.decode(
         data.invocation.Outcome,
@@ -18365,7 +18365,7 @@ fn publishAlternativeInstrumentCheckpoint(
         .{ .encoded = a },
         .{ .reply = reply },
         .{ .quantum = 256, .checkpoint = .receipt },
-    ).result;
+    );
     const checkpoint = published.checkpoint.?;
     defer a.free(checkpoint.state);
     var completed = try data.invocation.decode(

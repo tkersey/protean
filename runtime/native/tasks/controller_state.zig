@@ -517,8 +517,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .context = &context, .claim = Inspect.claim },
                 null,
                 policy,
-                evaluator.allowance(approval.producer),
-            ).result;
+            );
             defer host.discardResident(candidate) catch @panic("invalid validation candidate");
             return record_value.operation == null;
         }

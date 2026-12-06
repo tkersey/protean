@@ -435,7 +435,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     code_ref,
                 );
                 var context: u8 = 0;
-                const grant = evaluator.allowance(approval.producer);
                 const candidate = try host.restoreCapsule(
                     prepared,
                     self.allocator,
@@ -443,10 +442,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .{ .context = &context, .claim = inspectCapsule },
                     null,
                     policy,
-                    grant,
-                ).result;
+                );
                 defer host.discardResident(candidate) catch @panic("invalid validation candidate");
-                const checkpoint = (try host.checkpoint(candidate, a, grant).result).state;
+                const checkpoint = (try host.checkpoint(candidate, a)).state;
                 defer a.free(checkpoint);
                 if (!std.meta.eql(storage.digest(checkpoint), selected.checkpoint.digest) or
                     checkpoint.len != selected.checkpoint.bytes) return error.InvalidArchive;
@@ -1446,7 +1444,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 envelope.value.command,
             );
             var context: u8 = 0;
-            const grant = evaluator.allowance(approval.producer);
             const candidate = try host.restoreCapsule(
                 prepared,
                 self.allocator,
@@ -1454,8 +1451,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .context = &context, .claim = inspectCapsule },
                 null,
                 policy,
-                grant,
-            ).result;
+            );
             defer host.discardResident(candidate) catch @panic("invalid validation candidate");
             if (pending_operation != null) return;
             try validateCapsuleCheckpoint(
@@ -1463,7 +1459,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 work,
                 candidate,
-                grant,
                 selected,
                 record_value,
                 trace,

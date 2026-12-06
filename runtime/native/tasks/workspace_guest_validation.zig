@@ -257,34 +257,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ) !void {
                     if (comptime @import("builtin").is_test) ctx.self.guest_segment_replays += 1;
                     const host = ctx.self.recordingHost();
-                    const grant = executable.grant();
                     const execution = if (ctx.initial_checkpoint) |checkpoint|
                         try host.restore(
                             executable.prepared,
                             ctx.self.allocator,
                             checkpoint,
                             executable.producer,
-                            grant,
-                        ).result
+                        )
                     else
                         try host.start(
                             executable.prepared,
                             ctx.self.allocator,
                             try store(ctx.self).object(ctx.a, ctx.work.input, null),
-                            grant,
-                        ).result;
+                        );
                     defer host.discardResident(execution) catch
                         @panic("invalid validation candidate");
                     const finished = if (executable.sliced() and ctx.quantum != 0) sliced: {
-                        try host.beginAdvance(execution, ctx.control, ctx.quantum, grant).result;
-                        var turn: SlicedTurn = .{ .resident = execution, .grant = grant };
-                        while (true) if (try turn.slice(host, ctx.a)) |done| break :sliced done;
+                        try host.beginAdvance(execution, ctx.control, ctx.quantum);
+                        while (true) if (try sliceTurn(host, execution, ctx.a)) |done| break :sliced done;
                     } else try host.publish(
                         execution,
                         .{ .encoded = ctx.a },
                         ctx.control,
-                        .{ .quantum = ctx.quantum, .checkpoint = .receipt, .base_transitions = grant },
-                    ).result;
+                        .{ .quantum = ctx.quantum, .checkpoint = .receipt },
+                    );
                     defer ctx.self.allocator.free(finished.checkpoint.?.state);
                     const expected_checkpoint = ctx.item.checkpoint orelse
                         return error.InvalidArchive;
@@ -458,50 +454,42 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             job: *Rechecks.Recheck,
         ) !?bool {
-            const executable: task_types.Executable = .{
-                .prepared = job.prepared,
-                .producer = job.producer,
-            };
-            const grant = executable.grant();
             const resident = job.resident orelse {
                 job.resident = if (job.restore)
-                    try host.restore(job.prepared, self.allocator, job.initial, job.producer, grant)
-                        .result
+                    try host.restore(job.prepared, self.allocator, job.initial, job.producer)
                 else
-                    try host.start(job.prepared, self.allocator, job.initial, grant).result;
+                    try host.start(job.prepared, self.allocator, job.initial);
                 var control = try contracts.decodeOwned(data.invocation.Control, a, job.control);
                 defer control.deinit();
-                try host.beginAdvance(job.resident.?, control.value, job.quantum, grant).result;
+                try host.beginAdvance(job.resident.?, control.value, job.quantum);
                 return null;
             };
-            var turn: SlicedTurn = .{ .resident = resident, .grant = grant };
-            const finished = try turn.slice(host, a) orelse return null;
+            const finished = try sliceTurn(host, resident, a) orelse return null;
             defer self.allocator.free(finished.checkpoint.?.state);
             return sameSegment(finished, job.guest_work, job.checkpoint, job.outcome);
         }
-        /// A turn begun on a resident, run one pausable slice per call and
-        /// published at its cut by a read-only zero-quantum observation.
-        pub const SlicedTurn = struct {
+        /// One pausable slice of a turn begun on a resident; at its cut the turn
+        /// is published by a read-only zero-quantum observation.
+        fn sliceTurn(
+            host: *kosmos.Host,
             resident: kosmos.Resident,
-            grant: ?u64,
-
-            pub fn slice(turn: *SlicedTurn, host: *kosmos.Host, a: std.mem.Allocator) !?kosmos.Publication {
-                const progress = try host.pump(turn.resident, evaluator.turn_slice).result;
-                const cut = switch (progress) {
-                    .suspended => return null,
-                    .cut => |value| value,
-                    .observation, .projection, .closed => return error.InvalidRuntimeProgress,
-                };
-                var published = try host.publish(
-                    turn.resident,
-                    .{ .encoded = a },
-                    .none,
-                    .{ .quantum = 0, .checkpoint = .receipt, .base_transitions = turn.grant },
-                ).result;
-                published.guest_work = cut.guest_work;
-                return published;
-            }
-        };
+            a: std.mem.Allocator,
+        ) !?kosmos.Publication {
+            const progress = try host.pump(resident, evaluator.turn_slice);
+            const cut = switch (progress) {
+                .suspended => return null,
+                .cut => |value| value,
+                .observation, .projection, .closed => return error.InvalidRuntimeProgress,
+            };
+            var published = try host.publish(
+                resident,
+                .{ .encoded = a },
+                .none,
+                .{ .quantum = 0, .checkpoint = .receipt },
+            );
+            published.guest_work = cut.guest_work;
+            return published;
+        }
         pub fn guestSegmentFact(
             segment: evaluator.Driver.Segment,
             work: workspace.Work,

@@ -34,12 +34,12 @@ pub fn runEmbedded(a: Allocator, bytes: []const u8, expected: Executor) !Certifi
     const prepared = try host.prepareWithRuntime(a, own.guest, runtime, .{});
     defer cleanup(host.releasePrepared(prepared));
     const input = try contracts.encodeOwned(struct { u64, u64 }, a, .{ 1071, 462 });
-    const resident = try host.start(prepared, a, input, null).result;
+    const resident = try host.start(prepared, a, input);
     defer cleanup(host.discardResident(resident));
     const described = try Certification.describeResident(host, resident);
     try std.testing.expectEqual(expected, described.executor);
     try std.testing.expectEqual(digest, described.artifact);
-    const result = try host.publish(resident, .{ .encoded = a }, .none, .{}).result;
+    const result = try host.publish(resident, .{ .encoded = a }, .none, .{});
     var output = try @import("horos_data").invocation.decode(
         @import("horos_data").invocation.Outcome,
         a,

@@ -412,18 +412,17 @@ fn assertWrongReplyState(
         service.allocator,
         checkpoint,
         kosmos.packaged_root,
-        null,
-    ).result;
+    );
     defer support.expectCleanup(host.discardResident(reference));
     const publication = try host.publish(
         reference,
         .{ .encoded = a },
         .{ .reply = acquired },
         .{ .quantum = 256, .checkpoint = .receipt },
-    ).result;
+    );
     defer a.free(publication.outcome.encoded);
     defer service.allocator.free(publication.checkpoint.?.state);
-    const observation = try host.runtimeObservation(reference, a, null).result;
+    const observation = try host.runtimeObservation(reference, a);
     defer a.free(observation.observation);
     try std.testing.expectEqualSlices(u8, candidate_observation, observation.observation);
     try std.testing.expectEqual(publication.guest_work, segment.guest_work);
@@ -4549,21 +4548,21 @@ fn expectTerminalTraceAdmission(
     const prepared = try host.prepareWithRuntime(owner, image, runtime, .{});
     defer support.expectCleanup(host.releasePrepared(prepared));
     const saved = try store.object(a, work.checkpoint, null);
-    const candidate = try host.restore(prepared, owner, saved, kosmos.packaged_root, null).result;
+    const candidate = try host.restore(prepared, owner, saved, kosmos.packaged_root);
     defer support.expectCleanup(host.discardResident(candidate));
     const cut = try host.publish(candidate, .{ .encoded = a }, .{
         .cancel = .{ .text = "stop" },
-    }, .{ .quantum = 256 }).result;
+    }, .{ .quantum = 256 });
     const receipt = try host.publishCapsule(candidate, a, .outer_execution, .{
         .execution = work.id,
         .custody = native.testing.digest(&work.task),
         .publication = null,
-    }, null).result;
+    });
     var record = (try kosmos.Capsule.read(a, receipt.capsule)).record;
     try std.testing.expectEqual(.cancelled, record.last_cut.?.status);
     var claimed = cut.trace.?;
     var snapshot = work;
-    const checkpoint = (try host.checkpoint(candidate, a, null).result).state;
+    const checkpoint = (try host.checkpoint(candidate, a)).state;
     snapshot.checkpoint = .{ .digest = native.testing.digest(checkpoint), .bytes = checkpoint.len };
     const Snapshots = native.testing.workspace_snapshots.Operations(OwnerTypes, @TypeOf(service.*));
     try Snapshots.validateCapsuleCheckpoint(

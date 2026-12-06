@@ -1770,15 +1770,15 @@ pub fn armedRecord(
     const prepared = try owner.host.derive(source.prepared, .core);
     defer expectCleanup(owner.host.releasePrepared(prepared));
     const arguments = try protean.contracts.encodeOwned(Types.Input, a, text("selected"));
-    const resident = try owner.host.start(prepared, a, arguments, null).result;
+    const resident = try owner.host.start(prepared, a, arguments);
     defer expectCleanup(owner.host.discardResident(resident));
     try Certification.arm(owner.host, resident, key);
-    try owner.host.beginAdvance(resident, .none, 1, null).result;
-    try std.testing.expectEqual(.suspended, try owner.host.pump(resident, 1).result);
-    try std.testing.expect((try owner.host.pump(resident, std.math.maxInt(u64)).result) == .cut);
+    try owner.host.beginAdvance(resident, .none, 1);
+    try std.testing.expectEqual(.suspended, try owner.host.pump(resident, 1));
+    try std.testing.expect((try owner.host.pump(resident, std.math.maxInt(u64))) == .cut);
     const published = try owner.host.publish(resident, .{ .encoded = a }, .none, .{
         .quantum = 0,
-    }).result;
+    });
     return published.evidence.?.record;
 }
 
@@ -4715,7 +4715,7 @@ fn capturedRefusal(
     const a = std.testing.allocator;
     const certifier = owner.certifier();
     try certifier.reserve_refusal(certifier.context);
-    const resident = try owner.host.start(prepared, a, arguments, null).result;
+    const resident = try owner.host.start(prepared, a, arguments);
     defer expectCleanup(owner.host.discardResident(resident));
     try Certification.arm(owner.host, resident, key);
     const refused = owner.host.publish(resident, .{ .encoded = a }, .resume_yield, .{

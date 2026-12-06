@@ -542,7 +542,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             host: *kosmos.Host,
             a: std.mem.Allocator,
             candidate: kosmos.Resident,
-            grant: ?u64,
             selected: kosmos.RuntimeArtifact,
             record_value: kosmos.Capsule.Record,
             expected: kosmos.Instrumentation.Output,
@@ -553,14 +552,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const guest = record_value.guest.identity;
             const manifest = try host.runtimeManifest(selected, a);
             defer a.free(manifest.text);
-            const binding = try host.runtimeBinding(candidate, grant).result;
+            const binding = try host.runtimeBinding(candidate);
             if (!std.meta.eql(expected.source, manifest.source) or
                 !std.meta.eql(expected.realization, try host.artifactIdentity(selected)) or
                 !std.meta.eql(expected.guest, guest) or
                 expected.guest_revision != binding.guest_revision)
                 return error.InvalidArchive;
-            try host.beginAdvance(candidate, .none, 0, grant).result;
-            const observation = try host.pump(candidate, grant orelse std.math.maxInt(u64)).result;
+            try host.beginAdvance(candidate, .none, 0);
+            const observation = try host.pump(candidate, std.math.maxInt(u64));
             if (observation != .cut or
                 observation.cut.guest_work != 0 or
                 !std.meta.eql(observation.cut.trace, recorded.trace)) return error.InvalidArchive;
@@ -1097,19 +1096,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.allocator,
                 checkpoint,
                 executable.producer,
-                executable.grant(),
-            ).result;
+            );
             defer host.discardResident(candidate) catch @panic("invalid validation candidate");
             const finished = try host.publish(candidate, .{ .encoded = a }, .none, .{
                 .quantum = 0,
                 .checkpoint = .receipt,
-                .base_transitions = executable.grant(),
-            }).result;
+            });
             defer a.free(finished.outcome.encoded);
             const receipt = finished.checkpoint.?;
             defer self.allocator.free(receipt.state);
-            const observed_view =
-                try host.runtimeObservation(candidate, a, executable.grant()).result;
+            const observed_view = try host.runtimeObservation(candidate, a);
             defer a.free(observed_view.observation);
             try validateGuardAgreement(self, a, value, observed_view.observation);
             const publication = .{
@@ -1272,13 +1268,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             work: workspace.Work,
             candidate: kosmos.Resident,
-            grant: ?u64,
             selected: kosmos.RuntimeArtifact,
             record_value: kosmos.Capsule.Record,
             trace: ?kosmos.Instrumentation.Output,
         ) !void {
             const host = kosmos.recordingHost(package);
-            const checkpoint = (try host.checkpoint(candidate, a, grant).result).state;
+            const checkpoint = (try host.checkpoint(candidate, a)).state;
             defer a.free(checkpoint);
             try expectWorkCheckpoint(work, checkpoint);
             const expected = trace orelse return;
@@ -1286,7 +1281,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 host,
                 a,
                 candidate,
-                grant,
                 selected,
                 record_value,
                 expected,
