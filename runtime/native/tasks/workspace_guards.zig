@@ -805,7 +805,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const guard = &work.guard.?;
             var provisional = work;
             provisional.outer_operation = guard.reference_operation;
-            const driver = try workspaceResident(self, a, provisional);
+            const driver = try workspaceResident(self, a, provisional, .execution);
             errdefer kosmos.Scope.unrecorded(retire, .{ self, a }) catch self.namespace.fence();
             const started = std.Io.Clock.awake.now(self.io);
             if (guard.reference_operation == null)

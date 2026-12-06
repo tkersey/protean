@@ -276,7 +276,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             selector: state.Digest,
             program: ?state.Digest,
         ) !SelectedRuntime {
-            return selectRuntime(self, a, task, selector, program, false);
+            return selectRuntime(self, a, task, selector, program, .execution);
         }
         pub fn workspaceRuntimeMetadata(
             self: *Self,
@@ -285,7 +285,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             selector: state.Digest,
             program: ?state.Digest,
         ) !SelectedRuntime {
-            return selectRuntime(self, a, task, selector, program, true);
+            return selectRuntime(self, a, task, selector, program, .inspection);
         }
         pub fn findRuntimeRow(
             self: *Self,
@@ -367,13 +367,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 fact,
             );
         }
-        fn selectRuntime(
+        pub fn selectRuntime(
             self: *Self,
             a: std.mem.Allocator,
             task: state.TaskId,
             selector: state.Digest,
             requested: ?state.Digest,
-            metadata: bool,
+            use: task_types.RuntimeUse,
         ) !SelectedRuntime {
             var saved = try findRuntimeRow(self, a, task, selector) orelse
                 return error.CorruptState;
@@ -385,7 +385,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 entry.artifact
             else
                 null;
-            const isolated = metadata and cached == null;
+            const isolated = use.isolated() and cached == null;
             const host = if (isolated)
                 try build_job.inspectionHost(self.allocator, self.roots.checks())
             else
@@ -394,19 +394,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const admitted = if (cached) |artifact| try host.copyRuntime(artifact) else fresh: {
                 const bytes = try store(self).object(a, row.artifact, null);
                 defer a.free(bytes);
-                if (!metadata) break :fresh try admitExecutionRuntime(self, bytes, row.artifact);
+                if (!use.isolated())
+                    break :fresh try admitExecutionRuntime(self, bytes, row.artifact);
                 break :fresh try host.admitRuntime(self.allocator, bytes, row.artifact.digest);
             };
             errdefer releaseRuntime(host, admitted);
             const manifest = try host.runtimeManifest(admitted, a);
             defer a.free(manifest.text);
-            try checkRuntimeGuest(self, row, manifest, guest);
+            try checkRuntimeGuest(self, row, manifest, guest, use.governed());
             const fact = try selectionCompilerFact(a, row.artifact, row.validation);
             if (manifest.lineage != null) {
                 try validateDerivedRuntime(self, a, row);
             } else if (row.validation != null) return error.InvalidRuntime;
             try checkRuntimeFact(self, row, fact, host, admitted, manifest.lineage != null);
-            if (!metadata) {
+            if (!use.isolated()) {
                 const retained = try retainValidatedRuntime(self, admitted, manifest, fact);
                 retained.epoch = store(self).validationStamp();
                 retained.selection = .{
@@ -437,6 +438,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             row: workspace.Runtime,
             manifest: kosmos.Manifest,
             guest: state.Digest,
+            governed: bool,
         ) !void {
             if (!same(manifest.horos_package, kosmos.Compiler.horos_package))
                 return error.InvalidRuntime;
@@ -446,13 +448,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (manifest.specialization != null) return error.InvalidRuntime;
                 if (manifest.lineage) |lineage| {
                     if (lineage.input != .program_and_initial) return error.InvalidRuntime;
-                } else try Observations.requireSemanticPolicy(
+                } else if (governed) try Observations.requireSemanticPolicy(
                     self,
                     row.artifact.digest,
                     kosmos.Compiler.checker_identity,
                 );
             }
-            if (row.validation) |validation| try Observations.requireSemanticPolicy(
+            if (governed) if (row.validation) |validation| try Observations.requireSemanticPolicy(
                 self,
                 validation.root,
                 validation.checker.bytes,

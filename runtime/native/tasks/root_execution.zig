@@ -76,13 +76,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const writeWorkspaceWork = publication_ops.writeWorkspaceWork;
         const equal = std.meta.eql;
         pub fn pumpRoot(self: *Self, a: std.mem.Allocator, initial: state.Task) anyerror!Step {
-            if (initial.cancellation == null) try Observations.requireRuntimePolicy(
+            const use = task_types.RuntimeUse.turn(initial.cancellation != null);
+            if (use.governed()) try Observations.requireRuntimePolicy(
                 self,
                 a,
                 initial.id,
                 initial.controller_runtime,
             );
-            const root = try resident(self, a, initial);
+            const root = try resident(self, a, initial, use);
             var decoded = try decodeOwned(
                 data.invocation.Control,
                 a,
@@ -481,7 +482,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var saved = try Controller.rootOperation(self, a, initial) orelse return .progressed;
             defer saved.deinit();
             const operation = saved.value.pending orelse return .progressed;
-            _ = try Lifecycle.restartRetained(self, a, initial, operation);
+            const use = task_types.RuntimeUse.turn(initial.cancellation != null);
+            _ = try Lifecycle.restartRetained(self, a, initial, operation, use);
             return .progressed;
         }
         fn rejectRoot(

@@ -4905,6 +4905,91 @@ fn captures(value: native.certification.PairState) u64 {
     return value.mandatory + value.selected + value.unchecked;
 }
 
+fn packagedReturnAfterRevocation(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    try validatedPolicy(service);
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const work = try gcdWork(service, a, validated, "base-return");
+    _ = try service.workspaceRealize(
+        a,
+        "approve-derived",
+        validated.task,
+        try switchCommand(a, work, validated.runtime),
+    );
+    const derived = (try service.workspaceWork(a, validated.task, work.id)).value;
+    try std.testing.expect(derived.runtime != null);
+    try service.park(a);
+    service.profile.semantic_construction = null;
+    var command = try switchCommand(a, derived, validated.runtime);
+    command.runtime = .{ .packaged = .{} };
+    _ = try service.workspaceRealize(a, "return-packaged", validated.task, command);
+    const returned = (try service.workspaceWork(a, validated.task, work.id)).value;
+    try std.testing.expectEqual(null, returned.runtime);
+    try std.testing.expect(returned.realization_revision > derived.realization_revision);
+}
+
+test "workspace commands return a derived runtime's work to packaged after revocation" {
+    try withContextOwner(packagedReturnAfterRevocation);
+}
+
+fn cancelledAfterRevocation(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    try validatedPolicy(service);
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const work = try gcdWork(service, a, validated, "base-cancel");
+    _ = try service.workspaceRealize(
+        a,
+        "approve-cancel",
+        validated.task,
+        try switchCommand(a, work, validated.runtime),
+    );
+    const derived = (try service.workspaceWork(a, validated.task, work.id)).value;
+    try std.testing.expect(derived.runtime != null);
+    try service.park(a);
+    service.profile.semantic_construction = null;
+    _ = try service.workspaceControl(
+        a,
+        "cancel-derived",
+        validated.task,
+        work.id,
+        derived.execution_revision,
+        derived.control_revision,
+        .{ .cancel = .{ .bytes = "policy revoked" } },
+    );
+    for (0..8) |step| {
+        const current = (try service.workspaceWork(a, validated.task, work.id)).value;
+        if (current.terminal()) return;
+        _ = try service.workspaceControl(
+            a,
+            try std.fmt.allocPrint(a, "cancel-advance-{d}", .{step}),
+            validated.task,
+            work.id,
+            current.execution_revision,
+            current.control_revision,
+            .advance,
+        );
+    }
+    return error.CancellationDidNotSettle;
+}
+
+test "workspace commands cancel a derived runtime's work after revocation" {
+    try withContextOwner(cancelledAfterRevocation);
+}
+
 fn switchedTurnArmed(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;

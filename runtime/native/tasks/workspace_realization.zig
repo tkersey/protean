@@ -94,7 +94,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             reference: ?state.Reference,
             program: ?state.Digest,
         ) !state.Digest {
-            const root = try producerRoot(self, a, task, reference, program);
+            const root = try producerRoot(self, a, task, reference, program, .inspection);
             if (reference != null) try requireSemanticPolicy(
                 self,
                 root,
@@ -108,9 +108,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task: state.TaskId,
             reference: ?state.Reference,
             program: ?state.Digest,
+            use: task_types.RuntimeUse,
         ) !state.Digest {
             if (reference) |ref| {
-                var row = try Programs.workspaceRuntimeMetadata(self, a, task, ref.digest, program);
+                var row = try Programs.selectRuntime(self, a, task, ref.digest, program, use);
                 defer row.deinit();
                 if (!std.meta.eql(ref, try workspace.runtimeSelection(a, row.record.value)))
                     return error.InvalidRuntime;
@@ -231,7 +232,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var work = try runtimeWork(self, a, task_id, command.expected);
             defer work.deinit();
             try Observations.requireRuntimePolicy(self, a, task_id, work.value.runtime);
-            const driver = try workspaceResident(self, a, work.value);
+            const driver = try workspaceResident(self, a, work.value, .execution);
             const capsule_receipt = try driver.publishCapsule(a, switch (command.level) {
                 .guest_cut => .guest_cut,
                 .outer_execution => .outer_execution,
@@ -394,8 +395,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try requireCompatibleRoots(
                 self,
                 a,
-                try producerRoot(self, a, parent.id, prior.runtime, null),
-                try producerRoot(self, a, parent.id, selected.runtime, null),
+                try producerRoot(self, a, parent.id, prior.runtime, null, .inspection),
+                try producerRoot(self, a, parent.id, selected.runtime, null, .inspection),
             );
             const bytes = try store(self).object(a, guest, null);
             defer a.free(bytes);
@@ -403,7 +404,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const capsules = [_]state.Reference{ selected.source, selected.target };
             const host = self.recordingHost();
             for (refs, capsules, selected.dependencies.items[0..2]) |ref, capsule_ref, code_ref| {
-                const runtime = try controllerRuntime(self, a, parent.id, guest, ref);
+                const runtime = try controllerRuntime(self, a, parent.id, guest, ref, .execution);
                 defer releaseRuntime(host, runtime);
                 if (!std.meta.eql(try host.artifactIdentity(runtime), code_ref.digest))
                     return error.InvalidArchive;
@@ -1000,8 +1001,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             else
                 try self.roots.retainRuntime();
             errdefer releaseRuntime(host, artifact);
-            const prior =
-                try producerRoot(self, a, task_id, work.value.runtime, work.value.program);
+            const prior = try producerRoot(
+                self,
+                a,
+                task_id,
+                work.value.runtime,
+                work.value.program,
+                .provenance,
+            );
             try requireCompatibleRoots(self, a, prior, try host.approvedRootIdentity(artifact));
             return .{
                 .parent = parent,
@@ -1060,7 +1067,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             eligible: Eligibility,
         ) !realization.Input {
             const work = view.work.value;
-            const driver = try workspaceResident(self, a, work);
+            const driver = try workspaceResident(self, a, work, .preserved);
             if (driver.attemptOpen()) return error.GuestCutUnavailable;
             const provenance = runtimeProvenance(work);
             var program = try self.workspaceProgram(a, work.task, work.program);
@@ -1180,13 +1187,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             else
                 null;
             const host = self.recordingHost();
-            const artifact = try controllerRuntime(self, a, order.task, image, target);
+            const artifact = try controllerRuntime(self, a, order.task, image, target, .execution);
             errdefer releaseRuntime(host, artifact);
             const next = try host.approvedRootIdentity(artifact);
             if (target != null)
                 try requireSemanticPolicy(self, next, kosmos.Compiler.checker_identity);
-            const prior =
-                try producerRoot(self, a, order.task, parent.value.controller_runtime, null);
+            const prior = try producerRoot(
+                self,
+                a,
+                order.task,
+                parent.value.controller_runtime,
+                null,
+                .provenance,
+            );
             try requireCompatibleRoots(self, a, prior, next);
             return .{
                 .parent = parent,
@@ -1256,7 +1269,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             view: *ControllerView,
             eligible: Eligibility,
         ) !realization.Input {
-            const root = try resident(self, a, view.parent.value);
+            const root = try resident(self, a, view.parent.value, .preserved);
             if (root.attemptOpen()) return error.GuestCutUnavailable;
             const provenance = rootProvenance(view.parent.value);
             const image = try store(self).objectContent(a, view.image, null);
@@ -1517,8 +1530,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try requireCompatibleRoots(
                 self,
                 a,
-                try producerRoot(self, a, task_id, prior.runtime, work.program),
-                try producerRoot(self, a, task_id, item.runtime, work.program),
+                try producerRoot(self, a, task_id, prior.runtime, work.program, .inspection),
+                try producerRoot(self, a, task_id, item.runtime, work.program, .inspection),
             );
             work.checkpoint = prior.checkpoint orelse return error.InvalidArchive;
             try validatePublishedCapsule(self, a, work, command.source, prior.runtime);

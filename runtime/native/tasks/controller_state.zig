@@ -213,6 +213,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             value: state.Task,
             instance: data.invocation.Instance,
+            use: task_types.RuntimeUse,
         ) !*evaluator.Root {
             if (try programRoot(self, a, value))
                 return self.roots.start(
@@ -225,7 +226,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const image = try store(self).objectContent(a, reference, null);
             defer a.free(image.bytes);
             const runtime =
-                try controllerRuntime(self, a, value.id, reference, value.controller_runtime);
+                try controllerRuntime(self, a, value.id, reference, value.controller_runtime, use);
             defer task_types.releaseRuntime(self.recordingHost(), runtime);
             return self.roots.startSelected(
                 self.allocator,
@@ -248,8 +249,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const image = try store(self).objectContent(a, reference, null);
             defer a.free(image.bytes);
             const host = self.recordingHost();
-            const runtime =
-                try controllerRuntime(self, a, value.id, reference, value.controller_runtime);
+            const runtime = try controllerRuntime(
+                self,
+                a,
+                value.id,
+                reference,
+                value.controller_runtime,
+                .execution,
+            );
             defer task_types.releaseRuntime(host, runtime);
             return evaluator.Driver.openSelected(
                 self.allocator,
@@ -266,9 +273,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             image: state.Reference,
             reference: ?state.Reference,
+            use: task_types.RuntimeUse,
         ) !kosmos.RuntimeArtifact {
             const ref = reference orelse return self.roots.retainRuntime();
-            var selected = try workspaceRuntime(self, a, task_id, ref.digest, null);
+            var selected = try Programs.selectRuntime(self, a, task_id, ref.digest, null, use);
             defer selected.record.deinit();
             errdefer task_types.releaseRuntime(selected.host, selected.admitted);
             var program =
@@ -481,6 +489,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 parent.id,
                 effective_image,
                 if (residual) |retired| retired.runtime else value.controller_runtime,
+                .execution,
             );
             defer task_types.releaseRuntime(host, runtime);
             const prepared = try host.prepareWithRuntime(self.allocator, image, runtime, .{});

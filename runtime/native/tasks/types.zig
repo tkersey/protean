@@ -789,6 +789,25 @@ pub const SelectedRuntime = struct {
     }
 };
 
+pub const RuntimeUse = enum {
+    execution,
+    inspection,
+    preserved,
+    provenance,
+
+    pub fn turn(cancelling: bool) RuntimeUse {
+        return if (cancelling) .preserved else .execution;
+    }
+
+    pub fn isolated(use: RuntimeUse) bool {
+        return use == .inspection or use == .provenance;
+    }
+
+    pub fn governed(use: RuntimeUse) bool {
+        return use == .execution or use == .inspection;
+    }
+};
+
 pub const ControllerRuntimeCut = struct {
     runtime: ?state.Reference = null,
     realization_revision: u64 = 0,
