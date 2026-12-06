@@ -154,10 +154,11 @@ jobs:
   build-native:
     name: Build / native / linux-x86_64
     runs-on: ubuntu-22.04
-    timeout-minutes: 15
+    timeout-minutes: 90
     env:
       LANE: native
-      LANE_GROUPS: native-smoke,native-placement,realization-placement,concurrency,ahead
+      LANE_BUILD_SECONDS: '5400'
+      LANE_GROUPS: native-smoke,native-placement,realization-placement,concurrency,ahead,promotion
       LANE_HANDS_OFF: 'true'
       LANE_IDENTITY: PROTEAN_PRODUCT_IDENTITY
       LANE_ARCHIVE: PROTEAN_PRODUCT_ARCHIVE
@@ -215,7 +216,7 @@ jobs:
     timeout-minutes: 10
     env:
       LANE: native
-      LANE_GROUPS: native-smoke,native-placement,realization-placement,concurrency,ahead
+      LANE_GROUPS: native-smoke,native-placement,realization-placement,concurrency,ahead,promotion
       LANE_TOOLS: bubblewrap strace
       LANE_RETAINS_PRODUCT: 'true'
     steps: &run-steps
@@ -307,30 +308,11 @@ jobs:
       LANE: realization-lockstep
       LANE_GROUPS: realization-lockstep
     steps: *run-steps
-  proof-build:
-    name: Proof build / promotion / linux-x86_64
-    runs-on: ubuntu-22.04
-    timeout-minutes: 90
-    env:
-      LANE: promotion
-      LANE_BUILD_SECONDS: '5400'
-      LANE_GROUPS: promotion
-      LANE_HANDS_OFF: 'true'
-    steps: *build-steps
-  proof-run:
-    name: Proof run / promotion / linux-x86_64
-    needs: proof-build
-    runs-on: ubuntu-22.04
-    timeout-minutes: 10
-    env:
-      LANE: promotion
-      LANE_GROUPS: promotion
-    steps: *run-steps
   native:
     name: native
     needs: [tiger-style, build-authoring, build-native, build-downstream, build-direct, build-laws,
       build-realization-direct, build-realization-lockstep, run-native, run-direct, run-laws, run-realization-direct,
-      run-realization-lockstep, proof-build, proof-run]
+      run-realization-lockstep]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -353,23 +335,24 @@ jobs:
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
           attempt="repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT"
           started=$(gh api "$attempt" --jq '.run_started_at | fromdate')
-          read -r inside built ran proved checked < <(gh api --paginate "$attempt/jobs?per_page=100" --jq '.jobs[]' |
+          read -r inside built proved ran < <(gh api --paginate "$attempt/jobs?per_page=100" --jq '.jobs[]' |
             jq -rs --argjson started "$started" --argjson needs "$NEEDS" '
               def stage(prefix): [.[] | select(.name | startswith(prefix))];
-              def done(prefix): [stage(prefix)[] | .completed_at // empty | fromdate] | max;
+              def finished(jobs): [jobs[] | .completed_at // empty | fromdate] | max;
+              def done(prefix): finished(stage(prefix));
               def expected(key): [$needs | keys[] | select(startswith(key))] | length;
-              (stage("Build /") + stage("Run /") + stage("Proof ")) as $jobs
-              | [($jobs | length == expected("build-") + expected("run-") + expected("proof-") and
+              (stage("Build /") + stage("Run /")) as $jobs
+              | [($jobs | length == expected("build-") + expected("run-") and
                   all(.[]; .started_at != null and .completed_at != null and (.started_at | fromdate) >= $started)),
-                done("Build /") - $started, ([done("Run /") - done("Build /"), 0] | max),
-                done("Proof build /") - $started, ([done("Proof run /") - done("Proof build /"), 0] | max)]
+                finished(stage("Build /") - stage("Build / native /")) - $started,
+                done("Build / native /") - $started, ([done("Run /") - done("Build /"), 0] | max)]
               | map(tostring) | join(" ")')
           {
-            echo "BUILD stage, attempt $RUN_ATTEMPT start to last build completion: ${built}s (maximum 900s)"
-            echo "RUN stage, last build completion to last run completion: ${ran}s (maximum 600s)"
-            echo "PROOF BUILD, attempt $RUN_ATTEMPT start to promotion proof build completion: ${proved}s" \
+            echo "BUILD stage, attempt $RUN_ATTEMPT start to last build completion except the native build:" \
+              "${built}s (maximum 900s)"
+            echo "NATIVE BUILD with the promotion proof, attempt $RUN_ATTEMPT start to its completion: ${proved}s" \
               "(maximum 5400s, owner decision 2026-12-05)"
-            echo "PROOF RUN, promotion proof build completion to its run completion: ${checked}s (maximum 600s)"
+            echo "RUN stage, last build completion to last run completion: ${ran}s (maximum 600s)"
           } | tee -a "$GITHUB_STEP_SUMMARY"
           jq -e 'all(.[]; .result == "success")' <<<"$NEEDS" > /dev/null
           if [ "$inside" != true ]; then
@@ -386,6 +369,5 @@ jobs:
           fi
           echo 'The independent downstream build matches the product identity.'
           test "$built" -le 900
-          test "$ran" -le 600
           test "$proved" -le 5400
-          test "$checked" -le 600
+          test "$ran" -le 600

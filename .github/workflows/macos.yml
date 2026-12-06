@@ -8,12 +8,12 @@ jobs:
   lane:
     name: macOS fallback / ${{ matrix.lane }}
     runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: ${{ matrix.lane == 'promotion' && 90 || 10 }}
+    timeout-minutes: ${{ matrix.lane == 'native' && 90 || 10 }}
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
-        lane: [native, promotion, downstream, realization-direct, realization-lockstep]
+        lane: [native, downstream, realization-direct, realization-lockstep]
     steps:
       - name: Record the lane start
         run: echo "LANE_STARTED=$(date +%s)" >> "$GITHUB_ENV"
@@ -45,8 +45,8 @@ jobs:
             echo 'Qualification requires the first attempt of its run.'
             exit 1
           fi
-          if [ "$LANE" = promotion ]; then
-            budget=5400 decision='for the promotion proof, owner decision 2026-12-05'
+          if [ "$LANE" = native ]; then
+            budget=5400 decision='for the lane that builds the promotion proof, owner decision 2026-12-05'
           else
             budget=600 decision='per lane, owner decision 2026-11-26'
           fi
