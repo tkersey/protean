@@ -640,7 +640,7 @@ interface and continue to validate the complete context on every call.
 The task owner rotates among eligible tasks with one physical worker and at most
 32 live residents, one per subject. Moving to another subject keeps a work's
 resident live; its outer operation is already durable from its suspension and
-must still match when the work runs again. A root, residual or preparation
+must still match when the work runs again. A live root, residual or preparation
 resident is retired as before, which saves its outer operation and observes its
 realization. When the table is full, the least recently run work without an open
 attempt is retired and reopens from durable state on its next turn. The owner also keeps up to

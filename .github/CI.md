@@ -291,12 +291,13 @@ no Kosmos state and emulates no Kosmos mechanism on any form; the rules that mak
 this hold depend only on facts that are identical on every form:
 
 - A failed step returns its error and leaves the turn where Kosmos left it, on
-  every form; nothing is reverted. A failed publication leaves a program root's
-  turn requested, since Kosmos rolls a failed publication back. A pumped turn
-  stays requested when `beginAdvance` fails, advancing when a pump fails, and at
-  its cut, awaiting publication, when its publication fails. Each mechanism is
-  the same Kosmos mechanism on every form, so `awaitingPublication`,
-  `Root.retainTurn` and through it `retainRootOperation` agree after a failure.
+  every form; a failure after publication discards the resident instead. A
+  failed publication leaves a program root's turn requested, since Kosmos rolls
+  a failed publication back. A pumped turn stays requested when `beginAdvance`
+  fails, advancing when a pump fails, and at its cut, awaiting publication, when
+  its publication fails. Each mechanism is the same Kosmos mechanism on every
+  form, so `awaitingPublication`, `Root.retainTurn` and through it
+  `retainRootOperation` agree after a failure.
 - `Root.retainTurn` rebases a requested turn of a program root onto a fresh core
   resident of the roots' packaged program at the root's current cut and hands it
   there, so its capsule is the same bytes in every form, whichever resident the
