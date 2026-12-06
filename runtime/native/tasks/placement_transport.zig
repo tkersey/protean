@@ -54,10 +54,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try p.verify(p.Decision, a, decision, decision.value.destination);
             const site = try placementSite(self);
             const directory = try placementDirectory(self, a);
-            if (std.meta.eql(site, decision.value.destination))
-                try stage.retire(a, directory, .placement, decision.value.offer_digest);
+            if (std.meta.eql(site, decision.value.destination)) {
+                const offer = decision.value.offer_digest;
+                try stage.retire(a, self.namespace, directory, .placement, offer);
+            }
             if (std.meta.eql(site, decision.value.source))
-                try stage.retire(a, directory, .outgoing, decision.value.transfer);
+                try stage.retire(a, self.namespace, directory, .outgoing, decision.value.transfer);
         }
         pub fn recoverPlacementFiles(self: *Self, a: std.mem.Allocator) !void {
             const config = self.profile.placement orelse return;
@@ -276,6 +278,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try @import("../placement_stage.zig").write(
                     a,
                     self.io,
+                    self.namespace,
                     try placementDirectory(self, a),
                     self.profile.placement.?.staging_limits,
                     v.offer.value,

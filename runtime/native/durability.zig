@@ -44,6 +44,14 @@ pub inline fn observe(point: Point, action: @FieldType(Event, "action")) void {
     });
 }
 
+fn note(fd: c_int, point: Point, action: @FieldType(Event, "action")) void {
+    if (builtin.is_test) if (Testing.active) |trace| trace.record(.{
+        .point = point,
+        .action = action,
+        .node = if (point == .external) identify(fd) catch .{} else .{},
+    });
+}
+
 fn attempt(fd: c_int, point: Point) c_int {
     if (builtin.is_test) if (Testing.active) |trace| {
         if (trace.always or trace.refuse.contains(point)) {
@@ -60,16 +68,6 @@ pub fn identify(fd: c_int) !Node {
     return .{ .device = stat.st_dev, .inode = stat.st_ino };
 }
 
-pub fn persist(fd: c_int) !void {
-    const result = attempt(fd, .external);
-    if (result < 0) return error.StorageUnavailable;
-    if (builtin.is_test) if (Testing.active) |trace| trace.record(.{
-        .point = .external,
-        .action = if (result == 0) .stable else .cached,
-        .node = try identify(fd),
-    });
-}
-
 pub const Device = struct {
     witnessed: bool = false,
 
@@ -83,15 +81,15 @@ pub const Device = struct {
         const result = attempt(fd, point);
         if (result == 0) {
             self.witnessed = true;
-            observe(point, .stable);
+            note(fd, point, .stable);
             return;
         }
         if (result == 1 or result == -2) {
             degraded.* = true;
-            observe(point, .declared);
+            note(fd, point, .declared);
         }
         if (result != 1) return error.StorageUnavailable;
-        observe(point, .cached);
+        note(fd, point, .cached);
         const drain = attempt(witness, .witness);
         if (drain < 0 or (drain != 0 and self.witnessed)) return error.StorageUnavailable;
         self.witnessed = drain == 0;

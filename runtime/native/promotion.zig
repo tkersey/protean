@@ -4,7 +4,6 @@ const c = @import("native_c");
 const cert = @import("certification.zig");
 const storage = @import("store.zig");
 const namespace = @import("namespace.zig");
-const durability = @import("durability.zig");
 const Sha256 = @import("protean_content").Sha256;
 const Certification = @import("kosmos").Diagnostics.Certification;
 const Allocator = std.mem.Allocator;
@@ -188,7 +187,7 @@ pub fn exportGeneration(
     fault: Fault,
 ) !Result {
     if (!std.fs.path.isAbsolute(directory)) return error.InvalidArguments;
-    var located = try locate(arena, owner.io, directory);
+    var located = try locate(arena, owner, directory);
     defer located.found.close(owner.io);
     try outside(owner, located.found);
     const pending = try reserve(arena, owner, source) orelse return .{};
@@ -206,7 +205,7 @@ pub fn exportGeneration(
         name.* = entry.name;
     }
     const roots = try located.roots(arena, id);
-    try located.create(owner.io, fault);
+    try located.create(owner, fault);
     try outside(owner, located.found);
     const parent = located.found;
     if (c.flock(parent.handle, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
@@ -234,27 +233,29 @@ const Destination = struct {
         return std.fs.path.join(arena, parts.items);
     }
 
-    fn create(self: *Destination, io: std.Io, fault: Fault) !void {
+    fn create(self: *Destination, owner: *cert.Owner, fault: Fault) !void {
+        const io = owner.io;
         for (self.names[self.existing..]) |name| {
             self.found.createDir(io, name, .fromMode(0o700)) catch |err| switch (err) {
                 error.PathAlreadyExists => {},
                 else => return err,
             };
             if (builtin.is_test and fault == .created) return error.Crash;
-            try descend(&self.found, io, try self.found.openDir(io, name, open_directory));
+            try descend(owner, &self.found, try self.found.openDir(io, name, open_directory));
             self.existing += 1;
         }
     }
 };
 
-fn descend(found: *Dir, io: std.Io, child: Dir) !void {
-    errdefer child.close(io);
-    try durability.persist(found.handle);
-    found.close(io);
+fn descend(owner: *cert.Owner, found: *Dir, child: Dir) !void {
+    errdefer child.close(owner.io);
+    try owner.namespace.persist(found.handle);
+    found.close(owner.io);
     found.* = child;
 }
 
-fn locate(arena: Allocator, io: std.Io, path: []const u8) !Destination {
+fn locate(arena: Allocator, owner: *cert.Owner, path: []const u8) !Destination {
+    const io = owner.io;
     var found = try Dir.openDirAbsolute(io, "/", .{ .iterate = true });
     errdefer found.close(io);
     var names: std.ArrayList([]const u8) = .empty;
@@ -275,7 +276,7 @@ fn locate(arena: Allocator, io: std.Io, path: []const u8) !Destination {
             },
             else => return err,
         };
-        try descend(&found, io, next);
+        try descend(owner, &found, next);
         try names.append(arena, name);
         existing += 1;
     }
@@ -309,7 +310,7 @@ fn publish(
         if (builtin.is_test and fault == .files) return error.Crash;
         try parent.renamePreserve(partial, parent, id, io);
     }
-    try durability.persist(parent.handle);
+    try owner.namespace.persist(parent.handle);
 }
 
 const Sink = struct {
@@ -338,14 +339,14 @@ fn writeGeneration(
         const file = try roots.createFile(io, filename, create_file);
         defer file.close(io);
         try store.writeObject(ref, Sink{ .file = file, .io = io });
-        try durability.persist(file.handle);
+        try owner.namespace.persist(file.handle);
     }
-    try durability.persist(roots.handle);
+    try owner.namespace.persist(roots.handle);
     const file = try generation.createFile(io, "manifest.json", create_file);
     defer file.close(io);
     try file.writeStreamingAll(io, manifest);
-    try durability.persist(file.handle);
-    try durability.persist(generation.handle);
+    try owner.namespace.persist(file.handle);
+    try owner.namespace.persist(generation.handle);
 }
 
 fn verify(io: std.Io, generation: Dir, manifest: []const u8, names: []const []const u8) !void {

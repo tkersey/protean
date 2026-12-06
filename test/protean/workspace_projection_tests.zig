@@ -575,7 +575,7 @@ fn staleSelectionArchive(f: *Fixture, result: wc.Ref, selected: wc.Ref) !void {
         f.task,
         f.assets.manifest,
         path,
-        f.namespace.directory,
+        &f.namespace,
     );
     try rejectSelectionImport(f, path, error.StaleConsumer);
 }
@@ -641,7 +641,7 @@ fn futureSelectionArchive(f: *Fixture, result: wc.Ref, selected: wc.Ref) !void {
         f.task,
         f.assets.manifest,
         path,
-        f.namespace.directory,
+        &f.namespace,
     );
     f.namespace.store.rollback();
     try validateArchivePrepared(f, &facts);

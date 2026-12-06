@@ -11022,7 +11022,7 @@ fn placementExportCopiedCustody(comptime scenario: anytype, borrow: anytype) !vo
         context.sites.subject.*.task,
         sender.assets.manifest,
         borrow.attacked_archive.*,
-        sender.namespace.directory,
+        sender.namespace,
     );
 }
 

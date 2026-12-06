@@ -131,6 +131,42 @@ test "outside outputs. a promotion export full-syncs its files and directories b
     try std.testing.expect(counted.last < counted.commit);
 }
 
+fn refusedExport(witnessed: bool) !void {
+    var fixture: base.IdentityFixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    var trace: Testing = .{ .always = !witnessed };
+    Testing.active = &trace;
+    defer Testing.active = null;
+    var opened: Opened = undefined;
+    try opened.open(&fixture);
+    defer opened.close(&fixture);
+    try eligible(&opened);
+    trace = .{ .always = !witnessed };
+    if (witnessed) trace.refuse = .initMany(&.{ .external, .witness });
+    const destination = try fixture.path("exports/refused");
+    const exported = exportTo(&opened, fixture.arena.allocator(), destination, .none);
+    trace.always = false;
+    if (witnessed) return std.testing.expectError(error.StorageUnavailable, exported);
+    try std.testing.expectEqual(1, (try exported).entries.len);
+    try std.testing.expect(opened.namespace.degraded_durability);
+    var declared: usize = 0;
+    var cached: usize = 0;
+    for (trace.events[0..trace.count]) |event| if (event.point == .external) switch (event.action) {
+        .declared => declared += 1,
+        .cached => cached += 1,
+        else => return error.AcceptedRefusedSync,
+    };
+    try std.testing.expect(cached > 0);
+    try std.testing.expectEqual(cached, declared);
+}
+
+test "outside outputs. an injected F_FULLFSYNC refusal on an outside output" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    try refusedExport(true);
+    try refusedExport(false);
+}
+
 test "outside outputs. a retried export full-syncs the destination directories a crash created" {
     var fixture: base.IdentityFixture = undefined;
     try fixture.init(std.testing.allocator, &.{});

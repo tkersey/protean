@@ -297,9 +297,8 @@ Outputs written outside the namespace, namely promotion generations, checkpoint
 and placement archives and staged placement transfers, use one durability
 primitive for their files and the directories that name them: `F_FULLFSYNC` on
 macOS and `fsync` elsewhere. It runs before the operation that wrote them
-returns and before the namespace records them. If the file system refuses
-`F_FULLFSYNC`, that output falls back to a plain `fsync` without declaring
-degraded durability; a failed sync fails the operation.
+returns and before the namespace records them. A refused `F_FULLFSYNC` follows
+the namespace's rule below; a failed sync fails the operation.
 
 One durable SQLite commit advances the generation by one. The head is the SHA-256 of the domain
 `agent.native.store.batch.v1` followed by a zero byte, the parent head digest,

@@ -517,7 +517,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 budget,
                 self.assets.manifest,
                 path,
-                self.namespace.directory,
+                self.namespace,
             );
             var reader = try archive_api.Reader.open(a, path);
             defer reader.deinit();

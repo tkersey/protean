@@ -6,7 +6,6 @@ const storage = @import("store.zig");
 const values = @import("values.zig");
 const json = @import("json.zig");
 const namespace = @import("namespace.zig");
-const durability = @import("durability.zig");
 const c = @import("native_c");
 const Sha256 = @import("protean_content").Sha256;
 
@@ -95,6 +94,7 @@ fn parent(a: std.mem.Allocator, path: []const u8) !struct { fd: c_int, name: [:0
 
 const Output = struct {
     allocator: std.mem.Allocator,
+    space: *namespace.Namespace,
     directory: c_int,
     fd: c_int,
     name: [:0]u8,
@@ -102,13 +102,18 @@ const Output = struct {
     hash: Sha256,
     bytes: u64 = 0,
 
-    fn open(a: std.mem.Allocator, io: std.Io, path: []const u8, state_directory: c_int) !Output {
+    fn open(
+        a: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        space: *namespace.Namespace,
+    ) !Output {
         const location = try parent(a, path);
         errdefer {
             _ = c.close(location.fd);
             a.free(location.name);
         }
-        if (try namespace.contains(state_directory, location.fd)) return error.UnsafeStatePath;
+        if (try namespace.contains(space.directory, location.fd)) return error.UnsafeStatePath;
         var random: [16]u8 = undefined;
         try io.randomSecure(&random);
         var temporary: [temporary_length:0]u8 = undefined;
@@ -127,6 +132,7 @@ const Output = struct {
         if (fd < 0) return error.StorageUnavailable;
         return .{
             .allocator = a,
+            .space = space,
             .directory = location.fd,
             .fd = fd,
             .name = location.name,
@@ -153,14 +159,14 @@ const Output = struct {
         self.bytes = next;
     }
     fn finish(self: *Output) !Exported {
-        try durability.persist(self.fd);
+        try self.space.persist(self.fd);
         // Atomic, no-replace publication on the same filesystem. A crash may
         // retain the private temporary hard link, not a partial final archive.
         if (c.linkat(self.directory, &self.temporary, self.directory, self.name.ptr, 0) != 0)
             return if (std.c.errno(-1) == .EXIST) error.AlreadyExists else error.StorageUnavailable;
-        try durability.persist(self.directory);
+        try self.space.persist(self.directory);
         if (c.unlinkat(self.directory, &self.temporary, 0) != 0) return error.StorageUnavailable;
-        try durability.persist(self.directory);
+        try self.space.persist(self.directory);
         var digest: state.Digest = undefined;
         self.hash.final(&digest);
         return .{ .sha256 = digest, .bytes = self.bytes };
@@ -1526,12 +1532,12 @@ pub fn write(
     task: state.TaskId,
     build: []const u8,
     path: []const u8,
-    state_directory: c_int,
+    space: *namespace.Namespace,
 ) !Exported {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const manifest = try prepare(arena.allocator(), store, task, build);
-    return writeManifest(a, io, store, manifest, null, build, path, state_directory, false);
+    return writeManifest(a, io, store, manifest, null, build, path, space, false);
 }
 
 fn sameReferences(left: []const state.Reference, right: []const state.Reference) bool {
@@ -1548,7 +1554,7 @@ pub fn writePrepared(
     grant: ?Grant,
     build: []const u8,
     path: []const u8,
-    state_directory: c_int,
+    space: *namespace.Namespace,
 ) !Exported {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -1559,7 +1565,7 @@ pub fn writePrepared(
         manifest.build.digest,
     ) or build.len != manifest.build.bytes or
         !sameReferences(inspected.objects, manifest.objects.items)) return error.InvalidArchive;
-    return writeManifest(a, io, store, manifest, grant, build, path, state_directory, true);
+    return writeManifest(a, io, store, manifest, grant, build, path, space, true);
 }
 
 fn writeManifest(
@@ -1570,7 +1576,7 @@ fn writeManifest(
     grant: ?Grant,
     build: []const u8,
     path: []const u8,
-    state_directory: c_int,
+    space: *namespace.Namespace,
     replay: bool,
 ) !Exported {
     var arena = std.heap.ArenaAllocator.init(a);
@@ -1582,7 +1588,7 @@ fn writeManifest(
     const frame = try encodeGrant(temporary, grant);
     const objects = try transportObjects(temporary, manifest, grant);
     const header = try archiveHeader(objects, schema.len, encoded.len, frame.len);
-    var output = try Output.open(a, io, path, state_directory);
+    var output = try Output.open(a, io, path, space);
     defer output.deinit();
     try output.write(&header);
     try output.write(schema);
@@ -1678,8 +1684,8 @@ fn finishArchive(a: std.mem.Allocator, path: []const u8, output: *Output, replay
         ) or retained.bytes != output.bytes) return error.InvalidTransfer;
         // The interrupted writer may have linked before syncing the directory.
         // The offer can become durable only after both retained bytes and name.
-        try durability.persist(retained.fd);
-        try durability.persist(output.directory);
+        try output.space.persist(retained.fd);
+        try output.space.persist(output.directory);
         return .{ .sha256 = expected, .bytes = output.bytes };
     };
 }

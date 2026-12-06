@@ -402,6 +402,7 @@ pub const Namespace = struct {
     degraded_durability: bool = false,
     refusals: @import("certification.zig").Refusals = .{},
     custody: std.AutoHashMapUnmanaged([2]u64, void) = .empty,
+    outside: std.AutoHashMapUnmanaged(u64, durability.Device) = .empty,
     close_status: union(enum) { owned: ?anyerror, released: ?anyerror } = .{ .owned = null },
 
     pub fn audit(
@@ -655,6 +656,14 @@ pub const Namespace = struct {
         try self.database.device().stabilize(fd, witness, &self.degraded_durability, point);
     }
 
+    pub fn persist(self: *Namespace, fd: c_int) !void {
+        const device = (try durability.identify(fd)).device;
+        if (device == (try durability.identify(self.lock)).device)
+            return self.stabilize(fd, fd, .external);
+        const entry = try self.outside.getOrPutValue(self.allocator, device, .{});
+        try entry.value_ptr.stabilize(fd, fd, &self.degraded_durability, .external);
+    }
+
     fn recover(self: *Namespace, fresh: bool) !void {
         const dir = self.directory;
         try self.database.checkpoint();
@@ -825,6 +834,7 @@ pub const Namespace = struct {
             self.replays.deinit(self.allocator);
             self.fences.deinit(self.allocator);
             self.custody.deinit(self.allocator);
+            self.outside.deinit(self.allocator);
             _ = c.close(self.lock);
             _ = c.close(self.directory);
             const failure = self.close_status.owned;

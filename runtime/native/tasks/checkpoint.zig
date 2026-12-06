@@ -94,7 +94,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 task_id,
                 self.assets.manifest,
                 path,
-                self.namespace.directory,
+                self.namespace,
             );
         }
         pub fn importCheckpoint(
