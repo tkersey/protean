@@ -62,7 +62,6 @@ pub const Measured = struct {
 };
 const Response = extern struct { cursor_bytes: u64, verdict_bytes: u64 };
 const poll_ms = 100;
-const unstoppable: std.atomic.Value(bool) = .init(false);
 const worker_port: Port = .{ .fd = 0 };
 
 const Port = struct {
@@ -198,10 +197,6 @@ fn conclude(port: Port, pid: c_int) bool {
     }
     _ = std.c.kill(pid, .KILL);
     return true;
-}
-
-pub fn run(a: std.mem.Allocator, input: Input, cpu_us: u64, stalls: u64) !Finished {
-    return runUntil(a, input, cpu_us, stalls, &unstoppable);
 }
 
 pub fn runUntil(

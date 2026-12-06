@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 pub const allocator = std.heap.smp_allocator;
 pub const jobs_max = 4;
 pub const whole_cpu_us: u64 = 600 * std.time.us_per_s;
+pub const refused_ms: i64 = 100;
 
 pub const Point = enum { started };
 
@@ -105,6 +106,7 @@ pub fn Verifications(comptime Ticket: type) type {
         wake: ?Mailbox = null,
         stopping: std.atomic.Value(bool) = .init(false),
         jobs: [jobs_max]?*Job = @splat(null),
+        refused_until: i64 = 0,
 
         pub fn init(io: std.Io) Self {
             return .{ .io = io };
@@ -117,7 +119,7 @@ pub fn Verifications(comptime Ticket: type) type {
         }
 
         pub fn asynchronous(self: *const Self) bool {
-            return !builtin.single_threaded and self.wake != null;
+            return self.wake != null;
         }
 
         fn signal(self: *Self) void {
@@ -127,6 +129,7 @@ pub fn Verifications(comptime Ticket: type) type {
         }
 
         pub fn vacant(self: *const Self) bool {
+            if (self.refused_until != 0 and self.awake() < self.refused_until) return false;
             for (self.jobs) |slot| if (slot == null) return true;
             return false;
         }
@@ -140,8 +143,11 @@ pub fn Verifications(comptime Ticket: type) type {
             return &self.jobs;
         }
 
+        fn awake(self: *const Self) i64 {
+            return std.Io.Clock.awake.now(self.io).toMilliseconds();
+        }
+
         pub fn start(self: *Self, ticket: Ticket, input: Input) !?*Job {
-            if (comptime builtin.single_threaded) return null;
             assert(self.wake != null);
             const slot = for (&self.jobs) |*slot| {
                 if (slot.* == null) break slot;
@@ -149,7 +155,11 @@ pub fn Verifications(comptime Ticket: type) type {
             const job = try allocator.create(Job);
             errdefer allocator.destroy(job);
             job.* = .{ .owner = self, .ticket = ticket, .input = try input.owned() };
-            job.thread = jobs.spawn(.verification, Job.run, job) catch return unstarted(job);
+            job.thread = jobs.spawn(.verification, Job.run, job) catch {
+                self.refused_until = self.awake() + refused_ms;
+                return unstarted(job);
+            };
+            self.refused_until = 0;
             slot.* = job;
             return job;
         }

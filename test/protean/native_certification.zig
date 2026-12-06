@@ -7456,18 +7456,17 @@ fn stalledSlice(run: *SliceRun) !certification.Slice {
     return issued;
 }
 
-test "native_certification. the shutdown deadline kills a running replay and keeps its slice" {
+fn stopAtDeadline(
+    held: *VerifierFixture,
+    session: *native.Session(Types),
+    instance: []const u8,
+) !void {
     const parent = std.testing.allocator;
-    var run: SliceRun = undefined;
-    try run.init("deadline-replay");
-    defer run.deinit();
-    const owner = run.held.service.certifier.?;
-    defer owner.probe.burn = 0;
-    const issued = try stalledSlice(&run);
-    var client: native.client.Client(Types) = .{ .service = &run.held.service };
+    const owner = held.service.certifier.?;
+    var client: native.client.Client(Types) = .{ .service = &held.service };
     var connection: native.testing.Connection(Types) = .{
-        .application = &run.held.fixture.application,
-        .instance = "deadline-replay",
+        .application = &held.fixture.application,
+        .instance = instance,
         .artifact_identity = @splat(0),
         .client = &client,
         .shutdown = .park,
@@ -7478,7 +7477,7 @@ test "native_certification. the shutdown deadline kills a running replay and kee
     var loop: native.testing.HostLoop(Types) = .{
         .connection = &connection,
         .transport = &transport,
-        .worker = &run.session,
+        .worker = session,
         .shutdown_at = start,
         .writable = false,
     };
@@ -7493,10 +7492,48 @@ test "native_certification. the shutdown deadline kills a running replay and kee
     try std.testing.expect(awakeMilliseconds() - stopping < 3000);
     try std.testing.expect(!owner.verifier.running());
     for (owner.verifier.active()) |slot| try std.testing.expectEqual(null, slot);
+}
+
+fn stopAdaptiveAtDeadline() !void {
+    var run: SliceRun = undefined;
+    try run.init("deadline-replay");
+    defer run.deinit();
+    const owner = run.held.service.certifier.?;
+    defer owner.probe.burn = 0;
+    const issued = try stalledSlice(&run);
+    try stopAtDeadline(&run.held, &run.session, "deadline-replay");
     const job = try onlyJob(owner);
     try std.testing.expectEqual(.running, job.phase);
     try std.testing.expectEqual(issued, try owner.slice(job));
     try std.testing.expectEqual(issued.key, (try owner.ledger(job.task)).outstanding);
+}
+
+fn stopProbationAtDeadline() !void {
+    var held: VerifierFixture = undefined;
+    try held.init("deadline-probation");
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    _ = try complete(service, std.testing.allocator, "stalled", text("stalled"));
+    const target = try firstProbation(owner);
+    var session = try native.Session(Types).init(service);
+    defer expectCleanup(session.deinit());
+    owner.probe.burn = 60 * std.time.ms_per_s;
+    defer owner.probe.burn = 0;
+    VerifyHold.arm();
+    defer VerifyHold.disarm();
+    try std.testing.expect(try service.certify());
+    try VerifyHold.reached();
+    VerifyHold.release();
+    try std.testing.io.sleep(.fromMilliseconds(300), .awake);
+    try std.testing.expect(owner.verifier.running());
+    try stopAtDeadline(&held, &session, "deadline-probation");
+    try std.testing.expectEqual(.running, (try jobRow(owner, target.key)).?.phase);
+}
+
+test "native_jobs. the deadline stops an in-flight adaptive and an in-flight probation replay" {
+    try stopAdaptiveAtDeadline();
+    try stopProbationAtDeadline();
 }
 
 test "native_certification. interrupt, hang-up and termination signals stop a replay worker" {
@@ -7770,9 +7807,15 @@ fn restoreVerifierThreads() void {
     native.testing.verification.gate = null;
 }
 
-fn expectVerifiedOnOwner() !void {
-    try std.testing.expect(JobThreads.count(&JobThreads.started, .verification) > 0);
-    try std.testing.expectEqual(0, JobThreads.count(&JobThreads.threaded, .verification));
+fn refusalPassed() !void {
+    JobThreads.refusing = @splat(false);
+    const backoff = native.testing.verification.refused_ms;
+    try std.testing.io.sleep(.fromMilliseconds(backoff), .awake);
+}
+
+fn expectVerifiedByJob() !void {
+    try std.testing.expect(JobThreads.count(&JobThreads.started, .verification) > 1);
+    try std.testing.expect(JobThreads.count(&JobThreads.threaded, .verification) > 0);
     try std.testing.expectEqual(0, JobThreads.count(&JobThreads.owned, .verification));
 }
 
@@ -7783,7 +7826,11 @@ fn serveUntilIdle(session: anytype, parent: std.mem.Allocator) !void {
         var frame = std.heap.ArenaAllocator.init(parent);
         defer frame.deinit();
         const progress = try session.tick(frame.allocator());
-        if (progress == .idle and !session.busy()) return;
+        const verifier = &session.service.certifier.?.verifier;
+        const served = for (verifier.active()) |slot| {
+            if (slot != null) break false;
+        } else true;
+        if (progress == .idle and !session.busy() and served) return;
         if (progress != .progressed) try session.idleWait(.fromMilliseconds(5));
     }
     return error.SessionDidNotSettle;
@@ -7798,7 +7845,7 @@ fn probationVerified(refused: bool) !OwnerVerified {
     const owner = service.certifier.?;
     owner.probe.cost = verified_cost;
     _ = try complete(service, parent, "probation", text("probation"));
-    _ = try firstProbation(owner);
+    const target = try firstProbation(owner);
     if (!refused) {
         _ = try drain(service);
         return OwnerVerified.of(owner);
@@ -7807,8 +7854,11 @@ fn probationVerified(refused: bool) !OwnerVerified {
     defer expectCleanup(session.deinit());
     refuseVerifierThreads();
     defer restoreVerifierThreads();
+    try std.testing.expect(!try service.certify());
+    try std.testing.expectEqual(.pending, (try jobRow(owner, target.key)).?.phase);
+    try refusalPassed();
     try serveUntilIdle(&session, parent);
-    try expectVerifiedOnOwner();
+    try expectVerifiedByJob();
     return OwnerVerified.of(owner);
 }
 
@@ -7835,9 +7885,14 @@ fn holdVerified(refused: bool) !OwnerVerified {
     refuseVerifierThreads();
     defer restoreVerifierThreads();
     const task = try submit(&held.service, parent, "held", @as(u32, 1));
+    for (0..64) |_| try pumpOnce(&held.service, parent);
+    var value = try held.service.task(parent, task);
+    defer value.deinit();
+    try std.testing.expect(!value.value.terminal());
+    try refusalPassed();
     try finishBeside(&held, parent, task);
     try serveUntilIdle(&held.session, parent);
-    try expectVerifiedOnOwner();
+    try expectVerifiedByJob();
     return OwnerVerified.of(held.service.certifier.?);
 }
 
@@ -7874,14 +7929,23 @@ fn sliceVerified(refused: bool) !SliceVerified {
     defer if (!refused) owner.verifier.attach(run.session.mailbox);
     refuseVerifierThreads();
     defer restoreVerifierThreads();
+    owner.probe.child_cpu = null;
     for (0..64) |_| {
         if (!try fundSlice(owner)) break;
         var frame = std.heap.ArenaAllocator.init(parent);
         defer frame.deinit();
         try std.testing.expectEqual(.progressed, try run.session.advance(frame.allocator()));
-        try std.testing.expect(!owner.verifier.running());
+        if (!refused) {
+            try std.testing.expect(!owner.verifier.running());
+            continue;
+        }
+        if (JobThreads.refusing[@backingInt(Jobs.Site.verification)]) {
+            try std.testing.expectEqual(null, owner.probe.child_cpu);
+            try refusalPassed();
+        }
+        _ = try run.settled();
     } else return error.ReplayDidNotFinish;
-    if (refused) try expectVerifiedOnOwner();
+    if (refused) try expectVerifiedByJob();
     const after = try owner.pairState(pair);
     const settled = try owner.ledger(run.job.task);
     const queued = try owner.jobs(parent);
@@ -7897,14 +7961,14 @@ fn sliceVerified(refused: bool) !SliceVerified {
     };
 }
 
-fn expectVerifiedInline() !void {
+fn expectDeferredJobs() !void {
     try std.testing.expectEqualDeep(try probationVerified(false), try probationVerified(true));
     try std.testing.expectEqualDeep(try holdVerified(false), try holdVerified(true));
     try std.testing.expectEqualDeep(try sliceVerified(false), try sliceVerified(true));
 }
 
-test "native_certification. a refused verifier start verifies inline as a sessionless owner does" {
-    expectVerifiedInline() catch |err| {
+test "native_jobs. a refused start defers and later runs as a job, never on the owner thread" {
+    expectDeferredJobs() catch |err| {
         std.debug.print("refused verifier start: {s}\n", .{@errorName(err)});
         return err;
     };

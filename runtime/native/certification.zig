@@ -2408,7 +2408,10 @@ pub const Owner = struct {
             stored,
             attempt.record,
             self.namespace.replays.grant(.of(attempt.key)),
-        )) orelse return false;
+        )) orelse {
+            try self.waiting.put(self.allocator, subject.task, {});
+            return true;
+        };
         launched.ticket.setup = self.cpu() -| started;
         return true;
     }
@@ -2431,6 +2434,7 @@ pub const Owner = struct {
                 .record = captured,
                 .cursor = &.{},
                 .fuel = std.math.maxInt(u64),
+                .burn = if (builtin.is_test) self.probe.burn else 0,
                 .measure = replay_seam.measuring(self.observer),
             },
             .cpu_us = grant.cpu_us,
@@ -3247,12 +3251,6 @@ pub const Owner = struct {
         return true;
     }
 
-    fn probateReserved(self: *Owner, selected: Job) !void {
-        const resolved = try self.resolve(selected);
-        if (resolved == .unavailable) return self.restoreProbation(selected, 0);
-        try self.verifyReserved(selected, resolved, self.now());
-    }
-
     fn verifyReserved(self: *Owner, selected: Job, resolved: Resolved, started: u64) !void {
         const compared = switch (resolved) {
             .prepared => |prepared| try self.replayJob(prepared, selected),
@@ -3292,8 +3290,8 @@ pub const Owner = struct {
             .run = .{ .probation = selected },
         }, self.wholeInput(key, job.pair.artifact, stored, captured, grant)) orelse {
             replays.release(job.key);
-            try self.probateReserved(selected);
-            return true;
+            try self.restoreProbation(selected, 0);
+            return false;
         };
         launched.ticket.setup = self.cpu() -| started;
         return true;
@@ -3454,10 +3452,7 @@ pub const Owner = struct {
         else
             self.allocator;
         var result = self.runSlice(receiver, job, right, started) catch |err| switch (err) {
-            error.OutOfMemory, error.WorkerUnavailable => runner.Finished{
-                .output = .{ .retry = .operational },
-                .child_cpu = 0,
-            },
+            error.OutOfMemory, error.WorkerUnavailable => operational,
             else => return err,
         };
         defer if (result.output == .cursor) receiver.free(result.output.cursor.bytes);
@@ -3485,35 +3480,39 @@ pub const Owner = struct {
         defer scratch.deinit();
         return switch (try self.sliceInput(scratch.allocator(), job, right, started)) {
             .finished => |done| done,
-            .ready => |ready| runner.run(receiver, ready.replay, ready.cpu_us, ready.stalls),
+            .ready => |ready| runner.runUntil(
+                receiver,
+                ready.replay,
+                ready.cpu_us,
+                ready.stalls,
+                &self.verifier.stopping,
+            ),
         };
     }
 
     fn issueSlice(self: *Owner, run: Adaptive, started: u64) !bool {
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
-        switch (try self.sliceInput(scratch.allocator(), run.job, run.right, started)) {
-            .finished => |done| {
-                var job = run.job;
-                var right = run.right;
-                const parent = self.cpu() -| started;
-                self.serve(try self.reconcile(&job, &right, done, parent, run.closed));
-                return false;
-            },
-            .ready => |ready| {
-                const launched = try self.verifier.start(.{
-                    .setup = 0,
-                    .issued = self.now(),
-                    .run = .{ .adaptive = run },
-                }, ready) orelse {
-                    try self.sliceOnOwner(run, started);
-                    return false;
-                };
+        const a = scratch.allocator();
+        const done = switch (try self.sliceInput(a, run.job, run.right, started)) {
+            .finished => |finished| finished,
+            .ready => |ready| if (try self.verifier.start(.{
+                .setup = 0,
+                .issued = self.now(),
+                .run = .{ .adaptive = run },
+            }, ready)) |launched| {
                 launched.ticket.setup = self.cpu() -| started;
                 return true;
-            },
-        }
+            } else operational,
+        };
+        var job = run.job;
+        var right = run.right;
+        const parent = self.cpu() -| started;
+        self.serve(try self.reconcile(&job, &right, done, parent, run.closed));
+        return false;
     }
+
+    const operational: runner.Finished = .{ .output = .{ .retry = .operational }, .child_cpu = 0 };
 
     fn settleSlice(self: *Owner, run: Adaptive, parent: u64, finished: runner.Finished) !void {
         defer self.namespace.replay_active.store(0, .release);
