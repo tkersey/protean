@@ -4722,7 +4722,7 @@ fn capturedRefusal(
         .quantum = 256,
         .checkpoint = .receipt,
     });
-    if (refused.result) |published| {
+    if (refused) |published| {
         a.free(published.outcome.encoded);
         if (published.checkpoint) |checkpoint| a.free(checkpoint.state);
         return error.ExpectedSemanticRefusal;
