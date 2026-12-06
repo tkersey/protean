@@ -129,34 +129,34 @@
   },
   "world": {
     "repository": "tkersey/kosmos",
-    "commit": "570419bc3e20e4a4061dced168540881d88b3b8e",
-    "gitTree": "ff44211fc595f67ec1a3318f088b0780933d4c21",
+    "commit": "421fc57cf9ba00bffbc519cb193675b4dbe3a77f",
+    "gitTree": "de0e880debd2ebaa6a20303c4159544540591620",
     "version": "10.0.0",
     "source": {
-      "inventorySha256": "b6e312d0926565566afed8d805c1d65f2ba9da4da54857fb167f1f94813c0a8e",
+      "inventorySha256": "7e682a39b084486f472034c59745c91d4b0c940f523c81758ad875a2ef4f6efb",
       "entries": 533,
-      "bytes": 7871556
+      "bytes": 7877375
     },
     "archive": {
-      "url": "https://github.com/tkersey/kosmos/archive/570419bc3e20e4a4061dced168540881d88b3b8e.tar.gz",
-      "sha256": "78602353ad4b043320c6f560049f884496b2249e49ad1c2f0ded9df0fce65d72",
-      "bytes": 2053356,
+      "url": "https://github.com/tkersey/kosmos/archive/421fc57cf9ba00bffbc519cb193675b4dbe3a77f.tar.gz",
+      "sha256": "410694d6c32fa79773fcfe2aa9994430bc13a9cc62af3d3356de428f3fc13948",
+      "bytes": 2054185,
       "origin": "GitHub commit archive authenticated against the complete Git tree."
     },
     "authentication": "Complete public archive paths, Git blob identities and executable modes authenticated against the recorded Git tree.",
     "package": {
-      "zigHash": "kosmos-10.0.0-vcJNB13PdQBbT-QTsTpdYQK8GoxajGVK3l6iPuRr7xgg",
+      "zigHash": "kosmos-10.0.0-vcJNBxjmdQBhtr-bQUlA5W5buitIvHPrahmT5thqawwD",
       "defaultProfile": "zig-managed",
       "profiles": {
         "zig-managed": {
-          "inventorySha256": "ba3a1c66681d032856b39f30dfc0f27590bba7e7bb2091a7e4bc9b99e5e0bb68",
+          "inventorySha256": "ad5d7058a45fede01fadd48977f170b526a096f4ead89893af30dad22f73427e",
           "entries": 501,
-          "bytes": 7720797
+          "bytes": 7726616
         },
         "archive-extracted": {
-          "inventorySha256": "5aa69fa2880e8447ab0932709eb0094c4146a66de4a6b89fd0a4a7bbc7bdedd6",
+          "inventorySha256": "9d5f040fc56c049b81553491614241e5fb1581a7fc168bf1d52623d62871d627",
           "entries": 501,
-          "bytes": 7720797
+          "bytes": 7726616
         }
       }
     }
