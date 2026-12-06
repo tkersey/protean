@@ -10426,6 +10426,7 @@ fn controllerMicroprogress(comptime moving: bool) !void {
     try fixture.cancelProgress();
     if (moving) return;
     try fixture.retryPublication();
+    try fixture.lostPublication();
     try fixture.deferredPublications();
 }
 
@@ -10922,6 +10923,42 @@ const ControllerMicroprogressFixture = struct {
             try std.testing.expect(active.root_control == null);
             try std.testing.expect(!active.driver.root.awaitingPublication());
         }
+    }
+
+    fn lostPublication(self: *ControllerMicroprogressFixture) !void {
+        for (0..256) |_| {
+            if (try self.imported.pump(self.frame) == .idle) break;
+        } else return error.TurnNotSettled;
+        const lost = try self.imported.submit(self.frame, "lost-cut-publication", 12);
+        const id = lost.receipt.task;
+        try self.handImportedRoot(id);
+        try self.finishPhysicalCut();
+        self.launch.witness().failPublication();
+        try std.testing.expectError(error.UnsupportedProducer, self.imported.pump(self.frame));
+        try std.testing.expect(!self.destination.store.fenced);
+        try std.testing.expectEqual(id, self.imported.active.?.task);
+        try self.imported.park(self.frame);
+        try std.testing.expect(!try rootPending(&self.destination, self.frame, id));
+        try self.closeDestination();
+        try self.openDestination(self.path, self.destination_profile);
+        var reopened = try self.imported.task(self.frame, id);
+        defer reopened.deinit();
+        try std.testing.expectEqual(0, reopened.value.execution_revision);
+        const revision = reopened.value.revision;
+        _ = try self.imported.resumeTask(self.frame, "lost-cut-resume", id, revision);
+        for (0..64) |_| {
+            var current = try self.imported.task(self.frame, id);
+            defer current.deinit();
+            if (current.value.execution_revision != 0) break;
+            try std.testing.expect(try self.imported.pump(self.frame) != .idle);
+        } else return error.TurnNotSettled;
+        var published = try self.imported.task(self.frame, id);
+        defer published.deinit();
+        const retried = self.retried.value;
+        try std.testing.expectEqual(retried.execution_revision, published.value.execution_revision);
+        try std.testing.expectEqualDeep(retried.checkpoint, published.value.checkpoint);
+        try std.testing.expectEqualDeep(retried.outcome, published.value.outcome);
+        try std.testing.expect(!self.destination.store.fenced);
     }
 
     fn deferredPublications(self: *ControllerMicroprogressFixture) !void {
@@ -11753,7 +11790,7 @@ test "root drive faults retry without a fence and post-drive storage faults fenc
 }
 
 fn driveFaultLaw() !void {
-    var reference: ?[4]SettledCut = null;
+    var reference: ?[5]SettledCut = null;
     for ([_]evaluator.Realization{ .core, .direct, .lockstep }) |selected| {
         errdefer std.debug.print("settled drive faults diverged: {s}\n", .{@tagName(selected)});
         const cuts = try settledFaults(selected);
@@ -12070,11 +12107,11 @@ const RootDriveProbe = struct {
 
 const SettledFault = enum { frame, service };
 
-fn settledFaults(selected: evaluator.Realization) ![4]SettledCut {
+fn settledFaults(selected: evaluator.Realization) ![5]SettledCut {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fairRealizationOwner(&fixture, selected);
-    var cuts: [4]SettledCut = undefined;
+    var cuts: [5]SettledCut = undefined;
     const clean = try settledFairReply(&fixture, "settled-clean");
     const clean_pending = try fairOccurrence(&fixture, clean);
     try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
@@ -12093,6 +12130,11 @@ fn settledFaults(selected: evaluator.Realization) ![4]SettledCut {
     try storageFaultSettledDrive(&fixture);
     try recoverSettled(&fixture, id, "resume-storage");
     cuts[3] = try settledCut(&fixture, id, pending);
+    const lost = try settledFairReply(&fixture, "settled-published");
+    const lost_pending = try fairOccurrence(&fixture, lost);
+    try publicationFaultSettledDrive(&fixture, lost);
+    try reopenSettled(&fixture, lost, "resume-published");
+    cuts[4] = try settledCut(&fixture, lost, lost_pending);
     return cuts;
 }
 
@@ -12154,6 +12196,17 @@ fn storageFaultSettledDrive(fixture: *FairSchedulingFixture) !void {
     try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
 }
 
+fn publicationFaultSettledDrive(fixture: *FairSchedulingFixture, id: [16]u8) !void {
+    const head = fixture.namespace.store.head;
+    const pending = try fairOccurrence(fixture, id);
+    fixture.launch.witness().failPublication();
+    try std.testing.expectError(error.UnsupportedProducer, fixture.service.pump(fixture.frame));
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
+    try std.testing.expectEqualDeep(pending, try fairOccurrence(fixture, id));
+    try fixture.service.park(fixture.frame);
+}
+
 fn recoverSettled(fixture: *FairSchedulingFixture, id: [16]u8, operation: []const u8) !void {
     const head = fixture.namespace.store.head;
     const effects = .{ FairCapture.preparations, FairCapture.acquisitions };
@@ -12161,6 +12214,10 @@ fn recoverSettled(fixture: *FairSchedulingFixture, id: [16]u8, operation: []cons
     try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
     try std.testing.expectEqual(effects[0], FairCapture.preparations);
     try std.testing.expectEqual(effects[1], FairCapture.acquisitions);
+    try reopenSettled(fixture, id, operation);
+}
+
+fn reopenSettled(fixture: *FairSchedulingFixture, id: [16]u8, operation: []const u8) !void {
     try fixture.service.close(fixture.frame);
     fixture.service_live = false;
     try fixture.namespace.close();

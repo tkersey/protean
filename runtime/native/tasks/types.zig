@@ -493,6 +493,12 @@ pub const Resident = union(enum) {
         };
     }
 
+    pub fn live(self: Resident) bool {
+        return switch (self) {
+            .root => |root| root.live(),
+            .work => |driver| driver.live(),
+        };
+    }
     pub fn retire(self: Resident) !void {
         switch (self) {
             .root => |root| try root.retire(),

@@ -391,6 +391,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn retainRootOperation(self: *Self, a: std.mem.Allocator) !void {
             const active = self.active orelse return;
+            if (!active.driver.live()) return;
             if (active.subject == .residual)
                 return retainResidualOperation(self, a, active);
             if (active.subject != .root or active.root_control == null) return;

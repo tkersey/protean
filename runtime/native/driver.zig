@@ -129,6 +129,8 @@ const unobserved: Observation = if (watching) null else {};
 const Counted = if (watching) bool else void;
 const uncounted: Counted = if (watching) false else {};
 const Retired = if (watching) ?kosmos.Diagnostics.Statistics else void;
+const Fault = if (watching) bool else void;
+const unfaulted: Fault = if (watching) false else {};
 const unretired: Retired = if (watching) null else {};
 
 pub const Meter = struct {
@@ -234,6 +236,7 @@ const Storage = struct {
     omission: ?Omission = null,
     custody: ?Certification.Key = null,
     evidence: ?[]u8 = null,
+    lost: bool = false,
     watch: Watch = unwatched,
     counted: Counted = uncounted,
 
@@ -883,14 +886,13 @@ pub const Driver = opaque {
             };
         };
         const checkpoint = published.checkpoint.?;
-        kosmos.ownProducer(published.producer) catch |err| {
-            output.free(published.outcome.encoded);
-            owner.parent.free(checkpoint.state);
-            if (published.evidence) |sealed| owner.parent.free(sealed.record);
-            return err;
-        };
         self.clearReceipt();
         owner.checkpoint = checkpoint;
+        const settled = self.accepted(published) catch |err| {
+            output.free(published.outcome.encoded);
+            try self.lose();
+            return err;
+        };
         if (owner.segment_origin) |*origin| {
             origin.input = referenceOf(checkpoint.state);
             origin.initial = false;
@@ -909,8 +911,31 @@ pub const Driver = opaque {
             .trace = published.trace,
             .guest_work = published.guest_work,
             .segment = segment,
-            .certified = try self.certified(published.evidence),
+            .certified = settled,
         };
+    }
+    fn accepted(self: *Driver, published: kosmos.Publication) !?Certified {
+        const settled = try self.certified(published.evidence);
+        try self.ownPublished(published.producer);
+        return settled;
+    }
+    fn lose(self: *Driver) !void {
+        try self.discard();
+        self.storage().lost = true;
+    }
+    pub fn live(self: *Driver) bool {
+        return self.storage().live;
+    }
+    fn ended(self: *Driver) !void {
+        if (!self.storage().lost) return error.InvalidState;
+    }
+
+    fn ownPublished(self: *Driver, producer: kosmos.ProducingRoot) !void {
+        if (comptime watching) if (self.storage().watch) |watched| if (watched.roots.fault) {
+            watched.roots.fault = false;
+            return error.UnsupportedProducer;
+        };
+        try kosmos.ownProducer(producer);
     }
 
     fn publishMetered(
@@ -1136,7 +1161,7 @@ pub const Driver = opaque {
     }
     pub fn close(self: *Driver) !void {
         const owner = self.storage();
-        if (!owner.live) return error.InvalidState;
+        if (!owner.live) return self.ended();
         const before = self.retiring();
         try owner.host().close(owner.resident);
         self.keepStatistics(before, .released);
@@ -1144,7 +1169,7 @@ pub const Driver = opaque {
     }
     pub fn discard(self: *Driver) !void {
         const owner = self.storage();
-        if (!owner.live) return error.InvalidState;
+        if (!owner.live) return self.ended();
         try owner.host().discardResident(owner.resident);
         self.keepStatistics(unretired, .released);
         try self.finish();
@@ -1161,7 +1186,7 @@ pub const Driver = opaque {
     /// an explicitly nondurable demo. A failure leaves the resident owned/live.
     pub fn retire(self: *Driver) !void {
         const owner = self.storage();
-        if (!owner.live) return error.InvalidState;
+        if (!owner.live) return self.ended();
         const before = self.retiring();
         const ending = try retireResident(owner.host(), owner.resident, owner.parent, .{
             .capsule = owner.capsule,
@@ -1191,6 +1216,7 @@ const RootsStorage = struct {
     observer: Observation = unobserved,
     pace: Pace = default_pace,
     retired: Retired = unretired,
+    fault: Fault = unfaulted,
 };
 
 const Pace = if (watching) u64 else void;
@@ -1567,6 +1593,9 @@ pub const Root = opaque {
     pub fn attemptOpen(self: *Root) bool {
         return self.storage().driver.attemptOpen();
     }
+    pub fn live(self: *Root) bool {
+        return self.storage().driver.live();
+    }
     pub fn parkCapsule(
         self: *Root,
         a: std.mem.Allocator,
@@ -1648,7 +1677,7 @@ pub const Root = opaque {
     }
     fn observeHome(self: *Root) !void {
         const owner = self.storage();
-        if (homeOf(owner) == .core or owner.core_episode) return;
+        if (homeOf(owner) == .core or owner.core_episode or !owner.driver.live()) return;
         if (try owner.driver.realization() != .core) return;
         if (owner.roots.strict) return error.UndeclaredRealizationFallback;
         owner.roots.fallbacks += 1;
@@ -1796,6 +1825,9 @@ pub const Witness = opaque {
     }
     pub fn convertUndeclared(_: *Witness, root: *Root) !void {
         _ = try root.storage().driver.runtimeBinding();
+    }
+    pub fn failPublication(self: *Witness) void {
+        if (comptime watching) self.roots().fault = true;
     }
     pub fn finishCut(_: *Witness, root: *Root) !void {
         const owner = root.storage();
@@ -2328,6 +2360,7 @@ const CountedCapture = struct {
     surrendered: u32 = 0,
     released: u32 = 0,
     refused: u32 = 0,
+    refusal: ?anyerror = null,
 
     fn certifier(self: *CountedCapture) Certifier {
         return .{
@@ -2352,6 +2385,7 @@ const CountedCapture = struct {
     }
     fn surrender(context: *anyopaque, _: Subject, _: Certification.Key) anyerror!void {
         counted(context).surrendered += 1;
+        if (counted(context).refusal) |err| return err;
     }
     fn releaseKey(context: *anyopaque, _: Certification.Key) void {
         counted(context).released += 1;
@@ -2399,4 +2433,120 @@ test "a physical failure drops an armed capture as an omission and reserves its 
     try std.testing.expectEqual(1, capture.surrendered);
     try std.testing.expectEqual(1, capture.released);
     try std.testing.expectEqual(0, capture.refused);
+}
+
+const Loss = enum { surrender, producer };
+
+test "post-publication failures" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .core);
+    defer launched.close() catch |err| {
+        std.debug.panic("lost roots close failed: {s}", .{@errorName(err)});
+    };
+    const host = kosmos.recordingHost(launched.roots.host());
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err| {
+        std.debug.panic("lost certifier detach failed: {s}", .{@errorName(err)});
+    };
+    const runtime = try foreignRuntime(a, host);
+    defer releaseRuntime(host, runtime);
+    for ([_]Loss{ .surrender, .producer }) |loss| {
+        for ([_]Origin{ .program, .selected }) |origin| {
+            try expectLostRoot(a, launched, &image, runtime, origin, loss);
+        }
+        try expectLostDriver(a, launched, loss);
+    }
+}
+
+fn lossCapture(loss: Loss) CountedCapture {
+    return .{ .refusal = if (loss == .surrender) error.OutOfMemory else null };
+}
+
+fn lossError(loss: Loss) anyerror {
+    return if (loss == .surrender) error.OutOfMemory else error.UnsupportedProducer;
+}
+
+fn loseAttempt(a: std.mem.Allocator, witness: *Witness, driver: *Driver, loss: Loss) !void {
+    const owner = driver.storage();
+    if (loss == .producer) return witness.failPublication();
+    try driver.arm();
+    const armed = owner.armed orelse return error.CaptureNotArmed;
+    const taken = try Certification.takeRecord(owner.host(), owner.resident, a, armed.key);
+    if (taken) |record| a.free(record);
+}
+
+fn expectLostCapture(capture: CountedCapture, loss: Loss) !void {
+    try std.testing.expectEqual(@intFromBool(loss == .surrender), capture.surrendered);
+    try std.testing.expectEqual(1, capture.released);
+    try std.testing.expectEqual(0, capture.refused);
+}
+
+fn expectLostRoot(
+    a: std.mem.Allocator,
+    launched: Launched,
+    image: []const u8,
+    runtime: kosmos.RuntimeArtifact,
+    origin: Origin,
+    loss: Loss,
+) !void {
+    var capture = lossCapture(loss);
+    const owned: Owned = .{ .certifier = capture.certifier(), .subject = .{ .task = @splat(5) } };
+    const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
+    const root = switch (origin) {
+        .program => try launched.roots.start(a, @splat(5), instance, .{ .certified = owned }),
+        .selected => try launched.roots.startSelected(
+            a,
+            @splat(5),
+            .of(image),
+            instance,
+            runtime,
+            .{ .certified = owned },
+        ),
+    };
+    defer root.destroy() catch |err| {
+        std.debug.panic("lost root destruction failed: {s}", .{@errorName(err)});
+    };
+    try std.testing.expectEqual(origin, root.storage().origin);
+    try root.begin(.{ .control = .none, .quantum = 256 });
+    if (origin == .selected) {
+        try root.hand();
+        try launched.witness.finishCut(root);
+    }
+    try loseAttempt(a, launched.witness, root.storage().driver, loss);
+    try std.testing.expectError(lossError(loss), root.step(a));
+    try std.testing.expectError(error.InvalidState, root.step(a));
+    try std.testing.expectError(error.InvalidState, root.retainTurn(.{
+        .execution = @splat(1),
+        .custody = @splat(2),
+        .publication = null,
+    }));
+    try root.retire();
+    try expectLostCapture(capture, loss);
+}
+
+fn expectLostDriver(a: std.mem.Allocator, launched: Launched, loss: Loss) !void {
+    var capture = lossCapture(loss);
+    const owned: Owned = .{ .certifier = capture.certifier(), .subject = .{ .task = @splat(6) } };
+    const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
+    const roots = launched.roots.storage();
+    const driver = try Driver.startReference(a, roots.program, instance, .{ .certified = owned });
+    defer driver.destroy() catch |err| {
+        std.debug.panic("lost driver destruction failed: {s}", .{@errorName(err)});
+    };
+    driver.watch(roots, @splat(6));
+    try driver.beginAdvance(.none, 256);
+    for (0..cut_pumps_max) |_| {
+        if (try driver.pumpCut(root_base_quantum)) break;
+    } else return error.UnfinishedTurn;
+    try loseAttempt(a, launched.witness, driver, loss);
+    try std.testing.expectError(lossError(loss), driver.drive(a, .none, 0));
+    try std.testing.expectError(error.InvalidState, driver.drive(a, .none, 0));
+    try std.testing.expectError(error.InvalidState, driver.retainCapsule(.{
+        .execution = @splat(1),
+        .custody = @splat(2),
+        .publication = null,
+    }));
+    try driver.retire();
+    try expectLostCapture(capture, loss);
 }
