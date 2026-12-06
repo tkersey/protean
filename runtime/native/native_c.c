@@ -4,6 +4,7 @@
 #endif
 #include "native_c.h"
 #include <errno.h>
+#include <limits.h>
 #include <string.h>
 
 int protean_native_fd_path(int fd, char *out, size_t capacity) {
@@ -450,6 +451,20 @@ int protean_native_pipe(int *fds) {
 #else
     return pipe2(fds, O_CLOEXEC);
 #endif
+}
+
+FILE *protean_native_spool(void) {
+    const char *directory = getenv("TMPDIR");
+    if (directory == NULL || directory[0] == 0) directory = "/tmp";
+    char path[PATH_MAX];
+    int length = snprintf(path, sizeof(path), "%s/protean-spool-XXXXXX", directory);
+    if (length < 0 || (size_t)length >= sizeof(path)) return NULL;
+    int fd = mkostemp(path, O_CLOEXEC);
+    if (fd == -1) return NULL;
+    unlink(path);
+    FILE *stream = fdopen(fd, "w+");
+    if (stream == NULL) close(fd);
+    return stream;
 }
 
 static int protean_replay_default_handlers(const struct sigaction *action) {

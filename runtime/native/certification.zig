@@ -945,11 +945,7 @@ const CaptureSpool = struct {
 
     fn append(self: *CaptureSpool, io: std.Io, bytes: []const u8) !u64 {
         if (self.stream == null) {
-            const stream = c.tmpfile() orelse return error.StorageUnavailable;
-            errdefer _ = c.fclose(stream);
-            if (c.fcntl(c.fileno(stream), c.F_SETFD, c.FD_CLOEXEC) < 0)
-                return error.StorageUnavailable;
-            self.stream = stream;
+            self.stream = c.protean_native_spool() orelse return error.StorageUnavailable;
         }
         const offset = self.end;
         const end = try std.math.add(u64, offset, bytes.len);

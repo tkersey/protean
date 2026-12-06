@@ -39,6 +39,7 @@ int protean_native_full_sync(int fd);
 void protean_native_spawn_begin(void);
 void protean_native_spawn_end(void);
 int protean_native_pipe(int *fds);
+FILE *protean_native_spool(void);
 struct protean_replay_child { int pid; int channel; int restricted; };
 #define PROTEAN_REPLAY_FOREIGN_EXIT 125
 #define PROTEAN_REPLAY_FOREIGN 4
