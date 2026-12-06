@@ -5104,6 +5104,129 @@ test "workspace commands cancel a derived runtime's work after revocation" {
     try withContextOwner(cancelledAfterRevocation);
 }
 
+fn authoredWork(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "authored-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const whole = try startedWork(service, a, task, start, "authored-whole");
+    const sliced = try startedWork(service, a, task, start, "authored-sliced");
+    const parked = try startedWork(service, a, task, start, "authored-parked");
+    const cancelled = try startedWork(service, a, task, start, "authored-cancelled");
+    const finished = try pumpFinished(service, a, task, whole, 1048576);
+    try parkAtOuterOperation(service, a, task, parked);
+    try service.park(a);
+    const slices = try pumpFinished(service, a, task, sliced, 256);
+    try std.testing.expect(slices.pumps > finished.pumps);
+    try expectSameRun(finished.work, slices.work);
+    try expectSameRun(finished.work, (try pumpFinished(service, a, task, parked, 1048576)).work);
+    try cancelRevoked(service, a, task, cancelled);
+    const ended = (try service.workspaceWork(a, task, cancelled)).value;
+    try std.testing.expectEqual(.cancelled, ended.outcome_kind);
+    try expectSpinRefused(service, a, authored);
+}
+
+fn spin(b: *source.Builder) !source.Module {
+    const u = try b.scalar(u64);
+    const recur = try b.declare(&.{u}, u, &.{}, &.{});
+    const entry = try b.declare(&.{u}, u, &.{}, &.{});
+    const again = try b.reference(b.parameter(recur, 0));
+    try b.define(recur, try b.term(.{ .call = .{ .function = recur, .arguments = &.{again} } }));
+    const start = try b.reference(b.parameter(entry, 0));
+    try b.define(entry, try b.term(.{ .call = .{ .function = recur, .arguments = &.{start} } }));
+    return b.module(entry, try b.scalar(void));
+}
+
+fn expectSpinRefused(service: anytype, a: std.mem.Allocator, authored: []const u8) !void {
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    var lowered = try horos.source.lower(a, try spin(&builder));
+    defer lowered.deinit();
+    const image = try a.alloc(u8, try data.program_image.encodedLength(lowered.image()));
+    _ = try data.program_image.encode(a, lowered.image(), image);
+    const package = service.roots.host();
+    const host = native.kosmos.recordingHost(package);
+    const runtime = try host.admitRuntime(a, authored, native.testing.digest(authored));
+    defer support.expectCleanup(host.releaseRuntime(runtime));
+    const input = try contracts.encodeOwned(u64, a, 1);
+    const driver = try native.evaluator.Driver.openSelected(
+        a,
+        package,
+        .of(image),
+        .{ .initial_args = input },
+        runtime,
+        .parked,
+    );
+    defer support.expectCleanup(driver.destroy());
+    for (0..2) |_|
+        try std.testing.expectError(error.Limit, driver.drive(a, .none, std.math.maxInt(u64)));
+    try driver.beginAdvance(.none, std.math.maxInt(u64));
+    for (0..4) |_|
+        try std.testing.expect(try driver.pump(native.evaluator.root_base_quantum) == .suspended);
+    try driver.discard();
+}
+
+fn startedWork(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    start: contracts.workspace.Command,
+    id: []const u8,
+) ![32]u8 {
+    const started = try service.workspaceCommand(a, id, task, start);
+    try std.testing.expectEqual(.observed, started.disposition);
+    const observed = (try native.json.parse(a, started.observation_json.bytes, .{})).value;
+    const work = native.json.get(observed, "work") orelse return error.MissingWork;
+    return nativeIdentity(try native.values.fromJson(contracts.workspace.Ref, a, work));
+}
+
+const Finished = struct { work: native.workspace.Work, pumps: usize };
+
+fn pumpFinished(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    base_quantum: u64,
+) !Finished {
+    for (0..1 << 14) |pumps| {
+        const current = (try service.workspaceWork(a, task, id)).value;
+        if (current.terminal()) return .{ .work = current, .pumps = pumps };
+        const operation = try std.fmt.allocPrint(a, "pump-{x}-{d}", .{ id[0..4], pumps });
+        _ = try service.workspacePump(a, operation, task, .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = current.execution_revision,
+                .control_revision = current.control_revision,
+            },
+            .base_quantum = base_quantum,
+        });
+    }
+    return error.UnfinishedWork;
+}
+
+fn expectSameRun(expected: native.workspace.Work, actual: native.workspace.Work) !void {
+    try std.testing.expectEqual(.completed, actual.outcome_kind);
+    try std.testing.expectEqualDeep(expected.outcome, actual.outcome);
+    try std.testing.expectEqualDeep(expected.checkpoint, actual.checkpoint);
+    try std.testing.expectEqual(expected.execution_revision, actual.execution_revision);
+    try std.testing.expectEqual(expected.guest_work, actual.guest_work);
+}
+
+test "workspace commands run an approved authored root's work across slices, a park and a cancel" {
+    try withContextOwner(authoredWork);
+}
+
 fn switchedTurnArmed(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;

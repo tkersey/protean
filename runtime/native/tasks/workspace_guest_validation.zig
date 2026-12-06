@@ -20,7 +20,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             guest_segment_proofs.retain(key);
         }
 
-        const inspectionRuntime = Inspection.inspectionRuntime;
+        const executionRuntime = Inspection.executionRuntime;
         const samePublication = Access.samePublication;
         const store = Lifecycle.store;
         const validateHistoricalOccurrence = Replay.validateHistoricalOccurrence;
@@ -225,30 +225,40 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             };
                 }
 
-                fn replay(ctx: *@This(), prepared: kosmos.Prepared, fact_key: state.Digest) !void {
+                fn replay(
+                    ctx: *@This(),
+                    executable: task_types.Executable,
+                    fact_key: state.Digest,
+                ) !void {
                     const host = ctx.self.recordingHost();
+                    const grant = executable.grant();
                     const execution = if (ctx.initial_checkpoint) |checkpoint|
                         try host.restore(
-                            prepared,
+                            executable.prepared,
                             ctx.self.allocator,
                             checkpoint,
-                            kosmos.stored_producer,
-                            null,
+                            executable.producer,
+                            grant,
                         ).result
                     else
                         try host.start(
-                            prepared,
+                            executable.prepared,
                             ctx.self.allocator,
                             try store(ctx.self).object(ctx.a, ctx.work.input, null),
-                            null,
+                            grant,
                         ).result;
                     defer host.discardResident(execution) catch
                         @panic("invalid validation candidate");
+                    const options: kosmos.Publish = .{
+                        .quantum = ctx.quantum,
+                        .checkpoint = .receipt,
+                        .base_transitions = grant,
+                    };
                     const finished = try host.publish(
                         execution,
                         .{ .encoded = ctx.a },
                         ctx.control,
-                        .{ .quantum = ctx.quantum, .checkpoint = .receipt },
+                        options,
                     ).result;
                     const receipt = finished.checkpoint.?;
                     defer ctx.self.allocator.free(receipt.state);
@@ -276,9 +286,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     else
                         ctx.work.input;
                     const host = ctx.self.recordingHost();
-                    const prepared =
-                        try inspectionRuntime(ctx.self, ctx.self.allocator, ctx.work);
-                    defer task_types.releasePrepared(host, prepared);
+                    const executable =
+                        try executionRuntime(ctx.self, ctx.self.allocator, ctx.work);
+                    defer task_types.releasePrepared(host, executable.prepared);
                     const segment_fact = guestSegmentFact(.{
                         .input = .{
                             .digest = input_reference.digest,
@@ -288,7 +298,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             .digest = program.value.description.image.digest,
                             .bytes = program.value.description.image.bytes,
                         },
-                        .runtime = try task_types.preparedIdentity(host, prepared),
+                        .runtime = try task_types.preparedIdentity(host, executable.prepared),
                         .initial = ctx.prior == null,
                         .control = storage.digest(encoded_control),
                         .quantum = ctx.quantum,
@@ -300,7 +310,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         segment_fact,
                         ctx.work.outcome,
                     )) return;
-                    try ctx.replay(prepared, fact_key);
+                    try ctx.replay(executable, fact_key);
                 }
             };
         }

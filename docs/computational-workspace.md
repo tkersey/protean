@@ -401,6 +401,8 @@ The operator's current application configuration may contain:
 Omission or `null` grants no selected-runtime trust, including built-in
 specializations. Roots come from operator approval of the actual source summary;
 proposals cannot select new trust roots.
+Each Kosmos call on an approved source root gets a fresh allowance of 4,194,304
+base transitions.
 The existing build/run and realization permissions still apply. The policy
 participates in the frozen profile identity, while native trust is taken only
 from explicit current launch configuration. Reopening or importing profile bytes

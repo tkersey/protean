@@ -21,7 +21,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const compatibleApplication = Admission.compatibleApplication;
         const compilerReference = Compiler.compilerReference;
         const controllerRuntimeAt = Realization.controllerRuntimeAt;
-        const inspectionRuntime = Inspection.inspectionRuntime;
+        const executionRuntime = Inspection.executionRuntime;
         const occurrenceImage = Root.occurrenceImage;
         const prepareCompilerFacts = Compiler.prepareCompilerFacts;
         const record = Records.record;
@@ -542,6 +542,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             host: *kosmos.Host,
             a: std.mem.Allocator,
             candidate: kosmos.Resident,
+            grant: ?u64,
             selected: kosmos.RuntimeArtifact,
             record_value: kosmos.Capsule.Record,
             expected: kosmos.Instrumentation.Output,
@@ -552,14 +553,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const guest = record_value.guest.identity;
             const manifest = try host.runtimeManifest(selected, a);
             defer a.free(manifest.text);
-            const binding = try host.runtimeBinding(candidate, null).result;
+            const binding = try host.runtimeBinding(candidate, grant).result;
             if (!std.meta.eql(expected.source, manifest.source) or
                 !std.meta.eql(expected.realization, try host.artifactIdentity(selected)) or
                 !std.meta.eql(expected.guest, guest) or
                 expected.guest_revision != binding.guest_revision)
                 return error.InvalidArchive;
-            try host.beginAdvance(candidate, .none, 0, null).result;
-            const observation = try host.pump(candidate, std.math.maxInt(u64)).result;
+            try host.beginAdvance(candidate, .none, 0, grant).result;
+            const observation = try host.pump(candidate, grant orelse std.math.maxInt(u64)).result;
             if (observation != .cut or
                 observation.cut.guest_work != 0 or
                 !std.meta.eql(observation.cut.trace, recorded.trace)) return error.InvalidArchive;
@@ -1087,28 +1088,28 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             checked: *SnapshotValidation,
         ) !void {
             const host = self.recordingHost();
-            const prepared = try inspectionRuntime(self, self.allocator, value);
-            defer task_types.releasePrepared(host, prepared);
+            const executable = try executionRuntime(self, self.allocator, value);
+            defer task_types.releasePrepared(host, executable.prepared);
             const checkpoint = try store(self).object(a, value.checkpoint, null);
             defer a.free(checkpoint);
             const candidate = try host.restore(
-                prepared,
+                executable.prepared,
                 self.allocator,
                 checkpoint,
-                kosmos.stored_producer,
-                null,
+                executable.producer,
+                executable.grant(),
             ).result;
             defer host.discardResident(candidate) catch @panic("invalid validation candidate");
-            const finished = try host.publish(
-                candidate,
-                .{ .encoded = a },
-                .none,
-                .{ .quantum = 0, .checkpoint = .receipt },
-            ).result;
+            const finished = try host.publish(candidate, .{ .encoded = a }, .none, .{
+                .quantum = 0,
+                .checkpoint = .receipt,
+                .base_transitions = executable.grant(),
+            }).result;
             defer a.free(finished.outcome.encoded);
             const receipt = finished.checkpoint.?;
             defer self.allocator.free(receipt.state);
-            const observed_view = try host.runtimeObservation(candidate, a, null).result;
+            const observed_view =
+                try host.runtimeObservation(candidate, a, executable.grant()).result;
             defer a.free(observed_view.observation);
             try validateGuardAgreement(self, a, value, observed_view.observation);
             const publication = .{
@@ -1271,16 +1272,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             work: workspace.Work,
             candidate: kosmos.Resident,
+            grant: ?u64,
             selected: kosmos.RuntimeArtifact,
             record_value: kosmos.Capsule.Record,
             trace: ?kosmos.Instrumentation.Output,
         ) !void {
             const host = kosmos.recordingHost(package);
-            const checkpoint = (try host.checkpoint(candidate, a, null).result).state;
+            const checkpoint = (try host.checkpoint(candidate, a, grant).result).state;
             defer a.free(checkpoint);
             try expectWorkCheckpoint(work, checkpoint);
             const expected = trace orelse return;
-            try validateCapsuleObservation(host, a, candidate, selected, record_value, expected);
+            try validateCapsuleObservation(
+                host,
+                a,
+                candidate,
+                grant,
+                selected,
+                record_value,
+                expected,
+            );
         }
         fn expectWorkCheckpoint(work: workspace.Work, checkpoint: []const u8) !void {
             if (!std.meta.eql(storage.digest(checkpoint), work.checkpoint.digest) or

@@ -4566,7 +4566,16 @@ fn expectTerminalTraceAdmission(
     const checkpoint = (try host.checkpoint(candidate, a, null).result).state;
     snapshot.checkpoint = .{ .digest = native.testing.digest(checkpoint), .bytes = checkpoint.len };
     const Snapshots = native.testing.workspace_snapshots.Operations(OwnerTypes, @TypeOf(service.*));
-    try Snapshots.validateCapsuleCheckpoint(host, a, snapshot, candidate, runtime, record, claimed);
+    try Snapshots.validateCapsuleCheckpoint(
+        host,
+        a,
+        snapshot,
+        candidate,
+        null,
+        runtime,
+        record,
+        claimed,
+    );
     claimed.trace.storage.?.node_slots += 1;
     record.last_cut.?.trace = claimed.trace;
     for ([_]kosmos.Instrumentation.Output{ cut.trace.?, claimed }) |reported| {
@@ -4575,6 +4584,7 @@ fn expectTerminalTraceAdmission(
             a,
             snapshot,
             candidate,
+            null,
             runtime,
             record,
             reported,

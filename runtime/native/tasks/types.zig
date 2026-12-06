@@ -781,6 +781,15 @@ pub const CompilerReadPosition = struct {
     root: state.RootCut,
 };
 
+pub const Executable = struct {
+    prepared: kosmos.Prepared,
+    producer: kosmos.ProducingRoot,
+
+    pub fn grant(self: Executable) ?u64 {
+        return evaluator.allowance(self.producer);
+    }
+};
+
 pub const SelectedRuntime = struct {
     record: contracts.Decoded(workspace.Runtime),
     host: *kosmos.Host,

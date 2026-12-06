@@ -9,6 +9,7 @@ const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
 const task_types = @import("types.zig");
+const evaluator = @import("protean_evaluator");
 const Admission = task_types.Admission;
 const ControllerRuntimeCut = task_types.ControllerRuntimeCut;
 const SelectedRuntime = task_types.SelectedRuntime;
@@ -434,6 +435,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     code_ref,
                 );
                 var context: u8 = 0;
+                const grant = evaluator.allowance(approval.producer);
                 const candidate = try host.restoreCapsule(
                     prepared,
                     self.allocator,
@@ -441,10 +443,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .{ .context = &context, .claim = inspectCapsule },
                     null,
                     policy,
-                    null,
+                    grant,
                 ).result;
                 defer host.discardResident(candidate) catch @panic("invalid validation candidate");
-                const checkpoint = (try host.checkpoint(candidate, a, null).result).state;
+                const checkpoint = (try host.checkpoint(candidate, a, grant).result).state;
                 defer a.free(checkpoint);
                 if (!std.meta.eql(storage.digest(checkpoint), selected.checkpoint.digest) or
                     checkpoint.len != selected.checkpoint.bytes) return error.InvalidArchive;
@@ -1444,6 +1446,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 envelope.value.command,
             );
             var context: u8 = 0;
+            const grant = evaluator.allowance(approval.producer);
             const candidate = try host.restoreCapsule(
                 prepared,
                 self.allocator,
@@ -1451,7 +1454,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .context = &context, .claim = inspectCapsule },
                 null,
                 policy,
-                null,
+                grant,
             ).result;
             defer host.discardResident(candidate) catch @panic("invalid validation candidate");
             if (pending_operation != null) return;
@@ -1460,6 +1463,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 work,
                 candidate,
+                grant,
                 selected,
                 record_value,
                 trace,

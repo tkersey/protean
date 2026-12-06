@@ -40,6 +40,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             work: workspace.Work,
         ) !kosmos.Prepared {
+            return (try executionRuntime(self, a, work)).prepared;
+        }
+        pub fn executionRuntime(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: workspace.Work,
+        ) !task_types.Executable {
             var program = try self.workspaceProgram(a, work.task, work.program);
             defer program.deinit();
             if (work.runtime) |ref| {
@@ -49,14 +56,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try workspaceRuntime(self, a, work.task, ref.digest, work.program);
                 defer selected.deinit();
                 const approval = try selected.host.approval(selected.admitted, a);
-                return selected.host.prepareWithRuntime(
-                    self.allocator,
-                    image,
-                    selected.admitted,
-                    approval.policy(),
-                );
+                return .{
+                    .prepared = try selected.host.prepareWithRuntime(
+                        self.allocator,
+                        image,
+                        selected.admitted,
+                        approval.policy(),
+                    ),
+                    .producer = approval.producer,
+                };
             }
-            return self.prepareStoredProgram(a, program.value.description.image);
+            const image = program.value.description.image;
+            return .{
+                .prepared = try self.prepareStoredProgram(a, image),
+                .producer = kosmos.stored_producer,
+            };
         }
         pub fn inspectionCode(self: *Self, a: std.mem.Allocator, work: workspace.Work) ![]u8 {
             const host = self.recordingHost();

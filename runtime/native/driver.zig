@@ -10,6 +10,7 @@ const selections = @import("evaluator_options");
 
 pub const Realization = if (watching) kosmos.Diagnostics.Realization else kosmos.Realization;
 pub const root_base_quantum: u64 = 65536;
+pub const authored_call_allowance: u64 = 1 << 22;
 
 const watching = builtin.is_test;
 
@@ -133,27 +134,9 @@ const Fault = if (watching) bool else void;
 const unfaulted: Fault = if (watching) false else {};
 const unretired: Retired = if (watching) null else {};
 
-pub const Meter = struct {
-    remaining: ?u64 = null,
-    work: u64 = 0,
-
-    pub fn charge(self: *Meter, value: anytype) @FieldType(@TypeOf(value), "result") {
-        self.remaining = value.remaining;
-        self.work +|= value.work;
-        return value.result;
-    }
-    pub fn chargePump(self: *Meter, value: anytype) @FieldType(@TypeOf(value), "result") {
-        if (self.remaining) |remaining| {
-            std.debug.assert(value.work <= remaining);
-            self.remaining = remaining - value.work;
-        }
-        self.work +|= value.work;
-        return value.result;
-    }
-    fn pumpQuantum(self: *const Meter, base_quantum: u64) u64 {
-        return if (self.remaining) |remaining| @min(base_quantum, remaining) else base_quantum;
-    }
-};
+pub fn allowance(producer: kosmos.ProducingRoot) ?u64 {
+    return if (producer == .authored) authored_call_allowance else null;
+}
 
 pub const Certification = kosmos.Diagnostics.Certification;
 pub const Subject = struct { task: [16]u8, work: ?[32]u8 = null };
@@ -230,7 +213,7 @@ const Storage = struct {
     capsule_provenance: ?kosmos.Capsule.Provenance,
     segment_origin: ?SegmentOrigin,
     advancing: bool = false,
-    meter: Meter = .{},
+    producer: kosmos.ProducingRoot,
     owned: ?Owned = null,
     armed: ?Armed = null,
     omission: ?Omission = null,
@@ -242,6 +225,9 @@ const Storage = struct {
 
     fn host(self: *const Storage) *kosmos.Host {
         return self.program.storage().host;
+    }
+    fn grant(self: *const Storage) ?u64 {
+        return allowance(self.producer);
     }
 };
 
@@ -255,6 +241,7 @@ const ProgramStorage = struct {
     realization: Realization,
     artifact: kosmos.RuntimeArtifact,
     runtime: kosmos.Digest,
+    approval: kosmos.Approval,
     residents: usize = 0,
 };
 
@@ -294,11 +281,14 @@ pub const Program = opaque {
         std.debug.assert(runtime == null or selected == .core);
         const owner = try a.create(ProgramStorage);
         errdefer a.destroy(owner);
-        const prepared = if (runtime) |artifact| admitted: {
-            const approval = try host.approval(artifact, a);
-            const policy = approval.policy();
-            break :admitted try host.prepareWithRuntime(a, image.bytes, artifact, policy);
-        } else try prepareOn(host, a, image.bytes, selected);
+        const approval: kosmos.Approval = if (runtime) |artifact|
+            try host.approval(artifact, a)
+        else
+            .{};
+        const prepared = if (runtime) |artifact|
+            try host.prepareWithRuntime(a, image.bytes, artifact, approval.policy())
+        else
+            try prepareOn(host, a, image.bytes, selected);
         errdefer release(host, prepared);
         const artifact = try host.retainRuntime(prepared);
         errdefer releaseRuntime(host, artifact);
@@ -310,6 +300,7 @@ pub const Program = opaque {
             .realization = selected,
             .artifact = artifact,
             .runtime = try host.artifactIdentity(artifact),
+            .approval = approval,
         };
         if (selected != .core) owner.core_reference = try host.derive(prepared, .core);
         return @ptrCast(owner);
@@ -373,12 +364,7 @@ pub const Program = opaque {
     /// environmental authority is shared.
     pub fn prepare(self: *Program, a: std.mem.Allocator, image: []const u8) !kosmos.Prepared {
         const owner = self.storage();
-        const approval = try self.rootApproval(a);
-        return owner.host.prepareWithRuntime(a, image, owner.artifact, approval.policy());
-    }
-    pub fn rootApproval(self: *Program, a: std.mem.Allocator) !kosmos.Approval {
-        const owner = self.storage();
-        return owner.host.approval(owner.artifact, a);
+        return owner.host.prepareWithRuntime(a, image, owner.artifact, owner.approval.policy());
     }
     pub fn retainRuntime(self: *Program) !kosmos.RuntimeArtifact {
         const owner = self.storage();
@@ -417,7 +403,7 @@ fn retireResident(
     resident: kosmos.Resident,
     a: std.mem.Allocator,
     custody: Custody,
-    meter: *Meter,
+    grant: ?u64,
 ) !Ending {
     if (custody.capsule) |receipt| {
         try host.transferCapsule(resident, receipt, .outer_execution);
@@ -428,7 +414,7 @@ fn retireResident(
         return .transferred;
     }
     host.releaseResident(resident) catch |err| switch (kosmos.Scope.code(err)) {
-        error.InvalidState => return projectResident(host, resident, a, custody.provenance, meter),
+        error.InvalidState => return projectResident(host, resident, a, custody.provenance, grant),
         else => return err,
     };
     return .released;
@@ -439,17 +425,17 @@ fn projectResident(
     resident: kosmos.Resident,
     a: std.mem.Allocator,
     provenance: ?kosmos.Capsule.Provenance,
-    meter: *Meter,
+    grant: ?u64,
 ) !Ending {
-    const state = meter.charge(host.takeCheckpoint(resident, a, meter.remaining)) catch |err| {
+    const state = host.takeCheckpoint(resident, a, grant).result catch |err| {
         if (kosmos.Scope.code(err) != error.GuestCutUnavailable) return err;
-        const receipt = try meter.charge(host.publishCapsule(
+        const receipt = try host.publishCapsule(
             resident,
             a,
             .outer_execution,
             provenance orelse return err,
-            meter.remaining,
-        ));
+            grant,
+        ).result;
         defer a.free(receipt.capsule);
         try host.transferCapsule(resident, receipt, .outer_execution);
         return .projected;
@@ -547,17 +533,16 @@ pub const Driver = opaque {
         const owner = try a.create(Storage);
         errdefer a.destroy(owner);
         const prepared = try program.executable(execution);
-        const approval = try program.rootApproval(a);
-        var meter: Meter = .{};
-        const resident = meter.charge(kosmos.recordingHost(host).restoreCapsule(
+        const approval = program.storage().approval;
+        const resident = kosmos.recordingHost(host).restoreCapsule(
             prepared,
             a,
             bytes,
             verifier,
             null,
             approval.policy(),
-            meter.remaining,
-        )) catch |err|
+            allowance(approval.producer),
+        ).result catch |err|
             return if (kosmos.Scope.code(err) == error.UnauthorizedCapsule)
                 error.InvalidArchive
             else
@@ -572,7 +557,7 @@ pub const Driver = opaque {
             .capsule = null,
             .capsule_provenance = provenance,
             .segment_origin = null,
-            .meter = meter,
+            .producer = approval.producer,
             .owned = execution.owned(),
         };
         program.storage().residents += 1;
@@ -598,11 +583,9 @@ pub const Driver = opaque {
     fn snapshot(self: *Driver, a: std.mem.Allocator) ![]u8 {
         const owner = self.storage();
         if (!owner.live) return error.InvalidState;
-        const rooted = try owner.meter.charge(
-            owner.host().checkpoint(owner.resident, a, owner.meter.remaining),
-        );
+        const rooted = try owner.host().checkpoint(owner.resident, a, owner.grant()).result;
         errdefer a.free(rooted.state);
-        try kosmos.ownProducer(rooted.producer);
+        try kosmos.ownProducer(rooted.producer, owner.producer);
         return rooted.state;
     }
     pub fn observeStatistics(self: *Driver) !void {
@@ -632,10 +615,7 @@ pub const Driver = opaque {
     pub fn runtimeBinding(self: *Driver) !kosmos.Capsule.Binding {
         const owner = self.storage();
         if (!owner.live) return error.InvalidState;
-        return owner.meter.charge(owner.host().runtimeBinding(
-            owner.resident,
-            owner.meter.remaining,
-        ));
+        return owner.host().runtimeBinding(owner.resident, owner.grant()).result;
     }
     pub fn runtimeBytes(self: *Driver, a: std.mem.Allocator) ![]u8 {
         const owner = self.storage();
@@ -648,9 +628,7 @@ pub const Driver = opaque {
     pub fn runtimeObservation(self: *Driver, a: std.mem.Allocator) !kosmos.RuntimeObservation {
         const owner = self.storage();
         if (!owner.live) return error.InvalidState;
-        return owner.meter.charge(
-            owner.host().runtimeObservation(owner.resident, a, owner.meter.remaining),
-        );
+        return owner.host().runtimeObservation(owner.resident, a, owner.grant()).result;
     }
     pub fn publishCapsule(
         self: *Driver,
@@ -660,13 +638,13 @@ pub const Driver = opaque {
     ) !kosmos.CapsuleReceipt {
         const owner = self.storage();
         if (!owner.live) return error.InvalidState;
-        return owner.meter.charge(owner.host().publishCapsule(
+        return owner.host().publishCapsule(
             owner.resident,
             a,
             kind,
             provenance,
-            owner.meter.remaining,
-        ));
+            owner.grant(),
+        ).result;
     }
     pub fn realize(
         self: *Driver,
@@ -679,18 +657,21 @@ pub const Driver = opaque {
         if (!owner.live) return error.InvalidState;
         owner.segment_origin = null;
         const approval = try owner.host().approval(selected, owner.parent);
-        const decision =
-            try owner.meter.charge(owner.host().realize(
-                owner.resident,
-                expected,
-                selected,
-                provenance,
-                publisher,
-                approval.policy(),
-                owner.meter.remaining,
-            ));
+        const grant = allowance(approval.producer);
+        const decision = try owner.host().realize(
+            owner.resident,
+            expected,
+            selected,
+            provenance,
+            publisher,
+            approval.policy(),
+            grant,
+        ).result;
         switch (decision) {
-            .committed => self.clearReceipt(),
+            .committed => {
+                self.clearReceipt();
+                owner.producer = approval.producer;
+            },
             .rejected => {},
             .uncertain => try self.discard(),
         }
@@ -736,10 +717,8 @@ pub const Driver = opaque {
         const owner = self.storage();
         if (!owner.live) return error.InvalidState;
         owner.segment_origin = null;
-        const quantum = owner.meter.pumpQuantum(base_quantum);
         try self.reserveRefusal();
-        const pumped = owner.host().pump(owner.resident, quantum);
-        const result = owner.meter.chargePump(pumped) catch |err| {
+        const result = owner.host().pump(owner.resident, base_quantum).result catch |err| {
             try self.refuse(err);
             return err;
         };
@@ -760,13 +739,13 @@ pub const Driver = opaque {
     pub fn retainCapsule(self: *Driver, provenance: kosmos.Capsule.Provenance) ![]const u8 {
         const owner = self.storage();
         if (!owner.live) return error.InvalidState;
-        const receipt = try owner.meter.charge(owner.host().publishCapsule(
+        const receipt = try owner.host().publishCapsule(
             owner.resident,
             owner.parent,
             .outer_execution,
             provenance,
-            owner.meter.remaining,
-        ));
+            owner.grant(),
+        ).result;
         if (owner.capsule) |previous| owner.parent.free(previous.capsule);
         owner.capsule = receipt;
         owner.capsule_provenance = provenance;
@@ -808,18 +787,21 @@ pub const Driver = opaque {
             .state => |state| state,
         };
         const host = program.storage().host;
-        var meter: Meter = .{};
+        const producer = program.storage().approval.producer;
+        const grant = allowance(producer);
         owner.* = .{
             .parent = a,
             .program = program,
             .own_program = false,
             .resident = switch (instance) {
-                .initial_args => |args| try meter.charge(
-                    host.start(prepared, a, args, meter.remaining),
-                ),
-                .state => |state| try meter.charge(
-                    host.restore(prepared, a, state, kosmos.stored_producer, meter.remaining),
-                ),
+                .initial_args => |args| try host.start(prepared, a, args, grant).result,
+                .state => |state| try host.restore(
+                    prepared,
+                    a,
+                    state,
+                    producer,
+                    grant,
+                ).result,
             },
             .live = true,
             .checkpoint = null,
@@ -831,7 +813,7 @@ pub const Driver = opaque {
                 .runtime = program.storage().runtime,
                 .initial = instance == .initial_args,
             },
-            .meter = meter,
+            .producer = producer,
             .owned = owned,
         };
         program.storage().residents += 1;
@@ -935,7 +917,7 @@ pub const Driver = opaque {
             watched.roots.fault = false;
             return error.UnsupportedProducer;
         };
-        try kosmos.ownProducer(producer);
+        try kosmos.ownProducer(producer, self.storage().producer);
     }
 
     fn publishMetered(
@@ -945,16 +927,16 @@ pub const Driver = opaque {
         quantum: u64,
     ) kosmos.Failure!kosmos.Publication {
         const owner = self.storage();
-        return owner.meter.charge(owner.host().publish(
+        return owner.host().publish(
             owner.resident,
             .{ .encoded = output },
             control,
             .{
                 .quantum = quantum,
                 .checkpoint = .receipt,
-                .base_transitions = owner.meter.remaining,
+                .base_transitions = owner.grant(),
             },
-        ));
+        ).result;
     }
     fn advanceMetered(
         self: *Driver,
@@ -962,12 +944,12 @@ pub const Driver = opaque {
         guest_quantum: u64,
     ) kosmos.Failure!void {
         const owner = self.storage();
-        return owner.meter.charge(owner.host().beginAdvance(
+        return owner.host().beginAdvance(
             owner.resident,
             control,
             guest_quantum,
-            owner.meter.remaining,
-        ));
+            owner.grant(),
+        ).result;
     }
     fn overflowed(self: *Driver, err: anyerror) !bool {
         const armed = self.storage().armed orelse return false;
@@ -989,9 +971,6 @@ pub const Driver = opaque {
     }
     pub fn source(self: *Driver) Source {
         return self.storage().program.source();
-    }
-    pub fn allowance(self: *Driver) *Meter {
-        return &self.storage().meter;
     }
     fn pairOf(self: *Driver) !?Certification.Pair {
         const owner = self.storage();
@@ -1192,7 +1171,7 @@ pub const Driver = opaque {
             .capsule = owner.capsule,
             .checkpoint = owner.checkpoint,
             .provenance = owner.capsule_provenance,
-        }, &owner.meter);
+        }, owner.grant());
         self.keepStatistics(before, ending);
         try self.finish();
     }
@@ -1877,37 +1856,6 @@ test "a drive's segment digests allocate nothing from the driver" {
         try std.testing.expectEqual(expected, segment.control);
     }
     try std.testing.expect(!exhausted.has_induced_failure);
-}
-
-test "a finite base allowance carries its remainder across driver calls" {
-    const a = std.testing.allocator;
-    const image = try yieldingImage();
-    const host = try testHost(a);
-    defer destroyHost(host);
-    const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
-    const driver = try Driver.open(a, host.package(), .of(&image), instance, .reference);
-    defer driver.destroy() catch |err| {
-        std.debug.panic("test driver destruction failed: {s}", .{@errorName(err)});
-    };
-    errdefer driver.discard() catch |err| {
-        std.debug.panic("test driver discard failed: {s}", .{@errorName(err)});
-    };
-    const meter = driver.allowance();
-    try std.testing.expect(meter.remaining == null);
-    const started = meter.work;
-    const grant: u64 = 1_000_000;
-    meter.remaining = grant;
-    const published = try driver.drive(a, .none, 256);
-    a.free(published.outcome);
-    const spent = meter.work - started;
-    try std.testing.expect(spent > 0);
-    try std.testing.expectEqual(grant - spent, meter.remaining.?);
-    meter.remaining = 0;
-    const refused = driver.drive(a, .resume_yield, 256);
-    try std.testing.expectError(error.Limit, refused);
-    try std.testing.expectEqual(@as(?u64, 0), meter.remaining);
-    try std.testing.expectEqual(started + spent, meter.work);
-    try driver.discard();
 }
 
 test "driver retains publication across failed drive and transfers without allocation" {

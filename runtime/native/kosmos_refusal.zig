@@ -117,8 +117,11 @@ pub const packaged_root = raw.packaged_root;
 pub const ExperimentPump = raw.ExperimentPump;
 pub const stored_producer: ProducingRoot = packaged_root;
 
-pub fn ownProducer(producer: ProducingRoot) error{UnsupportedProducer}!void {
-    if (!std.meta.eql(producer, stored_producer)) return error.UnsupportedProducer;
+pub fn ownProducer(
+    producer: ProducingRoot,
+    expected: ProducingRoot,
+) error{UnsupportedProducer}!void {
+    if (!std.meta.eql(producer, expected)) return error.UnsupportedProducer;
 }
 pub const Digest = raw.Digest;
 pub const Error = raw.Error;
@@ -265,6 +268,7 @@ pub fn recordingHost(host: *PackageHost) *Host {
 pub const Approval = struct {
     roots: [1]Digest = undefined,
     count: u1 = 0,
+    producer: ProducingRoot = stored_producer,
 
     pub fn policy(self: *const Approval) Compiler.ValidationPolicy {
         return .{ .approved_roots = self.roots[0..self.count] };
@@ -281,7 +285,17 @@ pub const Host = opaque {
         defer scratch.free(manifest.text);
         if (manifest.lineage != null or !std.mem.eql(u8, manifest.policy, "kosmos.source-root/1"))
             return .{};
-        return .{ .roots = .{try self.approvedRootIdentity(runtime)}, .count = 1 };
+        const encoded = try self.encodeRuntime(runtime, scratch);
+        defer scratch.free(encoded);
+        return .{
+            .roots = .{try self.approvedRootIdentity(runtime)},
+            .count = 1,
+            .producer = .{ .authored = .{
+                .identity = try self.artifactIdentity(runtime),
+                .bytes = encoded.len,
+                .source = manifest.source,
+            } },
+        };
     }
 
     pub const Capacities = raw.Host.Capacities;

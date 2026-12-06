@@ -32,7 +32,7 @@ pub const Owned = launch.Owned;
 pub const Execution = launch.Execution;
 pub const Certified = launch.Certified;
 pub const Source = launch.Source;
-pub const Meter = launch.Meter;
+pub const allowance = launch.allowance;
 pub const referenceOf = launch.referenceOf;
 
 pub const Outward = struct {
