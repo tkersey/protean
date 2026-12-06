@@ -424,6 +424,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.placement_job = null;
             }
             try retireAll(self, a);
+            self.rechecks.deinit(self.allocator, self.recordingHost());
             self.runtime_cache.release(self.recordingHost());
             if (self.certifier) |owner| {
                 try owner.deinit();
@@ -453,6 +454,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.placement_job = null;
             }
             self.placement_pending.clearRetainingCapacity();
+            self.rechecks.clear(self.allocator, self.recordingHost());
             for (self.owned.items) |id| {
                 // Host suspension drops volatile ownership, not the child's
                 // admitted scheduling intent. Explicit task resume restores

@@ -34,6 +34,7 @@ runtime/native/durability.zig
 runtime/native/dynamic_values.zig
 runtime/native/entry.zig
 runtime/native/executor.zig
+runtime/native/guest_rechecks.zig
 runtime/native/guest_segment_proofs.zig
 runtime/native/hash.zig
 runtime/native/hash_abi.zig

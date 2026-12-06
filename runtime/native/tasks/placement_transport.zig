@@ -643,7 +643,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try placementJoinNotice(self, a, running.job);
                 return true;
             }
-            if (self.placement_pending.items.len == 0) return false;
+            // A move that waits on re-checks of its turns starts again after them.
+            if (self.placement_pending.items.len == 0 or self.rechecks.jobs.items.len != 0)
+                return false;
             for (self.placement_pending.items, 0..) |pending, index| {
                 if (self.attempts.holdsPlacement(pending.subject)) continue;
                 const task = pending.subject.task;
@@ -657,6 +659,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (store(self).fenced or err == error.OutOfMemory or
                         err == error.StorageUnavailable)
                         return err;
+                    if (err == error.PreparationPending) return true;
                     _ = self.placement_pending.orderedRemove(index);
                     try placementFailure(self, a, task, pending.id, pending.kind, err);
                     return true;

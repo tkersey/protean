@@ -201,7 +201,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const original_runtime = value.runtime_identity;
             try validateImportedProfile(self, &value);
             try validateImportedBuild(self, a, reader.manifest.value.build);
+            const mark = self.rechecks.collect(placement != null);
+            errdefer self.rechecks.collecting = mark.collecting;
             try validateImportedArchive(self, a, value, reader.manifest.value);
+            try self.rechecks.settle(mark);
             try validateImportedState(self, a, value, inspected.current);
             if (placement) |transfer| if (transfer.offer.value.intent.subject.work == null)
                 try PlacementCustody.requireSettledPlacementOccurrences(self, a, .{

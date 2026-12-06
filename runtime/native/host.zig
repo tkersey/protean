@@ -405,7 +405,12 @@ fn failureKind(err: anyerror) protocol.Kind {
         error.StaleInteraction, error.QuestionMismatch, error.StaleOccurrence => .StaleInteraction,
         error.AnswerConflict => .AnswerConflict,
         error.CursorExpired => .CursorExpired,
-        error.Capacity, error.OutOfMemory, error.Overloaded => .Overloaded,
+        error.Capacity,
+        error.OutOfMemory,
+        error.Overloaded,
+        error.PreparationPending,
+        error.PeerBusy,
+        => .Overloaded,
         error.TerminalTask,
         error.StaleRevision,
         error.UnsettledOccurrence,
@@ -1809,6 +1814,9 @@ pub fn HostLoop(comptime Types: type) type {
             if (self.connection.client) |client| {
                 const service = client.service;
                 const slot = self.worker.?;
+                // Placement re-checks are volatile; shutdown never waits on one.
+                if (self.shutdown_at != null)
+                    service.rechecks.clear(service.allocator, service.recordingHost());
                 if (self.shutdown_at != null and mode == .cancel and !self.cancelled_owned) {
                     try service.cancelOwned(
                         frame,

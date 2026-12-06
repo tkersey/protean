@@ -5584,6 +5584,89 @@ test "workspace commands answer park and cancel while an approved authored root'
     try withContextOwner(authoredLoop);
 }
 
+fn authoredRecheck(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "recheck-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const id = try startedWork(service, a, task, start, "recheck-work");
+    _ = try pumpFinished(service, a, task, id, native.evaluator.turn_slice);
+    const Validation = native.testing.workspace_guest_validation
+        .Operations(ContextTypes, @TypeOf(service.*));
+    // Proofs are process-local: after a restart validation replays each turn.
+    Validation.forgetGuestSegmentProofs();
+    const replays = service.guest_segment_replays;
+    try service.validateWorkspace(a, task);
+    try std.testing.expect(service.guest_segment_replays > replays);
+    Validation.forgetGuestSegmentProofs();
+    const subject: native.placement.Subject = .{ .task = task, .work = id };
+    var disclosure: u8 = 0;
+    const destination = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(95));
+    var peer = try reconstructionDestinationPeer(service, a, task, @splat(96), destination, &disclosure);
+    peer.compatibility = try service.placementCompatibility(a, subject);
+    const config: native.placement.Configuration = .{
+        .signing_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(97)),
+        .peers = &.{peer},
+    };
+    service.profile.placement = &config;
+    const cut = try service.placementCut(a, subject);
+    const transfer: [32]u8 = @splat(98);
+    const head = service.namespace.store.head;
+    // The freeze queues the authored turns for the owner and returns at once.
+    try std.testing.expectError(
+        error.PreparationPending,
+        service.placementFreeze(a, subject, "destination", cut, transfer),
+    );
+    try std.testing.expectEqualDeep(head, service.namespace.store.head);
+    const queued = service.rechecks.jobs.items.len;
+    try std.testing.expect(queued > 1);
+    // One re-check step begins a turn and each later step runs one slice of
+    // it: the first turn spans two.
+    for (0..2) |_| try std.testing.expect(try Validation.pumpRecheck(service, a));
+    try std.testing.expectEqual(queued, service.rechecks.jobs.items.len);
+    try std.testing.expect(service.rechecks.jobs.items[0].resident != null);
+    // Other commands are answered meanwhile, and a retry adds no re-check.
+    const inspected = try service.workspaceCommand(a, "recheck-inspect", task, .{
+        .work = .{ .inspect = .{ .work = try workspaceRef(a, .work, id) } },
+    });
+    try std.testing.expectEqual(.observed, inspected.disposition);
+    const answered = service.namespace.store.head;
+    try std.testing.expectError(
+        error.PreparationPending,
+        service.placementFreeze(a, subject, "destination", cut, transfer),
+    );
+    try std.testing.expectEqual(queued, service.rechecks.jobs.items.len);
+    try std.testing.expectEqualDeep(answered, service.namespace.store.head);
+    // Host park, as at shutdown, drops the re-checks.
+    try service.park(a);
+    try std.testing.expectEqual(@as(usize, 0), service.rechecks.jobs.items.len);
+    try std.testing.expectError(
+        error.PreparationPending,
+        service.placementFreeze(a, subject, "destination", cut, transfer),
+    );
+    for (0..256) |_| {
+        if (service.rechecks.jobs.items.len == 0) break;
+        _ = try service.pump(a);
+    }
+    try std.testing.expectEqual(@as(usize, 0), service.rechecks.jobs.items.len);
+    _ = try service.placementFreeze(a, subject, "destination", cut, transfer);
+    try std.testing.expectEqual(.frozen, (try service.placementStatus(a, subject)).?.phase);
+}
+
+test "workspace commands re-check an approved authored root's turns for placement one owner slice at a time" {
+    try withContextOwner(authoredRecheck);
+}
+
 fn switchedTurnArmed(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;

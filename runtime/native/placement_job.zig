@@ -64,9 +64,7 @@ pub const Job = struct {
         var input = try contracts.decodeOwned(Input, arena.allocator(), self.owned_input);
         defer input.deinit();
         return switch (input.value) {
-            .move => |move| .{
-                .decision = try connection.transfer(arena.allocator(), move.offer, move.path.bytes),
-            },
+            .move => |move| .{ .decision = try self.transfer(&connection, move) },
             .withdraw => |offer| withdrawn: {
                 const json = try connection.request(arena.allocator(), .{ .refuse = .{
                     .peer = .{ .bytes = connection.channel.remote_name },
@@ -87,6 +85,21 @@ pub const Job = struct {
                 selected,
             ),
         };
+    }
+    fn transfer(
+        self: *Job,
+        connection: *transport.Connection,
+        move: @FieldType(Input, "move"),
+    ) !p.Signed(p.Decision) {
+        while (true) {
+            var attempt = std.heap.ArenaAllocator.init(self.allocator);
+            defer attempt.deinit();
+            return connection.transfer(attempt.allocator(), move.offer, move.path.bytes) catch |err| {
+                if (err != error.PeerBusy) return err;
+                try self.io.sleep(.fromMilliseconds(100), .awake);
+                continue;
+            };
+        }
     }
     fn reconcile(self: *Job, a: std.mem.Allocator, connection: *transport.Connection) !void {
         var notice = try contracts.decodeOwned(p.Signed(p.Notice), a, self.owned_notice);

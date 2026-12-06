@@ -24,6 +24,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const pumpControllerResidual = Residuals.pumpControllerResidual;
         const pumpControllerSuccession = Succession.pumpControllerSuccession;
         const pumpPlacement = Transport.pumpPlacement;
+        const pumpRecheck = GuestValidation.pumpRecheck;
         const pumpRoot = Root.pumpRoot;
         const pumpWorkspace = Execution.pumpWorkspace;
         const record = Records.record;
@@ -36,6 +37,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const settleWorkspaceOne = Recovery.settleWorkspaceOne;
         const store = Lifecycle.store;
         const Residuals = @import("controller_residuals.zig").Operations(Types, Self);
+        const GuestValidation = @import("workspace_guest_validation.zig").Operations(Types, Self);
         const Controller = @import("controller_state.zig").Operations(Types, Self);
         const Succession = @import("controller_succession.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
@@ -109,6 +111,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // transition. The caller services its control channel between calls.
             try allowed(self);
             if (try pumpPlacement(self, a)) return .progressed;
+            // A placement re-check takes every other step while other work runs.
+            if (self.rechecks.due() and try pumpRecheck(self, a)) return .progressed;
+            const step = try pumpScheduled(self, a);
+            if (step != .idle) return step;
+            return if (try pumpRecheck(self, a)) .progressed else .idle;
+        }
+        fn pumpScheduled(self: *Self, a: std.mem.Allocator) !Step {
             const cleanup_count = self.owned.items.len;
             if (try pumpOwnedCleanup(self, a, @min(cleanup_count, 1))) return .progressed;
             const step = try pumpRunnable(self, a);

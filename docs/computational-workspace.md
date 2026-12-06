@@ -412,8 +412,13 @@ guest work; the owner runs the first turn, and its result arrives through
 parks the works of a finished task, so there each `advance` or `pump` runs one
 more slice. Cancelling a work whose turn is still unpublished abandons that turn
 and runs the cancellation from the last published checkpoint; a program that
-loops inside its own cancellation still never stops. Archive admission replays
-such a turn in the same slices. Packaged and built roots keep one-call turns.
+loops inside its own cancellation still never stops. Archive import and export
+replay such a turn in the same slices. A placement freeze or accept instead
+queues it for the owner, which replays one slice per step between its other work.
+Until the replay passes, the placement answers `Overloaded` with
+`retry_same_operation_or_inspect`, and a source's move retries its destination.
+Host park and shutdown drop these re-checks. Packaged and built roots keep
+one-call turns.
 The existing build/run and realization permissions still apply. The policy
 participates in the frozen profile identity, while native trust is taken only
 from explicit current launch configuration. Reopening or importing profile bytes

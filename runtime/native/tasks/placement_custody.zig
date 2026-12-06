@@ -419,6 +419,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.assets.manifest,
             );
             try validateArchiveAdmissions(self, snapshot_a, parent, manifest);
+            const mark = self.rechecks.collect(true);
+            errdefer self.rechecks.collecting = mark.collecting;
             try validateWorkspaceArchive(
                 self,
                 snapshot_a,
@@ -426,6 +428,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 manifest.records.items,
                 .inspect,
             );
+            try self.rechecks.settle(mark);
             try archive_api.retainAssets(snapshot_a, store(self), self.assets.manifest);
             const snapshot: p.Snapshot = .{
                 .id = frozen.id,
