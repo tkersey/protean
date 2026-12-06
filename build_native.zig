@@ -48,7 +48,6 @@ pub const Assets = struct {
 pub const Source = struct {
     definition: std.Build.LazyPath,
     types: std.Build.LazyPath,
-    /// Horos's compile contract and objective for the application image.
     contract: enum { structural, semantic } = .structural,
     objective: enum { size, balanced, speed } = .balanced,
 };

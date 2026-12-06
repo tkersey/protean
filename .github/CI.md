@@ -661,7 +661,10 @@ hosted result. It does not exercise Linux x86-64 or the direct backend; the next
 hosted run does. The runner keeps a persistent cache directory, advertised as
 `PROTEAN_CI_CACHE`, for Zig's global and local caches. It executes the
 dispatched commit directly on the Mac as its owner. A run with an empty cache can
-exceed ten minutes per lane.
+exceed ten minutes per lane. Its checkout sets `set-safe-directory: false`: the
+runner user owns the work tree, so git needs no `safe.directory` entry, and
+writing one would go through the copied global git configuration, which on this
+runner is a symlink into the owner's dotfiles.
 
 `max-parallel: 1` serializes only this workflow's lanes. The Mac hosts two
 self-hosted runners, registered separately with GitHub (`actions/runners`):

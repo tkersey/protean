@@ -1,5 +1,3 @@
-//! Guest code that scans and compares with Horos primitives agrees with the
-//! byte-at-a-time forms it replaced, on whichever realization the build tests.
 const std = @import("std");
 const horos = @import("horos");
 const protean = @import("protean");

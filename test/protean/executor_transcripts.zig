@@ -1,4 +1,3 @@
-//! Generated executor walks compared across core, direct and lockstep.
 const std = @import("std");
 const builtin = @import("builtin");
 const kosmos = @import("kosmos");

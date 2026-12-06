@@ -1,4 +1,3 @@
-//! Certification of roots that Kosmos compiled ahead of time; built only with -Dahead.
 const std = @import("std");
 const native = @import("protean_native");
 const base = @import("native_certification.zig");

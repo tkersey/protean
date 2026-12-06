@@ -13014,7 +13014,6 @@ test "a retained root turn on a fenced pair restarts from its checkpoint" {
     try fixture.namespace.commit("certification.test-fence");
     try resumeParked(service, frame, id);
     const fenced = try owner.pairState(pair);
-    // The first pump retires the stored operation with its attempt, durably.
     try std.testing.expectEqual(.progressed, try service.pump(frame));
     try std.testing.expectEqual(false, try rootPending(&fixture.namespace, frame, id));
     if (service.active) |active| if (std.meta.eql(active.task, id))
@@ -13029,7 +13028,6 @@ test "a retained root turn on a fenced pair restarts from its checkpoint" {
     defer finished.deinit();
     try std.testing.expectEqual(.completed, finished.value.outcome_kind);
     try std.testing.expect(!try rootPending(&fixture.namespace, frame, id));
-    // Nothing settled on the fenced pair, and no selection or job keeps the key.
     const settled = try owner.pairState(pair);
     try std.testing.expectEqual(fenced.ordinal, settled.ordinal);
     try std.testing.expectEqual(fenced.publications, settled.publications);

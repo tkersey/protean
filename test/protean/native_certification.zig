@@ -244,11 +244,6 @@ pub fn drain(service: anytype) !u64 {
     return count;
 }
 
-/// Drains until every adaptive job finishes, letting frozen time pass while a
-/// job waits for credit. A slice that exhausts its CPU doubles the right its
-/// next slice reserves, and a frozen clock never earns that credit by itself.
-/// Each wait advances the clock just far enough to fund the waiting right, as
-/// real time would. Returns the number of waits.
 fn drainFunded(service: anytype) !u64 {
     const owner = service.certifier.?;
     for (0..funded_waits + 1) |waits| {
@@ -261,10 +256,8 @@ fn drainFunded(service: anytype) !u64 {
     return error.AdaptiveRightNeverFunded;
 }
 
-/// Four doublings fund a 24 s right, 23 s of child CPU for one replayed step.
 const funded_waits = 4;
 
-/// The largest credit a pending adaptive job still lacks for its next slice.
 fn creditDeficit(owner: *certification.Owner) !u64 {
     const a = std.testing.allocator;
     const queued = try owner.jobs(a);
@@ -1081,8 +1074,6 @@ fn slowShortRewriteBurst(service: anytype, guest: *evaluator.Program) !void {
     try acquireQueuedRight(service, guest, slow_replay_spin);
 }
 
-/// Child CPU in milliseconds that a slow host adds to every replay slice. It
-/// exceeds the first slice's half second of execution, so that slice exhausts.
 const slow_replay_spin = 800;
 
 fn acquireQueuedRight(service: anytype, guest: *evaluator.Program, spin: u64) !void {

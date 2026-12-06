@@ -1,4 +1,3 @@
-// The directory Kosmos compiles ahead of time holds the packaged core named by its SHA-256.
 import {createHash} from 'node:crypto';
 import {mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {join, resolve} from 'node:path';
