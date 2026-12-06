@@ -1204,26 +1204,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.active.?.outer_operation = value.outer_operation.?.capsule;
             return admitted;
         }
-        /// A sliced turn begun by anything but an explicit pump stays with the
-        /// owner until its cut; an explicit pump parks unless the owner runs it.
         pub fn suspendedSchedule(
             value: workspace.Work,
             sliced: bool,
             command: ?workspace.PublicationCommand,
         ) state.Schedule {
+            // A sliced turn begun by anything but an explicit pump stays with the
+            // owner until its cut; an explicit pump parks unless the owner runs it.
             const pumped = if (command) |issued| issued == .pump else false;
             return if (value.cancellation != null or
                 value.policy.continuation == .owner_scheduled or
                 (sliced and !pumped)) .queued else .parked;
         }
-        /// Cancelling a sliced work abandons its unpublished turn and runs from
-        /// the last checkpoint, unless the cancellation began that turn: a
-        /// cancel, or a reply delivered with no guest quantum before it.
         pub fn abandons(
             value: workspace.Work,
             frozen: data.invocation.Control,
             guest_quantum: u64,
         ) bool {
+            // Cancelling a sliced work abandons its unpublished turn and runs from
+            // the last checkpoint, unless the cancellation began that turn: a
+            // cancel, or a reply delivered with no guest quantum before it.
             return value.cancellation != null and !value.cancellation_applied and
                 frozen != .cancel and guest_quantum != 0;
         }
@@ -1332,8 +1332,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
             );
         }
-        /// Begins a turn under an explicit control, or continues the pending one
-        /// under its frozen control, and runs one pausable slice of it.
         fn workspaceTurn(
             self: *Self,
             a: std.mem.Allocator,
@@ -1346,6 +1344,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             native_started: anytype,
             operation_value: GuardOperation,
         ) !Admission {
+            // Begins a turn under an explicit control, or continues the pending
+            // one under its frozen control, and runs one pausable slice of it.
             var control = explicit;
             var decoded: ?contracts.Decoded(data.invocation.Control) = null;
             defer if (decoded) |*value| value.deinit();
@@ -1372,7 +1372,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
             } else {
                 control_bytes = try contracts.encodeOwned(data.invocation.Control, a, control);
-                _ = try workspaceConsumed(self, a, parent, initial, control, operation_value.command);
+                const command = operation_value.command;
+                _ = try workspaceConsumed(self, a, parent, initial, control, command);
                 try driver.beginAdvance(control, guest_quantum);
             }
             return workspacePumpDriver(
@@ -1438,13 +1439,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const issued = command orelse return false;
             return issued == .control and issued.control.command == .cancel_unknown;
         }
-        /// The event whose cancel_unknown command began the pending turn.
         fn unknownCancellationEvent(
             self: *Self,
             a: std.mem.Allocator,
             work: workspace.Work,
             occurrence_id: state.Digest,
         ) !u64 {
+            // The event whose cancel_unknown command began the pending turn.
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
             var query = try store(self).database.prepare(
@@ -1467,8 +1468,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try store(self).object(arena.allocator(), ref, null),
                 );
                 if (!unknownIssued(issued.value)) continue;
-                if (!std.meta.eql(issued.value.control.command.cancel_unknown.occurrence, occurrence_id))
-                    return error.StaleOccurrence;
+                const cancelled = issued.value.control.command.cancel_unknown.occurrence;
+                if (!std.meta.eql(cancelled, occurrence_id)) return error.StaleOccurrence;
                 return std.math.cast(u64, try query.integer(0)) orelse error.CorruptState;
             }
             return error.StaleOccurrence;
@@ -1524,7 +1525,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 std.Io.Clock.awake.now(self.io),
                 .{ .operation_id = operation_id, .request = request, .command = command },
             );
-            _ = try workspaceConsumed(self, a, parent, initial, control, command);
+            return workspaceOneCall(self, a, parent, initial, driver, control, .{
+                .operation_id = operation_id,
+                .request = request,
+                .command = command,
+            });
+        }
+        fn workspaceOneCall(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            driver: *evaluator.Driver,
+            control: data.invocation.Control,
+            operation_value: GuardOperation,
+        ) !Admission {
+            _ = try workspaceConsumed(self, a, parent, initial, control, operation_value.command);
             const native_started = std.Io.Clock.awake.now(self.io);
             const publication =
                 try driver.drive(a, control, try advanceQuantum(self, a, initial, control));
@@ -1542,9 +1558,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 control,
                 publication,
                 elapsed,
-                operation_id,
-                request,
-                command,
+                operation_value.operation_id,
+                operation_value.request,
+                operation_value.command,
             );
         }
 

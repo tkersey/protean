@@ -91,10 +91,13 @@ pub const Job = struct {
         connection: *transport.Connection,
         move: @FieldType(Input, "move"),
     ) !p.Signed(p.Decision) {
-        while (true) {
+        // A busy destination is re-checking the offered turns. Ask again until it
+        // answers; the sleep is where a stopping job is cancelled.
+        while (true) { // tiger: event-loop
             var attempt = std.heap.ArenaAllocator.init(self.allocator);
             defer attempt.deinit();
-            return connection.transfer(attempt.allocator(), move.offer, move.path.bytes) catch |err| {
+            const a = attempt.allocator();
+            return connection.transfer(a, move.offer, move.path.bytes) catch |err| {
                 if (err != error.PeerBusy) return err;
                 try self.io.sleep(.fromMilliseconds(100), .awake);
                 continue;

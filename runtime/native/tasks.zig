@@ -113,10 +113,8 @@ pub fn Service(comptime Types: type) type {
             records: []const state.ArchiveRecord,
             checked: *SnapshotValidation,
         } = null,
-        pub const CompilerFacts = @import("tasks/compiler_preparation.zig").Operations(
-            Types,
-            Self,
-        ).CompilerFacts;
+        pub const CompilerFacts =
+            @import("tasks/compiler_preparation.zig").Operations(Types, Self).CompilerFacts;
         const SnapshotValidation = @import("tasks/workspace_snapshots.zig").Operations(
             Types,
             Self,

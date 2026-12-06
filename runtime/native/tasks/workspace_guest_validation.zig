@@ -166,11 +166,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return error.InvalidArchive;
                 }
 
-                fn initialControl(
-                    ctx: *@This(),
-                    before: state.WorkPublication,
-                    slice: bool,
-                ) !void {
+                fn initialControl(ctx: *@This(), before: state.WorkPublication, slice: bool) !void {
                     ctx.initial_checkpoint = try store(ctx.self).object(
                         ctx.a,
                         before.checkpoint orelse return error.InvalidArchive,
@@ -225,18 +221,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             ctx.a,
                             try store(ctx.self).object(ctx.a, operation_value.control, null),
                         );
-                        if (!slice or !try abandons(
-                            ctx.self,
-                            ctx.a,
-                            ctx.task_id,
-                            ctx.item,
-                            before,
-                            ctx.frozen_control.?.value,
-                            operation_value.guest_quantum,
-                        )) {
-                            ctx.quantum = operation_value.guest_quantum;
-                            ctx.control = ctx.frozen_control.?.value;
-                        }
+                        try ctx.continuePending(before, operation_value.guest_quantum, slice);
                     } else if (cancellation == null)
                         if (before.guard) |guard|
                             if (guard.pending_control) |ref| {
@@ -248,6 +233,28 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 ctx.control = ctx.frozen_control.?.value;
                                 ctx.quantum = guard.guest_quantum;
                             };
+                }
+
+                fn continuePending(
+                    ctx: *@This(),
+                    before: state.WorkPublication,
+                    quantum: u64,
+                    slice: bool,
+                ) !void {
+                    // A slice that cancels abandons the unpublished pending turn and runs
+                    // from its checkpoint; otherwise the turn continues as frozen.
+                    const frozen = ctx.frozen_control.?.value;
+                    if (slice and try abandons(
+                        ctx.self,
+                        ctx.a,
+                        ctx.task_id,
+                        ctx.item,
+                        before,
+                        frozen,
+                        quantum,
+                    )) return;
+                    ctx.quantum = quantum;
+                    ctx.control = frozen;
                 }
 
                 fn replay(
@@ -274,7 +281,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         @panic("invalid validation candidate");
                     const finished = if (executable.sliced() and ctx.quantum != 0) sliced: {
                         try host.beginAdvance(execution, ctx.control, ctx.quantum);
-                        while (true) if (try sliceTurn(host, execution, ctx.a)) |done| break :sliced done;
+                        while (true) { // tiger: event-loop
+                            // The recorded turn is at most 256 guest steps and ends at its cut.
+                            if (try sliceTurn(host, execution, ctx.a)) |done| break :sliced done;
+                        }
                     } else try host.publish(
                         execution,
                         .{ .encoded = ctx.a },
@@ -318,7 +328,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .producer = executable.producer,
                         .restore = ctx.initial_checkpoint != null,
                         .initial = initial,
-                        .control = try contracts.encodeOwned(data.invocation.Control, a, ctx.control),
+                        .control = try contracts.encodeOwned(
+                            data.invocation.Control,
+                            a,
+                            ctx.control,
+                        ),
                         .quantum = ctx.quantum,
                         .guest_work = ctx.item.guest_work,
                         .checkpoint = checkpoint,
@@ -378,7 +392,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const ref = runtime orelse return false;
             var selected = try workspaceRuntime(self, a, task_id, ref.digest, null);
             defer selected.deinit();
-            return evaluator.slicedRoot((try selected.host.approval(selected.admitted, a)).producer);
+            const approval = try selected.host.approval(selected.admitted, a);
+            return evaluator.slicedRoot(approval.producer);
         }
         /// Whether a publication that runs a slice abandoned the pending turn
         /// of its prior publication (Execution.abandons).

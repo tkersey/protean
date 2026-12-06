@@ -194,7 +194,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (ctx.prior) |before| {
                             if (before.outer_operation) |previous_capsule| {
                                 if (!std.meta.eql(current_capsule, previous_capsule) and
-                                    try abandonedTurn(ctx.self, ctx.a, ctx.parent.id, ctx.item, before))
+                                    try abandonedTurn(
+                                        ctx.self,
+                                        ctx.a,
+                                        ctx.parent.id,
+                                        ctx.item,
+                                        before,
+                                    ))
                                 {
                                     if (!try ctx.begins()) return error.InvalidArchive;
                                 } else if (!std.meta.eql(current_capsule, previous_capsule)) {

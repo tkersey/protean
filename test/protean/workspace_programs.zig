@@ -5327,7 +5327,11 @@ fn authoredFixture(fixture: anytype) !Authored {
     for (0..64) |_| {
         const step = try service.pump(fixture.scratch);
         if (step == .work) return .{
-            .validated = .{ .task = live.task, .program = live.derived.program, .runtime = undefined },
+            .validated = .{
+                .task = live.task,
+                .program = live.derived.program,
+                .runtime = undefined,
+            },
             .authored = authored,
             .roots = roots,
             .held = step.work,
@@ -5423,7 +5427,8 @@ fn expectFrozenControlRefused(
     defer compiler_facts.deinit();
     const records = index.records.items;
     try service.validateWorkspaceRecordsPrepared(a, task, records, &compiler_facts);
-    for ([_]data.invocation.Control{ .resume_yield, .{ .cancel = .{ .text = "forged" } } }) |control| {
+    const forged_cancel: data.invocation.Control = .{ .cancel = .{ .text = "forged" } };
+    for ([_]data.invocation.Control{ .resume_yield, forged_cancel }) |control| {
         try store.begin();
         defer store.rollback();
         var forged = pending;
@@ -5478,7 +5483,8 @@ fn spinProgram(service: anytype, a: std.mem.Allocator, validated: Validated) !Va
     defer builder.deinit();
     const document = try native.source_records.encode(a, try spin(&builder));
     var diagnostic: native.program_construction.Diagnostic = .{};
-    const built = try service.workspaceBuild(a, "spin-build", validated.task, document, &diagnostic);
+    const built =
+        try service.workspaceBuild(a, "spin-build", validated.task, document, &diagnostic);
     return .{
         .task = validated.task,
         .program = built.receipt.workspace.?,
@@ -5612,14 +5618,27 @@ fn authoredRecheck(fixture: anytype) !void {
     const subject: native.placement.Subject = .{ .task = task, .work = id };
     var disclosure: u8 = 0;
     const destination = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(95));
-    var peer = try reconstructionDestinationPeer(service, a, task, @splat(96), destination, &disclosure);
+    var peer =
+        try reconstructionDestinationPeer(service, a, task, @splat(96), destination, &disclosure);
     peer.compatibility = try service.placementCompatibility(a, subject);
     const config: native.placement.Configuration = .{
         .signing_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(97)),
         .peers = &.{peer},
     };
     service.profile.placement = &config;
-    const cut = try service.placementCut(a, subject);
+    try recheckFreeze(service, a, subject, try service.placementCut(a, subject));
+}
+
+fn recheckFreeze(
+    service: anytype,
+    a: std.mem.Allocator,
+    subject: native.placement.Subject,
+    cut: anytype,
+) !void {
+    const Validation = native.testing.workspace_guest_validation
+        .Operations(ContextTypes, @TypeOf(service.*));
+    const task = subject.task;
+    const id = subject.work.?;
     const transfer: [32]u8 = @splat(98);
     const head = service.namespace.store.head;
     // The freeze queues the authored turns for the owner and returns at once.
@@ -5663,7 +5682,7 @@ fn authoredRecheck(fixture: anytype) !void {
     try std.testing.expectEqual(.frozen, (try service.placementStatus(a, subject)).?.phase);
 }
 
-test "workspace commands re-check an approved authored root's turns for placement one owner slice at a time" {
+test "workspace commands re-check authored turns for placement one owner slice per step" {
     try withContextOwner(authoredRecheck);
 }
 
