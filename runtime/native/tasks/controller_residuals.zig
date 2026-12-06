@@ -628,8 +628,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try self.namespace.commit("controller.residual-suspend");
             self.active.?.outer_operation = saved.value.outer_operation.?.capsule;
         }
-        /// A residual turn whose retained attempt is on a fenced pair restarts
-        /// from the residual's checkpoint with its stored control.
         fn restartResidual(
             self: *Self,
             a: std.mem.Allocator,

@@ -467,10 +467,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try release(self, a, ending);
             return .progressed;
         }
-        /// The gate refused the cut because its pair is fenced. A turn restored
-        /// from a stored operation would be restored again by the next pump,
-        /// so that operation is retired durably and the turn restarts from the
-        /// checkpoint. A turn begun from the checkpoint restarts there anyway.
         fn restartRoot(
             self: *Self,
             a: std.mem.Allocator,

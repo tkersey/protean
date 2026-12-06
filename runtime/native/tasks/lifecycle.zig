@@ -387,18 +387,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const owner = self.certifier orelse return null;
             return try owner.reopen(a, open);
         }
-        /// A retained turn whose attempt is on a fenced pair cannot resume:
-        /// its publication would be refused as fenced on every attempt.
         pub fn fencedAttempt(self: *Self, saved: ?state.OpenAttempt) !bool {
             const open = saved orelse return false;
             const owner = self.certifier orelse return false;
             return owner.fencedAttempt(open);
         }
-        /// A fenced restart of a retained root turn. One transaction retires the
-        /// stored operation with its attempt, so the next pump cannot restore
-        /// it; the same turn then restarts from the durable checkpoint with its
-        /// stored control, on a driver that arms afresh and so stays unarmed
-        /// for a fenced pair.
         pub fn restartRetained(
             self: *Self,
             a: std.mem.Allocator,
