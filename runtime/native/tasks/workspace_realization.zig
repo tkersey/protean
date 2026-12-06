@@ -704,6 +704,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             view: *View,
             eligible: Eligibility,
         ) !bool {
+            if (comptime @import("builtin").single_threaded) return false;
             if (!self.realizations.vacant()) return true;
             const input = try view.input(self, a, eligible);
             defer freeInput(a, input);
@@ -913,7 +914,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ) !state.Digest {
                     return switch (self.*) {
                         .work => |view| workKey(a, ticket, view.inspected.work.value, eligible),
-                        .controller => |view| controllerKey(ticket, view.inspected, eligible),
+                        .controller => |view| controllerKey(a, ticket, view.inspected, eligible),
                     };
                 }
 
@@ -1237,33 +1238,42 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try requireControllerRealizationOccurrence(self, a, parent, operation_id);
             return cut;
         }
+        const ControllerCut = struct {
+            controller: ?state.Digest,
+            controller_epoch: u64,
+            execution_revision: u64,
+            realization_revision: u64,
+            checkpoint: state.Reference,
+            image: state.Digest,
+            controller_runtime: ?state.Digest,
+            current_occurrence: ?state.Digest,
+        };
         fn controllerKey(
+            a: std.mem.Allocator,
             ticket: state.Digest,
             view: ControllerView,
             eligible: state.Digest,
-        ) state.Digest {
+        ) !state.Digest {
             const parent = view.parent.value;
+            const cut = try contracts.encodeOwned(ControllerCut, a, .{
+                .controller = parent.controller,
+                .controller_epoch = parent.controller_epoch,
+                .execution_revision = parent.execution_revision,
+                .realization_revision = parent.realization_revision,
+                .checkpoint = parent.checkpoint,
+                .image = view.image.digest,
+                .controller_runtime = if (parent.controller_runtime) |ref| ref.digest else null,
+                .current_occurrence = parent.current_occurrence,
+            });
+            defer a.free(cut);
             var hash = Sha256.init(.{});
-            hash.update("protean.realization.controller/1\x00");
+            hash.update("protean.realization.controller/2\x00");
             hash.update(&ticket);
             hash.update(&eligible);
-            hash.update(std.mem.asBytes(&parent.controller_epoch));
-            hash.update(std.mem.asBytes(&parent.execution_revision));
-            hash.update(std.mem.asBytes(&parent.realization_revision));
-            hash.update(&parent.checkpoint.digest);
-            hash.update(std.mem.asBytes(&parent.checkpoint.bytes));
-            hash.update(&view.image.digest);
-            hashOptional(&hash, if (parent.controller_runtime) |ref| ref.digest else null);
-            hashOptional(&hash, parent.current_occurrence);
-            hashOptional(&hash, parent.controller);
+            hash.update(cut);
             var digest: state.Digest = undefined;
             hash.final(&digest);
             return digest;
-        }
-        fn hashOptional(hash: *Sha256, value: ?state.Digest) void {
-            const present = value orelse return hash.update(&[1]u8{0});
-            hash.update(&[1]u8{1});
-            hash.update(&present);
         }
         fn controllerInput(
             self: *Self,
