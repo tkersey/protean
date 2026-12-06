@@ -2189,6 +2189,54 @@ test "native_certification. an incomplete comparison reopens a mandatory publica
     try guestSession(&resident, &target, replaceIncompletePublication);
 }
 
+fn expectWithinWindow(owner: *certification.Owner, pair: certification.Pair) !void {
+    const row = try owner.pairState(pair);
+    const window = certification.probation + row.omitted_publications;
+    try std.testing.expect(row.compared_publications + row.pending_publications <= window);
+}
+
+fn heldBesidePending(service: anytype, guest: *evaluator.Program) !void {
+    const a = std.testing.allocator;
+    const owner = service.certifier.?;
+    for (1..certification.probation) |revision|
+        try std.testing.expect(try publishUnderPressure(service, guest, revision, true));
+    try std.testing.expectEqual(certification.probation - 1, try drain(service));
+    const input = try protean.contracts.encodeOwned(Types.Input, a, text("held"));
+    defer a.free(input);
+    const subject: certification.Subject = .{ .task = @splat(94) };
+    const execution = service.execution(subject);
+    const driver = try evaluator.Driver.start(a, guest, .{ .initial_args = input }, execution);
+    defer expectCleanup(driver.destroy());
+    defer expectCleanup(driver.discard());
+    const publication = try driver.drive(a, .none, 256);
+    defer a.free(publication.outcome);
+    const used = publication.certified orelse return error.MissingPair;
+    const attempt = used.attempt orelse return error.MissingAttempt;
+    try std.testing.expect(try publishUnderPressure(service, guest, certification.probation, true));
+    var record: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(attempt.record, &record, .{});
+    try service.namespace.store.begin();
+    defer service.namespace.store.rollback();
+    try owner.settle(subject, 1, used, driver.source(), .{
+        .cost = 1,
+        .subject = subject,
+        .key = attempt.key,
+        .pair = used.pair,
+        .record = record,
+        .stage = .{ .digest = @splat(0), .revision = 1 },
+    });
+    try service.namespace.commit("test.held-beside-pending");
+    try expectWithinWindow(owner, used.pair);
+    try std.testing.expectEqual(1, try drain(service));
+    try expectWithinWindow(owner, used.pair);
+    const stats = try owner.statistics(a);
+    try std.testing.expect(stats.probation_publications_compared <= stats.probation_publications);
+}
+
+test "native_certification. the count never exceeds the window" {
+    try withGuestProgram(heldBesidePending);
+}
+
 fn stopBurningSlice(
     owner: *certification.Owner,
     service: anytype,

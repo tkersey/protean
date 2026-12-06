@@ -2819,7 +2819,7 @@ pub const Owner = struct {
             value.hold_nanoseconds +|= compared.cost;
             value.hold_wall_nanoseconds +|= compared.wall;
             value.agreements += 1;
-            if (value.probationary()) value.compared(outcome, @intFromBool(first32));
+            if (probationary) value.compared(outcome, @intFromBool(first32));
         } else if (capture) |attempt| {
             queued = try self.oblige(
                 &value,
