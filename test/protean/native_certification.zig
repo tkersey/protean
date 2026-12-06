@@ -2818,6 +2818,92 @@ fn pendingHold(service: anytype, parent: std.mem.Allocator, task: [16]u8) !void 
     }
 }
 
+var cancel_fence: ?*certification.Owner = null;
+
+fn fenceCancelTurn() anyerror!void {
+    const owner = cancel_fence orelse return;
+    cancel_fence = null;
+    const pair = try rewrittenPair(owner.allocator, owner);
+    try owner.namespace.store.begin();
+    try owner.importFence(pair, .{});
+    try owner.namespace.commit("certification.test-fence-cancel");
+}
+
+fn heldRootStage(a: std.mem.Allocator, ns: *native.Namespace, task: [16]u8) !?[]u8 {
+    return certification.request_stage.bytes(a, &ns.store, .{ .task = task });
+}
+
+test "native_certification. a fence before a held root's cancel gate restarts the cancel" {
+    const parent = std.testing.allocator;
+    var fixture: FairFixture = undefined;
+    try fixture.init(parent, &fairDeclarations());
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var ns = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, true);
+    defer expectCleanup(service.close(a));
+    const task = try submit(&service, parent, "fenced-cancel", @as(u32, 1));
+    service.certifier.?.probe.replay_allocator = std.testing.failing_allocator;
+    try pendingHold(&service, parent, task);
+    service.certifier.?.probe.replay_allocator = null;
+    try std.testing.expect(try heldRootStage(a, &ns, task) != null);
+    _ = try service.requestCancel(a, "cancel-fenced", task, "fenced cancel");
+    cancel_fence = service.certifier.?;
+    defer cancel_fence = null;
+    service.root_drive_probe = fenceCancelTurn;
+    defer service.root_drive_probe = null;
+    try finish(&service, parent, task);
+    try std.testing.expectEqual(null, cancel_fence);
+    var done = try service.task(a, task);
+    defer done.deinit();
+    try std.testing.expect(done.value.cancellation_applied);
+    try std.testing.expectEqual(null, try heldRootStage(a, &ns, task));
+}
+
+const Store = @FieldType(native.Namespace, "store");
+
+fn failAdvance(_: *Store, transition: []const u8) anyerror!void {
+    if (std.mem.eql(u8, transition, "world.advance")) return error.InjectedOwnerFailure;
+}
+
+test "native_certification. a cancel turn whose publication fails leaves no held stage" {
+    const parent = std.testing.allocator;
+    var fixture: FairFixture = undefined;
+    try fixture.init(parent, &fairDeclarations());
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const path = try fixture.path("state");
+    var task: [16]u8 = undefined;
+    {
+        var ns = try native.Namespace.open(parent, std.testing.io, path);
+        defer expectCleanup(ns.close());
+        var service = try fixture.open(&ns, true);
+        defer expectCleanup(service.close(a));
+        task = try submit(&service, parent, "failed-cancel", @as(u32, 1));
+        service.certifier.?.probe.replay_allocator = std.testing.failing_allocator;
+        try pendingHold(&service, parent, task);
+        service.certifier.?.probe.replay_allocator = null;
+        try std.testing.expect(try heldRootStage(a, &ns, task) != null);
+        _ = try service.requestCancel(a, "cancel-failed", task, "failed cancel");
+        ns.store.observe_transition = failAdvance;
+        try std.testing.expectError(error.InjectedOwnerFailure, finish(&service, parent, task));
+    }
+    var ns = try native.Namespace.open(parent, std.testing.io, path);
+    defer expectCleanup(ns.close());
+    try std.testing.expectEqual(null, try heldRootStage(a, &ns, task));
+    var service = try fixture.open(&ns, true);
+    defer expectCleanup(service.close(a));
+    var queued = try service.task(a, task);
+    defer queued.deinit();
+    _ = try service.resumeTask(a, "resume-failed-cancel", task, queued.value.revision);
+    try finish(&service, parent, task);
+    var done = try service.task(a, task);
+    defer done.deinit();
+    try std.testing.expect(done.value.cancellation_applied);
+    try std.testing.expectEqual(null, try heldRootStage(a, &ns, task));
+}
+
 test "native_certification. a held comparison runs when every program slot is reserved" {
     const parent = std.testing.allocator;
     var fixture: IdentityFixture = undefined;

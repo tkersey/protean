@@ -137,10 +137,16 @@ fn prepare(
         cut.recovered.?.deinit();
         cut.recovered = null;
     }
-    const dispose = basis.cancel and !requested;
-    if (missing and !dispose) return .{ .hold = basis.blocker orelse .certification_incomplete };
-    var staged = cut.recovered != null or missing or stale;
-    if (service.certifier) |owner| if (!basis.foundation and !dispose) {
+    if (basis.cancel and !requested) {
+        const existing = cut.recovered != null or missing or stale;
+        if (cut.recovered) |*saved| saved.deinit();
+        cut.recovered = null;
+        if (existing) try stage.discard(service.namespace, subject);
+        return .absent;
+    }
+    if (missing) return .{ .hold = basis.blocker orelse .certification_incomplete };
+    var staged = cut.recovered != null or stale;
+    if (service.certifier) |owner| if (!basis.foundation) {
         if (cut.recovered) |saved| {
             if (try owner.suspected(subject)) return .{ .hold = .certification_suspect };
             if (store.batch != null) try owner.namespace.barrier();
@@ -171,7 +177,7 @@ fn prepare(
             if (@import("builtin").is_test) if (owner.probe.staged) |interrupt| try interrupt();
             staged = true;
         } else if (stale) {
-            try stage.discard(owner, subject);
+            try stage.discard(owner.namespace, subject);
             staged = false;
         }
     };

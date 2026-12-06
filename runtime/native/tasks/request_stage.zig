@@ -5,6 +5,7 @@ const kosmos = @import("kosmos");
 const cert = @import("../certification.zig");
 const state = @import("../state.zig");
 const storage = @import("../store.zig");
+const Namespace = @import("../namespace.zig").Namespace;
 
 pub const Basis = struct {
     revision: u64,
@@ -238,8 +239,7 @@ pub fn save(
     try namespace.commit("certification.request-staged");
 }
 
-pub fn discard(owner: *cert.Owner, subject: cert.Subject) !void {
-    const namespace = owner.namespace;
+pub fn discard(namespace: *Namespace, subject: cert.Subject) !void {
     try namespace.store.begin();
     defer namespace.store.rollback();
     try consume(&namespace.store, subject);

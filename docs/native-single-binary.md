@@ -423,6 +423,9 @@ other advance of that revision before the release makes the stage stale, and so
 does any control that runs a work its hold parked. The re-executed turn stages
 its own attempt, compares it in the foreground and only then sends; a turn that
 stages no attempt of its own deletes the stale stage without a comparison.
+A cancelling turn that sends no request deletes any stage of its subject in its
+own commit before its gate, so a fenced gate restarts that turn and a failed
+publication leaves no stage behind.
 A turn retried under the same control revision, after a deferred comparison or
 a crash, compares the original attempt. A fenced pair can never publish again,
 so a retained attempt on a fenced pair is never reinstated: the turn restarts
