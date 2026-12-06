@@ -9,9 +9,14 @@ product and test executable is built once:
 - **Run stage, 600 seconds,** from the last build's completion to the
   completion of the last `Run /` job. Each run job downloads its lane's builds
   and runs their checks; nothing in the run stage compiles Protean.
-- **Native build, 5,400 seconds,** from the start of the run attempt to the
-  completion of `Build / native`, which also builds the AOT promotion proof.
-  The build stage above does not include this job.
+- **Product build, 1,500 seconds,** from the start of the run attempt to the
+  completion of `Build / native`, which compiles the LLVM product.
+- **Promotion proof, 5,400 and 600 seconds,** from the start of the run attempt
+  to the completion of `Proof build / promotion`, then from that completion to
+  the completion of `Proof run / promotion`.
+
+The build stage does not include the product build or the proof jobs, and the
+run stage does not include the proof run.
 
 The owner chose this split on 2026-12-01 to get to green more often. It
 replaced a single limit of 600 seconds on the whole workflow. The independent
@@ -22,30 +27,35 @@ downstream lane. Each job also has its own timeout, 15 minutes for a build and
 10 minutes for a run, and each `zig build qualify` its own deadline, 900
 seconds in a build job and 600 seconds in a run job.
 
-The native build job also compiles the one-entry AOT promotion proof. On
-2026-12-05 the owner gave the promotion-proof build its own budget, 5,400
-seconds, the allowance this job already had; every other build keeps the
-900-second build stage and every run the 600-second run stage. The job has a
-90-minute timeout and a 5,400-second `zig build qualify` deadline: a job
-stopped before its tests finish has not passed. The owner preferred a pair of
-proof jobs of their own if that kept the proof and the terminal gate intact.
-It did not: the groups that stay in the native build took 2,046 of the job's
-2,815 seconds in hosted run 47442933649 at bf8836de (`setup` 22, `product`
-1,095, `concurrency-tests` 359 and `ahead-tests` 571), and only a lane that
-builds the promotion proof may run past 900 seconds. At fcace48f, with the
-proof split out, hosted run 47601479714 stopped the native build at its
-15-minute timeout while it compiled the product, and macOS fallback run
-47601478372 stopped the native lane at its 10-minute timeout. So the proof
-stays in the native build job. On arm64 macOS the one-entry ReleaseSafe LLVM
-build took 565 seconds and peaked at 9.16 GiB RSS with its generated table and
-dependencies cached. The 90 minutes allow 1.6 times 23 minutes for each of the
-job's two LLVM interpreter compiles on a slow hosted x86-64 runner and 16.4
-minutes for certification tests, fixture generation, packaging and transfer. A
-hosted run checks that estimate.
+On 2026-12-05 the owner gave the promotion-proof build its own budget, 5,400
+seconds, and, once the product compile alone proved longer than the build
+stage, gave the product build its own budget too. Each compile that exceeds 900
+seconds now runs in a build job of its own, beside the other lanes:
 
-The terminal `native` gate requires TigerStyle and every build and run job to
-succeed, the two build identities described below to match, and the build
-stage, the native build and the run stage each to finish within its budget. It
+| Job | `zig build qualify` deadline | Timeout |
+| --- | --- | --- |
+| `Build / native`: the product | 1,500 s | 35 minutes |
+| `Build / concurrency` and `Build / ahead` | 900 s | 15 minutes |
+| `Proof build / promotion` | 5,400 s | 90 minutes |
+
+A job stopped before its tests finish has not passed. When one native build
+job compiled all four, in hosted run 47604508627 at b7353028 on an AMD EPYC 9V45
+runner, its `zig build qualify` took 1,763 seconds: `setup` 13, `product` 753,
+`concurrency-tests` 231, `ahead-tests` 331, and the proof's `promotion-fixture`
+11, `promotion-export` 21 and `promotion-tests` 382. On the slower AMD EPYC 7763
+runners, `product` took 1,095 seconds in hosted run 47442933649 at bf8836de and
+1,102 in run 47573758538 at 62acd65b. The 1,500 seconds cover that compile, its
+setup and the archive upload on the slower runner, with about a quarter to
+spare, because qualification stops the build at that deadline. Split apart,
+`ahead-tests` compiles Kosmos's ahead-of-time generator itself, which the
+product build compiled for it before. On arm64 macOS the one-entry ReleaseSafe
+LLVM build took 565 seconds and peaked at 9.16 GiB RSS with its generated table
+and dependencies cached.
+
+The terminal `native` gate requires TigerStyle and every build, run and proof
+job to succeed, the two build identities described below to match, and the build
+stage, the product build, the run stage and both proof jobs each to finish
+within its budget. It
 measures from the attempt's `run_started_at`, so a re-run of all jobs is a new
 attempt that qualifies on its own. A re-run of only the failed jobs fails the
 gate: the jobs it carries over started before the attempt did.
@@ -63,8 +73,8 @@ auditor's tests and launcher integration probes, then `tools/check-python-types.
 Every build and run job runs `zig build qualify` with its lane's groups against
 a private checkout of the commit, the same command and groups as local
 qualification. A group that builds an output for other groups (`product`,
-`ahead-tests`, `promotion-tests`, `direct-product`, `laws-tests`, `realization-direct-tests` and
-`realization-lockstep-tests`) installs it into a directory of its own.
+`concurrency-tests`, `ahead-tests`, `promotion-tests`, `direct-product`, `laws-tests`,
+`realization-direct-tests` and `realization-lockstep-tests`) installs it into a directory of its own.
 `--build-only DIRECTORY` runs only those groups and their prerequisites and
 installs their outputs under DIRECTORY; `--prebuilt DIRECTORY` takes the outputs
 from DIRECTORY and runs only the other groups. A build job archives the
@@ -99,14 +109,17 @@ same commit.
 | Lane | Build job | Run job | Checks |
 | --- | --- | --- | --- |
 | `authoring` | `authoring-https` | | Source inventory, `check-protean`, `check-native-hash` and `check-native-https`: authoring, model/value contracts, construction, compile-time rejection, helper integrity, adaptive asset emission, formatting, the single SHA-256 entry point, the bundled-Clang header and failure witness, runtime SHA-256 dispatch for the baseline x86-64 CPU against the software oracle, wire checks and the independent HTTPS endpoint. It builds and runs in one job, as before the split. |
-| `native` | `product`, `concurrency-tests`, `ahead-tests`, `promotion-tests` | `native-smoke`, `native-placement`, `realization-placement`, `concurrency`, `ahead`, `promotion` | The build job compiles the adaptive product with LLVM and Kosmos's packaged core compiled ahead of time (`-Dahead`), records its identity and packs its release archive, and builds the certification checks for roots compiled ahead of time with the same option. It also builds the plan and runtime-switch tests and the job-provider tests (owner groups listed under `concurrency`) with LLVM: compiled by the self-hosted backend each takes one to five minutes on a hosted runner, which put the realization runs past their limit. The job-provider tests check that every preparation, realization and verification job starts through the job provider and runs on a thread of its own, or on the owner when the start is refused; that does not depend on the test realization, so they run once, here. The run job runs these tests in four parallel groups. Only this lane compiles a promoted entry. The run job verifies the downloaded product's manifest and protocol/state rejection through the isolated native deployment and executes it through authenticated transfer, reopen, refusal and duplicate-acceptance checks, once on its default realization and once launched with `--kosmos-realization direct`, then runs the ahead-of-time certification checks and one-entry promotion proof. |
+| `native` | `product` | `native-smoke`, `native-placement`, `realization-placement` | The build job compiles the adaptive product with LLVM and Kosmos's packaged core compiled ahead of time (`-Dahead`), records its identity and packs its release archive. The run job verifies the downloaded product's manifest and protocol/state rejection through the isolated native deployment and executes it through authenticated transfer, reopen, refusal and duplicate-acceptance checks, once on its default realization and once launched with `--kosmos-realization direct`. |
+| `concurrency` | `concurrency-tests` | `concurrency` | The build job compiles the plan and runtime-switch tests and the job-provider tests (owner groups listed under `concurrency`) with LLVM: compiled by the self-hosted backend each takes one to five minutes on a hosted runner, which put the realization runs past their limit. The job-provider tests check that every preparation, realization and verification job starts through the job provider and runs on a thread of its own, or on the owner when the start is refused; that does not depend on the test realization, so they run once, here. The run job runs these tests in four parallel groups. |
+| `ahead` | `ahead-tests` | `ahead` | The build job compiles the certification checks for roots compiled ahead of time with `-Dahead`, as the product is; the run job runs them. |
+| `promotion` | `promotion-tests` | `promotion` | The proof jobs `Proof build / promotion` and `Proof run / promotion`, described below, with their own budget. Only this lane compiles a promoted entry. |
 | `direct` | `direct-product` | `direct-smoke` | The build job compiles the product with direct Zig x86-64 code generation and Zig’s bundled Clang for SQLite and the POSIX shim and checks direct SHA-256 dispatch against the software oracle. That product is stripped: with the self-hosted backend's debug information it is 343 MB, over the 256 MiB the product reads to identify itself, while the LLVM release product keeps its debug information at 219 MB. The run job runs the same deployment smoke on the downloaded product. |
 | `laws` | `laws-tests` | `laws` | The build job compiles the root-execution law tests of the owner task suite and runs `check-realization-blind`, whose controls are compile-time rejections; the run job runs the laws, described below, from the downloaded test executable. |
 | `realization-direct` | `realization-direct-tests` | `realization-direct-recovery`, `realization-direct` | The build job compiles, with `-Dtest-realization=direct`, the test executable of the native task owner groups listed under `realization_owner` in `tools/native/qualification_groups.json` (the executor transcript law, the generated root workloads and the certification tests, which run on core roots under every test realization) and the recovery probe. The run job runs the kill/reopen recovery fixture, then those groups. |
 | `realization-lockstep` | `realization-lockstep-tests` | `realization-lockstep-recovery`, `realization-lockstep` | The same with `-Dtest-realization=lockstep`, so every unpinned root turn is a core-versus-direct differential. |
 | `downstream` | `downstream` | | Independently acquire, authenticate, package, build, install and execute the public `addNativeSystem` consumer on the compiled tier; its identity does not depend on `-Dahead`, so it still equals the release product's; reject altered Horos and Kosmos inputs. It builds and runs in one job: the consumer build is the check. The harness allows the consumer build the lane's budget less two minutes and itself the budget less one, 780 and 840 seconds in the build stage. |
 
-For the AOT promotion proof, the native build first runs a compiled-tier
+For the AOT promotion proof, the proof build job first runs a compiled-tier
 fixture. It builds a workspace program for Euclid's algorithm, derives a
 child of this build's packaged core for that program, seeds the certification
 counts, and exports the generation through the operator's export code. The
@@ -839,10 +852,11 @@ Local verification uses a **600-second wall-clock deadline per lane**,
 including setup and compilation, the per-lane budget the owner chose on
 2026-11-26; a lane that builds the AOT promotion proof has 5,400 seconds so the
 compile and its tests can finish. `--budget-seconds SECONDS` sets another
-deadline of at most 900 seconds, or 5,400 seconds for the promotion build, as
-CI's build jobs do. Each group receives its lane's budget in
+deadline of at most 900 seconds, or 1,500 seconds for a selection that builds
+the product and 5,400 for one that builds the promotion proof, as CI's build
+jobs do. Each group receives its lane's budget in
 `PROTEAN_QUALIFICATION_BUDGET_SECONDS`, at most 900 seconds for every group but
-the promotion build; `tools/native/qualification_budget.mjs` holds these bounds
+the product build (1,500) and the promotion build; `tools/native/qualification_budget.mjs` holds these bounds
 for `qualify` and the downstream witness. Full qualification runs the lanes that
 `tools/native/qualification_groups.json` records for the host, in order: on
 macOS the four fallback lanes, on Linux `native`, `laws`, `direct`,

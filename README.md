@@ -136,8 +136,10 @@ CI runs the Linux groups, and the `realization-direct` and `realization-lockstep
 groups, in two stages beside TigerStyle: build jobs
 compile each product and test executable once, within 900 seconds of the run's
 start, and run jobs check the downloaded builds within 600 seconds of the last
-build. The native build also compiles the one-entry AOT promotion proof and has
-its own budget, 5,400 seconds, the owner's decision of 2026-12-05. GitHub-hosted runners run it by default. When none of their jobs start, CI runs full macOS qualification on
+build. Two compiles have budgets of their own, the owner's decisions of
+2026-12-05, and run in jobs of their own beside the others: the product build,
+1,500 seconds, and the one-entry AOT promotion proof, 5,400 seconds to build and
+600 to run. GitHub-hosted runners run it by default. When none of their jobs start, CI runs full macOS qualification on
 the Mac's self-hosted runner as a separate `macOS fallback` check, in four serial
 lanes that each must finish within their own 600 seconds, except the native
 lane, which builds the proof and has 5,400. See

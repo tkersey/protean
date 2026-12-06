@@ -72,6 +72,19 @@ test('only a lane that builds the promotion proof receives the extended budget',
   }
 });
 
+test('a hosted build job may extend its lane only to the budget of the build it runs', () => {
+  const linux = hosts[1];
+  const budget = (seconds, groups) => lanes(list(linux, '--budget-seconds', String(seconds), '--group', groups))[0];
+  const product = budget(1500, 'native-smoke,native-placement,realization-placement');
+  assert.equal(product.seconds, 1500);
+  assert(product.groups.some(({group, budget}) => group === 'product' && budget === 1500));
+  assert.equal(budget(5400, 'promotion').seconds, 5400);
+  assert.equal(budget(900, 'concurrency').seconds, 900);
+  assert.throws(() => list(linux, '--budget-seconds', '1501', '--group', 'native-smoke'));
+  for (const groups of ['concurrency', 'ahead', 'laws'])
+    assert.throws(() => list(linux, '--budget-seconds', '901', '--group', groups), groups);
+});
+
 test('a selected group passes through the real qualification loop', () => {
   const scratch = mkdtempSync(join(tmpdir(), 'protean-loop-'));
   const repo = join(scratch, 'repo');

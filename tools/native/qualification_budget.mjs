@@ -4,18 +4,20 @@ export const laneSeconds = 600;
 export const groupSecondsMax = 900;
 export const promotionBuild = 'promotion-tests';
 export const promotionBuildSeconds = 5400;
+export const productBuild = 'product';
+export const productBuildSeconds = 1500;
+const extendedBuilds = new Map([[promotionBuild, promotionBuildSeconds], [productBuild, productBuildSeconds]]);
 
 export function laneBudget(groups, explicit) {
-  const promotes = groups.includes(promotionBuild);
-  const seconds = explicit ?? (promotes ? promotionBuildSeconds : laneSeconds);
-  assert(Number.isInteger(seconds) && seconds > 0 &&
-    seconds <= (promotes ? promotionBuildSeconds : groupSecondsMax),
-  'only the AOT promotion build has an extended budget');
+  const ceiling = Math.max(groupSecondsMax, ...groups.map(name => extendedBuilds.get(name) ?? 0));
+  const seconds = explicit ?? (groups.includes(promotionBuild) ? promotionBuildSeconds : laneSeconds);
+  assert(Number.isInteger(seconds) && seconds > 0 && seconds <= ceiling,
+    'only the product and AOT promotion builds have extended budgets');
   return seconds;
 }
 
 export function groupBudget(name, lane) {
-  return name === promotionBuild ? lane : Math.min(lane, groupSecondsMax);
+  return Math.min(lane, extendedBuilds.get(name) ?? groupSecondsMax);
 }
 
 export function admittedBudget(value, reservedMilliseconds) {
