@@ -758,6 +758,7 @@ pub const Namespace = struct {
 
     pub fn stage(self: *Namespace, transition: []const u8) !void {
         try self.refusals.flush(self);
+        try self.fences.confirm(self.allocator, &self.store);
         try self.store.stage(transition);
         self.refusals.acceptStage();
         self.fences.staged();

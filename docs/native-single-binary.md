@@ -357,10 +357,7 @@ namespace's stored fences in store order, so every unchecked exposure those
 fences cover, imported or local, becomes suspect with the witness of the first
 fence that covers it, whether or not its own pair's row is fenced. An import
 writes only the store. Apart from its own mismatch verdicts, a service's live
-Kosmos host takes fences only from committed rows: the namespace's fence
-generation moves when a transaction that wrote a fence row stages, and before a
-fence decision a service imports every stored fence when the generation has
-moved since its previous decision. An import that rolls back leaves every live
+Kosmos host takes fences only from committed rows. An import that rolls back leaves every live
 host's fence decisions unchanged, and services that share a namespace decide
 from the same stored set. Release builds compile Kosmos's packaged core ahead
 of time (`-Dahead`); other builds run it on the compiled tier.

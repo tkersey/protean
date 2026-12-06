@@ -409,16 +409,38 @@ pub const AttemptKeys = struct {
 pub const Policy = extern struct { task: state.TaskId };
 
 pub const FenceLog = struct {
-    generation: u64 = 0,
+    committed: ?*Certification.Fences = null,
     written: std.AutoArrayHashMapUnmanaged(Code, void) = .empty,
 
     pub fn deinit(self: *FenceLog, a: std.mem.Allocator) void {
+        if (self.committed) |committed| committed.release();
         self.written.deinit(a);
     }
 
+    pub fn confirm(
+        self: *FenceLog,
+        a: std.mem.Allocator,
+        store: *@import("store.zig").Store,
+    ) !void {
+        var index: usize = 0;
+        while (index < self.written.count()) {
+            const code = self.written.keys()[index];
+            const kind = @backingInt(Kind.pair);
+            const row = try store.certification(a, kind, std.mem.asBytes(&code)) orelse {
+                self.written.swapRemoveAt(index);
+                continue;
+            };
+            defer a.free(row);
+            if ((try PairState.fromRow(a, store, row)).fenced != 0) {
+                index += 1;
+            } else self.written.swapRemoveAt(index);
+        }
+    }
+
     pub fn staged(self: *FenceLog) void {
-        if (self.written.count() == 0) return;
-        self.generation +%= 1;
+        if (self.committed) |committed| {
+            for (self.written.keys()) |code| committed.commit(code.toPair());
+        }
         self.written.clearRetainingCapacity();
     }
 
@@ -426,8 +448,32 @@ pub const FenceLog = struct {
         try self.written.put(a, .of(pair), {});
     }
 
-    fn unstaged(self: *const FenceLog, pair: Pair) bool {
-        return self.written.contains(.of(pair));
+    fn follow(
+        self: *FenceLog,
+        a: std.mem.Allocator,
+        store: *@import("store.zig").Store,
+        host: *kosmos.Host,
+    ) !void {
+        const committed = self.committed orelse try self.load(a, store);
+        try Certification.follow(host, committed);
+    }
+
+    fn load(
+        self: *FenceLog,
+        a: std.mem.Allocator,
+        store: *@import("store.zig").Store,
+    ) !*Certification.Fences {
+        const committed = try Certification.Fences.create(a);
+        errdefer committed.release();
+        const rows = try store.certifications(a, @backingInt(Kind.pair));
+        defer free(a, rows);
+        for (rows) |row| {
+            const value = try PairState.fromRow(a, store, row);
+            if (value.fenced == 0 or self.written.contains(value.pair)) continue;
+            committed.commit(value.pair.toPair());
+        }
+        self.committed = committed;
+        return committed;
     }
 };
 
@@ -1205,7 +1251,6 @@ pub const Owner = struct {
     verifier: Verifier,
     decided: [decided_capacity]?Decided = @splat(null),
     stale_holds: u64 = 0,
-    fences_seen: u64 = 0,
     waiting: std.AutoArrayHashMapUnmanaged(state.TaskId, void) = .empty,
 
     pub fn init(
@@ -1232,8 +1277,7 @@ pub const Owner = struct {
         try io.randomSecure(&self.session);
         try io.randomSecure(&self.epoch);
         errdefer self.closing.deinit(a);
-        self.fences_seen = namespace.fences.generation;
-        try self.importFences();
+        try namespace.fences.follow(namespace.allocator, &namespace.store, host);
         try self.importPolicies();
         try self.importClosing();
         _ = try AttemptKeys.highWater(namespace);
@@ -1288,23 +1332,7 @@ pub const Owner = struct {
     }
 
     pub fn fenced(self: *Owner, pair: Pair) !bool {
-        const generation = self.namespace.fences.generation;
-        if (generation != self.fences_seen) {
-            try self.importFences();
-            self.fences_seen = generation;
-        }
         return Certification.fenced(self.host, pair);
-    }
-
-    fn importFences(self: *Owner) !void {
-        const store = &self.namespace.store;
-        const rows = try store.certifications(self.allocator, @backingInt(Kind.pair));
-        defer free(self.allocator, rows);
-        for (rows) |row| {
-            const value = try PairState.fromRow(self.allocator, store, row);
-            if (value.fenced == 0 or self.namespace.fences.unstaged(value.pair.toPair())) continue;
-            try Certification.importFence(self.host, value.pair.toPair());
-        }
     }
 
     fn importClosing(self: *Owner) !void {

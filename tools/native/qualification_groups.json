@@ -7,7 +7,7 @@
       "resident computation yields", "undeclared core-only", "declared controller realization", "declared core episode",
       "handed program turn pumps"],
     ["executor transcripts agree"],
-    ["native_certification.test.native_certification."],
+    ["native_certification.test.native_certification.", "a fence committed by import"],
     ["replay teardown discards", "escaped terminal text", "receipt lookup retains", "pure recovery",
       "recursive participant native execution", "inbox identity cannot", "applied cancellation awaits",
       "terminal cleanup failures", "derived attempt index", "round robin progresses", "a loaded image",

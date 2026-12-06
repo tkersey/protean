@@ -4287,12 +4287,12 @@ fn admittedCheckpoint(service: anytype, a: std.mem.Allocator) ![]u8 {
     return service.namespace.store.object(a, value.value.checkpoint, null);
 }
 
-fn drivesRewritten(
+fn drivenPair(
     service: anytype,
     fixture: *IdentityFixture,
     checkpoint: []const u8,
     execution: evaluator.Execution,
-) !bool {
+) !?certification.Pair {
     const a = std.testing.allocator;
     const host = service.roots.host();
     const runtime = try service.roots.retainRuntime();
@@ -4309,7 +4309,7 @@ fn drivesRewritten(
     defer expectCleanup(driver.discard());
     const publication = try driver.drive(a, .none, 256);
     a.free(publication.outcome);
-    return driver.rewritten();
+    return (try driver.description()).pair;
 }
 
 test "native_certification. first-32 coverage counts only comparisons that ran" {
@@ -4360,13 +4360,36 @@ test "native_certification. a driver executes rewritten code only under a certif
     defer frame.deinit();
     const checkpoint = try admittedCheckpoint(&service, frame.allocator());
     const subject: certification.Subject = .{ .task = @splat(11) };
-    try std.testing.expect(try drivesRewritten(
-        &service,
-        &fixture,
-        checkpoint,
-        service.execution(subject),
-    ));
-    try std.testing.expect(!try drivesRewritten(&service, &fixture, checkpoint, .reference));
+    const certified = try drivenPair(&service, &fixture, checkpoint, service.execution(subject));
+    try std.testing.expect(certified != null);
+    try std.testing.expectEqual(null, try drivenPair(&service, &fixture, checkpoint, .reference));
+}
+
+test "a fence committed by import, then the fenced pair is armed or reopened" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    var frame = std.heap.ArenaAllocator.init(parent);
+    defer frame.deinit();
+    const checkpoint = try admittedCheckpoint(&service, frame.allocator());
+    const pair = (try drivenPair(&service, &fixture, checkpoint, .parked)) orelse
+        return error.MissingPair;
+    const owner = service.certifier.?;
+    try namespace.store.begin();
+    try owner.importFence(pair, .{});
+    try namespace.commit("certification.test-fence");
+    const prior = try owner.pairState(pair);
+    try std.testing.expectEqual(null, try drivenPair(&service, &fixture, checkpoint, .parked));
+    const execution = service.execution(.{ .task = @splat(11) });
+    try std.testing.expectEqual(null, try drivenPair(&service, &fixture, checkpoint, execution));
+    const published = try owner.pairState(pair);
+    try std.testing.expectEqual(prior.ordinal, published.ordinal);
+    try std.testing.expectEqual(prior.publications, published.publications);
 }
 
 test "native_certification. a fenced workspace turn restarts on base instead of publishing" {
