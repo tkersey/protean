@@ -319,7 +319,10 @@ CaptureVerdict.refused for a semantic refusal of the frozen bytes. On refusal
 the owner records the refused attempt. A pending cancellation can then dispose
 that attempt and the raw bytes remain retained. Adapter errors, unavailable
 context, stale consumers, and invalid projected reply schemas park the original
-capture for retry. A refused cleanup remains with its controller residual.
+capture for retry. Allocation, storage, corrupt-state, missing-artifact,
+incompatible-profile and invalid-state failures are not parked, whether the
+owner or the adapter raises them: they propagate and leave the capture for the
+next pump. A refused cleanup remains with its controller residual.
 The operator can issue task.dispose with the task, residual, current execution
 and control revisions, occurrence, attempt, client operation ID and an encoded
 reply in the leaf's resume schema. The owner records this operator-supplied

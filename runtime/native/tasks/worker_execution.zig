@@ -18,6 +18,13 @@ const WorkResult = task_types.WorkResult;
 const name = task_types.name;
 const operation = task_types.operation;
 const same = task_types.same;
+const OwnerFailure = @import("../sqlite.zig").Error ||
+    error{ MissingArtifact, IncompatibleProfile, InvalidState };
+
+fn captureFault(err: anyerror) anyerror!void {
+    inline for (comptime @typeInfo(OwnerFailure).error_set.error_names.?) |owned|
+        if (err == @field(OwnerFailure, owned)) return err;
+}
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -1184,6 +1191,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 projection: registry.Projection,
             },
             refused: OccurrenceSubject,
+            parked,
         };
         pub fn interpretCapture(
             self: *Self,
@@ -1194,12 +1202,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try requireCustody(self, a, initial.id, pending.work);
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
-            const decision = interpretCapturedBytes(
-                self,
-                arena.allocator(),
-                initial,
-                pending,
-            ) catch return parkedCapture(self, a, initial, pending);
+            const decision = try interpretCapturedBytes(self, arena.allocator(), initial, pending);
             return switch (decision) {
                 .workspace_build => |build| interpretWorkspaceBuild(
                     self,
@@ -1221,13 +1224,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     accepted.entry,
                     accepted.adapter,
                     accepted.projection,
-                ) catch |err| if (store(self).fenced) return err else parkedCapture(
-                    self,
-                    a,
-                    initial,
-                    pending,
                 ),
                 .refused => |subject| refusedCapture(self, a, initial, pending, subject),
+                .parked => parkedCapture(self, a, initial, pending),
             };
         }
         fn interpretCapturedBytes(
@@ -1270,7 +1269,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 } };
             }
             const adapter = entry.declaration.capture orelse return error.IncompatibleProfile;
-            const verdict = try interpretProjection(
+            const verdict = interpretProjection(
                 self,
                 arena,
                 initial,
@@ -1282,19 +1281,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ),
                 try store(self).object(arena, raw.request, null),
                 try store(self).object(arena, raw.response.?, null),
-            );
+            ) catch |err| return parkedInterpretation(err);
             const result = switch (verdict) {
                 .accepted => |projection| projection,
                 .refused => return .{ .refused = subject },
             };
             const schema = try data.schema.decode(arena, entry.resume_schema);
-            try data.schema.validateValue(arena, schema.descriptor, result.reply);
+            data.schema.validateValue(arena, schema.descriptor, result.reply) catch |err|
+                return parkedInterpretation(err);
             return .{ .accepted = .{
                 .raw = raw,
                 .entry = entry,
                 .adapter = adapter,
                 .projection = result,
             } };
+        }
+        fn parkedInterpretation(err: anyerror) anyerror!Interpretation {
+            try captureFault(err);
+            return .parked;
         }
         fn refusedCapture(
             self: *Self,
@@ -1346,6 +1350,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             if (root) try retire(self, a);
             return .waiting;
+        }
+        fn parkedRetention(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            pending: Occurrence,
+            err: anyerror,
+        ) anyerror!Step {
+            try captureFault(err);
+            store(self).rollback();
+            if (store(self).fenced) return err;
+            return parkedCapture(self, a, initial, pending);
         }
         fn parkedCapture(
             self: *Self,
@@ -1462,7 +1478,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             try store(self).begin();
             defer store(self).rollback();
-            const reply = try retainCaptureProjection(
+            const reply = retainCaptureProjection(
                 self,
                 a,
                 initial,
@@ -1471,7 +1487,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 adapter,
                 result,
                 bound,
-            );
+            ) catch |err| return parkedRetention(self, a, initial, pending, err);
             try store(self).putRecord(
                 Occurrence,
                 "occurrence",

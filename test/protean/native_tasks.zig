@@ -185,6 +185,7 @@ const CapturingIncrement = struct {
     var interpretations: usize = 0;
     var fault: ?HostFault = null;
     var dependency_pending = false;
+    var exhausted = false;
     const HostFault = enum { allocation, read, independent, schema, dependencies };
     fn prepare(ctx: native.registry.ProjectionContext, payload: []const u8) ![]u8 {
         var value = try protean.contracts.decodeOwned(u32, ctx.allocator, payload);
@@ -208,6 +209,7 @@ const CapturingIncrement = struct {
         var value = try protean.contracts.decodeOwned(u32, ctx.allocator, payload);
         defer value.deinit();
         if (value.value != 20) return .refused;
+        if (exhausted) return error.OutOfMemory;
         if (fault) |kind| try hostFault(ctx, kind);
         const replay = try ctx.allocator.alloc(u8, 2 * 1024 * 1024);
         @memset(replay, 'R');
@@ -1776,6 +1778,7 @@ const OwnerRecoveryFixture = struct {
         for (std.enums.values(CapturingIncrement.HostFault)) |kind| {
             try self.transientInterpretation(kind);
         }
+        try self.ownerFailuresPropagate();
         try self.failedCapturePublication();
     }
 
@@ -2076,6 +2079,80 @@ const OwnerRecoveryFixture = struct {
         defer reply.deinit();
         try std.testing.expectEqual(21, reply.value);
         try std.testing.expect(!self.namespace.store.fenced);
+    }
+
+    fn ownerFailuresPropagate(self: *OwnerRecoveryFixture) !void {
+        const submitted = try self.service.submit(self.frame, "owner-failure-capture", 20);
+        const task = submitted.receipt.task;
+        var captured_work: ?native.tasks.Work = null;
+        for (0..32) |_| {
+            const step = try self.service.pump(self.frame);
+            if (step == .work) {
+                captured_work = step.work;
+                break;
+            }
+        }
+        try std.testing.expect(captured_work != null);
+        try self.service.acquire(self.frame, captured_work.?, "raw-response:21");
+        const work = captured_work.?;
+        CapturingIncrement.exhausted = true;
+        defer CapturingIncrement.exhausted = false;
+        try self.expectInterpretationError(task, work.occurrence, error.OutOfMemory);
+        CapturingIncrement.exhausted = false;
+        const bytes = (try self.namespace.store.recordBytes(
+            self.frame,
+            "capture",
+            work.attempt,
+            task,
+        )).?;
+        const Capture = native.testing.state.Capture;
+        const original = (try protean.contracts.decodeOwned(Capture, self.frame, bytes)).value;
+        var corrupted = original;
+        corrupted.request = original.response.?;
+        try self.rewriteCapture(task, work.attempt, corrupted);
+        try self.expectInterpretationError(task, work.occurrence, error.CorruptState);
+        try self.rewriteCapture(task, work.attempt, original);
+        try self.pumpUntilIdle();
+        const settled = try self.occurrenceRecord(task, work.occurrence);
+        try std.testing.expect(settled.state == .admitted and settled.state.admitted == .reply);
+        try std.testing.expect(!self.namespace.store.fenced);
+    }
+
+    fn expectInterpretationError(
+        self: *OwnerRecoveryFixture,
+        task: [16]u8,
+        occurrence_id: [32]u8,
+        expected: anyerror,
+    ) !void {
+        const failure = for (0..32) |_| {
+            const step = self.service.pump(self.frame) catch |err| break err;
+            try std.testing.expect(step != .work);
+            if (step == .idle) return error.TestExpectedError;
+        } else return error.PumpDidNotSettle;
+        try std.testing.expectEqual(expected, failure);
+        try std.testing.expect((try self.occurrenceRecord(task, occurrence_id)).state == .captured);
+        var current = try self.service.task(self.frame, task);
+        defer current.deinit();
+        try std.testing.expect(current.value.schedule != .parked);
+        try std.testing.expectEqual(null, current.value.blocker);
+        try std.testing.expect(!self.namespace.store.fenced);
+    }
+
+    fn rewriteCapture(
+        self: *OwnerRecoveryFixture,
+        task: [16]u8,
+        attempt: [32]u8,
+        capture: native.testing.state.Capture,
+    ) !void {
+        try self.namespace.store.begin();
+        try self.namespace.store.putRecord(
+            native.testing.state.Capture,
+            "capture",
+            attempt,
+            task,
+            capture,
+        );
+        try self.namespace.commit("test.capture-record");
     }
 
     fn failedCapturePublication(self: *OwnerRecoveryFixture) !void {
