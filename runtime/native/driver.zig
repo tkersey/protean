@@ -1314,6 +1314,9 @@ pub const Roots = opaque {
         const owner = self.storage();
         return owner.host.derive(owner.program.reference(), .core);
     }
+    pub fn producer(self: *Roots) kosmos.ProducingRoot {
+        return self.storage().program.storage().approval.producer;
+    }
     pub fn retainRuntime(self: *Roots) !kosmos.RuntimeArtifact {
         return self.storage().program.retainRuntime();
     }

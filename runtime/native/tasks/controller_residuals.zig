@@ -151,22 +151,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const binding =
                 try controllerBinding(self, a, parent, residual.controller);
             const host = self.recordingHost();
-            const prepared = try self.prepareStoredProgram(a, binding.image);
-            defer task_types.releasePrepared(host, prepared);
+            const executable = try self.prepareStoredProgram(a, binding.image);
+            defer task_types.releasePrepared(host, executable.prepared);
+            const producing =
+                try controllerRuntime(self, a, parent.id, binding.image, residual.runtime);
+            defer task_types.releaseRuntime(host, producing);
             const checkpoint = try store(self).object(a, residual.checkpoint, null);
             const candidate = try host.restore(
-                prepared,
+                executable.prepared,
                 self.allocator,
                 checkpoint,
-                kosmos.stored_producer,
-                null,
+                (try host.approval(producing, a)).producer,
+                executable.grant(),
             ).result;
             defer host.discardResident(candidate) catch @panic("invalid validation candidate");
             const published = try host.publish(
                 candidate,
                 .{ .encoded = a },
                 .none,
-                .{ .quantum = 0, .checkpoint = .receipt },
+                .{ .quantum = 0, .checkpoint = .receipt, .base_transitions = executable.grant() },
             ).result;
             defer a.free(published.outcome.encoded);
             const receipt = published.checkpoint.?;

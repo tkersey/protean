@@ -68,6 +68,7 @@ pub const roots_outward = [_]Outward{
     .{ .name = "pace", .payload = void },
     .{ .name = "prepare", .payload = kosmos.Prepared, .core_only = true },
     .{ .name = "deriveProgram", .payload = kosmos.Prepared, .core_only = true },
+    .{ .name = "producer", .payload = kosmos.ProducingRoot },
     .{ .name = "retainRuntime", .payload = kosmos.RuntimeArtifact },
     .{ .name = "source", .payload = Source },
     .{ .name = "reference", .payload = *Driver },

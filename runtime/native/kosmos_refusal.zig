@@ -115,7 +115,6 @@ pub const ProducingRoot = raw.ProducingRoot;
 pub const RootedCheckpoint = raw.RootedCheckpoint;
 pub const packaged_root = raw.packaged_root;
 pub const ExperimentPump = raw.ExperimentPump;
-pub const stored_producer: ProducingRoot = packaged_root;
 
 pub fn ownProducer(
     producer: ProducingRoot,
@@ -268,7 +267,7 @@ pub fn recordingHost(host: *PackageHost) *Host {
 pub const Approval = struct {
     roots: [1]Digest = undefined,
     count: u1 = 0,
-    producer: ProducingRoot = stored_producer,
+    producer: ProducingRoot = packaged_root,
 
     pub fn policy(self: *const Approval) Compiler.ValidationPolicy {
         return .{ .approved_roots = self.roots[0..self.count] };

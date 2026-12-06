@@ -66,11 +66,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .producer = approval.producer,
                 };
             }
-            const image = program.value.description.image;
-            return .{
-                .prepared = try self.prepareStoredProgram(a, image),
-                .producer = kosmos.stored_producer,
-            };
+            return self.prepareStoredProgram(a, program.value.description.image);
         }
         pub fn inspectionCode(self: *Self, a: std.mem.Allocator, work: workspace.Work) ![]u8 {
             const host = self.recordingHost();

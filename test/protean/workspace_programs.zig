@@ -5227,6 +5227,88 @@ test "workspace commands run an approved authored root's work across slices, a p
     try withContextOwner(authoredWork);
 }
 
+fn authoredGuard(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    service.profile.semantic_construction.?.guard = true;
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "guard-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const plain = try startedWork(service, a, task, start, "guard-plain");
+    const guarded = try startedWork(service, a, task, start, "guard-authored");
+    try std.testing.expectError(
+        error.IncompatibleRuntime,
+        guardCandidate(service, a, task, guarded, validated.runtime, "guard-packaged"),
+    );
+    const own = start.work.start.runtime.selected;
+    try guardCandidate(service, a, task, guarded, own, "guard-own");
+    const finished = try pumpFinished(service, a, task, plain, 1048576);
+    const agreed = try pumpGuarded(service, a, task, guarded);
+    try expectSameRun(finished.work, agreed);
+    try std.testing.expect(agreed.guard.?.agreed_segments != 0);
+    try service.validateWorkspace(a, task);
+}
+
+fn guardCandidate(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    candidate: contracts.workspace.Ref,
+    operation: []const u8,
+) !void {
+    const work = (try service.workspaceWork(a, task, id)).value;
+    _ = try service.workspaceGuard(a, operation, task, .{ .guard = .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        },
+        .realization_revision = work.realization_revision,
+        .candidate = candidate,
+    } });
+}
+
+fn pumpGuarded(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !native.workspace.Work {
+    for (0..1 << 10) |pumps| {
+        const current = (try service.workspaceWork(a, task, id)).value;
+        if (current.guard.?.failure) |failure| {
+            const reason = if (current.guard.?.reason) |text| text.bytes else "";
+            std.debug.print("guard refused: {s} {s}\n", .{ failure.bytes, reason });
+            return error.GuardRefused;
+        }
+        if (current.terminal()) return current;
+        const operation = try std.fmt.allocPrint(a, "guarded-{d}", .{pumps});
+        _ = try service.workspacePump(a, operation, task, .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = current.execution_revision,
+                .control_revision = current.control_revision,
+            },
+            .base_quantum = 1048576,
+        });
+    }
+    return error.UnfinishedWork;
+}
+
+test "workspace commands guard an approved authored root's work only within its root family" {
+    try withContextOwner(authoredGuard);
+}
+
 fn switchedTurnArmed(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;

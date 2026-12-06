@@ -13685,15 +13685,15 @@ test "a service derives its stored guest from the matching launch" {
         const ref = try namespace.store.putContent(owner.application.image);
         const other_ref = try namespace.store.putObject(&other);
         try namespace.commit("test.programs");
-        const alternate = try service.prepareStoredProgram(frame, other_ref);
+        const alternate = (try service.prepareStoredProgram(frame, other_ref)).prepared;
         defer expectCleanup(host.releasePrepared(alternate));
         const resident = try host.start(alternate, a, &.{ 1, 42 }, null).result;
         try host.releaseResident(resident);
         blocked.fail_index = blocked.alloc_index;
         defer blocked.fail_index = std.math.maxInt(usize);
-        const first = try service.prepareStoredProgram(blocked.allocator(), ref);
+        const first = (try service.prepareStoredProgram(blocked.allocator(), ref)).prepared;
         defer expectCleanup(host.releasePrepared(first));
-        const second = try service.prepareStoredProgram(blocked.allocator(), ref);
+        const second = (try service.prepareStoredProgram(blocked.allocator(), ref)).prepared;
         errdefer expectCleanup(host.releasePrepared(second));
         try std.testing.expect(first != second);
         try std.testing.expect(!blocked.has_induced_failure);

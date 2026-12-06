@@ -158,16 +158,18 @@ pub fn Service(comptime Types: type) type {
             self: *Self,
             scratch: std.mem.Allocator,
             ref: state.Reference,
-        ) !kosmos.Prepared {
+        ) !task_types.Executable {
             const store = &self.namespace.store;
+            const producer = self.roots.producer();
             const origin = self.roots.origin(.{ .digest = ref.digest, .bytes = ref.bytes }, null);
             if (origin == .program) {
                 try store.objectRange(ref, 0, &.{});
-                return self.roots.deriveProgram();
+                return .{ .prepared = try self.roots.deriveProgram(), .producer = producer };
             }
             const image = try store.object(scratch, ref, null);
             defer scratch.free(image);
-            return self.roots.prepare(self.allocator, image);
+            const prepared = try self.roots.prepare(self.allocator, image);
+            return .{ .prepared = prepared, .producer = producer };
         }
         pub fn schemaArtifact(self: *Self, id: state.Digest) !discovery.Artifact {
             const domain = @import("tasks/task_queries.zig").Operations(Types, Self);
