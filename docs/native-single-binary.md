@@ -330,7 +330,7 @@ reply in the leaf's resume schema. The owner records this operator-supplied
 answer and resumes the original guest cleanup at its pending request. Repeating
 the operation ID returns its receipt. An ordinary advance preserves the refusal.
 Task status and owner-backed ping expose `degraded_durability` if a macOS
-full sync was refused at open or while syncing Protean's seal. A full-sync
+full sync was refused. A full-sync
 writeback error fails the operation. When all opening probes accept full syncs,
 a refused SQLite full sync fails the operation. When an opening probe falls back,
 SQLite uses the namespace fallback, which attempts a device flush after the
