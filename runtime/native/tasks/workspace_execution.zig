@@ -963,7 +963,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     a,
                     parent.value,
                     saved.value,
-                    65536,
+                    evaluator.turn_slice,
                     null,
                     @splat(0),
                     null,
@@ -1188,8 +1188,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.runtime_dependencies = .{ .items = &.{} };
             value.native_publication_nanoseconds +|= elapsed;
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
-            value.schedule = if (value.cancellation != null or
-                value.policy.continuation == .owner_scheduled) .queued else .parked;
+            value.schedule = suspendedSchedule(value, driver.sliced(), command);
             try writeWorkspaceWork(self, &value, .replace);
             const admitted = try workspaceCommit(
                 self,
@@ -1204,6 +1203,29 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             self.active.?.outer_operation = value.outer_operation.?.capsule;
             return admitted;
+        }
+        /// A sliced turn begun by anything but an explicit pump stays with the
+        /// owner until its cut; an explicit pump parks unless the owner runs it.
+        pub fn suspendedSchedule(
+            value: workspace.Work,
+            sliced: bool,
+            command: ?workspace.PublicationCommand,
+        ) state.Schedule {
+            const pumped = if (command) |issued| issued == .pump else false;
+            return if (value.cancellation != null or
+                value.policy.continuation == .owner_scheduled or
+                (sliced and !pumped)) .queued else .parked;
+        }
+        /// Cancelling a sliced work abandons its unpublished turn and runs from
+        /// the last checkpoint, unless the cancellation began that turn: a
+        /// cancel, or a reply delivered with no guest quantum before it.
+        pub fn abandons(
+            value: workspace.Work,
+            frozen: data.invocation.Control,
+            guest_quantum: u64,
+        ) bool {
+            return value.cancellation != null and !value.cancellation_applied and
+                frozen != .cancel and guest_quantum != 0;
         }
         fn workspacePumpDriver(
             self: *Self,
@@ -1273,10 +1295,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try requireCustody(self, a, initial.task, initial.id);
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             var control = workspaceContinuation(initial);
-            var decoded: ?contracts.Decoded(data.invocation.Control) = null;
-            defer if (decoded) |*value| value.deinit();
-            var control_bytes: ?[]u8 = null;
-            defer if (control_bytes) |bytes| a.free(bytes);
             var reply_bytes: ?[]u8 = null;
             defer if (reply_bytes) |bytes| a.free(bytes);
             const native_started = std.Io.Clock.awake.now(self.io);
@@ -1297,14 +1315,64 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     command,
                 );
             const driver = try workspaceResident(self, a, initial);
+            return workspaceTurn(
+                self,
+                a,
+                parent,
+                initial,
+                driver,
+                control,
+                guest_quantum,
+                base_quantum,
+                native_started,
+                .{
+                    .operation_id = operation_id,
+                    .request = request,
+                    .command = command,
+                },
+            );
+        }
+        /// Begins a turn under an explicit control, or continues the pending one
+        /// under its frozen control, and runs one pausable slice of it.
+        fn workspaceTurn(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            driver: *evaluator.Driver,
+            explicit: data.invocation.Control,
+            guest_quantum: u64,
+            base_quantum: u64,
+            native_started: anytype,
+            operation_value: GuardOperation,
+        ) !Admission {
+            var control = explicit;
+            var decoded: ?contracts.Decoded(data.invocation.Control) = null;
+            defer if (decoded) |*value| value.deinit();
+            var control_bytes: ?[]u8 = null;
+            defer if (control_bytes) |bytes| a.free(bytes);
             if (initial.outer_operation) |pending| {
                 const bytes = try store(self).object(a, pending.control, null);
                 defer a.free(bytes);
                 decoded = try contracts.decodeOwned(data.invocation.Control, a, bytes);
                 control = decoded.?.value;
+                if (driver.sliced() and abandons(initial, control, pending.guest_quantum)) {
+                    var restarted = initial;
+                    restarted.outer_operation = null;
+                    return workspacePumpWork(
+                        self,
+                        a,
+                        parent,
+                        restarted,
+                        base_quantum,
+                        operation_value.operation_id,
+                        operation_value.request,
+                        operation_value.command,
+                    );
+                }
             } else {
                 control_bytes = try contracts.encodeOwned(data.invocation.Control, a, control);
-                _ = try workspaceConsumed(self, a, parent, initial, control, command);
+                _ = try workspaceConsumed(self, a, parent, initial, control, operation_value.command);
                 try driver.beginAdvance(control, guest_quantum);
             }
             return workspacePumpDriver(
@@ -1318,11 +1386,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 guest_quantum,
                 base_quantum,
                 native_started,
-                .{
-                    .operation_id = operation_id,
-                    .request = request,
-                    .command = command,
-                },
+                operation_value,
             );
         }
         pub fn workspaceConsumed(
@@ -1346,6 +1410,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .request = pending.value.request,
                     },
                     if (control == .cancel) blk: {
+                        // Only cancel_unknown begins a cancel of an unknown
+                        // delivery; a sliced turn may reach its cut later.
+                        if (pending.value.state == .unknown and !unknownIssued(command))
+                            break :blk .{ .cancel_unknown = .{
+                                .id = pending.value.state.unknown.id,
+                                .publication = try unknownCancellationEvent(self, a, work, id),
+                            } };
                         const issued = command orelse break :blk .cancel;
                         if (issued != .control or issued.control.command != .cancel_unknown)
                             break :blk .cancel;
@@ -1362,6 +1433,45 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 );
             };
             return null;
+        }
+        fn unknownIssued(command: ?workspace.PublicationCommand) bool {
+            const issued = command orelse return false;
+            return issued == .control and issued.control.command == .cancel_unknown;
+        }
+        /// The event whose cancel_unknown command began the pending turn.
+        fn unknownCancellationEvent(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: workspace.Work,
+            occurrence_id: state.Digest,
+        ) !u64 {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            var query = try store(self).database.prepare(
+                "SELECT e.seq,o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
+                    "ERE e.task=? ORDER BY e.seq DESC",
+                &.{.{ .blob = &work.task }},
+            );
+            defer query.deinit();
+            while (try query.step() == .row) {
+                _ = arena.reset(.retain_capacity);
+                const event_value =
+                    try contracts.decodeOwned(state.Event, arena.allocator(), try query.bytes(1));
+                const ref = event_value.value.workspace_command orelse continue;
+                if (event_value.value.workspace_publications.items.len != 1 or
+                    !std.meta.eql(event_value.value.workspace_publications.items[0].work, work.id))
+                    continue;
+                const issued = try contracts.decodeOwned(
+                    workspace.PublicationCommand,
+                    arena.allocator(),
+                    try store(self).object(arena.allocator(), ref, null),
+                );
+                if (!unknownIssued(issued.value)) continue;
+                if (!std.meta.eql(issued.value.control.command.cancel_unknown.occurrence, occurrence_id))
+                    return error.StaleOccurrence;
+                return std.math.cast(u64, try query.integer(0)) orelse error.CorruptState;
+            }
+            return error.StaleOccurrence;
         }
         pub fn workspaceAdvance(
             self: *Self,
@@ -1385,7 +1495,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     initial,
                     control,
                     try observerGuestQuantum(self, a, initial),
-                    65536,
+                    evaluator.turn_slice,
                     operation_id,
                     request,
                     command,
@@ -1395,25 +1505,29 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 parent,
                 initial,
-                65536,
+                evaluator.turn_slice,
                 operation_id,
                 request,
                 command,
             );
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             const driver = try workspaceResident(self, a, initial);
+            if (driver.sliced()) return workspaceTurn(
+                self,
+                a,
+                parent,
+                initial,
+                driver,
+                control,
+                try advanceQuantum(self, a, initial, control),
+                evaluator.turn_slice,
+                std.Io.Clock.awake.now(self.io),
+                .{ .operation_id = operation_id, .request = request, .command = command },
+            );
             _ = try workspaceConsumed(self, a, parent, initial, control, command);
             const native_started = std.Io.Clock.awake.now(self.io);
-            const publication = try driver.drive(
-                a,
-                control,
-                if (control == .reply and initial.cancellation != null and
-                    !initial.cancellation_applied) 0 else try observerGuestQuantum(
-                    self,
-                    a,
-                    initial,
-                ),
-            );
+            const publication =
+                try driver.drive(a, control, try advanceQuantum(self, a, initial, control));
             defer a.free(publication.outcome);
             errdefer self.namespace.fence();
             const elapsed = std.math.cast(
@@ -1434,6 +1548,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
         }
 
+        fn advanceQuantum(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: workspace.Work,
+            control: data.invocation.Control,
+        ) !u64 {
+            return if (control == .reply and initial.cancellation != null and
+                !initial.cancellation_applied) 0 else observerGuestQuantum(self, a, initial);
+        }
         fn workspaceRestarted(
             self: *Self,
             a: std.mem.Allocator,

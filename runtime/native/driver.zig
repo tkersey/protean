@@ -10,6 +10,8 @@ const selections = @import("evaluator_options");
 
 pub const Realization = if (watching) kosmos.Diagnostics.Realization else kosmos.Realization;
 pub const root_base_quantum: u64 = 65536;
+/// The base quantum of one pausable slice of a work's turn.
+pub const turn_slice: u64 = 65536;
 pub const authored_call_allowance: u64 = 1 << 22;
 
 const watching = builtin.is_test;
@@ -138,6 +140,12 @@ pub fn allowance(producer: kosmos.ProducingRoot) ?u64 {
     return if (producer == .authored) authored_call_allowance else null;
 }
 
+/// Guest work of an approved source root runs only in pausable slices; a
+/// packaged or built root publishes a turn in one call.
+pub fn slicedRoot(producer: kosmos.ProducingRoot) bool {
+    return producer == .authored;
+}
+
 pub const Certification = kosmos.Diagnostics.Certification;
 pub const Subject = struct { task: [16]u8, work: ?[32]u8 = null };
 pub const Attempt = struct {
@@ -200,6 +208,9 @@ const SegmentOrigin = struct {
     image: kosmos.Capsule.Reference,
     runtime: kosmos.Digest,
     initial: bool,
+    /// The control and guest quantum of a turn begun from input, published
+    /// at its cut by a read-only zero-quantum observation.
+    begun: ?struct { control: [32]u8, quantum: u64 } = null,
 };
 
 const Storage = struct {
@@ -696,7 +707,7 @@ pub const Driver = opaque {
     pub fn beginAdvance(self: *Driver, control: data.invocation.Control, guest_quantum: u64) !void {
         const owner = self.storage();
         if (!owner.live) return error.InvalidState;
-        owner.segment_origin = null;
+        if (owner.segment_origin) |*origin| origin.begun = null;
         try self.arm();
         self.advanceMetered(control, guest_quantum) catch |err| {
             if (!try self.overflowed(err)) {
@@ -710,13 +721,16 @@ pub const Driver = opaque {
         };
         self.clearReceipt();
         owner.advancing = true;
+        if (owner.segment_origin) |*origin| origin.begun = .{
+            .control = recordDigest(data.invocation.Control, control),
+            .quantum = guest_quantum,
+        };
         self.handoff(.{ .advance = .{ .control = control, .quantum = guest_quantum } });
     }
 
     pub fn pump(self: *Driver, base_quantum: u64) !kosmos.Pump {
         const owner = self.storage();
         if (!owner.live) return error.InvalidState;
-        owner.segment_origin = null;
         try self.reserveRefusal();
         const result = owner.host().pump(owner.resident, base_quantum).result catch |err| {
             try self.refuse(err);
@@ -853,8 +867,11 @@ pub const Driver = opaque {
             .image = origin.image,
             .runtime = origin.runtime,
             .initial = origin.initial,
-            .control = recordDigest(data.invocation.Control, control),
-            .quantum = quantum,
+            .control = if (origin.begun) |turn|
+                turn.control
+            else
+                recordDigest(data.invocation.Control, control),
+            .quantum = if (origin.begun) |turn| turn.quantum else quantum,
         } else null;
         try self.arm();
         const published = self.publishMetered(output, control, quantum) catch |err| retried: {
@@ -878,6 +895,7 @@ pub const Driver = opaque {
         if (owner.segment_origin) |*origin| {
             origin.input = referenceOf(checkpoint.state);
             origin.initial = false;
+            origin.begun = null;
         }
         const closes = owner.advancing;
         owner.advancing = false;
@@ -907,6 +925,9 @@ pub const Driver = opaque {
     }
     pub fn live(self: *Driver) bool {
         return self.storage().live;
+    }
+    pub fn sliced(self: *Driver) bool {
+        return slicedRoot(self.storage().producer);
     }
     fn ended(self: *Driver) !void {
         if (!self.storage().lost) return error.InvalidState;

@@ -403,6 +403,17 @@ specializations. Roots come from operator approval of the actual source summary;
 proposals cannot select new trust roots.
 Each Kosmos call on an approved source root gets a fresh allowance of 4,194,304
 base transitions.
+Guest work on an approved source root runs only in pausable slices of 65,536 base
+transitions, one per owner step, so a long or looping turn shares the owner with
+other work. Its start replies at revision 1, `progressed` and `queued`, with no
+guest work; the owner runs the first turn, and its result arrives through
+`work.wait`, `collect` or `inspect`. A turn begun by the start, the owner,
+`advance`, a cancel or a reply stays queued across slices until its cut. The owner
+parks the works of a finished task, so there each `advance` or `pump` runs one
+more slice. Cancelling a work whose turn is still unpublished abandons that turn
+and runs the cancellation from the last published checkpoint; a program that
+loops inside its own cancellation still never stops. Archive admission replays
+such a turn in the same slices. Packaged and built roots keep one-call turns.
 The existing build/run and realization permissions still apply. The policy
 participates in the frozen profile identity, while native trust is taken only
 from explicit current launch configuration. Reopening or importing profile bytes

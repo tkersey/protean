@@ -8,6 +8,7 @@ pub const Handed = launch.Handed;
 pub const Handoff = launch.Handoff;
 pub const Observer = launch.Observer;
 pub const root_base_quantum = launch.root_base_quantum;
+pub const turn_slice = launch.turn_slice;
 pub const Program = launch.Program;
 pub const host_capacities = launch.host_capacities;
 pub const check_capacities = launch.check_capacities;
@@ -33,6 +34,7 @@ pub const Execution = launch.Execution;
 pub const Certified = launch.Certified;
 pub const Source = launch.Source;
 pub const allowance = launch.allowance;
+pub const slicedRoot = launch.slicedRoot;
 pub const referenceOf = launch.referenceOf;
 
 pub const Outward = struct {

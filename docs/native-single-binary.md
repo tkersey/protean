@@ -682,7 +682,8 @@ A pumped turn (a selected root's, or one already handed to Kosmos) pumps at most
 65,536 base steps per owner pump on every realization, and its resident keeps at
 most eight bounded turns before a queued peer runs. A program root's turn is one
 published cut on every realization, the core included, and the next peer runs at
-the following pump.
+the following pump. Every turn of a work on an approved source root is a pumped
+turn: its first turn and the turns that `advance`, a cancel or a reply begin.
 The deterministic native fixture checks both initial yielders reach execution
 revision 1 in two pumps and a newcomer cannot overtake queued continuations.
 With one acquisition held and six peers admitted, its 35-pump observation window

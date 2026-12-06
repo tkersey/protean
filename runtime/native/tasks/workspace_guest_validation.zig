@@ -21,6 +21,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
 
         const executionRuntime = Inspection.executionRuntime;
+        const workspaceRuntime = Programs.workspaceRuntime;
         const samePublication = Access.samePublication;
         const store = Lifecycle.store;
         const validateHistoricalOccurrence = Replay.validateHistoricalOccurrence;
@@ -102,8 +103,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     defer if (ctx.frozen_control) |*decoded| decoded.deinit();
 
                     if (ctx.prior) |before| {
-                        try ctx.initialControl(before);
-                    } else if (state.Blocker.certification(ctx.item.control.blocker)) {
+                        try ctx.initialControl(before, advanced or
+                            !std.meta.eql(ctx.item.outer_operation, before.outer_operation));
+                    } else if (state.Blocker.certification(ctx.item.control.blocker) or
+                        try slicedWork(ctx.self, ctx.a, ctx.task_id, ctx.item.runtime))
+                    {
                         ctx.quantum = 0;
                     }
                     if (ctx.quantum > 256) return error.InvalidArchive;
@@ -156,7 +160,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return error.InvalidArchive;
                 }
 
-                fn initialControl(ctx: *@This(), before: state.WorkPublication) !void {
+                fn initialControl(
+                    ctx: *@This(),
+                    before: state.WorkPublication,
+                    slice: bool,
+                ) !void {
                     ctx.initial_checkpoint = try store(ctx.self).object(
                         ctx.a,
                         before.checkpoint orelse return error.InvalidArchive,
@@ -175,7 +183,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         try workPublication(ctx.a, initial.value),
                     ))
                         return error.InvalidArchive;
-                    if (before.control.delivery == .unknown)
+                    const pending = initial.value.work.outer_operation;
+                    if (before.control.delivery == .unknown and pending == null)
                         try ctx.authorizeUnknownCancellation(initial.value);
                     const cancellation = ctx.item.control.cancellation;
                     const cancel_requested = if (ctx.command) |selected|
@@ -204,14 +213,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     {
                         ctx.control = .{ .cancel = .{ .text = cancellation.?.bytes } };
                     } else if (before.control.outcome == .yielded) ctx.control = .resume_yield;
-                    if (initial.value.work.outer_operation) |operation_value| {
-                        ctx.quantum = operation_value.guest_quantum;
+                    if (pending) |operation_value| {
                         ctx.frozen_control = try contracts.decodeOwned(
                             data.invocation.Control,
                             ctx.a,
                             try store(ctx.self).object(ctx.a, operation_value.control, null),
                         );
-                        ctx.control = ctx.frozen_control.?.value;
+                        if (!slice or !try abandons(
+                            ctx.self,
+                            ctx.a,
+                            ctx.task_id,
+                            ctx.item,
+                            before,
+                            ctx.frozen_control.?.value,
+                            operation_value.guest_quantum,
+                        )) {
+                            ctx.quantum = operation_value.guest_quantum;
+                            ctx.control = ctx.frozen_control.?.value;
+                        }
                     } else if (cancellation == null)
                         if (before.guard) |guard|
                             if (guard.pending_control) |ref| {
@@ -230,6 +249,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     executable: task_types.Executable,
                     fact_key: state.Digest,
                 ) !void {
+                    if (comptime @import("builtin").is_test) ctx.self.guest_segment_replays += 1;
                     const host = ctx.self.recordingHost();
                     const grant = executable.grant();
                     const execution = if (ctx.initial_checkpoint) |checkpoint|
@@ -249,16 +269,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ).result;
                     defer host.discardResident(execution) catch
                         @panic("invalid validation candidate");
-                    const options: kosmos.Publish = .{
-                        .quantum = ctx.quantum,
-                        .checkpoint = .receipt,
-                        .base_transitions = grant,
-                    };
-                    const finished = try host.publish(
+                    const finished = if (executable.sliced() and ctx.quantum != 0) sliced: {
+                        try host.beginAdvance(execution, ctx.control, ctx.quantum, grant).result;
+                        var turn: SlicedTurn = .{ .resident = execution, .grant = grant };
+                        while (true) if (try turn.slice(host, ctx.a)) |done| break :sliced done;
+                    } else try host.publish(
                         execution,
                         .{ .encoded = ctx.a },
                         ctx.control,
-                        options,
+                        .{ .quantum = ctx.quantum, .checkpoint = .receipt, .base_transitions = grant },
                     ).result;
                     const receipt = finished.checkpoint.?;
                     defer ctx.self.allocator.free(receipt.state);
@@ -314,6 +333,81 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
             };
         }
+        /// Guest work of a work whose runtime is an approved source root runs
+        /// in slices; the decision follows the runtime manifest, not policy.
+        pub fn slicedWork(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            runtime: ?state.Reference,
+        ) !bool {
+            const ref = runtime orelse return false;
+            var selected = try workspaceRuntime(self, a, task_id, ref.digest, null);
+            defer selected.deinit();
+            return evaluator.slicedRoot((try selected.host.approval(selected.admitted, a)).producer);
+        }
+        /// Whether a publication that runs a slice abandoned the pending turn
+        /// of its prior publication (Execution.abandons).
+        pub fn abandonedTurn(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            item: state.WorkPublication,
+            before: state.WorkPublication,
+        ) !bool {
+            if (before.outer_operation == null or item.control.cancellation == null or
+                before.control.cancellation_applied) return false;
+            var initial = try contracts.decodeOwned(
+                workspace.WorkObservation,
+                a,
+                try store(self).acquiredObject(a, before.observation, null),
+            );
+            defer initial.deinit();
+            const pending = initial.value.work.outer_operation orelse return error.InvalidArchive;
+            var frozen = try contracts.decodeOwned(
+                data.invocation.Control,
+                a,
+                try store(self).object(a, pending.control, null),
+            );
+            defer frozen.deinit();
+            return abandons(self, a, task_id, item, before, frozen.value, pending.guest_quantum);
+        }
+        fn abandons(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            item: state.WorkPublication,
+            before: state.WorkPublication,
+            frozen: data.invocation.Control,
+            guest_quantum: u64,
+        ) !bool {
+            return item.control.cancellation != null and
+                !before.control.cancellation_applied and frozen != .cancel and
+                guest_quantum != 0 and try slicedWork(self, a, task_id, item.runtime);
+        }
+        /// A turn begun on a resident, run one pausable slice per call and
+        /// published at its cut by a read-only zero-quantum observation.
+        pub const SlicedTurn = struct {
+            resident: kosmos.Resident,
+            grant: ?u64,
+
+            pub fn slice(turn: *SlicedTurn, host: *kosmos.Host, a: std.mem.Allocator) !?kosmos.Publication {
+                const progress = try host.pump(turn.resident, evaluator.turn_slice).result;
+                const cut = switch (progress) {
+                    .suspended => return null,
+                    .cut => |value| value,
+                    .observation, .projection, .closed => return error.InvalidRuntimeProgress,
+                };
+                var published = try host.publish(
+                    turn.resident,
+                    .{ .encoded = a },
+                    .none,
+                    .{ .quantum = 0, .checkpoint = .receipt, .base_transitions = turn.grant },
+                ).result;
+                published.guest_work = cut.guest_work;
+                return published;
+            }
+        };
         pub fn guestSegmentFact(
             segment: evaluator.Driver.Segment,
             work: workspace.Work,

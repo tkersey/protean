@@ -95,6 +95,7 @@ pub fn Service(comptime Types: type) type {
         runtime_cache: RuntimeCaches = .{},
         execution_runtime_admissions: TestCount = test_count_zero,
         runtime_compiler_validations: TestCount = test_count_zero,
+        guest_segment_replays: TestCount = test_count_zero,
         compiler_facts: ?*CompilerFacts = null,
         root_drive_probe: if (@import("builtin").is_test) ?*const fn () anyerror!void else void =
             if (@import("builtin").is_test) null else {},

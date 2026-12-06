@@ -5309,6 +5309,281 @@ test "workspace commands guard an approved authored root's work only within its 
     try withContextOwner(authoredGuard);
 }
 
+const Authored = struct {
+    validated: Validated,
+    authored: []const u8,
+    roots: []const [32]u8,
+    held: @FieldType(native.tasks.Step, "work"),
+};
+
+fn authoredFixture(fixture: anytype) !Authored {
+    const service = fixture.service;
+    const authored = try authoredRoot(service, fixture.scratch);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    // The validation stays dispatched, so its task stays live and the owner
+    // runs its works until the test settles it.
+    const live = try prepareWorkerValidation(fixture);
+    for (0..64) |_| {
+        const step = try service.pump(fixture.scratch);
+        if (step == .work) return .{
+            .validated = .{ .task = live.task, .program = live.derived.program, .runtime = undefined },
+            .authored = authored,
+            .roots = roots,
+            .held = step.work,
+        };
+    }
+    return error.UnfinishedWork;
+}
+
+fn settleValidation(service: anytype, a: std.mem.Allocator, held: anytype) !void {
+    const worker = try native.testing.Worker.init(a, service.io);
+    defer support.expectCleanup(worker.deinit(a));
+    try worker.start(held, service, null);
+    while (!worker.finished()) try service.io.sleep(.fromMilliseconds(1), .awake);
+    try worker.join();
+    try service.completeWork(a, held, worker.result.?);
+    try worker.release();
+}
+
+fn ownerSteps(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    done: fn (native.workspace.Work) bool,
+) !native.workspace.Work {
+    for (0..64) |_| {
+        const current = (try service.workspaceWork(a, task, id)).value;
+        if (done(current)) return current;
+        _ = try service.pump(a);
+    }
+    return error.UnfinishedWork;
+}
+
+fn turnPending(work: native.workspace.Work) bool {
+    return work.outer_operation != null or work.execution_revision > 1;
+}
+
+fn turnFinished(work: native.workspace.Work) bool {
+    return work.execution_revision > 1;
+}
+
+fn authoredOwnerTurn(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile = profile;
+    }
+    const task = owned.validated.task;
+    const input = try gcdWork(service, a, owned.validated, "owner-input");
+    const start = try authoredStart(service, a, owned.validated, input, owned.authored);
+    const id = try startedWork(service, a, task, start, "owner-start");
+    const started = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(@as(u64, 1), started.execution_revision);
+    try std.testing.expectEqual(.progressed, started.outcome_kind);
+    try std.testing.expectEqual(@as(u64, 0), started.guest_work);
+    try std.testing.expectEqual(.queued, started.schedule);
+    try std.testing.expectEqual(.explicit_only, started.policy.continuation);
+    // The owner begins the explicit_only first turn and keeps it past a slice.
+    const pending = try ownerSteps(service, a, task, id, turnPending);
+    try std.testing.expectEqual(@as(u64, 1), pending.execution_revision);
+    try std.testing.expect(pending.outer_operation != null);
+    try std.testing.expectEqual(.queued, pending.schedule);
+    const turned = try ownerSteps(service, a, task, id, turnFinished);
+    try std.testing.expectEqual(@as(u64, 2), turned.execution_revision);
+    try std.testing.expectEqual(null, turned.outer_operation);
+    try std.testing.expectEqual(.parked, turned.schedule);
+    try std.testing.expect(turned.guest_work != 0);
+    try settleValidation(service, a, owned.held);
+    // A turn run in this process leaves its segment proof: no replay.
+    const replays = service.guest_segment_replays;
+    try service.validateWorkspace(a, task);
+    try std.testing.expectEqual(replays, service.guest_segment_replays);
+    try expectFrozenControlRefused(service, a, task, pending);
+}
+
+fn expectFrozenControlRefused(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    pending: native.workspace.Work,
+) !void {
+    const store = &service.namespace.store;
+    var manifest_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(service.assets.manifest, &manifest_digest, .{});
+    const index = try store.archiveIndex(a, task, .{
+        .digest = manifest_digest,
+        .bytes = service.assets.manifest.len,
+    });
+    var compiler_facts = try service.prepareWorkspaceValidation(task);
+    defer compiler_facts.deinit();
+    const records = index.records.items;
+    try service.validateWorkspaceRecordsPrepared(a, task, records, &compiler_facts);
+    for ([_]data.invocation.Control{ .resume_yield, .{ .cancel = .{ .text = "forged" } } }) |control| {
+        try store.begin();
+        defer store.rollback();
+        var forged = pending;
+        forged.outer_operation.?.control = try store.putObject(
+            try contracts.encodeOwned(data.invocation.Control, a, control),
+        );
+        try rewriteObservation(a, service, forged);
+        try std.testing.expectError(
+            error.InvalidArchive,
+            service.validateWorkspaceRecordsPrepared(a, task, records, &compiler_facts),
+        );
+    }
+}
+
+fn rewriteObservation(a: std.mem.Allocator, service: anytype, work: native.workspace.Work) !void {
+    const observation = try service.namespace.store.putObject(try contracts.encodeOwned(
+        native.workspace.WorkObservation,
+        a,
+        .{ .work = work, .occurrence = null },
+    ));
+    var query = try service.namespace.store.database.prepare(
+        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WHERE e.task=? AND e.seq=?",
+        &.{ .{ .blob = &work.task }, .{ .integer = @intCast(work.event_watermark) } },
+    );
+    defer query.deinit();
+    try std.testing.expect(try query.step() == .row);
+    var event = try contracts.decodeOwned(native.testing.state.Event, a, try query.bytes(0));
+    const publications = try a.dupe(
+        native.testing.state.WorkPublication,
+        event.value.workspace_publications.items,
+    );
+    for (publications) |*item| if (std.meta.eql(item.work, work.id)) {
+        item.observation = observation.digest;
+    };
+    event.value.workspace_publications.items = publications;
+    const body = try service.namespace.store.putObject(
+        try contracts.encodeOwned(native.testing.state.Event, a, event.value),
+    );
+    try service.namespace.store.database.run("UPDATE events SET body=? WHERE task=? AND seq=?", &.{
+        .{ .blob = &body.digest },
+        .{ .blob = &work.task },
+        .{ .integer = @intCast(work.event_watermark) },
+    });
+}
+
+test "workspace commands defer an approved authored root's first turn to the owner" {
+    try withContextOwner(authoredOwnerTurn);
+}
+
+fn spinProgram(service: anytype, a: std.mem.Allocator, validated: Validated) !Validated {
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    const document = try native.source_records.encode(a, try spin(&builder));
+    var diagnostic: native.program_construction.Diagnostic = .{};
+    const built = try service.workspaceBuild(a, "spin-build", validated.task, document, &diagnostic);
+    return .{
+        .task = validated.task,
+        .program = built.receipt.workspace.?,
+        .runtime = validated.runtime,
+    };
+}
+
+fn controlWork(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    command: native.workspace.Command,
+    name: []const u8,
+) !void {
+    const current = (try service.workspaceWork(a, task, id)).value;
+    _ = try service.workspaceControl(
+        a,
+        name,
+        task,
+        id,
+        current.execution_revision,
+        current.control_revision,
+        command,
+    );
+}
+
+fn outerPending(work: native.workspace.Work) bool {
+    return work.outer_operation != null;
+}
+
+fn authoredLoop(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile = profile;
+    }
+    const task = owned.validated.task;
+    const spinning = try spinProgram(service, a, owned.validated);
+    const seed = try service.workspaceStart(
+        a,
+        "spin-seed",
+        task,
+        spinning.program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const seeded = (try service.workspaceWork(a, task, seed.receipt.workspace.?)).value;
+    var start = try authoredStart(service, a, spinning, seeded, owned.authored);
+    start.work.start.policy = .{ .stop = .terminal, .continuation = .owner_scheduled };
+    const looping = try startedWork(service, a, task, start, "spin-looping");
+    const early = try startedWork(service, a, task, start, "spin-early");
+    // Cancel before the first turn runs the cancellation as that turn.
+    try controlWork(service, a, task, early, .{ .cancel = .{ .bytes = "early" } }, "early-cancel");
+    const cancelled_early = (try service.workspaceWork(a, task, early)).value;
+    try std.testing.expectEqual(.cancelled, cancelled_early.outcome_kind);
+    try std.testing.expectEqual(@as(u64, 2), cancelled_early.execution_revision);
+    // A looping authored work shares the owner: other work still finishes.
+    const other = try service.workspaceStart(
+        a,
+        "loop-other",
+        task,
+        owned.validated.program,
+        try contracts.encodeOwned(
+            struct { u64, u64 },
+            a,
+            .{ 7540113804746346429, 4660046610375530309 },
+        ),
+        .{ .stop = .terminal, .continuation = .owner_scheduled },
+    );
+    const other_id = other.receipt.workspace.?;
+    try std.testing.expect(!(try service.workspaceWork(a, task, other_id)).value.terminal());
+    for (0..32) |_| _ = try service.pump(a);
+    const finished = (try service.workspaceWork(a, task, other_id)).value;
+    try std.testing.expectEqual(.completed, finished.outcome_kind);
+    const spun = (try service.workspaceWork(a, task, looping)).value;
+    try std.testing.expect(!spun.terminal());
+    try std.testing.expect(spun.execution_revision > 2);
+    // Park and cancel are answered while a turn of the loop is in flight.
+    const pending = try ownerSteps(service, a, task, looping, outerPending);
+    try controlWork(service, a, task, looping, .park, "loop-park");
+    const parked = (try service.workspaceWork(a, task, looping)).value;
+    try std.testing.expectEqual(.parked, parked.schedule);
+    try std.testing.expect(parked.outer_operation != null);
+    for (0..4) |_| _ = try service.pump(a);
+    const still = (try service.workspaceWork(a, task, looping)).value;
+    try std.testing.expectEqual(parked.execution_revision, still.execution_revision);
+    try std.testing.expectEqualDeep(parked.outer_operation, still.outer_operation);
+    // Cancel abandons the unpublished turn and cancels from its checkpoint.
+    try controlWork(service, a, task, looping, .{ .cancel = .{ .bytes = "loop" } }, "loop-cancel");
+    const cancelled = (try service.workspaceWork(a, task, looping)).value;
+    try std.testing.expectEqual(.cancelled, cancelled.outcome_kind);
+    try std.testing.expectEqual(pending.execution_revision + 1, cancelled.execution_revision);
+    try std.testing.expectEqual(null, cancelled.outer_operation);
+    try settleValidation(service, a, owned.held);
+    try service.validateWorkspace(a, task);
+}
+
+test "workspace commands answer park and cancel while an approved authored root's turn loops" {
+    try withContextOwner(authoredLoop);
+}
+
 fn switchedTurnArmed(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;

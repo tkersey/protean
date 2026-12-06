@@ -451,6 +451,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             responses: anytype,
             released: cuts.Released,
             blocker: ?state.Blocker,
+            sliced: bool,
             native_ns: u64,
             request: state.Digest,
         ) !Admission {
@@ -486,6 +487,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
             );
             try workspacePublication(self, a, &saved, released);
+            if (sliced and blocker == null) saved.schedule = .queued;
             if (blocker) |reason|
                 try stage.bindInitialCheckpoint(a, store(self), request, &saved, reason);
             defer if (saved.runtime_trace) |trace| a.free(trace.dependencies.items);
@@ -562,7 +564,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !evaluator.Driver.Publication {
             try retire(self, a);
             const reference = try workspaceStartDriver(self, a, start, id, image, .reference);
-            return reference.drive(a, .none, if (blocker == null) 256 else 0);
+            return reference.drive(a, .none, startQuantum(reference, blocker));
+        }
+        /// A sliced start publishes no guest work; the owner runs its first turn.
+        fn startQuantum(driver: *evaluator.Driver, blocker: ?state.Blocker) u64 {
+            return if (blocker != null or driver.sliced()) 0 else 256;
         }
         fn workspacePublishStartedDriver(
             self: *Self,
@@ -584,7 +590,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer if (!store(self).fenced) kosmos.Scope.unrecorded(retire, .{ self, a }) catch
                 self.namespace.fence();
             const native_started = std.Io.Clock.awake.now(self.io);
-            var publication = try driver.drive(a, .none, 256);
+            const sliced = driver.sliced();
+            var publication = try driver.drive(a, .none, startQuantum(driver, null));
             defer a.free(publication.outcome);
             errdefer self.namespace.fence();
             var basis = stage.Basis{
@@ -622,6 +629,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 responses,
                 decision.release,
                 blocker,
+                sliced,
                 native_ns,
                 request,
             );

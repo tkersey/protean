@@ -1,4 +1,5 @@
 const std = @import("std");
+const evaluator = @import("protean_evaluator");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const workspace = @import("../workspace_state.zig");
@@ -351,7 +352,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     a,
                     parent,
                     value,
-                    65536,
+                    evaluator.turn_slice,
                     operation_id,
                     request,
                     publication_command,

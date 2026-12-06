@@ -788,6 +788,9 @@ pub const Executable = struct {
     pub fn grant(self: Executable) ?u64 {
         return evaluator.allowance(self.producer);
     }
+    pub fn sliced(self: Executable) bool {
+        return evaluator.slicedRoot(self.producer);
+    }
 };
 
 pub const SelectedRuntime = struct {

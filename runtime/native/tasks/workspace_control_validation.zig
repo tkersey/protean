@@ -26,6 +26,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             Observers.validateObserverSuccessionPublication;
         const validateRuntimeSwitch = Realization.validateRuntimeSwitch;
         const validateWorkspaceGuestWork = GuestValidation.validateWorkspaceGuestWork;
+        const slicedWork = GuestValidation.slicedWork;
+        const abandonedTurn = GuestValidation.abandonedTurn;
         const workspaceRuntime = Programs.workspaceRuntimeMetadata;
         const workspaceStoppedAt = Access.workspaceStoppedAt;
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
@@ -66,6 +68,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_changed = false,
                 .guarded_progress = false,
                 .observer_progress = false,
+                .sliced_work = null,
             };
             return validation.run();
         }
@@ -88,6 +91,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 execution_changed: bool,
                 guarded_progress: bool,
                 observer_progress: bool,
+                sliced_work: ?bool,
+                fn sliced(ctx: *@This()) !bool {
+                    if (ctx.sliced_work == null) ctx.sliced_work =
+                        try slicedWork(ctx.self, ctx.a, ctx.parent.id, ctx.item.runtime);
+                    return ctx.sliced_work.?;
+                }
+                /// Mirrors Execution.suspendedSchedule.
+                fn suspension(ctx: *@This()) !state.Schedule {
+                    if (ctx.expected.cancellation != null or
+                        ctx.expected.policy.continuation == .owner_scheduled) return .queued;
+                    const pumped = if (ctx.command) |issued| issued == .pump else false;
+                    return if (!pumped and try ctx.sliced()) .queued else .parked;
+                }
+                /// A pump begins an outer operation; on a sliced work so do the
+                /// owner and a control command.
+                fn begins(ctx: *@This()) !bool {
+                    const issued = ctx.command orelse return ctx.sliced();
+                    return issued == .pump or (issued == .control and try ctx.sliced());
+                }
                 fn run(ctx: *@This()) !void {
                     if (try validateObserverSuccessionPublication(
                         ctx.self,
@@ -171,7 +193,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (ctx.item.outer_operation) |current_capsule| {
                         if (ctx.prior) |before| {
                             if (before.outer_operation) |previous_capsule| {
-                                if (!std.meta.eql(current_capsule, previous_capsule)) {
+                                if (!std.meta.eql(current_capsule, previous_capsule) and
+                                    try abandonedTurn(ctx.self, ctx.a, ctx.parent.id, ctx.item, before))
+                                {
+                                    if (!try ctx.begins()) return error.InvalidArchive;
+                                } else if (!std.meta.eql(current_capsule, previous_capsule)) {
                                     const before_bytes =
                                         try store(ctx.self).object(ctx.a, previous_capsule, null);
                                     defer ctx.a.free(before_bytes);
@@ -195,8 +221,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                         !same(current.value.command, previous.value.command))
                                         return error.InvalidArchive;
                                 }
-                            } else if (ctx.command == null or ctx.command.? != .pump)
-                                return error.InvalidArchive;
+                            } else if (!try ctx.begins()) return error.InvalidArchive;
                         } else return error.InvalidArchive;
                     } else if (!ctx.execution_changed and
                         !state.Blocker.certification(ctx.actual.blocker) and ctx.prior != null and
@@ -326,7 +351,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (ctx.prior != null or ctx.actual.instrument) return error.InvalidArchive;
                     if (!std.meta.eql(ctx.item.runtime, start.runtime)) return error.InvalidArchive;
                     ctx.expected.policy = start.policy;
-                    ctx.expected.schedule = publicationSchedule(ctx.expected);
+                    ctx.expected.schedule =
+                        if (try ctx.sliced()) .queued else publicationSchedule(ctx.expected);
                 }
 
                 fn commandRequestCut(
@@ -390,11 +416,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (ctx.item.outer_operation == null or
                             ctx.actual.delivery != before.control.delivery)
                             return error.InvalidArchive;
-                        ctx.expected.schedule = if (ctx.expected.cancellation != null or
-                            ctx.expected.policy.continuation == .owner_scheduled)
-                            .queued
-                        else
-                            .parked;
+                        ctx.expected.schedule = try ctx.suspension();
                     }
                 }
 
@@ -453,16 +475,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.expected.schedule =
                             guardSchedule(ctx.item.guard.?, ctx.expected.policy);
                     } else if (ctx.item.outer_operation != null and
-                        before.outer_operation != null and
-                        ctx.item.control_revision == before.control_revision)
+                        ctx.item.control_revision == before.control_revision and
+                        (before.outer_operation != null or try ctx.sliced()))
                     {
                         if (ctx.actual.delivery != before.control.delivery)
                             return error.InvalidArchive;
-                        ctx.expected.schedule = if (ctx.expected.cancellation != null or
-                            ctx.expected.policy.continuation == .owner_scheduled)
-                            .queued
-                        else
-                            .parked;
+                        ctx.expected.schedule = try ctx.suspension();
                     } else if (ctx.observer_progress) {
                         if (ctx.item.control_revision != before.control_revision or
                             ctx.actual.delivery != before.control.delivery)
@@ -558,13 +576,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.expected.schedule = publicationSchedule(ctx.expected);
                     } else {
                         if (ctx.item.control_revision != before.control_revision or
-                            before.outer_operation == null or
                             ctx.item.outer_operation == null or
-                            ctx.actual.delivery != before.control.delivery)
+                            ctx.actual.delivery != before.control.delivery or
+                            (before.outer_operation == null and !try ctx.sliced()))
                             return error.InvalidArchive;
-                        ctx.expected.schedule = if (ctx.expected.cancellation != null or
-                            ctx.expected.policy.continuation ==
-                                .owner_scheduled) .queued else .parked;
+                        ctx.expected.schedule = try ctx.suspension();
                     }
                 }
                 fn changeControl(
@@ -596,8 +612,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             if (ctx.expected.cancellation == null)
                                 ctx.expected.cancellation = selected.reason;
                             if (ctx.held(before)) return;
-                            if (!advanced) return error.InvalidArchive;
-                            ctx.expected.schedule = publicationSchedule(ctx.expected);
+                            if (advanced) {
+                                ctx.expected.schedule = publicationSchedule(ctx.expected);
+                            } else {
+                                if (ctx.item.outer_operation == null or !try ctx.sliced() or
+                                    ctx.actual.delivery != before.control.delivery)
+                                    return error.InvalidArchive;
+                                ctx.expected.schedule = .queued;
+                            }
                         },
                         .cancel => |reason| {
                             if (ctx.expected.cancellation == null)
