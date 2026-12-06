@@ -1906,6 +1906,7 @@ pub const Store = struct {
             .objects = .{ .items = &.{} },
             .certification = .{
                 .hold = false,
+                .stages = .{ .items = &.{} },
                 .fences = .{ .items = &.{} },
                 .exposures = .{ .items = &.{} },
             },

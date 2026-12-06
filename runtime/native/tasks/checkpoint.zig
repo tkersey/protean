@@ -236,7 +236,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 store(self),
                 task,
-                reader.manifest.value.records.items,
+                reader.manifest.value.certification.stages.items,
             );
             try @import("../certification_archive.zig").admit(
                 owner,

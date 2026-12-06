@@ -432,7 +432,8 @@ so a retained attempt on a fenced pair is never reinstated: the turn restarts
 from its durable state, and retiring the attempt inside that turn's transaction
 returns any selection it holds and leaves its key to no later turn. A workspace
 turn or start deferred before it saved a stage stays parked only until its next
-advance, which runs it through the gate again.
+advance, which runs it through the gate again, including on the destination of
+a placement move.
 
 Each rewritten pair stays in probation until 32 publications have completed a
 mandatory comparison with agreement or mismatch, or received a matching hold
@@ -857,6 +858,11 @@ invoke an adapter. A captured response still needs its original interpretation
 before reply settlement, or a cancellation that disposes it after its adapter
 refuses it; an unknown attempt still needs explicit reconciliation.
 Export refuses an occurrence with an active environmental dispatch.
+The archive lists every subject of the task that holds a request stage. Export
+refuses a stage whose subject is not parked under a certification hold; a
+root's newest blocked event decides whether it is. Import marks exactly the
+listed stages unavailable, so those subjects stay held, and refuses a listed
+stage whose subject is not held.
 
 Authenticated placement transfers work and controller custody through signed
 offers and decisions. Runtime selection, canonical guest cuts and exact outer

@@ -17,6 +17,7 @@ const same = task_types.same;
 const root_turns = @import("../root_turns.zig");
 const certification = @import("../certification.zig");
 const cuts = @import("certified_publication.zig");
+const holdReason = @import("request_stage.zig").rootHoldReason;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -187,13 +188,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .held = cut.comparison,
                 },
             );
-        }
-        fn holdReason(blocker: state.Blocker) []const u8 {
-            return switch (blocker) {
-                .certification_mismatch => "CertificationMismatch",
-                .certification_suspect => "CertificationSuspect",
-                else => "CertificationIncomplete",
-            };
         }
         fn probeRootDrive(self: *Self) !void {
             if (comptime @import("builtin").is_test) if (self.root_drive_probe) |probe| try probe();

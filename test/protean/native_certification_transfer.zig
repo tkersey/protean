@@ -233,7 +233,7 @@ const Placed = struct {
 
     fn configure(
         self: *Placed,
-        source: *Site,
+        source: anytype,
         destination: native.testing.state.Digest,
         task: [16]u8,
     ) !void {
@@ -1313,4 +1313,71 @@ test "native_certification. moved work keeps its selection until its signed sett
     try std.testing.expectEqual(reserved.spent, returned.spent);
     owner.frozen = owner.now() + 100 * std.time.ns_per_s;
     try std.testing.expect(try owner.adaptive(.{ .task = task }, any_pair, 1, owner.now()) != null);
+}
+
+const DeferredCase = enum { start, request };
+
+fn deferredWork(fixture: *base.DeferredQuestion, case: DeferredCase) ![32]u8 {
+    if (case == .start) {
+        base.release_failures = 1;
+        const started = try fixture.start("start-deferred");
+        try base.expectDeferredAt(try fixture.work(started), 1);
+        return started;
+    }
+    const requested = try fixture.start("start-request");
+    try base.expectPublishedAt(try fixture.work(requested), 1);
+    base.release_failures = 1;
+    try base.expectDeferredAt(try fixture.advance(requested, "deferred-request"), 1);
+    return requested;
+}
+
+fn moveDeferred(case: DeferredCase) !void {
+    var fixture: base.DeferredQuestion = undefined;
+    try fixture.prepare();
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const path = try std.fmt.allocPrint(a, "{s}.destination", .{fixture.owned.path});
+    const target = target: {
+        var namespace = try native.Namespace.open(std.testing.allocator, std.testing.io, path);
+        defer expectCleanup(namespace.close());
+        break :target namespace.identity;
+    };
+    try fixture.launch();
+    const id = try deferredWork(&fixture, case);
+    try fixture.expectSettled();
+    var placed: Placed = undefined;
+    try placed.configure(&fixture, target, fixture.task);
+    const subject: p.Subject = .{ .task = fixture.task, .work = id };
+    const bundle = try std.fmt.allocPrint(a, "{s}.bundle", .{fixture.owned.path});
+    const cut = try fixture.service.placementCut(a, subject);
+    _ = try fixture.service.placementFreeze(a, subject, "destination", cut, @splat(34));
+    const offered = try fixture.service.placementOffer(a, subject, "destination", bundle);
+    fixture.shut();
+    var namespace = try native.Namespace.open(std.testing.allocator, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    var destination = try fixture.owned.service(&namespace);
+    defer expectCleanup(destination.close(std.testing.allocator));
+    destination.profile.placement = &placed.destination_config;
+    const decision = try destination.placementAccept(a, "accept", "source", offered, bundle);
+    try std.testing.expectEqual(.accepted, decision.value.verdict);
+    const before = (try destination.workspaceWork(a, fixture.task, id)).value;
+    try base.expectDeferredAt(before, 1);
+    _ = try destination.workspaceControl(
+        a,
+        "moved-advance",
+        fixture.task,
+        id,
+        before.execution_revision,
+        before.control_revision,
+        .advance,
+    );
+    try base.expectPublishedAt((try destination.workspaceWork(a, fixture.task, id)).value, 2);
+    const kind = @backingInt(certification.Kind.request_stage);
+    const rows = try namespace.store.certifications(a, kind);
+    try std.testing.expectEqual(@as(usize, 0), rows.len);
+}
+
+test "native_certification. moved deferred unstaged work publishes on its next advance" {
+    try moveDeferred(.start);
+    try moveDeferred(.request);
 }

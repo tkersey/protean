@@ -2904,6 +2904,51 @@ test "native_certification. a cancel turn whose publication fails leaves no held
     try std.testing.expectEqual(null, try heldRootStage(a, &ns, task));
 }
 
+fn blockAgain(
+    ns: *native.Namespace,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    comptime reason: []const u8,
+) !void {
+    var root = try ns.store.decodedTask(a, task);
+    defer root.deinit();
+    var value = root.value;
+    value.revision += 1;
+    value.event_high += 1;
+    try ns.store.begin();
+    try ns.store.putEvent(.{
+        .task = task,
+        .seq = value.event_high,
+        .revision = value.revision,
+        .kind = .blocked,
+        .data = .{ .bytes = "{\"reason\":\"" ++ reason ++ "\"}" },
+    });
+    try ns.store.putTask(value, root.value.revision);
+    try ns.commit("test.root-blocked-again");
+}
+
+test "native_certification. a newer non-certification block keeps a held root from export" {
+    const parent = std.testing.allocator;
+    var fixture: FairFixture = undefined;
+    try fixture.init(parent, &fairDeclarations());
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var ns = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, true);
+    defer expectCleanup(service.close(a));
+    const task = try submit(&service, parent, "reblocked-root", @as(u32, 1));
+    service.certifier.?.probe.verdict = incompleteComparison;
+    try blockedTask(&service, parent, task);
+    try std.testing.expect(try heldRootStage(a, &ns, task) != null);
+    try blockAgain(&ns, a, task, "InvalidResultReference");
+    const archive = try fixture.path("reblocked.par");
+    try std.testing.expectError(
+        error.UnsettledOccurrence,
+        service.exportCheckpoint(a, task, archive),
+    );
+}
+
 test "native_certification. a held comparison runs when every program slot is reserved" {
     const parent = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
@@ -3794,7 +3839,7 @@ const Owned = struct {
         };
     }
 
-    fn service(self: *Owned, namespace: *native.Namespace) !OwnerService {
+    pub fn service(self: *Owned, namespace: *native.Namespace) !OwnerService {
         return OwnerService.init(
             self.parent,
             std.testing.io,
@@ -5519,28 +5564,38 @@ test "native_certification. a deferred workspace start agrees once capacity retu
     try std.testing.expect(!namespace.store.fenced);
 }
 
-var release_failures: u32 = 0;
+pub var release_failures: u32 = 0;
 
-fn exhaustRelease() anyerror!void {
+pub fn exhaustRelease() anyerror!void {
     if (release_failures == 0) return;
     release_failures -= 1;
     return error.OutOfMemory;
 }
 
-const DeferredQuestion = struct {
+pub const DeferredQuestion = struct {
     owned: Owned,
     arena: std.heap.ArenaAllocator,
     namespace: native.Namespace,
     service: OwnerService,
     task: [16]u8,
     program: [32]u8,
+    running: bool,
 
-    fn init(self: *DeferredQuestion) !void {
+    pub fn init(self: *DeferredQuestion) !void {
+        try self.prepare();
+        errdefer self.deinit();
+        try self.launch();
+    }
+
+    pub fn prepare(self: *DeferredQuestion) !void {
         const parent = std.testing.allocator;
         try self.owned.init(parent);
-        errdefer self.owned.deinit();
         self.arena = .init(parent);
-        errdefer self.arena.deinit();
+        self.running = false;
+    }
+
+    pub fn launch(self: *DeferredQuestion) !void {
+        const parent = std.testing.allocator;
         self.namespace = try native.Namespace.open(parent, std.testing.io, self.owned.path);
         errdefer expectCleanup(self.namespace.close());
         self.service = try self.owned.service(&self.namespace);
@@ -5550,28 +5605,35 @@ const DeferredQuestion = struct {
         self.program = try workspaceQuestion(&self.service, a, self.task, true);
         release_failures = 0;
         self.service.certifier.?.probe.releasing = exhaustRelease;
+        self.running = true;
     }
 
-    fn deinit(self: *DeferredQuestion) void {
+    pub fn shut(self: *DeferredQuestion) void {
+        if (!self.running) return;
+        self.running = false;
         self.service.certifier.?.probe.releasing = null;
         expectCleanup(self.service.close(std.testing.allocator));
         expectCleanup(self.namespace.close());
+    }
+
+    pub fn deinit(self: *DeferredQuestion) void {
+        self.shut();
         self.arena.deinit();
         self.owned.deinit();
     }
 
-    fn start(self: *DeferredQuestion) ![32]u8 {
+    pub fn start(self: *DeferredQuestion, name: []const u8) ![32]u8 {
         const policy: native.workspace.RunPolicy = .{
             .stop = .terminal,
             .continuation = .owner_scheduled,
         };
         const a = self.arena.allocator();
         const started =
-            try self.service.workspaceStart(a, "start", self.task, self.program, &.{}, policy);
+            try self.service.workspaceStart(a, name, self.task, self.program, &.{}, policy);
         return started.receipt.workspace.?;
     }
 
-    fn advance(self: *DeferredQuestion, id: [32]u8, name: []const u8) !native.workspace.Work {
+    pub fn advance(self: *DeferredQuestion, id: [32]u8, name: []const u8) !native.workspace.Work {
         const before = try self.work(id);
         _ = try self.service.workspaceControl(
             self.arena.allocator(),
@@ -5585,11 +5647,11 @@ const DeferredQuestion = struct {
         return self.work(id);
     }
 
-    fn work(self: *DeferredQuestion, id: [32]u8) !native.workspace.Work {
+    pub fn work(self: *DeferredQuestion, id: [32]u8) !native.workspace.Work {
         return (try self.service.workspaceWork(self.arena.allocator(), self.task, id)).value;
     }
 
-    fn expectSettled(self: *DeferredQuestion) !void {
+    pub fn expectSettled(self: *DeferredQuestion) !void {
         const kind = @backingInt(certification.Kind.request_stage);
         const rows = try self.namespace.store.certifications(self.arena.allocator(), kind);
         try std.testing.expectEqual(@as(usize, 0), rows.len);
@@ -5598,16 +5660,16 @@ const DeferredQuestion = struct {
     }
 };
 
-fn expectDeferredAt(work: native.workspace.Work, revision: u64) !void {
+pub fn expectDeferredAt(work: native.workspace.Work, revision: u64) !void {
     try std.testing.expectEqual(revision, work.execution_revision);
     try std.testing.expect(work.blocker != null);
     try std.testing.expectEqual(.certification_deferred, work.blocker.?);
     try std.testing.expectEqual(.parked, work.schedule);
 }
 
-fn expectPublishedAt(work: native.workspace.Work, revision: u64) !void {
+pub fn expectPublishedAt(work: native.workspace.Work, revision: u64) !void {
     try std.testing.expectEqual(revision, work.execution_revision);
-    try std.testing.expect(work.blocker == null);
+    try std.testing.expectEqual(null, work.blocker);
 }
 
 test "native_certification. an unstaged deferred workspace start publishes on its next advance" {
@@ -5615,7 +5677,7 @@ test "native_certification. an unstaged deferred workspace start publishes on it
     try fixture.init();
     defer fixture.deinit();
     release_failures = 1;
-    const id = try fixture.start();
+    const id = try fixture.start("start");
     try expectDeferredAt(try fixture.work(id), 1);
     const yielded = try fixture.advance(id, "after-deferred-start");
     try expectPublishedAt(yielded, 2);
@@ -5627,7 +5689,7 @@ test "native_certification. an unstaged deferred workspace request publishes on 
     var fixture: DeferredQuestion = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const id = try fixture.start();
+    const id = try fixture.start("start");
     const yielded = try fixture.work(id);
     try expectPublishedAt(yielded, 1);
     try std.testing.expectEqual(.yielded, yielded.outcome_kind);

@@ -294,14 +294,26 @@ fn parkedRoot(a: std.mem.Allocator, store: *storage.Store, task: state.TaskId) !
         var row = try contracts.decodeBorrowed(state.Event, a, try query.bytes(0));
         defer row.deinit();
         if (row.value.root_publication != null or row.value.kind == .resumed) return false;
-        if (row.value.kind != .blocked) continue;
-        const reasons = .{
-            "CertificationIncomplete", "CertificationMismatch", "CertificationSuspect",
-        };
-        inline for (reasons) |reason| {
-            const detail = "{\"reason\":\"" ++ reason ++ "\"}";
-            if (std.mem.eql(u8, row.value.data.bytes, detail)) return true;
-        }
+        if (row.value.kind == .blocked) return rootHeld(row.value.data.bytes);
+    }
+    return false;
+}
+
+pub fn rootHoldReason(blocker: state.Blocker) []const u8 {
+    return switch (blocker) {
+        .certification_mismatch => "CertificationMismatch",
+        .certification_suspect => "CertificationSuspect",
+        else => "CertificationIncomplete",
+    };
+}
+
+fn rootHeld(detail: []const u8) bool {
+    const holds = [_]state.Blocker{
+        .certification_incomplete, .certification_mismatch, .certification_suspect,
+    };
+    inline for (holds) |blocker| {
+        const expected = "{\"reason\":\"" ++ comptime rootHoldReason(blocker) ++ "\"}";
+        if (std.mem.eql(u8, detail, expected)) return true;
     }
     return false;
 }
@@ -356,7 +368,25 @@ fn parked(
     return decoded.value.schedule == .parked and state.Blocker.certification(decoded.value.blocker);
 }
 
-pub fn requireParked(a: std.mem.Allocator, store: *storage.Store, task: state.TaskId) !void {
+pub fn subjectHeld(
+    a: std.mem.Allocator,
+    store: *storage.Store,
+    task: state.TaskId,
+    work: ?state.Digest,
+) !bool {
+    const id = work orelse return parkedRoot(a, store, task);
+    return try parked(a, store, task, id, "workspace_work") or
+        try parked(a, store, task, id, "controller_residual") or
+        try parkedBoot(a, store, task, id);
+}
+
+pub fn parkedStages(
+    a: std.mem.Allocator,
+    store: *storage.Store,
+    task: state.TaskId,
+) ![]state.ArchiveStage {
+    var stages: std.ArrayList(state.ArchiveStage) = .empty;
+    errdefer stages.deinit(a);
     var query = try store.database.prepare(
         "SELECT id FROM certification WHERE kind=? AND substr(id,1,16)=? ORDER BY id",
         &.{ .{ .integer = @backingInt(cert.Kind.request_stage) }, .{ .blob = &task } },
@@ -364,37 +394,32 @@ pub fn requireParked(a: std.mem.Allocator, store: *storage.Store, task: state.Ta
     defer query.deinit();
     while (try query.step() == .row) {
         const id = try query.bytes(0);
-        if (id.len == 16) {
-            if (!try parkedRoot(a, store, task)) return error.UnsettledOccurrence;
-            continue;
-        }
-        if (id.len != 48) return error.CorruptState;
-        const work = id[16..48].*;
-        if (!try parked(a, store, task, work, "workspace_work") and
-            !try parked(a, store, task, work, "controller_residual") and
-            !try parkedBoot(a, store, task, work))
-            return error.UnsettledOccurrence;
+        const work: ?state.Digest = switch (id.len) {
+            16 => null,
+            48 => id[16..48].*,
+            else => return error.CorruptState,
+        };
+        if (!try subjectHeld(a, store, task, work)) return error.UnsettledOccurrence;
+        try stages.append(a, .{ .work = work });
     }
+    return stages.toOwnedSlice(a);
+}
+
+pub fn requireParked(a: std.mem.Allocator, store: *storage.Store, task: state.TaskId) !void {
+    a.free(try parkedStages(a, store, task));
 }
 
 pub fn importParked(
     a: std.mem.Allocator,
     store: *storage.Store,
     task: state.TaskId,
-    records: []const state.ArchiveRecord,
+    stages: []const state.ArchiveStage,
 ) !void {
-    if (try parkedRoot(a, store, task))
-        try store.putCertification(@backingInt(cert.Kind.request_stage), &task, &.{});
-    for (records) |row| {
-        const held = switch (row.kind) {
-            .controller_succession => try parkedBoot(a, store, task, row.id),
-            .workspace_work => try parked(a, store, task, row.id, "workspace_work"),
-            .controller_residual => try parked(a, store, task, row.id, "controller_residual"),
-            else => continue,
-        };
-        if (held) {
-            const id = task ++ row.id;
-            try store.putCertification(@backingInt(cert.Kind.request_stage), &id, &.{});
-        }
+    for (stages, 0..) |carried, index| {
+        for (stages[0..index]) |prior|
+            if (std.meta.eql(prior.work, carried.work)) return error.InvalidArchive;
+        if (!try subjectHeld(a, store, task, carried.work)) return error.InvalidArchive;
+        const id = Address.of(.{ .task = task, .work = carried.work });
+        try store.putCertification(@backingInt(cert.Kind.request_stage), id.slice(), &.{});
     }
 }

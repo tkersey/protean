@@ -1009,8 +1009,10 @@ pub const ArchiveExposure = struct {
     suspect: bool,
     witness: ArchiveWitness,
 };
+pub const ArchiveStage = struct { work: ?Digest };
 pub const ArchiveCertification = struct {
     hold: bool,
+    stages: contracts.Vector(ArchiveStage, null),
     fences: contracts.Vector(ArchiveFence, null),
     exposures: contracts.Vector(ArchiveExposure, null),
 };

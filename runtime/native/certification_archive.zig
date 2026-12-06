@@ -14,7 +14,7 @@ pub fn collect(
     store: *storage.Store,
     task: state.TaskId,
 ) !state.ArchiveCertification {
-    try @import("tasks/request_stage.zig").requireParked(a, store, task);
+    const stages = try @import("tasks/request_stage.zig").parkedStages(a, store, task);
     var fenced: std.ArrayList(state.ArchiveFence) = .empty;
     for (try rows(a, store, .pair)) |row| {
         const value = try PairState.fromRow(a, store, row);
@@ -39,6 +39,7 @@ pub fn collect(
     }
     return .{
         .hold = try store.certification(a, @backingInt(Kind.policy), &task) != null,
+        .stages = .{ .items = stages },
         .fences = .{ .items = try fenced.toOwnedSlice(a) },
         .exposures = .{ .items = try exposures.toOwnedSlice(a) },
     };
