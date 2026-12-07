@@ -188,9 +188,16 @@ pub const Blocker = enum {
     certification_mismatch,
     certification_incomplete,
     certification_deferred,
+    publication_refused,
 
     pub fn certification(blocker: ?Blocker) bool {
         return blocker == .certification_deferred or certificationDecided(blocker);
+    }
+
+    /// Held at its cut until certification decides or a refused
+    /// publication may succeed; the subject's next execution clears it.
+    pub fn held(blocker: ?Blocker) bool {
+        return certification(blocker) or blocker == .publication_refused;
     }
 
     pub fn certificationDecided(blocker: ?Blocker) bool {
@@ -222,11 +229,26 @@ pub const OuterOperation = struct {
     attempt: ?OpenAttempt = null,
     omission: ?@import("protean_evaluator").Omission = null,
 };
+/// Whether a refused publication can recur unchanged under the same premises.
+pub const CutClass = enum { transient, deterministic, unclassified };
+pub const CutRefusal = struct {
+    count: u32,
+    @"error": Name,
+    reason: Name,
+    class: CutClass,
+    /// Executable, profile, controller runtime and realization of the count.
+    premises: Digest,
+};
 pub const RootOperation = struct {
     id: Digest,
     task: TaskId,
     execution_revision: u64,
     pending: ?OuterOperation,
+    /// Refused publications of the turn at its cut, kept by every rewrite of
+    /// the turn; its commit, reject or restart, or a cancel's abandon, ends it.
+    refusal: ?CutRefusal = null,
+    /// Resumes and cancels that reopened the turn since its guest last ran.
+    reopens: u32 = 0,
 };
 
 /// Growing task metadata retains immutable object identities without a count quota.
@@ -311,6 +333,9 @@ pub const ControllerResidual = struct {
     blocker: ?Blocker = null,
     outer_operation: ?OuterOperation = null,
     runtime: ?Reference = null,
+    /// As `RootOperation.refusal` and `reopens`, for the residual's turn.
+    refusal: ?CutRefusal = null,
+    reopens: u32 = 0,
 };
 
 pub const ControllerResidualObservation = struct {

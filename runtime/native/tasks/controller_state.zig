@@ -410,6 +410,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(dependencies);
             const code = try root.runtimeBytes(a);
             defer a.free(code);
+            // A rewrite of the same turn keeps its refusals, and its reopens
+            // until its guest runs again.
+            var prior = try rootOperation(self, a, saved.value);
+            defer if (prior) |*held| held.deinit();
+            const kept = if (prior) |held| held.value else null;
             try store(self).begin();
             defer store(self).rollback();
             _ = try store(self).putObject(code);
@@ -429,6 +434,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .task = active.task,
                 .execution_revision = active.execution_revision,
                 .pending = pending,
+                .refusal = if (kept) |row| row.refusal else null,
+                .reopens = if (kept) |row| if (active.advanced) 0 else row.reopens else 0,
             });
             try self.namespace.commit("controller.outer-suspend");
             self.active.?.outer_operation = pending.capsule;

@@ -168,6 +168,7 @@ pub fn Client(comptime Types: type) type {
             );
             if (repairHint(task.blocker)) |hint|
                 try json.put(a, &result, "repair_hint", json.string(hint));
+            if (try self.cutRefusal(a, id)) |refusal| try json.put(a, &result, "refusal", refusal);
             try json.put(
                 a,
                 &result,
@@ -557,6 +558,28 @@ pub fn Client(comptime Types: type) type {
             );
         }
 
+        /// The refusal a refused resume of the task in `params` reports.
+        pub fn refusedResume(self: *Self, a: std.mem.Allocator, params: json.Value) !?json.Value {
+            try self.service.namespace.barrier();
+            return self.cutRefusal(a, try identifier(16, try field(params, "task_id")));
+        }
+        /// The refusals counted on the task's root turn, if any.
+        fn cutRefusal(self: *Self, a: std.mem.Allocator, id: state.TaskId) !?json.Value {
+            const identity = state.controllerExecutionIdentity(id);
+            const store = &self.service.namespace.store;
+            const bytes = try store.recordBytes(a, "root_operation", identity, id) orelse
+                return null;
+            defer a.free(bytes);
+            var saved = try contracts.decodeOwned(state.RootOperation, a, bytes);
+            defer saved.deinit();
+            const refusal = saved.value.refusal orelse return null;
+            var result = json.object();
+            try json.put(a, &result, "error", json.string(try a.dupe(u8, refusal.@"error".bytes)));
+            try json.put(a, &result, "class", json.string(@tagName(refusal.class)));
+            try json.put(a, &result, "count", try counter(a, refusal.count));
+            try json.put(a, &result, "reason", json.string(try a.dupe(u8, refusal.reason.bytes)));
+            return result;
+        }
         pub fn cursorRange(
             self: *Self,
             a: std.mem.Allocator,

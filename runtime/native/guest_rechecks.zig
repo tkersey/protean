@@ -89,7 +89,7 @@ pub fn pass(self: *Self) void {
 pub fn finish(self: *Self, a: std.mem.Allocator, host: *kosmos.Host, failure: ?anyerror) void {
     const job = self.jobs.orderedRemove(self.cursor);
     if (self.cursor == self.jobs.items.len) self.cursor = 0;
-    if (failure) |err| if (!certification.deferrable(err)) {
+    if (failure) |err| if (certification.cutClass(err) == .deterministic) {
         self.refusals[self.refusal_next] = .{ .key = job.key, .err = err };
         self.refusal_next = (self.refusal_next + 1) % capacity;
     };

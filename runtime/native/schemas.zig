@@ -252,6 +252,9 @@ fn eventFields(kind: state.EventType) []const EventField {
         .blocked => &.{
             .{ .name = "delivery", .kind = .delivery, .optional = true },
             .{ .name = "reason", .kind = .name, .optional = true },
+            .{ .name = "error", .kind = .name, .optional = true },
+            .{ .name = "class", .kind = .name, .optional = true },
+            .{ .name = "count", .kind = .counter, .optional = true },
         },
         .imported => &.{.{ .name = "archive_sha256", .kind = .digest }},
         .reconciled => &.{.{ .name = "reconciliation_id", .kind = .digest }},
@@ -486,7 +489,8 @@ fn snapshotSchema(ctx: SchemaContext) !json.Value {
         .{ "pending_messages_truncated", boolean },
         .{ "message_history", try constant(a, "task.events") },
         .{ "question", try nullable(a, question) },
-    }, &.{"repair_hint"});
+        .{ "refusal", try refusalSchema(ctx) },
+    }, &.{ "repair_hint", "refusal" });
     const availability = try shape(
         a,
         &.{ .{ "occurrence_id", digest }, .{ "attempt_id", digest }, .{
@@ -504,6 +508,16 @@ fn snapshotSchema(ctx: SchemaContext) !json.Value {
         &.{},
     );
     return snapshot;
+}
+
+/// The refusals counted on a task's root turn at its cut.
+fn refusalSchema(ctx: SchemaContext) !json.Value {
+    return shape(ctx.a, &.{
+        .{ "error", try text(ctx.a, 1, 128) },
+        .{ "class", try enumSchema(state.CutClass, ctx.a) },
+        .{ "count", ctx.count },
+        .{ "reason", try text(ctx.a, 0, 128) },
+    }, &.{});
 }
 
 fn artifactSchema(ctx: SchemaContext) !json.Value {
@@ -1057,6 +1071,9 @@ fn addErrorSchema(ctx: SchemaContext, definitions: *json.Value) !void {
             if (kind == .CursorExpired) try constant(
                 a,
                 "read_status_or_result",
+            ) else if (kind == .PublicationRefused) try constant(
+                a,
+                "cancel_or_change_premises",
             ) else try enumeration(a, &.{
                 "correct_request",
                 "reconnect",
@@ -1070,6 +1087,8 @@ fn addErrorSchema(ctx: SchemaContext, definitions: *json.Value) !void {
             "earliest_available_seq",
             count,
         }, .{ "high_water_seq", count } }, &.{});
+        if (kind == .PublicationRefused)
+            details = try extend(a, details, &.{.{ "refusal", try refusalSchema(ctx) }}, &.{});
         try errors.append(
             try shape(
                 a,

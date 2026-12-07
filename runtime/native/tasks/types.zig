@@ -181,6 +181,8 @@ pub const Scheduling = struct {
     resident_releases: u64 = 0,
     resident_opens: u64 = 0,
     owner_step_ns_max: u64 = 0,
+    /// Waits before the next try of each refused cut.
+    cut_backoffs: @import("cut_refusals.zig").Backoffs = .{},
 };
 pub const attempts_count_default: u32 = 32;
 pub const attempts_bytes_default: u64 = 512 * 1024 * 1024;
@@ -419,6 +421,8 @@ pub const Active = struct {
     root_control: ?[]u8 = null,
     root_quantum: u64 = 0,
     root_cut_ready: bool = false,
+    /// The root's guest ran since this resident opened its turn.
+    advanced: bool = false,
     /// A work's turn the owner keeps in memory between slices. A write of the
     /// work discards it; close and host park write it as an outer operation.
     turn: ?Turn = null,

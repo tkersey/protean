@@ -673,6 +673,15 @@ pub fn deferrable(err: anyerror) bool {
     return retryable(err) or kosmos.Scope.code(err) == error.Busy;
 }
 
+/// A refused cut recurs under the same premises unless a shared host table or
+/// memory was short. Kosmos Capacity means the caller's buffer is too small.
+pub fn cutClass(err: anyerror) state.CutClass {
+    return switch (kosmos.Scope.code(err)) {
+        error.OutOfMemory, error.Busy, error.RegistryFull => .transient,
+        else => .deterministic,
+    };
+}
+
 pub fn matchesAttempt(verdict: Verdict, key: Key, pair: Pair) bool {
     return switch (verdict) {
         .agreement => |v| std.meta.eql(key, v.key) and std.meta.eql(@as(?Pair, pair), v.pair),

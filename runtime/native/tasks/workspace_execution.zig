@@ -20,6 +20,27 @@ const Step = task_types.Step;
 const Work = task_types.Work;
 const operation = task_types.operation;
 const same = task_types.same;
+const cut_refusals = @import("cut_refusals.zig");
+
+/// The cut's publication, or why it cannot be stored, found before any store
+/// write: Kosmos already published it, so its resident is lost. A guest that
+/// asks for more capacity asks again on retry.
+fn publishedCut(a: std.mem.Allocator, driver: *evaluator.Driver) !evaluator.Driver.Published {
+    const published = try driver.publish(a, .none, 0);
+    if (published == .refused) return published;
+    const outcome = published.published.outcome;
+    const err = check: {
+        var decoded = data.invocation.decode(data.invocation.Outcome, a, outcome) catch |failure|
+            break :check failure;
+        defer decoded.deinit();
+        if (decoded.value != .needs_capacity) return published;
+        break :check error.Capacity;
+    };
+    a.free(outcome);
+    if (err == error.OutOfMemory) return err;
+    try driver.lose();
+    return .{ .refused = .{ .err = err, .reason = "" } };
+}
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -67,6 +88,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Succession = @import("controller_succession.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
+        const Refusals = @import("cut_refusals.zig").Operations(Types, Self);
         const Root = @import("root_execution.zig").Operations(Types, Self);
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
@@ -208,11 +230,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             const publication = released.publication;
             value.guest_work = publication.guest_work;
-            if (value.blocker == .observation_blocked or state.Blocker.certification(value.blocker))
+            if (value.blocker == .observation_blocked or state.Blocker.held(value.blocker))
                 value.blocker = null;
             value.runtime_capsule = null;
             value.runtime_trace = null;
             value.outer_operation = null;
+            cut_refusals.settle(value);
             value.runtime_dependencies = .{ .items = &.{} };
             var outcome =
                 try data.invocation.decode(data.invocation.Outcome, a, publication.outcome);
@@ -1031,6 +1054,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var work = try runtimeWork(self, a, task_id, command.expected);
             defer work.deinit();
             if (work.value.terminal()) return error.InvalidState;
+            try cut_refusals.gate(parent.value, work.value);
             if (workspaceParentStopped(self, parent.value) and
                 work.value.cancellation == null) return error.InvalidState;
             if (try queueControllerTrial(
@@ -1230,6 +1254,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return value.cancellation != null and !value.cancellation_applied and
                 frozen != .cancel and guest_quantum != 0;
         }
+        fn refuseWork(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: workspace.Work,
+            refused: evaluator.Driver.Refused,
+            operation_value: GuardOperation,
+        ) !Stepped {
+            const subject: workspace.Subject = .{ .task = initial.task, .work = initial.id };
+            return (try Refusals.refuseCut(self, a, subject, refused, .{
+                .operation_id = operation_value.operation_id,
+                .request = operation_value.request,
+                .command = operation_value.command,
+                .work = initial,
+            })).admitted;
+        }
         fn workspacePumpDriver(
             self: *Self,
             a: std.mem.Allocator,
@@ -1252,7 +1291,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (progress == .cut) {
                 // The operation already applied its control. Publish the cut
                 // with a read-only zero-quantum observation, never another reply.
-                var publication = try driver.drive(a, .none, 0);
+                var publication = switch (try publishedCut(a, driver)) {
+                    .published => |value| value,
+                    .refused => |why| return refuseWork(self, a, initial, why, operation_value),
+                };
                 defer a.free(publication.outcome);
                 publication.guest_work = progress.cut.guest_work;
                 return workspaceFinish(
@@ -1460,6 +1502,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (driver.sliced() and abandons(initial, control, pending.guest_quantum)) {
                     var restarted = initial;
                     restarted.outer_operation = null;
+                    cut_refusals.settle(&restarted);
                     return workspacePumpWork(
                         self,
                         a,
@@ -1643,8 +1686,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Stepped {
             _ = try workspaceConsumed(self, a, parent, initial, control, operation_value.command);
             const native_started = std.Io.Clock.awake.now(self.io);
-            const publication =
-                try driver.drive(a, control, try advanceQuantum(self, a, initial, control));
+            const quantum = try advanceQuantum(self, a, initial, control);
+            const publication = switch (try driver.publish(a, control, quantum)) {
+                .published => |value| value,
+                .refused => |refused| return refuseWork(self, a, initial, refused, operation_value),
+            };
             defer a.free(publication.outcome);
             errdefer self.namespace.fence();
             const elapsed = std.math.cast(
@@ -1682,6 +1728,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try retire(self, a);
             var restarted = initial;
             restarted.outer_operation = null;
+            cut_refusals.settle(&restarted);
             if (restarted.guard) |*guard| guard.reference_operation = null;
             return restarted;
         }
@@ -1736,6 +1783,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.cancellation = initial.cancellation;
             if (value.cancellation != null) value.guard = null;
             value.outer_operation = null;
+            cut_refusals.settle(&value);
             value.schedule = .parked;
             value.blocker = blocker;
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);

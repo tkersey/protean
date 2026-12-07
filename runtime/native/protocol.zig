@@ -107,6 +107,7 @@ pub const Kind = enum {
     StateConflict,
     ArtifactUnavailable,
     StorageUnavailable,
+    PublicationRefused,
 
     pub fn code(kind: Kind) i32 {
         return switch (kind) {
@@ -127,6 +128,7 @@ pub const Kind = enum {
             .StateConflict => -32009,
             .ArtifactUnavailable => -32010,
             .StorageUnavailable => -32011,
+            .PublicationRefused => -32012,
         };
     }
 };

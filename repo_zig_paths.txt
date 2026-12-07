@@ -97,6 +97,7 @@ runtime/native/tasks/controller_protocol.zig
 runtime/native/tasks/controller_residuals.zig
 runtime/native/tasks/controller_state.zig
 runtime/native/tasks/controller_succession.zig
+runtime/native/tasks/cut_refusals.zig
 runtime/native/tasks/lifecycle.zig
 runtime/native/tasks/messages.zig
 runtime/native/tasks/placement_control.zig

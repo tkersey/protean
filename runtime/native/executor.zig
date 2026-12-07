@@ -35,6 +35,10 @@ pub const Certified = launch.Certified;
 pub const Source = launch.Source;
 pub const slicedRoot = launch.slicedRoot;
 pub const referenceOf = launch.referenceOf;
+/// Test-only publication fault hook; see `launch.refusals`.
+pub fn refusals() *@TypeOf(launch.refusals) {
+    return &launch.refusals;
+}
 
 pub const Outward = struct {
     name: []const u8,
@@ -46,6 +50,7 @@ pub const Outward = struct {
 pub const root_outward = [_]Outward{
     .{ .name = "begin", .payload = void },
     .{ .name = "step", .payload = ?Turned, .pending = true },
+    .{ .name = "stepped", .payload = ?Root.Stepped, .pending = true },
     .{ .name = "complete", .payload = Turned },
     .{ .name = "awaitingPublication", .payload = bool, .pending = true },
     .{ .name = "attemptOpen", .payload = bool, .pending = true },
@@ -57,6 +62,7 @@ pub const root_outward = [_]Outward{
     .{ .name = "realize", .payload = kosmos.Capsule.SwitchDecision },
     .{ .name = "retire", .payload = void },
     .{ .name = "close", .payload = void },
+    .{ .name = "lose", .payload = void },
     .{ .name = "destroy", .payload = void },
 };
 

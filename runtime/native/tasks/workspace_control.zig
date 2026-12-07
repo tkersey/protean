@@ -4,6 +4,7 @@ const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const workspace = @import("../workspace_state.zig");
 const task_types = @import("types.zig");
+const cut_refusals = @import("cut_refusals.zig");
 const Admission = task_types.Admission;
 const Work = task_types.Work;
 const operation = task_types.operation;
@@ -453,6 +454,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.control_revision != expected_control)
                 return error.StaleRevision;
             if (value.terminal()) return error.InvalidState;
+            if (command == .advance) try cut_refusals.gate(parent.value, value);
             if (command == .cancel_unknown) return cancelUnknownChild(
                 self,
                 a,

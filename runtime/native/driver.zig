@@ -131,8 +131,13 @@ const unobserved: Observation = if (watching) null else {};
 const Counted = if (watching) bool else void;
 const uncounted: Counted = if (watching) false else {};
 const Retired = if (watching) ?kosmos.Diagnostics.Statistics else void;
-const Fault = if (watching) bool else void;
-const unfaulted: Fault = if (watching) false else {};
+/// Test-only: this thread's next `times` publications fail with `err` after
+/// Kosmos publishes them, as a producer the driver does not own would.
+pub threadlocal var refusals: if (watching) struct {
+    err: anyerror = error.UnsupportedProducer,
+    times: u32 = 0,
+    fired: u32 = 0,
+} else void = if (watching) .{} else {};
 const unretired: Retired = if (watching) null else {};
 
 /// Guest work of an approved source root runs only in pausable slices; a
@@ -831,12 +836,28 @@ pub const Driver = opaque {
         certified: ?Certified = null,
     };
 
+    /// A publication the driver could not complete. A live driver stays at
+    /// its cut with any key it held refused or surrendered; a lost one is gone.
+    pub const Refused = struct { err: anyerror, reason: []const u8 };
+    pub const Published = union(enum) { published: Publication, refused: Refused };
+
     pub fn drive(
         self: *Driver,
         output: std.mem.Allocator,
         control: data.invocation.Control,
         quantum: u64,
     ) !Publication {
+        return switch (try self.publish(output, control, quantum)) {
+            .published => |publication| publication,
+            .refused => |refused| refused.err,
+        };
+    }
+    pub fn publish(
+        self: *Driver,
+        output: std.mem.Allocator,
+        control: data.invocation.Control,
+        quantum: u64,
+    ) !Published {
         const owner = self.storage();
         if (!owner.live) return error.InvalidState;
         const segment: ?Segment = if (owner.segment_origin) |origin| .{
@@ -854,11 +875,11 @@ pub const Driver = opaque {
         const published = self.publishCall(output, control, quantum) catch |err| retried: {
             if (!try self.overflowed(err)) {
                 try self.refuse(err);
-                return err;
+                return refusedBy(err, kosmos.Diagnostics.refusal());
             }
             break :retried self.publishCall(output, control, quantum) catch |retry| {
                 try self.refuse(retry);
-                return retry;
+                return refusedBy(retry, kosmos.Diagnostics.refusal());
             };
         };
         const checkpoint = published.checkpoint.?;
@@ -867,7 +888,7 @@ pub const Driver = opaque {
         const settled = self.accepted(published) catch |err| {
             output.free(published.outcome.encoded);
             try self.lose();
-            return err;
+            return refusedBy(err, "");
         };
         if (owner.segment_origin) |*origin| {
             origin.input = referenceOf(checkpoint.state);
@@ -882,21 +903,25 @@ pub const Driver = opaque {
             .checkpoint = checkpoint.state,
             .outcome = published.outcome.encoded,
         } });
-        return .{
+        return .{ .published = .{
             .outcome = published.outcome.encoded,
             .checkpoint = checkpoint.state,
             .trace = published.trace,
             .guest_work = published.guest_work,
             .segment = segment,
             .certified = settled,
-        };
+        } };
+    }
+    fn refusedBy(err: anyerror, reason: []const u8) Published {
+        return .{ .refused = .{ .err = err, .reason = reason } };
     }
     fn accepted(self: *Driver, published: kosmos.Publication) !?Certified {
         const settled = try self.certified(published.evidence);
         try self.ownPublished(published.producer);
         return settled;
     }
-    fn lose(self: *Driver) !void {
+    /// Discard a resident Kosmos published ahead of storage.
+    pub fn lose(self: *Driver) !void {
         try self.discard();
         self.storage().lost = true;
     }
@@ -911,9 +936,10 @@ pub const Driver = opaque {
     }
 
     fn ownPublished(self: *Driver, producer: kosmos.ProducingRoot) !void {
-        if (comptime watching) if (self.storage().watch) |watched| if (watched.roots.fault) {
-            watched.roots.fault = false;
-            return error.UnsupportedProducer;
+        if (comptime watching) if (refusals.times != 0) {
+            refusals.times -= 1;
+            refusals.fired += 1;
+            return refusals.err;
         };
         try kosmos.ownProducer(producer, self.storage().producer);
     }
@@ -1191,7 +1217,6 @@ const RootsStorage = struct {
     observer: Observation = unobserved,
     pace: Pace = default_pace,
     retired: Retired = unretired,
-    fault: Fault = unfaulted,
 };
 
 const Pace = if (watching) u64 else void;
@@ -1472,25 +1497,38 @@ pub const Root = opaque {
             .phase = .requested,
         };
     }
+    pub const Stepped = union(enum) { turned: Turned, refused: Driver.Refused };
     pub fn step(self: *Root, output: std.mem.Allocator) !?Turned {
+        return try turnedOrRefused(try self.stepped(output) orelse return null);
+    }
+    /// One quantum of the turn, or its publication. A refused publication
+    /// leaves the turn at its cut, or the driver lost.
+    pub fn stepped(self: *Root, output: std.mem.Allocator) !?Stepped {
         return self.drive(output, paceOf(self.storage().roots));
     }
     pub fn complete(self: *Root, output: std.mem.Allocator, turn: Request) !Turned {
         try self.begin(turn);
-        const result = try self.drive(output, std.math.maxInt(u64)) orelse
-            return error.UnfinishedTurn;
-        return result;
+        return turnedOrRefused(try self.drive(output, std.math.maxInt(u64)) orelse
+            return error.UnfinishedTurn);
     }
-    fn drive(self: *Root, output: std.mem.Allocator, base_quantum: u64) !?Turned {
+    fn turnedOrRefused(stepped_value: Stepped) !Turned {
+        return switch (stepped_value) {
+            .turned => |value| value,
+            .refused => |refused| refused.err,
+        };
+    }
+    pub fn lose(self: *Root) !void {
+        return self.storage().driver.lose();
+    }
+    fn drive(self: *Root, output: std.mem.Allocator, base_quantum: u64) !?Stepped {
         const owner = self.storage();
         const current = owner.turn orelse return error.InvalidState;
         switch (current.phase) {
             .requested => if (owner.origin == .program) {
                 try self.settle();
-                const publication =
-                    try owner.driver.drive(output, current.control, current.quantum);
-                self.endTurn();
-                return turned(publication);
+                return self.ended(
+                    try owner.driver.publish(output, current.control, current.quantum),
+                );
             } else {
                 try self.hand();
                 return self.advance(output, base_quantum);
@@ -1505,17 +1543,22 @@ pub const Root = opaque {
         try owner.driver.beginAdvance(current.control, current.quantum);
         current.phase = .advancing;
     }
-    fn advance(self: *Root, output: std.mem.Allocator, base_quantum: u64) !?Turned {
+    fn advance(self: *Root, output: std.mem.Allocator, base_quantum: u64) !?Stepped {
         const owner = self.storage();
         if (!try owner.driver.pumpCut(base_quantum)) return null;
         owner.turn.?.phase = .cut;
         return try self.publishCut(output);
     }
-    fn publishCut(self: *Root, output: std.mem.Allocator) !Turned {
-        const owner = self.storage();
-        const publication = try owner.driver.drive(output, .none, 0);
+    fn publishCut(self: *Root, output: std.mem.Allocator) !Stepped {
+        return self.ended(try self.storage().driver.publish(output, .none, 0));
+    }
+    fn ended(self: *Root, published: Driver.Published) Stepped {
+        const publication = switch (published) {
+            .published => |value| value,
+            .refused => |refused| return .{ .refused = refused },
+        };
         self.endTurn();
-        return turned(publication);
+        return .{ .turned = turned(publication) };
     }
     fn turned(publication: Driver.Publication) Turned {
         return .{
@@ -1804,8 +1847,8 @@ pub const Witness = opaque {
     pub fn convertUndeclared(_: *Witness, root: *Root) !void {
         _ = try root.storage().driver.runtimeBinding();
     }
-    pub fn failPublication(self: *Witness) void {
-        if (comptime watching) self.roots().fault = true;
+    pub fn failPublication(_: *Witness) void {
+        if (comptime watching) refusals = .{ .times = 1 };
     }
     pub fn finishCut(_: *Witness, root: *Root) !void {
         const owner = root.storage();

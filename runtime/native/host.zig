@@ -224,6 +224,13 @@ pub fn Connection(comptime Types: type) type {
             err: anyerror,
         ) !json.Value {
             const kind = failureKind(err);
+            if (kind == .PublicationRefused) {
+                var failure = try protocol.failure(a, request.id, kind, failureRecovery(kind));
+                const details = failure.object.getPtr("error").?.object.getPtr("data").?;
+                if (try client.refusedResume(a, request.params)) |refusal|
+                    try json.put(a, details, "refusal", refusal);
+                return failure;
+            }
             if (kind == .CursorExpired) {
                 const range = client.cursorRange(
                     a,
@@ -382,6 +389,7 @@ fn failureRecovery(kind: protocol.Kind) []const u8 {
     // or internal failure is therefore not proof that a new operation is safe.
     return switch (kind) {
         .StorageUnavailable, .Overloaded, .InternalError => "retry_same_operation_or_inspect",
+        .PublicationRefused => "cancel_or_change_premises",
         else => "correct_request",
     };
 }
@@ -436,6 +444,7 @@ fn failureKind(err: anyerror) protocol.Kind {
         error.ScheduledObserverMobilityUnsupported,
         => .UnsupportedCapability,
         error.StorageUnavailable, error.CorruptState => .StorageUnavailable,
+        error.PublicationRefused => .PublicationRefused,
         error.InvalidParams,
         error.InvalidValue,
         error.InvalidJson,

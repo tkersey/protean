@@ -20,6 +20,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Recovery = @import("work_recovery.zig").Operations(Types, Self);
         const Execution = @import("workspace_execution.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
+        const Refusals = @import("cut_refusals.zig").Operations(Types, Self);
         const ArrayList = std.ArrayList;
         const appendControllerResiduals = Recovery.appendControllerResiduals;
         const associatedWorkDisposed = Tasks.associatedWorkDisposed;
@@ -83,6 +84,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try applyCancellation(&value, reason, needs_cancellation, executable, queue_root);
             try store(self).begin();
             defer store(self).rollback();
+            if (needs_cancellation and executable and !value.terminal())
+                try Refusals.cancelPending(self, a, &value);
             try event(self, &value, .cancellation_requested, "{}");
             const admitted = try receipt(
                 self,
@@ -252,6 +255,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try compatible(self, value);
             if (value.revision != expected) return error.StaleRevision;
             if (value.terminal()) return error.TerminalTask;
+            try Refusals.gateResume(self, a, value);
             try ensureOwnershipCapacity(self, task_id);
             const rearmed = try resumedOccurrence(self, a, value);
             const children = try workspaceIds(self, a, task_id);
@@ -283,6 +287,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 pending,
             );
             try event(self, &value, .resumed, "{}");
+            try Refusals.reopenTurns(self, a, &value, &eligible);
             const admitted =
                 try receipt(self, a, .@"resume", id, request, value, .resumed, null, null);
             try persistScheduled(

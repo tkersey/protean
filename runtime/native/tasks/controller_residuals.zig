@@ -54,6 +54,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Reconciliation = @import("reconciliation.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
+        const Refusals = @import("cut_refusals.zig").Operations(Types, Self);
+        const cut_refusals = @import("cut_refusals.zig");
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
         const Worker = @import("worker_execution.zig").Operations(Types, Self);
@@ -383,6 +385,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (value.outcome_kind == .completed or value.outcome_kind == .failed or
                 value.outcome_kind == .cancelled)
                 return error.TerminalTask;
+            if (command == .advance) try cut_refusals.gate(parent.value, value);
             const rearmed = try rearmControllerResidual(self, a, task_id, value, command);
             return commitResidualControl(
                 self,
@@ -609,6 +612,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(dependencies);
             const code = try active.driver.work.runtimeBytes(a);
             defer a.free(code);
+            if (active.advanced) saved.value.reopens = 0;
             try store(self).begin();
             defer store(self).rollback();
             _ = try store(self).putObject(code);
@@ -977,6 +981,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             residual.execution_revision = try std.math.add(u64, residual.execution_revision, 1);
             residual.current_occurrence = null;
             residual.outer_operation = null;
+            cut_refusals.settle(&residual);
             residual.schedule = .queued;
             var value = parent;
             value.revision = try std.math.add(u64, value.revision, 1);
@@ -1029,6 +1034,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try retire(self, a);
             var residual = initial;
             residual.outer_operation = null;
+            cut_refusals.settle(&residual);
             if (decision == .restart or decision == .retry) {
                 _ = try residualResident(self, a, parent, residual);
                 return .progressed;
@@ -1052,6 +1058,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             subjectRemove(self, .{ .task = parent.id, .residual = residual.id });
             return .waiting;
         }
+        fn refuseResidual(
+            self: *Self,
+            a: std.mem.Allocator,
+            subject: workspace.Subject,
+            refused: evaluator.Driver.Refused,
+        ) !Step {
+            return (try Refusals.refuseCut(self, a, subject, refused, .{})).step;
+        }
+        fn loseResidual(
+            self: *Self,
+            a: std.mem.Allocator,
+            subject: workspace.Subject,
+            driver: *evaluator.Driver,
+            err: anyerror,
+        ) !Step {
+            if (err == error.OutOfMemory) return err;
+            try driver.lose();
+            return refuseResidual(self, a, subject, .{ .err = err, .reason = "" });
+        }
         fn advanceResidualController(
             self: *Self,
             a: std.mem.Allocator,
@@ -1063,20 +1088,31 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Step {
             if (!self.active.?.root_cut_ready) {
                 const progress = try driver.pump(self.roots.baseQuantum());
-                if (progress == .suspended) return .progressed;
+                if (progress == .suspended) {
+                    self.active.?.advanced = true;
+                    return .progressed;
+                }
                 if (progress != .cut) return error.InvalidRuntimeProgress;
                 self.active.?.root_cut_ready = true;
             }
-            const publication = try driver.drive(a, .none, 0);
+            const subject: workspace.Subject = .{ .task = parent.id, .residual = residual.id };
+            const publication = switch (try driver.publish(a, .none, 0)) {
+                .published => |value| value,
+                .refused => |refused| return refuseResidual(self, a, subject, refused),
+            };
             defer a.free(publication.outcome);
             errdefer self.namespace.fence();
             self.allocator.free(self.active.?.root_control.?);
             self.active.?.root_control = null;
             self.active.?.root_cut_ready = false;
-            var outcome =
-                try data.invocation.decode(data.invocation.Outcome, a, publication.outcome);
+            var outcome = data.invocation.decode(
+                data.invocation.Outcome,
+                a,
+                publication.outcome,
+            ) catch |err| return loseResidual(self, a, subject, driver, err);
             defer outcome.deinit();
-            if (outcome.value == .needs_capacity) return error.Capacity;
+            if (outcome.value == .needs_capacity)
+                return loseResidual(self, a, subject, driver, error.Capacity);
             var decision = try cuts.begin(Types, self, a, .{
                 .task = parent.id,
                 .work = residual.id,

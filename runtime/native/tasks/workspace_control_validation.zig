@@ -257,7 +257,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.expected.cancellation = before.control.cancellation;
                         ctx.expected.blocker = before.control.blocker;
                         const cleared = ctx.expected.blocker == .observation_blocked or
-                            state.Blocker.certification(ctx.expected.blocker);
+                            state.Blocker.held(ctx.expected.blocker);
                         if (ctx.execution_changed and cleared)
                             ctx.expected.blocker = null;
                         ctx.expected.schedule = before.control.schedule;
@@ -528,8 +528,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
 
                 fn held(ctx: *@This(), before: state.WorkPublication) bool {
-                    if (!state.Blocker.certification(ctx.actual.blocker) or ctx.execution_changed or
-                        ctx.item.outer_operation != null or
+                    // A certification hold drops the turn; a refused cut keeps it.
+                    const refused = ctx.actual.blocker == .publication_refused;
+                    const turn = if (refused) before.outer_operation else null;
+                    if (!state.Blocker.held(ctx.actual.blocker) or ctx.execution_changed or
+                        !std.meta.eql(ctx.item.outer_operation, turn) or
                         ctx.actual.delivery != before.control.delivery) return false;
                     ctx.expected.blocker = ctx.actual.blocker;
                     ctx.expected.schedule = .parked;

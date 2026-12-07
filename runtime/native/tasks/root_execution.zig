@@ -35,6 +35,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const control_ops = @import("workspace_control.zig").Operations(Types, Self);
         const Observations = @import("workspace_observations.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
+        const Refusals = @import("cut_refusals.zig").Operations(Types, Self);
         const publication_ops = @import("workspace_publication.zig").Operations(Types, Self);
         const Decoded = contracts.Decoded;
         const blocked = Messages.blocked;
@@ -65,6 +66,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const task = Tasks.task;
         const taskCleanupComplete = Tasks.taskCleanupComplete;
         const toJson = values.toJson;
+        const jsonLength = values.jsonLength;
         const unclaim = Scheduling.unclaim;
         const workspaceContentCustody = Programs.workspaceContentCustody;
         const findCandidateRow = Observations.findCandidateRow;
@@ -91,7 +93,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer decoded.deinit();
             const control = decoded.value;
             const consumed = try rootConsumed(self, a, initial, control);
-            const publication = try root.step(a) orelse return .progressed;
+            const stepped = try root.stepped(a) orelse {
+                self.active.?.advanced = true;
+                return .progressed;
+            };
+            const publication = switch (stepped) {
+                .turned => |turned_value| turned_value,
+                .refused => |refused| return refuseRoot(self, a, initial, refused),
+            };
             self.allocator.free(self.active.?.root_control.?);
             self.active.?.root_control = null;
             return finishRoot(self, a, initial, root, control, consumed, publication);
@@ -130,17 +139,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             consumed: ?occurrence.Occurrence,
             publication: evaluator.Turned,
         ) anyerror!Step {
-            // Kosmos may now be ahead of storage. Any failure below fences all
-            // further effects; restart uses the old checkpoint and saved reply.
-            errdefer self.namespace.fence();
             std.debug.assert(self.active.?.driver.root == root);
             std.debug.assert(self.active.?.root_control == null);
             const encoded = publication.outcome;
             defer a.free(encoded);
+            // Kosmos may now be ahead of storage. Any failure below fences all
+            // further effects; restart uses the old checkpoint and saved reply.
+            errdefer self.namespace.fence();
             try probeRootDrive(self);
-            var outcome = try data.invocation.decode(data.invocation.Outcome, a, encoded);
+            // Nothing is stored yet: a cut that cannot be stored is refused and
+            // its resident, which Kosmos already published, is lost.
+            var outcome = data.invocation.decode(data.invocation.Outcome, a, encoded) catch |err|
+                return loseRoot(self, a, initial, root, err);
             defer outcome.deinit();
-            if (outcome.value == .needs_capacity) return error.Capacity;
+            var checked_output: ?Decoded(Types.Output) = null;
+            defer if (checked_output) |*checked| checked.deinit();
+            var checked_failure: ?Decoded(Types.Failure) = null;
+            defer if (checked_failure) |*checked| checked.deinit();
+            checkRootResult(self, a, outcome.value, &checked_output, &checked_failure) catch |err|
+                return loseRoot(self, a, initial, root, err);
             const ending = endingOf(outcome.value);
             var gated = try gateRoot(self, a, initial, root, publication, outcome.value, control);
             defer gated.deinit();
@@ -151,25 +168,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .retry => return retryRoot(self, a, root, ending),
                 .hold => |b| return rejectRoot(self, a, initial, root, ending, holdReason(b)),
             };
-            var checked_output: ?Decoded(Types.Output) = null;
-            defer if (checked_output) |*checked| checked.deinit();
-            var checked_failure: ?Decoded(Types.Failure) = null;
-            defer if (checked_failure) |*checked| checked.deinit();
-            if (outcome.value == .completed) {
-                const output = outcome.value.completed;
-                checked_output =
-                    decodeRootResult(self, Types.Output, a, initial, output) catch |err| {
-                        if (err != error.InvalidResultReference) return err;
-                        return rejectRoot(self, a, initial, root, .close, "InvalidResultReference");
-                    };
-            } else if (outcome.value == .failed) {
-                const failure = outcome.value.failed.value;
-                checked_failure =
-                    decodeRootResult(self, Types.Failure, a, initial, failure) catch |err| {
-                        if (err != error.InvalidResultReference) return err;
-                        return rejectRoot(self, a, initial, root, .close, "InvalidResultReference");
-                    };
-            }
+            validateRootResult(self, a, initial, checked_output, checked_failure) catch |err| {
+                if (err != error.InvalidResultReference) return err;
+                return rejectRoot(self, a, initial, root, .close, "InvalidResultReference");
+            };
             return publishRootCut(
                 self,
                 a,
@@ -192,17 +194,60 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn probeRootDrive(self: *Self) !void {
             if (comptime @import("builtin").is_test) if (self.root_drive_probe) |probe| try probe();
         }
-        fn decodeRootResult(
+        fn refuseRoot(
             self: *Self,
-            comptime T: type,
             a: std.mem.Allocator,
             initial: state.Task,
-            bytes: []const u8,
-        ) !Decoded(T) {
-            var decoded = try decodeOwned(T, a, bytes);
-            errdefer decoded.deinit();
-            try validateResult(self, T, a, initial, decoded.value);
-            return decoded;
+            refused: evaluator.Driver.Refused,
+        ) !Step {
+            return (try Refusals.refuseCut(self, a, .{ .task = initial.id }, refused, .{})).step;
+        }
+        fn loseRoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            root: *evaluator.Root,
+            err: anyerror,
+        ) !Step {
+            // The owner's own allocation failure is not a refusal of the cut.
+            if (err == error.OutOfMemory) return err;
+            try root.lose();
+            return refuseRoot(self, a, initial, .{ .err = err, .reason = "" });
+        }
+        /// Decode a terminal result and bound its client JSON before the
+        /// cut's transaction; the JSON itself is built after the resident goes.
+        fn checkRootResult(
+            self: *Self,
+            a: std.mem.Allocator,
+            outcome: data.invocation.Outcome,
+            output: *?Decoded(Types.Output),
+            failure: *?Decoded(Types.Failure),
+        ) !void {
+            const limit = try store(self).database.blobLimit();
+            switch (outcome) {
+                .needs_capacity => return error.Capacity,
+                .completed => |bytes| {
+                    output.* = try decodeOwned(Types.Output, a, bytes);
+                    const length = try jsonLength(Types.Output, output.*.?.value);
+                    if (length > limit) return error.Capacity;
+                },
+                .failed => |failed| {
+                    failure.* = try decodeOwned(Types.Failure, a, failed.value);
+                    const length = try jsonLength(Types.Failure, failure.*.?.value);
+                    if (length > limit) return error.Capacity;
+                },
+                else => {},
+            }
+        }
+        fn validateRootResult(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            output: ?Decoded(Types.Output),
+            failure: ?Decoded(Types.Failure),
+        ) !void {
+            if (output) |held| try validateResult(self, Types.Output, a, initial, held.value);
+            if (failure) |held| try validateResult(self, Types.Failure, a, initial, held.value);
         }
         fn consumeRootOccurrence(
             self: *Self,

@@ -4352,6 +4352,42 @@ fn retainedCleanupOwnership(owner: *TerminalCleanupOwner) !void {
     try std.testing.expect(try owner.service.pump(owner.frame) == .idle);
 }
 test "completed result beyond the former wire-read ceiling remains publicly retrievable" {
+    try withLargeUtf8Owner(completeLargeUtf8Result);
+}
+
+test "root cut refusal: a result too large to store blocks before the cut's transaction" {
+    try withLargeUtf8Owner(refuseOversizeResult);
+}
+
+fn refuseOversizeResult(
+    _: std.mem.Allocator,
+    a: std.mem.Allocator,
+    service: *native.tasks.Service(LargeUtf8Types),
+) !void {
+    const text = try a.alloc(u8, 64 * 1024);
+    @memset(text, 0);
+    const accepted = try service.submit(a, "oversize-result", .{ .bytes = text });
+    // Every object the turn stores fits; its result's JSON, six bytes a NUL, does not.
+    try service.namespace.store.database.limitLength(256 * 1024);
+    for (0..4096) |_| {
+        if (try service.pump(a) == .idle) break;
+    } else return error.TurnNotSettled;
+    var blocked = try service.task(a, accepted.receipt.task);
+    defer blocked.deinit();
+    try std.testing.expectEqual(.publication_refused, blocked.value.blocker.?);
+    try std.testing.expect(!service.namespace.store.fenced);
+    const refusal = (try rootRow(service.namespace, a, accepted.receipt.task)).refusal.?;
+    try std.testing.expectEqual(.deterministic, refusal.class);
+    try std.testing.expectEqualStrings("Capacity", refusal.@"error".bytes);
+}
+
+fn withLargeUtf8Owner(
+    comptime exercise: fn (
+        std.mem.Allocator,
+        std.mem.Allocator,
+        *native.tasks.Service(LargeUtf8Types),
+    ) anyerror!void,
+) !void {
     const parent = std.testing.allocator;
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(parent);
@@ -4401,7 +4437,7 @@ test "completed result beyond the former wire-read ceiling remains publicly retr
         profile,
     );
     defer expectCleanup(service.close(a));
-    try completeLargeUtf8Result(parent, a, &service);
+    try exercise(parent, a, &service);
 }
 
 const LargeUtf8Types = struct {
@@ -10933,12 +10969,18 @@ const ControllerMicroprogressFixture = struct {
         const id = lost.receipt.task;
         try self.handImportedRoot(id);
         try self.finishPhysicalCut();
-        self.launch.witness().failPublication();
-        try std.testing.expectError(error.UnsupportedProducer, self.imported.pump(self.frame));
+        // The owner loses the cut Kosmos published. A transient refusal keeps
+        // the turn: its first refusal creates the root row that counts it.
+        defer evaluator.refusals = .{};
+        evaluator.refusals = .{ .err = error.OutOfMemory, .times = 1 };
+        try std.testing.expectEqual(.progressed, try self.imported.pump(self.frame));
+        try std.testing.expectEqual(1, evaluator.refusals.fired);
         try std.testing.expect(!self.destination.store.fenced);
-        try std.testing.expectEqual(id, self.imported.active.?.task);
+        try std.testing.expect(self.imported.active == null);
         try self.imported.park(self.frame);
         try std.testing.expect(!try rootPending(&self.destination, self.frame, id));
+        const refusal = (try rootRow(&self.destination, self.frame, id)).refusal.?;
+        try std.testing.expectEqual(.transient, refusal.class);
         try self.closeDestination();
         try self.openDestination(self.path, self.destination_profile);
         var reopened = try self.imported.task(self.frame, id);
@@ -12197,13 +12239,23 @@ fn storageFaultSettledDrive(fixture: *FairSchedulingFixture) !void {
 }
 
 fn publicationFaultSettledDrive(fixture: *FairSchedulingFixture, id: [16]u8) !void {
-    const head = fixture.namespace.store.head;
+    var before = try fixture.service.task(fixture.frame, id);
+    defer before.deinit();
     const pending = try fairOccurrence(fixture, id);
-    fixture.launch.witness().failPublication();
-    try std.testing.expectError(error.UnsupportedProducer, fixture.service.pump(fixture.frame));
+    // A cut Kosmos published and the owner lost is a refusal of the turn,
+    // not a host failure: the transient one changes only its root row.
+    defer evaluator.refusals = .{};
+    evaluator.refusals = .{ .err = error.OutOfMemory, .times = 1 };
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    try std.testing.expectEqual(1, evaluator.refusals.fired);
     try std.testing.expect(!fixture.namespace.store.fenced);
-    try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
+    var after = try fixture.service.task(fixture.frame, id);
+    defer after.deinit();
+    try std.testing.expectEqual(before.value.revision, after.value.revision);
     try std.testing.expectEqualDeep(pending, try fairOccurrence(fixture, id));
+    const refusal = (try rootRow(&fixture.namespace, fixture.frame, id)).refusal.?;
+    try std.testing.expectEqual(1, refusal.count);
+    try std.testing.expectEqual(.transient, refusal.class);
     try fixture.service.park(fixture.frame);
 }
 
@@ -13096,6 +13148,201 @@ test "a retained root turn on a fenced pair restarts from its checkpoint" {
     const jobs = try owner.jobs(frame);
     for (jobs) |job| try std.testing.expect(!std.meta.eql(job.key, key));
     try std.testing.expectError(error.AttemptFenced, owner.reopen(frame, attempt));
+}
+
+fn rootRow(
+    namespace: *native.Namespace,
+    frame: std.mem.Allocator,
+    id: [16]u8,
+) !native.testing.state.RootOperation {
+    const identity = native.testing.state.controllerExecutionIdentity(id);
+    const bytes = (try namespace.store.recordBytes(frame, "root_operation", identity, id)).?;
+    const saved =
+        try protean.contracts.decodeOwned(native.testing.state.RootOperation, frame, bytes);
+    return saved.value;
+}
+
+/// Pump past refusal waits, keeping the tries, until the turn blocks or commits.
+fn settleRefusal(fixture: *ControllerMicroprogressFixture, id: [16]u8) !native.testing.state.Task {
+    for (0..4096) |_| {
+        for (&fixture.service.scheduling.cut_backoffs.entries) |*slot| if (slot.*) |*entry| {
+            entry.until = 0;
+        };
+        _ = try fixture.service.pump(fixture.frame);
+        const current = (try fixture.service.task(fixture.frame, id)).value;
+        if (current.blocker == .publication_refused or current.execution_revision != 0)
+            return current;
+    }
+    return error.TurnNotSettled;
+}
+
+fn refusedOwner(fixture: *ControllerMicroprogressFixture, err: anyerror, times: u32) ![16]u8 {
+    try legacyOwner(fixture);
+    const id = try legacyPark(fixture);
+    evaluator.refusals = .{ .err = err, .times = times };
+    try resumeParked(&fixture.service, fixture.frame, id);
+    return id;
+}
+
+fn expectRefusalJson(value: native.json.Value, class: []const u8, count: []const u8) !void {
+    const get = native.json.get;
+    try std.testing.expectEqualStrings("UnsupportedProducer", get(value, "error").?.string);
+    try std.testing.expectEqualStrings(class, get(value, "class").?.string);
+    try std.testing.expectEqualStrings(count, get(value, "count").?.string);
+    try std.testing.expectEqualStrings("", get(value, "reason").?.string);
+}
+
+test "root cut refusal: a deterministic one blocks the task and refuses its resume" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer evaluator.refusals = .{};
+    const id = try refusedOwner(&fixture, error.UnsupportedProducer, std.math.maxInt(u32));
+    const frame = fixture.frame;
+    const blocked = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(.parked, blocked.schedule);
+    const refusal = (try rootRow(&fixture.namespace, frame, id)).refusal.?;
+    try std.testing.expectEqual(.deterministic, refusal.class);
+    try std.testing.expectEqual(1, refusal.count);
+    var client: native.client.Client(FairTypes) = .{ .service = &fixture.service };
+    var params = native.json.object();
+    const hex = try frame.dupe(u8, &std.fmt.bytesToHex(id, .lower));
+    try native.json.put(frame, &params, "task_id", native.json.string(hex));
+    const status = try client.call(frame, .@"task.status", params);
+    try expectRefusalJson(native.json.get(status, "refusal").?, "deterministic", "1");
+    try std.testing.expectError(
+        error.PublicationRefused,
+        fixture.service.resumeTask(frame, "refused-resume", id, blocked.revision),
+    );
+    try expectRefusalJson((try client.refusedResume(frame, params)).?, "deterministic", "1");
+    try std.testing.expectEqual(.idle, try fixture.service.pump(frame));
+    try std.testing.expectEqual(1, evaluator.refusals.fired);
+}
+
+test "root cut refusal: a transient one that clears commits under the turn's original key" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer evaluator.refusals = .{};
+    const id = try refusedOwner(&fixture, error.OutOfMemory, 2);
+    const attempt = (try rootRow(&fixture.namespace, fixture.frame, id)).pending.?.attempt.?;
+    const settled = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(2, evaluator.refusals.fired);
+    try std.testing.expectEqual(null, settled.blocker);
+    try std.testing.expectEqual(1, settled.execution_revision);
+    try std.testing.expectEqual(null, (try rootRow(&fixture.namespace, fixture.frame, id)).refusal);
+    const key: native.certification.Id =
+        .{ .issuer = attempt.issuer, .sequence = attempt.sequence };
+    var published = false;
+    for (try fixture.service.certifier.?.jobs(fixture.frame)) |job|
+        published = published or std.meta.eql(job.key, key);
+    try std.testing.expect(published);
+}
+
+test "root cut refusal: transient ones block after three tries and refuse a resume after eight" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer evaluator.refusals = .{};
+    const id = try refusedOwner(&fixture, error.OutOfMemory, std.math.maxInt(u32));
+    var blocked = try settleRefusal(&fixture, id);
+    for ([_]u32{ 3, 6, 8 }, 0..) |count, resumes| {
+        try std.testing.expectEqual(count, evaluator.refusals.fired);
+        const refusal = (try rootRow(&fixture.namespace, fixture.frame, id)).refusal.?;
+        try std.testing.expectEqual(.transient, refusal.class);
+        try std.testing.expectEqual(count, refusal.count);
+        try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+        if (resumes == 2) break;
+        const operation = ([_][]const u8{ "transient-1", "transient-2" })[resumes];
+        _ = try fixture.service.resumeTask(fixture.frame, operation, id, blocked.revision);
+        blocked = try settleRefusal(&fixture, id);
+    }
+    try std.testing.expectError(
+        error.PublicationRefused,
+        fixture.service.resumeTask(fixture.frame, "spent", id, blocked.revision),
+    );
+}
+
+test "root cut refusal: a cancel abandons the turn and runs from its checkpoint" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer evaluator.refusals = .{};
+    const id = try refusedOwner(&fixture, error.UnsupportedProducer, 1);
+    const frame = fixture.frame;
+    const attempt = (try rootRow(&fixture.namespace, frame, id)).pending.?.attempt.?;
+    _ = try settleRefusal(&fixture, id);
+    _ = try fixture.service.requestCancel(frame, "refused-cancel", id, "stop");
+    const row = try rootRow(&fixture.namespace, frame, id);
+    try std.testing.expect(row.pending == null and row.refusal == null);
+    const owner = fixture.service.certifier.?;
+    const key: native.certification.Id =
+        .{ .issuer = attempt.issuer, .sequence = attempt.sequence };
+    for (0..4096) |_| {
+        if (try fixture.service.pump(frame) == .idle) break;
+    } else return error.TurnNotSettled;
+    var cancelled = try fixture.service.task(frame, id);
+    defer cancelled.deinit();
+    try std.testing.expectEqual(.cancelled, cancelled.value.outcome_kind);
+    try std.testing.expectEqual(1, evaluator.refusals.fired);
+    if (try owner.selection(id)) |chosen| try std.testing.expect(!std.meta.eql(chosen.key, key));
+    for (try owner.jobs(frame)) |job| try std.testing.expect(!std.meta.eql(job.key, key));
+}
+
+test "root cut refusal: eight resumes without guest progress block the turn as unclassified" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    try legacyOwner(&fixture);
+    const id = try legacyPark(&fixture);
+    for (0..cut_refusals_limit) |n| {
+        var parked = try fixture.service.task(fixture.frame, id);
+        defer parked.deinit();
+        const operation = try std.fmt.allocPrint(fixture.frame, "reopen-{d}", .{n});
+        _ = try fixture.service.resumeTask(fixture.frame, operation, id, parked.value.revision);
+        try fixture.service.park(fixture.frame);
+    }
+    var blocked = try fixture.service.task(fixture.frame, id);
+    defer blocked.deinit();
+    try std.testing.expectEqual(.publication_refused, blocked.value.blocker.?);
+    const refusal = (try rootRow(&fixture.namespace, fixture.frame, id)).refusal.?;
+    try std.testing.expectEqual(.unclassified, refusal.class);
+    try std.testing.expectEqual(cut_refusals_limit, refusal.count);
+    try std.testing.expectError(
+        error.PublicationRefused,
+        fixture.service.resumeTask(fixture.frame, "reopened", id, blocked.value.revision),
+    );
+}
+
+const cut_refusals_limit = 8;
+
+test "root cut refusal: the record survives a park rewrite and restarts under new premises" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer evaluator.refusals = .{};
+    const id = try refusedOwner(&fixture, error.OutOfMemory, 1);
+    const frame = fixture.frame;
+    for (0..4096) |_| {
+        if (evaluator.refusals.fired == 1) break;
+        _ = try fixture.service.pump(frame);
+    } else return error.TurnNotSettled;
+    fixture.service.scheduling.cut_backoffs = .{};
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(frame));
+    try std.testing.expect(fixture.service.active.?.root_control != null);
+    try fixture.service.park(frame);
+    var row = try rootRow(&fixture.namespace, frame, id);
+    try std.testing.expect(row.pending != null);
+    try std.testing.expectEqual(1, row.refusal.?.count);
+    row.refusal.?.premises = @splat(0);
+    row.refusal.?.count = cut_refusals_limit - 1;
+    try fixture.namespace.store.begin();
+    const RootOperation = native.testing.state.RootOperation;
+    try fixture.namespace.store.putRecord(RootOperation, "root_operation", row.id, id, row);
+    try fixture.namespace.commit("test.refusal-premises");
+    evaluator.refusals = .{ .err = error.OutOfMemory, .times = 1 };
+    var parked = try fixture.service.task(frame, id);
+    defer parked.deinit();
+    _ = try fixture.service.resumeTask(frame, "premises-resume", id, parked.value.revision);
+    for (0..4096) |_| {
+        if (evaluator.refusals.fired == 1) break;
+        _ = try fixture.service.pump(frame);
+    } else return error.TurnNotSettled;
+    try std.testing.expectEqual(1, (try rootRow(&fixture.namespace, frame, id)).refusal.?.count);
 }
 
 fn legacyReopenTranscript(

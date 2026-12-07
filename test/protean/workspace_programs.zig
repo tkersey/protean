@@ -5227,6 +5227,75 @@ test "workspace commands run an approved authored root's work across slices, a p
     try withContextOwner(authoredWork);
 }
 
+test "workspace commands block an authored work whose cut is refused" {
+    try withContextOwner(refusedWork);
+}
+
+fn expectPublicationRefused(reply: anytype) !void {
+    try std.testing.expectEqual(.rejected, reply.disposition);
+    const observation = reply.observation_json.bytes;
+    try std.testing.expect(std.mem.indexOf(u8, observation, "PublicationRefused") != null);
+}
+
+fn refusedWork(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "refused-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const id = try startedWork(service, a, task, start, "refused-sliced");
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.UnsupportedProducer, .times = std.math.maxInt(u32) };
+    var work = (try service.workspaceWork(a, task, id)).value;
+    for (0..1 << 14) |pumps| {
+        if (work.blocker == .publication_refused) break;
+        try std.testing.expect(!work.terminal());
+        const expected: contracts.workspace.Expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        };
+        const operation = try std.fmt.allocPrint(a, "refused-pump-{d}", .{pumps});
+        _ = try service.workspacePump(a, operation, task, .{
+            .expected = expected,
+            .base_quantum = 256,
+        });
+        work = (try service.workspaceWork(a, task, id)).value;
+    } else return error.UnfinishedWork;
+    try std.testing.expectEqual(.parked, work.schedule);
+    try std.testing.expectEqual(.deterministic, work.refusal.?.class);
+    try std.testing.expectEqual(1, work.refusal.?.count);
+    try std.testing.expectEqual(1, refusals.fired);
+    const advanced = try service.workspaceCommand(a, "refused-advance", task, .{ .work = .{
+        .advance = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        },
+    } });
+    try expectPublicationRefused(advanced);
+    try std.testing.expectError(
+        error.PublicationRefused,
+        service.workspacePump(a, "refused-pump", task, .{ .expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        }, .base_quantum = 256 }),
+    );
+    refusals.* = .{};
+    try service.validateWorkspace(a, task);
+}
+
 fn authoredGuard(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
@@ -5773,7 +5842,7 @@ fn recheckRotation(
     // A transient failure, which a retry could change, is not kept: the retry
     // queues the turn again. A deterministic refusal is kept.
     const host = service.recordingHost();
-    rechecks.finish(service.allocator, host, error.Capacity);
+    rechecks.finish(service.allocator, host, error.Busy);
     try std.testing.expectError(
         error.PreparationPending,
         service.placementFreeze(a, subject, "destination", cut, transfer),
@@ -16299,6 +16368,7 @@ pub const ReconstructionCase = enum {
     boot_resume,
     boot_diagnostic,
     residual_outer,
+    residual_refused,
     late_placement,
     model_mobility,
     invalid_offer,
@@ -16312,6 +16382,10 @@ pub const ReconstructionCase = enum {
 
 test "WORK-C07 certification gates a controller residual cleanup request" {
     try reconstructionContinuity(null, .residual_request_hold);
+}
+
+test "WORK-C07 a controller residual refused at its cut blocks with its refusal" {
+    try reconstructionContinuity(null, .residual_refused);
 }
 
 test "WORK-C07 certification retries a deferred residual request with its original attempt" {
@@ -18882,7 +18956,7 @@ fn reconstructionInitialSource(
             false,
             true,
             cleanup_command,
-            if (scenario == .residual_outer) 256 else 0,
+            if (scenario == .residual_outer or scenario == .residual_refused) 256 else 0,
             scenario == .conversion_failure or scenario == .residual_history,
             scenario == .round_trip,
         ),
@@ -18941,6 +19015,7 @@ fn reconstructionExecution(fixture: anytype) !bool {
         if (try reconstructionEpochAdvance(fixture, frame, &current)) return true;
         if (try reconstructionTerminalCleanup(fixture, frame, &current)) break;
         const step = try reconstructionPump(fixture, frame, &current);
+        if (fixture.progress.residual_refused) return true;
         if (step != .work) continue;
         const work = step.work;
         if (try reconstructionAcquisition(fixture, frame, &current, work)) return true;
@@ -19465,7 +19540,50 @@ fn reconstructionPump(
         return err;
     };
     try reconstructionOuterResidual(fixture, frame);
+    try reconstructionRefusedResidual(fixture, frame);
     return step;
+}
+
+/// A residual refused at its cut blocks with the refusal on its own record.
+fn reconstructionRefusedResidual(fixture: anytype, frame: std.mem.Allocator) !void {
+    if (fixture.scenario != .residual_refused or fixture.progress.residual_refused) return;
+    const active = fixture.service.active orelse return;
+    if (active.subject != .residual or active.root_control == null) return;
+    const id = active.subject.residual;
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.UnsupportedProducer, .times = std.math.maxInt(u32) };
+    const service = fixture.service;
+    const subject: @TypeOf(service.runnable.items[0]) = .{ .task = active.task, .residual = id };
+    for (0..4096) |_| {
+        if (refusals.fired != 0) break;
+        // Pump the residual next, so its own cut is the one refused.
+        for (service.runnable.items, 0..) |item, position| {
+            if (std.meta.eql(item, subject)) service.runnable_cursor = position;
+        }
+        _ = try service.pump(frame);
+    } else return error.UnrefusedResidual;
+    const Residual = native.testing.state.ControllerResidual;
+    const residual = try reconstructionRecord(Residual, fixture, frame, "controller_residual", id);
+    try std.testing.expectEqual(.publication_refused, residual.blocker.?);
+    try std.testing.expectEqual(.parked, residual.schedule);
+    try std.testing.expectEqual(.deterministic, residual.refusal.?.class);
+    try std.testing.expectEqual(1, residual.refusal.?.count);
+    try std.testing.expectEqual(1, refusals.fired);
+    const expected: contracts.workspace.Expected = .{
+        .work = try workspaceRef(frame, .residual, id),
+        .execution_revision = residual.execution_revision,
+        .control_revision = residual.control_revision,
+    };
+    try expectPublicationRefused(try fixture.service.workspaceCommand(
+        frame,
+        "refused-residual-advance",
+        fixture.task,
+        .{ .work = .{ .advance = expected } },
+    ));
+    refusals.* = .{};
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    fixture.progress.residual_refused = true;
 }
 
 fn reconstructionAcquisition(
@@ -19542,6 +19660,7 @@ const ReconstructionProgress = struct {
     retried: bool = false,
     outer_cancel: bool = false,
     outer_reply: bool = false,
+    residual_refused: bool = false,
 };
 
 fn reconstructionParkPreparingChild(
@@ -21140,7 +21259,8 @@ fn reconstructionServiceOwner(namespace_owner: anytype) !void {
     );
     var service_open = true;
     defer if (service_open) support.expectCleanup(service.close(a));
-    if (scenario == .residual_outer) service.roots.pace(residual_outer_pace);
+    if (scenario == .residual_outer or scenario == .residual_refused)
+        service.roots.pace(residual_outer_pace);
     if (scenario == .operator and process == null)
         source_owner.approved.*[0] = try support.packagedRoot(service.roots);
     if (process == null and scenario == .round_trip) try reconstructionContractFailures(
