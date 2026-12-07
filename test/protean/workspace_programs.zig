@@ -5104,6 +5104,58 @@ test "workspace commands cancel a derived runtime's work after revocation" {
     try withContextOwner(cancelledAfterRevocation);
 }
 
+fn authoredAfterRevocation(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "revoked-authored-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const work = try startedWork(service, a, task, start, "revoked-authored-start");
+    const held = try startedWork(service, a, task, start, "revoked-authored-held");
+    try parkAtOuterOperation(service, a, task, held);
+    try service.park(a);
+    service.profile.semantic_construction = null;
+    service.checked_workspace_runtimes.clearRetainingCapacity();
+    const replayed = try service.workspaceCommand(a, "revoked-authored-start", task, start);
+    try std.testing.expectEqual(.observed, replayed.disposition);
+    try std.testing.expect(
+        std.mem.indexOf(u8, replayed.observation_json.bytes, "\"replayed\":true") != null,
+    );
+    const current = (try service.workspaceWork(a, task, work)).value;
+    var command = try switchCommand(a, current, start.work.start.runtime.selected);
+    command.runtime = .{ .packaged = .{} };
+    const refused =
+        try service.workspaceCommand(a, "revoked-authored-return", task, .{ .work = .{
+            .realize = command,
+        } });
+    try std.testing.expectEqual(.rejected, refused.disposition);
+    try std.testing.expectEqualStrings(
+        "{\"error\":\"IncompatibleRuntime\"}",
+        refused.observation_json.bytes,
+    );
+    for ([_][32]u8{ work, held }) |id| {
+        try cancelRevoked(service, a, task, id);
+        const ended = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(.cancelled, ended.outcome_kind);
+        try std.testing.expectEqual(null, ended.outer_operation);
+        try std.testing.expect(!holdsTurn(service, task, id));
+    }
+    try service.validateWorkspace(a, task);
+}
+
+test "workspace commands replay, cancel and refuse packaged return of revoked authored work" {
+    try withContextOwner(authoredAfterRevocation);
+}
+
 fn authoredWork(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;

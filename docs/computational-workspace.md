@@ -433,8 +433,11 @@ from explicit current launch configuration. Reopening or importing profile bytes
 alone cannot install it. Destination use revalidates under its current root and
 checker policy; a sender signature is not a semantic proof. Start, realization
 selection and execution check the current policy, including after restoration.
-Revocation preserves receipt replay, return to the packaged runtime and retained
-cancellation cleanup.
+For a work on a derived runtime, revocation preserves receipt replay, return to
+the packaged runtime and retained cancellation cleanup. For a work on an approved
+source root, revocation preserves receipt replay and retained cancellation
+cleanup, but a return to the packaged runtime is refused with
+`IncompatibleRuntime`.
 
 ## Reconstructing the active controller
 
