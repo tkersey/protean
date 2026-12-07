@@ -171,6 +171,10 @@ fn checkpointed(opened: *Opened, fixture: *base.IdentityFixture, task: [16]u8) !
     );
 }
 
+/// A refused full sync leaves what the platform's primitive leaves: macOS falls back to fsync and
+/// declares degraded durability, while Linux's full sync is fsync, so a refusal refuses the output.
+const falls_back = @import("builtin").os.tag == .macos;
+
 fn refusedExport(witnessed: bool) !void {
     var fixture: base.IdentityFixture = undefined;
     try fixture.init(std.testing.allocator, &.{});
@@ -179,6 +183,8 @@ fn refusedExport(witnessed: bool) !void {
     Testing.active = &trace;
     defer Testing.active = null;
     var opened: Opened = undefined;
+    if (!witnessed and !falls_back)
+        return std.testing.expectError(error.StorageUnavailable, opened.open(&fixture));
     try opened.open(&fixture);
     defer opened.close(&fixture);
     try eligible(&opened);
@@ -187,6 +193,7 @@ fn refusedExport(witnessed: bool) !void {
     const destination = try fixture.path("exports/refused");
     const exported = promoted(&opened, &fixture, destination);
     trace.always = false;
+    try std.testing.expectEqual(falls_back, opened.namespace.degraded_durability);
     if (witnessed) return std.testing.expectError(error.StorageUnavailable, exported);
     try std.testing.expectEqual(0, try exported);
     const result = try printed(&fixture, "promoted.json");
@@ -216,12 +223,14 @@ fn refusedCheckpoint() !void {
     var trace: Testing = .{ .refuse = .initOne(.external) };
     Testing.active = &trace;
     defer Testing.active = null;
-    try std.testing.expectEqual(0, try checkpointed(&opened, &fixture, task));
+    const exited = checkpointed(&opened, &fixture, task);
+    try std.testing.expectEqual(falls_back, opened.namespace.degraded_durability);
+    if (!falls_back) return std.testing.expectError(error.StorageUnavailable, exited);
+    try std.testing.expectEqual(0, try exited);
     try std.testing.expect(declares(try printed(&fixture, "checkpointed.json")));
 }
 
-test "outside outputs. an injected F_FULLFSYNC refusal on an outside output" {
-    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+test "outside outputs. an injected full-sync refusal on an outside output" {
     try refusedExport(true);
     try refusedExport(false);
     try refusedCheckpoint();

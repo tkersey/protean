@@ -65,16 +65,20 @@ void protean_native_signals_end(void) {
     signals_active = 0;
 }
 
-int protean_native_sync(int fd) {
+/* Only tests set refused, to make the platform's full-sync primitive fail. */
+int protean_native_sync(int fd, int refused) {
 #ifdef __APPLE__
-    int flushed;
-    do { flushed = fcntl(fd, F_FULLFSYNC); } while (flushed < 0 && errno == EINTR);
+    int flushed = -1;
+    if (refused) errno = ENOTSUP;
+    else do { flushed = fcntl(fd, F_FULLFSYNC); } while (flushed < 0 && errno == EINTR);
     if (flushed == 0) return 0;
     if (errno != ENOTSUP && errno != EOPNOTSUPP && errno != EINVAL && errno != ENOTTY &&
         errno != ENOSYS && errno != EPERM && errno != EACCES) return -1;
     return fsync(fd) == 0 ? 1 : -2;
 #else
-    return fsync(fd);
+    if (!refused) return fsync(fd);
+    errno = EIO;
+    return -1;
 #endif
 }
 

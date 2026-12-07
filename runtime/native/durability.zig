@@ -53,13 +53,12 @@ fn note(fd: c_int, point: Point, action: @FieldType(Event, "action")) void {
 }
 
 fn attempt(fd: c_int, point: Point) c_int {
+    var refused = false;
     if (builtin.is_test) if (Testing.active) |trace| {
-        if (trace.always or trace.refuse.contains(point)) {
-            trace.refuse.remove(point);
-            return if (c.fsync(fd) == 0) 1 else -2;
-        }
+        refused = trace.always or trace.refuse.contains(point);
+        trace.refuse.remove(point);
     };
-    return c.protean_native_sync(fd);
+    return c.protean_native_sync(fd, @intFromBool(refused));
 }
 
 pub fn identify(fd: c_int) !Node {

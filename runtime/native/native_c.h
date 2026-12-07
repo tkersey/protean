@@ -26,7 +26,7 @@ int protean_native_fd_path(int fd, char *out, size_t capacity);
 typedef void (*protean_native_signal_handler)(int);
 int protean_native_signals_begin(protean_native_signal_handler handler);
 void protean_native_signals_end(void);
-int protean_native_sync(int fd);
+int protean_native_sync(int fd, int refused);
 #define PROTEAN_CHECKED_VFS "protean-checked"
 typedef int (*protean_native_full_sync_fn)(int fd);
 #ifdef __APPLE__
