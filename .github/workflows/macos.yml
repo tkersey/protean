@@ -8,7 +8,7 @@ jobs:
   lane:
     name: macOS fallback / ${{ matrix.lane }}
     runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: ${{ matrix.lane == 'promotion' && 100 || 10 }}
+    timeout-minutes: ${{ matrix.lane == 'promotion' && 100 || 20 }}
     strategy:
       fail-fast: false
       max-parallel: 1

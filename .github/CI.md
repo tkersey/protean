@@ -182,8 +182,12 @@ job fails unless it finishes within 600 seconds of the lane's own start, the
 per-lane budget the owner chose on 2026-11-26. The `promotion` lane builds the
 one-entry AOT promotion proof, so under the budget the owner gave that build on
 2026-12-05 its job fails unless it finishes within 5,400 seconds of its start,
-its qualification deadline is 5,400 seconds and its job timeout 100 minutes. The stage
-budgets apply to the hosted workflow. The `lanes` list in
+its qualification deadline is 5,400 seconds and its job timeout 100 minutes. The
+other lanes' job timeout is 20 minutes. It is a backstop against a runaway job,
+not the time gate: the budget step decides the time, and a job stopped by its
+timeout has not passed. A lane job also spends time on the runner before its first
+step, which a 10-minute timeout left too short for a lane that finished close to
+its budget. The stage budgets apply to the hosted workflow. The `lanes` list in
 `tools/native/qualification_groups.json` records the five fallback selections
 and the Linux lanes of local full qualification.
 
@@ -674,7 +678,7 @@ hosted result. It does not exercise Linux x86-64 or the direct backend; the next
 hosted run does. The runner keeps a persistent cache directory, advertised as
 `PROTEAN_CI_CACHE`, for Zig's global and local caches. It executes the
 dispatched commit directly on the Mac as its owner. A run with an empty cache can
-exceed ten minutes per lane. Its checkout sets `set-safe-directory: false`: the
+exceed its budget. Its checkout sets `set-safe-directory: false`: the
 runner user owns the work tree, so git needs no `safe.directory` entry, and
 writing one would go through the copied global git configuration, which on this
 runner is a symlink into the owner's dotfiles.
