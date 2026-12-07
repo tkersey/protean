@@ -190,7 +190,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (ctx.item.outer_operation) |current_capsule| {
                         if (ctx.prior) |before| {
                             if (before.outer_operation) |previous_capsule| {
-                                if (!std.meta.eql(current_capsule, previous_capsule) and
+                                if (!contracts.eql(current_capsule, previous_capsule) and
                                     try abandonedTurn(
                                         ctx.self,
                                         ctx.a,
@@ -200,7 +200,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                     ))
                                 {
                                     if (!try ctx.begins()) return error.InvalidArchive;
-                                } else if (!std.meta.eql(current_capsule, previous_capsule)) {
+                                } else if (!contracts.eql(current_capsule, previous_capsule)) {
                                     const before_bytes =
                                         try store(ctx.self).object(ctx.a, previous_capsule, null);
                                     defer ctx.a.free(before_bytes);
@@ -528,7 +528,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const refused = ctx.actual.blocker == .publication_refused;
                     const turn = if (refused) before.outer_operation else null;
                     if (!state.Blocker.held(ctx.actual.blocker) or ctx.execution_changed or
-                        !std.meta.eql(ctx.item.outer_operation, turn) or
+                        !contracts.eql(ctx.item.outer_operation, turn) or
                         ctx.actual.delivery != before.control.delivery) return false;
                     ctx.expected.blocker = ctx.actual.blocker;
                     ctx.expected.schedule = .parked;

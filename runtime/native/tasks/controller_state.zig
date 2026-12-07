@@ -43,7 +43,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.IncompatibleProfile;
             for (value.resources.items, 0..) |reference, i| {
                 const content = self.profile_objects.resourceFor(self.profile, i);
-                if (!std.meta.eql(reference, content.reference)) return error.IncompatibleProfile;
+                if (!contracts.eql(reference, content.reference)) return error.IncompatibleProfile;
             }
         }
         pub fn controllerBinding(
@@ -274,7 +274,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var program =
                 try self.workspaceProgram(a, task_id, selected.record.value.program);
             defer program.deinit();
-            if (!std.meta.eql(ref, try workspace.runtimeSelection(a, selected.record.value)) or
+            if (!contracts.eql(ref, try workspace.runtimeSelection(a, selected.record.value)) or
                 !std.meta.eql(image, program.value.description.image)) return error.InvalidRuntime;
             return selected.admitted;
         }
@@ -312,7 +312,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 succession.task,
                 command.value.successor,
             );
-            if (!std.meta.eql(succession.successor, @as(?state.Digest, selection.program)))
+            if (!contracts.eql(succession.successor, @as(?state.Digest, selection.program)))
                 return error.InvalidControllerBinding;
             return selection.runtime;
         }
@@ -491,7 +491,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const prepared = try host.prepareWithRuntime(self.allocator, image, runtime, policy);
             defer task_types.releasePrepared(host, prepared);
             const stored = try store(self).objectReference(record_value.artifact.digest, null);
-            if (!std.meta.eql(record_value.artifact.digest, try host.artifactIdentity(runtime)) or
+            if (!contracts.eql(record_value.artifact.digest, try host.artifactIdentity(runtime)) or
                 record_value.artifact.bytes != stored.bytes)
                 return error.InvalidArchive;
             try Realization.validateProducer(self, a, runtime, record_value);

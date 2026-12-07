@@ -74,7 +74,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         child.value.program,
                     );
                     const selection = try workspace.runtimeSelection(a, selected.?.record.value);
-                    if (!std.meta.eql(ref, selection)) return error.InvalidRuntime;
+                    if (!contracts.eql(ref, selection)) return error.InvalidRuntime;
                 }
             } else if (parent.value.controller_runtime) |ref| {
                 selected = try workspaceRuntimeMetadata(self, a, subject.task, ref.digest, null);
@@ -83,7 +83,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer program.deinit();
                 const selection = try workspace.runtimeSelection(a, selected.?.record.value);
                 const guest = try rootImage(self, a, parent.value);
-                if (!std.meta.eql(ref, selection) or !std.meta.eql(
+                if (!contracts.eql(ref, selection) or !contracts.eql(
                     guest,
                     program.value.description.image,
                 )) return error.InvalidRuntime;
@@ -221,9 +221,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }, placed);
         }
         fn placed(active: Active, subject: workspace.Subject) bool {
-            return std.meta.eql(active.task, subject.task) and
+            return contracts.eql(active.task, subject.task) and
                 ((active.subject != .work and subject.work == null) or (active.subject == .work and
-                    std.meta.eql(@as(?state.Digest, active.subject.work), subject.work)));
+                    contracts.eql(@as(?state.Digest, active.subject.work), subject.work)));
         }
         fn requireSettledPlacementMoves(
             self: *Self,

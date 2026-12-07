@@ -1,4 +1,5 @@
 const std = @import("std");
+const contracts = @import("protean_contracts");
 const kosmos = @import("kosmos");
 const state = @import("state.zig");
 const certification = @import("certification.zig");
@@ -44,12 +45,12 @@ pub fn settle(self: *Self, mark: Mark) !void {
 }
 
 pub fn queued(self: *const Self, key: state.Digest) bool {
-    for (self.jobs.items) |job| if (std.meta.eql(job.key, key)) return true;
+    for (self.jobs.items) |job| if (contracts.eql(job.key, key)) return true;
     return false;
 }
 
 pub fn refusal(self: *const Self, key: state.Digest) ?anyerror {
-    for (self.refusals) |item| if (item) |held| if (std.meta.eql(held.key, key)) return held.err;
+    for (self.refusals) |item| if (item) |held| if (contracts.eql(held.key, key)) return held.err;
     return null;
 }
 

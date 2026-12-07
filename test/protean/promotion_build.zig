@@ -1,4 +1,5 @@
 const std = @import("std");
+const contracts = @import("protean").contracts;
 const native = @import("protean_native");
 const kosmos = native.kosmos;
 const cert = native.certification;
@@ -48,7 +49,7 @@ fn deriveChild(a: Allocator, service: anytype) ![]const u8 {
     ));
     defer candidate.deinit();
     const code = candidate.value.description.code;
-    try std.testing.expect(!std.meta.eql(code.digest, root));
+    try std.testing.expect(!contracts.eql(code.digest, root));
     return service.namespace.store.object(a, code, null);
 }
 

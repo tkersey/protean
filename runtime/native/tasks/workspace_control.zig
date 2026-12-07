@@ -1,4 +1,5 @@
 const std = @import("std");
+const contracts = @import("protean_contracts");
 const evaluator = @import("protean_evaluator");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
@@ -399,7 +400,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             command: workspace.PublicationCommand,
         ) !Admission {
             const disposition = command.control.command.cancel_unknown;
-            if (!std.meta.eql(initial.current_occurrence, disposition.occurrence) or
+            if (!contracts.eql(initial.current_occurrence, disposition.occurrence) or
                 initial.outer_operation != null) return error.StaleOccurrence;
             const reason = disposition.reason;
             if (reason.bytes.len > 256 or !std.unicode.utf8ValidateSlice(reason.bytes))

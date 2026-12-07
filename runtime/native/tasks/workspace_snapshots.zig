@@ -547,22 +547,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             expected: kosmos.Instrumentation.Output,
         ) !void {
             const recorded = record_value.last_cut orelse return error.InvalidArchive;
-            if (!std.meta.eql(recorded.trace, @as(?kosmos.Instrumentation.Trace, expected.trace)))
+            if (!contracts.eql(recorded.trace, @as(?kosmos.Instrumentation.Trace, expected.trace)))
                 return error.InvalidArchive;
             const guest = record_value.guest.identity;
             const manifest = try host.runtimeManifest(selected, a);
             defer a.free(manifest.text);
             const binding = try host.runtimeBinding(candidate);
-            if (!std.meta.eql(expected.source, manifest.source) or
-                !std.meta.eql(expected.realization, try host.artifactIdentity(selected)) or
-                !std.meta.eql(expected.guest, guest) or
+            if (!contracts.eql(expected.source, manifest.source) or
+                !contracts.eql(expected.realization, try host.artifactIdentity(selected)) or
+                !contracts.eql(expected.guest, guest) or
                 expected.guest_revision != binding.guest_revision)
                 return error.InvalidArchive;
             try host.beginAdvance(candidate, .none, 0);
             const observation = try host.pump(candidate, std.math.maxInt(u64));
             if (observation != .cut or
                 observation.cut.guest_work != 0 or
-                !std.meta.eql(observation.cut.trace, recorded.trace)) return error.InvalidArchive;
+                !contracts.eql(observation.cut.trace, recorded.trace)) return error.InvalidArchive;
         }
         fn validateDelegationSelection(
             a: std.mem.Allocator,
@@ -816,14 +816,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return if (expected_runtime) |expected| chosen: {
                 var owned = try workspaceRuntime(self, a, work.task, expected.digest, work.program);
                 defer owned.deinit();
-                if (!std.meta.eql(owned.record.value.artifact, runtime_ref) or
-                    !std.meta.eql(try workspace.runtimeSelection(a, owned.record.value), expected))
+                if (!contracts.eql(owned.record.value.artifact, runtime_ref) or
+                    !contracts.eql(try workspace.runtimeSelection(a, owned.record.value), expected))
                     return error.InvalidArchive;
                 break :chosen try host.copyRuntime(owned.admitted);
             } else chosen: {
                 const packaged = try self.roots.retainRuntime();
                 errdefer task_types.releaseRuntime(host, packaged);
-                if (!std.meta.eql(runtime_ref.digest, try host.artifactIdentity(packaged)) or
+                if (!contracts.eql(runtime_ref.digest, try host.artifactIdentity(packaged)) or
                     !std.meta.eql(
                         runtime_ref,
                         try store(self).objectReference(runtime_ref.digest, null),
@@ -878,7 +878,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var selected =
                     try workspaceRuntime(self, a, parent.id, ref.digest, value.program);
                 defer selected.deinit();
-                if (!std.meta.eql(ref, try workspace.runtimeSelection(a, selected.record.value)))
+                if (!contracts.eql(ref, try workspace.runtimeSelection(a, selected.record.value)))
                     return error.InvalidArchive;
                 try requireArchiveRecord(records, .workspace_runtime, selected.record.value.id);
             }

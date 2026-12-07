@@ -127,7 +127,8 @@ fn named(comptime E: type, argument: ?[]const u8, default: E) !E {
 
 fn emitProgram(comptime definition: type, a: std.mem.Allocator, compilation: Compilation) !Emitted {
     if (comptime @hasDecl(definition, "ControllerSystem")) {
-        if (!std.meta.eql(compilation, Compilation{})) return error.UnsupportedCompilationOption;
+        if (!protean.contracts.eql(compilation, Compilation{}))
+            return error.UnsupportedCompilationOption;
         const construction = @import("construction");
         var builder = horos.source.Builder.init(a);
         defer builder.deinit();

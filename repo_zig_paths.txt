@@ -212,6 +212,7 @@ test/protean/callable.zig
 test/protean/catalogs.zig
 test/protean/compiled_tool.zig
 test/protean/composed_owners.zig
+test/protean/contract_identity_equality.zig
 test/protean/dialogue_probe.zig
 test/protean/executor_transcripts.zig
 test/protean/guest_primitives.zig

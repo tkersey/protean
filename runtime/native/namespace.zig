@@ -2,6 +2,7 @@
 //! custody: an archive import needs new admission; copying this directory is
 //! rejected by its bound directory device/inode and OS principal.
 const std = @import("std");
+const contracts = @import("protean_contracts");
 const durability = @import("durability.zig");
 const sqlite = @import("sqlite.zig");
 const journal = @import("store.zig");
@@ -557,7 +558,7 @@ pub const Namespace = struct {
         try database.expectMode("PRAGMA journal_mode=WAL", "wal");
         var store = try journal.Store.init(a, database, fresh, identity);
         errdefer store.deinit();
-        if (admitted) |head| if (!std.meta.eql(head, store.head)) return error.CorruptState;
+        if (admitted) |head| if (!contracts.eql(head, store.head)) return error.CorruptState;
         return store;
     }
 
@@ -732,7 +733,7 @@ pub const Namespace = struct {
         }
         const sealed = latest orelse return error.CorruptState;
         if (sealed.generation == current.generation) {
-            if (!std.meta.eql(sealed, current)) return error.CorruptState;
+            if (!contracts.eql(sealed, current)) return error.CorruptState;
             return false;
         }
         if (current.generation > 0 and current.generation - 1 == sealed.generation and

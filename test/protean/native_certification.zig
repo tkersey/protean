@@ -1,4 +1,5 @@
 const std = @import("std");
+const contracts = @import("protean").contracts;
 const protean = @import("protean");
 const horos = @import("horos");
 const horos_authoring = @import("horos").authoring;
@@ -562,7 +563,7 @@ test "native_certification. a publication lost before its owner commit leaves no
     const queued = try owner.jobs(parent);
     defer parent.free(queued);
     try std.testing.expectEqual(@as(usize, 2), queued.len);
-    for (queued) |job| if (!std.meta.eql(job.key, first)) {
+    for (queued) |job| if (!contracts.eql(job.key, first)) {
         try std.testing.expect(job.key.sequence > first.sequence + 1);
         try std.testing.expectEqual(@as(u64, 2), job.ordinal);
     };
@@ -684,7 +685,7 @@ fn expectBudget(owner: *certification.Owner, subject: certification.Subject) !vo
     defer std.testing.allocator.free(queued);
     var outstanding: usize = 0;
     for (queued) |job| {
-        if (job.obligation == .adaptive and std.meta.eql(job.task, subject.task)) outstanding += 1;
+        if (job.obligation == .adaptive and contracts.eql(job.task, subject.task)) outstanding += 1;
     }
     if (try owner.selection(subject.task)) |selection| {
         try std.testing.expectEqual(value.outstanding, selection.key);
@@ -822,7 +823,7 @@ test "native_certification. a selection whose attempt vanished in a crash return
     owner.frozen = 1000 * std.time.ns_per_s;
     const replacement = (try reselect(owner, adaptive_subject, pair, estimate)) orelse
         return error.SelectionStranded;
-    try std.testing.expect(!std.meta.eql(chosen, replacement));
+    try std.testing.expect(!contracts.eql(chosen, replacement));
     const balance = try owner.ledger(adaptive_subject.task);
     try std.testing.expectEqual(certification.Id.of(replacement), balance.outstanding);
     try std.testing.expectEqual(estimate, balance.reserved);
@@ -865,7 +866,7 @@ test "native_certification. a selection its driver released returns its right" {
     );
     const replacement = (try reselect(owner, adaptive_subject, pair, estimate)) orelse
         return error.SelectionStranded;
-    try std.testing.expect(!std.meta.eql(chosen, replacement));
+    try std.testing.expect(!contracts.eql(chosen, replacement));
     const balance = try owner.ledger(adaptive_subject.task);
     try std.testing.expectEqual(estimate, balance.reserved);
     try std.testing.expectEqual(2, balance.selections);
@@ -1819,7 +1820,7 @@ fn crashSlice(fixture: *IdentityFixture, path: []const u8) !certification.Slice 
     const issued = try owner.slice(running);
     try std.testing.expectEqual(.running, running.phase);
     try std.testing.expectEqual(prior.number + 1, issued.number);
-    try std.testing.expect(!std.meta.eql(prior.worker_epoch, issued.worker_epoch));
+    try std.testing.expect(!contracts.eql(prior.worker_epoch, issued.worker_epoch));
     try std.testing.expectEqual(prior.authorized_cursor, issued.authorized_cursor);
     try std.testing.expectEqual(job.task, issued.task);
     try std.testing.expectEqual(job.key, issued.key);
@@ -1926,7 +1927,7 @@ fn replayFunded(
         const cursor = try namespace.store.certification(a, kind, std.mem.asBytes(&job.key)) orelse
             continue;
         const fingerprint = sha256(cursor);
-        if (cursors.items.len == 0 or !std.meta.eql(cursors.getLast(), fingerprint))
+        if (cursors.items.len == 0 or !contracts.eql(cursors.getLast(), fingerprint))
             try cursors.append(a, fingerprint);
     } else return error.ReplayDidNotFinish;
     return .{
@@ -2617,7 +2618,7 @@ fn checkResumedRoot(name: []const u8, point: Interruption) !void {
     service.certifier.?.probe.comparing = inspectSealedRoot;
     try finish(&service, parent, task);
     const compared = root_compared orelse return error.MissingSealedRootRequest;
-    try std.testing.expect(!std.meta.eql(key, compared));
+    try std.testing.expect(!contracts.eql(key, compared));
     const remaining = try certification.request_stage.bytes(a, &ns.store, .{ .task = task });
     try std.testing.expectEqual(null, remaining);
     try std.testing.expectEqual(.completed, (try service.task(a, task)).value.outcome_kind);
@@ -2665,7 +2666,7 @@ test "native_certification. a message between hold and release discards the hold
     service.certifier.?.probe.comparing = inspectSealedRoot;
     try finish(&service, parent, task);
     const compared = root_compared orelse return error.MissingSealedRootRequest;
-    try std.testing.expect(!std.meta.eql(key, compared));
+    try std.testing.expect(!contracts.eql(key, compared));
     const remaining = try certification.request_stage.bytes(a, &ns.store, .{ .task = task });
     try std.testing.expectEqual(null, remaining);
     try std.testing.expectEqual(@as(u64, 1), (try service.certifier.?.statistics(a)).holds);
@@ -3557,7 +3558,7 @@ test "native_certification. a held request with a mismatched comparison is never
     try std.testing.expect(!namespace.store.fenced);
     owner.probe.verdict = null;
     const fresh = try complete(&service, parent, "after-held-rejection", @as(u32, 1));
-    try std.testing.expect(!std.meta.eql(fresh, task));
+    try std.testing.expect(!contracts.eql(fresh, task));
     var successor = try service.task(parent, fresh);
     defer successor.deinit();
     try std.testing.expectEqual(.completed, successor.value.outcome_kind);
@@ -5126,7 +5127,7 @@ fn exportHeldArchive(owned: *Owned, a: std.mem.Allocator, comptime check: HoldCa
         if (check == .suspect or check == .incomplete)
             try std.testing.expectEqual(before.replay_nanoseconds, after.replay_nanoseconds);
         for (service.runnable.items) |subject| {
-            if (std.meta.eql(subject.work, @as(?[32]u8, id))) return error.HeldWorkRunnable;
+            if (contracts.eql(subject.work, @as(?[32]u8, id))) return error.HeldWorkRunnable;
         }
     }
     const repeated = try service.workspaceStart(a, "start", task, program, &.{}, policy);
@@ -5459,7 +5460,7 @@ test "native_certification. an advanced incomplete workspace request takes its o
         try std.testing.expect(work.current_occurrence != null);
         try std.testing.expectEqual(held.first.execution_revision + 1, work.execution_revision);
         const compared = compared_key orelse return error.MissingStagedEvidence;
-        try std.testing.expect(!std.meta.eql(key, compared));
+        try std.testing.expect(!contracts.eql(key, compared));
         try std.testing.expectEqual(@as(u64, 1), (try owner.statistics(a)).holds);
         const pending = try namespace.store.certifications(a, kind);
         try std.testing.expectEqual(@as(usize, 0), pending.len);
@@ -5593,7 +5594,7 @@ test "native_certification. a work parked by a control before release takes its 
         parked.control_revision,
         .advance,
     );
-    try std.testing.expect(!std.meta.eql(held.key, try releasedOnce(&service, a, held)));
+    try std.testing.expect(!contracts.eql(held.key, try releasedOnce(&service, a, held)));
 }
 
 test "native_certification. a deferred workspace start agrees once capacity returns" {
@@ -6930,7 +6931,7 @@ fn pumpUntilVerifying(service: anytype, parent: std.mem.Allocator) !void {
 fn jobRow(owner: *certification.Owner, key: certification.Id) !?certification.Job {
     const jobs = try owner.jobs(std.testing.allocator);
     defer std.testing.allocator.free(jobs);
-    for (jobs) |job| if (std.meta.eql(job.key, key)) return job;
+    for (jobs) |job| if (contracts.eql(job.key, key)) return job;
     return null;
 }
 
@@ -7265,7 +7266,7 @@ test "native_certification. a message between hold issue and verdict settles not
     defer owner.probe.comparing = null;
     try finishVerified(service, parent, task);
     const compared = root_compared orelse return error.MissingSealedRootRequest;
-    try std.testing.expect(!std.meta.eql(key, compared));
+    try std.testing.expect(!contracts.eql(key, compared));
     const remaining = try certification.request_stage.bytes(a, &held.namespace.store, .{
         .task = task,
     });
@@ -8353,7 +8354,7 @@ fn laterProbation(owner: *certification.Owner, first: certification.Id) !certifi
     defer std.testing.allocator.free(jobs);
     var later: ?certification.Job = null;
     for (jobs) |job| {
-        if (job.obligation != .probation or std.meta.eql(job.key, first)) continue;
+        if (job.obligation != .probation or contracts.eql(job.key, first)) continue;
         if (later == null or job.key.sequence < later.?.key.sequence) later = job;
     }
     return later orelse error.MissingProbationJob;

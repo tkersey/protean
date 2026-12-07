@@ -187,7 +187,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer selected.deinit();
                 const row = selected.record.value;
                 const ref = try workspace.runtimeSelection(a, row);
-                if (!std.meta.eql(ref.digest, id)) return error.InvalidRuntime;
+                if (!contracts.eql(ref.digest, id)) return error.InvalidRuntime;
                 const root = try selected.host.approvedRootIdentity(selected.admitted);
                 if (governed)
                     try requireSemanticPolicy(self, root, kosmos.Compiler.checker_identity);
@@ -231,8 +231,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const ref = try wp.reference(a, kind, digest);
             defer a.free(ref.id.bytes);
             const target = try guardTarget(self, a, work, ref, use);
-            if (!std.meta.eql(target.reference, guard.candidate) or
-                !std.meta.eql(target.code, guard.code)) return error.InvalidArchive;
+            if (!contracts.eql(target.reference, guard.candidate) or
+                !contracts.eql(target.code, guard.code)) return error.InvalidArchive;
             return target;
         }
         fn guardKind(
@@ -362,26 +362,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn equalGuards(left: ?workspace.Guard, right: ?workspace.Guard) bool {
             var lhs = left orelse return right == null;
             var rhs = right orelse return false;
-            if ((lhs.failure == null) != (rhs.failure == null)) return false;
-            if (lhs.failure) |failure| if (!same(failure.bytes, rhs.failure.?.bytes)) return false;
-            if ((lhs.reference_operation == null) != (rhs.reference_operation == null))
-                return false;
-            if (lhs.reference_operation) |*pending| {
-                const other = &rhs.reference_operation.?;
-                if (!std.meta.eql(pending.capsule, other.capsule) or
-                    !std.meta.eql(pending.control, other.control) or
-                    pending.guest_quantum != other.guest_quantum or
-                    pending.dependencies.items.len != other.dependencies.items.len) return false;
-                for (pending.dependencies.items, other.dependencies.items) |left_ref, right_ref|
-                    if (!std.meta.eql(left_ref, right_ref)) return false;
-                lhs.reference_operation = null;
-                rhs.reference_operation = null;
-            }
             lhs.reason = null;
             rhs.reason = null;
-            lhs.failure = null;
-            rhs.failure = null;
-            return std.meta.eql(lhs, rhs);
+            for ([_]*workspace.Guard{ &lhs, &rhs }) |guard| if (guard.reference_operation) |*pending| {
+                pending.attempt = null;
+                pending.omission = null;
+            };
+            return contracts.eql(lhs, rhs);
         }
         pub fn validateGuardSnapshot(
             self: *Self,

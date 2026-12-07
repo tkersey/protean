@@ -75,7 +75,7 @@ pub const Grant = struct {
     }
 
     fn contains(list: []const state.Reference, ref: state.Reference) !bool {
-        for (list) |item| if (std.meta.eql(item.digest, ref.digest)) {
+        for (list) |item| if (contracts.eql(item.digest, ref.digest)) {
             if (item.bytes != ref.bytes) return error.InvalidTransfer;
             return true;
         };
@@ -91,7 +91,7 @@ pub const Grant = struct {
             if (self.selected != null or choice.key.empty() or choice.key.issuer == 0 or
                 ledger.eligible == 0 or ledger.selections == 0 or choice.has_work > 1 or
                 (choice.has_work == 0 and !std.mem.allEqual(u8, &choice.work, 0)) or
-                !std.meta.eql(choice.key, ledger.outstanding)) return error.InvalidTransfer;
+                !contracts.eql(choice.key, ledger.outstanding)) return error.InvalidTransfer;
             return;
         }
         const selected = self.selected orelse {
@@ -100,20 +100,20 @@ pub const Grant = struct {
         };
         const job = selected.job;
         const slice = selected.slice;
-        if (ledger.outstanding.empty() or !std.meta.eql(job.key, ledger.outstanding) or
-            !std.meta.eql(job.task, ledger.task) or job.obligation != .adaptive or
-            job.phase != .pending or job.charged != 0 or !std.meta.eql(slice.task, job.task) or
-            !std.meta.eql(slice.key, job.key) or job.runs != slice.number or slice.fuel != 1 or
+        if (ledger.outstanding.empty() or !contracts.eql(job.key, ledger.outstanding) or
+            !contracts.eql(job.task, ledger.task) or job.obligation != .adaptive or
+            job.phase != .pending or job.charged != 0 or !contracts.eql(slice.task, job.task) or
+            !contracts.eql(slice.key, job.key) or job.runs != slice.number or slice.fuel != 1 or
             !@import("certification_runner.zig").validCharge(slice.nanoseconds) or
             job.has_work > 1 or
             job.spent > ledger.consumed() or job.lost > job.spent) return error.InvalidTransfer;
         if (selected.evidence) |ref| if (ref.bytes != job.bytes) return error.InvalidTransfer;
         if (selected.cursor) |ref| {
-            if (!std.meta.eql(ref.digest, slice.authorized_cursor) or
+            if (!contracts.eql(ref.digest, slice.authorized_cursor) or
                 ref.bytes != slice.cursor_bytes) return error.InvalidTransfer;
         } else if (slice.cursor_bytes != 0) return error.InvalidTransfer;
-        if (selected.origin) |o| if (!std.meta.eql(o.artifact, job.pair.artifact) or
-            !std.meta.eql(o.image, job.image)) return error.InvalidTransfer;
+        if (selected.origin) |o| if (!contracts.eql(o.artifact, job.pair.artifact) or
+            !contracts.eql(o.image, job.image)) return error.InvalidTransfer;
     }
 };
 
@@ -274,8 +274,9 @@ pub fn accepted(
 ) !void {
     if (intent) |transfer| {
         if (grant) |value| {
-            if (transfer.subject.work != null or !std.meta.eql(transfer.transfer, value.transfer) or
-                !std.meta.eql(value.ledger.task, task)) return error.InvalidTransfer;
+            if (transfer.subject.work != null or
+                !contracts.eql(transfer.transfer, value.transfer) or
+                !contracts.eql(value.ledger.task, task)) return error.InvalidTransfer;
             try value.validate();
             return restore(owner, value);
         }

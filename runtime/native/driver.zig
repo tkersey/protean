@@ -1,6 +1,7 @@
 //! Stable-address evaluator storage, reachable only by the native task owner.
 //! Environmental callbacks receive values/authority, never this handle.
 const std = @import("std");
+const contracts = @import("protean_contracts");
 const builtin = @import("builtin");
 const kosmos = @import("kosmos");
 const data = @import("horos_data");
@@ -104,6 +105,13 @@ fn prepareOn(
 fn formOf(host: *kosmos.Host, resident: kosmos.Resident) !Realization {
     if (comptime !watching) return host.residentRealization(resident);
     return kosmos.Diagnostics.realization(host, resident);
+}
+
+fn ownProducer(
+    producer: kosmos.ProducingRoot,
+    expected: kosmos.ProducingRoot,
+) error{UnsupportedProducer}!void {
+    if (!contracts.eql(producer, expected)) return error.UnsupportedProducer;
 }
 
 pub const Request = struct { control: data.invocation.Control, quantum: u64 };
@@ -318,7 +326,7 @@ pub const Program = opaque {
     }
     fn packages(self: *Program, image: kosmos.Capsule.Reference, runtime: kosmos.Digest) bool {
         const owner = self.storage();
-        return std.meta.eql(image, owner.image) and std.mem.eql(u8, &runtime, &owner.runtime);
+        return contracts.eql(image, owner.image) and std.mem.eql(u8, &runtime, &owner.runtime);
     }
     fn packaged(self: *Program) kosmos.Digest {
         return self.storage().runtime;
@@ -502,7 +510,7 @@ pub const Driver = opaque {
             if (try Certification.executing(owner.host(), owner.resident)) |pair|
                 owner.omission = .{
                     .pair = pair,
-                    .reason = if (std.meta.eql(saved.pair, pair))
+                    .reason = if (contracts.eql(saved.pair, pair))
                         saved.reason
                     else
                         .evidence_unavailable,
@@ -577,7 +585,7 @@ pub const Driver = opaque {
         if (!owner.live) return error.InvalidState;
         const rooted = try owner.host().checkpoint(owner.resident, a);
         errdefer a.free(rooted.state);
-        try kosmos.ownProducer(rooted.producer, owner.producer);
+        try ownProducer(rooted.producer, owner.producer);
         return rooted.state;
     }
     pub fn observeStatistics(self: *Driver) !void {
@@ -926,7 +934,7 @@ pub const Driver = opaque {
             refusals.fired += 1;
             return refusals.err;
         };
-        try kosmos.ownProducer(producer, self.storage().producer);
+        try ownProducer(producer, self.storage().producer);
     }
 
     fn publishCall(
@@ -1031,7 +1039,7 @@ pub const Driver = opaque {
     }
     fn hold(self: *Driver, key: Certification.Key) void {
         const owner = self.storage();
-        if (owner.custody) |held| if (std.meta.eql(held, key)) return;
+        if (owner.custody) |held| if (contracts.eql(held, key)) return;
         self.relinquish();
         owner.custody = key;
     }
@@ -1073,7 +1081,7 @@ pub const Driver = opaque {
             try self.surrender(armed.key);
             return null;
         };
-        std.debug.assert(std.meta.eql(record.key, armed.key));
+        std.debug.assert(contracts.eql(record.key, armed.key));
         return .{ .key = armed.key, .pair = armed.pair, .record = record.record };
     }
     fn certified(self: *Driver, handover: ?kosmos.Evidence) !?Certified {
@@ -1090,11 +1098,11 @@ pub const Driver = opaque {
         const executing = try Certification.executing(owner.host(), owner.resident);
         const pair = if (attempt) |value| value.pair else executing orelse return null;
         const missing = if (owner.omission) |omitted|
-            if (std.meta.eql(pair, omitted.pair)) omitted.reason else .evidence_unavailable
+            if (contracts.eql(pair, omitted.pair)) omitted.reason else .evidence_unavailable
         else
             MissingCapture.evidence_unavailable;
         const described = try Certification.describeResident(owner.host(), owner.resident);
-        const executor = if (std.meta.eql(described.pair, @as(?Certification.Pair, pair)))
+        const executor = if (contracts.eql(described.pair, @as(?Certification.Pair, pair)))
             described.executor
         else
             null;
@@ -1284,7 +1292,7 @@ pub const Roots = opaque {
     pub fn close(self: *Roots) !void {
         const owner = self.storage();
         if (owner.rooted != 0) return error.UnfinishedSession;
-        if (comptime watching) if (!std.meta.eql(
+        if (comptime watching) if (!contracts.eql(
             try kosmos.Diagnostics.census(owner.host),
             owner.program.census(),
         )) return error.HandlesOutstanding;

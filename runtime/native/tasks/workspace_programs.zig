@@ -152,8 +152,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             for (self.runtime_cache.entries[0..self.runtime_cache.count]) |cached| {
                 if (cached.compiled and store(self).acceptsValidation(cached.epoch) and
-                    cached.guest != null and std.meta.eql(cached.guest.?, guest) and
-                    std.meta.eql(cached.hooks, instrumentation))
+                    cached.guest != null and contracts.eql(cached.guest.?, guest) and
+                    contracts.eql(cached.hooks, instrumentation))
                     return self.recordingHost().encodeRuntime(
                         cached.artifact,
                         self.allocator,
@@ -329,8 +329,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var saved = try contracts.decodeOwned(workspace.Runtime, a, bytes);
                 errdefer saved.deinit();
                 const selected = try workspace.runtimeSelection(a, saved.value);
-                if (!std.meta.eql(saved.value.id, key) or !std.meta.eql(saved.value.task, task) or
-                    !std.meta.eql(selected.digest, selector)) return error.InvalidRuntime;
+                if (!contracts.eql(saved.value.id, key) or !contracts.eql(saved.value.task, task) or
+                    !contracts.eql(selected.digest, selector)) return error.InvalidRuntime;
                 return saved;
             }
             return null;
@@ -344,13 +344,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var program = try workspaceProgram(self, a, row.task, row.program);
             defer program.deinit();
             const image = program.value.description.image;
-            if (requested) |id| if (!std.meta.eql(id, row.program)) {
+            if (requested) |id| if (!contracts.eql(id, row.program)) {
                 var other = try workspaceProgram(self, a, row.task, id);
                 defer other.deinit();
-                if (!std.meta.eql(other.value.description.image, image))
+                if (!contracts.eql(other.value.description.image, image))
                     return error.InvalidRuntime;
             };
-            if (row.validation) |fact| if (!std.meta.eql(fact.guest, image))
+            if (row.validation) |fact| if (!contracts.eql(fact.guest, image))
                 return error.InvalidRuntime;
             return admittedGuestIdentity(self, a, image);
         }
@@ -467,7 +467,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!same(manifest.horos_package, kosmos.Compiler.horos_package))
                 return error.InvalidRuntime;
             if (manifest.guest) |bound| {
-                if (!std.meta.eql(bound, guest)) return error.InvalidRuntime;
+                if (!contracts.eql(bound, guest)) return error.InvalidRuntime;
             } else {
                 if (manifest.specialization != null) return error.InvalidRuntime;
                 if (manifest.lineage) |lineage|
@@ -705,12 +705,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var saved = try contracts.decodeOwned(workspace.Runtime, a, bytes);
                 defer saved.deinit();
                 const row = saved.value;
-                if (!std.meta.eql(row.id, key) or !std.meta.eql(row.task, task) or
-                    !std.meta.eql(row.artifact, code)) return error.InvalidRuntime;
+                if (!contracts.eql(row.id, key) or !contracts.eql(row.task, task) or
+                    !contracts.eql(row.artifact, code)) return error.InvalidRuntime;
                 const bound = try runtimeGuest(self, a, row, null);
                 try workspace.validateRuntimeBinding(a, row, bound);
-                if (std.meta.eql(key, legacy) and !std.meta.eql(bound, guest)) continue;
-                if (!std.meta.eql(bound, guest)) return error.InvalidRuntime;
+                if (contracts.eql(key, legacy) and !contracts.eql(bound, guest)) continue;
+                if (!contracts.eql(bound, guest)) return error.InvalidRuntime;
                 var expected = validation;
                 if (expected) |*v| if (row.validation) |old| {
                     v.candidate = old.candidate;
@@ -745,7 +745,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             validation: ?workspace.ValidationFact,
         ) !workspace.Runtime {
             if (try existingBoundRuntime(self, a, task, program, code, guest, validation)) |row| {
-                if (!std.meta.eql(try workspace.runtimeSelection(a, row), code)) return row;
+                if (!contracts.eql(try workspace.runtimeSelection(a, row), code)) return row;
                 return insertBoundRuntime(self, task, row.program, code, guest, row.validation);
             }
             return insertBoundRuntime(self, task, program, code, guest, validation);
@@ -820,7 +820,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             if (existing) |row| {
                 const reference = try workspace.runtimeSelection(a, row);
-                if (!std.meta.eql(reference, artifact)) return reference;
+                if (!contracts.eql(reference, artifact)) return reference;
             }
             const origin = if (existing) |row| row.program else program_id;
             try store(self).begin();

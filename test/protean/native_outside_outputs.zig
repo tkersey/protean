@@ -1,4 +1,5 @@
 const std = @import("std");
+const contracts = @import("protean").contracts;
 const native = @import("protean_native");
 const base = @import("native_certification.zig");
 const expectCleanup = @import("workspace_test_support.zig").expectCleanup;
@@ -37,7 +38,7 @@ fn expectPathSynced(trace: *const Testing, destination: []const u8) !usize {
     while (path) |prefix| : (path = std.fs.path.dirname(prefix)) {
         const node = try identity(prefix);
         for (trace.events[0..commit]) |event| {
-            if (event.point == .external and std.meta.eql(event.node, node)) break;
+            if (event.point == .external and contracts.eql(event.node, node)) break;
         } else {
             std.debug.print("{s} is not full-synced before the commit\n", .{prefix});
             return error.UnsyncedAncestor;

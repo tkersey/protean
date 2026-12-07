@@ -49,7 +49,7 @@ fn exposures(a: std.mem.Allocator, site: *Site, task: [16]u8) ![]certification.E
     errdefer list.deinit(a);
     for (rows) |row| {
         const value = std.mem.bytesToValue(certification.Exposure, row);
-        if (std.meta.eql(value.task, task)) try list.append(a, value);
+        if (Wire.eql(value.task, task)) try list.append(a, value);
     }
     return list.toOwnedSlice(a);
 }

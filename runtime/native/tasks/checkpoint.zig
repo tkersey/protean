@@ -296,7 +296,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(body);
             var incoming = try contracts.decodeBorrowed(state.Task, a, body);
             defer incoming.deinit();
-            if (!std.meta.eql(local.value.id, incoming.value.id) or
+            if (!contracts.eql(local.value.id, incoming.value.id) or
                 !same(local.value.principal.bytes, incoming.value.principal.bytes) or
                 !same(local.value.tenant.bytes, incoming.value.tenant.bytes))
                 return error.NonEmptyNamespace;
@@ -306,8 +306,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer custody.deinit();
             const departed = custody.value.decision orelse return error.NonEmptyNamespace;
             if (custody.value.phase != .away or departed.value.verdict != .accepted or
-                !std.meta.eql(departed.value.source, try placementSite(self)) or
-                !std.meta.eql(departed.value.destination, custody.value.owner) or
+                !contracts.eql(departed.value.source, try placementSite(self)) or
+                !contracts.eql(departed.value.destination, custody.value.owner) or
                 custody.value.epoch != departed.value.epoch or intent.epoch < custody.value.epoch)
                 return error.NonEmptyNamespace;
             const children = try workspaceIds(self, a, intent.subject.task);
@@ -319,7 +319,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 });
                 defer if (child) |*c| c.deinit();
                 const held = if (child) |c|
-                    c.value.phase != .away and std.meta.eql(c.value.owner, departed.value.source)
+                    c.value.phase != .away and contracts.eql(c.value.owner, departed.value.source)
                 else
                     try db.locallyAdmitted(intent.subject.task);
                 if (held) return error.ChildCustodyRetained;
@@ -327,7 +327,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var saved = try journal.decision(db, a, departed.value.transfer) orelse
                 return error.NonEmptyNamespace;
             defer saved.deinit();
-            if (!std.meta.eql(saved.value, departed) or
+            if (!contracts.eql(saved.value, departed) or
                 !try continuesDeparture(a, reader, departed, intent))
                 return error.NonEmptyNamespace;
             return .{ .departed = intent.subject.task };
@@ -351,10 +351,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .placement_succession => blk: {
                         var move = try contracts.decodeBorrowed(p.Succession, a, raw);
                         defer move.deinit();
-                        if (!std.meta.eql(intent.subject, move.value.offer.value.intent.subject))
+                        if (!contracts.eql(intent.subject, move.value.offer.value.intent.subject))
                             continue;
                         const decision = move.value.decision;
-                        if (std.meta.eql(departed, decision)) anchored = true;
+                        if (contracts.eql(departed, decision)) anchored = true;
                         break :blk .{ decision.value.epoch, .{
                             .source = decision.value.source,
                             .destination = decision.value.destination,
@@ -383,10 +383,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             while (epoch < intent.epoch) {
                 epoch += 1;
                 const edge = path.get(epoch) orelse return false;
-                if (!std.meta.eql(edge.source, current)) return false;
+                if (!contracts.eql(edge.source, current)) return false;
                 current = edge.destination;
             }
-            return std.meta.eql(current, intent.source);
+            return contracts.eql(current, intent.source);
         }
         fn replaceDepartedTask(db: *storage.Store, task: state.TaskId) !void {
             const cert = @import("../certification.zig");

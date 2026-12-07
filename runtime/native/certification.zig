@@ -1,4 +1,5 @@
 const std = @import("std");
+const contracts = @import("protean_contracts");
 const builtin = @import("builtin");
 const c = @import("native_c");
 const kosmos = @import("kosmos");
@@ -192,7 +193,7 @@ pub const PairState = extern struct {
         for (jobs) |raw| {
             const job = try decode(Job, raw);
             if (job.obligation == .probation and job.outcome == .publication and
-                std.meta.eql(job.pair, value.pair)) value.pending_publications += 1;
+                contracts.eql(job.pair, value.pair)) value.pending_publications += 1;
         }
         return value;
     }
@@ -656,9 +657,9 @@ pub const Held = struct {
 
     fn authorizes(self: Held, subject: Subject, candidate: Certified) bool {
         const attempt = candidate.attempt orelse return false;
-        return std.meta.eql(self.subject, subject) and std.meta.eql(self.key, attempt.key) and
-            std.meta.eql(self.pair, candidate.pair) and std.meta.eql(self.pair, attempt.pair) and
-            std.meta.eql(self.record, @import("protean_content").digest(attempt.record));
+        return contracts.eql(self.subject, subject) and contracts.eql(self.key, attempt.key) and
+            contracts.eql(self.pair, candidate.pair) and contracts.eql(self.pair, attempt.pair) and
+            contracts.eql(self.record, @import("protean_content").digest(attempt.record));
     }
 };
 
@@ -682,10 +683,10 @@ pub fn cutClass(err: anyerror) state.CutClass {
 
 pub fn matchesAttempt(verdict: Verdict, key: Key, pair: Pair) bool {
     return switch (verdict) {
-        .agreement => |v| std.meta.eql(key, v.key) and std.meta.eql(@as(?Pair, pair), v.pair),
-        .mismatch => |v| std.meta.eql(key, v.key) and
-            (v.pair == null or std.meta.eql(@as(?Pair, pair), v.pair)),
-        .incomplete => |v| std.meta.eql(key, v.key),
+        .agreement => |v| contracts.eql(key, v.key) and contracts.eql(@as(?Pair, pair), v.pair),
+        .mismatch => |v| contracts.eql(key, v.key) and
+            (v.pair == null or contracts.eql(@as(?Pair, pair), v.pair)),
+        .incomplete => |v| contracts.eql(key, v.key),
     };
 }
 
@@ -746,7 +747,7 @@ pub const Selection = extern struct {
 
     fn forSubject(self: Selection, subject: Subject) bool {
         return self.has_work == @intFromBool(subject.work != null) and
-            std.meta.eql(self.work, subject.work orelse @as(state.Digest, @splat(0)));
+            contracts.eql(self.work, subject.work orelse @as(state.Digest, @splat(0)));
     }
 };
 pub const Authority = extern struct {
@@ -771,7 +772,7 @@ const LiveStream = struct {
     fn observe(self: *LiveStream, instant: u64, clock: [16]u8) void {
         self.persisted = null;
         self.row.opportunities += 1;
-        if (std.meta.eql(self.row.clock, clock)) {
+        if (contracts.eql(self.row.clock, clock)) {
             const last = self.row.observed_at;
             if (instant <= last) return;
             const elapsed = instant - last;
@@ -1399,11 +1400,11 @@ pub const Owner = struct {
         var usage: ArtifactUsage = if (raw) |bytes| try decode(ArtifactUsage, bytes) else .{
             .artifact = artifact,
         };
-        if (!std.meta.eql(usage.artifact, artifact)) return error.CorruptState;
+        if (!contracts.eql(usage.artifact, artifact)) return error.CorruptState;
         const interval = (try self.exportState()).pending;
         if (usage.interval != interval) usage.since = 0;
         usage.interval = interval;
-        if (usage.sessions == 0 or !std.meta.eql(usage.last_session, self.session)) {
+        if (usage.sessions == 0 or !contracts.eql(usage.last_session, self.session)) {
             const db = self.namespace.store.database;
             try db.exec(
                 "CREATE TEMP TABLE IF NOT EXISTS promotion_sessions(" ++
@@ -1468,8 +1469,8 @@ pub const Owner = struct {
 
     fn cached(self: *Owner, artifact: state.Digest, image: state.Digest) ?*const Program {
         for (&self.programs) |*slot| if (slot.*) |*known| {
-            if (std.meta.eql(known.artifact, artifact) and std.meta.eql(known.image.digest, image))
-                return known;
+            if (contracts.eql(known.artifact, artifact) and
+                contracts.eql(known.image.digest, image)) return known;
         };
         return null;
     }
@@ -1497,8 +1498,8 @@ pub const Owner = struct {
             for (rows) |row| {
                 const job = try decode(Job, row);
                 if (job.phase == .residual) continue;
-                if (std.meta.eql(job.pair.artifact, held.artifact) and
-                    std.meta.eql(job.image, held.image.digest)) continue :slots;
+                if (contracts.eql(job.pair.artifact, held.artifact) and
+                    contracts.eql(job.image, held.image.digest)) continue :slots;
             }
             try self.host.releasePrepared(held.prepared);
             slot.* = null;
@@ -1552,14 +1553,14 @@ pub const Owner = struct {
         const encoded = try self.body(.origin, &id, a) orelse return null;
         defer a.free(encoded);
         const origin = try decode(Origin, encoded);
-        if (!std.meta.eql(origin.runtime, artifact) or !std.meta.eql(origin.image, image))
+        if (!contracts.eql(origin.runtime, artifact) or !contracts.eql(origin.image, image))
             return null;
         const store = &self.namespace.store;
         const image_ref: state.Reference = .{ .digest = image, .bytes = origin.image_bytes };
         const code_ref: state.Reference = .{ .digest = artifact, .bytes = origin.runtime_bytes };
         const image_bytes = store.object(a, image_ref, null) catch |err|
             return if (err == error.MissingArtifact) null else err;
-        if (!std.meta.eql(@import("protean_content").digest(image_bytes), image)) {
+        if (!contracts.eql(@import("protean_content").digest(image_bytes), image)) {
             a.free(image_bytes);
             return null;
         }
@@ -1704,7 +1705,7 @@ pub const Owner = struct {
             return .{};
         defer custody.deinit();
         return .{ .admitted = @intFromBool(custody.value.phase == .local and
-            std.meta.eql(custody.value.owner.namespace, self.namespace.identity)) };
+            contracts.eql(custody.value.owner.namespace, self.namespace.identity)) };
     }
 
     pub fn setBudgetAuthority(
@@ -1737,7 +1738,7 @@ pub const Owner = struct {
         std.debug.assert(stored.closed == 0);
         const account_value = try self.account(stored);
         const authority = try self.budgetAuthority(stored.task);
-        if (!authority.local() or !std.meta.eql(authority.epoch, account_value.epoch)) {
+        if (!authority.local() or !contracts.eql(authority.epoch, account_value.epoch)) {
             const clock = try self.newClock();
             account_value.streams.deinit(self.namespace.allocator);
             account_value.* = .{ .ledger = stored, .epoch = authority.epoch, .clock = clock };
@@ -1774,7 +1775,7 @@ pub const Owner = struct {
         const stored = try self.loadLedger(task);
         if (self.namespace.accounts.tasks.get(task)) |held| {
             const authority = try self.budgetAuthority(task);
-            if (authority.local() and std.meta.eql(authority.epoch, held.epoch))
+            if (authority.local() and contracts.eql(authority.epoch, held.epoch))
                 return observedLedger(held.ledger, stored);
         }
         return stored;
@@ -1843,7 +1844,7 @@ pub const Owner = struct {
         var writing = false;
         defer if (writing) store.rollback();
         for (held.streams.values()) |*window| {
-            if (std.meta.eql(window.row.pair, current)) continue;
+            if (contracts.eql(window.row.pair, current)) continue;
             if (instant <= window.row.observed_at +| window.horizon()) continue;
             if (store.acceptsValidation(window.persisted)) continue;
             if (!writing) {
@@ -1858,7 +1859,7 @@ pub const Owner = struct {
         while (index > 0) {
             index -= 1;
             const window = &held.streams.values()[index];
-            if (std.meta.eql(window.row.pair, current)) continue;
+            if (contracts.eql(window.row.pair, current)) continue;
             const expiry = window.row.observed_at +| window.horizon();
             if (instant > expiry) held.streams.swapRemoveAt(index) else {
                 held.next_expiry = @min(held.next_expiry, expiry);
@@ -1871,7 +1872,7 @@ pub const Owner = struct {
             return .{ .task = task, .pair = .of(pair) };
         defer self.allocator.free(bytes);
         const value = try decode(Stream, bytes);
-        if (!std.meta.eql(Stream.id(value.task, value.pair.toPair()), id))
+        if (!contracts.eql(Stream.id(value.task, value.pair.toPair()), id))
             return error.CorruptState;
         return value;
     }
@@ -1984,9 +1985,9 @@ pub const Owner = struct {
         const arrivals = &self.namespace.refusals;
         for (0..arrivals.count) |index| {
             const entry = try arrivals.entryAt(self.io, index);
-            if (entry.action != .refusal or !std.meta.eql(entry.subject.task, task)) continue;
+            if (entry.action != .refusal or !contracts.eql(entry.subject.task, task)) continue;
             const arrival = entry.action.refusal.arrival;
-            if (arrival == .capture and std.meta.eql(arrival.capture.key, chosen.key.toKey()))
+            if (arrival == .capture and contracts.eql(arrival.capture.key, chosen.key.toKey()))
                 return true;
         }
         const subject: Subject = .{
@@ -2034,7 +2035,7 @@ pub const Owner = struct {
             return if (err == error.PrivateStageUnavailable) true else err;
         var held = stage orelse return false;
         defer held.deinit();
-        return std.meta.eql(held.value.key, @as(?Id, key));
+        return contracts.eql(held.value.key, @as(?Id, key));
     }
 
     pub fn reconcileRemoteSelection(self: *Owner, subject: Subject) !void {
@@ -2076,11 +2077,12 @@ pub const Owner = struct {
         if (try self.body(.job, id, self.allocator)) |raw| {
             defer self.allocator.free(raw);
             const job = try decode(Job, raw);
-            if (!std.meta.eql(job.key, value.outstanding) or !std.meta.eql(job.task, value.task) or
+            if (!contracts.eql(job.key, value.outstanding) or
+                !contracts.eql(job.task, value.task) or
                 job.obligation != .adaptive) return error.CorruptState;
             if (job.phase != .pending or job.runs != 0 or job.charged != 0 or job.spent != 0 or
                 job.lost != 0 or self.namespace.replay_active.load(.acquire) == job.key.sequence or
-                std.meta.eql(candidate.pair, job.pair) or candidate.eligible == 0) return .busy;
+                contracts.eql(candidate.pair, job.pair) or candidate.eligible == 0) return .busy;
             const pair = job.pair.toPair();
             var previous = if (account_value.streams.getPtr(job.pair)) |active|
                 active.row
@@ -2095,7 +2097,7 @@ pub const Owner = struct {
             return .{ .exchange = .{ .job = job, .stream = previous } };
         }
         const choice = try self.selection(value.task) orelse return error.CorruptState;
-        if (!std.meta.eql(choice.key, value.outstanding)) return error.CorruptState;
+        if (!contracts.eql(choice.key, value.outstanding)) return error.CorruptState;
         return if (try self.live(value.task, choice)) .busy else .free;
     }
 
@@ -2131,7 +2133,7 @@ pub const Owner = struct {
         try store.begin();
         defer store.rollback();
         const current = (try self.selection(task)) orelse return true;
-        if (!std.meta.eql(current, chosen)) return false;
+        if (!contracts.eql(current, chosen)) return false;
         if ((try self.loadLedger(task)).closed == 0) return true;
         try self.forfeit(task, chosen);
         try self.namespace.commit("certification.reclaim");
@@ -2140,7 +2142,7 @@ pub const Owner = struct {
 
     fn forfeit(self: *Owner, task: state.TaskId, chosen: Selection) !void {
         var value = try self.loadLedger(task);
-        if (!std.meta.eql(value.outstanding, chosen.key)) return error.CorruptState;
+        if (!contracts.eql(value.outstanding, chosen.key)) return error.CorruptState;
         try self.namespace.store.deleteCertification(@backingInt(Kind.adaptive_selection), &task);
         value.outstanding = .{};
         value.reserved = 0;
@@ -2175,10 +2177,10 @@ pub const Owner = struct {
     ) !?u64 {
         const chosen = (try self.selection(subject.task)) orelse return null;
         if (!chosen.forSubject(subject)) return null;
-        const matches = if (key) |k| std.meta.eql(chosen.key, Id.of(k)) else false;
+        const matches = if (key) |k| contracts.eql(chosen.key, Id.of(k)) else false;
         if (!matches and boundary == .attempt) return null;
         var value = try self.loadLedger(subject.task);
-        if (!std.meta.eql(value.outstanding, chosen.key)) return error.CorruptState;
+        if (!contracts.eql(value.outstanding, chosen.key)) return error.CorruptState;
         const store = &self.namespace.store;
         try store.deleteCertification(@backingInt(Kind.adaptive_selection), &subject.task);
         const estimate = value.reserved;
@@ -2193,7 +2195,7 @@ pub const Owner = struct {
     fn surrender(context: *anyopaque, subject: Subject, key: Key) !void {
         const self: *Owner = @ptrCast(@alignCast(context));
         const chosen = (try self.selection(subject.task)) orelse return;
-        if (!chosen.forSubject(subject) or !std.meta.eql(chosen.key, Id.of(key))) return;
+        if (!chosen.forSubject(subject) or !contracts.eql(chosen.key, Id.of(key))) return;
         const arrivals = &self.namespace.refusals;
         try arrivals.reserve(self.namespace.allocator);
         arrivals.append(.{
@@ -2219,7 +2221,7 @@ pub const Owner = struct {
         if (self.namespace.replay_active.load(.acquire) == value.outstanding.sequence) return;
         const id = std.mem.asBytes(&value.outstanding);
         if (try self.selection(value.task)) |chosen| {
-            if (!std.meta.eql(chosen.key, value.outstanding)) return error.CorruptState;
+            if (!contracts.eql(chosen.key, value.outstanding)) return error.CorruptState;
             if (try self.live(value.task, chosen))
                 return self.closing.put(self.allocator, value.task, {});
             try self.namespace.store.deleteCertification(
@@ -2454,7 +2456,7 @@ pub const Owner = struct {
         const raw = try request_stage.bytes(a, store, pending.subject) orelse return false;
         defer a.free(raw);
         const digest = @import("protean_content").digest(raw);
-        if (!std.meta.eql(digest, pending.binding.digest)) return false;
+        if (!contracts.eql(digest, pending.binding.digest)) return false;
         var decoded = try @import("protean_contracts").decodeBorrowed(RequestStage, a, raw);
         defer decoded.deinit();
         const revision = decoded.value.revision;
@@ -2466,7 +2468,7 @@ pub const Owner = struct {
 
     fn remember(self: *Owner, decided: Decided) void {
         for (&self.decided) |*slot| if (slot.*) |held| {
-            if (!std.meta.eql(held.pending.subject, decided.pending.subject)) continue;
+            if (!contracts.eql(held.pending.subject, decided.pending.subject)) continue;
             slot.* = decided;
             return;
         };
@@ -2479,10 +2481,10 @@ pub const Owner = struct {
 
     fn recall(self: *Owner, subject: Subject, key: Key, binding: StageBinding) ?Decided {
         for (&self.decided) |*slot| if (slot.*) |held| {
-            if (!std.meta.eql(held.pending.subject, subject)) continue;
+            if (!contracts.eql(held.pending.subject, subject)) continue;
             slot.* = null;
-            if (!std.meta.eql(held.pending.key, key)) return null;
-            if (!std.meta.eql(held.pending.binding, binding)) return null;
+            if (!contracts.eql(held.pending.key, key)) return null;
+            if (!contracts.eql(held.pending.binding, binding)) return null;
             return held;
         };
         return null;
@@ -2492,7 +2494,7 @@ pub const Owner = struct {
         if (self.waiting.contains(task) and !self.verifier.vacant()) return true;
         for (self.verifier.active()) |slot| if (slot) |job| switch (job.ticket.run) {
             .hold => |pending| {
-                if (pending.subject.work == null and std.meta.eql(pending.subject.task, task))
+                if (pending.subject.work == null and contracts.eql(pending.subject.task, task))
                     return true;
             },
             else => {},
@@ -2617,13 +2619,13 @@ pub const Owner = struct {
         var decoded = try @import("protean_contracts").decodeBorrowed(RequestStage, a, raw);
         defer decoded.deinit();
         const saved = decoded.value;
-        if (!std.meta.eql(saved.task, subject.task) or
-            !std.meta.eql(saved.work, subject.work orelse @as(state.Digest, @splat(0))) or
-            saved.revision != head.revision or !std.meta.eql(saved.control, head.control) or
-            saved.stale(head.control_revision) or !std.meta.eql(saved.image, image) or
-            !std.meta.eql(saved.key, @as(?Id, .of(attempt.key))) or
-            !std.meta.eql(saved.pair, Code.of(candidate.pair)) or
-            !std.meta.eql(candidate.pair, attempt.pair) or
+        if (!contracts.eql(saved.task, subject.task) or
+            !contracts.eql(saved.work, subject.work orelse @as(state.Digest, @splat(0))) or
+            saved.revision != head.revision or !contracts.eql(saved.control, head.control) or
+            saved.stale(head.control_revision) or !contracts.eql(saved.image, image) or
+            !contracts.eql(saved.key, @as(?Id, .of(attempt.key))) or
+            !contracts.eql(saved.pair, Code.of(candidate.pair)) or
+            !contracts.eql(candidate.pair, attempt.pair) or
             !std.mem.eql(u8, saved.record.bytes, attempt.record)) return null;
         const current = try request_stage.currentRevision(
             a,
@@ -2673,7 +2675,7 @@ pub const Owner = struct {
             const stage = try self.matchingStage(subject, candidate, image, head) orelse
                 return .incomplete;
             defer self.allocator.free(stage.bytes);
-            if (!std.meta.eql(held.stage, stage.binding)) return .incomplete;
+            if (!contracts.eql(held.stage, stage.binding)) return .incomplete;
         } else if (holding) return .incomplete;
         return .{ .release = compared };
     }
@@ -2686,7 +2688,7 @@ pub const Owner = struct {
             &task,
         ) orelse return false;
         defer self.allocator.free(stored);
-        if (!std.meta.eql((try decode(Policy, stored)).task, task)) return error.CorruptState;
+        if (!contracts.eql((try decode(Policy, stored)).task, task)) return error.CorruptState;
         try self.rememberHold(task);
         return true;
     }
@@ -2938,7 +2940,7 @@ pub const Owner = struct {
         while (try query.step() == .row) {
             const job = try decode(Job, try query.bytes(0));
             if (job.obligation != .probation or job.outcome != .refusal or
-                !std.meta.eql(job.pair, value.pair)) continue;
+                !contracts.eql(job.pair, value.pair)) continue;
             retained += 1;
             if (retained == refusal_envelope) return true;
         }
@@ -3052,7 +3054,7 @@ pub const Owner = struct {
         defer free(self.allocator, rows);
         for (rows) |row| {
             var value = try decode(Exposure, row);
-            if (!std.meta.eql(value.task, task) or value.has_work != 0 or
+            if (!contracts.eql(value.task, task) or value.has_work != 0 or
                 (value.unchecked == 0 and value.suspect == 0)) continue;
             value.has_work = 1;
             value.work = residual;
@@ -3345,7 +3347,7 @@ pub const Owner = struct {
     }
 
     fn reserved(self: *Owner, job: Job) !bool {
-        if (job.phase != .running or !std.meta.eql(job.epoch, self.epoch)) return false;
+        if (job.phase != .running or !contracts.eql(job.epoch, self.epoch)) return false;
         const id = std.mem.asBytes(&job.key);
         const bytes = try self.body(.job, id, self.allocator) orelse return false;
         defer self.allocator.free(bytes);
@@ -3373,7 +3375,7 @@ pub const Owner = struct {
         const saved = bytes orelse return .{ .task = job.task, .key = job.key, .number = job.runs };
         defer self.allocator.free(saved);
         const value = try decode(Slice, saved);
-        if (!std.meta.eql(value.key, job.key) or !std.meta.eql(value.task, job.task) or
+        if (!contracts.eql(value.key, job.key) or !contracts.eql(value.task, job.task) or
             value.number != job.runs or value.fuel != 1 or !runner.validCharge(value.nanoseconds))
             return error.CorruptState;
         if (job.phase == .running and job.charged != value.nanoseconds) return error.CorruptState;
@@ -3393,7 +3395,7 @@ pub const Owner = struct {
         if (!std.mem.eql(u8, current, std.mem.asBytes(job))) return .waiting;
         var balance = try self.freezeBalance(job.task);
         const value = &balance;
-        if (!std.meta.eql(value.outstanding, job.key)) return error.CorruptState;
+        if (!contracts.eql(value.outstanding, job.key)) return error.CorruptState;
         const interrupted = job.phase == .running;
         interruptCharge(job, value);
         if (right.nanoseconds > value.unspent()) {
@@ -3625,7 +3627,7 @@ pub const Owner = struct {
         if (!std.mem.eql(u8, bytes, std.mem.asBytes(job))) return error.StaleSlice;
         var balance = try self.freezeBalance(job.task);
         const value = &balance;
-        if (!std.meta.eql(value.outstanding, job.key) or job.phase != .running or
+        if (!contracts.eql(value.outstanding, job.key) or job.phase != .running or
             value.spent < job.charged) return error.CorruptState;
         const key = job.key.toKey();
         const output: runner.Output = switch (result.output) {
@@ -3876,9 +3878,9 @@ pub const Owner = struct {
         const exposed = try self.suspects(a);
         defer a.free(exposed);
         for (exposed) |value| {
-            if (!std.meta.eql(value.task, subject.task)) continue;
+            if (!contracts.eql(value.task, subject.task)) continue;
             const work_id = if (value.has_work != 0) @as(?state.Digest, value.work) else null;
-            if (std.meta.eql(work_id, subject.work)) return true;
+            if (contracts.eql(work_id, subject.work)) return true;
         }
         return false;
     }

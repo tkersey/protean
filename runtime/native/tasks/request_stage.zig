@@ -159,7 +159,7 @@ pub const Stage = struct {
     }
 
     pub fn stale(self: Stage, control_revision: ?u64) bool {
-        return !std.meta.eql(self.control_revision, control_revision);
+        return !contracts.eql(self.control_revision, control_revision);
     }
 
     pub fn matches(
@@ -170,11 +170,11 @@ pub const Stage = struct {
         outer: ?Outer,
     ) bool {
         if (self.stale(basis.control_revision)) return false;
-        if (self.revision != basis.revision or !std.meta.eql(self.control, basis.control) or
-            !std.meta.eql(self.image, image) or self.guest_work != value.guest_work or
-            !std.meta.eql(self.segment, value.segment) or !std.meta.eql(self.trace, value.trace))
+        if (self.revision != basis.revision or !contracts.eql(self.control, basis.control) or
+            !contracts.eql(self.image, image) or self.guest_work != value.guest_work or
+            !contracts.eql(self.segment, value.segment) or !contracts.eql(self.trace, value.trace))
             return false;
-        if (!std.meta.eql(self.outer, Outer.identity(outer))) return false;
+        if (!contracts.eql(self.outer, Outer.identity(outer))) return false;
         return std.mem.eql(u8, self.checkpoint.bytes, value.checkpoint) and
             std.mem.eql(u8, self.outcome.bytes, value.outcome);
     }
@@ -189,7 +189,7 @@ pub const Stage = struct {
     pub fn certified(self: Stage, observed: ?cert.Certified) cert.Certified {
         const pair = self.pair.toPair();
         const executor = if (observed) |fresh|
-            if (std.meta.eql(fresh.pair, pair)) fresh.executor else null
+            if (contracts.eql(fresh.pair, pair)) fresh.executor else null
         else
             null;
         return .{ .pair = pair, .attempt = if (self.key) |key| .{
@@ -209,8 +209,8 @@ pub fn load(a: std.mem.Allocator, store: *storage.Store, subject: cert.Subject) 
     if (raw.len == 0) return error.PrivateStageUnavailable;
     var decoded = try contracts.decodeOwned(Stage, a, raw);
     errdefer decoded.deinit();
-    if (!std.meta.eql(decoded.value.task, subject.task) or
-        !std.meta.eql(decoded.value.work, subject.work orelse @as(state.Digest, @splat(0))))
+    if (!contracts.eql(decoded.value.task, subject.task) or
+        !contracts.eql(decoded.value.work, subject.work orelse @as(state.Digest, @splat(0))))
         return error.CorruptState;
     return decoded;
 }
@@ -260,14 +260,14 @@ pub fn bindInitialCheckpoint(
     var held = try load(a, store, .{ .task = work.task, .work = work.id }) orelse return;
     defer held.deinit();
     const value = &held.value;
-    if (value.revision != 0 or !std.meta.eql(value.control, request) or
+    if (value.revision != 0 or !contracts.eql(value.control, request) or
         value.control_revision != null)
         return error.CorruptState;
     value.revision = work.execution_revision;
     value.control_revision = work.control_revision;
     value.control = evaluator.recordDigest(@import("horos_data").invocation.Control, .none);
     if (value.segment) |*segment| {
-        if (!segment.initial or !std.meta.eql(segment.control, value.control))
+        if (!segment.initial or !contracts.eql(segment.control, value.control))
             return error.CorruptState;
         segment.initial = false;
         segment.input = .{ .digest = work.checkpoint.digest, .bytes = work.checkpoint.bytes };
@@ -327,7 +327,7 @@ fn parkedBoot(
     var root = try store.decodedTask(a, task);
     defer root.deinit();
     return root.value.schedule == .parked and state.Blocker.certification(root.value.blocker) and
-        std.meta.eql(root.value.controller_succession, @as(?state.Digest, id));
+        contracts.eql(root.value.controller_succession, @as(?state.Digest, id));
 }
 
 pub fn currentRevision(
@@ -348,7 +348,7 @@ pub fn currentRevision(
                 return if (row.value.execution_revision == revision) root.revision else null;
             }
         }
-        if (!std.meta.eql(root.controller_succession, subject.work))
+        if (!contracts.eql(root.controller_succession, subject.work))
             return if (revision == 0) root.revision else null;
     }
     return if (root.execution_revision == revision) root.revision else null;
@@ -417,7 +417,7 @@ pub fn importParked(
 ) !void {
     for (stages, 0..) |carried, index| {
         for (stages[0..index]) |prior|
-            if (std.meta.eql(prior.work, carried.work)) return error.InvalidArchive;
+            if (contracts.eql(prior.work, carried.work)) return error.InvalidArchive;
         if (!try subjectHeld(a, store, task, carried.work)) return error.InvalidArchive;
         const id = Address.of(.{ .task = task, .work = carried.work });
         try store.putCertification(@backingInt(cert.Kind.request_stage), id.slice(), &.{});

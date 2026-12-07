@@ -463,7 +463,7 @@ pub const Store = struct {
     /// SQL commit alone cannot make a new head available for validation reuse.
     pub fn confirmSealed(self: *Store, head: Head) !void {
         try self.checkIntegrity();
-        if (self.transaction or self.batch != null or !std.meta.eql(head, self.head))
+        if (self.transaction or self.batch != null or !contracts.eql(head, self.head))
             return error.InvalidState;
         self.sealed_generation = head.generation;
         if (self.dispatching) |dispatch| self.held_sends.release(dispatch.id);
@@ -901,20 +901,20 @@ pub const Store = struct {
         ) bool {
             const source: *const anyopaque = scope;
             return ctx.objects.source == source and ctx.objects.read_object == read and
-                std.meta.eql(ctx.task, scope.binding.task) and
+                contracts.eql(ctx.task, scope.binding.task) and
                 std.mem.eql(u8, ctx.tenant, scope.binding.tenant) and
                 std.mem.eql(u8, ctx.profile, scope.binding.profile) and
-                std.meta.eql(ctx.application, @as(?Digest, scope.binding.application)) and
-                std.meta.eql(ctx.execution, scope.binding.execution) and
-                std.meta.eql(ctx.controller, scope.binding.controller) and
-                std.meta.eql(ctx.trial, scope.binding.trial);
+                contracts.eql(ctx.application, @as(?Digest, scope.binding.application)) and
+                contracts.eql(ctx.execution, scope.binding.execution) and
+                contracts.eql(ctx.controller, scope.binding.controller) and
+                contracts.eql(ctx.trial, scope.binding.trial);
         }
 
         fn retained(scope: *const ProjectionScope) bool {
             const store = scope.store;
             return scope.opened and store.sealed_generation == store.head.generation and
                 store.retention_epoch == scope.epoch and store.retention_image != null and
-                std.meta.eql(store.retention_image.?, scope.binding.application);
+                contracts.eql(store.retention_image.?, scope.binding.application);
         }
 
         fn finish(self: *ProjectionScope) !void {
@@ -3143,6 +3143,6 @@ test "each durable generation binds the order and boundaries of its transitions"
     try std.testing.expectEqual(head, try testBatchHead(&.{ "ab", "c" }));
     try std.testing.expectEqual(head.parent, regrouped.parent);
     try std.testing.expectEqual(head.parent, reordered.parent);
-    try std.testing.expect(!std.meta.eql(head.digest, regrouped.digest));
-    try std.testing.expect(!std.meta.eql(head.digest, reordered.digest));
+    try std.testing.expect(!contracts.eql(head.digest, regrouped.digest));
+    try std.testing.expect(!contracts.eql(head.digest, reordered.digest));
 }

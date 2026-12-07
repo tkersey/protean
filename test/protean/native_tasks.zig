@@ -1,5 +1,6 @@
 const horos_authoring = @import("horos").authoring;
 const std = @import("std");
+const contracts = @import("protean").contracts;
 const law_image_length: usize = if (@import("builtin").zig_backend == .stage2_llvm) 4096 else 1024;
 const protean = @import("protean");
 const horos = @import("horos");
@@ -11112,7 +11113,7 @@ const ControllerMicroprogressFixture = struct {
     fn deferPhysicalPublication(self: *ControllerMicroprogressFixture, task: [16]u8) !void {
         for (0..1024) |_| {
             if (self.imported.active) |active|
-                if (active.subject == .root and std.meta.eql(active.task, task)) {
+                if (active.subject == .root and contracts.eql(active.task, task)) {
                     if (active.root_control != null) break;
                     try self.handImportedRoot(task);
                 };
@@ -11452,7 +11453,7 @@ const RealizationTranscript = struct {
                 .occurrence = if (value.current_occurrence) |id| try owner.ordinal(a, id) else null,
             };
             const cuts = owner.cuts.items;
-            if (cuts.len == 0 or !std.meta.eql(cuts[cuts.len - 1], cut))
+            if (cuts.len == 0 or !contracts.eql(cuts[cuts.len - 1], cut))
                 try owner.cuts.append(a, cut);
         }
     }
@@ -13120,12 +13121,12 @@ test "a retained root turn on a fenced pair restarts from its checkpoint" {
     const fenced = try owner.pairState(pair);
     try std.testing.expectEqual(.progressed, try service.pump(frame));
     try std.testing.expectEqual(false, try rootPending(&fixture.namespace, frame, id));
-    if (service.active) |active| if (std.meta.eql(active.task, id))
+    if (service.active) |active| if (contracts.eql(active.task, id))
         try std.testing.expect(!active.driver.root.attemptOpen());
     for (0..256) |_| {
         if (try service.pump(frame) == .idle) break;
         const active = service.active orelse continue;
-        if (std.meta.eql(active.task, id))
+        if (contracts.eql(active.task, id))
             try std.testing.expect(!active.driver.root.attemptOpen());
     } else return error.TurnNotSettled;
     var finished = try service.task(frame, id);
@@ -13139,9 +13140,9 @@ test "a retained root turn on a fenced pair restarts from its checkpoint" {
         .issuer = attempt.issuer,
         .sequence = attempt.sequence,
     };
-    if (try owner.selection(id)) |chosen| try std.testing.expect(!std.meta.eql(chosen.key, key));
+    if (try owner.selection(id)) |chosen| try std.testing.expect(!contracts.eql(chosen.key, key));
     const jobs = try owner.jobs(frame);
-    for (jobs) |job| try std.testing.expect(!std.meta.eql(job.key, key));
+    for (jobs) |job| try std.testing.expect(!contracts.eql(job.key, key));
     try std.testing.expectError(error.AttemptFenced, owner.reopen(frame, attempt));
 }
 
@@ -13227,7 +13228,7 @@ test "root cut refusal: a transient one that clears commits under the turn's ori
         .{ .issuer = attempt.issuer, .sequence = attempt.sequence };
     var published = false;
     for (try fixture.service.certifier.?.jobs(fixture.frame)) |job|
-        published = published or std.meta.eql(job.key, key);
+        published = published or contracts.eql(job.key, key);
     try std.testing.expect(published);
 }
 
@@ -13275,8 +13276,8 @@ test "root cut refusal: a cancel abandons the turn and runs from its checkpoint"
     defer cancelled.deinit();
     try std.testing.expectEqual(.cancelled, cancelled.value.outcome_kind);
     try std.testing.expectEqual(1, evaluator.refusals.fired);
-    if (try owner.selection(id)) |chosen| try std.testing.expect(!std.meta.eql(chosen.key, key));
-    for (try owner.jobs(frame)) |job| try std.testing.expect(!std.meta.eql(job.key, key));
+    if (try owner.selection(id)) |chosen| try std.testing.expect(!contracts.eql(chosen.key, key));
+    for (try owner.jobs(frame)) |job| try std.testing.expect(!contracts.eql(job.key, key));
 }
 
 test "root cut refusal: eight resumes without guest progress block the turn as unclassified" {
@@ -13578,7 +13579,7 @@ fn importFaults(
         const err = if (result) |_| return else |err| err;
         const validated = fault == .service or ImportValidationProbe.calls == 1;
         if (err == error.OutOfMemory and validated and !namespace.store.fenced and
-            std.meta.eql(head, namespace.store.head)) continue;
+            contracts.eql(head, namespace.store.head)) continue;
         std.debug.print("import fault {s} at {d}: {s}, validated {}, fenced {}\n", .{
             @tagName(fault),
             offset,
@@ -13977,4 +13978,28 @@ test "a write-protected checkpointed namespace audits through read-only access" 
     try std.testing.expectEqual(0, report.tasks);
     try std.testing.expectError(error.FileNotFound, dir.access(io, "state.sqlite-wal", .{}));
     try std.testing.expectError(error.FileNotFound, dir.access(io, "state.sqlite-shm", .{}));
+}
+
+test "contract equality compares separately decoded records by value" {
+    const a = std.testing.allocator;
+    const state = native.testing.state;
+    const reference: state.Reference = .{ .digest = @splat(7), .bytes = 9 };
+    const dependencies = [_]state.Reference{ reference, .{ .digest = @splat(8), .bytes = 3 } };
+    const encoded = try contracts.encodeOwned(state.OuterOperation, a, .{
+        .capsule = reference,
+        .dependencies = .{ .items = &dependencies },
+        .control = reference,
+        .guest_quantum = 256,
+    });
+    defer a.free(encoded);
+    var first = try contracts.decodeOwned(state.OuterOperation, a, encoded);
+    defer first.deinit();
+    var second = try contracts.decodeOwned(state.OuterOperation, a, encoded);
+    defer second.deinit();
+    try std.testing.expect(contracts.eql(first.value, second.value));
+    const shared = first.value.dependencies.items.ptr == second.value.dependencies.items.ptr;
+    try std.testing.expect(!shared);
+    var changed = second.value;
+    changed.guest_quantum = 1;
+    try std.testing.expect(!contracts.eql(first.value, changed));
 }

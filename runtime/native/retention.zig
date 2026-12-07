@@ -591,7 +591,7 @@ const Audit = struct {
             (occurrence.settled(saved.state) orelse return error.CorruptState).attempt
         else
             occurrence.uninterpretedCapture(saved.state) orelse return error.CorruptState;
-        if (!std.meta.eql(attempt, item.attempt)) return error.CorruptState;
+        if (!contracts.eql(attempt, item.attempt)) return error.CorruptState;
         if (capture.value.reconciliation == null or !std.meta.eql(
             capture.value.reconciliation.?,
             key.id,

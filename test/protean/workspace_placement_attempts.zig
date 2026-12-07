@@ -137,7 +137,7 @@ fn expectWhileHeld(fixture: anytype, work: native.tasks.Work, target: [32]u8) !v
     const a = fixture.scratch;
     const service = fixture.service;
     const sites = peer(fixture);
-    try std.testing.expect(!std.meta.eql(sites.sibling.work, work.subject_work));
+    try std.testing.expect(!contracts.eql(sites.sibling.work, work.subject_work));
     try std.testing.expectEqual(sites.sibling.task, work.task);
     const archive = try std.fmt.allocPrint(a, "{s}/blocked.par", .{sites.directory});
     try std.testing.expectError(

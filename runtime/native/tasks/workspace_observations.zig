@@ -66,7 +66,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             for (self.runtime_cache.entries[0..self.runtime_cache.count]) |cached| {
                 const binding = cached.selection orelse continue;
                 if (store(self).acceptsValidation(cached.epoch) and
-                    std.meta.eql(binding.task, task_id) and std.meta.eql(binding.reference, ref))
+                    contracts.eql(binding.task, task_id) and contracts.eql(binding.reference, ref))
                     return requireSemanticPolicy(
                         self,
                         binding.root,
@@ -76,7 +76,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var selected =
                 try Programs.selectRuntime(self, a, task_id, ref.digest, null, .inspection, .admit);
             defer selected.deinit();
-            if (!std.meta.eql(ref, try workspace.runtimeSelection(a, selected.record.value)))
+            if (!contracts.eql(ref, try workspace.runtimeSelection(a, selected.record.value)))
                 return error.InvalidRuntime;
         }
         pub fn workspaceSemanticPolicy(
@@ -172,8 +172,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(bytes);
             var row = try contracts.decodeOwned(workspace.Candidate, a, bytes);
             errdefer row.deinit();
-            if (!std.meta.eql(row.value.task, task_id) or !std.meta.eql(row.value.id, key) or
-                !std.meta.eql(row.value.artifact.digest, digest)) return error.InvalidCandidate;
+            if (!contracts.eql(row.value.task, task_id) or !contracts.eql(row.value.id, key) or
+                !contracts.eql(row.value.artifact.digest, digest)) return error.InvalidCandidate;
             return row;
         }
         pub fn retainedCandidate(
@@ -189,7 +189,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const bytes =
                 try contracts.encodeOwned(workspace.CandidateArtifact, a, value.description);
             defer a.free(bytes);
-            if (!std.meta.eql(value.artifact, state.Reference{
+            if (!contracts.eql(value.artifact, state.Reference{
                 .digest = storage.digest(bytes),
                 .bytes = bytes.len,
             }) or value.description.version != 1) return error.InvalidCandidate;
@@ -200,7 +200,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const manifest = try candidateManifest(self, a, value.description.code);
             defer a.free(manifest.text);
             const lineage = manifest.lineage orelse return error.InvalidCandidate;
-            if (!std.meta.eql(lineage.parent, value.description.ancestor.digest) or
+            if (!contracts.eql(lineage.parent, value.description.ancestor.digest) or
                 !same(lineage.checker, value.description.checker.bytes))
                 return error.InvalidCandidate;
             const guest = try store(self).object(a, value.description.guest, null);
@@ -208,11 +208,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const guest_image = try data.program_image.Admitted.decode(a, guest);
             defer guest_image.deinit();
             if (manifest.guest) |guest_id| {
-                if (!std.meta.eql(guest_id, guest_image.identity())) return error.InvalidCandidate;
+                if (!contracts.eql(guest_id, guest_image.identity())) return error.InvalidCandidate;
             } else if (lineage.input != .program_and_initial or manifest.specialization != null)
                 return error.InvalidCandidate;
             if (!same(manifest.horos_package, kosmos.Compiler.horos_package) or
-                !std.meta.eql(lineage.root, value.description.root) or
+                !contracts.eql(lineage.root, value.description.root) or
                 !same(manifest.policy, value.description.checker.bytes))
                 return error.InvalidCandidate;
             const parent = try candidateManifest(self, a, value.description.ancestor);
@@ -221,10 +221,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 prior.root
             else
                 value.description.ancestor.digest;
-            if (!std.meta.eql(root, lineage.root) or
+            if (!contracts.eql(root, lineage.root) or
                 !same(parent.horos_package, kosmos.Compiler.horos_package))
                 return error.InvalidCandidate;
-            if (parent.guest) |bound| if (!std.meta.eql(bound, guest_image.identity()))
+            if (parent.guest) |bound| if (!contracts.eql(bound, guest_image.identity()))
                 return error.InvalidCandidate;
             return saved;
         }
@@ -463,8 +463,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (reference) |ref| {
                 var selected = try semanticSelectedRuntime(self, a, task_id, ref.digest);
                 errdefer selected.deinit();
-                if (!std.meta.eql(selected.guest, guest) or
-                    !std.meta.eql(selected.reference, reference))
+                if (!contracts.eql(selected.guest, guest) or
+                    !contracts.eql(selected.reference, reference))
                     return error.InvalidRuntime;
                 return selected;
             }

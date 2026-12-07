@@ -223,10 +223,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 start.program_id,
             ) else null;
             defer if (selected) |*value| value.deinit();
-            if (selected) |value| if (!std.meta.eql(start.runtime.?, try workspace.runtimeSelection(
-                a,
-                value.record.value,
-            ))) return error.InvalidRuntime;
+            if (selected) |value| {
+                const realized = try workspace.runtimeSelection(a, value.record.value);
+                if (!contracts.eql(start.runtime.?, realized)) return error.InvalidRuntime;
+            }
             const host = self.recordingHost();
             const packaged = try self.roots.retainRuntime();
             defer task_types.releaseRuntime(host, packaged);

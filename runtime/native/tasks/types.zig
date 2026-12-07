@@ -165,7 +165,7 @@ pub const Work = struct {
 
     pub fn sameAttempt(self: Work, other: Work) bool {
         if (!same(&self.owner_epoch, &other.owner_epoch) or
-            !std.meta.eql(self.subject(), other.subject()) or
+            !contracts.eql(self.subject(), other.subject()) or
             self.operation != other.operation or
             !same(&self.occurrence, &other.occurrence) or
             !same(&self.attempt, &other.attempt)) return false;
@@ -202,7 +202,7 @@ pub const Attempts = struct {
     pub fn admits(self: *const Attempts, subject: workspace.Subject) bool {
         if (self.items.items.len >= self.count_max) return false;
         if (self.bytes >= self.bytes_max) return false;
-        for (self.items.items) |item| if (std.meta.eql(item.subject(), subject)) return false;
+        for (self.items.items) |item| if (contracts.eql(item.subject(), subject)) return false;
         return true;
     }
 
@@ -216,7 +216,7 @@ pub const Attempts = struct {
     }
 
     pub fn find(self: *Attempts, subject: workspace.Subject) ?*Work {
-        for (self.items.items) |*item| if (std.meta.eql(item.subject(), subject)) return item;
+        for (self.items.items) |*item| if (contracts.eql(item.subject(), subject)) return item;
         return null;
     }
 
@@ -238,8 +238,8 @@ pub const Attempts = struct {
 
     pub fn holdsPlacement(self: *const Attempts, subject: PlacementSubject) bool {
         for (self.items.items) |work| {
-            if (std.meta.eql(work.task, subject.task) and
-                std.meta.eql(work.subject_work, subject.work)) return true;
+            if (contracts.eql(work.task, subject.task) and
+                contracts.eql(work.subject_work, subject.work)) return true;
         }
         return false;
     }
@@ -487,8 +487,8 @@ pub fn owns(active: Active, subject: workspace.Subject) bool {
     if (!same(&active.task, &subject.task)) return false;
     return switch (active.subject) {
         .root, .preparation => subject.work == null and subject.residual == null,
-        .work => |id| subject.work != null and std.meta.eql(id, subject.work.?),
-        .residual => |id| subject.residual != null and std.meta.eql(id, subject.residual.?),
+        .work => |id| subject.work != null and contracts.eql(id, subject.work.?),
+        .residual => |id| subject.residual != null and contracts.eql(id, subject.residual.?),
     };
 }
 
@@ -901,7 +901,7 @@ pub const RuntimeCaches = struct {
 
     pub fn find(self: *RuntimeCaches, identity: kosmos.Digest) ?*RuntimeCache {
         for (self.entries[0..self.count]) |*entry| {
-            if (!std.meta.eql(entry.identity, identity)) continue;
+            if (!contracts.eql(entry.identity, identity)) continue;
             self.clock += 1;
             entry.used = self.clock;
             return entry;

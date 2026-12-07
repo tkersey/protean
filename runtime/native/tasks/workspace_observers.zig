@@ -596,7 +596,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const code = try store(self).object(a, incomplete.runtime_code, null);
             defer a.free(code);
             const identity = try task_types.preparedIdentity(host, prepared);
-            if (!std.meta.eql(identity, incomplete.runtime_code.digest))
+            if (!contracts.eql(identity, incomplete.runtime_code.digest))
                 return error.InvalidArchive;
             if (incomplete.diagnostic == .outer_cut_unavailable) {
                 if (observer.selection.source.level != .outer_execution or

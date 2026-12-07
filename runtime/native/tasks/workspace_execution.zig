@@ -396,7 +396,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.program,
             ) else null;
             defer if (selected) |*item| item.deinit();
-            if (selected) |item| if (!std.meta.eql(
+            if (selected) |item| if (!contracts.eql(
                 value.runtime.?,
                 try workspace.runtimeSelection(a, item.record.value),
             )) return error.InvalidRuntime;
@@ -1550,7 +1550,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (issued != .control or issued.control.command != .cancel_unknown)
                             break :blk .cancel;
                         const selected = issued.control.command.cancel_unknown;
-                        if (!std.meta.eql(id, selected.occurrence)) return error.StaleOccurrence;
+                        if (!contracts.eql(id, selected.occurrence)) return error.StaleOccurrence;
                         break :blk .{ .cancel_unknown = .{
                             .id = selected.attempt,
                             .publication = try std.math.add(u64, parent.event_high, 1),
@@ -1587,7 +1587,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try contracts.decodeOwned(state.Event, arena.allocator(), try query.bytes(1));
                 const ref = event_value.value.workspace_command orelse continue;
                 if (event_value.value.workspace_publications.items.len != 1 or
-                    !std.meta.eql(event_value.value.workspace_publications.items[0].work, work.id))
+                    !contracts.eql(event_value.value.workspace_publications.items[0].work, work.id))
                     continue;
                 const issued = try contracts.decodeOwned(
                     workspace.PublicationCommand,
@@ -1596,7 +1596,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 );
                 if (!unknownIssued(issued.value)) continue;
                 const cancelled = issued.value.control.command.cancel_unknown.occurrence;
-                if (!std.meta.eql(cancelled, occurrence_id)) return error.StaleOccurrence;
+                if (!contracts.eql(cancelled, occurrence_id)) return error.StaleOccurrence;
                 return std.math.cast(u64, try query.integer(0)) orelse error.CorruptState;
             }
             return error.StaleOccurrence;

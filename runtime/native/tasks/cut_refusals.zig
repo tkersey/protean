@@ -1,4 +1,5 @@
 const std = @import("std");
+const contracts = @import("protean_contracts");
 const kosmos = @import("kosmos");
 const evaluator = @import("protean_evaluator");
 const state = @import("../state.zig");
@@ -41,7 +42,7 @@ pub const Backoffs = struct {
 
     fn slot(self: *Backoffs, subject: workspace.Subject) ?*?Entry {
         for (&self.entries) |*held| if (held.*) |entry| {
-            if (std.meta.eql(entry.subject, subject)) return held;
+            if (contracts.eql(entry.subject, subject)) return held;
         };
         return null;
     }
@@ -73,7 +74,7 @@ pub fn premises(value: state.Task) state.Digest {
 
 pub fn gate(value: state.Task, row: anytype) !void {
     const held = row.refusal orelse return;
-    if (!std.meta.eql(held.premises, premises(value))) return;
+    if (!contracts.eql(held.premises, premises(value))) return;
     if (held.class != .transient or held.count >= limit) return error.PublicationRefused;
 }
 
@@ -98,7 +99,7 @@ pub fn settle(row: anytype) void {
 }
 
 fn next(prior: ?state.CutRefusal, refused: Refused, premise: state.Digest) state.CutRefusal {
-    const same = if (prior) |held| std.meta.eql(held.premises, premise) else false;
+    const same = if (prior) |held| contracts.eql(held.premises, premise) else false;
     return .{
         .count = if (same) prior.?.count +| 1 else 1,
         .@"error" = .{ .bytes = @errorName(kosmos.Scope.code(refused.err)) },
@@ -257,7 +258,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (value.blocker == .publication_refused) value.blocker = null;
             self.scheduling.cut_backoffs.clear(.{ .task = value.id });
             const active = self.active orelse return;
-            if (active.subject != .root or !std.meta.eql(active.task, value.id)) return;
+            if (active.subject != .root or !contracts.eql(active.task, value.id)) return;
             try active.driver.root.lose();
             try Lifecycle.destroyActive(self);
         }

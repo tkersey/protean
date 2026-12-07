@@ -1,4 +1,5 @@
 const std = @import("std");
+const contracts = @import("protean_contracts");
 const builtin = @import("builtin");
 const kosmos = @import("kosmos");
 const evaluator = @import("protean_evaluator");
@@ -154,8 +155,8 @@ const Claim = struct {
         _: kosmos.Capsule.Reference,
     ) kosmos.Capsule.ClaimError!void {
         const self: *Claim = @ptrCast(@alignCast(context));
-        if (!std.meta.eql(ref, self.reference) or
-            !std.meta.eql(record.provenance, self.provenance)) return error.UnauthorizedCapsule;
+        if (!contracts.eql(ref, self.reference) or
+            !contracts.eql(record.provenance, self.provenance)) return error.UnauthorizedCapsule;
     }
 };
 
@@ -411,7 +412,7 @@ pub const Realizations = struct {
     pub fn blocks(self: *const Realizations, subject: workspace.Subject) bool {
         for (self.jobs) |slot| if (slot) |job| {
             if (job.finished()) continue;
-            if (std.meta.eql(job.issuer, subject) or std.meta.eql(job.target, subject))
+            if (contracts.eql(job.issuer, subject) or contracts.eql(job.target, subject))
                 return true;
         };
         return false;
@@ -419,7 +420,7 @@ pub const Realizations = struct {
 
     pub fn find(self: *const Realizations, ticket: state.Digest) ?*Job {
         for (self.jobs) |slot| if (slot) |job| {
-            if (std.meta.eql(job.ticket, ticket)) return job;
+            if (contracts.eql(job.ticket, ticket)) return job;
         };
         return null;
     }
@@ -470,7 +471,7 @@ pub const Realizations = struct {
         for (&self.jobs) |*slot| if (slot.*) |job| {
             if (!job.finished()) continue;
             const alive = for (live) |subject| {
-                if (std.meta.eql(subject, job.issuer)) break true;
+                if (contracts.eql(subject, job.issuer)) break true;
             } else false;
             if (alive) continue;
             slot.* = null;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const contracts = @import("protean").contracts;
 const native = @import("protean_native");
 const base = @import("native_certification.zig");
 const expectCleanup = @import("workspace_test_support.zig").expectCleanup;
@@ -651,7 +652,7 @@ fn taskCounts(site: *Site, label: []const u8, sessions: u64) !u64 {
     const artifact = try site.approved();
     var publications: u64 = 0;
     for (pairs) |pair| {
-        if (std.meta.eql(pair.pair.artifact, artifact)) publications += pair.publications;
+        if (contracts.eql(pair.pair.artifact, artifact)) publications += pair.publications;
     }
     const usage = try site.current(artifact);
     try std.testing.expectEqual(publications, usage.publications);

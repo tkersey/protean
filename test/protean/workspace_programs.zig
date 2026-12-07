@@ -827,7 +827,7 @@ fn exerciseConsumerPrograms(
     try failConsumerPublication(a, service, task, command);
     const built = try service.workspaceCommand(a, "consumer-derived", task, command);
     try std.testing.expectEqual(.observed, built.disposition);
-    try std.testing.expect(!std.meta.eql(original.program, built.program));
+    try std.testing.expect(!contracts.eql(original.program, built.program));
     try inspectConsumerProgram(
         a,
         service,
@@ -5453,8 +5453,8 @@ fn holdsTurn(service: anytype, task: [16]u8, id: [32]u8) bool {
 }
 
 fn heldFor(active: anytype, task: [16]u8, id: [32]u8) bool {
-    return active.turn != null and std.meta.eql(active.task, task) and
-        active.subject == .work and std.meta.eql(active.subject.work, id);
+    return active.turn != null and contracts.eql(active.task, task) and
+        active.subject == .work and contracts.eql(active.subject.work, id);
 }
 
 fn turnFinished(work: native.workspace.Work) bool {
@@ -5602,7 +5602,7 @@ fn rewriteObservation(a: std.mem.Allocator, service: anytype, work: native.works
         native.testing.state.WorkPublication,
         event.value.workspace_publications.items,
     );
-    for (publications) |*item| if (std.meta.eql(item.work, work.id)) {
+    for (publications) |*item| if (contracts.eql(item.work, work.id)) {
         item.observation = observation.digest;
     };
     event.value.workspace_publications.items = publications;
@@ -19115,7 +19115,7 @@ const BootResume = struct {
         subject: native.certification.Subject,
         candidate: native.certification.Certified,
     ) anyerror!void {
-        comparing = std.meta.eql(subject.work, succession);
+        comparing = contracts.eql(subject.work, succession);
         if (!comparing) return;
         _ = try owner.namespace.sealedHead();
         var saved = try native.certification.request_stage.load(
@@ -19154,7 +19154,7 @@ const BootResume = struct {
 fn reconstructionBootResume(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
     if (fixture.scenario != .boot_resume and fixture.scenario != .boot_diagnostic) return false;
     const owner = fixture.service.certifier.?;
-    if (!std.meta.eql(BootResume.task, @as(?[16]u8, fixture.task))) BootResume.phase = .idle;
+    if (!contracts.eql(BootResume.task, @as(?[16]u8, fixture.task))) BootResume.phase = .idle;
     switch (BootResume.phase) {
         .idle => {
             const id = current.value.controller_succession orelse return false;
@@ -19225,7 +19225,7 @@ fn reconstructionBootEnded(fixture: anytype, frame: std.mem.Allocator, current: 
     if (fixture.scenario == .boot_resume) {
         try std.testing.expectEqual(1, BootResume.comparisons);
         const compared = BootResume.compared orelse return error.UnsealedControllerBoot;
-        try std.testing.expect(!std.meta.eql(BootResume.staged.?, compared));
+        try std.testing.expect(!contracts.eql(BootResume.staged.?, compared));
     } else {
         try std.testing.expectEqual(0, BootResume.comparisons);
         try std.testing.expect(current.value.controller_succession == null);
@@ -19521,7 +19521,7 @@ fn reconstructionRefusedResidual(fixture: anytype, frame: std.mem.Allocator) !vo
     for (0..4096) |_| {
         if (refusals.fired != 0) break;
         for (service.runnable.items, 0..) |item, position| {
-            if (std.meta.eql(item, subject)) service.runnable_cursor = position;
+            if (contracts.eql(item, subject)) service.runnable_cursor = position;
         }
         _ = try service.pump(frame);
     } else return error.UnrefusedResidual;
@@ -20495,13 +20495,13 @@ fn reconstructionResidualHold(fixture: anytype, a: std.mem.Allocator) !bool {
     );
     for (0..128) |_| {
         for (fixture.service.runnable.items, 0..) |queued, index| {
-            if (std.meta.eql(queued.residual, @as(?[32]u8, id))) {
+            if (contracts.eql(queued.residual, @as(?[32]u8, id))) {
                 fixture.service.runnable_cursor = index;
                 break;
             }
         } else return error.ResidualVanished;
         const step = try fixture.service.pump(a);
-        if (step == .work and std.meta.eql(step.work.subject_residual, @as(?[32]u8, id)))
+        if (step == .work and contracts.eql(step.work.subject_residual, @as(?[32]u8, id)))
             return error.UncertifiedResidualDispatch;
         const held = try reconstructionRecord(
             native.testing.state.ControllerResidual,
@@ -20516,7 +20516,7 @@ fn reconstructionResidualHold(fixture: anytype, a: std.mem.Allocator) !bool {
         try std.testing.expectEqual(before.checkpoint, held.checkpoint);
         try std.testing.expectEqual(before.current_occurrence, held.current_occurrence);
         for (fixture.service.runnable.items) |queued|
-            try std.testing.expect(!std.meta.eql(queued.residual, @as(?[32]u8, id)));
+            try std.testing.expect(!contracts.eql(queued.residual, @as(?[32]u8, id)));
         try fixture.service.validateWorkspace(a, fixture.task);
         return true;
     }
@@ -20533,7 +20533,7 @@ const ResidualRetry = struct {
         subject: native.certification.Subject,
         candidate: native.certification.Certified,
     ) anyerror!void {
-        if (!std.meta.eql(subject.work, residual)) return;
+        if (!contracts.eql(subject.work, residual)) return;
         compared = native.certification.Id.of(candidate.attempt.?.key);
         comparisons += 1;
     }
@@ -20562,14 +20562,14 @@ fn reconstructionResidualRetry(fixture: anytype, a: std.mem.Allocator) !bool {
     for (0..256) |_| {
         if (ResidualRetry.comparisons >= 2) owner.probe.replay_allocator = null;
         for (fixture.service.runnable.items, 0..) |queued, index| {
-            if (std.meta.eql(queued.residual, @as(?[32]u8, id))) {
+            if (contracts.eql(queued.residual, @as(?[32]u8, id))) {
                 fixture.service.runnable_cursor = index;
                 break;
             }
         } else return error.ResidualVanished;
         const step = try fixture.service.pump(a);
         const dispatched =
-            step == .work and std.meta.eql(step.work.subject_residual, @as(?[32]u8, id));
+            step == .work and contracts.eql(step.work.subject_residual, @as(?[32]u8, id));
         const raw = try native.certification.request_stage.bytes(
             a,
             &fixture.namespace.store,
@@ -21859,7 +21859,7 @@ fn reconstructionRefusedDisposition(fixture: anytype, id: [32]u8) !void {
         "controller_residual",
         id,
     );
-    try std.testing.expect(std.meta.eql(before.controller, final.controller));
+    try std.testing.expect(contracts.eql(before.controller, final.controller));
     try std.testing.expect(final.execution_revision > before.execution_revision);
     try service.validateWorkspace(a, fixture.task);
 }

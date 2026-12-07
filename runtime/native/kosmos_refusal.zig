@@ -112,12 +112,6 @@ pub const RootedCheckpoint = raw.RootedCheckpoint;
 pub const packaged_root = raw.packaged_root;
 pub const ExperimentPump = raw.ExperimentPump;
 
-pub fn ownProducer(
-    producer: ProducingRoot,
-    expected: ProducingRoot,
-) error{UnsupportedProducer}!void {
-    if (!std.meta.eql(producer, expected)) return error.UnsupportedProducer;
-}
 pub const Digest = raw.Digest;
 pub const Error = raw.Error;
 pub const Experiment = raw.Experiment;

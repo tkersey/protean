@@ -22,7 +22,7 @@ pub fn visitReferences(
     const workspace = @import("workspace_state.zig");
     if (T == workspace.Runtime) {
         const selection = try workspace.runtimeSelection(a, value);
-        if (!std.meta.eql(selection, value.artifact)) try collector.add(selection);
+        if (!contracts.eql(selection, value.artifact)) try collector.add(selection);
     }
     return visitReferencesAs(T, Reference, value, collector);
 }
@@ -1226,7 +1226,7 @@ fn validateWorkspaceReceiptValue(
         )) return error.CorruptState;
     } else if (T == w.Runtime) {
         const selection = try w.runtimeSelection(a, value);
-        if (!std.meta.eql(selection.digest, id) or !std.meta.eql(
+        if (!contracts.eql(selection.digest, id) or !contracts.eql(
             value.task,
             receipt.task,
         )) return error.CorruptState;

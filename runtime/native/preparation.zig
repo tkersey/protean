@@ -359,7 +359,7 @@ pub const Preparations = struct {
 
     fn delivered(self: *Preparations, subject: workspace.Subject, key: state.Digest) ?bool {
         for (self.deliveries.items, 0..) |item, index| {
-            if (!std.meta.eql(item.subject, subject) or !std.meta.eql(item.key, key)) continue;
+            if (!contracts.eql(item.subject, subject) or !contracts.eql(item.key, key)) continue;
             _ = self.deliveries.swapRemove(index);
             if (!item.failed) self.releaseHold(key, .retain);
             return item.failed;
@@ -376,7 +376,7 @@ pub const Preparations = struct {
     }
 
     fn find(self: *const Preparations, key: state.Digest) ?usize {
-        for (self.ready.items, 0..) |item, index| if (std.meta.eql(item.key, key)) return index;
+        for (self.ready.items, 0..) |item, index| if (contracts.eql(item.key, key)) return index;
         return null;
     }
 
@@ -390,7 +390,7 @@ pub const Preparations = struct {
     }
 
     pub fn blocks(self: *const Preparations, subject: workspace.Subject) bool {
-        for (self.waiting.items) |item| if (std.meta.eql(item.subject, subject)) return true;
+        for (self.waiting.items) |item| if (contracts.eql(item.subject, subject)) return true;
         return false;
     }
 
@@ -399,7 +399,7 @@ pub const Preparations = struct {
         while (index < self.deliveries.items.len) {
             const item = self.deliveries.items[index];
             const alive = for (live) |subject| {
-                if (std.meta.eql(subject, item.subject)) break true;
+                if (contracts.eql(subject, item.subject)) break true;
             } else false;
             if (alive) {
                 index += 1;
@@ -417,7 +417,7 @@ pub const Preparations = struct {
     fn supersede(self: *Preparations, subject: workspace.Subject, last: LastHold) void {
         var index: usize = 0;
         while (index < self.deliveries.items.len) {
-            if (std.meta.eql(self.deliveries.items[index].subject, subject)) {
+            if (contracts.eql(self.deliveries.items[index].subject, subject)) {
                 self.undeliver(index, last);
             } else index += 1;
         }
@@ -426,11 +426,11 @@ pub const Preparations = struct {
     pub fn cancelWait(self: *Preparations, subject: workspace.Subject) void {
         var index: usize = 0;
         while (index < self.waiting.items.len) {
-            if (std.meta.eql(self.waiting.items[index].subject, subject)) {
+            if (contracts.eql(self.waiting.items[index].subject, subject)) {
                 const item = self.waiting.swapRemove(index);
                 if (self.waiters(item.key) == 0) {
                     for (self.queued.items, 0..) |queued, i| {
-                        if (!std.meta.eql(queued.key, item.key)) continue;
+                        if (!contracts.eql(queued.key, item.key)) continue;
                         self.discardQueued(self.queued.orderedRemove(i));
                         break;
                     }
@@ -481,10 +481,10 @@ pub const Preparations = struct {
 
     fn pending(self: *const Preparations, key: state.Digest) ?Pending {
         for (self.queued.items, 0..) |item, i| {
-            if (std.meta.eql(item.key, key)) return .{ .queued = i };
+            if (contracts.eql(item.key, key)) return .{ .queued = i };
         }
         for (self.running.items, 0..) |job, i| {
-            if (std.meta.eql(job.key, key)) return .{ .running = i };
+            if (contracts.eql(job.key, key)) return .{ .running = i };
         }
         return null;
     }
@@ -605,7 +605,7 @@ pub const Preparations = struct {
 
     fn waiters(self: *const Preparations, key: state.Digest) usize {
         var count: usize = 0;
-        for (self.waiting.items) |item| count += @intFromBool(std.meta.eql(item.key, key));
+        for (self.waiting.items) |item| count += @intFromBool(contracts.eql(item.key, key));
         return count;
     }
 
@@ -635,7 +635,7 @@ pub const Preparations = struct {
         var index: usize = 0;
         while (index < self.waiting.items.len) {
             const item = self.waiting.items[index];
-            if (!std.meta.eql(item.key, key)) {
+            if (!contracts.eql(item.key, key)) {
                 index += 1;
                 continue;
             }

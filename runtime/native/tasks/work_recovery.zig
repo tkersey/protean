@@ -338,9 +338,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             attempt: state.Attempt,
         ) !occurrence.Occurrence {
             const id = pending.state.dispatching.id;
-            if (!std.meta.eql(attempt.id, id) or !std.meta.eql(attempt.task, pending.task) or
-                !std.meta.eql(attempt.occurrence, pending.id) or
-                !std.meta.eql(attempt.request, pending.request_object) or
+            if (!contracts.eql(attempt.id, id) or !contracts.eql(attempt.task, pending.task) or
+                !contracts.eql(attempt.occurrence, pending.id) or
+                !contracts.eql(attempt.request, pending.request_object) or
                 attempt.operation != .frozen_capture) return error.CorruptState;
             const request = attempt.prepared orelse return error.CorruptState;
             const bytes = try store(self).object(a, request, null);

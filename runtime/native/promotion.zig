@@ -1,4 +1,5 @@
 const std = @import("std");
+const contracts = @import("protean_contracts");
 const builtin = @import("builtin");
 const c = @import("native_c");
 const cert = @import("certification.zig");
@@ -125,7 +126,7 @@ fn select(arena: Allocator, owner: *cert.Owner, root: Digest, interval: u64) !Ra
         var usage = std.mem.bytesToValue(cert.ArtifactUsage, bytes);
         if (!std.mem.eql(u8, &usage.artifact, try query.bytes(0))) return error.CorruptState;
         if (usage.publications < promotion_publications or usage.sessions < promotion_sessions or
-            std.meta.eql(root, usage.artifact)) continue;
+            contracts.eql(root, usage.artifact)) continue;
         const q = qualified.get(usage.artifact) orelse continue;
         if (!q.compiled or q.excluded) continue;
         _ = store.objectReference(usage.artifact, null) catch |err| switch (err) {
@@ -171,7 +172,7 @@ fn commit(owner: *cert.Owner, pending: Pending, digest: Digest) !void {
     try store.begin();
     defer store.rollback();
     var mark = try owner.exportState();
-    if (!std.meta.eql(mark, pending.watermark)) return error.StaleExport;
+    if (!contracts.eql(mark, pending.watermark)) return error.StaleExport;
     mark.committed = mark.pending;
     mark.generation = digest;
     const id = cert.ExportState.id;
@@ -383,7 +384,7 @@ fn verify(io: std.Io, generation: Dir, manifest: []const u8, names: []const []co
         for (names) |expected| {
             if (std.mem.eql(u8, name, expected)) break;
         } else return error.GenerationMismatch;
-        if (!std.meta.eql(try artifactName(name), try fileDigest(io, roots, entry.name)))
+        if (!contracts.eql(try artifactName(name), try fileDigest(io, roots, entry.name)))
             return error.GenerationMismatch;
         seen += 1;
     }

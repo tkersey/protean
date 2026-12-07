@@ -91,7 +91,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const code = try store(self).object(a, origin.runtime_code, null);
             defer a.free(code);
             const identity = try task_types.preparedIdentity(host, prepared);
-            if (!std.meta.eql(identity, origin.runtime_code.digest))
+            if (!contracts.eql(identity, origin.runtime_code.digest))
                 return error.InvalidRuntime;
             if (origin.level == .outer_execution)
                 return workspaceOuterInspection(self, a, prepared, origin);

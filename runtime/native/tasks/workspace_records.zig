@@ -287,7 +287,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 record_value.value.program,
             );
             defer admitted.deinit();
-            if (!std.meta.eql(row.id, admitted.record.value.id)) return error.InvalidArchive;
+            if (!contracts.eql(row.id, admitted.record.value.id)) return error.InvalidArchive;
         }
         fn validateArchiveWorkspaceCandidate(
             self: *Self,

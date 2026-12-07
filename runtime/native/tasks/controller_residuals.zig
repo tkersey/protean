@@ -444,20 +444,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
             disposition: workspace.ResidualDisposition,
         ) !occurrence.Occurrence {
-            if (!residual.cancellation_applied or !std.meta.eql(
+            if (!residual.cancellation_applied or !contracts.eql(
                 residual.current_occurrence,
                 disposition.occurrence,
-            ) or !std.meta.eql(pending.residual, residual.id) or
-                !std.meta.eql(pending.task, residual.task) or pending.work != null or
-                !std.meta.eql(pending.id, disposition.occurrence)) return error.StaleOccurrence;
+            ) or !contracts.eql(pending.residual, residual.id) or
+                !contracts.eql(pending.task, residual.task) or pending.work != null or
+                !contracts.eql(pending.id, disposition.occurrence)) return error.StaleOccurrence;
             if (pending.state != .refused or
-                !std.meta.eql(pending.state.refused.id, disposition.attempt))
+                !contracts.eql(pending.state.refused.id, disposition.attempt))
                 return error.UnsettledOccurrence;
             const encoded = try store(self).object(a, pending.request_object, null);
             defer a.free(encoded);
             var request = try data.invocation.decode(data.invocation.Request, a, encoded);
             defer request.deinit();
-            if (!std.meta.eql(request.value.request_identity, pending.request))
+            if (!contracts.eql(request.value.request_identity, pending.request))
                 return error.CorruptState;
             var parent = try self.task(a, pending.task);
             defer parent.deinit();
@@ -493,7 +493,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             });
             defer a.free(bound);
             const reply = try store(self).putObject(bound);
-            if (!std.meta.eql(next.state.settled_reply.reply, reply.digest))
+            if (!contracts.eql(next.state.settled_reply.reply, reply.digest))
                 return error.CorruptState;
             var saved = try record(
                 self,
@@ -506,7 +506,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer saved.deinit();
             var capture = saved.value;
             if (capture.disposition != .complete or capture.projection != null or
-                capture.response == null or !std.meta.eql(capture.occurrence, next.id))
+                capture.response == null or !contracts.eql(capture.occurrence, next.id))
                 return error.CorruptState;
             capture.disposition = .operator_disposed;
             try store(self).putRecord(

@@ -54,7 +54,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try p.verify(p.Decision, a, decision, decision.value.destination);
             const site = try placementSite(self);
             const directory = try placementDirectory(self, a);
-            if (std.meta.eql(site, decision.value.destination)) {
+            if (contracts.eql(site, decision.value.destination)) {
                 const offer = decision.value.offer_digest;
                 try stage.retire(a, self.namespace, directory, .placement, offer);
             }
@@ -414,10 +414,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return result;
         }
         pub fn placementQueue(self: *Self, request: task_types.PlacementPending) void {
-            if (self.placement_job) |running| if (std.meta.eql(running.id, request.id) and
+            if (self.placement_job) |running| if (contracts.eql(running.id, request.id) and
                 running.kind == request.kind) return;
             for (self.placement_pending.items) |pending| {
-                if (std.meta.eql(pending.id, request.id) and pending.kind == request.kind) return;
+                if (contracts.eql(pending.id, request.id) and pending.kind == request.kind) return;
             }
             self.placement_pending.appendAssumeCapacity(request);
         }

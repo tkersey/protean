@@ -296,9 +296,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try contracts.decodeOwned(workspace.Runtime, a, try source.object(a, ref, null));
             defer saved.deinit();
             const selected = try workspace.runtimeSelection(a, saved.value);
-            if (!std.meta.eql(selected.digest, selector) or !std.meta.eql(saved.value.task, task) or
-                !std.meta.eql(saved.value.id, key) or
-                (expected != null and !std.meta.eql(selected, expected.?)))
+            if (!contracts.eql(selected.digest, selector) or
+                !contracts.eql(saved.value.task, task) or
+                !contracts.eql(saved.value.id, key) or
+                (expected != null and !contracts.eql(selected, expected.?)))
                 return error.InvalidArchive;
             const program_key = try workspace.custodyId(a, task, saved.value.program);
             const program_ref = archive_api.record(manifest, .workspace_program, program_key) orelse
@@ -309,9 +310,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try source.object(a, program_ref, null),
             );
             defer program.deinit();
-            if (!std.meta.eql(program.value.task, task) or
-                !std.meta.eql(program.value.id, program_key) or
-                !std.meta.eql(program.value.artifact.digest, saved.value.program))
+            if (!contracts.eql(program.value.task, task) or
+                !contracts.eql(program.value.id, program_key) or
+                !contracts.eql(program.value.artifact.digest, saved.value.program))
                 return error.InvalidArchive;
             const guest = program.value.description.image;
             const image = try source.object(a, guest, null);
@@ -331,7 +332,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !SemanticReadSubject {
             const ref = selection orelse return .{ .runtime = null, .guest = guest };
             const subject = try semanticRuntimeSubject(a, manifest, source, task, ref.digest, ref);
-            if (!std.meta.eql(subject.guest, guest)) return error.InvalidArchive;
+            if (!contracts.eql(subject.guest, guest)) return error.InvalidArchive;
             return subject;
         }
         fn semanticWorkSubject(

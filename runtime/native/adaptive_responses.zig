@@ -1051,7 +1051,7 @@ pub fn Adapter(comptime P: type) type {
         ) !?Projected {
             const memo = owner.cache;
             if (memo.entries.getPtr(slot)) |entry| {
-                if (owner.accepts(entry.stamp) and std.meta.eql(entry.key, key)) {
+                if (owner.accepts(entry.stamp) and contracts.eql(entry.key, key)) {
                     if (owner.retained and !entry.retained) {
                         if (input.request.plan.prior) |ref| {
                             var reader: History.Reader = .{ .ctx = ctx };

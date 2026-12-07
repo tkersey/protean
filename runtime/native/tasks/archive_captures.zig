@@ -509,7 +509,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const settled = occurrence.settled(validation.saved.state) orelse
                         return error.InvalidArchive;
                     if (validation.capture.projection != null or validation.attempt.inference or
-                        !std.meta.eql(settled.attempt, validation.capture.attempt))
+                        !contracts.eql(settled.attempt, validation.capture.attempt))
                         return error.InvalidArchive;
                     var query = try store(validation.service).database.prepare(
                         "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body " ++
@@ -531,15 +531,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (action.value != .residual or action.value.residual.command != .dispose)
                             continue;
                         const disposition = action.value.residual.command.dispose;
-                        if (!std.meta.eql(disposition.occurrence, validation.saved.id) or
-                            !std.meta.eql(disposition.attempt, settled.attempt)) continue;
+                        if (!contracts.eql(disposition.occurrence, validation.saved.id) or
+                            !contracts.eql(disposition.attempt, settled.attempt)) continue;
                         if (event.value.residual_publications.items.len != 1)
                             return error.InvalidArchive;
                         const item = event.value.residual_publications.items[0];
                         const pending = item.occurrence orelse return error.InvalidArchive;
-                        if (!std.meta.eql(item.value.id, cleanup) or
+                        if (!contracts.eql(item.value.id, cleanup) or
                             pending.state != .settled_reply or
-                            !std.meta.eql(pending.state.settled_reply, settled))
+                            !contracts.eql(pending.state.settled_reply, settled))
                             return error.InvalidArchive;
                         return;
                     }

@@ -37,7 +37,7 @@ pub fn checkCapsuleDependencies(
     const rooted = same(contract, "kosmos.runtime-capsule/2");
     if (!rooted and !same(contract, "kosmos.runtime-capsule/1")) return error.InvalidRuntime;
     if (refs.len != @as(usize, if (rooted) 3 else 2) or
-        !std.meta.eql(refs[0], artifact) or !std.meta.eql(refs[1], guest))
+        !contracts.eql(refs[0], artifact) or !contracts.eql(refs[1], guest))
         return error.InvalidRuntime;
     if (rooted and refs[2].bytes == 0) return error.InvalidRuntime;
 }
@@ -108,7 +108,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var row =
                     try Programs.selectRuntime(self, a, task, ref.digest, program, use, .preserve);
                 defer row.deinit();
-                if (!std.meta.eql(ref, try workspace.runtimeSelection(a, row.record.value)))
+                if (!contracts.eql(ref, try workspace.runtimeSelection(a, row.record.value)))
                     return error.InvalidRuntime;
                 return row.host.approvedRootIdentity(row.admitted);
             }
@@ -126,11 +126,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             source: state.Digest,
             target: state.Digest,
         ) !void {
-            if (std.meta.eql(source, target)) return;
+            if (contracts.eql(source, target)) return;
             const family = try packagedRoot(self);
             const from = try rootFamily(self, a, family, source);
             const to = try rootFamily(self, a, family, target);
-            if (!std.meta.eql(from, to)) return error.IncompatibleRuntime;
+            if (!contracts.eql(from, to)) return error.IncompatibleRuntime;
         }
         fn rootFamily(
             self: *Self,
@@ -138,7 +138,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             packaged: state.Digest,
             root: state.Digest,
         ) !task_types.RootFamily {
-            if (std.meta.eql(root, packaged)) return .packaged;
+            if (contracts.eql(root, packaged)) return .packaged;
             if (self.runtime_cache.families.get(root)) |checked|
                 if (store(self).acceptsValidation(checked.stamp)) return checked.family;
             const family = try classifyRoot(self, a, root);
@@ -204,7 +204,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const root = try host.approvedRootIdentity(runtime);
             const packaged = try packagedRoot(self);
             if (rec.dependencies.len == 2) {
-                if (std.meta.eql(root, packaged)) return;
+                if (contracts.eql(root, packaged)) return;
                 const manifest = try host.runtimeManifest(runtime, a);
                 defer a.free(manifest.text);
                 if (manifest.lineage == null) {
@@ -216,7 +216,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return;
             }
             const producer = rec.dependencies[2];
-            if (!std.meta.eql(root, producer.digest)) return error.InvalidArchive;
+            if (!contracts.eql(root, producer.digest)) return error.InvalidArchive;
             const ref = try store(self).objectReference(root, null);
             if (ref.bytes != producer.bytes or
                 try rootFamily(self, a, packaged, root) != .authored)
@@ -415,7 +415,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             for (refs, capsules, selected.dependencies.items[0..2]) |ref, capsule_ref, code_ref| {
                 const runtime = try controllerRuntime(self, a, parent.id, guest, ref);
                 defer releaseRuntime(host, runtime);
-                if (!std.meta.eql(try host.artifactIdentity(runtime), code_ref.digest))
+                if (!contracts.eql(try host.artifactIdentity(runtime), code_ref.digest))
                     return error.InvalidArchive;
                 const approval = try host.approval(runtime, a);
                 const policy = approval.policy();
@@ -826,7 +826,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const fresh = try eligibility(self, a);
             defer a.free(fresh.fences);
             const key = try view.key(a, ticketOf(job.order), fresh.digest);
-            if (!std.meta.eql(key, job.key)) return error.StaleRealization;
+            if (!contracts.eql(key, job.key)) return error.StaleRealization;
             return view.commit(self, a, job.order, publication);
         }
         const Eligibility = struct { issuer: ?u64, fences: []const Pair, digest: state.Digest };
@@ -1040,7 +1040,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.StaleRevision;
             try observerAdvanceAllowed(self, a, work);
             const item = selected orelse return;
-            if (std.meta.eql(item.record.value.program, work.program)) return;
+            if (contracts.eql(item.record.value.program, work.program)) return;
             var program = try self.workspaceProgram(a, work.task, work.program);
             defer program.deinit();
             var origin = try self.workspaceProgram(a, work.task, item.record.value.program);
@@ -1233,7 +1233,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (pending != null and pending.?.value.pending != null)
                 return error.GuestCutUnavailable;
             if (self.active) |active| if (active.subject == .root and
-                std.meta.eql(active.task, parent.id) and active.root_control != null)
+                contracts.eql(active.task, parent.id) and active.root_control != null)
                 return error.GuestCutUnavailable;
             try requireControllerRealizationOccurrence(self, a, parent, operation_id);
             return cut;
@@ -1473,7 +1473,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var program = try self.workspaceProgram(a, work.task, work.program);
             defer program.deinit();
             const image = program.value.description.image;
-            if (!std.meta.eql(capsule.guest.image.digest, image.digest) or
+            if (!contracts.eql(capsule.guest.image.digest, image.digest) or
                 capsule.guest.image.bytes != image.bytes)
                 return error.InvalidArchive;
             return store(self).object(a, image, null);

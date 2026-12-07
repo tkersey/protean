@@ -1,4 +1,5 @@
 const std = @import("std");
+const contracts = @import("protean_contracts");
 const state = @import("state.zig");
 const storage = @import("store.zig");
 const certification = @import("certification.zig");
@@ -24,7 +25,7 @@ pub fn collect(
     var exposures: std.ArrayList(state.ArchiveExposure) = .empty;
     for (try rows(a, store, .exposure)) |row| {
         const value = try decode(Exposure, row);
-        if (!std.meta.eql(value.task, task)) continue;
+        if (!contracts.eql(value.task, task)) continue;
         try exposures.append(a, .{
             .work = if (value.has_work != 0) value.work else null,
             .pair = pairOf(value.pair),
@@ -81,8 +82,8 @@ fn validate(facts: state.ArchiveCertification) !void {
         if (carried.inherited > carried.unchecked or carried.unchecked > carried.uses)
             return error.InvalidArchive;
         if (carried.unchecked != 0 and carried.first > carried.last) return error.InvalidArchive;
-        for (exposures[0..index]) |prior| if (std.meta.eql(prior.work, carried.work) and
-            std.meta.eql(prior.pair, carried.pair)) return error.InvalidArchive;
+        for (exposures[0..index]) |prior| if (contracts.eql(prior.work, carried.work) and
+            contracts.eql(prior.pair, carried.pair)) return error.InvalidArchive;
     }
 }
 

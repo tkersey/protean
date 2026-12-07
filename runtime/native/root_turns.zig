@@ -331,7 +331,7 @@ pub const Replay = struct {
             const lane = &entry.value_ptr[@backingInt(form)];
             const replayed = try self.drive(lane, form, turn, applied, store);
             self.replayed[@backingInt(form)] += 1;
-            if (!std.meta.eql(replayed, live(turn)))
+            if (!contracts.eql(replayed, live(turn)))
                 return .{ .replayed = .{ .form = form, .cut = replayed } };
         }
         return null;
@@ -352,7 +352,7 @@ pub const Replay = struct {
         var lane: Lane = .{};
         defer stop(&lane);
         const probed = try self.drive(&lane, .publication, turn, probe, store);
-        const sensitive: u64 = @intFromBool(!std.meta.eql(probed, live(turn)));
+        const sensitive: u64 = @intFromBool(!contracts.eql(probed, live(turn)));
         self.quanta.turns += 1;
         if (applied.quantum == 0) {
             self.quanta.zero += 1;
@@ -376,7 +376,7 @@ pub const Replay = struct {
             .checkpoint => |reference| reference.digest,
             .initial => |args| storage.digest(args),
         };
-        if (lane.driver == null or !std.meta.eql(lane.last, origin)) {
+        if (lane.driver == null or !contracts.eql(lane.last, origin)) {
             stop(lane);
             self.restored += 1;
             const program = switch (form) {

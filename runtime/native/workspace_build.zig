@@ -307,7 +307,7 @@ fn derive(ctx: registry.Context, input: DeriveInput) ![]u8 {
     defer destroyHost(host);
     const ancestor = try admit(host, a, input.ancestor.bytes);
     const root = try host.approvedRootIdentity(ancestor);
-    if (!std.meta.eql(root, input.root))
+    if (!c.eql(root, input.root))
         return error.InvalidRuntime;
     var proposal = try @import("source_records.zig").decodeRecord(
         construction.CandidateDocument,
@@ -360,7 +360,7 @@ fn validate(ctx: registry.Context, input: ValidateInput) !void {
     const manifest = try host.runtimeManifest(candidate, a);
     defer a.free(manifest.text);
     const root = try host.approvedRootIdentity(ancestor);
-    if (!std.meta.eql(root, input.root) or
+    if (!c.eql(root, input.root) or
         !std.mem.eql(u8, manifest.policy, input.checker.bytes))
     {
         return error.InvalidRuntime;

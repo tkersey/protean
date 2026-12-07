@@ -380,8 +380,8 @@ fn observeRemoteControl(
     var saved = try control(store, a, task_id, id) orelse return error.CorruptState;
     errdefer saved.deinit();
     const command = saved.value.control.value;
-    if (!std.meta.eql(command.subject.task, task_id) or
-        !std.meta.eql(command.subject.work, work_id) or !std.meta.eql(
+    if (!contracts.eql(command.subject.task, task_id) or
+        !contracts.eql(command.subject.work, work_id) or !contracts.eql(
         command.controller,
         controller_custody.owner,
     ) or command.controller_epoch != controller_custody.epoch) {
@@ -389,7 +389,7 @@ fn observeRemoteControl(
         return;
     }
     if (saved.value.report) |report| {
-        if (!std.meta.eql(report.value.executor, executor.owner) or
+        if (!contracts.eql(report.value.executor, executor.owner) or
             report.value.custody_epoch != executor.epoch)
         {
             saved.deinit();
@@ -397,7 +397,7 @@ fn observeRemoteControl(
         }
         if (report.value.work_state) |observed| {
             try p.matchReport(a, command, saved.value.route.items, report);
-            if (!std.meta.eql(report.value.control, try p.digest(p.Control, a, command)) or
+            if (!contracts.eql(report.value.control, try p.digest(p.Control, a, command)) or
                 report.value.custody_epoch != executor.epoch)
             {
                 return error.InvalidRemoteCommand;

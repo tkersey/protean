@@ -1934,14 +1934,14 @@ fn startBoundGuests(
             try seedLegacyGuest(a, service, task, program, code);
         }
         const binding = try service.workspaceInstallRoot(a, task, program, code, digest);
-        try std.testing.expect(!std.meta.eql(binding.digest, digest));
+        try std.testing.expect(!contracts.eql(binding.digest, digest));
         const selector = if (index == 0) legacy: {
             const current = try boundGuestStart(a, service, task, "upgraded", program, binding);
             try std.testing.expectEqual(.observed, current.disposition);
             break :legacy native.testing.state.Reference{ .digest = digest, .bytes = code.len };
         } else binding;
         for (guests[0..index]) |prior| {
-            try std.testing.expect(!std.meta.eql(prior.selector, selector));
+            try std.testing.expect(!contracts.eql(prior.selector, selector));
         }
         const base_id = try std.fmt.allocPrint(a, "base-{d}", .{index});
         const base = try service.workspaceStart(a, base_id, task, program, input, .{});

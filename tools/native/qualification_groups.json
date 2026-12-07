@@ -13,7 +13,7 @@
       "terminal cleanup failures", "derived attempt index", "round robin progresses", "a loaded image",
       "a residency check", "image identity admission", "a service derives its stored guest", "model_custody.",
       "participant.test.p", "participant.test.a", "retained root turn on a fenced pair",
-      "root cut refusal"],
+      "root cut refusal", "contract equality"],
     ["durable owner replays", "large completed and failed", "dense short results", "completed result beyond",
       "public session", "read-only namespace", "retained captures and recovery", "native_notification.",
       "native_attempt_views.", "native_responses.", "a service refuses image", "recursive_participant.",

@@ -1078,7 +1078,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     defer event.deinit();
                     const value = event.value;
                     if (value.kind != .workspace or value.workspace_publications.items.len != 1 or
-                        !std.meta.eql(value.workspace_publications.items[0].work, work))
+                        !contracts.eql(value.workspace_publications.items[0].work, work))
                         return error.InvalidArchive;
                     const ref = value.workspace_command orelse return error.InvalidArchive;
                     var command = try contracts.decodeOwned(
@@ -1091,8 +1091,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         command.value.control.command != .cancel_unknown)
                         return error.InvalidArchive;
                     const selected = command.value.control.command.cancel_unknown;
-                    if (!std.meta.eql(selected.occurrence, saved.id) or
-                        !std.meta.eql(selected.attempt, disposition.id))
+                    if (!contracts.eql(selected.occurrence, saved.id) or
+                        !contracts.eql(selected.attempt, disposition.id))
                         return error.InvalidArchive;
                 }
 

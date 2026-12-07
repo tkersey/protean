@@ -893,7 +893,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !state.Reference {
             const description = semanticCandidateDescription(input, code);
             const code_ref = try store(self).putObject(code);
-            if (!std.meta.eql(code_ref, description.code)) return error.InvalidCandidate;
+            if (!contracts.eql(code_ref, description.code)) return error.InvalidCandidate;
             const host = self.recordingHost();
             const admitted = try Programs.admitExecutionRuntime(self, code, code_ref);
             defer task_types.releaseRuntime(host, admitted);

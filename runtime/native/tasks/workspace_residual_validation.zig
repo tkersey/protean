@@ -642,8 +642,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     } else if (state.Blocker.held(ctx.value.blocker)) {
                         ctx.expected.schedule = .parked;
                         ctx.expected.blocker = ctx.value.blocker;
-                        if (!std.meta.eql(ctx.expected, ctx.value) or
-                            !std.meta.eql(before.occurrence, ctx.item.occurrence))
+                        if (!contracts.eql(ctx.expected, ctx.value) or
+                            !contracts.eql(before.occurrence, ctx.item.occurrence))
                             return error.InvalidArchive;
                     } else {
                         try ctx.deliveryProgress(before);

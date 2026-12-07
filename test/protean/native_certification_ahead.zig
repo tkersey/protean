@@ -1,4 +1,5 @@
 const std = @import("std");
+const contracts = @import("protean").contracts;
 const native = @import("protean_native");
 const base = @import("native_certification.zig");
 const expectCleanup = @import("workspace_test_support.zig").expectCleanup;
@@ -30,7 +31,7 @@ fn rootPairs(fixture: *Fixture) !RootPairs {
     try std.testing.expectEqual(@as(usize, 2), states.len);
     for (states) |value| {
         const pair = value.pair.toPair();
-        if (std.meta.eql(pair, ahead)) continue;
+        if (contracts.eql(pair, ahead)) continue;
         try std.testing.expectEqualSlices(u8, &ahead.artifact, &pair.artifact);
         try std.testing.expect(!std.mem.eql(u8, &ahead.compiler, &pair.compiler));
         try std.testing.expectEqual(turn, value.publications);

@@ -109,7 +109,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
                     if (ctx.prior) |before| {
                         try ctx.initialControl(before, advanced or
-                            !std.meta.eql(ctx.item.outer_operation, before.outer_operation));
+                            !contracts.eql(ctx.item.outer_operation, before.outer_operation));
                     } else if (state.Blocker.certification(ctx.item.control.blocker) or
                         try slicedWork(ctx.self, ctx.a, ctx.task_id, ctx.item.runtime))
                     {
@@ -160,8 +160,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const selected = command.control.command.cancel_unknown;
                     const pending = prior.occurrence orelse return error.InvalidArchive;
                     if (pending.state != .unknown or
-                        !std.meta.eql(selected.occurrence, pending.id) or
-                        !std.meta.eql(selected.attempt, pending.state.unknown.id))
+                        !contracts.eql(selected.occurrence, pending.id) or
+                        !contracts.eql(selected.attempt, pending.state.unknown.id))
                         return error.InvalidArchive;
                 }
 
@@ -433,9 +433,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const receipt = finished.checkpoint.?.state;
             const encoded = finished.outcome.encoded;
             return finished.guest_work == guest_work and
-                std.meta.eql(storage.digest(receipt), checkpoint.digest) and
+                contracts.eql(storage.digest(receipt), checkpoint.digest) and
                 receipt.len == checkpoint.bytes and
-                std.meta.eql(storage.digest(encoded), outcome.digest) and
+                contracts.eql(storage.digest(encoded), outcome.digest) and
                 encoded.len == outcome.bytes;
         }
         pub fn pumpRecheck(self: *Self, a: std.mem.Allocator) !bool {

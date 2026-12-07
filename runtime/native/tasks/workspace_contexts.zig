@@ -494,7 +494,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var resolved =
                 try semanticRuntime(self, a, task_id, origin.selection.subject, origin.basis);
             defer resolved.deinit();
-            if (!std.meta.eql(origin.guest, resolved.guest) or !std.meta.eql(
+            if (!contracts.eql(origin.guest, resolved.guest) or !contracts.eql(
                 origin.runtime.digest,
                 try resolved.host.artifactIdentity(resolved.admitted),
             )) {

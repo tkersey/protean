@@ -382,7 +382,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const successor_id = operation_value.successor orelse return error.InvalidArchive;
             const converter_id = operation_value.converter orelse return error.InvalidArchive;
             const binding = try Controller.successorBinding(self, a, parent.id, selected.successor);
-            if (!std.meta.eql(successor_id, binding.program) or
+            if (!contracts.eql(successor_id, binding.program) or
                 !std.meta.eql(converter_id, try wp.identity(selected.converter, .program)) or
                 selected.expected_controller_epoch != try controllerEpochAt(
                     self,
