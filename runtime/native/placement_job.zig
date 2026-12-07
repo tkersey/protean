@@ -91,8 +91,6 @@ pub const Job = struct {
         connection: anytype,
         move: @FieldType(Input, "move"),
     ) !p.Signed(p.Decision) {
-        // A busy destination is re-checking the offered turns. Ask again until it
-        // answers; the sleep is where a stopping job is cancelled.
         while (true) { // tiger: event-loop
             var attempt = std.heap.ArenaAllocator.init(self.allocator);
             defer attempt.deinit();

@@ -20,7 +20,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn retainGuestSegmentProof(key: state.Digest) void {
             guest_segment_proofs.retain(key);
         }
-        /// Proofs are process-local; tests forget them as a restart does.
         pub fn forgetGuestSegmentProofs() void {
             if (!@import("builtin").is_test) @compileError("test only");
             guest_segment_proofs = .{};
@@ -241,8 +240,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     quantum: u64,
                     slice: bool,
                 ) !void {
-                    // A slice that cancels abandons the unpublished pending turn and runs
-                    // from its checkpoint; otherwise the turn continues as frozen.
                     const frozen = ctx.frozen_control.?.value;
                     if (slice and try abandons(
                         ctx.self,
@@ -282,7 +279,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const finished = if (executable.sliced() and ctx.quantum != 0) sliced: {
                         try host.beginAdvance(execution, ctx.control, ctx.quantum);
                         while (true) { // tiger: event-loop
-                            // The recorded turn is at most 256 guest steps and ends at its cut.
                             if (try sliceTurn(host, execution, ctx.a)) |done| break :sliced done;
                         }
                     } else try host.publish(
@@ -303,8 +299,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     retainGuestSegmentProof(fact_key);
                 }
 
-                /// Queue a sliced turn for the owner instead of replaying it
-                /// inside a placement; the validation then cannot pass.
                 fn recheck(
                     ctx: *@This(),
                     executable: task_types.Executable,
@@ -381,8 +375,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
             };
         }
-        /// Guest work of a work whose runtime is an approved source root runs
-        /// in slices; the decision follows the runtime manifest, not policy.
         pub fn slicedWork(
             self: *Self,
             a: std.mem.Allocator,
@@ -395,8 +387,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const approval = try selected.host.approval(selected.admitted, a);
             return evaluator.slicedRoot(approval.producer);
         }
-        /// Whether a publication that runs a slice abandoned the pending turn
-        /// of its prior publication (Execution.abandons).
         pub fn abandonedTurn(
             self: *Self,
             a: std.mem.Allocator,
@@ -448,9 +438,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 std.meta.eql(storage.digest(encoded), outcome.digest) and
                 encoded.len == outcome.bytes;
         }
-        /// One slice of the next queued re-check in rotation, between the
-        /// owner's other work. A match leaves the proof the retried placement
-        /// needs.
         pub fn pumpRecheck(self: *Self, a: std.mem.Allocator) !bool {
             const rechecks = &self.rechecks;
             const job = rechecks.next() orelse return false;
@@ -487,8 +474,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer self.allocator.free(finished.checkpoint.?.state);
             return sameSegment(finished, job.guest_work, job.checkpoint, job.outcome);
         }
-        /// One pausable slice of a turn begun on a resident; at its cut the turn
-        /// is published by a read-only zero-quantum observation.
         fn sliceTurn(
             host: *kosmos.Host,
             resident: kosmos.Resident,

@@ -196,7 +196,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn retire(self: *Self, a: std.mem.Allocator) !void {
             const active = self.active orelse return;
-            // A held turn stays resident; only a write of its work ends it.
             if (active.turn != null) return shelve(self, a);
             try release(self, a, .retire);
         }
@@ -223,8 +222,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             std.debug.assert(parked.root_control == null);
             self.scheduling.resident_releases +|= 1;
             if (parked.turn) |turn| {
-                // A resident mid-turn has nothing to keep: its work restarts
-                // the turn from the last durable state.
                 self.allocator.free(turn.control);
                 try parked.driver.work.discard();
             } else try parked.driver.retire();
@@ -272,8 +269,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (active.turn) |turn| self.allocator.free(turn.control);
             self.active = null;
         }
-        /// A write of a work supersedes a turn the owner holds for it, whose
-        /// resident is mid-turn on the state that write replaces.
         pub fn dropTurn(self: *Self, subject: workspace.Subject) !void {
             const held = if (self.active) |active|
                 active.turn != null and task_types.owns(active, subject)

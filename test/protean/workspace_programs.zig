@@ -5390,8 +5390,6 @@ fn authoredFixture(fixture: anytype) !Authored {
     const authored = try authoredRoot(service, fixture.scratch);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
-    // The validation stays dispatched, so its task stays live and the owner
-    // runs its works until the test settles it.
     const live = try prepareWorkerValidation(fixture);
     for (0..64) |_| {
         const step = try service.pump(fixture.scratch);
@@ -5434,8 +5432,6 @@ fn ownerSteps(
     return error.UnfinishedWork;
 }
 
-/// Owner steps until the owner keeps a turn of the work in memory between
-/// slices; returns the work's durable state then.
 fn ownerHolds(
     service: anytype,
     a: std.mem.Allocator,
@@ -5487,39 +5483,28 @@ fn authoredOwnerTurn(fixture: anytype) !void {
     const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, @TypeOf(service.*));
     const reference = try startedWork(service, a, task, start, "owner-reference");
     const uninterrupted = try explicitPumps(service, a, task, reference, turnFinished);
-    // The task's own worker step goes unsent: the task stays live with no
-    // attempt out, so close and park succeed while the owner holds a turn.
     try service.completeWork(a, owned.held, .not_sent);
-    // The owner begins the explicit_only first turn and keeps it in memory
-    // past a slice: the work's durable state stays at its checkpoint.
     const held = try ownerHolds(service, a, task, id);
     try std.testing.expectEqual(@as(u64, 1), held.execution_revision);
     try std.testing.expectEqual(null, held.outer_operation);
-    // A crash loses the held turn; the owner runs it again from that checkpoint.
     try Lifecycle.dropTurn(service, .{ .task = task, .work = id });
     try std.testing.expect(!holdsTurn(service, task, id));
     try std.testing.expectEqualDeep(held, (try service.workspaceWork(a, task, id)).value);
     _ = try ownerHolds(service, a, task, id);
-    // Close writes a held turn as the work's pending outer operation, which
-    // the reopened owner resumes to the uninterrupted turn's result.
     const live = service.profile;
     try reopenSharing(fixture);
     service.profile = live;
     const pending = try expectFlushed(service, a, task, id, uninterrupted);
-    // So does a shutdown that parks.
     const second = try startedWork(service, a, task, start, "owner-second");
     _ = try ownerHolds(service, a, task, second);
     try shutdownStep(service, fixture.application, .park);
     _ = try expectFlushed(service, a, task, second, uninterrupted);
-    // A turn run in this process leaves its segment proof: no replay.
     const replays = service.guest_segment_replays;
     try service.validateWorkspace(a, task);
     try std.testing.expectEqual(replays, service.guest_segment_replays);
     try expectFrozenControlRefused(service, a, task, pending);
 }
 
-/// Checks that the work's held turn was written as its pending outer
-/// operation, then pumps that turn to its cut and compares it with `expected`.
 fn expectFlushed(
     service: anytype,
     a: std.mem.Allocator,
@@ -5542,7 +5527,6 @@ fn expectFlushed(
     return pending;
 }
 
-/// Explicit pumps of one turn slice each, until `done` holds for the work.
 fn explicitPumps(
     service: anytype,
     a: std.mem.Allocator,
@@ -5694,12 +5678,10 @@ fn authoredLoop(fixture: anytype) !void {
     start.work.start.policy = .{ .stop = .terminal, .continuation = .owner_scheduled };
     const looping = try startedWork(service, a, task, start, "spin-looping");
     const early = try startedWork(service, a, task, start, "spin-early");
-    // Cancel before the first turn runs the cancellation as that turn.
     try controlWork(service, a, task, early, .{ .cancel = .{ .bytes = "early" } }, "early-cancel");
     const cancelled_early = (try service.workspaceWork(a, task, early)).value;
     try std.testing.expectEqual(.cancelled, cancelled_early.outcome_kind);
     try std.testing.expectEqual(@as(u64, 2), cancelled_early.execution_revision);
-    // A looping authored work shares the owner: other work still finishes.
     const other = try service.workspaceStart(
         a,
         "loop-other",
@@ -5720,8 +5702,6 @@ fn authoredLoop(fixture: anytype) !void {
     const spun = (try service.workspaceWork(a, task, looping)).value;
     try std.testing.expect(!spun.terminal());
     try std.testing.expect(spun.execution_revision > 2);
-    // Park and cancel are answered while a turn is in flight. The park ends the
-    // turn the owner holds; the work keeps its checkpoint and cancels from it.
     const pending = try ownerHolds(service, a, task, looping);
     try controlWork(service, a, task, looping, .park, "loop-park");
     const parked = (try service.workspaceWork(a, task, looping)).value;
@@ -5765,7 +5745,6 @@ fn authoredRecheck(fixture: anytype) !void {
     const spin_id = try spinTurns(service, a, validated, authored);
     const Validation = native.testing.workspace_guest_validation
         .Operations(ContextTypes, @TypeOf(service.*));
-    // Proofs are process-local: after a restart validation replays each turn.
     Validation.forgetGuestSegmentProofs();
     const replays = service.guest_segment_replays;
     try service.validateWorkspace(a, task);
@@ -5791,7 +5770,6 @@ fn authoredRecheck(fixture: anytype) !void {
     try recheckFreeze(service, fixture.application, a, subject, cut);
 }
 
-/// A spinning authored work pumped through three turns.
 fn spinTurns(
     service: anytype,
     a: std.mem.Allocator,
@@ -5829,9 +5807,6 @@ fn recheckRotation(
     );
     const queued = rechecks.jobs.items.len;
     try std.testing.expect(queued > 1);
-    // A re-check that never ends shares the owner: the others still finish.
-    // The spin work validates last; its turn, replayed with no guest quantum,
-    // loops at the head of the queue.
     const jobs = rechecks.jobs.items;
     std.mem.swap(@TypeOf(jobs[0]), &jobs[0], &jobs[queued - 1]);
     jobs[0].quantum = std.math.maxInt(u64);
@@ -5839,8 +5814,6 @@ fn recheckRotation(
     for (0..4 * queued) |_| try std.testing.expect(try Validation.pumpRecheck(service, a));
     try std.testing.expectEqual(@as(usize, 1), rechecks.jobs.items.len);
     try std.testing.expectEqualDeep(looping, rechecks.jobs.items[0].key);
-    // A transient failure, which a retry could change, is not kept: the retry
-    // queues the turn again. A deterministic refusal is kept.
     const host = service.recordingHost();
     rechecks.finish(service.allocator, host, error.Busy);
     try std.testing.expectError(
@@ -5854,13 +5827,9 @@ fn recheckRotation(
         service.placementFreeze(a, subject, "destination", cut, transfer),
     );
     try std.testing.expectEqual(@as(usize, 0), rechecks.jobs.items.len);
-    // Refusals are process-local; a restart forgets this one, which would
-    // otherwise refuse every placement that validates the same task.
     rechecks.refusals = @splat(null);
 }
 
-/// One step of host shutdown: it must not wait on re-checks, and it parks
-/// the service at once when `mode` parks.
 fn shutdownStep(
     service: anytype,
     application: *native.discovery.Application,
@@ -5880,7 +5849,6 @@ fn shutdownStep(
     var transport = try native.testing.Transport.init(parent, service.io, connection.limits);
     defer transport.deinit();
     const start = transport.now();
-    // Owned tasks count as cancelled already, so the test's task keeps running.
     var loop: native.testing.HostLoop(ContextTypes) = .{
         .connection = &connection,
         .transport = &transport,
@@ -5907,7 +5875,6 @@ fn recheckFreeze(
     const id = subject.work.?;
     const transfer: [32]u8 = @splat(98);
     const head = service.namespace.store.head;
-    // The freeze queues the authored turns for the owner and returns at once.
     try std.testing.expectError(
         error.PreparationPending,
         service.placementFreeze(a, subject, "destination", cut, transfer),
@@ -5915,11 +5882,9 @@ fn recheckFreeze(
     try std.testing.expectEqualDeep(head, service.namespace.store.head);
     const queued = service.rechecks.jobs.items.len;
     try std.testing.expect(queued > 1);
-    // Each re-check step runs one slice of the next queued turn in rotation.
     for (0..2) |_| try std.testing.expect(try Validation.pumpRecheck(service, a));
     try std.testing.expectEqual(queued, service.rechecks.jobs.items.len);
     try std.testing.expect(service.rechecks.jobs.items[0].resident != null);
-    // Other commands are answered meanwhile, and a retry adds no re-check.
     const inspected = try service.workspaceCommand(a, "recheck-inspect", task, .{
         .work = .{ .inspect = .{ .work = try workspaceRef(a, .work, id) } },
     });
@@ -5931,7 +5896,6 @@ fn recheckFreeze(
     );
     try std.testing.expectEqual(queued, service.rechecks.jobs.items.len);
     try std.testing.expectEqualDeep(answered, service.namespace.store.head);
-    // Shutdown drops the re-checks, as does host park.
     try shutdownStep(service, application, .cancel);
     try std.testing.expectEqual(@as(usize, 0), service.rechecks.jobs.items.len);
     try std.testing.expectError(
@@ -19544,7 +19508,6 @@ fn reconstructionPump(
     return step;
 }
 
-/// A residual refused at its cut blocks with the refusal on its own record.
 fn reconstructionRefusedResidual(fixture: anytype, frame: std.mem.Allocator) !void {
     if (fixture.scenario != .residual_refused or fixture.progress.residual_refused) return;
     const active = fixture.service.active orelse return;
@@ -19557,7 +19520,6 @@ fn reconstructionRefusedResidual(fixture: anytype, frame: std.mem.Allocator) !vo
     const subject: @TypeOf(service.runnable.items[0]) = .{ .task = active.task, .residual = id };
     for (0..4096) |_| {
         if (refusals.fired != 0) break;
-        // Pump the residual next, so its own cut is the one refused.
         for (service.runnable.items, 0..) |item, position| {
             if (std.meta.eql(item, subject)) service.runnable_cursor = position;
         }

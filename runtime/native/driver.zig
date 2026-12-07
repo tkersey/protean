@@ -10,7 +10,6 @@ const selections = @import("evaluator_options");
 
 pub const Realization = if (watching) kosmos.Diagnostics.Realization else kosmos.Realization;
 pub const root_base_quantum: u64 = 65536;
-/// The base quantum of one pausable slice of a work's turn.
 pub const turn_slice: u64 = 65536;
 
 const watching = builtin.is_test;
@@ -131,8 +130,6 @@ const unobserved: Observation = if (watching) null else {};
 const Counted = if (watching) bool else void;
 const uncounted: Counted = if (watching) false else {};
 const Retired = if (watching) ?kosmos.Diagnostics.Statistics else void;
-/// Test-only: this thread's next `times` publications fail with `err` after
-/// Kosmos publishes them, as a producer the driver does not own would.
 pub threadlocal var refusals: if (watching) struct {
     err: anyerror = error.UnsupportedProducer,
     times: u32 = 0,
@@ -140,8 +137,6 @@ pub threadlocal var refusals: if (watching) struct {
 } else void = if (watching) .{} else {};
 const unretired: Retired = if (watching) null else {};
 
-/// Guest work of an approved source root runs only in pausable slices; a
-/// packaged or built root publishes a turn in one call.
 pub fn slicedRoot(producer: kosmos.ProducingRoot) bool {
     return producer == .authored;
 }
@@ -208,8 +203,6 @@ const SegmentOrigin = struct {
     image: kosmos.Capsule.Reference,
     runtime: kosmos.Digest,
     initial: bool,
-    /// The control and guest quantum of a turn begun from input, published
-    /// at its cut by a read-only zero-quantum observation.
     begun: ?struct { control: [32]u8, quantum: u64 } = null,
 };
 
@@ -262,9 +255,6 @@ pub const host_capacities: kosmos.Host.Capacities = .{
 
 pub const check_capacities: kosmos.Checks.Capacities = .{ .plans = host_capacities.prepared };
 
-/// Shared prepared image, owned by the single task service. Its preparation
-/// lives in the service's Host until all residents have retired; no adapter
-/// receives this handle.
 pub const Program = opaque {
     fn storage(self: *Program) *ProgramStorage {
         return @ptrCast(@alignCast(self));
@@ -368,8 +358,6 @@ pub const Program = opaque {
         owner.parent.destroy(owner);
     }
     /// Independent guest admission under this owner's already admitted runtime.
-    /// The returned preparation is the caller's to release; no guest state or
-    /// environmental authority is shared.
     pub fn prepare(self: *Program, a: std.mem.Allocator, image: []const u8) !kosmos.Prepared {
         const owner = self.storage();
         return owner.host.prepareWithRuntime(a, image, owner.artifact, owner.approval.policy());
@@ -836,8 +824,6 @@ pub const Driver = opaque {
         certified: ?Certified = null,
     };
 
-    /// A publication the driver could not complete. A live driver stays at
-    /// its cut with any key it held refused or surrendered; a lost one is gone.
     pub const Refused = struct { err: anyerror, reason: []const u8 };
     pub const Published = union(enum) { published: Publication, refused: Refused };
 
@@ -920,7 +906,6 @@ pub const Driver = opaque {
         try self.ownPublished(published.producer);
         return settled;
     }
-    /// Discard a resident Kosmos published ahead of storage.
     pub fn lose(self: *Driver) !void {
         try self.discard();
         self.storage().lost = true;
@@ -1501,8 +1486,6 @@ pub const Root = opaque {
     pub fn step(self: *Root, output: std.mem.Allocator) !?Turned {
         return try turnedOrRefused(try self.stepped(output) orelse return null);
     }
-    /// One quantum of the turn, or its publication. A refused publication
-    /// leaves the turn at its cut, or the driver lost.
     pub fn stepped(self: *Root, output: std.mem.Allocator) !?Stepped {
         return self.drive(output, paceOf(self.storage().roots));
     }

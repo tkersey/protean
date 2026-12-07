@@ -174,8 +174,6 @@ pub const Connection = struct {
             id,
         )) return error.InvalidPeer;
         if (json.get(response.value, "error")) |fault| {
-            // A busy peer, such as one re-checking an offered archive, asks
-            // for the same request again.
             const kind = json.get(fault, "message") orelse return error.PeerRejected;
             const busy = kind == .string and std.mem.eql(u8, kind.string, "Overloaded");
             return if (busy) error.PeerBusy else error.PeerRejected;

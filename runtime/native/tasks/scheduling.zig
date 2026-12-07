@@ -111,7 +111,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // transition. The caller services its control channel between calls.
             try allowed(self);
             if (try pumpPlacement(self, a)) return .progressed;
-            // A placement re-check takes every other step while other work runs.
             if (self.rechecks.due() and try pumpRecheck(self, a)) return .progressed;
             const step = try pumpScheduled(self, a);
             if (step != .idle) return step;

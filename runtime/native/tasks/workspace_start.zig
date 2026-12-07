@@ -566,7 +566,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const reference = try workspaceStartDriver(self, a, start, id, image, .reference);
             return reference.drive(a, .none, startQuantum(reference, blocker));
         }
-        /// A sliced start publishes no guest work; the owner runs its first turn.
         fn startQuantum(driver: *evaluator.Driver, blocker: ?state.Blocker) u64 {
             return if (blocker != null or driver.sliced()) 0 else 256;
         }

@@ -97,15 +97,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         try slicedWork(ctx.self, ctx.a, ctx.parent.id, ctx.item.runtime);
                     return ctx.sliced_work.?;
                 }
-                /// Mirrors Execution.suspendedSchedule.
                 fn suspension(ctx: *@This()) !state.Schedule {
                     if (ctx.expected.cancellation != null or
                         ctx.expected.policy.continuation == .owner_scheduled) return .queued;
                     const pumped = if (ctx.command) |issued| issued == .pump else false;
                     return if (!pumped and try ctx.sliced()) .queued else .parked;
                 }
-                /// A pump begins an outer operation; on a sliced work so do the
-                /// owner and a control command.
                 fn begins(ctx: *@This()) !bool {
                     const issued = ctx.command orelse return ctx.sliced();
                     return issued == .pump or (issued == .control and try ctx.sliced());
@@ -528,7 +525,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
 
                 fn held(ctx: *@This(), before: state.WorkPublication) bool {
-                    // A certification hold drops the turn; a refused cut keeps it.
                     const refused = ctx.actual.blocker == .publication_refused;
                     const turn = if (refused) before.outer_operation else null;
                     if (!state.Blocker.held(ctx.actual.blocker) or ctx.execution_changed or

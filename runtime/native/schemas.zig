@@ -510,7 +510,6 @@ fn snapshotSchema(ctx: SchemaContext) !json.Value {
     return snapshot;
 }
 
-/// The refusals counted on a task's root turn at its cut.
 fn refusalSchema(ctx: SchemaContext) !json.Value {
     return shape(ctx.a, &.{
         .{ "error", try text(ctx.a, 1, 128) },

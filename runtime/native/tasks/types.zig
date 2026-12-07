@@ -124,9 +124,6 @@ pub fn readFrozenInputs(a: std.mem.Allocator, value: state.Task, source: anytype
     };
 }
 pub const Admission = struct { receipt: state.Receipt, replayed: bool };
-/// A turn step's admission, or null when the owner keeps the turn in memory
-/// between its slices: nothing was committed, so there is no receipt. Only the
-/// owner, which issues no command, gets null.
 pub const Stepped = ?Admission;
 pub const RecoveryAvailability = struct {
     occurrence: state.Digest,
@@ -181,7 +178,6 @@ pub const Scheduling = struct {
     resident_releases: u64 = 0,
     resident_opens: u64 = 0,
     owner_step_ns_max: u64 = 0,
-    /// Waits before the next try of each refused cut.
     cut_backoffs: @import("cut_refusals.zig").Backoffs = .{},
 };
 pub const attempts_count_default: u32 = 32;
@@ -421,10 +417,7 @@ pub const Active = struct {
     root_control: ?[]u8 = null,
     root_quantum: u64 = 0,
     root_cut_ready: bool = false,
-    /// The root's guest ran since this resident opened its turn.
     advanced: bool = false,
-    /// A work's turn the owner keeps in memory between slices. A write of the
-    /// work discards it; close and host park write it as an outer operation.
     turn: ?Turn = null,
     driver: Resident,
 };
@@ -470,8 +463,6 @@ pub const Residents = struct {
         return null;
     }
 
-    /// The oldest entry, preferring one without an open attempt. A held turn
-    /// is never chosen: `holds` keeps the cache from filling with them.
     pub fn victim(self: *const Residents) usize {
         std.debug.assert(self.count > 0);
         var chosen: ?usize = null;
@@ -485,8 +476,6 @@ pub const Residents = struct {
         return chosen orelse oldest.?;
     }
 
-    /// Whether one more turn may be held in memory, leaving the full cache
-    /// an entry to evict.
     pub fn holds(self: *const Residents) bool {
         var held: usize = 0;
         for (self.entries[0..self.count]) |entry| held += @intFromBool(entry.active.turn != null);

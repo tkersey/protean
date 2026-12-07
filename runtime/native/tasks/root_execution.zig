@@ -147,8 +147,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // further effects; restart uses the old checkpoint and saved reply.
             errdefer self.namespace.fence();
             try probeRootDrive(self);
-            // Nothing is stored yet: a cut that cannot be stored is refused and
-            // its resident, which Kosmos already published, is lost.
             var outcome = data.invocation.decode(data.invocation.Outcome, a, encoded) catch |err|
                 return loseRoot(self, a, initial, root, err);
             defer outcome.deinit();
@@ -209,13 +207,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             root: *evaluator.Root,
             err: anyerror,
         ) !Step {
-            // The owner's own allocation failure is not a refusal of the cut.
             if (err == error.OutOfMemory) return err;
             try root.lose();
             return refuseRoot(self, a, initial, .{ .err = err, .reason = "" });
         }
-        /// Decode a terminal result and bound its client JSON before the
-        /// cut's transaction; the JSON itself is built after the resident goes.
         fn checkRootResult(
             self: *Self,
             a: std.mem.Allocator,

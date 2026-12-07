@@ -1823,7 +1823,6 @@ pub fn HostLoop(comptime Types: type) type {
             if (self.connection.client) |client| {
                 const service = client.service;
                 const slot = self.worker.?;
-                // Placement re-checks are volatile; shutdown never waits on one.
                 if (self.shutdown_at != null)
                     service.rechecks.clear(service.allocator, service.recordingHost());
                 if (self.shutdown_at != null and mode == .cancel and !self.cancelled_owned) {

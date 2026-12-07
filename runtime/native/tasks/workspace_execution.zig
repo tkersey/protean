@@ -22,9 +22,6 @@ const operation = task_types.operation;
 const same = task_types.same;
 const cut_refusals = @import("cut_refusals.zig");
 
-/// The cut's publication, or why it cannot be stored, found before any store
-/// write: Kosmos already published it, so its resident is lost. A guest that
-/// asks for more capacity asks again on retry.
 fn publishedCut(a: std.mem.Allocator, driver: *evaluator.Driver) !evaluator.Driver.Published {
     const published = try driver.publish(a, .none, 0);
     if (published == .refused) return published;
@@ -1236,8 +1233,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             sliced: bool,
             command: ?workspace.PublicationCommand,
         ) state.Schedule {
-            // A sliced turn begun by anything but an explicit pump stays with the
-            // owner until its cut; an explicit pump parks unless the owner runs it.
             const pumped = if (command) |issued| issued == .pump else false;
             return if (value.cancellation != null or
                 value.policy.continuation == .owner_scheduled or
@@ -1248,9 +1243,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             frozen: data.invocation.Control,
             guest_quantum: u64,
         ) bool {
-            // Cancelling a sliced work abandons its unpublished turn and runs from
-            // the last checkpoint, unless the cancellation began that turn: a
-            // cancel, or a reply delivered with no guest quantum before it.
             return value.cancellation != null and !value.cancellation_applied and
                 frozen != .cancel and guest_quantum != 0;
         }
@@ -1312,7 +1304,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             if (progress != .suspended) return error.InvalidRuntimeProgress;
             if (operation_value.command == null and driver.sliced() and self.residents.holds()) {
-                // Between the owner's slices a turn stays in memory.
                 self.active.?.turn = .{
                     .control = try contracts.encodeOwned(
                         data.invocation.Control,
@@ -1338,7 +1329,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_value.command,
             );
         }
-        /// One more slice of a turn the owner holds in memory, if it holds one.
         fn continueTurn(
             self: *Self,
             a: std.mem.Allocator,
@@ -1378,8 +1368,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             return true;
         }
-        /// Write each held turn as a pending outer operation where its state
-        /// must outlive the process; without custody it is dropped instead.
         pub fn flushTurns(self: *Self, a: std.mem.Allocator) !void {
             for (0..task_types.resident_capacity + 2) |_| {
                 const subject = heldTurn(self) orelse return;
@@ -1487,8 +1475,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             native_started: anytype,
             operation_value: GuardOperation,
         ) !Stepped {
-            // Begins a turn under an explicit control, or continues the pending
-            // one under its frozen control, and runs one pausable slice of it.
             var control = explicit;
             var decoded: ?contracts.Decoded(data.invocation.Control) = null;
             defer if (decoded) |*value| value.deinit();
@@ -1555,8 +1541,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .request = pending.value.request,
                     },
                     if (control == .cancel) blk: {
-                        // Only cancel_unknown begins a cancel of an unknown
-                        // delivery; a sliced turn may reach its cut later.
                         if (pending.value.state == .unknown and !unknownIssued(command))
                             break :blk .{ .cancel_unknown = .{
                                 .id = pending.value.state.unknown.id,
@@ -1589,7 +1573,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             work: workspace.Work,
             occurrence_id: state.Digest,
         ) !u64 {
-            // The event whose cancel_unknown command began the pending turn.
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
             var query = try store(self).database.prepare(

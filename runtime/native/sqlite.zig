@@ -248,7 +248,6 @@ pub const Database = opaque {
     pub fn blobLimit(self: *Database) Error!usize {
         return @intCast(c.sqlite3_limit(try self.handle(), c.SQLITE_LIMIT_LENGTH, -1));
     }
-    /// Lower that limit for this connection, as a test of values too large to store.
     pub fn limitLength(self: *Database, bytes: u31) Error!void {
         _ = c.sqlite3_limit(try self.handle(), c.SQLITE_LIMIT_LENGTH, bytes);
     }

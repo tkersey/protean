@@ -171,8 +171,6 @@ fn checkpointed(opened: *Opened, fixture: *base.IdentityFixture, task: [16]u8) !
     );
 }
 
-/// A refused full sync leaves what the platform's primitive leaves: macOS falls back to fsync and
-/// declares degraded durability, while Linux's full sync is fsync, so a refusal refuses the output.
 const falls_back = @import("builtin").os.tag == .macos;
 
 fn refusedExport(witnessed: bool) !void {

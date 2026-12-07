@@ -558,12 +558,10 @@ pub fn Client(comptime Types: type) type {
             );
         }
 
-        /// The refusal a refused resume of the task in `params` reports.
         pub fn refusedResume(self: *Self, a: std.mem.Allocator, params: json.Value) !?json.Value {
             try self.service.namespace.barrier();
             return self.cutRefusal(a, try identifier(16, try field(params, "task_id")));
         }
-        /// The refusals counted on the task's root turn, if any.
         fn cutRefusal(self: *Self, a: std.mem.Allocator, id: state.TaskId) !?json.Value {
             const identity = state.controllerExecutionIdentity(id);
             const store = &self.service.namespace.store;

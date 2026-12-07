@@ -39,6 +39,13 @@ jobs:
         run: bash tools/tiger-style.sh --all "$TIGER_HEAD"
       - name: Verify TigerStyle selection and failure behavior
         run: bash tools/test-tiger-style.sh
+      - name: Reject added comments, std.meta.eql and stray PublicationRefused raisers
+        env:
+          TIGER_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          TIGER_BASE: origin/${{ github.base_ref || 'main' }}
+        run: |
+          bash tools/test-check-added-lines.sh
+          bash tools/check_added_lines.sh "$(git merge-base "$TIGER_BASE" "$TIGER_HEAD")" "$TIGER_HEAD"
       - name: Install uv for the Python type check
         run: command -v uv >/dev/null || pipx install uv==0.13.11
       - name: Type-check every Python file with ty

@@ -643,7 +643,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try placementJoinNotice(self, a, running.job);
                 return true;
             }
-            // A move that waits on re-checks of its turns starts again after them.
             if (self.placement_pending.items.len == 0 or self.rechecks.jobs.items.len != 0)
                 return false;
             for (self.placement_pending.items, 0..) |pending, index| {

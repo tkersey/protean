@@ -35,7 +35,6 @@ pub const Certified = launch.Certified;
 pub const Source = launch.Source;
 pub const slicedRoot = launch.slicedRoot;
 pub const referenceOf = launch.referenceOf;
-/// Test-only publication fault hook; see `launch.refusals`.
 pub fn refusals() *@TypeOf(launch.refusals) {
     return &launch.refusals;
 }

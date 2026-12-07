@@ -1,9 +1,3 @@
-//! Re-checks of sliced guest segments that a placement could not accept on a
-//! proof. The placement queues each such turn and returns PreparationPending;
-//! the owner replays one slice per scheduler step between its other work, in
-//! turn across the queue, so a re-check that never ends delays the others but
-//! never blocks them. The retried command finds the proof, or the refusal.
-//! Nothing here is durable: shutdown and host park drop the queue.
 const std = @import("std");
 const kosmos = @import("kosmos");
 const state = @import("state.zig");
@@ -15,7 +9,6 @@ pub const Recheck = struct {
     key: state.Digest,
     prepared: kosmos.Prepared,
     producer: kosmos.ProducingRoot,
-    /// The segment starts by restoring a checkpoint, or else from an input.
     restore: bool,
     initial: []u8,
     control: []u8,
@@ -30,27 +23,21 @@ const Refusal = struct { key: state.Digest, err: anyerror };
 const Self = @This();
 
 jobs: std.ArrayList(Recheck) = .empty,
-/// The job whose slice runs next: below the job count, or zero.
 cursor: usize = 0,
 refusals: [capacity]?Refusal = @splat(null),
 refusal_next: usize = 0,
-/// Counts deferred segments; a validation that deferred one cannot pass.
 deferred: u64 = 0,
-/// Set only while a placement validates its archive.
 collecting: bool = false,
 alternate: bool = false,
 
 pub const Mark = struct { collecting: bool, deferred: u64 };
 
-/// Collect sliced turns instead of replaying them while a placement validates.
 pub fn collect(self: *Self, on: bool) Mark {
     const mark: Mark = .{ .collecting = self.collecting, .deferred = self.deferred };
     self.collecting = on;
     return mark;
 }
 
-/// Restore the prior mode. A turn deferred since `mark` keeps the placement
-/// pending until the owner has re-checked it.
 pub fn settle(self: *Self, mark: Mark) !void {
     self.collecting = mark.collecting;
     if (self.deferred != mark.deferred) return error.PreparationPending;
@@ -66,26 +53,21 @@ pub fn refusal(self: *const Self, key: state.Digest) ?anyerror {
     return null;
 }
 
-/// Alternate the owner between re-checks and its other work.
 pub fn due(self: *Self) bool {
     if (self.jobs.items.len == 0) return false;
     self.alternate = !self.alternate;
     return self.alternate;
 }
 
-/// The job to step next, in rotation.
 pub fn next(self: *Self) ?*Recheck {
     if (self.jobs.items.len == 0) return null;
     return &self.jobs.items[self.cursor];
 }
 
-/// Keep the job `next` gave queued and step the one after it next.
 pub fn pass(self: *Self) void {
     self.cursor = (self.cursor + 1) % self.jobs.items.len;
 }
 
-/// Retire the job `next` gave. A deterministic failure refuses its segment on
-/// retry; a transient one, which a retry could change, lets it re-check.
 pub fn finish(self: *Self, a: std.mem.Allocator, host: *kosmos.Host, failure: ?anyerror) void {
     const job = self.jobs.orderedRemove(self.cursor);
     if (self.cursor == self.jobs.items.len) self.cursor = 0;

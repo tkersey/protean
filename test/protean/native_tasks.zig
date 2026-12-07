@@ -4367,7 +4367,6 @@ fn refuseOversizeResult(
     const text = try a.alloc(u8, 64 * 1024);
     @memset(text, 0);
     const accepted = try service.submit(a, "oversize-result", .{ .bytes = text });
-    // Every object the turn stores fits; its result's JSON, six bytes a NUL, does not.
     try service.namespace.store.database.limitLength(256 * 1024);
     for (0..4096) |_| {
         if (try service.pump(a) == .idle) break;
@@ -10969,8 +10968,6 @@ const ControllerMicroprogressFixture = struct {
         const id = lost.receipt.task;
         try self.handImportedRoot(id);
         try self.finishPhysicalCut();
-        // The owner loses the cut Kosmos published. A transient refusal keeps
-        // the turn: its first refusal creates the root row that counts it.
         defer evaluator.refusals = .{};
         evaluator.refusals = .{ .err = error.OutOfMemory, .times = 1 };
         try std.testing.expectEqual(.progressed, try self.imported.pump(self.frame));
@@ -12242,8 +12239,6 @@ fn publicationFaultSettledDrive(fixture: *FairSchedulingFixture, id: [16]u8) !vo
     var before = try fixture.service.task(fixture.frame, id);
     defer before.deinit();
     const pending = try fairOccurrence(fixture, id);
-    // A cut Kosmos published and the owner lost is a refusal of the turn,
-    // not a host failure: the transient one changes only its root row.
     defer evaluator.refusals = .{};
     evaluator.refusals = .{ .err = error.OutOfMemory, .times = 1 };
     try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
@@ -13162,7 +13157,6 @@ fn rootRow(
     return saved.value;
 }
 
-/// Pump past refusal waits, keeping the tries, until the turn blocks or commits.
 fn settleRefusal(fixture: *ControllerMicroprogressFixture, id: [16]u8) !native.testing.state.Task {
     for (0..4096) |_| {
         for (&fixture.service.scheduling.cut_backoffs.entries) |*slot| if (slot.*) |*entry| {

@@ -1,9 +1,3 @@
-//! A publication refused at a resident cut is an outcome of the turn that
-//! tried it, never a process failure. The owner counts it on the subject's
-//! own turn row (the root operation, the residual, or the work), retries a
-//! transient refusal of a root or residual a few times in process, and
-//! blocks the subject when a retry cannot help. A reopen of the same turn
-//! under the same premises is refused once the count says a retry cannot help.
 const std = @import("std");
 const kosmos = @import("kosmos");
 const evaluator = @import("protean_evaluator");
@@ -14,13 +8,9 @@ const Sha256 = @import("protean_content").Sha256;
 const task_types = @import("types.zig");
 const Refused = evaluator.Driver.Refused;
 
-/// In-process tries of a transient refusal before the subject blocks.
 pub const retries = 3;
-/// Refusals, or reopens without guest progress, after which a reopen is refused.
 pub const limit = 8;
 
-/// This process's tries of each refused turn and the wait before its next.
-/// Nothing here is durable; with no slot free, the refused subject blocks.
 pub const Backoffs = struct {
     entries: [16]?Entry = @splat(null),
     const Entry = struct { subject: workspace.Subject, until: i96 = 0, tries: u32 = 0 };
@@ -30,8 +20,6 @@ pub const Backoffs = struct {
         return now(io) < held.*.?.until;
     }
 
-    /// Count a try and wait 100 ms doubled per earlier try, at most 5 s.
-    /// False once `retries` tries are spent or no slot is free.
     fn hold(self: *Backoffs, subject: workspace.Subject, io: std.Io) bool {
         const at = now(io);
         const held = self.slot(subject) orelse self.spare(at) orelse return false;
@@ -58,8 +46,6 @@ pub const Backoffs = struct {
         return null;
     }
 
-    /// An empty slot, else one whose wait has passed; its subject's tries
-    /// then start again, still bounded by the durable count.
     fn spare(self: *Backoffs, at: i96) ?*?Entry {
         for (&self.entries) |*held| if (held.* == null) return held;
         for (&self.entries) |*held| if (held.*.?.until <= at) {
@@ -74,8 +60,6 @@ pub const Backoffs = struct {
     }
 };
 
-/// The executable (with the Kosmos it links), profile, controller runtime and
-/// realization a refusal depends on; never a process's epoch, lease or session.
 pub fn premises(value: state.Task) state.Digest {
     var digest: Sha256 = .init(.{});
     digest.update(&value.runtime_identity);
@@ -87,16 +71,12 @@ pub fn premises(value: state.Task) state.Digest {
     return digest.finalResult();
 }
 
-/// A reopen of a refused turn runs it again only while a retry can help.
 pub fn gate(value: state.Task, row: anytype) !void {
     const held = row.refusal orelse return;
     if (!std.meta.eql(held.premises, premises(value))) return;
     if (held.class != .transient or held.count >= limit) return error.PublicationRefused;
 }
 
-/// Count a resume or cancel that reopens a turn in flight. Deaths no refusal
-/// classified end here: after `limit` reopens without guest progress the
-/// turn carries an unclassified refusal, and true says it blocks.
 pub fn reopened(value: state.Task, row: anytype) bool {
     const pending = if (@hasField(@TypeOf(row.*), "pending")) row.pending else row.outer_operation;
     if (pending == null and row.refusal == null) return false;
@@ -112,7 +92,6 @@ pub fn reopened(value: state.Task, row: anytype) bool {
     return true;
 }
 
-/// The turn ended (committed, rejected, restarted or abandoned).
 pub fn settle(row: anytype) void {
     row.refusal = null;
     if (@hasField(@TypeOf(row.*), "reopens")) row.reopens = 0;
@@ -142,14 +121,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_id: ?[]const u8 = null,
             request: state.Digest = @splat(0),
             command: ?workspace.PublicationCommand = null,
-            /// The work as the command left it before its turn ran.
             work: ?workspace.Work = null,
         };
         pub const Outcome = struct { step: task_types.Step, admitted: ?task_types.Admission };
 
-        /// The owner of every refused cut: keep the turn (a live root driver
-        /// rewrites its pending turn, any other leaves it), count the refusal
-        /// on the subject's turn row, then retry after a backoff or block.
         pub fn refuseCut(
             self: *Self,
             a: std.mem.Allocator,
@@ -164,7 +139,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (subject.residual) |id| return refuseResidual(self, a, parent.value, id, refused);
             var saved = try Controller.rootOperation(self, a, parent.value);
             defer if (saved) |*held| held.deinit();
-            // A turn never retained gets its row from its first refusal.
             var operation: state.RootOperation = if (saved) |held| held.value else .{
                 .id = Controller.rootIdentity(parent.value.id),
                 .task = parent.value.id,
@@ -239,14 +213,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var saved = try self.workspaceWork(a, parent.id, id);
             defer saved.deinit();
             var work = saved.value;
-            // As at a certification hold, the command's own changes stand.
             if (command.work) |initial| {
                 work.control_revision = initial.control_revision;
                 work.cancellation = initial.cancellation;
                 if (work.cancellation != null) work.guard = null;
             }
-            // Every write of a work is a publication, so it is never retried
-            // in process: its refusal blocks it at once with its turn kept.
             const record = count(self, subject, &work, refused, parent, false);
             work.blocker = .publication_refused;
             work.schedule = .parked;
@@ -272,9 +243,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             return .{ .step = .waiting, .admitted = admitted };
         }
-        /// A cancel ends a refused root turn: its key is decided, and the
-        /// cancel runs from the last committed checkpoint under a fresh key.
-        /// It counts as a reopen of any other pending turn.
         pub fn cancelPending(self: *Self, a: std.mem.Allocator, value: *state.Task) !void {
             var saved = try Controller.rootOperation(self, a, value.*) orelse return;
             defer saved.deinit();
@@ -293,14 +261,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try active.driver.root.lose();
             try Lifecycle.destroyActive(self);
         }
-        /// A resume of a root turn refused while a retry cannot help.
         pub fn gateResume(self: *Self, a: std.mem.Allocator, value: state.Task) !void {
             var saved = try Controller.rootOperation(self, a, value) orelse return;
             defer saved.deinit();
             try gate(value, saved.value);
         }
-        /// Count a resume as a reopen of each turn in flight, dropping from
-        /// `eligible` what the backstop blocks instead (all, for the root).
         pub fn reopenTurns(
             self: *Self,
             a: std.mem.Allocator,
@@ -327,9 +292,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             eligible.shrinkRetainingCapacity(kept);
         }
-        /// A resume reopens a residual's turn in flight; false when the
-        /// backstop keeps it blocked instead. A work's reopens are not counted:
-        /// a work record changes only by a publication.
         fn reopenChild(
             self: *Self,
             a: std.mem.Allocator,
@@ -355,8 +317,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return !blocks;
         }
         const Counted = struct { refusal: state.CutRefusal, block: bool };
-        /// Count the refusal on the turn row; a count that starts again (the
-        /// turn committed, or its premises changed) starts the tries again.
         fn count(
             self: *Self,
             subject: workspace.Subject,

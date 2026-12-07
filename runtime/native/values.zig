@@ -201,8 +201,6 @@ fn unionFromJson(comptime T: type, a: std.mem.Allocator, value: json.Value) Erro
     return error.InvalidParams;
 }
 
-/// The canonical length of `toJson(T, value)`, counted without building it,
-/// so a result too large to store is found while its resident still lives.
 pub inline fn jsonLength(comptime T: type, value: T) std.Io.Writer.Error!usize {
     @setEvalBranchQuota(100_000);
     if (comptime schemas.isText(T)) return quotedLength(value.bytes);
@@ -227,7 +225,6 @@ pub inline fn jsonLength(comptime T: type, value: T) std.Io.Writer.Error!usize {
                 total += try quotedLength(name) + 1 + try jsonLength(Field, @field(value, name));
             break :fields total;
         },
-        // {"tag":"…","value":…}
         .@"union" => switch (value) {
             inline else => |payload, tag| 17 + try quotedLength(@tagName(tag)) +
                 try jsonLength(@TypeOf(payload), payload),
