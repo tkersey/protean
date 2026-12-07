@@ -129,34 +129,34 @@
   },
   "world": {
     "repository": "tkersey/kosmos",
-    "commit": "39c801f467b3e57a0b65b1c4dcba90f4b87db8d6",
-    "gitTree": "0f9e7bea5f0bf809c6299ae74bc59855fae7acb9",
+    "commit": "5a7efd2889ee316167027228588bf600151af24b",
+    "gitTree": "0da8fabce1639420adac94d0bf26afa8117077ce",
     "version": "10.0.0",
     "source": {
-      "inventorySha256": "3ff62447af393630428cb7d7db75ea3dbaae95795530f4b18fc9bbe139a0b819",
-      "entries": 533,
-      "bytes": 7881137
+      "inventorySha256": "e3b83877ab2bd577a187c19e952ff9ef89286ca7f187c67c8b6cc82fe378103e",
+      "entries": 534,
+      "bytes": 7892560
     },
     "archive": {
-      "url": "https://github.com/tkersey/kosmos/archive/39c801f467b3e57a0b65b1c4dcba90f4b87db8d6.tar.gz",
-      "sha256": "78c8233a914cf2370fd9ff2c794c26ef3052d1adb342728e60e685e29f997744",
-      "bytes": 2056915,
+      "url": "https://github.com/tkersey/kosmos/archive/5a7efd2889ee316167027228588bf600151af24b.tar.gz",
+      "sha256": "5102d2d01ba2ea820e30f42e2d24091cbfa90be88ce5e1362ab74c1578d4c716",
+      "bytes": 2059433,
       "origin": "GitHub commit archive authenticated against the complete Git tree."
     },
     "authentication": "Complete public archive paths, Git blob identities and executable modes authenticated against the recorded Git tree.",
     "package": {
-      "zigHash": "kosmos-10.0.0-vcJNB-P0dQAAxzOz35VQIPTX2vs01EAHeTb43l4x8rVK",
+      "zigHash": "kosmos-10.0.0-vcJNB1IhdgD0IWk6lZJ8x4l5oxrMwIm7jrB6Rb4BTjAE",
       "defaultProfile": "zig-managed",
       "profiles": {
         "zig-managed": {
-          "inventorySha256": "49a7bf6a1a425d371bb9af11679ace7c2faa4c4b8c427c9f95e3c32dcb39ad5a",
-          "entries": 501,
-          "bytes": 7730403
+          "inventorySha256": "2812e228f9e043aa56712557df4f0d4c94e152131ac141e8d3520f37ab77a8b7",
+          "entries": 502,
+          "bytes": 7741778
         },
         "archive-extracted": {
-          "inventorySha256": "c5c30cde782daf321000a47a1d7c930f7e6db9f5d7c68bef617f7740f9b445de",
-          "entries": 501,
-          "bytes": 7730403
+          "inventorySha256": "09e827faf2471f1872e7544354466bd6a0c1636471150883bd04464a0d4178e1",
+          "entries": 502,
+          "bytes": 7741778
         }
       }
     }

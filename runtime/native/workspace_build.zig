@@ -469,6 +469,9 @@ test "semantic derivation distinguishes cancellation and stable refusal from dia
     defer saved.deinit();
     try std.testing.expectEqualStrings("InvalidInput", saved.value.rejected.code.bytes);
     try std.testing.expect(saved.reason.?.bytes.len > 0);
+    const host = try inspectionHost(a, checks);
+    defer destroyHost(host);
+    try std.testing.expectError(error.InvalidInput, admit(host, a, ""));
     try std.testing.expectEqualStrings(kosmos.Diagnostics.refusal(), saved.reason.?.bytes);
     const revised = try encodeOutput(a, saved.value, "another diagnostic");
     defer a.free(revised);

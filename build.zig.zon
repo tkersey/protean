@@ -4,8 +4,8 @@
     .dependencies = .{
         .kosmos = .{
             .lazy = true,
-            .url = "https://github.com/tkersey/kosmos/archive/39c801f467b3e57a0b65b1c4dcba90f4b87db8d6.tar.gz",
-            .hash = "kosmos-10.0.0-vcJNB-P0dQAAxzOz35VQIPTX2vs01EAHeTb43l4x8rVK",
+            .url = "https://github.com/tkersey/kosmos/archive/5a7efd2889ee316167027228588bf600151af24b.tar.gz",
+            .hash = "kosmos-10.0.0-vcJNB1IhdgD0IWk6lZJ8x4l5oxrMwIm7jrB6Rb4BTjAE",
         },
         .horos = .{
             .lazy = true,
