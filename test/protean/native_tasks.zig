@@ -5385,7 +5385,9 @@ fn failSealOfDispatch(
             durability.Testing.active = &trace;
             defer durability.Testing.active = null;
             try std.testing.expectError(error.StorageUnavailable, session.advance(a));
-            try std.testing.expectEqual(0, trace.refuse.count());
+            const drains = @import("builtin").os.tag.isDarwin();
+            const left: @TypeOf(trace.refuse) = if (drains) .empty else .initOne(.witness);
+            try std.testing.expect(left.eql(trace.refuse));
         },
     }
 }
