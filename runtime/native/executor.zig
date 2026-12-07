@@ -35,6 +35,7 @@ pub const Execution = launch.Execution;
 pub const Certified = launch.Certified;
 pub const Source = launch.Source;
 pub const slicedRoot = launch.slicedRoot;
+pub const transient = launch.transient;
 pub const referenceOf = launch.referenceOf;
 pub fn refusals() *@TypeOf(launch.refusals) {
     return &launch.refusals;

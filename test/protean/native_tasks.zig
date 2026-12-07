@@ -13264,18 +13264,38 @@ test "root cut refusal: a transient one that clears commits under the turn's ori
     defer fixture.deinit();
     defer clearInjections();
     const id = try refusedOwner(&fixture, .{ .kosmos = error.Busy }, 2);
-    const attempt = (try rootRow(&fixture.namespace, fixture.frame, id)).pending.?.attempt.?;
+    const frame = fixture.frame;
+    const owner = fixture.service.certifier.?;
+    const attempt = (try rootRow(&fixture.namespace, frame, id)).pending.?.attempt.?;
+    const pair: native.certification.Pair =
+        .{ .artifact = attempt.artifact, .compiler = attempt.compiler, .code = attempt.code };
+    const before = try owner.pairState(pair);
     const settled = try settleRefusal(&fixture, id);
     try std.testing.expectEqual(2, injectedFired());
     try std.testing.expectEqual(null, settled.blocker);
     try std.testing.expectEqual(1, settled.execution_revision);
-    try std.testing.expectEqual(null, (try rootRow(&fixture.namespace, fixture.frame, id)).cut);
+    try std.testing.expectEqual(null, (try rootRow(&fixture.namespace, frame, id)).cut);
+    const after = try owner.pairState(pair);
+    try std.testing.expectEqual(before.ordinal + 1, after.ordinal);
+    try std.testing.expectEqual(before.publications + 1, after.publications);
+    try std.testing.expectEqual(before.refusals, after.refusals);
+    try std.testing.expectEqual(before.overflow, after.overflow);
     const key: native.certification.Id =
         .{ .issuer = attempt.issuer, .sequence = attempt.sequence };
-    var published = false;
-    for (try fixture.service.certifier.?.jobs(fixture.frame)) |job|
-        published = published or contracts.eql(job.key, key);
-    try std.testing.expect(published);
+    var published: ?native.certification.Job = null;
+    for (try owner.jobs(frame)) |job| if (contracts.eql(job.key, key)) {
+        try std.testing.expectEqual(null, published);
+        published = job;
+    };
+    try std.testing.expectEqual(.publication, published.?.outcome);
+    try std.testing.expectEqual(after.ordinal, published.?.ordinal);
+    try std.testing.expect(try fixture.service.certify());
+    try std.testing.expect(try fixture.service.certify());
+    try std.testing.expect(!try fixture.service.certify());
+    const compared = try owner.pairState(pair);
+    try std.testing.expectEqual(compared.publications, compared.agreements);
+    try std.testing.expectEqual(0, compared.incomplete);
+    try std.testing.expectEqual(0, compared.fenced);
 }
 
 test "root cut refusal: transient ones block after three tries and refuse a resume after eight" {

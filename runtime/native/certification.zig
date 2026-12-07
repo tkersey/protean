@@ -709,10 +709,7 @@ pub fn deferrable(err: anyerror) bool {
 }
 
 pub fn cutClass(err: anyerror) state.CutClass {
-    return switch (kosmos.Scope.code(err)) {
-        error.OutOfMemory, error.Busy, error.RegistryFull => .transient,
-        else => .deterministic,
-    };
+    return if (evaluator.transient(err)) .transient else .deterministic;
 }
 
 pub fn matchesAttempt(verdict: Verdict, key: Key, pair: Pair) bool {

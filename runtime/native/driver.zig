@@ -206,6 +206,12 @@ fn physical(err: anyerror) bool {
         else => false,
     };
 }
+pub fn transient(err: anyerror) bool {
+    return switch (kosmos.Scope.code(err)) {
+        error.OutOfMemory, error.Busy, error.RegistryFull => true,
+        else => false,
+    };
+}
 pub const Owned = struct { certifier: Certifier, subject: Subject };
 pub const Execution = union(enum) {
     certified: Owned,
@@ -1181,6 +1187,7 @@ pub const Driver = opaque {
             _ = try self.overflowed(err);
             return;
         }
+        if (transient(err)) return;
         const armed = owner.armed;
         const attempt = try self.evidence(owner.parent);
         defer if (armed != null) self.relinquish();
