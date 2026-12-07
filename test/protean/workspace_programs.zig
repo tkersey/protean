@@ -5352,12 +5352,144 @@ test "workspace commands abandon a refused packaged work's turn on cancel" {
     try withContextOwner(refusedPackagedCancel);
 }
 
+test "workspace commands abandon a refused packaged work's turn when its cancel turn suspends" {
+    try withContextOwner(refusedPackagedCancelSuspends);
+}
+
 test "workspace commands block a one-call work whose outcome needs capacity" {
     try withContextOwner(capacityWork);
 }
 
 test "workspace commands keep a transient refusal's class inside the refusal scope" {
     try withContextOwner(scopedTransientWork);
+}
+
+test "workspace commands keep a refused turn's count and class across guest progress" {
+    try withContextOwner(progressKeepsRefusal);
+}
+
+test "workspace validation refuses a cut record changed outside a resume or refusal" {
+    try withContextOwner(forgedCutWork);
+}
+
+fn progressKeepsRefusal(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const sliced = try authoredSliced(fixture, authored, "kept-refusal");
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .times = 1 };
+    for (0..1 << 14) |pumps| {
+        if (refusals.fired != 0) break;
+        const operation = try std.fmt.allocPrint(a, "kept-refusal-{d}", .{pumps});
+        try pumpSlice(service, a, sliced.task, sliced.work, operation);
+    } else return error.UnfinishedWork;
+    const refused = (try service.workspaceWork(a, sliced.task, sliced.work)).value;
+    const record = refused.cut.?;
+    try std.testing.expectEqual(.transient, record.class.?);
+    const progressed = for (0..1 << 14) |pumps| {
+        const operation = try std.fmt.allocPrint(a, "kept-refusal-progress-{d}", .{pumps});
+        try pumpQuantum(service, a, sliced.task, sliced.work, operation, 1);
+        const work = (try service.workspaceWork(a, sliced.task, sliced.work)).value;
+        try std.testing.expect(!work.terminal());
+        if (!contracts.eql(work.outer_operation, refused.outer_operation)) break work;
+    } else return error.UnfinishedWork;
+    try std.testing.expect(progressed.outer_operation != null);
+    const kept = progressed.cut.?;
+    try std.testing.expectEqual(record.refusals, kept.refusals);
+    try std.testing.expectEqual(record.class, kept.class);
+    try std.testing.expectEqual(record.premises, kept.premises);
+    try std.testing.expectEqualStrings("Busy", kept.@"error".text());
+    try std.testing.expectEqual(0, kept.reopens);
+    try service.validateWorkspace(a, sliced.task);
+}
+
+fn forgedCutWork(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const sliced = try authoredSliced(fixture, authored, "forged-cut");
+    try pumpSlice(service, a, sliced.task, sliced.work, "forged-cut-slice");
+    const work = (try service.workspaceWork(a, sliced.task, sliced.work)).value;
+    try std.testing.expect(work.outer_operation != null and work.cut == null);
+    try service.validateWorkspace(a, sliced.task);
+    var facts = try service.prepareWorkspaceValidation(sliced.task);
+    defer facts.deinit();
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try forgeLastCut(service, a, work, .{ .premises = @splat(1), .reopens = 1 });
+    var manifest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(service.assets.manifest, &manifest, .{});
+    const index = try store.archiveIndex(a, sliced.task, .{
+        .digest = manifest,
+        .bytes = service.assets.manifest.len,
+    });
+    try std.testing.expectError(
+        error.InvalidArchive,
+        service.validateWorkspaceRecordsPrepared(a, sliced.task, index.records.items, &facts),
+    );
+}
+
+fn forgeLastCut(
+    service: anytype,
+    a: std.mem.Allocator,
+    work: native.workspace.Work,
+    cut: native.testing.state.CutRecord,
+) !void {
+    const store = &service.namespace.store;
+    var events = try store.database.prepare(
+        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WHE" ++
+            "RE e.task=? AND e.seq=?",
+        &.{ .{ .blob = &work.task }, .{ .integer = @intCast(work.event_watermark) } },
+    );
+    defer events.deinit();
+    try std.testing.expect(try events.step() == .row);
+    const event_value = (try contracts.decodeOwned(
+        native.testing.state.Event,
+        a,
+        try events.bytes(0),
+    )).value;
+    for (event_value.workspace_publications.items) |item| {
+        if (!contracts.eql(item.work, work.id)) continue;
+        var snapshot = (try contracts.decodeOwned(
+            native.workspace.WorkObservation,
+            a,
+            try store.acquiredObject(a, item.observation, null),
+        )).value;
+        snapshot.work.cut = cut;
+        const rewritten = try store.putObject(
+            try contracts.encodeOwned(native.workspace.WorkObservation, a, snapshot),
+        );
+        try replaceObservationReceipts(store, a, work.task, item.observation, rewritten);
+        try replaceWorkPublicationEvent(
+            store,
+            a,
+            work.task,
+            work.id,
+            work.event_watermark,
+            rewritten,
+        );
+        var forged = work;
+        forged.cut = cut;
+        return store.putRecord(native.workspace.Work, "workspace_work", work.id, work.task, forged);
+    }
+    return error.MissingPublication;
 }
 
 fn pumpRefused(
@@ -5384,6 +5516,17 @@ fn pumpSlice(
     id: [32]u8,
     operation: []const u8,
 ) !void {
+    return pumpQuantum(service, a, task, id, operation, 256);
+}
+
+fn pumpQuantum(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    operation: []const u8,
+    quantum: u64,
+) !void {
     const work = (try service.workspaceWork(a, task, id)).value;
     _ = try service.workspacePump(a, operation, task, .{
         .expected = .{
@@ -5391,7 +5534,7 @@ fn pumpSlice(
             .execution_revision = work.execution_revision,
             .control_revision = work.control_revision,
         },
-        .base_quantum = 256,
+        .base_quantum = quantum,
     });
 }
 
@@ -5428,6 +5571,61 @@ fn refusedPackagedCancel(fixture: anytype) !void {
     try std.testing.expectEqual(.deterministic, work.cut.?.class.?);
     try cancelRevoked(service, a, task, id);
     const ended = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.cancelled, ended.outcome_kind);
+    try std.testing.expectEqual(1, refusals.fired);
+    try service.validateWorkspace(a, task);
+}
+
+fn refusedPackagedCancelSuspends(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "suspended-cancel")).id;
+    try parkAtOuterOperation(service, a, task, id);
+    const parked = (try service.workspaceWork(a, task, id)).value;
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 1 };
+    _ = try service.workspaceControl(
+        a,
+        "suspended-cancel-control",
+        task,
+        id,
+        parked.execution_revision,
+        parked.control_revision,
+        .{ .cancel = .{ .bytes = "policy revoked" } },
+    );
+    for (0..64) |pumps| {
+        if (refusals.fired != 0) break;
+        const operation = try std.fmt.allocPrint(a, "suspended-cancel-{d}", .{pumps});
+        try pumpSlice(service, a, task, id, operation);
+    } else return error.UnfinishedWork;
+    const refused = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.deterministic, refused.cut.?.class.?);
+    try std.testing.expect(refused.outer_operation != null);
+    _ = try service.workspacePump(a, "suspended-cancel-turn", task, .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = refused.execution_revision,
+            .control_revision = refused.control_revision,
+        },
+        .base_quantum = 1,
+    });
+    const suspended = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(!suspended.terminal());
+    try std.testing.expect(suspended.outer_operation != null);
+    try std.testing.expect(!contracts.eql(suspended.outer_operation, refused.outer_operation));
+    try std.testing.expectEqual(null, suspended.cut);
+    const ended = (try pumpFinished(service, a, task, id, 256)).work;
     try std.testing.expectEqual(.cancelled, ended.outcome_kind);
     try std.testing.expectEqual(1, refusals.fired);
     try service.validateWorkspace(a, task);
