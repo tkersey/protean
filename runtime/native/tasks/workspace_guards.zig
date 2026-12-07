@@ -11,6 +11,7 @@ const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
 const task_types = @import("types.zig");
 const Admission = task_types.Admission;
+const Stepped = task_types.Stepped;
 const GuardOperation = task_types.GuardOperation;
 const GuardRetention = task_types.GuardRetention;
 const Work = task_types.Work;
@@ -640,7 +641,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_id: ?[]const u8,
             request: state.Digest,
             command: ?workspace.PublicationCommand,
-        ) !Admission {
+        ) !Stepped {
             const operation_value: GuardOperation = .{
                 .operation_id = operation_id,
                 .request = request,
@@ -668,7 +669,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     base_quantum,
                     operation_value,
                 );
-            return workspaceGuardCandidateAdvance(
+            return try workspaceGuardCandidateAdvance(
                 self,
                 a,
                 parent,
@@ -809,7 +810,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             encoded: []const u8,
             base_quantum: u64,
             operation_value: GuardOperation,
-        ) !Admission {
+        ) !Stepped {
             var work = initial;
             const guard = &work.guard.?;
             var provisional = work;
@@ -873,7 +874,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             driver: *evaluator.Driver,
             elapsed: u64,
             operation_value: GuardOperation,
-        ) !Admission {
+        ) !Stepped {
             var work = initial;
             const guard = &work.guard.?;
             const started = std.Io.Clock.awake.now(self.io);
@@ -897,7 +898,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!agrees) {
                 try retire(self, a);
                 guard.disposition = .diverged;
-                return workspaceGuardRetain(self, a, parent, work, encoded, .{}, operation_value);
+                return try workspaceGuardRetain(
+                    self,
+                    a,
+                    parent,
+                    work,
+                    encoded,
+                    .{},
+                    operation_value,
+                );
             }
             errdefer self.namespace.fence();
             return workspaceFinish(

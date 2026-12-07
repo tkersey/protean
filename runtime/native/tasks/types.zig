@@ -124,6 +124,10 @@ pub fn readFrozenInputs(a: std.mem.Allocator, value: state.Task, source: anytype
     };
 }
 pub const Admission = struct { receipt: state.Receipt, replayed: bool };
+/// A turn step's admission, or null when the owner keeps the turn in memory
+/// between its slices: nothing was committed, so there is no receipt. Only the
+/// owner, which issues no command, gets null.
+pub const Stepped = ?Admission;
 pub const RecoveryAvailability = struct {
     occurrence: state.Digest,
     attempt: state.Digest,

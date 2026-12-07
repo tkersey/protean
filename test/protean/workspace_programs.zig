@@ -5416,9 +5416,11 @@ fn authoredOwnerTurn(fixture: anytype) !void {
     try std.testing.expectEqual(.queued, started.schedule);
     try std.testing.expectEqual(.explicit_only, started.policy.continuation);
     const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, @TypeOf(service.*));
-    const Execution =
-        native.testing.workspace_execution.Operations(ContextTypes, @TypeOf(service.*));
     const reference = try startedWork(service, a, task, start, "owner-reference");
+    const uninterrupted = try explicitPumps(service, a, task, reference, turnFinished);
+    // The task's own worker step goes unsent: the task stays live with no
+    // attempt out, so close and park succeed while the owner holds a turn.
+    try service.completeWork(a, owned.held, .not_sent);
     // The owner begins the explicit_only first turn and keeps it in memory
     // past a slice: the work's durable state stays at its checkpoint.
     const held = try ownerHolds(service, a, task, id);
@@ -5429,29 +5431,72 @@ fn authoredOwnerTurn(fixture: anytype) !void {
     try std.testing.expect(!holdsTurn(service, task, id));
     try std.testing.expectEqualDeep(held, (try service.workspaceWork(a, task, id)).value);
     _ = try ownerHolds(service, a, task, id);
-    // Shutdown writes a held turn as the work's pending outer operation.
-    try Execution.flushTurns(service, a);
-    try std.testing.expect(!holdsTurn(service, task, id));
-    const pending = (try service.workspaceWork(a, task, id)).value;
-    try std.testing.expectEqual(@as(u64, 1), pending.execution_revision);
-    try std.testing.expect(pending.outer_operation != null);
-    try std.testing.expectEqual(.queued, pending.schedule);
-    const turned = try ownerSteps(service, a, task, id, turnFinished);
-    try std.testing.expectEqual(@as(u64, 2), turned.execution_revision);
-    try std.testing.expectEqual(null, turned.outer_operation);
-    try std.testing.expectEqual(.parked, turned.schedule);
-    try std.testing.expect(turned.guest_work != 0);
-    // The recovered turn ends where an uninterrupted one does.
-    const uninterrupted = try ownerSteps(service, a, task, reference, turnFinished);
-    try std.testing.expectEqualDeep(uninterrupted.checkpoint, turned.checkpoint);
-    try std.testing.expectEqualDeep(uninterrupted.outcome, turned.outcome);
-    try std.testing.expectEqual(uninterrupted.guest_work, turned.guest_work);
-    try settleValidation(service, a, owned.held);
+    // Close writes a held turn as the work's pending outer operation, which
+    // the reopened owner resumes to the uninterrupted turn's result.
+    const live = service.profile;
+    try reopenSharing(fixture);
+    service.profile = live;
+    const pending = try expectFlushed(service, a, task, id, uninterrupted);
+    // So does a shutdown that parks.
+    const second = try startedWork(service, a, task, start, "owner-second");
+    _ = try ownerHolds(service, a, task, second);
+    try shutdownStep(service, fixture.application, .park);
+    _ = try expectFlushed(service, a, task, second, uninterrupted);
     // A turn run in this process leaves its segment proof: no replay.
     const replays = service.guest_segment_replays;
     try service.validateWorkspace(a, task);
     try std.testing.expectEqual(replays, service.guest_segment_replays);
     try expectFrozenControlRefused(service, a, task, pending);
+}
+
+/// Checks that the work's held turn was written as its pending outer
+/// operation, then pumps that turn to its cut and compares it with `expected`.
+fn expectFlushed(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    expected: native.workspace.Work,
+) !native.workspace.Work {
+    try std.testing.expect(!holdsTurn(service, task, id));
+    const pending = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(@as(u64, 1), pending.execution_revision);
+    try std.testing.expect(pending.outer_operation != null);
+    try std.testing.expectEqual(.queued, pending.schedule);
+    const turned = try explicitPumps(service, a, task, id, turnFinished);
+    try std.testing.expectEqual(@as(u64, 2), turned.execution_revision);
+    try std.testing.expectEqual(null, turned.outer_operation);
+    try std.testing.expect(turned.guest_work != 0);
+    try std.testing.expectEqualDeep(expected.checkpoint, turned.checkpoint);
+    try std.testing.expectEqualDeep(expected.outcome, turned.outcome);
+    try std.testing.expectEqual(expected.guest_work, turned.guest_work);
+    return pending;
+}
+
+/// Explicit pumps of one turn slice each, until `done` holds for the work.
+fn explicitPumps(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    done: fn (native.workspace.Work) bool,
+) !native.workspace.Work {
+    for (0..64) |pumps| {
+        const current = (try service.workspaceWork(a, task, id)).value;
+        if (done(current)) return current;
+        _ = try service.workspacePump(a, try std.fmt.allocPrint(a, "turn-{x}-{d}", .{
+            id[0..4],
+            pumps,
+        }), task, .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = current.execution_revision,
+                .control_revision = current.control_revision,
+            },
+            .base_quantum = native.evaluator.turn_slice,
+        });
+    }
+    return error.UnfinishedWork;
 }
 
 fn expectFrozenControlRefused(
@@ -5691,19 +5736,12 @@ fn spinTurns(
     const seeded = (try service.workspaceWork(a, task, seed.receipt.workspace.?)).value;
     const start = try authoredStart(service, a, spinning, seeded, authored);
     const id = try startedWork(service, a, task, start, "recheck-spin");
-    for (0..64) |pumps| {
-        const current = (try service.workspaceWork(a, task, id)).value;
-        if (current.execution_revision > 3 and current.outer_operation == null) return id;
-        _ = try service.workspacePump(a, try std.fmt.allocPrint(a, "spin-{d}", .{pumps}), task, .{
-            .expected = .{
-                .work = try workspaceRef(a, .work, id),
-                .execution_revision = current.execution_revision,
-                .control_revision = current.control_revision,
-            },
-            .base_quantum = native.evaluator.turn_slice,
-        });
-    }
-    return error.UnfinishedWork;
+    _ = try explicitPumps(service, a, task, id, threeTurns);
+    return id;
+}
+
+fn threeTurns(work: native.workspace.Work) bool {
+    return work.execution_revision > 3 and work.outer_operation == null;
 }
 
 fn recheckRotation(
@@ -5752,8 +5790,13 @@ fn recheckRotation(
     rechecks.refusals = @splat(null);
 }
 
-/// One step of host shutdown that cancels: it must not wait on re-checks.
-fn shutdownStep(service: anytype, application: *native.discovery.Application) !void {
+/// One step of host shutdown: it must not wait on re-checks, and it parks
+/// the service at once when `mode` parks.
+fn shutdownStep(
+    service: anytype,
+    application: *native.discovery.Application,
+    mode: anytype,
+) !void {
     const parent = std.testing.allocator;
     var session = try native.Session(ContextTypes).init(service);
     defer support.expectCleanup(session.deinit());
@@ -5763,7 +5806,7 @@ fn shutdownStep(service: anytype, application: *native.discovery.Application) !v
         .instance = "recheck-shutdown",
         .artifact_identity = @splat(0),
         .client = &client,
-        .shutdown = .cancel,
+        .shutdown = mode,
     };
     var transport = try native.testing.Transport.init(parent, service.io, connection.limits);
     defer transport.deinit();
@@ -5779,7 +5822,7 @@ fn shutdownStep(service: anytype, application: *native.discovery.Application) !v
     };
     var frame = std.heap.ArenaAllocator.init(parent);
     defer frame.deinit();
-    try loop.progress(frame.allocator(), start, .cancel);
+    try loop.progress(frame.allocator(), start, mode);
 }
 
 fn recheckFreeze(
@@ -5820,7 +5863,7 @@ fn recheckFreeze(
     try std.testing.expectEqual(queued, service.rechecks.jobs.items.len);
     try std.testing.expectEqualDeep(answered, service.namespace.store.head);
     // Shutdown drops the re-checks, as does host park.
-    try shutdownStep(service, application);
+    try shutdownStep(service, application, .cancel);
     try std.testing.expectEqual(@as(usize, 0), service.rechecks.jobs.items.len);
     try std.testing.expectError(
         error.PreparationPending,

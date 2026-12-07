@@ -13,6 +13,7 @@ const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
 const task_types = @import("types.zig");
 const Admission = task_types.Admission;
+const Stepped = task_types.Stepped;
 const GuardOperation = task_types.GuardOperation;
 const SelectedRuntime = task_types.SelectedRuntime;
 const Step = task_types.Step;
@@ -1044,7 +1045,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
             )) |admitted| return admitted;
             work.value.control_revision = try std.math.add(u64, work.value.control_revision, 1);
-            return workspacePumpWork(
+            return try workspacePumpWork(
                 self,
                 a,
                 parent.value,
@@ -1053,7 +1054,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_id,
                 request,
                 .{ .pump = command },
-            );
+            ) orelse error.InvalidState;
         }
         pub fn trialControlReady(value: workspace.ControlObservation) bool {
             return value.trial and
@@ -1241,7 +1242,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             base_quantum: u64,
             native_started: anytype,
             operation_value: GuardOperation,
-        ) !Admission {
+        ) !Stepped {
             errdefer self.namespace.fence();
             const progress = try driver.pump(base_quantum);
             const elapsed = std.math.cast(
@@ -1279,10 +1280,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .quantum = guest_quantum,
                     .elapsed = elapsed,
                 };
-                // It commits nothing; owner steps pass no command and drop it.
-                return .{ .receipt = undefined, .replayed = true };
+                return null;
             }
-            return workspaceSuspendPump(
+            return try workspaceSuspendPump(
                 self,
                 a,
                 parent,
@@ -1390,7 +1390,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_id: ?[]const u8,
             request: state.Digest,
             command: ?workspace.PublicationCommand,
-        ) !Admission {
+        ) !Stepped {
             if (initial.cancellation == null)
                 try requireRuntimePolicy(self, a, initial.task, initial.runtime);
             try requireCustody(self, a, initial.task, initial.id);
@@ -1444,7 +1444,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             base_quantum: u64,
             native_started: anytype,
             operation_value: GuardOperation,
-        ) !Admission {
+        ) !Stepped {
             // Begins a turn under an explicit control, or continues the pending
             // one under its frozen control, and runs one pausable slice of it.
             var control = explicit;
@@ -1584,7 +1584,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_id: ?[]const u8,
             request: state.Digest,
             command: ?workspace.PublicationCommand,
-        ) !Admission {
+        ) !Stepped {
             if (initial.cancellation == null)
                 try requireRuntimePolicy(self, a, initial.task, initial.runtime);
             try requireCustody(self, a, initial.task, initial.id);
@@ -1640,7 +1640,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             driver: *evaluator.Driver,
             control: data.invocation.Control,
             operation_value: GuardOperation,
-        ) !Admission {
+        ) !Stepped {
             _ = try workspaceConsumed(self, a, parent, initial, control, operation_value.command);
             const native_started = std.Io.Clock.awake.now(self.io);
             const publication =
@@ -1766,7 +1766,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_id: ?[]const u8,
             request: state.Digest,
             command: ?workspace.PublicationCommand,
-        ) !Admission {
+        ) !Stepped {
             var decision = try cuts.begin(Types, self, a, .{
                 .task = initial.task,
                 .work = initial.id,
@@ -1779,7 +1779,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             });
             defer decision.deinit();
             defer store(self).rollback();
-            if (decision == .hold or decision == .retry) return holdWorkspace(
+            if (decision == .hold or decision == .retry) return try holdWorkspace(
                 self,
                 a,
                 parent,
@@ -1799,7 +1799,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 request,
                 command,
             );
-            return commitWorkspaceCut(
+            return try commitWorkspaceCut(
                 self,
                 a,
                 parent,

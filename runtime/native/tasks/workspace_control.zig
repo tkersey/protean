@@ -165,7 +165,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         null,
                     );
                     defer a.free(reply);
-                    return workspaceAdvance(
+                    return try workspaceAdvance(
                         self,
                         a,
                         parent,
@@ -174,10 +174,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         operation_id,
                         request,
                         publication_command,
-                    );
+                    ) orelse error.InvalidState;
                 }
             }
-            return workspaceAdvance(
+            return try workspaceAdvance(
                 self,
                 a,
                 parent,
@@ -186,7 +186,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_id,
                 request,
                 publication_command,
-            );
+            ) orelse error.InvalidState;
         }
         fn workspaceAdvanceControl(
             self: *Self,
@@ -217,7 +217,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     null,
                 );
                 defer a.free(reply);
-                return workspaceAdvance(
+                return try workspaceAdvance(
                     self,
                     a,
                     parent,
@@ -226,9 +226,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     operation_id,
                     request,
                     publication_command,
-                );
+                ) orelse error.InvalidState;
             }
-            return workspaceAdvance(
+            return try workspaceAdvance(
                 self,
                 a,
                 parent,
@@ -237,7 +237,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_id,
                 request,
                 publication_command,
-            );
+            ) orelse error.InvalidState;
         }
         fn workspaceDelegateControl(
             self: *Self,
@@ -347,7 +347,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (value.cancellation == null) value.cancellation = command.cancel;
                     value.control_revision = try std.math.add(u64, value.control_revision, 1);
                 }
-                return workspacePumpWork(
+                return try workspacePumpWork(
                     self,
                     a,
                     parent,
@@ -356,7 +356,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     operation_id,
                     request,
                     publication_command,
-                );
+                ) orelse error.InvalidState;
             }
             if (command == .cancel) return workspaceCancelControl(
                 self,
@@ -407,7 +407,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             child.guard = null;
             if (child.cancellation == null) child.cancellation = reason;
             child.control_revision = try std.math.add(u64, child.control_revision, 1);
-            return workspaceAdvance(
+            return try workspaceAdvance(
                 self,
                 a,
                 parent,
@@ -416,7 +416,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_id,
                 request,
                 command,
-            );
+            ) orelse error.InvalidState;
         }
         pub fn workspaceControl(
             self: *Self,
