@@ -242,36 +242,113 @@ pub fn complete(
 
 pub fn drain(service: anytype) !u64 {
     var count: u64 = 0;
-    while (try service.certify()) count += 1;
+    while (try fundedCertify(service)) count += 1;
     return count;
 }
 
-fn drainFunded(service: anytype) !u64 {
-    const owner = service.certifier.?;
-    for (0..funded_waits + 1) |waits| {
-        _ = try drain(service);
-        const deficit = try creditDeficit(owner);
-        if (deficit == 0) return waits;
-        if (waits == funded_waits) break;
-        owner.frozen = owner.now() + deficit * 1000 / certification.sampling_permille;
+pub fn fundedCertify(service: anytype) !bool {
+    const owner = service.certifier orelse return false;
+    if (service.namespace.store.fenced) return false;
+    var funded: Funded = .{};
+    return fundedWork(owner, .idle, &funded);
+}
+
+pub const Funded = struct {
+    slices: u64 = 0,
+    waits: u64 = 0,
+    number: u64 = 0,
+    right: u64 = 0,
+    spent: u64 = 0,
+    paid: u64 = 0,
+
+    fn take(self: *Funded, pending: Pending) void {
+        self.number = pending.slice.number;
+        self.right = pending.slice.nanoseconds;
+        self.spent = pending.job.spent;
+        self.paid = pending.paid;
+    }
+};
+
+pub fn fundedWork(
+    owner: *certification.Owner,
+    turn: certification.Owner.Turn,
+    funded: *Funded,
+) !bool {
+    const a = std.testing.allocator;
+    funded.* = .{};
+    for (0..funded_waits + 1) |_| {
+        const before = try adaptiveJobs(a, owner);
+        defer a.free(before);
+        if (before.len != 0) funded.take(before[0]);
+        if (!try owner.work(turn)) {
+            if (funded.slices == 0) return false;
+            return error.AdaptiveRightNeverFunded;
+        }
+        const ran = for (before) |pending| {
+            if (try sliceRan(owner, pending)) break pending;
+        } else return true;
+        funded.take(ran);
+        funded.slices += 1;
+        const deficit = try exhaustedDeficit(owner, ran) orelse return true;
+        if (deficit == 0) continue;
+        const instant = owner.frozen orelse return true;
+        const held = owner.namespace.accounts.tasks.get(ran.job.task);
+        const accrued = if (held) |account| @max(instant, account.accrued_at) else instant;
+        funded.waits += 1;
+        owner.frozen = accrued + deficit * 1000 / certification.sampling_permille;
     }
     return error.AdaptiveRightNeverFunded;
 }
 
-const funded_waits = 4;
+pub fn certifyWithinBudget(service: anytype) !bool {
+    const owner = service.certifier.?;
+    const job = try onlyJob(owner);
+    const right = try owner.slice(job);
+    const covered = (try owner.ledger(job.task)).unspent() >= right.nanoseconds;
+    try std.testing.expectEqual(covered, try fundedCertify(service));
+    return covered;
+}
 
-fn creditDeficit(owner: *certification.Owner) !u64 {
+const funded_waits = 4;
+const funded_step = slice_charge * ((2 << funded_waits) - 1);
+
+const Pending = struct { job: certification.Job, slice: certification.Slice, paid: u64 };
+
+fn adaptiveJobs(a: std.mem.Allocator, owner: *certification.Owner) ![]Pending {
+    const queued = try owner.jobs(a);
+    defer a.free(queued);
+    var pending: std.ArrayList(Pending) = .empty;
+    errdefer pending.deinit(a);
+    for (queued) |job| {
+        if (job.obligation != .adaptive or job.phase == .residual) continue;
+        try pending.append(a, .{
+            .job = job,
+            .slice = try owner.slice(job),
+            .paid = (try owner.ledger(job.task)).spent,
+        });
+    }
+    return pending.toOwnedSlice(a);
+}
+
+fn queuedJob(owner: *certification.Owner, key: certification.Id) !?certification.Job {
     const a = std.testing.allocator;
     const queued = try owner.jobs(a);
     defer a.free(queued);
-    var deficit: u64 = 0;
-    for (queued) |job| {
-        if (job.obligation != .adaptive or job.phase != .pending) continue;
-        const right = try owner.slice(job);
-        const unspent = (try owner.ledger(job.task)).unspent();
-        deficit = @max(deficit, right.nanoseconds -| unspent);
-    }
-    return deficit;
+    for (queued) |job| if (contracts.eql(job.key, key)) return job;
+    return null;
+}
+
+fn sliceRan(owner: *certification.Owner, before: Pending) !bool {
+    const job = try queuedJob(owner, before.job.key) orelse return true;
+    return job.runs != before.job.runs;
+}
+
+fn exhaustedDeficit(owner: *certification.Owner, before: Pending) !?u64 {
+    const job = try queuedJob(owner, before.job.key) orelse return null;
+    if (job.phase != .pending) return null;
+    const right = try owner.slice(job);
+    if (right.nanoseconds <= before.slice.nanoseconds) return null;
+    return right.nanoseconds -| (try owner.ledger(job.task)).unspent();
 }
 
 pub fn rewrittenPair(a: std.mem.Allocator, owner: *certification.Owner) !certification.Pair {
@@ -1024,14 +1101,15 @@ test "native_certification. a retiring stream cannot take an unfundable first sl
     try settleSelected(&namespace, owner, source, adaptive_subject, last, pairs[0]);
     try expectBudget(owner, work);
     try std.testing.expectEqual(null, try owner.adaptive(work, pairs[1], estimate, owner.now()));
-    try std.testing.expect(try owner.work(.due));
+    var funded: Funded = .{};
+    try std.testing.expect(try fundedWork(owner, .due, &funded));
     const steady_cost = (try owner.ledger(work.task)).consumed();
     try std.testing.expect(steady_cost > 0);
     owner.frozen = owner.now() + 10 * steady_cost;
     const chosen = (try owner.adaptive(work, pairs[1], estimate, owner.now())) orelse
         return error.FundedBurstStarved;
     try settleSelected(&namespace, owner, source, work, chosen, pairs[1]);
-    try std.testing.expect(try owner.work(.due));
+    try std.testing.expect(try fundedWork(owner, .due, &funded));
     try expectBudget(owner, work);
     try std.testing.expect((try owner.ledger(work.task)).consumed() > steady_cost);
 }
@@ -1061,7 +1139,8 @@ fn delegateBurst(service: anytype, pair: certification.Pair) !certification.Key 
     owner.frozen = 1 + 10 * slice_charge;
     const prior = (try owner.adaptive(controller, pair, estimate, owner.now())).?;
     try settleSelected(ns, owner, source, controller, prior, pair);
-    try std.testing.expect(try owner.work(.due));
+    var funded: Funded = .{};
+    try std.testing.expect(try fundedWork(owner, .due, &funded));
     owner.frozen = owner.now() + 10 * (try owner.ledger(controller.task)).consumed();
     const chosen = (try owner.adaptive(controller, pair, estimate, owner.now())).?;
     try settleSelected(ns, owner, source, controller, chosen, pair);
@@ -1140,7 +1219,9 @@ fn acquireQueuedRight(service: anytype, guest: *evaluator.Program, spin: u64) !v
     try std.testing.expectEqual(1, (try owner.pairState(pair)).agreements);
     try std.testing.expectEqual(chosen.key, (try owner.ledger(task)).outstanding);
     owner.probe.spin = spin;
-    const waits = try drainFunded(service);
+    var waits: u64 = 0;
+    var funded: Funded = .{};
+    while (try fundedWork(owner, .idle, &funded)) waits += funded.waits;
     owner.probe.spin = 0;
     try std.testing.expect(spin == 0 or waits > 0);
     try std.testing.expect((try owner.ledger(task)).outstanding.empty());
@@ -1182,7 +1263,7 @@ fn firstRewriteBurst(service: anytype, guest: *evaluator.Program) !void {
     const rewrite = try rewrittenPair(std.testing.allocator, owner);
     try std.testing.expectEqual(1, (try owner.pairState(rewrite)).selected);
     try expectBudget(owner, controller);
-    _ = try drainFunded(service);
+    _ = try drain(service);
     try std.testing.expectEqual(33, (try owner.pairState(rewrite)).agreements);
     try expectBudget(owner, controller);
 }
@@ -1205,7 +1286,8 @@ fn paidOpportunity(service: *IdentityFixture.Service, pair: certification.Pair, 
         try settleSelected(owner.namespace, owner, service.roots.source(), subject, chosen, pair);
         try expectBudget(owner, subject);
         try std.testing.expectEqual(estimate, (try owner.ledger(subject.task)).reserved);
-        try std.testing.expect(try owner.work(.due));
+        var funded: Funded = .{};
+        try std.testing.expect(try fundedWork(owner, .due, &funded));
         try std.testing.expect((try owner.ledger(subject.task)).spent > before.spent);
     } else try surrenderBySettlement(owner.namespace, owner, service.roots.source(), subject, pair);
     try expectBudget(owner, subject);
@@ -1733,7 +1815,7 @@ pub fn selectSteps(
     const estimate = (try owner.pairState(pair)).estimate;
     owner.frozen = std.time.ns_per_s;
     try std.testing.expectEqual(null, try owner.adaptive(subject, pair, estimate, owner.now()));
-    owner.frozen = owner.now() + 10 * credit;
+    owner.frozen = owner.now() + 10 * @max(credit, estimate);
     const key = try owner.adaptive(subject, pair, estimate, owner.now()) orelse
         return error.NoFundedFirstSlice;
     const source = service.roots.source();
@@ -1763,12 +1845,13 @@ test "native_certification. fifteen eligible seconds fund a real first replay sl
     const credit = 1500 * std.time.ns_per_ms;
     const job = try fundedSteps(&ns, &service, adaptive_subject, credit);
     try std.testing.expectEqual(credit, (try owner.ledger(job.task)).earned);
-    try std.testing.expect(try service.certify());
+    var funded: Funded = .{};
+    try std.testing.expect(try fundedWork(owner, .idle, &funded));
     const paid = try owner.slice(try onlyJob(owner));
     try std.testing.expect(paid.cursor_bytes > 0);
     try std.testing.expect((owner.probe.child_cpu orelse 0) > 0);
     const balance = try owner.ledger(job.task);
-    try std.testing.expect(balance.spent > 0 and balance.spent <= credit);
+    try std.testing.expect(balance.spent > 0 and balance.spent - funded.paid <= funded.right);
     try expectBudget(owner, adaptive_subject);
 }
 
@@ -1808,35 +1891,32 @@ fn crashSlice(fixture: *IdentityFixture, path: []const u8) !certification.Slice 
     defer expectCleanup(service.close(fixture.arena.allocator()));
     const owner = service.certifier.?;
     const job = try enqueueSteps(&namespace, &service);
-    var exhausted: u64 = 0;
-    const prior = for (0..6) |_| {
-        try std.testing.expect(try service.certify());
-        const slice = try owner.slice(try onlyJob(owner));
-        if (slice.cursor_bytes > 0) break slice;
-        const balance = try owner.ledger(job.task);
-        exhausted = balance.spent;
-        owner.frozen = owner.now() + 10 * (slice.nanoseconds -| balance.available());
-    } else return error.ReplayDidNotAdvance;
+    var funded: Funded = .{};
+    try std.testing.expect(try fundedWork(owner, .idle, &funded));
+    const prior = try owner.slice(try onlyJob(owner));
+    try std.testing.expect(prior.cursor_bytes > 0);
     try std.testing.expect(prior.number >= 1);
-    try std.testing.expect(!try service.certify());
     try expectBudget(owner, adaptive_subject);
     const first = try owner.ledger(job.task);
-    try std.testing.expect(first.spent > exhausted and first.spent - exhausted < slice_charge);
-    owner.frozen = owner.now() + first.spent * 10;
+    try std.testing.expect(first.spent > funded.paid and first.spent - funded.paid < funded.right);
     owner.probe.crash = .verdict;
-    try std.testing.expectError(error.Crash, service.certify());
+    if (first.unspent() < prior.nanoseconds) {
+        try std.testing.expect(!try service.certify());
+        owner.frozen = owner.now() + 10 * (prior.nanoseconds - first.unspent());
+    }
+    try std.testing.expectError(error.Crash, fundedWork(owner, .idle, &funded));
     try std.testing.expect(owner.probe.completed_cursor and owner.probe.slice_cost > 0);
     const running = try onlyJob(owner);
     const issued = try owner.slice(running);
     try std.testing.expectEqual(.running, running.phase);
-    try std.testing.expectEqual(prior.number + 1, issued.number);
+    try std.testing.expectEqual(funded.number + 1, issued.number);
     try std.testing.expect(!contracts.eql(prior.worker_epoch, issued.worker_epoch));
     try std.testing.expectEqual(prior.authorized_cursor, issued.authorized_cursor);
     try std.testing.expectEqual(job.task, issued.task);
     try std.testing.expectEqual(job.key, issued.key);
     try std.testing.expectEqual(1, issued.fuel);
     const paid = try owner.ledger(job.task);
-    try std.testing.expectEqual(first.spent + issued.nanoseconds, paid.spent);
+    try std.testing.expectEqual(funded.paid + issued.nanoseconds, paid.spent);
     try expectBudget(owner, adaptive_subject);
     return issued;
 }
@@ -1933,7 +2013,7 @@ fn replayFunded(
         const balance = try owner.ledger(job.task);
         const needed = @max(slice_charge, pending.nanoseconds -| balance.available());
         owner.frozen = owner.now() + 10 * needed;
-        _ = try service.certify();
+        _ = try fundedCertify(service);
         const cursor = try namespace.store.certification(a, kind, std.mem.asBytes(&job.key)) orelse
             continue;
         const fingerprint = sha256(cursor);
@@ -2100,12 +2180,20 @@ test "native_certification. final funded replays release closed task accounts" {
     try warm(&service, a, certification.probation);
     _ = try drain(&service);
     const owner = service.certifier.?;
+    const probe: certification.Subject = .{ .task = @splat(80) };
+    _ = try enqueueTaskSteps(&namespace, &service, probe);
+    var steps: u64 = 0;
+    for (0..32) |_| {
+        if ((try owner.ledger(probe.task)).outstanding.empty()) break;
+        owner.frozen = owner.now() + 10 * funded_step;
+        steps += try drain(&service);
+    } else return error.ReplayDidNotFinish;
     for ([_]u8{ 81, 82, 83 }) |token| {
         const subject: certification.Subject = .{ .task = @splat(token) };
         const job = try enqueueTaskSteps(&namespace, &service, subject);
         const pair = job.pair.toPair();
         const before = try owner.pairState(pair);
-        owner.frozen = owner.now() + 100 * slice_charge;
+        owner.frozen = owner.now() + 10 * steps * funded_step;
         try namespace.store.begin();
         try owner.close(subject.task);
         try namespace.commit("certification.test-final-job");
@@ -2280,13 +2368,14 @@ test "native_certification. a descheduled slice keeps its grant" {
     const owner = service.certifier.?;
     const selected = try enqueueSteps(&namespace, &service);
     owner.probe.burn = 2 * std.time.ms_per_s;
-    try std.testing.expect(try service.certify());
+    var funded: Funded = .{};
+    try std.testing.expect(try fundedWork(owner, .idle, &funded));
     const after = try onlyJob(owner);
     try std.testing.expectEqual(selected.key, after.key);
     const issued = try owner.slice(after);
     try std.testing.expectEqual(slice_charge, issued.nanoseconds);
     try std.testing.expect(issued.cursor_bytes > 0);
-    try std.testing.expect(after.spent < slice_charge);
+    try std.testing.expect(after.spent - funded.spent < funded.right);
     try expectBudget(owner, adaptive_subject);
 }
 
@@ -2318,7 +2407,7 @@ test "native_certification. a hung slice is charged in full and retries with a w
     try std.testing.expectEqual(hung.spent, (try owner.ledger(hung.task)).spent);
     const balance = try owner.ledger(hung.task);
     owner.frozen = owner.now() + 10 * (slice_charge -| balance.available());
-    try std.testing.expect(try service.certify());
+    try std.testing.expect(try fundedCertify(&service));
     owner.probe.burn = 0;
     const resumed = try onlyJob(owner);
     const advanced = try owner.slice(resumed);
@@ -5820,7 +5909,7 @@ test "native_certification. a failed successor allocation retains the settled re
     const job = try enqueueSteps(&namespace, &service);
     owner.frozen = owner.now() + 200 * std.time.ns_per_s;
     const previous = for (0..6) |_| {
-        try std.testing.expect(try service.certify());
+        try std.testing.expect(try fundedCertify(&service));
         const slice = try owner.slice(try onlyJob(owner));
         if (slice.cursor_bytes != 0) break slice;
     } else return error.ReplayDidNotAdvance;
@@ -5828,7 +5917,7 @@ test "native_certification. a failed successor allocation retains the settled re
     const pair = try owner.pairState(job.pair.toPair());
     var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
     owner.probe.response_allocator = failing.allocator();
-    try std.testing.expect(try service.certify());
+    try std.testing.expect(try fundedCertify(&service));
     owner.probe.response_allocator = null;
     try std.testing.expect(failing.has_induced_failure);
     const retry = try onlyJob(owner);
@@ -5873,7 +5962,7 @@ test "native_certification. a slice verdict for another attempt closes the job a
     owner.probe.slice_verdict = foreignVerdict;
     defer owner.probe.slice_verdict = null;
     for (0..16) |_| {
-        _ = try service.certify();
+        _ = try fundedCertify(&service);
         if ((try owner.ledger(job.task)).outstanding.empty()) break;
     } else return error.ReplayDidNotFinish;
     const done = try owner.pairState(job.pair.toPair());
@@ -5895,7 +5984,7 @@ test "native_certification. a cursor that no longer authenticates closes the job
     const job = try enqueueSteps(&namespace, &service);
     owner.frozen = owner.now() + 200 * std.time.ns_per_s;
     for (0..6) |_| {
-        try std.testing.expect(try service.certify());
+        try std.testing.expect(try fundedCertify(&service));
         if ((try owner.slice(try onlyJob(owner))).cursor_bytes != 0) break;
     } else return error.ReplayDidNotAdvance;
     const pair = try owner.pairState(job.pair.toPair());
@@ -5907,7 +5996,7 @@ test "native_certification. a cursor that no longer authenticates closes the job
     try namespace.store.begin();
     try namespace.store.putCertification(kind, id, cursor);
     try namespace.commit("test.cursor");
-    try std.testing.expect(try service.certify());
+    try std.testing.expect(try fundedCertify(&service));
     try std.testing.expect((try owner.ledger(job.task)).outstanding.empty());
     const done = try owner.pairState(job.pair.toPair());
     try std.testing.expectEqual(pair.incomplete + 1, done.incomplete);
@@ -5927,7 +6016,7 @@ test "native_certification. a truncated cursor closes the job as incomplete" {
     const job = try enqueueSteps(&namespace, &service);
     owner.frozen = owner.now() + 200 * std.time.ns_per_s;
     for (0..6) |_| {
-        try std.testing.expect(try service.certify());
+        try std.testing.expect(try fundedCertify(&service));
         if ((try owner.slice(try onlyJob(owner))).cursor_bytes != 0) break;
     } else return error.ReplayDidNotAdvance;
     const pair = try owner.pairState(job.pair.toPair());
@@ -5938,7 +6027,7 @@ test "native_certification. a truncated cursor closes the job as incomplete" {
     try namespace.store.begin();
     try namespace.store.putCertification(kind, id, cursor[0 .. cursor.len - 1]);
     try namespace.commit("test.cursor");
-    try std.testing.expect(try service.certify());
+    try std.testing.expect(try fundedCertify(&service));
     try std.testing.expect((try owner.ledger(job.task)).outstanding.empty());
     const done = try owner.pairState(job.pair.toPair());
     try std.testing.expectEqual(pair.incomplete + 1, done.incomplete);

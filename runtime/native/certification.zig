@@ -3512,7 +3512,7 @@ pub const Owner = struct {
             self.probe.completed_cursor = result.output == .cursor;
             self.probe.child_cpu = result.child_cpu;
             self.probe.slice_cost = (result.child_cpu orelse 0) +| (self.cpu() -| started);
-            if (self.probe.crash == .verdict) return error.Crash;
+            if (self.probe.crash == .verdict and result.output != .retry) return error.Crash;
         }
         self.serve(try self.reconcile(&job, &right, result, self.cpu() -| started, run.closed));
     }

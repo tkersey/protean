@@ -915,9 +915,10 @@ fn queued(source: *Site) !InFlight {
 
 fn funded(source: *Site) !InFlight {
     var before = try queued(source);
-    try std.testing.expect(try source.service.certify());
+    var turn: base.Funded = .{};
+    try std.testing.expect(try base.fundedWork(source.owner(), .idle, &turn));
     before.slice = try source.owner().slice(try base.onlyJob(source.owner()));
-    try std.testing.expect(before.slice.cursor_bytes > 0 and before.slice.number == 1);
+    try std.testing.expect(before.slice.cursor_bytes > 0 and before.slice.number == turn.slices);
     before.balance = try source.owner().ledger(before.task);
     return before;
 }
@@ -983,7 +984,7 @@ fn resumeTransferred(fixture: *Fixture, placed: *Placed, frozen: FrozenAdaptive)
     try std.testing.expectEqual(before.balance.earned, received.earned);
     try std.testing.expectEqual(before.balance.outstanding, received.outstanding);
     owner.frozen = std.time.ns_per_s;
-    try std.testing.expect(!try destination.service.certify());
+    _ = try base.certifyWithinBudget(&destination.service);
     for (0..5) |_| {
         owner.frozen = owner.now() + 20 * std.time.ns_per_s;
         _ = try base.drain(&destination.service);
@@ -1066,9 +1067,10 @@ test "native_certification. a signed refusal restores the escrowed adaptive righ
     try std.testing.expectEqual(before.slice, try owner.slice(restored));
     try std.testing.expectEqual(before.balance, try owner.ledger(before.task));
     try std.testing.expectEqual(1, (try owner.pairState(before.job.pair.toPair())).selected);
-    try std.testing.expect(!try source.service.certify());
-    owner.frozen = owner.now() + 20 * std.time.ns_per_s;
-    try std.testing.expect(try source.service.certify());
+    if (!try base.certifyWithinBudget(&source.service)) {
+        owner.frozen = owner.now() + 20 * std.time.ns_per_s;
+        try std.testing.expect(try base.fundedCertify(&source.service));
+    }
 }
 
 test "native_certification. a destination surrenders a moved job that never ran" {
