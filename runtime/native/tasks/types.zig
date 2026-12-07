@@ -178,7 +178,8 @@ pub const Scheduling = struct {
     resident_releases: u64 = 0,
     resident_opens: u64 = 0,
     owner_step_ns_max: u64 = 0,
-    cut_backoffs: @import("cut_refusals.zig").Backoffs = .{},
+    cut_pacing: @import("cut_refusals.zig").Pacing = .{},
+    cut_refusal: state.CutRecord = .{ .premises = @splat(0) },
 };
 pub const attempts_count_default: u32 = 32;
 pub const attempts_bytes_default: u64 = 512 * 1024 * 1024;

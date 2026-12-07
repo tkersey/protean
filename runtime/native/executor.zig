@@ -13,6 +13,7 @@ pub const Program = launch.Program;
 pub const host_capacities = launch.host_capacities;
 pub const check_capacities = launch.check_capacities;
 pub const Driver = launch.Driver;
+pub const Cut = launch.Cut;
 pub const Roots = launch.Roots;
 pub const Root = launch.Root;
 pub const Origin = launch.Origin;
@@ -37,6 +38,12 @@ pub const slicedRoot = launch.slicedRoot;
 pub const referenceOf = launch.referenceOf;
 pub fn refusals() *@TypeOf(launch.refusals) {
     return &launch.refusals;
+}
+pub fn kosmosRefusals() *@TypeOf(launch.kosmos_refusals) {
+    return &launch.kosmos_refusals;
+}
+pub fn outcomes() *@TypeOf(launch.outcomes) {
+    return &launch.outcomes;
 }
 
 pub const Outward = struct {

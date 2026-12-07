@@ -752,24 +752,27 @@ A publication that Kosmos or the owner refuses at a turn's cut does not stop
 the host. The owner counts it on the subject's own turn row (the root
 operation, which the first refusal creates if absent, or the residual or work
 record), per premise digest: the executable (with the Kosmos it links),
-profile, controller runtime and realization revision. A transient refusal
-(`OutOfMemory`, `Busy`, `RegistryFull`) of a root or residual is retried in
-process after 100 ms, doubled per try up to 5 s, for at most three tries.
-Every other refusal, a third transient try, and any refusal of a work (each
-change to a work is a publication) blocks the subject with blocker
-`publication_refused` and a `blocked` event carrying `error`, `class` and
-`count`. While the root turn carries the record, `task.status` returns
+profile, and the runtime of the subject's own turn (for the root, the
+controller runtime and realization revision). A transient refusal
+(`OutOfMemory`, `Busy`, `RegistryFull`) is retried in process for at most
+three tries, after 100 ms doubled per try up to 5 s while at most 16 subjects
+wait. Every other refusal and a third transient try block the subject with
+blocker `publication_refused` and a `blocked` event carrying `error`, `class`
+and `count`. While a refused root turn blocks the task, `task.status` returns
 `refusal` with `error`, `class`, `count` and `reason`. Under unchanged
-premises `task.resume` then fails with `PublicationRefused` (-32012, recovery
-`cancel_or_change_premises`, the same `refusal` in its data) after a
-non-transient refusal or after 8 refusals; a work or residual `advance`
-fails the same way, and a later commit clears the blocker. Each resume or
-cancel of a root or residual turn in flight whose guest has not run since
-counts a reopen; the eighth blocks it with class `unclassified`. A cancel
-ends a root turn that carries a refusal: its attempt key is decided and the
-cancellation runs from the last committed checkpoint. The turn's commit,
-reject or restart, or such a cancel, clears the record. A guest that loops
-is not refused; it keeps running.
+premises, while the turn's certified pair is not fenced, `task.resume` then
+fails with `PublicationRefused` (-32012, recovery `cancel_or_change_premises`,
+or `change_premises` when the refused turn is a cancel, the same `refusal` in
+its data) after a non-transient refusal, after 8 refusals, or at the reopen
+that reaches the limit; a work or residual `advance` is rejected with
+`PublicationRefused`, and a later commit clears the blocker. Each resume of a
+root, residual or work turn in flight, and each cancel of a root turn in
+flight, counts a reopen unless its guest has run since; the eighth blocks it
+with class `unclassified`. A cancel ends a root or work turn that carries a
+refusal: its attempt key is decided and the cancellation runs from the last
+committed checkpoint. A cancel is refused when the refused turn is itself a
+cancel. The turn's commit, reject or restart, or a cancel that ends it,
+clears the record. A guest that loops is not refused; it keeps running.
 
 Orderly shutdown discloses every owned recovery task in order through bounded
 `server.recovery` notifications followed by one `server.closed` notification.

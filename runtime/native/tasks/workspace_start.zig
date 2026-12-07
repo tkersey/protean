@@ -592,7 +592,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const sliced = driver.sliced();
             var publication = try driver.drive(a, .none, startQuantum(driver, null));
             defer a.free(publication.outcome);
-            errdefer self.namespace.fence();
+            var storable = true;
+            errdefer if (storable) self.namespace.fence();
             var basis = stage.Basis{
                 .revision = 0,
                 .control = request,
@@ -601,6 +602,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var decision = try cuts.begin(Types, self, a, subject, null, publication, false, basis);
             defer decision.deinit();
             defer store(self).rollback();
+            storable = decision != .refused;
+            if (!storable) return evaluator.Driver.failure(decision.refused.origin.cut.cause);
             var blocker: ?state.Blocker = null;
             if (decision != .release) {
                 blocker = initialBlocker(decision);

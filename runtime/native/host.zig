@@ -225,10 +225,11 @@ pub fn Connection(comptime Types: type) type {
         ) !json.Value {
             const kind = failureKind(err);
             if (kind == .PublicationRefused) {
-                var failure = try protocol.failure(a, request.id, kind, failureRecovery(kind));
+                const record = client.refusal();
+                const recovery = if (record.cancel) "change_premises" else failureRecovery(kind);
+                var failure = try protocol.failure(a, request.id, kind, recovery);
                 const details = failure.object.getPtr("error").?.object.getPtr("data").?;
-                if (try client.refusedResume(a, request.params)) |refusal|
-                    try json.put(a, details, "refusal", refusal);
+                try json.put(a, details, "refusal", try client_api.refusalJson(a, record));
                 return failure;
             }
             if (kind == .CursorExpired) {

@@ -104,6 +104,15 @@ pub const Scope = struct {
 };
 
 pub const Failure = raw.Error || error{CapturedWorkspaceRefusal};
+pub const Resolved = struct { failure: raw.Error, reason: []const u8 };
+
+pub fn resolve(err: Failure) Resolved {
+    const reason = raw.Diagnostics.refusal();
+    if (err != error.CapturedWorkspaceRefusal)
+        return .{ .failure = @errorCast(err), .reason = reason };
+    const scope = Scope.active.?;
+    return .{ .failure = scope.failure.?, .reason = scope.reason orelse "" };
+}
 
 pub const CapsuleReceipt = raw.CapsuleReceipt;
 pub const Checkpoint = raw.Checkpoint;

@@ -364,10 +364,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var rhs = right orelse return false;
             lhs.reason = null;
             rhs.reason = null;
-            for ([_]*workspace.Guard{ &lhs, &rhs }) |guard| if (guard.reference_operation) |*pending| {
-                pending.attempt = null;
-                pending.omission = null;
-            };
+            for ([_]*workspace.Guard{ &lhs, &rhs }) |guard| {
+                if (guard.reference_operation) |*pending| {
+                    pending.attempt = null;
+                    pending.omission = null;
+                }
+            }
             return contracts.eql(lhs, rhs);
         }
         pub fn validateGuardSnapshot(
@@ -868,7 +870,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const observed = try driver.runtimeObservation(a);
             defer a.free(observed.observation);
             const segment = guard.candidate_segment.?;
-            var publication = try driver.drive(a, .none, 0);
+            var publication = switch (try driver.publish(a, .none, 0)) {
+                .published => |value| value,
+                .refused => |why| return Execution.refuseWork(
+                    self,
+                    a,
+                    initial,
+                    why,
+                    control,
+                    operation_value,
+                ),
+            };
             publication.guest_work = observed.guest_work;
             defer a.free(publication.outcome);
             const preparation_elapsed = std.math.cast(u64, @max(

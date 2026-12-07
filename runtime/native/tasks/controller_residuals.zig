@@ -385,7 +385,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (value.outcome_kind == .completed or value.outcome_kind == .failed or
                 value.outcome_kind == .cancelled)
                 return error.TerminalTask;
-            if (command == .advance) try cut_refusals.gate(parent.value, value);
+            if (command != .park) try Refusals.admit(
+                self,
+                parent.value,
+                .{ .residual = &value },
+                !value.cancellation_applied,
+            );
             const rearmed = try rearmControllerResidual(self, a, task_id, value, command);
             return commitResidualControl(
                 self,
@@ -612,7 +617,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(dependencies);
             const code = try active.driver.work.runtimeBytes(a);
             defer a.free(code);
-            if (active.advanced) saved.value.reopens = 0;
+            if (active.advanced) saved.value.cut = cut_refusals.progressed(saved.value.cut);
             try store(self).begin();
             defer store(self).rollback();
             _ = try store(self).putObject(code);
@@ -981,7 +986,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             residual.execution_revision = try std.math.add(u64, residual.execution_revision, 1);
             residual.current_occurrence = null;
             residual.outer_operation = null;
-            cut_refusals.settle(&residual);
+            residual.cut = null;
             residual.schedule = .queued;
             var value = parent;
             value.revision = try std.math.add(u64, value.revision, 1);
@@ -1034,7 +1039,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try retire(self, a);
             var residual = initial;
             residual.outer_operation = null;
-            cut_refusals.settle(&residual);
+            residual.cut = null;
             if (decision == .restart or decision == .retry) {
                 _ = try residualResident(self, a, parent, residual);
                 return .progressed;
@@ -1063,19 +1068,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             subject: workspace.Subject,
             refused: evaluator.Driver.Refused,
+            control: data.invocation.Control,
         ) !Step {
-            return (try Refusals.refuseCut(self, a, subject, refused, .{})).step;
-        }
-        fn loseResidual(
-            self: *Self,
-            a: std.mem.Allocator,
-            subject: workspace.Subject,
-            driver: *evaluator.Driver,
-            err: anyerror,
-        ) !Step {
-            if (err == error.OutOfMemory) return err;
-            try driver.lose();
-            return refuseResidual(self, a, subject, .{ .err = err, .reason = "" });
+            const cancel = control == .cancel;
+            return (try Refusals.refuseCut(self, a, subject, refused, cancel, .{})).step;
         }
         fn advanceResidualController(
             self: *Self,
@@ -1098,21 +1094,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const subject: workspace.Subject = .{ .task = parent.id, .residual = residual.id };
             const publication = switch (try driver.publish(a, .none, 0)) {
                 .published => |value| value,
-                .refused => |refused| return refuseResidual(self, a, subject, refused),
+                .refused => |refused| return refuseResidual(self, a, subject, refused, control),
             };
             defer a.free(publication.outcome);
             errdefer self.namespace.fence();
             self.allocator.free(self.active.?.root_control.?);
             self.active.?.root_control = null;
             self.active.?.root_cut_ready = false;
-            var outcome = data.invocation.decode(
-                data.invocation.Outcome,
-                a,
-                publication.outcome,
-            ) catch |err| return loseResidual(self, a, subject, driver, err);
-            defer outcome.deinit();
-            if (outcome.value == .needs_capacity)
-                return loseResidual(self, a, subject, driver, error.Capacity);
             var decision = try cuts.begin(Types, self, a, .{
                 .task = parent.id,
                 .work = residual.id,
@@ -1125,6 +1113,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             });
             defer decision.deinit();
             defer store(self).rollback();
+            if (decision == .refused) {
+                try driver.lose();
+                return refuseResidual(self, a, subject, decision.refused, control);
+            }
             if (decision != .release)
                 return rejectResidual(self, a, parent, residual, decision);
             return publishResidualAdvance(
@@ -1136,7 +1128,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 control,
                 consumed,
                 decision.release,
-                outcome.value,
+                decision.release.outcome(),
             );
         }
     };

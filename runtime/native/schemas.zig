@@ -1070,10 +1070,10 @@ fn addErrorSchema(ctx: SchemaContext, definitions: *json.Value) !void {
             if (kind == .CursorExpired) try constant(
                 a,
                 "read_status_or_result",
-            ) else if (kind == .PublicationRefused) try constant(
-                a,
+            ) else if (kind == .PublicationRefused) try enumeration(a, &.{
                 "cancel_or_change_premises",
-            ) else try enumeration(a, &.{
+                "change_premises",
+            }) else try enumeration(a, &.{
                 "correct_request",
                 "reconnect",
                 "retry_same_operation_or_inspect",

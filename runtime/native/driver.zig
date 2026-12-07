@@ -138,8 +138,23 @@ const unobserved: Observation = if (watching) null else {};
 const Counted = if (watching) bool else void;
 const uncounted: Counted = if (watching) false else {};
 const Retired = if (watching) ?kosmos.Diagnostics.Statistics else void;
+pub const Cut = enum { producer, undecodable, capacity, oversize };
 pub threadlocal var refusals: if (watching) struct {
-    err: anyerror = error.UnsupportedProducer,
+    cause: Cut = .producer,
+    times: u32 = 0,
+    fired: u32 = 0,
+} else void = if (watching) .{} else {};
+pub threadlocal var kosmos_refusals: if (watching) struct {
+    err: kosmos.Error = error.Busy,
+    times: u32 = 0,
+    fired: u32 = 0,
+} else void = if (watching) .{} else {};
+pub threadlocal var owner_faults: if (watching) struct {
+    times: u32 = 0,
+    fired: u32 = 0,
+} else void = if (watching) .{} else {};
+pub threadlocal var outcomes: if (watching) struct {
+    kind: enum { needs_capacity, undecodable } = .needs_capacity,
     times: u32 = 0,
     fired: u32 = 0,
 } else void = if (watching) .{} else {};
@@ -830,21 +845,49 @@ pub const Driver = opaque {
         guest_work: u64 = 0,
         segment: ?Segment = null,
         certified: ?Certified = null,
+        owned: bool = true,
     };
 
-    pub const Refused = struct { err: anyerror, reason: []const u8 };
+    pub const Refused = struct {
+        origin: union(enum) {
+            kosmos: struct { err: kosmos.Error, reason: []const u8 },
+            cut: struct { cause: Cut, name: []const u8 },
+        },
+        pair: ?Certification.Pair = null,
+    };
     pub const Published = union(enum) { published: Publication, refused: Refused };
 
+    pub fn cutOf(owned: bool) ?Cut {
+        if (comptime watching) if (refusals.times != 0) {
+            refusals.times -= 1;
+            refusals.fired += 1;
+            return refusals.cause;
+        };
+        return if (owned) null else .producer;
+    }
+    pub fn failure(cause: Cut) anyerror {
+        return switch (cause) {
+            .producer => error.UnsupportedProducer,
+            .undecodable => error.InvalidEncoding,
+            .capacity, .oversize => error.Capacity,
+        };
+    }
     pub fn drive(
         self: *Driver,
         output: std.mem.Allocator,
         control: data.invocation.Control,
         quantum: u64,
     ) !Publication {
-        return switch (try self.publish(output, control, quantum)) {
+        const publication = switch (try self.publish(output, control, quantum)) {
             .published => |publication| publication,
-            .refused => |refused| refused.err,
+            .refused => |refused| return refused.origin.kosmos.err,
         };
+        if (cutOf(publication.owned)) |cause| {
+            output.free(publication.outcome);
+            try self.lose();
+            return failure(cause);
+        }
+        return publication;
     }
     pub fn publish(
         self: *Driver,
@@ -866,23 +909,20 @@ pub const Driver = opaque {
             .quantum = if (origin.begun) |turn| turn.quantum else quantum,
         } else null;
         try self.arm();
-        const published = self.publishCall(output, control, quantum) catch |err| retried: {
-            if (!try self.overflowed(err)) {
-                try self.refuse(err);
-                return refusedBy(err, kosmos.Diagnostics.refusal());
-            }
-            break :retried self.publishCall(output, control, quantum) catch |retry| {
-                try self.refuse(retry);
-                return refusedBy(retry, kosmos.Diagnostics.refusal());
-            };
+        var published = self.publishCall(output, control, quantum) catch |caught| retried: {
+            const first = kosmos.resolve(caught);
+            if (!try self.overflowed(first.failure)) return self.refusedBy(first);
+            break :retried self.publishCall(output, control, quantum) catch |again|
+                return self.refusedBy(kosmos.resolve(again));
         };
         const checkpoint = published.checkpoint.?;
         self.clearReceipt();
         owner.checkpoint = checkpoint;
-        const settled = self.accepted(published) catch |err| {
-            output.free(published.outcome.encoded);
+        errdefer output.free(published.outcome.encoded);
+        if (comptime watching) try rewriteOutcome(output, &published);
+        const settled = self.certified(published.evidence) catch |err| {
             try self.lose();
-            return refusedBy(err, "");
+            return err;
         };
         if (owner.segment_origin) |*origin| {
             origin.input = referenceOf(checkpoint.state);
@@ -904,15 +944,37 @@ pub const Driver = opaque {
             .guest_work = published.guest_work,
             .segment = segment,
             .certified = settled,
+            .owned = contracts.eql(published.producer, owner.producer),
         } };
     }
-    fn refusedBy(err: anyerror, reason: []const u8) Published {
-        return .{ .refused = .{ .err = err, .reason = reason } };
+    fn refusedBy(self: *Driver, resolved: kosmos.Resolved) !Published {
+        const owner = self.storage();
+        const pair = if (owner.armed) |held|
+            held.pair
+        else if (owner.owned != null and try formOf(owner.host(), owner.resident) == .core)
+            try Certification.executing(owner.host(), owner.resident)
+        else
+            null;
+        try self.refuse(resolved.failure);
+        return .{ .refused = .{
+            .origin = .{ .kosmos = .{ .err = resolved.failure, .reason = resolved.reason } },
+            .pair = pair,
+        } };
     }
-    fn accepted(self: *Driver, published: kosmos.Publication) !?Certified {
-        const settled = try self.certified(published.evidence);
-        try self.ownPublished(published.producer);
-        return settled;
+    fn rewriteOutcome(output: std.mem.Allocator, published: *kosmos.Publication) !void {
+        if (outcomes.times == 0) return;
+        outcomes.times -= 1;
+        outcomes.fired += 1;
+        const replaced = switch (outcomes.kind) {
+            .needs_capacity => try data.invocation.encodeOwned(
+                data.invocation.Outcome,
+                output,
+                .{ .needs_capacity = .{ .arena = .output } },
+            ),
+            .undecodable => try output.dupe(u8, &.{ 0xff, 0xff, 0xff }),
+        };
+        output.free(published.outcome.encoded);
+        published.outcome.encoded = replaced;
     }
     pub fn lose(self: *Driver) !void {
         try self.discard();
@@ -928,21 +990,20 @@ pub const Driver = opaque {
         if (!self.storage().lost) return error.InvalidState;
     }
 
-    fn ownPublished(self: *Driver, producer: kosmos.ProducingRoot) !void {
-        if (comptime watching) if (refusals.times != 0) {
-            refusals.times -= 1;
-            refusals.fired += 1;
-            return refusals.err;
-        };
-        try ownProducer(producer, self.storage().producer);
-    }
-
     fn publishCall(
         self: *Driver,
         output: std.mem.Allocator,
         control: data.invocation.Control,
         quantum: u64,
     ) kosmos.Failure!kosmos.Publication {
+        if (comptime watching) if (kosmos_refusals.times != 0) {
+            kosmos_refusals.times -= 1;
+            kosmos_refusals.fired += 1;
+            if (kosmos.Capsule.read(std.heap.page_allocator, "")) |_| {
+                return error.InvalidInput;
+            } else |_| {}
+            return kosmos.Scope.reraise(kosmos_refusals.err, kosmos.Diagnostics.refusal());
+        };
         const owner = self.storage();
         return owner.host().publish(
             owner.resident,
@@ -1094,6 +1155,11 @@ pub const Driver = opaque {
         defer owner.omission = null;
         const attempt = try self.handed(handover);
         if (attempt) |value| owner.evidence = value.record;
+        if (comptime watching) if (owner_faults.times != 0) {
+            owner_faults.times -= 1;
+            owner_faults.fired += 1;
+            return error.OutOfMemory;
+        };
         if (attempt == null and try formOf(owner.host(), owner.resident) != .core) return null;
         const executing = try Certification.executing(owner.host(), owner.resident);
         const pair = if (attempt) |value| value.pair else executing orelse return null;
@@ -1250,7 +1316,12 @@ pub const Pending = struct {
     attempt: ?Attempt = null,
     omission: ?Omission = null,
 };
-pub const Turned = struct { outcome: []u8, checkpoint: []const u8, certified: ?Certified = null };
+pub const Turned = struct {
+    outcome: []u8,
+    checkpoint: []const u8,
+    certified: ?Certified = null,
+    owned: bool = true,
+};
 pub const Suspension = struct {
     capsule: []const u8,
     control: data.invocation.Control,
@@ -1492,21 +1563,27 @@ pub const Root = opaque {
     }
     pub const Stepped = union(enum) { turned: Turned, refused: Driver.Refused };
     pub fn step(self: *Root, output: std.mem.Allocator) !?Turned {
-        return try turnedOrRefused(try self.stepped(output) orelse return null);
+        return try self.turnedOrRefused(output, try self.stepped(output) orelse return null);
     }
     pub fn stepped(self: *Root, output: std.mem.Allocator) !?Stepped {
         return self.drive(output, paceOf(self.storage().roots));
     }
     pub fn complete(self: *Root, output: std.mem.Allocator, turn: Request) !Turned {
         try self.begin(turn);
-        return turnedOrRefused(try self.drive(output, std.math.maxInt(u64)) orelse
+        return self.turnedOrRefused(output, try self.drive(output, std.math.maxInt(u64)) orelse
             return error.UnfinishedTurn);
     }
-    fn turnedOrRefused(stepped_value: Stepped) !Turned {
-        return switch (stepped_value) {
+    fn turnedOrRefused(self: *Root, output: std.mem.Allocator, stepped_value: Stepped) !Turned {
+        const value = switch (stepped_value) {
             .turned => |value| value,
-            .refused => |refused| refused.err,
+            .refused => |refused| return refused.origin.kosmos.err,
         };
+        if (Driver.cutOf(value.owned)) |cause| {
+            output.free(value.outcome);
+            try self.lose();
+            return Driver.failure(cause);
+        }
+        return value;
     }
     pub fn lose(self: *Root) !void {
         return self.storage().driver.lose();
@@ -1556,6 +1633,7 @@ pub const Root = opaque {
             .outcome = publication.outcome,
             .checkpoint = publication.checkpoint,
             .certified = publication.certified,
+            .owned = publication.owned,
         };
     }
     pub fn source(self: *Root) Source {

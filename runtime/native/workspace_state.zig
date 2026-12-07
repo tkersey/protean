@@ -330,7 +330,7 @@ pub const Work = struct {
     runtime_capsule: ?state.Reference = null,
     runtime_trace: ?RuntimeTrace = null,
     outer_operation: ?OuterOperation = null,
-    refusal: ?state.CutRefusal = null,
+    cut: ?state.CutRecord = null,
     runtime_dependencies: contracts.Vector(state.Reference, null) = .{ .items = &.{} },
     input: state.Reference,
     input_value: ?state.Reference = null,

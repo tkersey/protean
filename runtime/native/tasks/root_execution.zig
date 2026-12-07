@@ -99,7 +99,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             const publication = switch (stepped) {
                 .turned => |turned_value| turned_value,
-                .refused => |refused| return refuseRoot(self, a, initial, refused),
+                .refused => |refused| return refuseRoot(self, a, initial, refused, control),
             };
             self.allocator.free(self.active.?.root_control.?);
             self.active.?.root_control = null;
@@ -111,10 +111,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: state.Task,
             root: *evaluator.Root,
             publication: evaluator.Turned,
-            outcome: data.invocation.Outcome,
+            decided: *cuts.Decided,
             control: data.invocation.Control,
         ) !cuts.Decision {
-            const requested = outcome == .requested;
+            const requested = if (decided.outcome) |held| held.value == .requested else false;
             const journal = store(self);
             const inspect = try journal.root_stages.contains(journal, initial.id) or
                 (requested and publication.certified != null and self.certifier != null and
@@ -128,7 +128,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .control = evaluator.recordDigest(data.invocation.Control, control),
                 .control_revision = initial.revision,
                 .cancel = control == .cancel,
-            } else null, root.source(), requested);
+            } else null, root.source(), decided);
         }
         fn finishRoot(
             self: *Self,
@@ -147,17 +147,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // further effects; restart uses the old checkpoint and saved reply.
             errdefer self.namespace.fence();
             try probeRootDrive(self);
-            var outcome = data.invocation.decode(data.invocation.Outcome, a, encoded) catch |err|
-                return loseRoot(self, a, initial, root, err);
-            defer outcome.deinit();
+            var decided = try cuts.decide(self, a, .{
+                .outcome = encoded,
+                .checkpoint = publication.checkpoint,
+                .certified = publication.certified,
+                .owned = publication.owned,
+            });
+            defer decided.deinit();
             var checked_output: ?Decoded(Types.Output) = null;
             defer if (checked_output) |*checked| checked.deinit();
             var checked_failure: ?Decoded(Types.Failure) = null;
             defer if (checked_failure) |*checked| checked.deinit();
-            checkRootResult(self, a, outcome.value, &checked_output, &checked_failure) catch |err|
-                return loseRoot(self, a, initial, root, err);
-            const ending = endingOf(outcome.value);
-            var gated = try gateRoot(self, a, initial, root, publication, outcome.value, control);
+            if (decided.cause == null)
+                try checkRootResult(self, a, &decided, &checked_output, &checked_failure);
+            const ending = if (decided.outcome) |held| endingOf(held.value) else .retire;
+            var gated = try gateRoot(self, a, initial, root, publication, &decided, control);
             defer gated.deinit();
             defer store(self).rollback();
             const cut = switch (gated) {
@@ -165,7 +169,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .restart => return restartRoot(self, a, initial, root, ending),
                 .retry => return retryRoot(self, a, root, ending),
                 .hold => |b| return rejectRoot(self, a, initial, root, ending, holdReason(b)),
+                .refused => |refused| {
+                    try root.lose();
+                    return refuseRoot(self, a, initial, refused, control);
+                },
             };
+            const outcome = cut.outcome();
             validateRootResult(self, a, initial, checked_output, checked_failure) catch |err| {
                 if (err != error.InvalidResultReference) return err;
                 return rejectRoot(self, a, initial, root, .close, "InvalidResultReference");
@@ -179,7 +188,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 consumed,
                 publication.checkpoint,
                 encoded,
-                outcome.value,
+                outcome,
                 checked_output,
                 checked_failure,
                 .{
@@ -197,42 +206,44 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             initial: state.Task,
             refused: evaluator.Driver.Refused,
+            control: data.invocation.Control,
         ) !Step {
-            return (try Refusals.refuseCut(self, a, .{ .task = initial.id }, refused, .{})).step;
-        }
-        fn loseRoot(
-            self: *Self,
-            a: std.mem.Allocator,
-            initial: state.Task,
-            root: *evaluator.Root,
-            err: anyerror,
-        ) !Step {
-            if (err == error.OutOfMemory) return err;
-            try root.lose();
-            return refuseRoot(self, a, initial, .{ .err = err, .reason = "" });
+            const subject: workspace.Subject = .{ .task = initial.id };
+            const cancel = control == .cancel;
+            return (try Refusals.refuseCut(self, a, subject, refused, cancel, .{})).step;
         }
         fn checkRootResult(
             self: *Self,
             a: std.mem.Allocator,
-            outcome: data.invocation.Outcome,
+            decided: *cuts.Decided,
             output: *?Decoded(Types.Output),
             failure: *?Decoded(Types.Failure),
         ) !void {
             const limit = try store(self).database.blobLimit();
-            switch (outcome) {
-                .needs_capacity => return error.Capacity,
-                .completed => |bytes| {
-                    output.* = try decodeOwned(Types.Output, a, bytes);
-                    const length = try jsonLength(Types.Output, output.*.?.value);
-                    if (length > limit) return error.Capacity;
+            const length = switch (decided.outcome.?.value) {
+                .completed => |bytes| measured: {
+                    output.* = decodeOwned(Types.Output, a, bytes) catch |err| {
+                        if (err == error.OutOfMemory) return err;
+                        return decided.refuse(.undecodable, err);
+                    };
+                    break :measured jsonLength(Types.Output, output.*.?.value) catch |err| {
+                        if (err == error.OutOfMemory) return err;
+                        return decided.refuse(.undecodable, err);
+                    };
                 },
-                .failed => |failed| {
-                    failure.* = try decodeOwned(Types.Failure, a, failed.value);
-                    const length = try jsonLength(Types.Failure, failure.*.?.value);
-                    if (length > limit) return error.Capacity;
+                .failed => |failed| measured: {
+                    failure.* = decodeOwned(Types.Failure, a, failed.value) catch |err| {
+                        if (err == error.OutOfMemory) return err;
+                        return decided.refuse(.undecodable, err);
+                    };
+                    break :measured jsonLength(Types.Failure, failure.*.?.value) catch |err| {
+                        if (err == error.OutOfMemory) return err;
+                        return decided.refuse(.undecodable, err);
+                    };
                 },
-                else => {},
-            }
+                else => return,
+            };
+            if (length > limit) decided.refuse(.oversize, error.Capacity);
         }
         fn validateRootResult(
             self: *Self,

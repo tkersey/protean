@@ -22,23 +22,6 @@ const operation = task_types.operation;
 const same = task_types.same;
 const cut_refusals = @import("cut_refusals.zig");
 
-fn publishedCut(a: std.mem.Allocator, driver: *evaluator.Driver) !evaluator.Driver.Published {
-    const published = try driver.publish(a, .none, 0);
-    if (published == .refused) return published;
-    const outcome = published.published.outcome;
-    const err = check: {
-        var decoded = data.invocation.decode(data.invocation.Outcome, a, outcome) catch |failure|
-            break :check failure;
-        defer decoded.deinit();
-        if (decoded.value != .needs_capacity) return published;
-        break :check error.Capacity;
-    };
-    a.free(outcome);
-    if (err == error.OutOfMemory) return err;
-    try driver.lose();
-    return .{ .refused = .{ .err = err, .reason = "" } };
-}
-
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const agreedGuard = Guards.agreedGuard;
@@ -181,16 +164,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             value: *workspace.Work,
             pending: anytype,
+            request: data.invocation.Request,
         ) !void {
-            var request = try data.invocation.decode(data.invocation.Request, a, pending.request);
-            defer request.deinit();
             var id: state.Digest = undefined;
             try self.io.randomSecure(&id);
             const next: occurrence.Occurrence = .{
                 .id = id,
                 .task = value.task,
                 .work = value.id,
-                .request = request.value.request_identity,
+                .request = request.request_identity,
                 .request_object = try store(self).putObject(pending.request),
             };
             try store(self).createRecord(occurrence.Occurrence, "occurrence", id, value.task, next);
@@ -202,7 +184,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.outcome_kind = .requested;
             var program = try self.workspaceProgram(a, value.task, value.program);
             defer program.deinit();
-            try workspacePublishRequestedPort(self, a, value, program.value, request.value, next);
+            try workspacePublishRequestedPort(self, a, value, program.value, request, next);
             try store(self).createRecord(
                 workspace.ExecutionRoute,
                 "execution_route",
@@ -213,7 +195,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .task = value.task,
                     .work = value.id,
                     .image = program.value.description.image,
-                    .program_identity = request.value.binding.program_identity,
+                    .program_identity = request.binding.program_identity,
                     .port = value.current_port,
                     .delegation = value.delegation,
                 },
@@ -232,11 +214,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.runtime_capsule = null;
             value.runtime_trace = null;
             value.outer_operation = null;
-            cut_refusals.settle(value);
+            value.cut = null;
             value.runtime_dependencies = .{ .items = &.{} };
-            var outcome =
-                try data.invocation.decode(data.invocation.Outcome, a, publication.outcome);
-            defer outcome.deinit();
+            const outcome = released.outcome();
             value.checkpoint = try store(self).putObject(publication.checkpoint);
             if (publication.trace) |trace| {
                 value.runtime_trace = workspaceTracePublication(
@@ -250,7 +230,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer if (value.runtime_trace) |trace| a.free(trace.dependencies.items);
             value.outcome = try store(self).putObject(publication.outcome);
             value.schedule = .parked;
-            switch (outcome.value) {
+            switch (outcome) {
                 .progressed => value.outcome_kind = .progressed,
                 .yielded => value.outcome_kind = .yielded,
                 .completed => |bytes| {
@@ -270,9 +250,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     value.outcome_kind = .cancelled;
                 },
                 .requested => |pending| {
-                    try workspaceRequestedPublication(self, a, value, pending);
+                    const decoded = released.decided.request.?.value;
+                    try workspaceRequestedPublication(self, a, value, pending, decoded);
                 },
-                .needs_capacity => return error.Capacity,
+                .needs_capacity => unreachable,
             }
             // No unbound external request is dispatched. A run policy grants
             // continued computation, never the authority to invent an answer.
@@ -1051,7 +1032,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var work = try runtimeWork(self, a, task_id, command.expected);
             defer work.deinit();
             if (work.value.terminal()) return error.InvalidState;
-            try cut_refusals.gate(parent.value, work.value);
+            try Refusals.admit(
+                self,
+                parent.value,
+                .{ .work = &work.value },
+                work.value.cancellation != null and !work.value.cancellation_applied,
+            );
             if (workspaceParentStopped(self, parent.value) and
                 work.value.cancellation == null) return error.InvalidState;
             if (try queueControllerTrial(
@@ -1213,6 +1199,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.native_publication_nanoseconds +|= elapsed;
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
             value.schedule = suspendedSchedule(value, driver.sliced(), command);
+            value.cut = cut_refusals.progressed(value.cut);
             try writeWorkspaceWork(self, &value, .replace);
             const admitted = try workspaceCommit(
                 self,
@@ -1238,23 +1225,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.policy.continuation == .owner_scheduled or
                 (sliced and !pumped)) .queued else .parked;
         }
-        pub fn abandons(
-            value: workspace.Work,
-            frozen: data.invocation.Control,
-            guest_quantum: u64,
-        ) bool {
-            return value.cancellation != null and !value.cancellation_applied and
-                frozen != .cancel and guest_quantum != 0;
-        }
-        fn refuseWork(
+        pub fn refuseWork(
             self: *Self,
             a: std.mem.Allocator,
             initial: workspace.Work,
             refused: evaluator.Driver.Refused,
+            control: data.invocation.Control,
             operation_value: GuardOperation,
         ) !Stepped {
             const subject: workspace.Subject = .{ .task = initial.task, .work = initial.id };
-            return (try Refusals.refuseCut(self, a, subject, refused, .{
+            return (try Refusals.refuseCut(self, a, subject, refused, control == .cancel, .{
                 .operation_id = operation_value.operation_id,
                 .request = operation_value.request,
                 .command = operation_value.command,
@@ -1283,9 +1263,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (progress == .cut) {
                 // The operation already applied its control. Publish the cut
                 // with a read-only zero-quantum observation, never another reply.
-                var publication = switch (try publishedCut(a, driver)) {
+                var publication = switch (try driver.publish(a, .none, 0)) {
                     .published => |value| value,
-                    .refused => |why| return refuseWork(self, a, initial, why, operation_value),
+                    .refused => |why| {
+                        return refuseWork(self, a, initial, why, control, operation_value);
+                    },
                 };
                 defer a.free(publication.outcome);
                 publication.guest_work = progress.cut.guest_work;
@@ -1485,10 +1467,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer a.free(bytes);
                 decoded = try contracts.decodeOwned(data.invocation.Control, a, bytes);
                 control = decoded.?.value;
-                if (driver.sliced() and abandons(initial, control, pending.guest_quantum)) {
+                if (cut_refusals.abandons(
+                    initial.cancellation != null and !initial.cancellation_applied,
+                    initial.cut,
+                    control == .cancel,
+                    pending.guest_quantum,
+                    driver.sliced(),
+                )) {
                     var restarted = initial;
                     restarted.outer_operation = null;
-                    cut_refusals.settle(&restarted);
+                    restarted.cut = null;
                     return workspacePumpWork(
                         self,
                         a,
@@ -1672,7 +1660,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const quantum = try advanceQuantum(self, a, initial, control);
             const publication = switch (try driver.publish(a, control, quantum)) {
                 .published => |value| value,
-                .refused => |refused| return refuseWork(self, a, initial, refused, operation_value),
+                .refused => |refused| {
+                    return refuseWork(self, a, initial, refused, control, operation_value);
+                },
             };
             defer a.free(publication.outcome);
             errdefer self.namespace.fence();
@@ -1711,7 +1701,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try retire(self, a);
             var restarted = initial;
             restarted.outer_operation = null;
-            cut_refusals.settle(&restarted);
+            restarted.cut = null;
             if (restarted.guard) |*guard| guard.reference_operation = null;
             return restarted;
         }
@@ -1766,7 +1756,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.cancellation = initial.cancellation;
             if (value.cancellation != null) value.guard = null;
             value.outer_operation = null;
-            cut_refusals.settle(&value);
+            value.cut = null;
             value.schedule = .parked;
             value.blocker = blocker;
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
@@ -1820,6 +1810,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 request,
                 command,
             );
+            if (decision == .refused) {
+                try self.active.?.driver.work.lose();
+                return refuseWork(self, a, initial, decision.refused, control, .{
+                    .operation_id = operation_id,
+                    .request = request,
+                    .command = command,
+                });
+            }
             if (decision == .restart) return workspaceAdvance(
                 self,
                 a,

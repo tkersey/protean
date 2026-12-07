@@ -5,13 +5,13 @@ const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const workspace = @import("../workspace_state.zig");
 const task_types = @import("types.zig");
-const cut_refusals = @import("cut_refusals.zig");
 const Admission = task_types.Admission;
 const Work = task_types.Work;
 const operation = task_types.operation;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
+        const Refusals = @import("cut_refusals.zig").Operations(Types, Self);
         const compatible = Controller.compatible;
         const delegatedControl = Access.delegatedControl;
         const observerAdvanceAllowed = Observers.observerAdvanceAllowed;
@@ -455,7 +455,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.control_revision != expected_control)
                 return error.StaleRevision;
             if (value.terminal()) return error.InvalidState;
-            if (command == .advance) try cut_refusals.gate(parent.value, value);
+            if (command != .park) try Refusals.admit(
+                self,
+                parent.value,
+                .{ .work = &value },
+                command == .cancel or command == .cancel_unknown or
+                    (value.cancellation != null and !value.cancellation_applied),
+            );
             if (command == .cancel_unknown) return cancelUnknownChild(
                 self,
                 a,

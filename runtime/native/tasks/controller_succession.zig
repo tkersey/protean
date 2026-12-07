@@ -338,6 +338,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var value = parent;
             value.revision = try std.math.add(u64, value.revision, 1);
             const held = if (self.certifier) |owner| owner.holds(parent.id) else false;
+            var decided = try cuts.decide(self, a, publication);
+            defer decided.deinit();
             var decision = try cuts.beginCut(
                 Types,
                 self,
@@ -352,7 +354,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .control_revision = parent.revision,
                 } else null,
                 source,
-                true,
+                &decided,
             );
             defer decision.deinit();
             defer store(self).rollback();
@@ -363,6 +365,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return .progressed;
                 },
                 .hold => |blocker| return parkControllerBoot(self, a, parent, blocker),
+                .refused => |refused| return refusedBoot(self, a, parent, operation_value, refused),
             };
             operation_value.boot = .{
                 .checkpoint = try store(self).putObject(publication.checkpoint),
@@ -385,6 +388,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try persist(self, a, value, parent.revision, "controller.boot-ready", .preserve);
             try retire(self, a);
             return .progressed;
+        }
+        fn refusedBoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            operation_value: state.ControllerSuccession,
+            refused: evaluator.Driver.Refused,
+        ) !Step {
+            try retire(self, a);
+            const failure = evaluator.Driver.failure(refused.origin.cut.cause);
+            const report: kosmos.Report = .{ .failure = failure };
+            return controllerPreparationFailure(self, a, parent, operation_value, report);
         }
         fn parkControllerBoot(
             self: *Self,

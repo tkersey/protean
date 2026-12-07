@@ -7,6 +7,7 @@ const json = @import("../json.zig");
 const workspace = @import("../workspace_state.zig");
 const task_types = @import("types.zig");
 const root_turns = @import("../root_turns.zig");
+const cut_refusals = @import("cut_refusals.zig");
 const Step = task_types.Step;
 const same = task_types.same;
 
@@ -34,6 +35,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const resident = Lifecycle.resident;
         const retire = Lifecycle.retire;
         const rootOperation = Controller.rootOperation;
+        const Refusals = @import("cut_refusals.zig").Operations(Types, Self);
         const settleWorkspaceOne = Recovery.settleWorkspaceOne;
         const store = Lifecycle.store;
         const Residuals = @import("controller_residuals.zig").Operations(Types, Self);
@@ -136,7 +138,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.runnable_cursor += 1;
                 if (self.runnable_cursor == self.runnable.items.len) self.runnable_cursor = 0;
                 if (self.preparations.blocks(id) or self.realizations.blocks(id)) continue;
-                if (self.verifying(id) or self.scheduling.cut_backoffs.waits(id, self.io)) continue;
+                if (self.verifying(id) or self.scheduling.cut_pacing.waits(id, self.io)) continue;
                 const step = (if (id.residual) |residual_id|
                     pumpControllerResidual(self, a, id.task, residual_id)
                 else if (id.work) |work_id|
@@ -337,6 +339,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value,
                 succession,
             );
+            if (value.cancellation != null and !value.cancellation_applied) {
+                if (try rootOperation(self, a, value)) |held| {
+                    var saved = held;
+                    defer saved.deinit();
+                    const cut = saved.value.cut;
+                    const frozen = if (cut) |stored| stored.cancel else false;
+                    if (cut_refusals.abandons(true, cut, frozen, 0, false))
+                        return Refusals.abandonRoot(self, a, value, saved.value);
+                }
+            }
             if (self.active) |active| {
                 if (active.subject == .root and std.meta.eql(active.task, id) and
                     active.root_control != null) return pumpRoot(self, a, value);

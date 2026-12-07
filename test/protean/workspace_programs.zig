@@ -5255,7 +5255,7 @@ fn refusedWork(fixture: anytype) !void {
     const id = try startedWork(service, a, task, start, "refused-sliced");
     const refusals = native.evaluator.refusals();
     defer refusals.* = .{};
-    refusals.* = .{ .err = error.UnsupportedProducer, .times = std.math.maxInt(u32) };
+    refusals.* = .{ .cause = .producer, .times = std.math.maxInt(u32) };
     var work = (try service.workspaceWork(a, task, id)).value;
     for (0..1 << 14) |pumps| {
         if (work.blocker == .publication_refused) break;
@@ -5273,8 +5273,8 @@ fn refusedWork(fixture: anytype) !void {
         work = (try service.workspaceWork(a, task, id)).value;
     } else return error.UnfinishedWork;
     try std.testing.expectEqual(.parked, work.schedule);
-    try std.testing.expectEqual(.deterministic, work.refusal.?.class);
-    try std.testing.expectEqual(1, work.refusal.?.count);
+    try std.testing.expectEqual(.deterministic, work.cut.?.class.?);
+    try std.testing.expectEqual(1, work.cut.?.refusals);
     try std.testing.expectEqual(1, refusals.fired);
     const advanced = try service.workspaceCommand(a, "refused-advance", task, .{ .work = .{
         .advance = .{
@@ -5294,6 +5294,144 @@ fn refusedWork(fixture: anytype) !void {
     );
     refusals.* = .{};
     try service.validateWorkspace(a, task);
+}
+
+test "workspace commands abandon a refused packaged work's turn on cancel" {
+    try withContextOwner(refusedPackagedCancel);
+}
+
+test "workspace commands block a one-call work whose outcome needs capacity" {
+    try withContextOwner(capacityWork);
+}
+
+test "workspace commands keep a transient refusal's class inside the refusal scope" {
+    try withContextOwner(scopedTransientWork);
+}
+
+fn pumpRefused(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !native.workspace.Work {
+    var work = (try service.workspaceWork(a, task, id)).value;
+    for (0..1 << 14) |pumps| {
+        if (work.blocker == .publication_refused) return work;
+        try std.testing.expect(!work.terminal());
+        const operation = try std.fmt.allocPrint(a, "refused-{x}-{d}", .{ id[0..4], pumps });
+        try pumpSlice(service, a, task, id, operation);
+        work = (try service.workspaceWork(a, task, id)).value;
+    }
+    return error.UnfinishedWork;
+}
+
+fn pumpSlice(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    operation: []const u8,
+) !void {
+    const work = (try service.workspaceWork(a, task, id)).value;
+    _ = try service.workspacePump(a, operation, task, .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        },
+        .base_quantum = 256,
+    });
+}
+
+const AuthoredFixture = struct { task: [16]u8, work: [32]u8 };
+
+fn authoredSliced(fixture: anytype, authored: []const u8, name: []const u8) !AuthoredFixture {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const validated = try validatedRuntime(fixture);
+    const input = try gcdWork(service, a, validated, "sliced-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const work = try startedWork(service, a, validated.task, start, name);
+    return .{ .task = validated.task, .work = work };
+}
+
+fn refusedPackagedCancel(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "refused-packaged")).id;
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 1 };
+    const work = try pumpRefused(service, a, task, id);
+    try std.testing.expectEqual(.deterministic, work.cut.?.class.?);
+    try cancelRevoked(service, a, task, id);
+    const ended = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.cancelled, ended.outcome_kind);
+    try std.testing.expectEqual(1, refusals.fired);
+    try service.validateWorkspace(a, task);
+}
+
+fn capacityWork(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "capacity-packaged")).id;
+    const outcomes = native.evaluator.outcomes();
+    defer outcomes.* = .{};
+    outcomes.* = .{ .kind = .needs_capacity, .times = 1 };
+    const work = try pumpRefused(service, a, task, id);
+    try std.testing.expectEqual(.deterministic, work.cut.?.class.?);
+    try std.testing.expectEqualStrings("Capacity", work.cut.?.@"error".text());
+    try std.testing.expect(!service.namespace.store.fenced);
+    try std.testing.expectEqual(1, outcomes.fired);
+    try service.validateWorkspace(a, task);
+}
+
+fn scopedTransientWork(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const sliced = try authoredSliced(fixture, authored, "scoped-transient");
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .times = 1 };
+    for (0..1 << 14) |pumps| {
+        if (refusals.fired != 0) break;
+        const operation = try std.fmt.allocPrint(a, "scoped-transient-{d}", .{pumps});
+        try pumpSlice(service, a, sliced.task, sliced.work, operation);
+    } else return error.UnfinishedWork;
+    const work = (try service.workspaceWork(a, sliced.task, sliced.work)).value;
+    try std.testing.expectEqual(null, work.blocker);
+    try std.testing.expectEqual(.transient, work.cut.?.class.?);
+    try std.testing.expectEqualStrings("Busy", work.cut.?.@"error".text());
+    _ = try pumpFinished(service, a, sliced.task, sliced.work, 256);
+    try service.validateWorkspace(a, sliced.task);
 }
 
 fn authoredGuard(fixture: anytype) !void {
@@ -19515,7 +19653,7 @@ fn reconstructionRefusedResidual(fixture: anytype, frame: std.mem.Allocator) !vo
     const id = active.subject.residual;
     const refusals = native.evaluator.refusals();
     defer refusals.* = .{};
-    refusals.* = .{ .err = error.UnsupportedProducer, .times = std.math.maxInt(u32) };
+    refusals.* = .{ .cause = .producer, .times = std.math.maxInt(u32) };
     const service = fixture.service;
     const subject: @TypeOf(service.runnable.items[0]) = .{ .task = active.task, .residual = id };
     for (0..4096) |_| {
@@ -19529,8 +19667,8 @@ fn reconstructionRefusedResidual(fixture: anytype, frame: std.mem.Allocator) !vo
     const residual = try reconstructionRecord(Residual, fixture, frame, "controller_residual", id);
     try std.testing.expectEqual(.publication_refused, residual.blocker.?);
     try std.testing.expectEqual(.parked, residual.schedule);
-    try std.testing.expectEqual(.deterministic, residual.refusal.?.class);
-    try std.testing.expectEqual(1, residual.refusal.?.count);
+    try std.testing.expectEqual(.deterministic, residual.cut.?.class.?);
+    try std.testing.expectEqual(1, residual.cut.?.refusals);
     try std.testing.expectEqual(1, refusals.fired);
     const expected: contracts.workspace.Expected = .{
         .work = try workspaceRef(frame, .residual, id),

@@ -2,6 +2,7 @@ const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
+const cut_refusals = @import("cut_refusals.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
 const evaluator = @import("protean_evaluator");
@@ -220,7 +221,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             ctx.a,
                             try store(ctx.self).object(ctx.a, operation_value.control, null),
                         );
-                        try ctx.continuePending(before, operation_value.guest_quantum, slice);
+                        const quantum = operation_value.guest_quantum;
+                        try ctx.continuePending(before, initial.value.work.cut, quantum, slice);
                     } else if (cancellation == null)
                         if (before.guard) |guard|
                             if (guard.pending_control) |ref| {
@@ -237,6 +239,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 fn continuePending(
                     ctx: *@This(),
                     before: state.WorkPublication,
+                    cut: ?state.CutRecord,
                     quantum: u64,
                     slice: bool,
                 ) !void {
@@ -247,6 +250,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.task_id,
                         ctx.item,
                         before,
+                        cut,
                         frozen,
                         quantum,
                     )) return;
@@ -409,7 +413,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try store(self).object(a, pending.control, null),
             );
             defer frozen.deinit();
-            return abandons(self, a, task_id, item, before, frozen.value, pending.guest_quantum);
+            const cut = initial.value.work.cut;
+            const quantum = pending.guest_quantum;
+            return abandons(self, a, task_id, item, before, cut, frozen.value, quantum);
         }
         fn abandons(
             self: *Self,
@@ -417,12 +423,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             item: state.WorkPublication,
             before: state.WorkPublication,
+            cut: ?state.CutRecord,
             frozen: data.invocation.Control,
             guest_quantum: u64,
         ) !bool {
-            return item.control.cancellation != null and
-                !before.control.cancellation_applied and frozen != .cancel and
-                guest_quantum != 0 and try slicedWork(self, a, task_id, item.runtime);
+            const cancelling = item.control.cancellation != null and
+                !before.control.cancellation_applied;
+            const cancel = frozen == .cancel;
+            if (!cut_refusals.abandons(cancelling, cut, cancel, guest_quantum, true)) return false;
+            const sliced = try slicedWork(self, a, task_id, item.runtime);
+            return cut_refusals.abandons(cancelling, cut, cancel, guest_quantum, sliced);
         }
         fn sameSegment(
             finished: kosmos.Publication,

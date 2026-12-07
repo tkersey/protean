@@ -3,6 +3,7 @@ const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("state.zig");
+const cut_refusals = @import("tasks/cut_refusals.zig");
 const tasks = @import("tasks.zig");
 const json = @import("json.zig");
 const values = @import("values.zig");
@@ -19,6 +20,15 @@ pub fn identifier(comptime length: usize, value: json.Value) ![length]u8 {
 fn hexadecimal(a: std.mem.Allocator, bytes: anytype) !json.Value {
     return json.string(try a.dupe(u8, &std.fmt.bytesToHex(bytes, .lower)));
 }
+pub fn refusalJson(a: std.mem.Allocator, record: state.CutRecord) !json.Value {
+    var result = json.object();
+    try json.put(a, &result, "error", json.string(try a.dupe(u8, record.@"error".text())));
+    try json.put(a, &result, "class", json.string(@tagName(record.class orelse .unclassified)));
+    try json.put(a, &result, "count", try counter(a, cut_refusals.count(record)));
+    try json.put(a, &result, "reason", json.string(try a.dupe(u8, record.reason.text())));
+    return result;
+}
+
 fn counter(a: std.mem.Allocator, value: u64) !json.Value {
     return json.string(try std.fmt.allocPrint(a, "{d}", .{value}));
 }
@@ -168,7 +178,8 @@ pub fn Client(comptime Types: type) type {
             );
             if (repairHint(task.blocker)) |hint|
                 try json.put(a, &result, "repair_hint", json.string(hint));
-            if (try self.cutRefusal(a, id)) |refusal| try json.put(a, &result, "refusal", refusal);
+            if (task.blocker == .publication_refused) if (try self.cutRefusal(a, id)) |held|
+                try json.put(a, &result, "refusal", held);
             try json.put(
                 a,
                 &result,
@@ -558,9 +569,8 @@ pub fn Client(comptime Types: type) type {
             );
         }
 
-        pub fn refusedResume(self: *Self, a: std.mem.Allocator, params: json.Value) !?json.Value {
-            try self.service.namespace.barrier();
-            return self.cutRefusal(a, try identifier(16, try field(params, "task_id")));
+        pub fn refusal(self: *Self) state.CutRecord {
+            return self.service.scheduling.cut_refusal;
         }
         fn cutRefusal(self: *Self, a: std.mem.Allocator, id: state.TaskId) !?json.Value {
             const identity = state.controllerExecutionIdentity(id);
@@ -570,13 +580,9 @@ pub fn Client(comptime Types: type) type {
             defer a.free(bytes);
             var saved = try contracts.decodeOwned(state.RootOperation, a, bytes);
             defer saved.deinit();
-            const refusal = saved.value.refusal orelse return null;
-            var result = json.object();
-            try json.put(a, &result, "error", json.string(try a.dupe(u8, refusal.@"error".bytes)));
-            try json.put(a, &result, "class", json.string(@tagName(refusal.class)));
-            try json.put(a, &result, "count", try counter(a, refusal.count));
-            try json.put(a, &result, "reason", json.string(try a.dupe(u8, refusal.reason.bytes)));
-            return result;
+            const record = saved.value.cut orelse return null;
+            if (record.class == null) return null;
+            return try refusalJson(a, record);
         }
         pub fn cursorRange(
             self: *Self,

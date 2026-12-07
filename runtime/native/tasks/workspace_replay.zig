@@ -363,10 +363,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     command: ?contracts.Decoded(workspace.PublicationCommand),
                     admission: anytype,
                 ) !void {
-                    if (event_value.workspace_publications.items.len != 0 and
+                    const reopened = event_value.kind == .resumed;
+                    if (event_value.workspace_publications.items.len != 0 and !reopened and
                         event_value.kind != .workspace and event_value.kind != .workspace_progress)
                         return error.InvalidArchive;
-                    if (event_value.workspace_publications.items.len != 0) {
+                    if (event_value.workspace_publications.items.len != 0 and !reopened) {
                         var parsed = try json.parseAsset(
                             validation.a,
                             event_value.data.bytes,

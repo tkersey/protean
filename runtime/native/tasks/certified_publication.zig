@@ -7,19 +7,77 @@ const state = @import("../state.zig");
 const stage = @import("request_stage.zig");
 const contracts = @import("protean_contracts");
 
+const Driver = evaluator.Driver;
+const Outcome = data.invocation.Outcome;
+const Request = data.invocation.Request;
+
+pub const Decided = struct {
+    outcome: ?data.invocation.Owned(Outcome) = null,
+    request: ?data.invocation.Owned(Request) = null,
+    cause: ?evaluator.Cut = null,
+    name: []const u8 = "",
+
+    pub fn deinit(self: *Decided) void {
+        if (self.outcome) |*held| held.deinit();
+        if (self.request) |*held| held.deinit();
+        self.* = .{};
+    }
+
+    pub fn refuse(self: *Decided, cause: evaluator.Cut, err: anyerror) void {
+        self.cause = cause;
+        self.name = @errorName(err);
+    }
+};
+
+pub fn decide(service: anytype, a: std.mem.Allocator, publication: Driver.Publication) !Decided {
+    var decided: Decided = .{};
+    errdefer decided.deinit();
+    if (Driver.cutOf(publication.owned)) |cause| {
+        decided.refuse(cause, Driver.failure(cause));
+        return decided;
+    }
+    decided.outcome = data.invocation.decode(Outcome, a, publication.outcome) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        decided.refuse(.undecodable, err);
+        return decided;
+    };
+    switch (decided.outcome.?.value) {
+        .needs_capacity => decided.refuse(.capacity, error.Capacity),
+        .requested => |pending| decided.request =
+            data.invocation.decode(Request, a, pending.request) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                decided.refuse(.undecodable, err);
+                return decided;
+            },
+        else => {},
+    }
+    if (decided.cause != null) return decided;
+    const limit = try service.namespace.store.database.blobLimit();
+    if (publication.outcome.len > limit or publication.checkpoint.len > limit)
+        decided.refuse(.oversize, error.Capacity);
+    return decided;
+}
+
 pub const Released = struct {
     recovered: ?contracts.Decoded(stage.Stage) = null,
     outer: ?stage.Outer = null,
-    publication: evaluator.Driver.Publication,
+    publication: Driver.Publication,
     comparison: ?certification.Held = null,
+    decided: Decided = .{},
 
     fn deinit(self: *Released) void {
         if (self.recovered) |*saved| saved.deinit();
         if (self.outer) |outer| outer.deinit();
     }
 
-    fn take(self: *Released, comparison: ?certification.Held) Decision {
+    pub fn outcome(self: Released) Outcome {
+        return self.decided.outcome.?.value;
+    }
+
+    fn take(self: *Released, comparison: ?certification.Held, decided: *Decided) Decision {
         self.comparison = comparison;
+        self.decided = decided.*;
+        decided.* = .{};
         const result = self.*;
         self.recovered = null;
         self.outer = null;
@@ -32,9 +90,13 @@ pub const Decision = union(enum) {
     hold: state.Blocker,
     restart,
     retry,
+    refused: Driver.Refused,
 
     pub fn deinit(self: *Decision) void {
-        if (self.* == .release) self.release.deinit();
+        if (self.* == .release) {
+            self.release.deinit();
+            self.release.decided.deinit();
+        }
     }
 };
 
@@ -48,8 +110,8 @@ pub fn begin(
     guarded: bool,
     basis: stage.Basis,
 ) !Decision {
-    var outcome = try data.invocation.decode(data.invocation.Outcome, a, publication.outcome);
-    defer outcome.deinit();
+    var decided = try decide(service, a, publication);
+    defer decided.deinit();
     return beginCut(
         Types,
         service,
@@ -60,7 +122,7 @@ pub fn begin(
         guarded,
         basis,
         service.active.?.driver.work.source(),
-        outcome.value == .requested,
+        &decided,
     );
 }
 
@@ -74,13 +136,15 @@ pub fn beginCut(
     guarded: bool,
     basis: ?stage.Basis,
     source: evaluator.Source,
-    requested: bool,
+    decided: *Decided,
 ) !Decision {
     const store = &service.namespace.store;
+    const storable = decided.cause == null;
+    const requested = if (decided.outcome) |held| held.value == .requested else false;
     var cut: Released = .{ .publication = publication };
     defer cut.deinit();
     const prepared = if (basis) |b|
-        prepare(service, a, subject, &cut, b, source, requested) catch |err| {
+        prepare(service, a, subject, &cut, b, source, requested, storable) catch |err| {
             if (certification.deferrable(err)) return .retry;
             return err;
         }
@@ -103,14 +167,19 @@ pub fn beginCut(
             .control = b.control,
             .control_revision = b.control_revision,
         } else null,
+        storable,
     );
     if (gate != .release) {
         if (staged and gate == .fenced) return .{ .hold = .certification_mismatch };
         return denied(gate);
     }
+    if (decided.cause) |cause| return .{ .refused = .{
+        .origin = .{ .cut = .{ .cause = cause, .name = decided.name } },
+        .pair = if (publication.certified) |certified| certified.pair else null,
+    } };
     errdefer store.rollback();
     if (staged) try stage.consume(store, subject);
-    return cut.take(gate.release);
+    return cut.take(gate.release, decided);
 }
 
 const Staging = union(enum) { absent, staged, hold: state.Blocker };
@@ -123,6 +192,7 @@ fn prepare(
     basis: stage.Basis,
     source: evaluator.Source,
     requested: bool,
+    storable: bool,
 ) !Staging {
     const store = &service.namespace.store;
     var missing = false;
@@ -163,7 +233,7 @@ fn prepare(
             cut.publication.certified = saved.value.certified(cut.publication.certified);
         } else if (!stale and state.Blocker.certificationDecided(basis.blocker)) {
             return .{ .hold = basis.blocker.? };
-        } else if (requested and cut.publication.certified != null and
+        } else if (storable and requested and cut.publication.certified != null and
             try owner.currentHold(subject.task))
         {
             if (cut.publication.trace != null)
@@ -195,6 +265,7 @@ pub fn beginGate(
     requested: bool,
     guarded: bool,
     head: ?stage.Head,
+    open: bool,
 ) !certification.Gate {
     const owner = service.certifier;
     const gate: certification.Gate = if (owner) |o| try o.gate(
@@ -210,6 +281,7 @@ pub fn beginGate(
         gate;
     switch (checked) {
         .release => |comparison| {
+            if (!open) return checked;
             if (@import("builtin").is_test) if (comparison) |agreement| {
                 if (owner.?.probe.agreed) |interleave| try interleave(owner.?, agreement);
             };

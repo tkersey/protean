@@ -11611,6 +11611,106 @@ fn observerWitness(
     return observerFoldWitness(service, a, task, program, input, source_work.value, &selection);
 }
 
+test "runtime selection blocks a work reopened eight times without guest progress" {
+    try withWorkspaceFixture("reopened-work-unit", "reopened-work-test", exerciseReopenedWork);
+}
+
+fn exerciseReopenedWork(
+    a: std.mem.Allocator,
+    io: std.Io,
+    assets: native.discovery.Assets,
+    application: *native.discovery.Application,
+    handlers: native.Registry,
+    profile: native.tasks.Profile,
+) !void {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var path_buffer: [4096]u8 = undefined;
+    const length = try temp.dir.realPath(io, &path_buffer);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var namespace = try native.Namespace.open(
+        a,
+        io,
+        try std.fmt.allocPrint(scratch, "{s}/state", .{path_buffer[0..length]}),
+    );
+    defer support.expectCleanup(namespace.close());
+    var service = try native.tasks.Service(OwnerTypes).init(
+        a,
+        io,
+        &namespace,
+        assets,
+        application,
+        handlers,
+        profile,
+    );
+    defer support.expectCleanup(service.close(a));
+    const parent = try service.submit(scratch, "parent", .{ 25, 5 });
+    const task = parent.receipt.task;
+    const program = try semanticGuestProgram(scratch, &service, task, "reopened-program");
+    const input = try contracts.encodeOwned(@import(
+        "workspace_sources.zig",
+    ).SemanticGuestInput, scratch, .{ .yields = 300, .seed = 100 });
+    const started = try service.workspaceStart(scratch, "reopened-start", task, program, input, .{
+        .continuation = .owner_scheduled,
+    });
+    const id = started.receipt.workspace.?;
+    try pumpOneQuantum(&service, scratch, task, id, "reopened-pump");
+    try reopenWork(&service, scratch, task, id, 3, "early");
+    try pumpOneQuantum(&service, scratch, task, id, "reopened-progress");
+    var progressed = try service.workspaceWork(scratch, task, id);
+    defer progressed.deinit();
+    try std.testing.expect(progressed.value.outer_operation != null);
+    try std.testing.expect(progressed.value.cut == null or progressed.value.cut.?.reopens == 0);
+    try reopenWork(&service, scratch, task, id, 8, "late");
+    var blocked = try service.workspaceWork(scratch, task, id);
+    defer blocked.deinit();
+    try std.testing.expectEqual(.publication_refused, blocked.value.blocker.?);
+    try std.testing.expectEqual(.unclassified, blocked.value.cut.?.class.?);
+    try service.validateWorkspace(scratch, task);
+}
+
+fn pumpOneQuantum(
+    service: anytype,
+    scratch: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    operation: []const u8,
+) !void {
+    var before = try service.workspaceWork(scratch, task, id);
+    defer before.deinit();
+    _ = try service.workspacePump(scratch, operation, task, .{
+        .expected = .{
+            .work = try workspaceRef(scratch, .work, id),
+            .execution_revision = before.value.execution_revision,
+            .control_revision = before.value.control_revision,
+        },
+        .base_quantum = 1,
+    });
+}
+
+fn reopenWork(
+    service: anytype,
+    scratch: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    times: u32,
+    label: []const u8,
+) !void {
+    for (1..times + 1) |reopens| {
+        try service.park(scratch);
+        var parked = try service.task(scratch, task);
+        defer parked.deinit();
+        const operation = try std.fmt.allocPrint(scratch, "{s}-resume-{d}", .{ label, reopens });
+        _ = try service.resumeTask(scratch, operation, task, parked.value.revision);
+        var work = try service.workspaceWork(scratch, task, id);
+        defer work.deinit();
+        try std.testing.expect(work.value.outer_operation != null);
+        try std.testing.expectEqual(reopens, work.value.cut.?.reopens);
+    }
+}
+
 test "runtime selection current observer ownership bounds retained fold reads" {
     try withWorkspaceFixture(
         "observer-owner-unit",

@@ -69,6 +69,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 };
                 break :compatible true;
             };
+            if (needs_cancellation and executable and !value.terminal())
+                try Refusals.gateCancel(self, a, value);
             var cleanup: ArrayList(workspace.Subject) = .empty;
             defer cleanup.deinit(a);
             if (needs_cancellation) {
@@ -85,7 +87,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             if (needs_cancellation and executable and !value.terminal())
-                try Refusals.cancelPending(self, a, &value);
+                try Refusals.cancelRoot(self, a, &value);
             try event(self, &value, .cancellation_requested, "{}");
             const admitted = try receipt(
                 self,
@@ -253,9 +255,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer decoded.deinit();
             var value = decoded.value;
             try compatible(self, value);
+            try Refusals.gateResume(self, a, value);
             if (value.revision != expected) return error.StaleRevision;
             if (value.terminal()) return error.TerminalTask;
-            try Refusals.gateResume(self, a, value);
+            var root = try Refusals.reopenRoot(self, a, value);
+            defer if (root) |*held| held.deinit();
             try ensureOwnershipCapacity(self, task_id);
             const rearmed = try resumedOccurrence(self, a, value);
             const children = try workspaceIds(self, a, task_id);
@@ -286,8 +290,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 task_id,
                 pending,
             );
-            try event(self, &value, .resumed, "{}");
-            try Refusals.reopenTurns(self, a, &value, &eligible);
+            const reopened = if (root) |held| held.value else null;
+            try Refusals.reopenTurns(self, a, &value, reopened, &eligible);
             const admitted =
                 try receipt(self, a, .@"resume", id, request, value, .resumed, null, null);
             try persistScheduled(

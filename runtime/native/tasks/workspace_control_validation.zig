@@ -6,6 +6,7 @@ const workspace = @import("../workspace_state.zig");
 const instrument = @import("../workspace_instrument.zig");
 const wp = @import("../workspace_projection.zig");
 const task_types = @import("types.zig");
+const cut_refusals = @import("cut_refusals.zig");
 const WorkspaceAdmission = task_types.WorkspaceAdmission;
 const same = task_types.same;
 
@@ -31,6 +32,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceRuntime = Programs.workspaceRuntimeMetadata;
         const workspaceStoppedAt = Access.workspaceStoppedAt;
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
+        const Refusals = cut_refusals.Operations(Types, Self);
         const Access = @import("workspace_access.zig").Operations(Types, Self);
         const Execution = @import("workspace_execution.zig").Operations(Types, Self);
         const Guards = @import("workspace_guards.zig").Operations(Types, Self);
@@ -399,7 +401,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         selection.base_quantum == 0 or
                         selection.base_quantum > 1048576)
                         return error.InvalidArchive;
-                    if (ctx.held(before)) return;
+                    if (try ctx.held(before)) return;
                     if (ctx.execution_changed) {
                         ctx.expected.schedule = publicationSchedule(ctx.expected);
                     } else if (ctx.guarded_progress) {
@@ -465,8 +467,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
                 fn spontaneous(ctx: *@This()) !void {
                     const before = ctx.prior orelse return error.InvalidArchive;
+                    if (ctx.event_value.kind == .resumed) return ctx.reopened(before);
                     if (ctx.item.control_revision == before.control_revision and
-                        ctx.held(before)) return;
+                        try ctx.held(before)) return;
                     if (ctx.item.execution_revision > before.execution_revision) {
                         if (ctx.item.control_revision != before.control_revision)
                             return error.InvalidArchive;
@@ -524,7 +527,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     }
                 }
 
-                fn held(ctx: *@This(), before: state.WorkPublication) bool {
+                fn held(ctx: *@This(), before: state.WorkPublication) !bool {
+                    if (ctx.actual.blocker == null) return ctx.kept(before);
                     const refused = ctx.actual.blocker == .publication_refused;
                     const turn = if (refused) before.outer_operation else null;
                     if (!state.Blocker.held(ctx.actual.blocker) or ctx.execution_changed or
@@ -533,6 +537,58 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ctx.expected.blocker = ctx.actual.blocker;
                     ctx.expected.schedule = .parked;
                     return true;
+                }
+
+                fn kept(ctx: *@This(), before: state.WorkPublication) !bool {
+                    if (ctx.execution_changed or ctx.actual.delivery != before.control.delivery or
+                        !contracts.eql(ctx.item.outer_operation, before.outer_operation))
+                        return false;
+                    const after = try ctx.cutOf(ctx.item) orelse return false;
+                    const prior = try ctx.cutOf(before);
+                    if (after.class == null or contracts.eql(@as(?state.CutRecord, after), prior))
+                        return false;
+                    ctx.expected.schedule = .queued;
+                    return true;
+                }
+
+                fn reopened(ctx: *@This(), before: state.WorkPublication) !void {
+                    if (ctx.execution_changed or ctx.item.outer_operation == null or
+                        ctx.item.control_revision != before.control_revision or
+                        ctx.actual.delivery != before.control.delivery or
+                        !contracts.eql(ctx.item.outer_operation, before.outer_operation))
+                        return error.InvalidArchive;
+                    var decoded = try ctx.observation(ctx.item);
+                    defer decoded.deinit();
+                    const work = decoded.value.work;
+                    const after = work.cut orelse return error.InvalidArchive;
+                    const prior = try ctx.cutOf(before);
+                    const bases = [_]?state.CutRecord{ prior, .{ .premises = after.premises } };
+                    for (bases) |candidate| {
+                        const base = candidate orelse continue;
+                        if (!contracts.eql(base.premises, after.premises)) continue;
+                        const next =
+                            try Refusals.reopenedTurn(ctx.self, ctx.a, base, work.outer_operation);
+                        if (contracts.eql(next, after)) break;
+                    } else return error.InvalidArchive;
+                    if (!cut_refusals.refuses(after)) return;
+                    ctx.expected.blocker = .publication_refused;
+                    ctx.expected.schedule = .parked;
+                }
+
+                fn cutOf(ctx: *@This(), publication: state.WorkPublication) !?state.CutRecord {
+                    var decoded = try ctx.observation(publication);
+                    defer decoded.deinit();
+                    return decoded.value.work.cut;
+                }
+
+                fn observation(
+                    ctx: *@This(),
+                    publication: state.WorkPublication,
+                ) !contracts.Decoded(workspace.WorkObservation) {
+                    const bytes =
+                        try store(ctx.self).acquiredObject(ctx.a, publication.observation, null);
+                    defer ctx.a.free(bytes);
+                    return contracts.decodeOwned(workspace.WorkObservation, ctx.a, bytes);
                 }
 
                 fn equalObservation(ctx: *@This()) !void {
@@ -559,7 +615,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     advanced: bool,
                 ) !void {
                     if (ctx.item.control_revision == before.control_revision and
-                        ctx.held(before)) return;
+                        try ctx.held(before)) return;
                     if (!advanced and ctx.guarded_progress) {
                         if (ctx.item.control_revision != before.control_revision or
                             ctx.actual.delivery != before.control.delivery)
@@ -616,7 +672,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             if (before.control.delivery != .unknown) return error.InvalidArchive;
                             if (ctx.expected.cancellation == null)
                                 ctx.expected.cancellation = selected.reason;
-                            if (ctx.held(before)) return;
+                            if (try ctx.held(before)) return;
                             if (advanced) {
                                 ctx.expected.schedule = publicationSchedule(ctx.expected);
                             } else {
@@ -629,7 +685,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .cancel => |reason| {
                             if (ctx.expected.cancellation == null)
                                 ctx.expected.cancellation = reason;
-                            if (ctx.held(before)) return;
+                            if (try ctx.held(before)) return;
                             if (advanced) {
                                 ctx.expected.schedule = publicationSchedule(ctx.expected);
                             } else if (ctx.actual.blocker == .observation_blocked) {

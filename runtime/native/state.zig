@@ -228,20 +228,36 @@ pub const OuterOperation = struct {
     omission: ?@import("protean_evaluator").Omission = null,
 };
 pub const CutClass = enum { transient, deterministic, unclassified };
-pub const CutRefusal = struct {
-    count: u32,
-    @"error": Name,
-    reason: Name,
-    class: CutClass,
+pub const CutName = struct {
+    len: u8 = 0,
+    bytes: [64]u8 = @splat(0),
+
+    pub fn of(bytes: []const u8) CutName {
+        var name: CutName = .{ .len = @intCast(@min(bytes.len, 64)) };
+        @memcpy(name.bytes[0..name.len], bytes[0..name.len]);
+        return name;
+    }
+    pub fn text(self: *const CutName) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+pub const CutPair = struct { artifact: Digest, compiler: Digest, code: Digest };
+pub const CutRecord = struct {
     premises: Digest,
+    pair: ?CutPair = null,
+    refusals: u32 = 0,
+    reopens: u32 = 0,
+    class: ?CutClass = null,
+    cancel: bool = false,
+    @"error": CutName = .{},
+    reason: CutName = .{},
 };
 pub const RootOperation = struct {
     id: Digest,
     task: TaskId,
     execution_revision: u64,
     pending: ?OuterOperation,
-    refusal: ?CutRefusal = null,
-    reopens: u32 = 0,
+    cut: ?CutRecord = null,
 };
 
 /// Growing task metadata retains immutable object identities without a count quota.
@@ -326,8 +342,7 @@ pub const ControllerResidual = struct {
     blocker: ?Blocker = null,
     outer_operation: ?OuterOperation = null,
     runtime: ?Reference = null,
-    refusal: ?CutRefusal = null,
-    reopens: u32 = 0,
+    cut: ?CutRecord = null,
 };
 
 pub const ControllerResidualObservation = struct {
@@ -362,6 +377,7 @@ pub const ControllerResidualObservation = struct {
             ControllerResidualObservation,
         ).@"struct".field_names) |field| @field(result, field) = @field(value, field);
         result.outer_operation = null;
+        result.cut = null;
         return result;
     }
 };
