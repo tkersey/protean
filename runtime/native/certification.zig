@@ -220,6 +220,19 @@ pub const PairState = extern struct {
         return first32;
     }
 
+    fn admit(self: *PairState, job: Job) void {
+        switch (job.obligation) {
+            .probation => {
+                switch (job.outcome) {
+                    .publication => self.pending_publications += 1,
+                    .refusal => self.probation_refusals += 1,
+                }
+                self.mandatory += 1;
+            },
+            .adaptive => self.selected += 1,
+        }
+    }
+
     fn compared(self: *PairState, outcome: Outcome, first32: u64) void {
         switch (outcome) {
             .publication => {
@@ -475,6 +488,27 @@ pub const FenceLog = struct {
         }
         self.committed = committed;
         return committed;
+    }
+};
+
+pub const Occupancy = struct {
+    sequence: std.atomic.Value(u64) = .init(0),
+    issuer: std.atomic.Value(u64) = .init(0),
+
+    fn claim(self: *Occupancy, key: Id) bool {
+        if (self.sequence.cmpxchgStrong(0, key.sequence, .acq_rel, .acquire) != null) return false;
+        self.issuer.store(key.issuer, .release);
+        return true;
+    }
+
+    pub fn holds(self: *const Occupancy, key: Id) bool {
+        return self.sequence.load(.acquire) == key.sequence and
+            self.issuer.load(.acquire) == key.issuer;
+    }
+
+    fn vacate(self: *Occupancy) void {
+        self.issuer.store(0, .release);
+        self.sequence.store(0, .release);
     }
 };
 
@@ -2081,7 +2115,7 @@ pub const Owner = struct {
                 !contracts.eql(job.task, value.task) or
                 job.obligation != .adaptive) return error.CorruptState;
             if (job.phase != .pending or job.runs != 0 or job.charged != 0 or job.spent != 0 or
-                job.lost != 0 or self.namespace.replay_active.load(.acquire) == job.key.sequence or
+                job.lost != 0 or self.namespace.replay_active.holds(job.key) or
                 contracts.eql(candidate.pair, job.pair) or candidate.eligible == 0) return .busy;
             const pair = job.pair.toPair();
             var previous = if (account_value.streams.getPtr(job.pair)) |active|
@@ -2103,18 +2137,32 @@ pub const Owner = struct {
 
     fn surrenderJob(self: *Owner, exchange: Exchange) !void {
         const job = exchange.job;
+        try self.put(.adaptive_surrender, std.mem.asBytes(&job.key), job);
+        try self.relinquish(job, .surrendered);
+        try self.putStream(exchange.stream);
+    }
+
+    fn enqueue(self: *Owner, value: *PairState, job: Job) !void {
+        value.admit(job);
+        try self.put(.job, std.mem.asBytes(&job.key), job);
+    }
+
+    pub fn adopt(self: *Owner, job: Job) !void {
+        var value = try self.pairState(job.pair.toPair());
+        try self.enqueue(&value, job);
+        try self.put(.pair, std.mem.asBytes(&value.pair), value);
+    }
+
+    pub fn relinquish(self: *Owner, job: Job, disposition: enum { moved, surrendered }) !void {
         std.debug.assert(job.obligation == .adaptive);
-        const id = std.mem.asBytes(&job.key);
-        try self.put(.adaptive_surrender, id, job);
         var value = try self.pairState(job.pair.toPair());
         std.debug.assert(value.selected > 0);
         value.selected -= 1;
-        value.unchecked += 1;
+        if (disposition == .surrendered) value.unchecked += 1;
         try self.put(.pair, std.mem.asBytes(&value.pair), value);
-        const store = &self.namespace.store;
+        const id = std.mem.asBytes(&job.key);
         for ([_]Kind{ .job, .evidence, .adaptive_slice, .adaptive_cursor }) |kind|
-            try store.deleteCertification(@backingInt(kind), id);
-        try self.putStream(exchange.stream);
+            try self.namespace.store.deleteCertification(@backingInt(kind), id);
     }
 
     fn reclaimClosed(self: *Owner) !void {
@@ -2218,7 +2266,7 @@ pub const Owner = struct {
 
     fn closeResidual(self: *Owner, value: *Ledger) !void {
         if (value.outstanding.empty()) return;
-        if (self.namespace.replay_active.load(.acquire) == value.outstanding.sequence) return;
+        if (self.namespace.replay_active.holds(value.outstanding)) return;
         const id = std.mem.asBytes(&value.outstanding);
         if (try self.selection(value.task)) |chosen| {
             if (!contracts.eql(chosen.key, value.outstanding)) return error.CorruptState;
@@ -2531,7 +2579,7 @@ pub const Owner = struct {
     pub fn discardVerifications(self: *Owner) void {
         self.verifier.halt();
         for (self.verifier.active()) |slot| if (slot) |job| switch (job.ticket.run) {
-            .adaptive => self.namespace.replay_active.store(0, .release),
+            .adaptive => self.namespace.replay_active.vacate(),
             .probation => |run| self.namespace.replays.release(run.key),
             .hold => {},
         };
@@ -2904,25 +2952,17 @@ pub const Owner = struct {
             .bytes = attempt.bytes,
             .queued_at = self.wall(),
         };
-        if (probationary) {
-            switch (outcome) {
-                .publication => value.pending_publications += 1,
-                .refusal => value.probation_refusals += 1,
-            }
-            value.mandatory += 1;
-        } else if (selected != null) {
-            value.selected += 1;
-        } else {
+        if (!probationary and selected == null) {
             value.unchecked += 1;
             return false;
         }
         switch (attempt.record) {
-            .retained, .saving => |bytes| try self.queue(job, bytes),
+            .retained, .saving => |bytes| try self.queue(value, job, bytes),
             .stored, .stored_retained => |position| {
                 const bytes = try self.allocator.alloc(u8, attempt.bytes);
                 defer self.allocator.free(bytes);
                 try self.namespace.refusals.spool.read(self.io, bytes, position);
-                try self.queue(job, bytes);
+                try self.queue(value, job, bytes);
             },
             .omitted => return error.CorruptState,
         }
@@ -2980,10 +3020,10 @@ pub const Owner = struct {
         };
     }
 
-    fn queue(self: *Owner, job: Job, captured: []const u8) !void {
+    fn queue(self: *Owner, value: *PairState, job: Job, captured: []const u8) !void {
         try self.recordOrigin(job.pair.artifact, job.image);
         const id = std.mem.asBytes(&job.key);
-        try self.put(.job, id, job);
+        try self.enqueue(value, job);
         try self.namespace.store.putCertification(@backingInt(Kind.evidence), id, captured);
         const queued = try self.jobs(self.allocator);
         defer self.allocator.free(queued);
@@ -3429,10 +3469,9 @@ pub const Owner = struct {
         const asynchronous = self.verifier.asynchronous();
         if (asynchronous and !self.backgroundVacant()) return false;
         const active = &self.namespace.replay_active;
-        const occupied = active.cmpxchgStrong(0, selected.key.sequence, .acq_rel, .acquire);
-        if (occupied != null) return false;
+        if (!active.claim(selected.key)) return false;
         var issued = false;
-        defer if (!issued) active.store(0, .release);
+        defer if (!issued) active.vacate();
         var job = selected;
         var right = try self.slice(job);
         switch (try self.reserve(&job, &right)) {
@@ -3523,7 +3562,7 @@ pub const Owner = struct {
     const operational: runner.Finished = .{ .output = .{ .retry = .operational }, .child_cpu = 0 };
 
     fn settleSlice(self: *Owner, run: Adaptive, parent: u64, finished: runner.Finished) !void {
-        defer self.namespace.replay_active.store(0, .release);
+        defer self.namespace.replay_active.vacate();
         var job = run.job;
         var right = run.right;
         var done = finished;

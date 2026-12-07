@@ -180,7 +180,7 @@ pub fn freeze(owner: *cert.Owner, intent: placement.Intent) !void {
     } else if (!grant.ledger.outstanding.empty()) {
         const id = std.mem.asBytes(&grant.ledger.outstanding);
         var job = try fixed(cert.Job, a, store, .job, id) orelse return error.CorruptState;
-        if (owner.namespace.replay_active.load(.acquire) == job.key.sequence) return error.Busy;
+        if (owner.namespace.replay_active.holds(job.key)) return error.Busy;
         const slice = try owner.slice(job);
         cert.Owner.interruptCharge(&job, &grant.ledger);
         const origin_key = job.pair.artifact ++ job.image;
@@ -191,8 +191,7 @@ pub fn freeze(owner: *cert.Owner, intent: placement.Intent) !void {
             .cursor = try capture(a, store, .adaptive_cursor, id),
             .evidence = try capture(a, store, .evidence, id),
         };
-        for ([_]cert.Kind{ .job, .adaptive_slice, .adaptive_cursor, .evidence }) |k|
-            try store.deleteCertification(@backingInt(k), id);
+        try owner.relinquish(job, .moved);
     }
     try grant.validate();
     const wire = try grant.encode(a);
@@ -235,7 +234,7 @@ fn restore(owner: *cert.Owner, grant: Grant) !void {
                 std.mem.asBytes(&origin),
             );
         }
-        try store.putCertification(@backingInt(cert.Kind.job), id, std.mem.asBytes(&selected.job));
+        try owner.adopt(selected.job);
         try store.putCertification(
             @backingInt(cert.Kind.adaptive_slice),
             id,

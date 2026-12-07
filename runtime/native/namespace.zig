@@ -393,7 +393,7 @@ pub const Namespace = struct {
     lock: c_int,
     database: *sqlite.Database,
     store: journal.Store,
-    replay_active: std.atomic.Value(u64) = .init(0),
+    replay_active: @import("certification.zig").Occupancy = .{},
     fences: @import("certification.zig").FenceLog = .{},
     replays: @import("certification.zig").Replays = .{},
     identity: [32]u8,

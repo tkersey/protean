@@ -898,22 +898,28 @@ const InFlight = struct {
     balance: certification.Ledger,
 };
 
-fn funded(source: *Site) !InFlight {
+fn queued(source: *Site) !InFlight {
     const a = std.testing.allocator;
     try base.warm(&source.service, a, certification.probation);
     _ = try base.drain(&source.service);
     source.owner().frozen = std.time.ns_per_s;
     const task = try base.submit(&source.service, a, "moving", base.text("move"));
     const job = try base.enqueueTaskSteps(&source.namespace, &source.service, .{ .task = task });
-    try std.testing.expect(try source.service.certify());
-    const slice = try source.owner().slice(try base.onlyJob(source.owner()));
-    try std.testing.expect(slice.cursor_bytes > 0 and slice.number == 1);
     return .{
         .task = task,
         .job = job,
-        .slice = slice,
+        .slice = try source.owner().slice(job),
         .balance = try source.owner().ledger(task),
     };
+}
+
+fn funded(source: *Site) !InFlight {
+    var before = try queued(source);
+    try std.testing.expect(try source.service.certify());
+    before.slice = try source.owner().slice(try base.onlyJob(source.owner()));
+    try std.testing.expect(before.slice.cursor_bytes > 0 and before.slice.number == 1);
+    before.balance = try source.owner().ledger(before.task);
+    return before;
 }
 
 fn cannotSelect(site: *Site, task: [16]u8) !void {
@@ -939,9 +945,25 @@ fn freezeAdaptiveSource(
     try placed.configure(&source, target, before.task);
     if (first == .abort_unsent) try abortBeforeOffer(&source, before, fixture.arena.allocator());
     const offered = try offer(fixture, &source, before.task, "adaptive.bundle");
+    const moved = try source.owner().pairState(before.job.pair.toPair());
+    try std.testing.expectEqual(0, moved.selected);
     try std.testing.expect(!try source.service.certify());
     try cannotSelect(&source, before.task);
     return .{ .before = before, .offered = offered };
+}
+
+fn freezeQueued(fixture: *Fixture, placed: *Placed, burned: u64) !FrozenAdaptive {
+    const target = try identity(fixture, "adaptive-destination");
+    var source: Site = undefined;
+    try source.open(fixture, "adaptive-source", false);
+    defer source.close(fixture);
+    for (0..burned) |_| _ = try source.owner().lease();
+    const before = try queued(&source);
+    try placed.configure(&source, target, before.task);
+    return .{
+        .before = before,
+        .offered = try offer(fixture, &source, before.task, "adaptive.bundle"),
+    };
 }
 
 fn resumeTransferred(fixture: *Fixture, placed: *Placed, frozen: FrozenAdaptive) !void {
@@ -969,7 +991,9 @@ fn resumeTransferred(fixture: *Fixture, placed: *Placed, frozen: FrozenAdaptive)
         try std.testing.expect(current.spent + current.reserved <= current.earned);
         if (current.outstanding.empty()) break;
     } else return error.ReplayDidNotFinish;
-    try std.testing.expectEqual(1, (try owner.pairState(before.job.pair.toPair())).agreements);
+    const settled = try owner.pairState(before.job.pair.toPair());
+    try std.testing.expectEqual(1, settled.agreements);
+    try std.testing.expectEqual(1, settled.selected);
 }
 
 test "native_certification. controller placement transfers one adaptive right and cursor" {
@@ -1041,9 +1065,106 @@ test "native_certification. a signed refusal restores the escrowed adaptive righ
     try std.testing.expectEqual(before.job.key, restored.key);
     try std.testing.expectEqual(before.slice, try owner.slice(restored));
     try std.testing.expectEqual(before.balance, try owner.ledger(before.task));
+    try std.testing.expectEqual(1, (try owner.pairState(before.job.pair.toPair())).selected);
     try std.testing.expect(!try source.service.certify());
     owner.frozen = owner.now() + 20 * std.time.ns_per_s;
     try std.testing.expect(try source.service.certify());
+}
+
+test "native_certification. a destination surrenders a moved job that never ran" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    var placed: Placed = undefined;
+    const frozen = try freezeQueued(&fixture, &placed, 0);
+    const moved = frozen.before.job;
+    const task = frozen.before.task;
+    var destination: Site = undefined;
+    try destination.open(&fixture, "adaptive-destination", false);
+    defer destination.close(&fixture);
+    try accept(&fixture, &placed, &destination, frozen.offered);
+    const pair = moved.pair.toPair();
+    const served: certification.Stream = .{
+        .task = task,
+        .pair = moved.pair,
+        .served = 2 * moved.estimate,
+    };
+    const store = &destination.namespace.store;
+    try store.begin();
+    try store.putCertification(
+        @backingInt(certification.Kind.adaptive_stream),
+        &certification.Stream.id(task, pair),
+        std.mem.asBytes(&served),
+    );
+    try destination.namespace.commit("test.served-stream");
+    const owner = destination.owner();
+    const other = unrelatedPair(1);
+    owner.frozen = std.time.ns_per_s;
+    try std.testing.expectEqual(null, try owner.adaptive(.{ .task = task }, other, 1, owner.now()));
+    owner.frozen = owner.now() + std.time.ns_per_s;
+    _ = try owner.adaptive(.{ .task = task }, other, 1, owner.now()) orelse
+        return error.MovedJobKept;
+    const kind = @backingInt(certification.Kind.adaptive_surrender);
+    const id = std.mem.asBytes(&moved.key);
+    const retired = try store.certification(std.testing.allocator, kind, id);
+    std.testing.allocator.free(retired orelse return error.MissingSurrenderDisposition);
+    const surrendered = try owner.pairState(pair);
+    try std.testing.expectEqual(0, surrendered.selected);
+    try std.testing.expectEqual(1, surrendered.unchecked);
+}
+
+test "native_certification. a moved job sharing a running local slice's sequence still freezes" {
+    const a = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var placed: Placed = undefined;
+    _ = try identity(&fixture, "adaptive-source");
+    const frozen = try freezeQueued(&fixture, &placed, 1 << 12);
+    const moved = frozen.before.job;
+    const task = frozen.before.task;
+    var destination: Site = undefined;
+    try destination.open(&fixture, "adaptive-destination", false);
+    defer destination.close(&fixture);
+    try accept(&fixture, &placed, &destination, frozen.offered);
+    const service = &destination.service;
+    const owner = destination.owner();
+    const epoch = (try owner.budgetAuthority(task)).epoch;
+    try destination.namespace.store.begin();
+    try owner.setBudgetAuthority(task, epoch, false);
+    try destination.namespace.commit("test.withhold-moved");
+    try base.warm(service, a, certification.probation);
+    _ = try base.drain(service);
+    owner.frozen = std.time.ns_per_s;
+    const local = try base.submit(service, a, "local", base.text("local"));
+    for (0..1 << 16) |_| {
+        const key = try owner.lease();
+        if (key.sequence + 1 == moved.key.sequence) break;
+    } else return error.SequenceUnreached;
+    const selected: certification.Subject = .{ .task = local };
+    const credit = 1500 * std.time.ns_per_ms;
+    const running = try base.selectSteps(&destination.namespace, service, selected, credit);
+    try std.testing.expectEqual(moved.key.sequence, running.sequence);
+    try std.testing.expect(moved.key.issuer != running.issuer);
+    var session = try native.Session(base.Types).init(service);
+    defer expectCleanup(session.deinit());
+    base.VerifyHold.arm();
+    defer base.VerifyHold.disarm();
+    try std.testing.expect(try service.certify());
+    try base.VerifyHold.reached();
+    try std.testing.expect(destination.namespace.replay_active.holds(.of(running)));
+    try destination.namespace.store.begin();
+    try owner.setBudgetAuthority(task, epoch, true);
+    try destination.namespace.commit("test.return-moved");
+    const pair = moved.pair.toPair();
+    const held = try owner.pairState(pair);
+    const frame = fixture.arena.allocator();
+    const subject: p.Subject = .{ .task = task };
+    const cut = try service.placementCut(frame, subject);
+    _ = try service.placementFreeze(frame, subject, "source", cut, @splat(35));
+    try std.testing.expectEqual(held.selected - 1, (try owner.pairState(pair)).selected);
+    base.VerifyHold.release();
+    try base.awaitVerifier(service);
 }
 
 test "native_certification. a transfer grant rejects overdrawn spending with zero reserved" {

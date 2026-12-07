@@ -1715,6 +1715,16 @@ fn fundedSteps(
     subject: certification.Subject,
     credit: u64,
 ) !certification.Job {
+    _ = try selectSteps(namespace, service, subject, credit);
+    return onlyJob(service.certifier.?);
+}
+
+pub fn selectSteps(
+    namespace: *native.Namespace,
+    service: anytype,
+    subject: certification.Subject,
+    credit: u64,
+) !certification.Key {
     var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
@@ -1735,7 +1745,7 @@ fn fundedSteps(
         .attempt = .{ .key = key, .pair = pair, .record = record },
     }, source, null);
     try namespace.commit("certification.test-steps");
-    return onlyJob(owner);
+    return key;
 }
 
 test "native_certification. fifteen eligible seconds fund a real first replay slice" {
@@ -6852,7 +6862,7 @@ test "native_concurrency. a committed switch reopens from the capsule the store 
     try std.testing.expectEqual(committed.execution_revision + 1, turned.execution_revision);
 }
 
-const VerifyHold = struct {
+pub const VerifyHold = struct {
     var released: std.atomic.Value(bool) = .init(true);
     var entered: std.atomic.Value(u32) = .init(0);
 
@@ -6862,22 +6872,22 @@ const VerifyHold = struct {
         while (!released.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch return;
     }
 
-    fn arm() void {
+    pub fn arm() void {
         entered.store(0, .release);
         released.store(false, .release);
         native.testing.verification.gate = hold;
     }
 
-    fn release() void {
+    pub fn release() void {
         released.store(true, .release);
     }
 
-    fn disarm() void {
+    pub fn disarm() void {
         released.store(true, .release);
         native.testing.verification.gate = null;
     }
 
-    fn reached() !void {
+    pub fn reached() !void {
         const io = std.testing.io;
         const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 300_000;
         while (entered.load(.acquire) == 0) {
@@ -6888,7 +6898,7 @@ const VerifyHold = struct {
     }
 };
 
-fn awaitVerifier(service: anytype) !void {
+pub fn awaitVerifier(service: anytype) !void {
     const owner = service.certifier.?;
     const io = std.testing.io;
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 300_000;
