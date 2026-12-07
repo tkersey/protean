@@ -209,6 +209,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             create,
             replace,
         }) !void {
+            try Lifecycle.dropTurn(self, .{ .task = work.task, .work = work.id });
             work.outer_cursor = try workspaceOuterCursor(work.*);
             switch (mode) {
                 .create => try store(self).createRecord(

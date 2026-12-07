@@ -20,6 +20,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Transport = @import("placement_transport.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
+        const Execution = @import("workspace_execution.zig").Operations(Types, Self);
         const Recovery = @import("work_recovery.zig").Operations(Types, Self);
         const compatible = Controller.compatible;
         const controllerRuntime = Controller.controllerRuntime;
@@ -194,7 +195,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return custody;
         }
         pub fn retire(self: *Self, a: std.mem.Allocator) !void {
-            if (self.active != null) try release(self, a, .retire);
+            const active = self.active orelse return;
+            // A held turn stays resident; only a write of its work ends it.
+            if (active.turn != null) return shelve(self, a);
+            try release(self, a, .retire);
         }
         pub fn retireAll(self: *Self, a: std.mem.Allocator) !void {
             try retire(self, a);
@@ -218,7 +222,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const parked = self.residents.entries[index].active;
             std.debug.assert(parked.root_control == null);
             self.scheduling.resident_releases +|= 1;
-            try parked.driver.retire();
+            if (parked.turn) |turn| {
+                // A resident mid-turn has nothing to keep: its work restarts
+                // the turn from the last durable state.
+                self.allocator.free(turn.control);
+                try parked.driver.work.discard();
+            } else try parked.driver.retire();
             _ = self.residents.take(index);
             try parked.driver.destroy();
         }
@@ -260,7 +269,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const active = self.active.?;
             try active.driver.destroy();
             if (active.root_control) |bytes| self.allocator.free(bytes);
+            if (active.turn) |turn| self.allocator.free(turn.control);
             self.active = null;
+        }
+        /// A write of a work supersedes a turn the owner holds for it, whose
+        /// resident is mid-turn on the state that write replaces.
+        pub fn dropTurn(self: *Self, subject: workspace.Subject) !void {
+            const held = if (self.active) |active|
+                active.turn != null and task_types.owns(active, subject)
+            else
+                false;
+            if (held) {
+                self.scheduling.resident_releases +|= 1;
+                try self.active.?.driver.work.discard();
+                return destroyActive(self);
+            }
+            const index = self.residents.owner(subject) orelse return;
+            if (self.residents.entries[index].active.turn != null) try retireParked(self, index);
         }
         pub fn resident(self: *Self, a: std.mem.Allocator, value: state.Task) !*evaluator.Root {
             try compatible(self, value);
@@ -417,6 +442,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn close(self: *Self, a: std.mem.Allocator) !void {
             if (!self.attempts.idle() or self.session_attached) return error.Busy;
+            try Execution.flushTurns(self, a);
             self.realizations.stop();
             if (!store(self).fenced) try self.namespace.barrier();
             if (self.placement_job) |job| {
@@ -445,6 +471,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.* = undefined;
         }
         pub fn park(self: *Self, a: std.mem.Allocator) !void {
+            try Execution.flushTurns(self, a);
             try self.namespace.barrier();
             if (!self.attempts.idle()) return error.Busy;
             self.realizations.stop();

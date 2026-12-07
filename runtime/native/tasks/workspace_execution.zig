@@ -344,6 +344,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             value: workspace.Work,
         ) !*evaluator.Driver {
+            try Lifecycle.dropTurn(self, .{ .task = value.task, .work = value.id });
             try Lifecycle.focus(self, a, .{ .task = value.task, .work = value.id });
             if (self.active) |active| {
                 if (std.meta.eql(active.task, value.task) and active.subject == .work and
@@ -957,6 +958,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 subjectRemove(self, subject);
                 return .progressed;
             }
+            if (try continueTurn(self, a, parent.value, saved.value)) return .progressed;
             if (saved.value.outer_operation != null) {
                 _ = try workspacePumpWork(
                     self,
@@ -1266,6 +1268,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 );
             }
             if (progress != .suspended) return error.InvalidRuntimeProgress;
+            if (operation_value.command == null and driver.sliced() and self.residents.holds()) {
+                // Between the owner's slices a turn stays in memory.
+                self.active.?.turn = .{
+                    .control = try contracts.encodeOwned(
+                        data.invocation.Control,
+                        self.allocator,
+                        control,
+                    ),
+                    .quantum = guest_quantum,
+                    .elapsed = elapsed,
+                };
+                // It commits nothing; owner steps pass no command and drop it.
+                return .{ .receipt = undefined, .replayed = true };
+            }
             return workspaceSuspendPump(
                 self,
                 a,
@@ -1279,6 +1295,91 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_value.request,
                 operation_value.command,
             );
+        }
+        /// One more slice of a turn the owner holds in memory, if it holds one.
+        fn continueTurn(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+        ) !bool {
+            const subject: workspace.Subject = .{ .task = initial.task, .work = initial.id };
+            const index = self.residents.owner(subject);
+            const cached =
+                if (index) |at| self.residents.entries[at].active.turn != null else false;
+            const active = if (self.active) |value| value.turn != null and
+                task_types.owns(value, subject) else false;
+            if (!cached and !active) return false;
+            if (initial.cancellation == null)
+                try requireRuntimePolicy(self, a, initial.task, initial.runtime);
+            try self.runnable.ensureUnusedCapacity(self.allocator, 1);
+            try Lifecycle.focus(self, a, subject);
+            const turn = self.active.?.turn.?;
+            self.active.?.turn = null;
+            defer self.allocator.free(turn.control);
+            var control = try contracts.decodeOwned(data.invocation.Control, a, turn.control);
+            defer control.deinit();
+            var started = std.Io.Clock.awake.now(self.io);
+            started.nanoseconds -= turn.elapsed;
+            _ = try workspacePumpDriver(
+                self,
+                a,
+                parent,
+                initial,
+                self.active.?.driver.work,
+                control.value,
+                turn.control,
+                turn.quantum,
+                evaluator.turn_slice,
+                started,
+                .{ .operation_id = null, .request = @splat(0), .command = null },
+            );
+            return true;
+        }
+        /// Write each held turn as a pending outer operation where its state
+        /// must outlive the process; without custody it is dropped instead.
+        pub fn flushTurns(self: *Self, a: std.mem.Allocator) !void {
+            for (0..task_types.resident_capacity + 2) |_| {
+                const subject = heldTurn(self) orelse return;
+                if (store(self).fenced or
+                    !try hasLocalCustody(self, a, subject.task, subject.work))
+                {
+                    try Lifecycle.dropTurn(self, subject);
+                    continue;
+                }
+                try Lifecycle.focus(self, a, subject);
+                const turn = self.active.?.turn.?;
+                self.active.?.turn = null;
+                defer self.allocator.free(turn.control);
+                var parent = try self.task(a, subject.task);
+                defer parent.deinit();
+                var saved = try self.workspaceWork(a, subject.task, subject.work.?);
+                defer saved.deinit();
+                _ = try workspaceSuspendPump(
+                    self,
+                    a,
+                    parent.value,
+                    saved.value,
+                    self.active.?.driver.work,
+                    turn.control,
+                    turn.quantum,
+                    turn.elapsed,
+                    null,
+                    @splat(0),
+                    null,
+                );
+            }
+            return error.CorruptState;
+        }
+        fn heldTurn(self: *Self) ?workspace.Subject {
+            if (self.active) |active| if (active.turn != null)
+                return .{ .task = active.task, .work = active.subject.work };
+            for (self.residents.entries[0..self.residents.count]) |entry| {
+                const held_active = entry.active;
+                if (held_active.turn != null)
+                    return .{ .task = held_active.task, .work = held_active.subject.work };
+            }
+            return null;
         }
         pub fn workspacePumpWork(
             self: *Self,

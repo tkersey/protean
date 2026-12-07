@@ -1,11 +1,13 @@
 //! Re-checks of sliced guest segments that a placement could not accept on a
 //! proof. The placement queues each such turn and returns PreparationPending;
-//! the owner replays one slice per scheduler step between its other work, and
-//! the retried command finds the proof, or the refusal. Nothing here is
-//! durable: shutdown and host park drop the queue.
+//! the owner replays one slice per scheduler step between its other work, in
+//! turn across the queue, so a re-check that never ends delays the others but
+//! never blocks them. The retried command finds the proof, or the refusal.
+//! Nothing here is durable: shutdown and host park drop the queue.
 const std = @import("std");
 const kosmos = @import("kosmos");
 const state = @import("state.zig");
+const certification = @import("certification.zig");
 
 pub const capacity = 16;
 
@@ -28,6 +30,8 @@ const Refusal = struct { key: state.Digest, err: anyerror };
 const Self = @This();
 
 jobs: std.ArrayList(Recheck) = .empty,
+/// The job whose slice runs next: below the job count, or zero.
+cursor: usize = 0,
 refusals: [capacity]?Refusal = @splat(null),
 refusal_next: usize = 0,
 /// Counts deferred segments; a validation that deferred one cannot pass.
@@ -69,19 +73,33 @@ pub fn due(self: *Self) bool {
     return self.alternate;
 }
 
-/// Retire the oldest re-check; a failure refuses its segment on retry.
+/// The job to step next, in rotation.
+pub fn next(self: *Self) ?*Recheck {
+    if (self.jobs.items.len == 0) return null;
+    return &self.jobs.items[self.cursor];
+}
+
+/// Keep the job `next` gave queued and step the one after it next.
+pub fn pass(self: *Self) void {
+    self.cursor = (self.cursor + 1) % self.jobs.items.len;
+}
+
+/// Retire the job `next` gave. A deterministic failure refuses its segment on
+/// retry; a transient one, which a retry could change, lets it re-check.
 pub fn finish(self: *Self, a: std.mem.Allocator, host: *kosmos.Host, failure: ?anyerror) void {
-    const job = self.jobs.orderedRemove(0);
-    if (failure) |err| {
+    const job = self.jobs.orderedRemove(self.cursor);
+    if (self.cursor == self.jobs.items.len) self.cursor = 0;
+    if (failure) |err| if (!certification.deferrable(err)) {
         self.refusals[self.refusal_next] = .{ .key = job.key, .err = err };
         self.refusal_next = (self.refusal_next + 1) % capacity;
-    }
+    };
     release(a, host, job);
 }
 
 pub fn clear(self: *Self, a: std.mem.Allocator, host: *kosmos.Host) void {
     for (self.jobs.items) |job| release(a, host, job);
     self.jobs.clearRetainingCapacity();
+    self.cursor = 0;
 }
 
 pub fn deinit(self: *Self, a: std.mem.Allocator, host: *kosmos.Host) void {

@@ -410,17 +410,23 @@ transitions, one per owner step, so a long or looping turn shares the owner with
 other work. Its start replies at revision 1, `progressed` and `queued`, with no
 guest work; the owner runs the first turn, and its result arrives through
 `work.wait`, `collect` or `inspect`. A turn begun by the start, the owner,
-`advance`, a cancel or a reply stays queued across slices until its cut. The owner
-parks the works of a finished task, so there each `advance` or `pump` runs one
-more slice. Cancelling a work whose turn is still unpublished abandons that turn
-and runs the cancellation from the last published checkpoint; a program that
-loops inside its own cancellation still never stops. Archive import and export
-replay such a turn in the same slices. A placement freeze or accept instead
-queues it for the owner, which replays one slice per step between its other work.
-Until the replay passes, the placement answers `Overloaded` with
-`retry_same_operation_or_inspect`, and a source's move retries its destination.
-Host park and shutdown drop these re-checks. Packaged and built roots keep
-one-call turns.
+`advance`, a cancel or a reply stays queued across slices until its cut. A command
+writes the slice it runs; between the owner's own slices the turn stays in memory
+and is written only at its cut, or as a pending outer operation at host park,
+close or shutdown. A crash, or any other write of the work such as a park, ends a
+turn held in memory, and the work runs it again from its last written state. The
+owner parks the works of a finished task, so there each `advance` or `pump` runs
+one more slice. Cancelling a work whose turn is still unpublished abandons that
+turn and runs the cancellation from the last published checkpoint; a program that
+loops inside its own cancellation still never stops. Archive import and export,
+offline commands, replay such a turn in the same slices. A placement freeze or
+accept instead queues it for the owner, which replays one slice per step between
+its other work, taking the queued re-checks in turn so that one that never ends
+does not hold up the rest. Until the replay passes, the placement answers
+`Overloaded` with `retry_same_operation_or_inspect`, and a source's move retries
+its destination. A replay that fails for a reason a retry could change, such as
+memory or capacity, is not kept: the retry queues it again. Host park and
+shutdown drop these re-checks. Packaged and built roots keep one-call turns.
 The existing build/run and realization permissions still apply. The policy
 participates in the frozen profile identity, while native trust is taken only
 from explicit current launch configuration. Reopening or importing profile bytes

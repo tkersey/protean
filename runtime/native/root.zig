@@ -62,6 +62,7 @@ test {
     _ = siwc;
     _ = @import("protected_roots.zig");
     _ = @import("placement_stage.zig");
+    _ = @import("placement_job.zig");
     _ = @import("occurrence.zig");
     _ = @import("store.zig");
     _ = @import("namespace.zig");
@@ -96,6 +97,8 @@ pub const testing = if (@import("builtin").is_test) struct {
         .checkCapsuleDependencies;
     pub const workspace_snapshots = @import("tasks/workspace_snapshots.zig");
     pub const workspace_guest_validation = @import("tasks/workspace_guest_validation.zig");
+    pub const lifecycle = @import("tasks/lifecycle.zig");
+    pub const workspace_execution = @import("tasks/workspace_execution.zig");
     pub const adaptive_history = @import("adaptive_history.zig");
     pub const state = @import("state.zig");
     pub const occurrence = @import("occurrence.zig");

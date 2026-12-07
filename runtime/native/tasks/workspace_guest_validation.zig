@@ -448,19 +448,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 std.meta.eql(storage.digest(encoded), outcome.digest) and
                 encoded.len == outcome.bytes;
         }
-        /// One slice of the oldest queued re-check, between the owner's other
-        /// work. A match leaves the proof the retried placement needs.
+        /// One slice of the next queued re-check in rotation, between the
+        /// owner's other work. A match leaves the proof the retried placement
+        /// needs.
         pub fn pumpRecheck(self: *Self, a: std.mem.Allocator) !bool {
-            if (self.rechecks.jobs.items.len == 0) return false;
-            const job = &self.rechecks.jobs.items[0];
+            const rechecks = &self.rechecks;
+            const job = rechecks.next() orelse return false;
             const host = self.recordingHost();
             const matched = recheckSlice(self, host, a, job) catch |err| {
                 if (err == error.OutOfMemory) return err;
-                self.rechecks.finish(self.allocator, host, err);
+                rechecks.finish(self.allocator, host, err);
                 return true;
-            } orelse return true;
+            } orelse {
+                rechecks.pass();
+                return true;
+            };
             if (matched) retainGuestSegmentProof(job.key);
-            self.rechecks.finish(self.allocator, host, if (matched) null else error.InvalidArchive);
+            rechecks.finish(self.allocator, host, if (matched) null else error.InvalidArchive);
             return true;
         }
         fn recheckSlice(

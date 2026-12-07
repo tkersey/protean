@@ -415,8 +415,13 @@ pub const Active = struct {
     root_control: ?[]u8 = null,
     root_quantum: u64 = 0,
     root_cut_ready: bool = false,
+    /// A work's turn the owner keeps in memory between slices. A write of the
+    /// work discards it; close and host park write it as an outer operation.
+    turn: ?Turn = null,
     driver: Resident,
 };
+
+pub const Turn = struct { control: []u8, quantum: u64, elapsed: u64 };
 
 pub const resident_capacity = 32;
 
@@ -457,19 +462,27 @@ pub const Residents = struct {
         return null;
     }
 
+    /// The oldest entry, preferring one without an open attempt. A held turn
+    /// is never chosen: `holds` keeps the cache from filling with them.
     pub fn victim(self: *const Residents) usize {
         std.debug.assert(self.count > 0);
         var chosen: ?usize = null;
+        var oldest: ?usize = null;
         for (self.entries[0..self.count], 0..) |entry, index| {
+            if (entry.active.turn != null) continue;
+            if (oldest == null or entry.stopped < self.entries[oldest.?].stopped) oldest = index;
             if (entry.active.driver.attemptOpen()) continue;
             if (chosen == null or entry.stopped < self.entries[chosen.?].stopped) chosen = index;
         }
-        if (chosen) |index| return index;
-        var oldest: usize = 0;
-        for (self.entries[1..self.count], 1..) |entry, index| {
-            if (entry.stopped < self.entries[oldest].stopped) oldest = index;
-        }
-        return oldest;
+        return chosen orelse oldest.?;
+    }
+
+    /// Whether one more turn may be held in memory, leaving the full cache
+    /// an entry to evict.
+    pub fn holds(self: *const Residents) bool {
+        var held: usize = 0;
+        for (self.entries[0..self.count]) |entry| held += @intFromBool(entry.active.turn != null);
+        return held + 3 <= self.limit;
     }
 };
 

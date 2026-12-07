@@ -88,7 +88,7 @@ pub const Job = struct {
     }
     fn transfer(
         self: *Job,
-        connection: *transport.Connection,
+        connection: anytype,
         move: @FieldType(Input, "move"),
     ) !p.Signed(p.Decision) {
         // A busy destination is re-checking the offered turns. Ask again until it
@@ -209,4 +209,35 @@ test "placement transport cancellation joins without claiming a decision" {
         std.mem.zeroes(p.Signed(p.Notice)),
     );
     job.deinit();
+}
+
+test "placement transport asks a busy destination again after a pause" {
+    const Busy = struct {
+        calls: usize = 0,
+        fn transfer(
+            self: *@This(),
+            _: std.mem.Allocator,
+            _: p.Signed(p.Offer),
+            _: []const u8,
+        ) !p.Signed(p.Decision) {
+            self.calls += 1;
+            return if (self.calls < 3) error.PeerBusy else error.InvalidTransfer;
+        }
+    };
+    var job: Job = .{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .peer = undefined,
+        .owned_input = undefined,
+        .owned_notice = undefined,
+    };
+    var busy: Busy = .{};
+    const started = std.Io.Clock.awake.now(std.testing.io);
+    try std.testing.expectError(error.InvalidTransfer, job.transfer(&busy, .{
+        .offer = std.mem.zeroes(p.Signed(p.Offer)),
+        .path = .{ .bytes = "unused" },
+    }));
+    const waited = std.Io.Clock.awake.now(std.testing.io).nanoseconds - started.nanoseconds;
+    try std.testing.expectEqual(@as(usize, 3), busy.calls);
+    try std.testing.expect(waited >= 200 * std.time.ns_per_ms);
 }

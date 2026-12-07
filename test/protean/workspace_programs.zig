@@ -5365,8 +5365,31 @@ fn ownerSteps(
     return error.UnfinishedWork;
 }
 
-fn turnPending(work: native.workspace.Work) bool {
-    return work.outer_operation != null or work.execution_revision > 1;
+/// Owner steps until the owner keeps a turn of the work in memory between
+/// slices; returns the work's durable state then.
+fn ownerHolds(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !native.workspace.Work {
+    for (0..64) |_| {
+        if (holdsTurn(service, task, id)) return (try service.workspaceWork(a, task, id)).value;
+        _ = try service.pump(a);
+    }
+    return error.UnfinishedWork;
+}
+
+fn holdsTurn(service: anytype, task: [16]u8, id: [32]u8) bool {
+    if (service.active) |active| if (heldFor(active, task, id)) return true;
+    for (service.residents.entries[0..service.residents.count]) |entry|
+        if (heldFor(entry.active, task, id)) return true;
+    return false;
+}
+
+fn heldFor(active: anytype, task: [16]u8, id: [32]u8) bool {
+    return active.turn != null and std.meta.eql(active.task, task) and
+        active.subject == .work and std.meta.eql(active.subject.work, id);
 }
 
 fn turnFinished(work: native.workspace.Work) bool {
@@ -5392,8 +5415,24 @@ fn authoredOwnerTurn(fixture: anytype) !void {
     try std.testing.expectEqual(@as(u64, 0), started.guest_work);
     try std.testing.expectEqual(.queued, started.schedule);
     try std.testing.expectEqual(.explicit_only, started.policy.continuation);
-    // The owner begins the explicit_only first turn and keeps it past a slice.
-    const pending = try ownerSteps(service, a, task, id, turnPending);
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, @TypeOf(service.*));
+    const Execution =
+        native.testing.workspace_execution.Operations(ContextTypes, @TypeOf(service.*));
+    const reference = try startedWork(service, a, task, start, "owner-reference");
+    // The owner begins the explicit_only first turn and keeps it in memory
+    // past a slice: the work's durable state stays at its checkpoint.
+    const held = try ownerHolds(service, a, task, id);
+    try std.testing.expectEqual(@as(u64, 1), held.execution_revision);
+    try std.testing.expectEqual(null, held.outer_operation);
+    // A crash loses the held turn; the owner runs it again from that checkpoint.
+    try Lifecycle.dropTurn(service, .{ .task = task, .work = id });
+    try std.testing.expect(!holdsTurn(service, task, id));
+    try std.testing.expectEqualDeep(held, (try service.workspaceWork(a, task, id)).value);
+    _ = try ownerHolds(service, a, task, id);
+    // Shutdown writes a held turn as the work's pending outer operation.
+    try Execution.flushTurns(service, a);
+    try std.testing.expect(!holdsTurn(service, task, id));
+    const pending = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expectEqual(@as(u64, 1), pending.execution_revision);
     try std.testing.expect(pending.outer_operation != null);
     try std.testing.expectEqual(.queued, pending.schedule);
@@ -5402,6 +5441,11 @@ fn authoredOwnerTurn(fixture: anytype) !void {
     try std.testing.expectEqual(null, turned.outer_operation);
     try std.testing.expectEqual(.parked, turned.schedule);
     try std.testing.expect(turned.guest_work != 0);
+    // The recovered turn ends where an uninterrupted one does.
+    const uninterrupted = try ownerSteps(service, a, task, reference, turnFinished);
+    try std.testing.expectEqualDeep(uninterrupted.checkpoint, turned.checkpoint);
+    try std.testing.expectEqualDeep(uninterrupted.outcome, turned.outcome);
+    try std.testing.expectEqual(uninterrupted.guest_work, turned.guest_work);
     try settleValidation(service, a, owned.held);
     // A turn run in this process leaves its segment proof: no replay.
     const replays = service.guest_segment_replays;
@@ -5512,10 +5556,6 @@ fn controlWork(
     );
 }
 
-fn outerPending(work: native.workspace.Work) bool {
-    return work.outer_operation != null;
-}
-
 fn authoredLoop(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
@@ -5566,17 +5606,18 @@ fn authoredLoop(fixture: anytype) !void {
     const spun = (try service.workspaceWork(a, task, looping)).value;
     try std.testing.expect(!spun.terminal());
     try std.testing.expect(spun.execution_revision > 2);
-    // Park and cancel are answered while a turn of the loop is in flight.
-    const pending = try ownerSteps(service, a, task, looping, outerPending);
+    // Park and cancel are answered while a turn is in flight. The park ends the
+    // turn the owner holds; the work keeps its checkpoint and cancels from it.
+    const pending = try ownerHolds(service, a, task, looping);
     try controlWork(service, a, task, looping, .park, "loop-park");
     const parked = (try service.workspaceWork(a, task, looping)).value;
     try std.testing.expectEqual(.parked, parked.schedule);
-    try std.testing.expect(parked.outer_operation != null);
+    try std.testing.expect(!holdsTurn(service, task, looping));
+    try std.testing.expectEqual(pending.execution_revision, parked.execution_revision);
+    try std.testing.expectEqual(null, parked.outer_operation);
     for (0..4) |_| _ = try service.pump(a);
     const still = (try service.workspaceWork(a, task, looping)).value;
     try std.testing.expectEqual(parked.execution_revision, still.execution_revision);
-    try std.testing.expectEqualDeep(parked.outer_operation, still.outer_operation);
-    // Cancel abandons the unpublished turn and cancels from its checkpoint.
     try controlWork(service, a, task, looping, .{ .cancel = .{ .bytes = "loop" } }, "loop-cancel");
     const cancelled = (try service.workspaceWork(a, task, looping)).value;
     try std.testing.expectEqual(.cancelled, cancelled.outcome_kind);
@@ -5607,6 +5648,7 @@ fn authoredRecheck(fixture: anytype) !void {
     const start = try authoredStart(service, a, validated, input, authored);
     const id = try startedWork(service, a, task, start, "recheck-work");
     _ = try pumpFinished(service, a, task, id, native.evaluator.turn_slice);
+    const spin_id = try spinTurns(service, a, validated, authored);
     const Validation = native.testing.workspace_guest_validation
         .Operations(ContextTypes, @TypeOf(service.*));
     // Proofs are process-local: after a restart validation replays each turn.
@@ -5618,19 +5660,131 @@ fn authoredRecheck(fixture: anytype) !void {
     const subject: native.placement.Subject = .{ .task = task, .work = id };
     var disclosure: u8 = 0;
     const destination = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(95));
-    var peer =
-        try reconstructionDestinationPeer(service, a, task, @splat(96), destination, &disclosure);
-    peer.compatibility = try service.placementCompatibility(a, subject);
+    var peers = [_]native.placement.Peer{
+        try reconstructionDestinationPeer(service, a, task, @splat(96), destination, &disclosure),
+    };
     const config: native.placement.Configuration = .{
         .signing_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(97)),
-        .peers = &.{peer},
+        .peers = &peers,
     };
     service.profile.placement = &config;
-    try recheckFreeze(service, a, subject, try service.placementCut(a, subject));
+    const spinner: native.placement.Subject = .{ .task = task, .work = spin_id };
+    peers[0].compatibility = try service.placementCompatibility(a, spinner);
+    try recheckRotation(service, a, spinner, try service.placementCut(a, spinner));
+    Validation.forgetGuestSegmentProofs();
+    peers[0].compatibility = try service.placementCompatibility(a, subject);
+    const cut = try service.placementCut(a, subject);
+    try recheckFreeze(service, fixture.application, a, subject, cut);
+}
+
+/// A spinning authored work pumped through three turns.
+fn spinTurns(
+    service: anytype,
+    a: std.mem.Allocator,
+    validated: Validated,
+    authored: []const u8,
+) ![32]u8 {
+    const task = validated.task;
+    const spinning = try spinProgram(service, a, validated);
+    const input = try contracts.encodeOwned(u64, a, 1);
+    const seed = try service.workspaceStart(a, "recheck-seed", task, spinning.program, input, .{});
+    const seeded = (try service.workspaceWork(a, task, seed.receipt.workspace.?)).value;
+    const start = try authoredStart(service, a, spinning, seeded, authored);
+    const id = try startedWork(service, a, task, start, "recheck-spin");
+    for (0..64) |pumps| {
+        const current = (try service.workspaceWork(a, task, id)).value;
+        if (current.execution_revision > 3 and current.outer_operation == null) return id;
+        _ = try service.workspacePump(a, try std.fmt.allocPrint(a, "spin-{d}", .{pumps}), task, .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = current.execution_revision,
+                .control_revision = current.control_revision,
+            },
+            .base_quantum = native.evaluator.turn_slice,
+        });
+    }
+    return error.UnfinishedWork;
+}
+
+fn recheckRotation(
+    service: anytype,
+    a: std.mem.Allocator,
+    subject: native.placement.Subject,
+    cut: anytype,
+) !void {
+    const Validation = native.testing.workspace_guest_validation
+        .Operations(ContextTypes, @TypeOf(service.*));
+    const rechecks = &service.rechecks;
+    const transfer: [32]u8 = @splat(99);
+    try std.testing.expectError(
+        error.PreparationPending,
+        service.placementFreeze(a, subject, "destination", cut, transfer),
+    );
+    const queued = rechecks.jobs.items.len;
+    try std.testing.expect(queued > 1);
+    // A re-check that never ends shares the owner: the others still finish.
+    // The spin work validates last; its turn, replayed with no guest quantum,
+    // loops at the head of the queue.
+    const jobs = rechecks.jobs.items;
+    std.mem.swap(@TypeOf(jobs[0]), &jobs[0], &jobs[queued - 1]);
+    jobs[0].quantum = std.math.maxInt(u64);
+    const looping = jobs[0].key;
+    for (0..4 * queued) |_| try std.testing.expect(try Validation.pumpRecheck(service, a));
+    try std.testing.expectEqual(@as(usize, 1), rechecks.jobs.items.len);
+    try std.testing.expectEqualDeep(looping, rechecks.jobs.items[0].key);
+    // A transient failure, which a retry could change, is not kept: the retry
+    // queues the turn again. A deterministic refusal is kept.
+    const host = service.recordingHost();
+    rechecks.finish(service.allocator, host, error.Capacity);
+    try std.testing.expectError(
+        error.PreparationPending,
+        service.placementFreeze(a, subject, "destination", cut, transfer),
+    );
+    try std.testing.expectEqual(@as(usize, 1), rechecks.jobs.items.len);
+    rechecks.finish(service.allocator, host, error.InvalidArchive);
+    try std.testing.expectError(
+        error.InvalidArchive,
+        service.placementFreeze(a, subject, "destination", cut, transfer),
+    );
+    try std.testing.expectEqual(@as(usize, 0), rechecks.jobs.items.len);
+    // Refusals are process-local; a restart forgets this one, which would
+    // otherwise refuse every placement that validates the same task.
+    rechecks.refusals = @splat(null);
+}
+
+/// One step of host shutdown that cancels: it must not wait on re-checks.
+fn shutdownStep(service: anytype, application: *native.discovery.Application) !void {
+    const parent = std.testing.allocator;
+    var session = try native.Session(ContextTypes).init(service);
+    defer support.expectCleanup(session.deinit());
+    var client: native.client.Client(ContextTypes) = .{ .service = service };
+    var connection: native.testing.Connection(ContextTypes) = .{
+        .application = application,
+        .instance = "recheck-shutdown",
+        .artifact_identity = @splat(0),
+        .client = &client,
+        .shutdown = .cancel,
+    };
+    var transport = try native.testing.Transport.init(parent, service.io, connection.limits);
+    defer transport.deinit();
+    const start = transport.now();
+    // Owned tasks count as cancelled already, so the test's task keeps running.
+    var loop: native.testing.HostLoop(ContextTypes) = .{
+        .connection = &connection,
+        .transport = &transport,
+        .worker = &session,
+        .shutdown_at = start,
+        .writable = false,
+        .cancelled_owned = true,
+    };
+    var frame = std.heap.ArenaAllocator.init(parent);
+    defer frame.deinit();
+    try loop.progress(frame.allocator(), start, .cancel);
 }
 
 fn recheckFreeze(
     service: anytype,
+    application: *native.discovery.Application,
     a: std.mem.Allocator,
     subject: native.placement.Subject,
     cut: anytype,
@@ -5649,8 +5803,7 @@ fn recheckFreeze(
     try std.testing.expectEqualDeep(head, service.namespace.store.head);
     const queued = service.rechecks.jobs.items.len;
     try std.testing.expect(queued > 1);
-    // One re-check step begins a turn and each later step runs one slice of
-    // it: the first turn spans two.
+    // Each re-check step runs one slice of the next queued turn in rotation.
     for (0..2) |_| try std.testing.expect(try Validation.pumpRecheck(service, a));
     try std.testing.expectEqual(queued, service.rechecks.jobs.items.len);
     try std.testing.expect(service.rechecks.jobs.items[0].resident != null);
@@ -5666,7 +5819,13 @@ fn recheckFreeze(
     );
     try std.testing.expectEqual(queued, service.rechecks.jobs.items.len);
     try std.testing.expectEqualDeep(answered, service.namespace.store.head);
-    // Host park, as at shutdown, drops the re-checks.
+    // Shutdown drops the re-checks, as does host park.
+    try shutdownStep(service, application);
+    try std.testing.expectEqual(@as(usize, 0), service.rechecks.jobs.items.len);
+    try std.testing.expectError(
+        error.PreparationPending,
+        service.placementFreeze(a, subject, "destination", cut, transfer),
+    );
     try service.park(a);
     try std.testing.expectEqual(@as(usize, 0), service.rechecks.jobs.items.len);
     try std.testing.expectError(
