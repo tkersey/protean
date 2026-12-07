@@ -486,13 +486,6 @@ static int protean_replay_default_handlers(const struct sigaction *action) {
 int protean_replay_launch(uint64_t cpu_us, uint64_t watchdog, struct protean_replay_child *child) {
     if (cpu_us == 0) return -1;
     uint64_t seconds = 1 + (cpu_us - 1) / 1000000;
-    struct rlimit inherited;
-    if (getrlimit(RLIMIT_CPU, &inherited) != 0) return -1;
-    child->restricted = seconds > inherited.rlim_cur;
-    if (child->restricted) {
-        seconds = inherited.rlim_cur;
-        cpu_us = seconds * 1000000;
-    }
     struct protean_replay_image image;
     if (protean_replay_image_copy(&image) != 0) return -1;
     int fds[2], status = -1;

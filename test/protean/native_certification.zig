@@ -5945,6 +5945,35 @@ test "native_certification. a truncated cursor closes the job as incomplete" {
     try std.testing.expect(!try hasEvidence(owner, job.key));
 }
 
+test "native_certification. a slice killed at an inherited CPU limit closes the job as incomplete" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("restricted"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const job = try enqueueSteps(&namespace, &service);
+    owner.frozen = owner.now() + 200 * std.time.ns_per_s;
+    const pair = try owner.pairState(job.pair.toPair());
+    owner.probe.spin = 60 * std.time.ms_per_s;
+    defer owner.probe.spin = 0;
+    try std.testing.expect(try service.certify());
+    const exhausted = try owner.slice(try onlyJob(owner));
+    try std.testing.expectEqual(2 * slice_charge, exhausted.nanoseconds);
+    owner.probe.cpu_limit = 1;
+    defer owner.probe.cpu_limit = null;
+    try std.testing.expect(try service.certify());
+    try std.testing.expect((owner.probe.child_cpu orelse 0) >= std.time.ns_per_s / 2);
+    try std.testing.expect((try owner.ledger(job.task)).outstanding.empty());
+    const done = try owner.pairState(job.pair.toPair());
+    try std.testing.expectEqual(pair.incomplete + 1, done.incomplete);
+    try std.testing.expectEqual(pair.agreements, done.agreements);
+    try std.testing.expect(!try hasEvidence(owner, job.key));
+}
+
 fn readmitRefusal(service: *IdentityFixture.Service, overflow: u64) !void {
     const owner = service.certifier.?;
     const source = service.roots.source();

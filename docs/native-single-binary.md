@@ -515,7 +515,9 @@ second for kernel accounting granularity, deducts measured setup CPU, and arms
 the worker's profiling timer with the remaining execution allowance rounded down
 to microseconds. The hard CPU limit rounds that allowance up to whole seconds.
 Exhaustion retains the preceding cursor
-and doubles the grant required for the same step.
+and doubles the grant required for the same step. A kill at a CPU limit the
+worker inherited below its grant closes the job as incomplete with reason
+`capture`, since a doubled grant cannot raise that limit.
 
 A background mandatory comparison, for a probation or a request hold, replays
 the whole capture under a 600-second CPU limit and a wall-clock watchdog of four

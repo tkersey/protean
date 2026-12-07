@@ -30,6 +30,7 @@ pub const Input = struct {
     burn: u64 = 0,
     spin: u64 = 0,
     kill: bool = false,
+    cpu_limit: ?u64 = null,
     measure: bool = false,
 };
 
@@ -208,9 +209,11 @@ pub fn runUntil(
 ) !Finished {
     std.debug.assert(cpu_us > 0 and cpu_us <= cpu_us_max);
     if (stop.load(.acquire)) return error.Stopped;
-    const inherited = std.posix.getrlimit(.CPU) catch return error.WorkerUnavailable;
+    const limit = inheritedSeconds(input) catch return error.WorkerUnavailable;
+    const restricted = secondsOf(cpu_us) > limit;
+    const granted = if (restricted) limit *| std.time.us_per_s else cpu_us;
     var child: c.struct_protean_replay_child = undefined;
-    if (c.protean_replay_launch(cpu_us, watchdog(secondsOf(cpu_us), stalls), &child) != 0)
+    if (c.protean_replay_launch(granted, watchdog(secondsOf(cpu_us), stalls), &child) != 0)
         return error.WorkerUnavailable;
     const port: Port = .{ .fd = child.channel, .stop = stop };
     var exchanged = exchange(a, port, input);
@@ -225,8 +228,6 @@ pub fn runUntil(
             .incomplete = .{ .key = input.key, .reason = .origin },
         } };
     } else if (status != 0) {
-        const restricted = child.restricted != 0;
-        const granted = if (restricted) inherited.cur *| std.time.us_per_s else cpu_us;
         exchanged.output = .{ .retry = failure(status, restricted, cost, granted) };
     }
     return .{
@@ -240,6 +241,11 @@ pub fn failure(status: c_int, restricted: bool, cost: u64, granted_us: u64) Retr
     if (status == 3) return .hung;
     if (status != 1 or cost < granted_us *| std.time.ns_per_us / 2) return .operational;
     return if (restricted) .restricted else .exhausted;
+}
+
+fn inheritedSeconds(input: Input) !u64 {
+    if (builtin.is_test) if (input.cpu_limit) |seconds| return seconds;
+    return (try std.posix.getrlimit(.CPU)).cur;
 }
 
 fn secondsOf(cpu_us: u64) u64 {

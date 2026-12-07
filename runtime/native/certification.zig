@@ -757,6 +757,7 @@ const Probe = struct {
     burn: u64 = 0,
     spin: u64 = 0,
     kill: bool = false,
+    cpu_limit: ?u64 = null,
     setup: u64 = 0,
     completed_cursor: bool = false,
     slice_cost: u64 = 0,
@@ -3626,6 +3627,7 @@ pub const Owner = struct {
             .burn = if (builtin.is_test and cursor.len == 0) self.probe.burn else 0,
             .spin = if (builtin.is_test) self.probe.spin else 0,
             .kill = builtin.is_test and self.probe.kill,
+            .cpu_limit = if (builtin.is_test) self.probe.cpu_limit else null,
             .measure = replay_seam.measuring(self.observer),
         }, .cpu_us = cpu_us, .stalls = right.stalls } };
     }
@@ -3674,7 +3676,11 @@ pub const Owner = struct {
                 result.output
             else
                 .{ .verdict = .{ .incomplete = .{ .key = key, .reason = .origin } } },
-            else => result.output,
+            .retry => |reason| if (reason == .restricted)
+                .{ .verdict = .{ .incomplete = .{ .key = key, .reason = .capture } } }
+            else
+                result.output,
+            .cursor => result.output,
         };
         try self.storeOutput(id, right, output);
         const cost = sliceCost(job.charged, result, parent);
