@@ -13516,6 +13516,78 @@ test "root cut refusal: a record is void while its turn's pair is fenced" {
     try std.testing.expectEqual(1, injectedFired());
 }
 
+test "root cut refusal: refusal details need no storage" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try refusedOwner(&fixture, .{ .cut = .producer }, std.math.maxInt(u32));
+    const frame = fixture.frame;
+    const blocked = try settleRefusal(&fixture, id);
+    try std.testing.expectError(
+        error.PublicationRefused,
+        fixture.service.resumeTask(frame, "unstored-resume", id, blocked.revision),
+    );
+    fixture.namespace.fence();
+    try std.testing.expectError(error.StorageUnavailable, fixture.namespace.barrier());
+    var client: native.client.Client(FairTypes) = .{ .service = &fixture.service };
+    const details = try native.client.refusalJson(frame, client.refusal());
+    try expectRefusalJson(details, "UnsupportedProducer", "deterministic", "1");
+}
+
+test "root cut refusal: a controller runtime switch keeps a residual's count" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    try legacyOwner(&fixture);
+    const id = try legacyPark(&fixture);
+    const frame = fixture.frame;
+    const task = (try fixture.service.task(frame, id)).value;
+    const Residual = native.testing.state.ControllerResidual;
+    const residual: Residual = .{
+        .id = @splat(7),
+        .task = id,
+        .controller = @splat(8),
+        .succession = @splat(9),
+        .initial_checkpoint = task.checkpoint,
+        .checkpoint = task.checkpoint,
+        .outcome = task.outcome,
+        .outcome_kind = task.outcome_kind,
+        .current_occurrence = null,
+        .execution_revision = 0,
+        .outer_operation = (try rootRow(&fixture.namespace, frame, id)).pending,
+    };
+    const store = &fixture.namespace.store;
+    try store.begin();
+    try store.createRecord(Residual, "controller_residual", residual.id, id, residual);
+    try fixture.namespace.commit("test.controller-residual");
+    try expectResidualReopens(&fixture, id, residual.id, "residual-resume-1", 1);
+    var switched = (try fixture.service.task(frame, id)).value;
+    try std.testing.expect(switched.controller_runtime == null);
+    switched.controller_runtime = switched.input;
+    switched.revision += 1;
+    try store.begin();
+    try store.putTask(switched, switched.revision - 1);
+    try fixture.namespace.commit("test.controller-runtime");
+    try expectResidualReopens(&fixture, id, residual.id, "residual-resume-2", 2);
+}
+
+fn expectResidualReopens(
+    fixture: *ControllerMicroprogressFixture,
+    id: [16]u8,
+    residual: [32]u8,
+    operation: []const u8,
+    reopens: u32,
+) !void {
+    const frame = fixture.frame;
+    const parked = (try fixture.service.task(frame, id)).value;
+    _ = try fixture.service.resumeTask(frame, operation, id, parked.revision);
+    try fixture.service.park(frame);
+    const Residual = native.testing.state.ControllerResidual;
+    const store = &fixture.namespace.store;
+    const bytes = (try store.recordBytes(frame, "controller_residual", residual, id)).?;
+    const saved = try protean.contracts.decodeOwned(Residual, frame, bytes);
+    try std.testing.expectEqual(reopens, saved.value.cut.?.reopens);
+}
+
 var publish_fence: ?struct { fixture: *ControllerMicroprogressFixture, id: [16]u8 } = null;
 
 fn fenceOnPublish() anyerror!void {

@@ -5631,6 +5631,200 @@ fn refusedPackagedCancelSuspends(fixture: anytype) !void {
     try service.validateWorkspace(a, task);
 }
 
+test "workspace commands admit a refused work after its own runtime switch" {
+    try withContextOwner(refusedRuntimeSwitch);
+}
+
+test "workspace commands block a guarded work whose guard cut is refused" {
+    try withContextOwner(refusedGuardCut);
+}
+
+test "workspace commands validate an abandoned work imported onto another binary" {
+    try withContextOwner(importedAbandon);
+}
+
+fn refusedRuntimeSwitch(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "switched-refused")).id;
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 1 };
+    const refused = try pumpWholeRefused(service, a, task, id);
+    try std.testing.expectEqual(.deterministic, refused.cut.?.class.?);
+    try std.testing.expectEqual(null, refused.outer_operation);
+    const switched = try switchCommand(a, refused, validated.runtime);
+    _ = try service.workspaceRealize(a, "switched-runtime", task, switched);
+    try std.testing.expect((try service.workspaceWork(a, task, id)).value.runtime != null);
+    const finished = try pumpFinished(service, a, task, id, 1048576);
+    try std.testing.expectEqual(.completed, finished.work.outcome_kind);
+    try std.testing.expectEqual(1, refusals.fired);
+    try service.validateWorkspace(a, task);
+}
+
+fn refusedGuardCut(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    service.profile.semantic_construction.?.guard = true;
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "refused-guard-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const id = try startedWork(service, a, task, start, "refused-guard");
+    const own = start.work.start.runtime.selected;
+    try guardCandidate(service, a, task, id, own, "refused-guard-own");
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    const blocked = try pumpGuardRefused(service, a, task, id, refusals);
+    try std.testing.expectEqual(.deterministic, blocked.cut.?.class.?);
+    try std.testing.expectEqualStrings("InvalidInput", blocked.cut.?.@"error".text());
+    try std.testing.expect(blocked.guard.?.candidate_segment != null);
+    try std.testing.expectEqual(1, refusals.fired);
+    try service.validateWorkspace(a, task);
+}
+
+fn pumpGuardRefused(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    refusals: anytype,
+) !native.workspace.Work {
+    for (0..1 << 10) |pumps| {
+        const current = (try service.workspaceWork(a, task, id)).value;
+        if (current.blocker == .publication_refused) return current;
+        try std.testing.expect(!current.terminal());
+        const armed = refusals.fired != 0 or refusals.times != 0;
+        if (!armed and current.guard.?.candidate_segment != null)
+            refusals.* = .{ .err = error.InvalidInput, .times = 1 };
+        const operation = try std.fmt.allocPrint(a, "refused-guard-{d}", .{pumps});
+        _ = try service.workspacePump(a, operation, task, .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = current.execution_revision,
+                .control_revision = current.control_revision,
+            },
+            .base_quantum = 1048576,
+        });
+    }
+    return error.UnfinishedWork;
+}
+
+fn importedAbandon(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        fixture.a.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "imported-abandon")).id;
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 1 };
+    _ = try pumpRefused(service, a, task, id);
+    try cancelRevoked(service, a, task, id);
+    const ended = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.cancelled, ended.outcome_kind);
+    const root = fixture.path_buffer.*[0..fixture.length];
+    const archive = try std.fmt.allocPrint(a, "{s}/abandoned-archive", .{root});
+    _ = try service.exportCheckpoint(a, task, archive);
+    var moved = service.profile;
+    moved.runtime_identity = @splat(43);
+    try service.close(fixture.a);
+    fixture.service_open.* = false;
+    try fixture.namespace.close();
+    fixture.namespace_open.* = false;
+    try validateMoved(fixture, moved, task, archive);
+    fixture.namespace.* = try native.Namespace.open(fixture.a, fixture.io, fixture.path);
+    fixture.namespace_open.* = true;
+    fixture.service.* = try native.tasks.Service(ContextTypes).init(
+        fixture.a,
+        fixture.io,
+        fixture.namespace,
+        fixture.assets,
+        &fixture.application.*,
+        fixture.handlers.*,
+        fixture.profile,
+    );
+    fixture.service_open.* = true;
+}
+
+fn validateMoved(
+    fixture: anytype,
+    moved: native.tasks.Profile,
+    task: [16]u8,
+    archive: []const u8,
+) !void {
+    const a = fixture.scratch;
+    const root = fixture.path_buffer.*[0..fixture.length];
+    const moved_path = try std.fmt.allocPrint(a, "{s}/abandoned-moved", .{root});
+    var moved_namespace = try native.Namespace.open(fixture.a, fixture.io, moved_path);
+    defer support.expectCleanup(moved_namespace.close());
+    var imported = try native.tasks.Service(ContextTypes).init(
+        fixture.a,
+        fixture.io,
+        &moved_namespace,
+        fixture.assets,
+        &fixture.application.*,
+        fixture.handlers.*,
+        moved,
+    );
+    defer support.expectCleanup(imported.close(fixture.a));
+    _ = try imported.importCheckpoint(a, "abandoned-import", archive);
+    const landed = try imported.task(a, task);
+    try std.testing.expectEqual(moved.runtime_identity, landed.value.runtime_identity);
+    try imported.validateWorkspace(a, task);
+    const exported = try std.fmt.allocPrint(a, "{s}/abandoned-exported", .{root});
+    _ = try imported.exportCheckpoint(a, task, exported);
+}
+
+fn pumpWholeRefused(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !native.workspace.Work {
+    for (0..1 << 10) |pumps| {
+        const current = (try service.workspaceWork(a, task, id)).value;
+        if (current.blocker == .publication_refused) return current;
+        try std.testing.expect(!current.terminal());
+        const operation = try std.fmt.allocPrint(a, "whole-refused-{d}", .{pumps});
+        _ = try service.workspacePump(a, operation, task, .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = current.execution_revision,
+                .control_revision = current.control_revision,
+            },
+            .base_quantum = 1048576,
+        });
+    }
+    return error.UnfinishedWork;
+}
+
 fn capacityWork(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
