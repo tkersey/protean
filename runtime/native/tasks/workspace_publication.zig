@@ -226,14 +226,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn putWorkspaceWork(self: *Self, work: workspace.Work) !void {
             const Row = workspace.Work;
-            const owner = self.certifier orelse
-                return store(self).putTurnRecord(Row, "workspace_work", work.id, work.task, work);
-            var prior = try Programs.retainedWorkspaceWork(self, self.allocator, work.task, work.id);
-            defer prior.deinit();
+            const a = self.allocator;
+            var prior: ?contracts.Decoded(Row) = if (self.certifier != null)
+                try Programs.retainedWorkspaceWork(self, a, work.task, work.id)
+            else
+                null;
+            defer if (prior) |*held| held.deinit();
             try store(self).putTurnRecord(Row, "workspace_work", work.id, work.task, work);
+            const stored = prior orelse return;
             const keys = certification.workAttempts;
             const subject: certification.Subject = .{ .task = work.task, .work = work.id };
-            try owner.retireDisplaced(subject, &keys(prior.value), &keys(work));
+            try self.certifier.?.retireDisplaced(subject, &keys(stored.value), &keys(work));
         }
         fn prepareWorkspaceCommitPublication(
             self: *Self,

@@ -373,15 +373,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn putResidual(self: *Self, next: state.ControllerResidual) !void {
             const Residual = state.ControllerResidual;
             const kind = "controller_residual";
-            const owner = self.certifier orelse
-                return store(self).putTurnRecord(Residual, kind, next.id, next.task, next);
-            var prior = try record(self, Residual, self.allocator, kind, next.id, next.task);
-            defer prior.deinit();
+            var prior: ?contracts.Decoded(Residual) = if (self.certifier != null)
+                try record(self, Residual, self.allocator, kind, next.id, next.task)
+            else
+                null;
+            defer if (prior) |*held| held.deinit();
             try store(self).putTurnRecord(Residual, kind, next.id, next.task, next);
-            const held = certification.turnAttempt(prior.value.outer_operation);
-            const next_attempt = certification.turnAttempt(next.outer_operation);
+            const stored = prior orelse return;
+            const held = certification.turnAttempt(stored.value.outer_operation);
+            const kept = certification.turnAttempt(next.outer_operation);
             const subject: certification.Subject = .{ .task = next.task, .work = next.id };
-            try owner.retireDisplaced(subject, &.{held}, &.{next_attempt});
+            try self.certifier.?.retireDisplaced(subject, &.{held}, &.{kept});
         }
         pub fn rootConsumed(
             self: *Self,
