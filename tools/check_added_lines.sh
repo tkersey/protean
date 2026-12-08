@@ -66,10 +66,12 @@ git diff -U0 --no-color --no-ext-diff --no-renames "$base" "$head" -- '*.zig' | 
             open--
         }
     }
-    /^\+\+\+ / { flush(); path = substr($0, 7); next }
-    /^--- / { flush(); next }
+    /^diff --git / { flush(); header = 1; next }
+    header && /^\+\+\+ / { path = substr($0, 7); next }
+    header && /^--- / { next }
     /^@@ / {
         flush()
+        header = 0
         split($3, range, ",")
         line = substr(range[1], 2) + 0
         next

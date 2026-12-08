@@ -751,38 +751,57 @@ and replay with the task's retained accounting. Reading them does not dispatch
 work or enforce a spending limit, and they do not report prices or a complete
 bill for remote execution.
 
-A publication that Kosmos or the owner refuses at a turn's cut does not stop
-the host. The owner counts it on the subject's own turn row (the root
-operation, which the first refusal creates if absent, or the residual or work
-record), per premise digest: the executable (with the Kosmos it links),
-profile, and the runtime of the subject's own turn (for the root, the
-controller runtime and realization revision). A transient refusal
-(`OutOfMemory`, `Busy`, `RegistryFull`) is retried in process for at most
-three tries, after 100 ms doubled per try up to 5 s while at most 16 subjects
-wait. A transient refusal takes no pair ordinal. After `Busy` or `RegistryFull`
-a root or residual turn parks its attempt, so a retry, a resume or a restart
-settles under the turn's original key. A work retries from its last parked
-state, under that state's key when it holds one. Every driver end (retire,
-discard, close or lose) surrenders a key the driver holds unless a committed
-row holds it. `OutOfMemory` or `Capacity` while an attempt is open drops its
+A refusal while a turn's attempt is open does not stop the host. The refusal
+can come from Kosmos at any call the turn makes while its attempt is open, or
+from the owner at its cut. The owner counts it on the subject's own turn row
+(the root operation, which the first refusal creates if absent, the residual or
+work record, or the controller succession for a controller boot), per premise
+digest: the executable (with the Kosmos it links), profile, and the runtime of
+the subject's own turn (for the root, the controller runtime and realization
+revision). A transient refusal (`OutOfMemory`, `Busy`, `RegistryFull`) is
+retried in process for at most three tries, after 100 ms doubled per try up to
+5 s, starting again at 100 ms after each reopen. A transient refusal takes no
+pair ordinal. After a transient refusal, every turn, the controller boot
+included, retries from its last committed state, under that state's key when it
+holds one; a turn that has begun advancing re-runs at most the slice since its
+last suspend. `OutOfMemory` or `Capacity` while an attempt is open drops its
 evidence and retries the call once in process, before the first of those three
-tries. Every non-transient refusal and a third transient try block the subject
-with blocker `publication_refused` and a `blocked` event carrying `error`,
-`class` and `count`. While a refused root turn blocks the task, `task.status`
-returns `refusal` with `error`, `class`, `count` and `reason`. Under unchanged
-premises, while the turn's certified pair is not fenced, `task.resume` then
-fails with `PublicationRefused` (-32012, recovery `cancel_or_change_premises`,
-or `change_premises` when the refused turn is a cancel, the same `refusal` in
-its data) after a non-transient refusal, after 8 refusals, or at the reopen
-that reaches the limit; a work or residual `advance` is rejected with
-`PublicationRefused`, and a later commit clears the blocker. Each resume of a
-root, residual or work turn in flight, and each cancel of a root turn in
-flight, counts a reopen unless its guest has run since; the eighth blocks it
-with class `unclassified`. A cancel ends a root or work turn that carries a
-refusal: its attempt key is decided and the cancellation runs from the last
-committed checkpoint. A cancel is refused when the refused turn is itself a
-cancel. The turn's commit, reject or restart, or a cancel that ends it,
-clears the record. A guest that loops is not refused; it keeps running.
+tries. The dropped capture's key and size stay with the turn until its next
+publication or refusal records them. A retry that re-adopts the committed
+record under the dropped key, or that runs under a new key because the dropped
+key was never committed, captures again what was dropped, and nothing is
+recorded. Every driver end (retire, discard, close or lose) first marks the
+driver ended. It then surrenders a key the driver holds unless a committed row
+holds it, releases the program, and tears down the resident. If a step fails,
+the driver stays lost and keeps its key and resident, the end is retried, and
+the namespace is fenced while the resident remains. A refusal is recorded in
+the same commit that removes its key from the turn's row. If that commit fails,
+the namespace is fenced, and the turn re-runs and is refused again after a
+restart. Every non-transient refusal and a third transient try block the
+subject with blocker `publication_refused` and a `blocked` event carrying
+`error`, `class` and `count`. While a refused root turn or controller boot
+blocks the task, `task.status` returns `refusal` with `error`, `class`, `count`
+and `reason`. Under unchanged premises, while the turn's certified pair is not
+fenced, `task.resume` then fails with `PublicationRefused` (-32012, the same
+`refusal` in its data) after a non-transient refusal, after 8 refusals, or at
+the reopen that reaches the limit. Its recovery is `cancel_or_change_premises`,
+or `change_premises` when a cancel of that subject would be refused. A work or
+residual `advance` is rejected with `PublicationRefused`, and a later commit
+clears the blocker. Each resume of a root, residual, work or boot turn in
+flight, and each cancel of a root turn in flight, counts a reopen unless its
+guest has run since; the eighth blocks it with class `unclassified`. A cancel
+ends a root, residual or work turn that carries a refusal, including the cancel
+the owner issues to a residual when its task is cancelled. Its attempt key is
+decided, its commit advances the turn's execution revision, and the
+cancellation runs from the last committed checkpoint. A cancel is refused when
+the refused turn is itself a cancel; an owner-issued cancel refused this way is
+recorded once, as a task transition that advances the task's revision, and not
+retried until the residual or its premises change. The turn's commit, reject or
+restart, or a cancel that ends it, clears the record. A refusal of task
+admission or work start fails that request with the refusal's `error`, `class`
+and `reason`, and blocks no row. A controller boot retries transient refusals
+as above and fails its succession with the reason on any other refusal. A guest
+that loops is not refused; it keeps running.
 
 Orderly shutdown discloses every owned recovery task in order through bounded
 `server.recovery` notifications followed by one `server.closed` notification.
