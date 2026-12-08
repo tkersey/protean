@@ -627,7 +627,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(dependencies);
             const code = try active.driver.work.runtimeBytes(a);
             defer a.free(code);
-            if (active.advanced) saved.value.cut = turn_verdict.progressed(saved.value.cut);
+            if (active.advanced) turn_verdict.progress(&saved.value.cut);
             try store(self).begin();
             defer store(self).rollback();
             _ = try store(self).putObject(code);

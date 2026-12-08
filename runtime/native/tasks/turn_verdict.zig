@@ -163,6 +163,10 @@ pub fn progressed(stored: ?state.CutRecord) ?state.CutRecord {
     return record;
 }
 
+pub fn progress(cut: *?state.CutRecord) void {
+    cut.* = progressed(cut.*);
+}
+
 pub const Moment = enum { refusal, reopen };
 pub const Blocked = struct { @"error": state.CutName, class: state.CutClass, count: u32 };
 

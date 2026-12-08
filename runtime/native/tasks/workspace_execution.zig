@@ -1194,7 +1194,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.native_publication_nanoseconds +|= elapsed;
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
             value.schedule = suspendedSchedule(value, driver.sliced(), issued.command);
-            value.cut = turn_verdict.progressed(value.cut);
+            turn_verdict.progress(&value.cut);
             try writeWorkspaceWork(self, &value, .replace);
             const admitted = try workspaceCommit(
                 self,
