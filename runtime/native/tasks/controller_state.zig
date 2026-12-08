@@ -11,6 +11,7 @@ const json = @import("../json.zig");
 const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const task_types = @import("types.zig");
+const certification = @import("../certification.zig");
 const operation = task_types.operation;
 const same = task_types.same;
 
@@ -356,22 +357,38 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             value: state.RootOperation,
         ) !void {
-            if (try store(self).recordBytes(a, "root_operation", value.id, value.task)) |bytes| {
-                a.free(bytes);
-                try store(self).putRecord(
-                    state.RootOperation,
-                    "root_operation",
-                    value.id,
-                    value.task,
-                    value,
-                );
-            } else try store(self).createRecord(
-                state.RootOperation,
-                "root_operation",
-                value.id,
-                value.task,
-                value,
-            );
+            const Root = state.RootOperation;
+            const kind = "root_operation";
+            const bytes = try store(self).recordBytes(a, kind, value.id, value.task) orelse
+                return store(self).createRecord(Root, kind, value.id, value.task, value);
+            defer a.free(bytes);
+            try store(self).putTurnRecord(Root, kind, value.id, value.task, value);
+            const owner = self.certifier orelse return;
+            var prior = try contracts.decodeOwned(Root, a, bytes);
+            defer prior.deinit();
+            const held = certification.turnAttempt(prior.value.pending);
+            const kept = certification.turnAttempt(value.pending);
+            try owner.retireDisplaced(.{ .task = value.task }, &.{held}, &.{kept});
+        }
+        pub fn putResidual(
+            self: *Self,
+            prior: state.ControllerResidual,
+            next: state.ControllerResidual,
+        ) !void {
+            const Residual = state.ControllerResidual;
+            const kind = "controller_residual";
+            const held = certification.turnAttempt(prior.outer_operation);
+            if (std.debug.runtime_safety) {
+                var stored = try record(self, Residual, self.allocator, kind, next.id, next.task);
+                defer stored.deinit();
+                const kept = certification.turnAttempt(stored.value.outer_operation);
+                std.debug.assert(certification.sameAttempts(&.{kept}, &.{held}));
+            }
+            try store(self).putTurnRecord(Residual, kind, next.id, next.task, next);
+            const owner = self.certifier orelse return;
+            const next_attempt = certification.turnAttempt(next.outer_operation);
+            const subject: certification.Subject = .{ .task = next.task, .work = next.id };
+            try owner.retireDisplaced(subject, &.{held}, &.{next_attempt});
         }
         pub fn rootConsumed(
             self: *Self,

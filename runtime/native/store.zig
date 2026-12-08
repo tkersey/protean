@@ -1658,6 +1658,8 @@ pub const Store = struct {
         );
         if (comptime std.mem.eql(u8, kind, "workspace_candidate"))
             @compileError("immutable candidate records are created once");
+        if (comptime turnRecord(kind))
+            @compileError("turn rows are replaced only through their writer");
         if (comptime std.mem.eql(u8, kind, "artifact") or
             std.mem.eql(u8, kind, "attempt") or
             std.mem.eql(u8, kind, "origin") or
@@ -1676,6 +1678,33 @@ pub const Store = struct {
             )) @compileError(
             "immutable native records are created once",
         );
+        return self.replaceRecord(T, kind, id, task, value);
+    }
+    fn turnRecord(comptime kind: []const u8) bool {
+        return std.mem.eql(u8, kind, "root_operation") or
+            std.mem.eql(u8, kind, "controller_residual") or
+            std.mem.eql(u8, kind, "workspace_work");
+    }
+    pub fn putTurnRecord(
+        self: *Store,
+        comptime T: type,
+        comptime kind: []const u8,
+        id: Digest,
+        task: state.TaskId,
+        value: T,
+    ) !void {
+        if (T != Record(kind)) @compileError("native record type/kind mismatch");
+        if (comptime !turnRecord(kind)) @compileError("only turn rows have a writer");
+        return self.replaceRecord(T, kind, id, task, value);
+    }
+    fn replaceRecord(
+        self: *Store,
+        comptime T: type,
+        comptime kind: []const u8,
+        id: Digest,
+        task: state.TaskId,
+        value: T,
+    ) !void {
         try self.writing();
         errdefer self.rollback();
         const body = try contracts.encodeOwned(T, self.allocator, value);

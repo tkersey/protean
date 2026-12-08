@@ -403,6 +403,8 @@ pub const Namespace = struct {
     degraded_durability: bool = false,
     refusals: @import("certification.zig").Refusals = .{},
     custody: std.AutoHashMapUnmanaged([2]u64, void) = .empty,
+    settled: std.ArrayList([2]u64) = .empty,
+    settled_epoch: u64 = 0,
     outside: std.AutoHashMapUnmanaged(u64, durability.Device) = .empty,
     close_status: union(enum) { owned: ?anyerror, released: ?anyerror } = .{ .owned = null },
 
@@ -769,9 +771,23 @@ pub const Namespace = struct {
     pub fn stage(self: *Namespace, transition: []const u8) !void {
         try self.refusals.flush(self);
         try self.fences.confirm(self.allocator, &self.store);
+        const epoch = self.store.transition_epoch;
         try self.store.stage(transition);
         self.refusals.acceptStage();
         self.fences.staged();
+        if (self.settled_epoch == epoch) {
+            for (self.settled.items) |id| _ = self.custody.remove(id);
+        }
+        self.settled.clearRetainingCapacity();
+    }
+
+    pub fn settleCustody(self: *Namespace, id: [2]u64) !void {
+        if (!self.custody.contains(id)) return;
+        if (self.settled_epoch != self.store.transition_epoch) {
+            self.settled.clearRetainingCapacity();
+            self.settled_epoch = self.store.transition_epoch;
+        }
+        try self.settled.append(self.allocator, id);
     }
 
     pub const Sealed = struct { head: journal.Head };
@@ -835,6 +851,7 @@ pub const Namespace = struct {
             self.replays.deinit(self.allocator);
             self.fences.deinit(self.allocator);
             self.custody.deinit(self.allocator);
+            self.settled.deinit(self.allocator);
             self.outside.deinit(self.allocator);
             _ = c.close(self.lock);
             _ = c.close(self.directory);

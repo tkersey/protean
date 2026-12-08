@@ -4,6 +4,7 @@ const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
 const workspace = @import("../workspace_state.zig");
+const certification = @import("../certification.zig");
 const instrument = @import("../workspace_instrument.zig");
 const wp = @import("../workspace_projection.zig");
 const task_types = @import("types.zig");
@@ -205,10 +206,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 request,
             );
         }
-        pub fn writeWorkspaceWork(self: *Self, work: *workspace.Work, mode: enum {
-            create,
-            replace,
-        }) !void {
+        pub fn writeWorkspaceWork(
+            self: *Self,
+            work: *workspace.Work,
+            mode: union(enum) { create, replace: workspace.Work },
+        ) !void {
             try Lifecycle.dropTurn(self, .{ .task = work.task, .work = work.id });
             work.outer_cursor = try workspaceOuterCursor(work.*);
             switch (mode) {
@@ -219,14 +221,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     work.task,
                     work.*,
                 ),
-                .replace => try store(self).putRecord(
-                    workspace.Work,
-                    "workspace_work",
-                    work.id,
-                    work.task,
-                    work.*,
-                ),
+                .replace => |prior| try putWorkspaceWork(self, work.*, prior),
             }
+        }
+        pub fn putWorkspaceWork(self: *Self, work: workspace.Work, prior: workspace.Work) !void {
+            const keys = certification.workAttempts;
+            if (std.debug.runtime_safety) {
+                var stored = try self.workspaceWork(self.allocator, work.task, work.id);
+                defer stored.deinit();
+                std.debug.assert(certification.sameAttempts(&keys(stored.value), &keys(prior)));
+            }
+            const Row = workspace.Work;
+            try store(self).putTurnRecord(Row, "workspace_work", work.id, work.task, work);
+            const owner = self.certifier orelse return;
+            const subject: certification.Subject = .{ .task = work.task, .work = work.id };
+            try owner.retireDisplaced(subject, &keys(prior), &keys(work));
         }
         fn prepareWorkspaceCommitPublication(
             self: *Self,

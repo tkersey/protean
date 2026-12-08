@@ -419,8 +419,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = value.execution_revision,
                 .pending = null,
             });
-            if (operation.attempt) |attempt| if (self.certifier) |owner|
-                try owner.retireAttempt(.{ .task = value.id }, attempt);
             try self.namespace.commit("controller.outer-restart");
             const checkpoint = try store(self).object(a, value.checkpoint, null);
             defer a.free(checkpoint);

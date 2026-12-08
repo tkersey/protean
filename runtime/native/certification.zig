@@ -697,19 +697,40 @@ pub const Held = struct {
     }
 };
 
+pub fn turnAttempt(operation: ?state.OuterOperation) ?state.OpenAttempt {
+    return (operation orelse return null).attempt;
+}
+
+pub fn workAttempts(work: @import("workspace_state.zig").Work) [2]?state.OpenAttempt {
+    const guard = if (work.guard) |held| turnAttempt(held.reference_operation) else null;
+    return .{ turnAttempt(work.outer_operation), guard };
+}
+
+pub fn attemptIds(attempts: []const ?state.OpenAttempt, ids: []?Id) void {
+    for (attempts, ids) |attempt, *id| id.* = if (attempt) |held|
+        .{ .issuer = held.issuer, .sequence = held.sequence }
+    else
+        null;
+}
+
+pub fn sameAttempts(left: []const ?state.OpenAttempt, right: []const ?state.OpenAttempt) bool {
+    var held: [2]?Id = undefined;
+    var stored: [2]?Id = undefined;
+    attemptIds(left, held[0..left.len]);
+    attemptIds(right, stored[0..right.len]);
+    return std.meta.eql(held, stored);
+}
+
 pub fn retryable(err: anyerror) bool {
-    return switch (kosmos.Scope.code(err)) {
-        error.Capacity, error.OutOfMemory, error.RegistryFull => true,
-        else => false,
-    };
+    return evaluator.Failure.of(err).retryable();
 }
 
 pub fn deferrable(err: anyerror) bool {
-    return retryable(err) or kosmos.Scope.code(err) == error.Busy;
+    return evaluator.Failure.of(err).deferrable();
 }
 
 pub fn cutClass(err: anyerror) state.CutClass {
-    return if (evaluator.transient(err)) .transient else .deterministic;
+    return if (evaluator.Failure.of(err).transient()) .transient else .deterministic;
 }
 
 pub fn matchesAttempt(verdict: Verdict, key: Key, pair: Pair) bool {
@@ -894,9 +915,27 @@ const Capture = struct {
     }
 };
 
+const Marked = struct {
+    key: Id = .{},
+    epoch: u64 = 0,
+
+    fn holds(self: Marked, key: Key, epoch: u64) bool {
+        return self.epoch == epoch and contracts.eql(self.key, Id.of(key));
+    }
+};
+
+const Missing = struct { reason: evaluator.MissingCapture, dropped: ?evaluator.Dropped = null };
+
 const Arrival = union(enum) {
     capture: Capture,
-    missing: evaluator.MissingCapture,
+    missing: Missing,
+
+    fn key(self: Arrival) ?Key {
+        return switch (self) {
+            .capture => |held| held.key,
+            .missing => |lost| if (lost.dropped) |dropped| dropped.key else null,
+        };
+    }
 };
 
 pub const Overflow = extern struct {
@@ -952,10 +991,10 @@ const Pending = struct {
 
     fn flush(self: *Pending) !void {
         switch (self.action) {
-            .surrender => |key| {
-                _ = try self.owner.takeSelection(self.subject, key, .attempt, .surrender);
-            },
+            .surrender => |key| try self.owner.decide(self.subject, key),
             .refusal => |refusal| {
+                if (refusal.arrival.key()) |key|
+                    if (try self.owner.parked(self.subject, .of(key))) return;
                 if (try self.owner.record(
                     self.subject,
                     refusal.revision,
@@ -1036,10 +1075,16 @@ const ArrivalRow = extern struct {
                 row.revision = refusal.revision;
                 row.pair = .of(refusal.pair);
                 switch (refusal.arrival) {
-                    .missing => |reason| row.kind = switch (reason) {
-                        .no_program_slot => .no_program,
-                        .key_lease_unavailable => .no_key,
-                        .evidence_unavailable => .no_evidence,
+                    .missing => |missing| {
+                        row.kind = switch (missing.reason) {
+                            .no_program_slot => .no_program,
+                            .key_lease_unavailable => .no_key,
+                            .evidence_unavailable => .no_evidence,
+                        };
+                        if (missing.dropped) |dropped| {
+                            row.key = .of(dropped.key);
+                            row.bytes = dropped.bytes;
+                        }
                     },
                     .capture => |*capture| {
                         row.key = .of(capture.key);
@@ -1080,10 +1125,17 @@ const ArrivalRow = extern struct {
             .action = .{ .surrender = row.key.toKey() },
         };
         const pair = row.pair.toPair();
+        const dropped: ?evaluator.Dropped = if (row.key.empty())
+            null
+        else
+            .{ .key = row.key.toKey(), .bytes = row.bytes };
         const arrival: Arrival = switch (row.kind) {
-            .no_program => .{ .missing = .no_program_slot },
-            .no_key => .{ .missing = .key_lease_unavailable },
-            .no_evidence => .{ .missing = .evidence_unavailable },
+            .no_program => .{ .missing = .{ .reason = .no_program_slot, .dropped = dropped } },
+            .no_key => .{ .missing = .{ .reason = .key_lease_unavailable, .dropped = dropped } },
+            .no_evidence => .{ .missing = .{
+                .reason = .evidence_unavailable,
+                .dropped = dropped,
+            } },
             .retained, .stored, .omitted => .{ .capture = .{
                 .key = row.key.toKey(),
                 .pair = pair,
@@ -1292,6 +1344,8 @@ pub const Owner = struct {
     decided: [decided_capacity]?Decided = @splat(null),
     stale_holds: u64 = 0,
     waiting: std.AutoArrayHashMapUnmanaged(state.TaskId, void) = .empty,
+    settled: Marked = .{},
+    retired: Marked = .{},
 
     pub fn init(
         a: std.mem.Allocator,
@@ -1459,6 +1513,10 @@ pub const Owner = struct {
 
     fn put(self: *Owner, comptime kind: Kind, id: []const u8, value: anytype) !void {
         try self.namespace.store.putCertification(@backingInt(kind), id, std.mem.asBytes(&value));
+    }
+
+    pub fn settleArrivals(self: *Owner) !void {
+        if (self.quiescent()) try self.namespace.barrier();
     }
 
     fn quiescent(self: *Owner) bool {
@@ -1667,10 +1725,40 @@ pub const Owner = struct {
         return self.fenced(retainedPair(saved));
     }
 
-    pub fn retireAttempt(self: *Owner, subject: Subject, saved: state.OpenAttempt) !void {
+    pub fn retireAttempt(self: *Owner, subject: Subject, key: Key) !void {
         std.debug.assert(self.namespace.store.transaction);
-        const key: Key = .{ .issuer = saved.issuer, .sequence = saved.sequence };
         try self.namespace.refusals.flush(self.namespace);
+        const epoch = self.namespace.store.transition_epoch;
+        if (self.settled.holds(key, epoch)) return;
+        self.retired = .{ .key = .of(key), .epoch = epoch };
+        try self.decide(subject, key);
+    }
+
+    pub fn retireDisplaced(
+        self: *Owner,
+        subject: Subject,
+        prior: []const ?state.OpenAttempt,
+        next: []const ?state.OpenAttempt,
+    ) !void {
+        for (prior) |held| {
+            const attempt = held orelse continue;
+            const kept = for (next) |candidate| {
+                const value = candidate orelse continue;
+                if (value.issuer == attempt.issuer and value.sequence == attempt.sequence)
+                    break true;
+            } else false;
+            if (!kept) try self.retireAttempt(subject, .{
+                .issuer = attempt.issuer,
+                .sequence = attempt.sequence,
+            });
+        }
+    }
+
+    fn decide(self: *Owner, subject: Subject, key: Key) !void {
+        if (self.namespace.custody.contains(custodyId(key))) return;
+        const chosen = (try self.selection(subject.task)) orelse return;
+        if (!chosen.forSubject(subject) or !contracts.eql(chosen.key, Id.of(key))) return;
+        if (try self.parked(subject, chosen.key)) return;
         _ = try self.takeSelection(subject, key, .attempt, .surrender);
     }
 
@@ -2040,10 +2128,12 @@ pub const Owner = struct {
         const item = subject.work orelse {
             const id = state.controllerExecutionIdentity(task);
             const Root = state.RootOperation;
-            const found = try parkRecord(Root, "root_operation", store, a, id, task);
-            var root = found orelse return false;
-            defer root.deinit();
-            return opens(root.value.pending, key);
+            if (try parkRecord(Root, "root_operation", store, a, id, task)) |found| {
+                var root = found;
+                defer root.deinit();
+                if (opens(root.value.pending, key)) return true;
+            }
+            return self.stagedSelection(subject, key);
         };
         const Residual = state.ControllerResidual;
         if (try parkRecord(Residual, "controller_residual", store, a, item, task)) |found| {
@@ -2244,16 +2334,16 @@ pub const Owner = struct {
 
     fn surrender(context: *anyopaque, subject: Subject, key: Key) !void {
         const self: *Owner = @ptrCast(@alignCast(context));
-        const chosen = (try self.selection(subject.task)) orelse return;
-        if (!chosen.forSubject(subject) or !contracts.eql(chosen.key, Id.of(key))) return;
+        const custody = &self.namespace.custody;
+        if (!custody.contains(custodyId(key))) return;
         const arrivals = &self.namespace.refusals;
         try arrivals.reserve(self.namespace.allocator);
+        _ = custody.remove(custodyId(key));
         arrivals.append(.{
             .owner = self,
             .subject = subject,
             .action = .{ .surrender = key },
         });
-        if (self.quiescent()) try self.namespace.barrier();
     }
 
     pub fn close(self: *Owner, task: state.TaskId) !void {
@@ -2827,7 +2917,7 @@ pub const Owner = struct {
             if (certified.attempt) |attempt|
                 .{ .capture = Capture.of(attempt) }
             else
-                .{ .missing = certified.missing },
+                .{ .missing = .{ .reason = certified.missing, .dropped = certified.dropped } },
             source.image.digest,
             .publication,
             held,
@@ -2864,6 +2954,12 @@ pub const Owner = struct {
             .refusal => value.probationary(),
         };
         const capture = if (arrival == .capture) arrival.capture else null;
+        if (capture) |attempt| {
+            const epoch = self.namespace.store.transition_epoch;
+            std.debug.assert(!self.retired.holds(attempt.key, epoch));
+            self.settled = .{ .key = .of(attempt.key), .epoch = epoch };
+            try self.namespace.settleCustody(custodyId(attempt.key));
+        }
         const adaptive_capture = if (capture) |attempt|
             !probationary and held == null and attempt.adaptive()
         else
@@ -2894,13 +2990,29 @@ pub const Owner = struct {
                 if (adaptive_capture) selected else null,
             );
         } else if (probationary) {
-            const reason: @FieldType(Overflow, "boundary") = switch (arrival.missing) {
+            const missing = arrival.missing;
+            const reason: @FieldType(Overflow, "boundary") = switch (missing.reason) {
                 .no_program_slot => .no_program_slot,
                 .key_lease_unavailable => .key_lease_unavailable,
                 .evidence_unavailable => .evidence_unavailable,
             };
+            const dropped: ?Capture = if (missing.dropped) |lost| .{
+                .key = lost.key,
+                .pair = pair,
+                .bytes = lost.bytes,
+                .record = .omitted,
+            } else null;
             const estimate = value.estimate;
-            try self.omit(&value, subject, revision, outcome, .probation, null, estimate, reason);
+            try self.omit(
+                &value,
+                subject,
+                revision,
+                outcome,
+                .probation,
+                dropped,
+                estimate,
+                reason,
+            );
         } else value.unchecked += 1;
         try self.put(.pair, std.mem.asBytes(&value.pair), value);
         if (outcome == .publication)
@@ -3233,7 +3345,10 @@ pub const Owner = struct {
             inline else => |value| value.pair,
         };
         const arrival: Arrival = switch (refused) {
-            .missing => |omitted| .{ .missing = omitted.reason },
+            .missing => |omitted| .{ .missing = .{
+                .reason = omitted.reason,
+                .dropped = omitted.dropped,
+            } },
             .captured => |attempt| .{ .capture = Capture.of(attempt) },
         };
         arrivals.append(.{
@@ -3261,7 +3376,6 @@ pub const Owner = struct {
             }
             if (capture.record != .omitted) _ = try self.register(pair.artifact, source);
         }
-        if (self.quiescent()) try self.namespace.barrier();
     }
 
     pub const Turn = enum { idle, due };

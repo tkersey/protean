@@ -827,7 +827,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
             try store(self).begin();
             defer store(self).rollback();
-            try writeWorkspaceWork(self, &value, .replace);
+            try writeWorkspaceWork(self, &value, .{ .replace = initial });
             _ = try workspaceCommit(
                 self,
                 a,
@@ -1110,7 +1110,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .request = pending.value.request,
                 }),
             );
-            try writeWorkspaceWork(self, &value, .replace);
+            try writeWorkspaceWork(self, &value, .{ .replace = initial });
             const admitted = try workspaceCommit(
                 self,
                 a,
@@ -1202,7 +1202,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
             value.schedule = suspendedSchedule(value, driver.sliced(), command);
             value.cut = cut_refusals.progressed(value.cut);
-            try writeWorkspaceWork(self, &value, .replace);
+            try writeWorkspaceWork(self, &value, .{ .replace = initial });
             const admitted = try workspaceCommit(
                 self,
                 a,
@@ -1757,7 +1757,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.control_revision = initial.control_revision;
             value.cancellation = initial.cancellation;
             if (value.cancellation != null) value.guard = null;
-            value.outer_operation = null;
+            if (blocker != .certification_deferred) value.outer_operation = null;
             value.cut = null;
             value.schedule = .parked;
             value.blocker = blocker;
@@ -1765,7 +1765,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             try requireCustody(self, a, value.task, value.id);
-            try writeWorkspaceWork(self, &value, .replace);
+            try writeWorkspaceWork(self, &value, .{ .replace = saved.value });
             return workspaceCommit(
                 self,
                 a,
@@ -1813,7 +1813,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 command,
             );
             if (decision == .refused) {
-                try self.active.?.driver.work.lose();
+                try self.active.?.driver.work.reject(publication.certified);
                 return refuseWork(self, a, initial, decision.refused, control, .{
                     .operation_id = operation_id,
                     .request = request,
@@ -1881,7 +1881,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer if (value.runtime_capsule != null) a.free(value.runtime_dependencies.items);
             if (value.outcome_kind == .completed and value.delegation != null)
                 try workspaceDelegatedResult(self, a, parent, &value);
-            try writeWorkspaceWork(self, &value, .replace);
+            try writeWorkspaceWork(self, &value, .{ .replace = initial });
             const admitted = try workspaceCommit(
                 self,
                 a,

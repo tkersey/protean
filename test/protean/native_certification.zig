@@ -1150,10 +1150,7 @@ test "native_certification. an adaptive refusal whose key a writer clears keeps 
     const key = (try owner.ledger(omitted_subject.task)).outstanding;
     try std.testing.expect(!key.empty());
     try namespace.store.begin();
-    var cleared = std.mem.zeroes(native.testing.state.OpenAttempt);
-    cleared.issuer = key.issuer;
-    cleared.sequence = key.sequence;
-    try owner.retireAttempt(omitted_subject, cleared);
+    try owner.retireAttempt(omitted_subject, key.toKey());
     try namespace.commit("test.turn-writer");
     const jobs = try owner.jobs(a);
     defer a.free(jobs);
@@ -3763,7 +3760,7 @@ test "native_certification. a refused parked work turn's settled key leaves the 
     refused.cut.?.premises = @splat(0);
     try namespace.store.begin();
     const Work = native.workspace.Work;
-    try namespace.store.putRecord(Work, "workspace_work", refused.id, refused.task, refused);
+    try namespace.store.putTurnRecord(Work, "workspace_work", refused.id, refused.task, refused);
     try namespace.commit("test.refusal-premises");
     try readvance(&service, scratch, parked);
     for (0..64) |_| {

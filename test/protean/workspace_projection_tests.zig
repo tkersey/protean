@@ -121,7 +121,7 @@ fn assertWorkBinding(f: *Fixture, run: recovery.Run, mutation: enum {
     }
     try f.namespace.store.begin();
     defer f.namespace.store.rollback();
-    try f.namespace.store.putRecord(
+    try f.namespace.store.putTurnRecord(
         native.workspace.Work,
         "workspace_work",
         altered.id,

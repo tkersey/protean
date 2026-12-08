@@ -89,15 +89,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     continue;
                 const current = residual.value.current_occurrence orelse continue;
                 if (!try workspaceWaitReadyAt(self, a, parent.*, current)) continue;
+                const prior = residual.value;
                 residual.value.schedule = .queued;
                 residual.value.blocker = null;
-                try store(self).putRecord(
-                    state.ControllerResidual,
-                    "controller_residual",
-                    id,
-                    parent.id,
-                    residual.value,
-                );
+                try Controller.putResidual(self, prior, residual.value);
                 try residualProgressEvent(self, a, parent, residual.value);
                 try wake.append(a, .{ .task = parent.id, .residual = id });
             }

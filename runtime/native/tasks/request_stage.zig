@@ -235,15 +235,33 @@ pub fn save(
     defer namespace.store.rollback();
     try owner.adoptHold(subject.task);
     if (value.certified.?.attempt) |attempt| try owner.bindOrigin(attempt.pair.artifact, source);
+    const prior = try stagedKey(owner.allocator, &namespace.store, subject);
     try capture.put(owner.allocator, &namespace.store, subject);
+    try retireStaged(owner, subject, prior, capture.key);
     try namespace.commit("certification.request-staged");
 }
 
-pub fn discard(namespace: *Namespace, subject: cert.Subject) !void {
+pub fn discard(namespace: *Namespace, owner: ?*cert.Owner, subject: cert.Subject) !void {
     try namespace.store.begin();
     defer namespace.store.rollback();
+    const prior = try stagedKey(namespace.allocator, &namespace.store, subject);
     try consume(&namespace.store, subject);
+    if (owner) |held| try retireStaged(held, subject, prior, null);
     try namespace.commit("certification.request-stale");
+}
+
+fn stagedKey(a: std.mem.Allocator, store: *storage.Store, subject: cert.Subject) !?cert.Id {
+    const loaded = load(a, store, subject) catch |err|
+        return if (err == error.PrivateStageUnavailable) null else err;
+    var held = loaded orelse return null;
+    defer held.deinit();
+    return held.value.key;
+}
+
+fn retireStaged(owner: *cert.Owner, subject: cert.Subject, prior: ?cert.Id, kept: ?cert.Id) !void {
+    const held = prior orelse return;
+    if (contracts.eql(@as(?cert.Id, held), kept)) return;
+    try owner.retireAttempt(subject, held.toKey());
 }
 
 pub fn bindInitialCheckpoint(
@@ -263,6 +281,7 @@ pub fn bindInitialCheckpoint(
     if (value.revision != 0 or !contracts.eql(value.control, request) or
         value.control_revision != null)
         return error.CorruptState;
+    const key = value.key;
     value.revision = work.execution_revision;
     value.control_revision = work.control_revision;
     value.control = evaluator.recordDigest(@import("horos_data").invocation.Control, .none);
@@ -272,6 +291,7 @@ pub fn bindInitialCheckpoint(
         segment.initial = false;
         segment.input = .{ .digest = work.checkpoint.digest, .bytes = work.checkpoint.bytes };
     }
+    std.debug.assert(contracts.eql(key, value.key));
     try value.put(a, store, .{ .task = work.task, .work = work.id });
 }
 

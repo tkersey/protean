@@ -365,7 +365,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return .progressed;
                 },
                 .hold => |blocker| return parkControllerBoot(self, a, parent, blocker),
-                .refused => |refused| return refusedBoot(self, a, parent, operation_value, refused),
+                .refused => |refused| {
+                    try self.active.?.driver.work.reject(publication.certified);
+                    return refusedBoot(self, a, parent, operation_value, refused);
+                },
             };
             operation_value.boot = .{
                 .checkpoint = try store(self).putObject(publication.checkpoint),

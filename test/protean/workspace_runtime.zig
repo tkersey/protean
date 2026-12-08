@@ -64,7 +64,7 @@ fn rewriteWorkspacePublication(
     service: anytype,
     work: native.workspace.Work,
 ) !void {
-    try service.namespace.store.putRecord(
+    try service.namespace.store.putTurnRecord(
         native.workspace.Work,
         "workspace_work",
         work.id,
@@ -4613,7 +4613,7 @@ fn runtimeSelectionFalseTrace(scope: anytype) !void {
     );
     defer traced.deinit();
     traced.value.runtime_trace.?.output.trace.storage.?.node_slots += 1;
-    try scope.fixture.*.namespace.*.store.putRecord(
+    try scope.fixture.*.namespace.*.store.putTurnRecord(
         native.workspace.Work,
         "workspace_work",
         scope.traced_id.*,
@@ -12185,7 +12185,7 @@ fn observerOwnershipTamper(
         var prior = try service.workspaceWork(a, work.task, previous);
         defer prior.deinit();
         prior.value.observer.?.successor = null;
-        try service.namespace.store.putRecord(
+        try service.namespace.store.putTurnRecord(
             native.workspace.Work,
             "workspace_work",
             previous,
@@ -12867,7 +12867,7 @@ fn rewriteIncompleteObserverPublication(
     work: native.workspace.Work,
     forged: native.workspace.Work,
 ) !void {
-    try service.namespace.store.putRecord(
+    try service.namespace.store.putTurnRecord(
         native.workspace.Work,
         "workspace_work",
         work.id,
@@ -13886,7 +13886,7 @@ fn rewriteObserverArchive(
     a: std.mem.Allocator,
     work: native.workspace.Work,
 ) !void {
-    try service.namespace.store.putRecord(
+    try service.namespace.store.putTurnRecord(
         native.workspace.Work,
         "workspace_work",
         work.id,
@@ -14019,7 +14019,7 @@ fn rewriteObserverReceipts(
 fn replaceObserverRecord(service: anytype, task: [16]u8, work: native.workspace.Work) !void {
     try service.namespace.store.begin();
     defer service.namespace.store.rollback();
-    try service.namespace.store.putRecord(
+    try service.namespace.store.putTurnRecord(
         native.workspace.Work,
         "workspace_work",
         work.id,

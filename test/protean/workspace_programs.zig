@@ -1019,7 +1019,7 @@ fn expectWorkInputHistoryBound(
     try store.begin();
     defer store.rollback();
     work.value.inputs.items = inputs;
-    try store.putRecord(native.workspace.Work, "workspace_work", work_id, task, work.value);
+    try store.putTurnRecord(native.workspace.Work, "workspace_work", work_id, task, work.value);
     try rewriteWorkInputs(store, a, task, work_id, inputs, extra);
     try std.testing.expectError(
         error.InvalidArchive,
@@ -1050,7 +1050,7 @@ fn expectWorkInputProvenanceBound(
     defer store.rollback();
     const replacement = try store.putObject(artifact_bytes);
     work.value.input_value = replacement;
-    try store.putRecord(native.workspace.Work, "workspace_work", work_id, task, work.value);
+    try store.putTurnRecord(native.workspace.Work, "workspace_work", work_id, task, work.value);
     try rewriteInputProvenanceEvents(store, a, task, work_id, replacement);
     try std.testing.expectError(
         error.InvalidArchive,
@@ -1087,7 +1087,7 @@ fn expectWorkCancellationReasonBound(
     defer store.rollback();
     var forged = child;
     forged.checkpoint = try store.putObject(try data.state_image.emit(a, graph.state));
-    try store.putRecord(native.workspace.Work, "workspace_work", child.id, child.task, forged);
+    try store.putTurnRecord(native.workspace.Work, "workspace_work", child.id, child.task, forged);
     try rewriteCancellationCheckpoint(store, a, child, forged.checkpoint);
     // Native reason, command, event control facts and operation identity stay
     // unchanged; only the kernel checkpoint and its content references differ.
@@ -3173,7 +3173,7 @@ fn retainedWorkPortMetadata(fixture: anytype, scratch: std.mem.Allocator, subjec
     try fixture.namespace.*.store.begin();
     var forged = subject.interactive_completed.*.value;
     forged.port_generation += 1;
-    try fixture.namespace.*.store.putRecord(
+    try fixture.namespace.*.store.putTurnRecord(
         native.workspace.Work,
         "workspace_work",
         forged.id,
@@ -3194,7 +3194,7 @@ fn retainedWorkPortMetadata(fixture: anytype, scratch: std.mem.Allocator, subjec
     forged = subject.interactive_completed.*.value;
     forged.cancellation = .{ .bytes = "forged applied cancellation" };
     forged.cancellation_applied = true;
-    try fixture.namespace.*.store.putRecord(
+    try fixture.namespace.*.store.putTurnRecord(
         native.workspace.Work,
         "workspace_work",
         forged.id,
@@ -5487,7 +5487,8 @@ fn forgeLastCut(
         );
         var forged = work;
         forged.cut = cut;
-        return store.putRecord(native.workspace.Work, "workspace_work", work.id, work.task, forged);
+        const Work = native.workspace.Work;
+        return store.putTurnRecord(Work, "workspace_work", work.id, work.task, forged);
     }
     return error.MissingPublication;
 }
@@ -10249,7 +10250,7 @@ fn expectInstrumentAnswerVariant(
         try forgeAlternativeInstrumentCheckpoint(store, a, child, &forged);
     }
     try forgeInstrumentResult(store, a, child, original_result, old_result_id, &records, &forged);
-    try store.putRecord(native.workspace.Work, "workspace_work", child.id, child.task, forged);
+    try store.putTurnRecord(native.workspace.Work, "workspace_work", child.id, child.task, forged);
     try forgeInstrumentPublication(store, a, child, forged);
     try std.testing.expectError(
         error.InvalidArchive,
@@ -11096,7 +11097,7 @@ fn delegatedAnswerRejectMissingTarget(
         if (changed) break;
     }
     try std.testing.expect(changed);
-    try fixture.namespace.*.store.putRecord(
+    try fixture.namespace.*.store.putTurnRecord(
         native.workspace.Work,
         "workspace_work",
         target_id,
@@ -13892,7 +13893,7 @@ fn expectCollectedKindRejection(
             &.{ .{ .blob = &receipt_ref.digest }, .{ .blob = &prior_receipt_ref.digest } },
         );
         try forgeCollectedKindEvent(fixture, parent, program, parked);
-        try fixture.namespace.store.putRecord(
+        try fixture.namespace.store.putTurnRecord(
             native.workspace.Work,
             "workspace_work",
             slow.value.id,
@@ -21585,7 +21586,7 @@ fn reconstructionHeldRecovery(fixture: anytype) !void {
         altered.control_revision += 1;
         try fixture.namespace.store.begin();
         defer fixture.namespace.store.rollback();
-        try fixture.namespace.store.putRecord(
+        try fixture.namespace.store.putTurnRecord(
             native.testing.state.ControllerResidual,
             "controller_residual",
             id,

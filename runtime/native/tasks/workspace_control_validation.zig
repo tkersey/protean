@@ -536,7 +536,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 fn held(ctx: *@This(), before: state.WorkPublication) !bool {
                     if (ctx.actual.blocker == null) return ctx.kept(before);
                     const refused = ctx.actual.blocker == .publication_refused;
-                    const turn = if (refused) before.outer_operation else null;
+                    const deferred = ctx.actual.blocker == .certification_deferred;
+                    const turn = if (refused or deferred) before.outer_operation else null;
                     if (!state.Blocker.held(ctx.actual.blocker) or ctx.execution_changed or
                         !contracts.eql(ctx.item.outer_operation, turn) or
                         ctx.actual.delivery != before.control.delivery) return false;

@@ -10726,7 +10726,7 @@ const ControllerMicroprogressFixture = struct {
             } else {
                 forged.pending.?.dependencies.items = &.{};
             }
-            try self.namespace.store.putRecord(
+            try self.namespace.store.putTurnRecord(
                 native.testing.state.RootOperation,
                 "root_operation",
                 forged.id,
@@ -10739,7 +10739,7 @@ const ControllerMicroprogressFixture = struct {
                 self.service.exportCheckpoint(self.frame, self.submitted.receipt.task, self.bundle),
             );
             try self.namespace.store.begin();
-            try self.namespace.store.putRecord(
+            try self.namespace.store.putTurnRecord(
                 native.testing.state.RootOperation,
                 "root_operation",
                 self.root_original.id,
@@ -13699,7 +13699,7 @@ test "root cut refusal: a record restarts under new premises" {
     row.cut.?.refusals = cut_refusals_limit - 1;
     try fixture.namespace.store.begin();
     const RootOperation = native.testing.state.RootOperation;
-    try fixture.namespace.store.putRecord(RootOperation, "root_operation", row.id, id, row);
+    try fixture.namespace.store.putTurnRecord(RootOperation, "root_operation", row.id, id, row);
     try fixture.namespace.commit("test.refusal-premises");
     evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 1 };
     var parked = try fixture.service.task(frame, id);
@@ -13816,7 +13816,7 @@ test "root cut refusal: a premise change admits a turn blocked at the reopen lim
     row.cut.?.premises = @splat(0);
     try fixture.namespace.store.begin();
     const RootOperation = native.testing.state.RootOperation;
-    try fixture.namespace.store.putRecord(RootOperation, "root_operation", row.id, id, row);
+    try fixture.namespace.store.putTurnRecord(RootOperation, "root_operation", row.id, id, row);
     try fixture.namespace.commit("test.reopen-premises");
     var blocked = try fixture.service.task(frame, id);
     defer blocked.deinit();

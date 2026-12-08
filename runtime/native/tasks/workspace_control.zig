@@ -66,7 +66,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             try store(self).begin();
             defer store(self).rollback();
-            try writeWorkspaceWork(self, &value, .replace);
+            try writeWorkspaceWork(self, &value, .{ .replace = initial });
             const admitted = try workspaceCommit(
                 self,
                 a,
@@ -105,7 +105,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try self.runnable.ensureUnusedCapacity(self.allocator, 2);
                 try store(self).begin();
                 defer store(self).rollback();
-                try writeWorkspaceWork(self, &value, .replace);
+                try writeWorkspaceWork(self, &value, .{ .replace = initial });
                 const admitted = try workspaceCommit(
                     self,
                     a,
@@ -306,7 +306,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.task,
                 pending,
             );
-            try writeWorkspaceWork(self, &value, .replace);
+            try writeWorkspaceWork(self, &value, .{ .replace = initial });
             const admitted = try workspaceCommit(
                 self,
                 a,
@@ -498,13 +498,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer parent.deinit();
             var saved = try self.workspaceWork(a, task_id, work_id);
             defer saved.deinit();
+            const prior = saved.value;
             if (saved.value.schedule == .parked) return;
             saved.value.schedule = .parked;
             saved.value.control_revision = try std.math.add(u64, saved.value.control_revision, 1);
             saved.value.event_watermark = try std.math.add(u64, parent.value.event_high, 1);
             try store(self).begin();
             defer store(self).rollback();
-            try writeWorkspaceWork(self, &saved.value, .replace);
+            try writeWorkspaceWork(self, &saved.value, .{ .replace = prior });
             _ = try workspaceCommit(
                 self,
                 a,

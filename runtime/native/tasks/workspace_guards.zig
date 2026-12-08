@@ -81,6 +81,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             var work = try guardWork(self, a, task_id, expected, command == .guard);
             defer work.deinit();
+            const prior = work.value;
             if (command == .guard and (work.value.terminal() or work.value.outer_operation != null))
                 return error.GuestCutUnavailable;
             switch (command) {
@@ -103,7 +104,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             const id = work.value.id;
-            try writeWorkspaceWork(self, &work.value, .replace);
+            try writeWorkspaceWork(self, &work.value, .{ .replace = prior });
             const publication: workspace.PublicationCommand = switch (command) {
                 .guard => |selection| .{ .guard = selection },
                 .unguard => |selection| .{ .unguard = selection },
@@ -777,7 +778,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer if (retained.reference != null) a.free(
                 guard.reference_operation.?.dependencies.items,
             );
-            try store(self).putRecord(workspace.Work, "workspace_work", work.id, work.task, work);
+            try Publication.putWorkspaceWork(self, work, initial);
             return workspaceCommit(
                 self,
                 a,

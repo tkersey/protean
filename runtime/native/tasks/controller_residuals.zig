@@ -554,13 +554,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 task_id,
                 pending,
             );
-            try store(self).putRecord(
-                state.ControllerResidual,
-                "controller_residual",
-                id,
-                task_id,
-                value,
-            );
+            try ControllerState.putResidual(self, initial, value);
             const admitted = try workspaceCommit(
                 self,
                 a,
@@ -608,6 +602,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 active.task,
             );
             defer saved.deinit();
+            const prior = saved.value;
             if (saved.value.execution_revision != active.execution_revision)
                 return error.CorruptState;
             const capsule = try active.driver.work.retainCapsule(residualProvenance(saved.value));
@@ -629,13 +624,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .attempt = if (attempt) |held| try self.certifier.?.retain(held) else null,
                 .omission = active.driver.work.omission(),
             };
-            try store(self).putRecord(
-                state.ControllerResidual,
-                "controller_residual",
-                saved.value.id,
-                active.task,
-                saved.value,
-            );
+            try ControllerState.putResidual(self, prior, saved.value);
             try self.namespace.commit("controller.residual-suspend");
             self.active.?.outer_operation = saved.value.outer_operation.?.capsule;
         }
@@ -1014,13 +1003,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 residual.outcome_kind == .failed or
                 residual.outcome_kind == .cancelled;
             if (terminal) residual.schedule = .parked;
-            try store(self).putRecord(
-                state.ControllerResidual,
-                "controller_residual",
-                id,
-                task_id,
-                residual,
-            );
+            try ControllerState.putResidual(self, initial, residual);
             try residualProgressEvent(self, a, &value, residual);
             try persist(self, a, value, parent.revision, "controller.residual", .preserve);
             self.active.?.execution_revision = residual.execution_revision;
@@ -1040,10 +1023,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             decision: cuts.Decision,
         ) !Step {
             try retire(self, a);
+            if (decision == .retry) {
+                _ = try residualResident(self, a, parent, initial);
+                return .progressed;
+            }
             var residual = initial;
             residual.outer_operation = null;
             residual.cut = null;
-            if (decision == .restart or decision == .retry) {
+            if (decision == .restart) {
                 _ = try residualResident(self, a, parent, residual);
                 return .progressed;
             }
@@ -1054,13 +1041,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             try requireCustody(self, a, parent.id, null);
-            try store(self).putRecord(
-                state.ControllerResidual,
-                "controller_residual",
-                residual.id,
-                parent.id,
-                residual,
-            );
+            try ControllerState.putResidual(self, initial, residual);
             try residualProgressEvent(self, a, &value, residual);
             try persist(self, a, value, parent.revision, "controller.residual-held", .preserve);
             subjectRemove(self, .{ .task = parent.id, .residual = residual.id });
@@ -1117,7 +1098,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer decision.deinit();
             defer store(self).rollback();
             if (decision == .refused) {
-                try driver.lose();
+                try driver.reject(publication.certified);
                 return refuseResidual(self, a, subject, decision.refused, control);
             }
             if (decision != .release)

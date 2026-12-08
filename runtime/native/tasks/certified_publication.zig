@@ -211,7 +211,7 @@ fn prepare(
         const existing = cut.recovered != null or missing or stale;
         if (cut.recovered) |*saved| saved.deinit();
         cut.recovered = null;
-        if (existing) try stage.discard(service.namespace, subject);
+        if (existing) try stage.discard(service.namespace, service.certifier, subject);
         return .absent;
     }
     if (missing) return .{ .hold = basis.blocker orelse .certification_incomplete };
@@ -247,7 +247,7 @@ fn prepare(
             if (@import("builtin").is_test) if (owner.probe.staged) |interrupt| try interrupt();
             staged = true;
         } else if (stale) {
-            try stage.discard(owner.namespace, subject);
+            try stage.discard(owner.namespace, owner, subject);
             staged = false;
         }
     };

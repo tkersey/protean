@@ -164,7 +164,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.event_watermark = try std.math.add(u64, parent.value.event_high, 1);
             try store(self).begin();
             defer store(self).rollback();
-            try writeWorkspaceWork(self, &value, .replace);
+            try writeWorkspaceWork(self, &value, .{ .replace = saved.value });
             const frozen =
                 try snapshotRecord(self, workspace.Work, a, "workspace_work", value.id, task_id);
             return workspaceCommit(
@@ -461,7 +461,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .diagnostic = diagnostic,
             };
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
-            try writeWorkspaceWork(self, &value, .replace);
+            try writeWorkspaceWork(self, &value, .{ .replace = work });
             _ = try workspaceCommit(
                 self,
                 a,

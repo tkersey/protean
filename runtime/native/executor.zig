@@ -26,6 +26,8 @@ pub const recordDigest = launch.recordDigest;
 pub const Subject = launch.Subject;
 pub const Attempt = launch.Attempt;
 pub const Omission = launch.Omission;
+pub const Dropped = launch.Dropped;
+pub const Failure = launch.Failure;
 pub const CaptureSelection = launch.CaptureSelection;
 pub const MissingCapture = launch.MissingCapture;
 pub const Refusal = launch.Refusal;
@@ -71,6 +73,7 @@ pub const root_outward = [_]Outward{
     .{ .name = "retire", .payload = void },
     .{ .name = "close", .payload = void },
     .{ .name = "lose", .payload = void },
+    .{ .name = "reject", .payload = void },
     .{ .name = "destroy", .payload = void },
 };
 
