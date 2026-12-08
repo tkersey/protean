@@ -13271,6 +13271,19 @@ test "root cut refusal: a deterministic one blocks the task and refuses its resu
     try std.testing.expectEqual(1, injectedFired());
 }
 
+test "root cut refusal: a stale resume of a refused task is stale before it is refused" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try refusedOwner(&fixture, .{ .cut = .producer }, std.math.maxInt(u32));
+    const blocked = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    try std.testing.expectError(
+        error.StaleRevision,
+        fixture.service.resumeTask(fixture.frame, "stale-resume", id, blocked.revision - 1),
+    );
+}
+
 const HeldAttempt = struct {
     key: native.certification.Id,
     pair: native.certification.Pair,
