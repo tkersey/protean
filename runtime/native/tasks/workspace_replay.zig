@@ -9,6 +9,8 @@ const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
 const task_types = @import("types.zig");
+const turn_verdict = @import("turn_verdict.zig");
+const succession_cut = turn_verdict.succession_cut;
 const CompilerReadPosition = task_types.CompilerReadPosition;
 const Step = task_types.Step;
 const WorkspaceAdmission = task_types.WorkspaceAdmission;
@@ -68,6 +70,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Snapshots = @import("workspace_snapshots.zig").Operations(Types, Self);
         const Waits = @import("workspace_waits.zig").Operations(Types, Self);
         const Consumers = @import("workspace_consumers.zig").Operations(Types, Self);
+        const Refusals = turn_verdict.Operations(Types, Self);
         pub fn validateWorkspacePublications(
             self: *Self,
             a: std.mem.Allocator,
@@ -96,6 +99,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer replies.deinit();
             var residuals: std.AutoHashMap(state.Digest, state.ResidualPublication) = .init(a);
             defer residuals.deinit();
+            var cuts: std.AutoHashMap(state.Digest, state.CutRecord) = .init(a);
+            defer cuts.deinit();
             var validation: PublicationValidation = .{
                 .service = self,
                 .a = a,
@@ -110,6 +115,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .admissions = &admissions,
                 .replies = &replies,
                 .residuals = &residuals,
+                .cuts = &cuts,
             };
             try validation.admitReceipts();
             try validation.events();
@@ -134,6 +140,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 admissions: *std.AutoHashMap(u64, WorkspaceAdmission),
                 replies: *std.AutoHashMap(state.Digest, void),
                 residuals: *std.AutoHashMap(state.Digest, state.ResidualPublication),
+                cuts: *std.AutoHashMap(state.Digest, state.CutRecord),
                 fn admitReceipts(validation: *@This()) !void {
                     var operations = try store(validation.service).database.prepare(
                         "SELECT o.body FROM operations p JOIN objects o ON o.digest=p.rec" ++
@@ -217,15 +224,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 admission.?.value.work,
                                 cut,
                             );
-                        if (event_value.residual_publications.items.len != @as(
+                        if (event_value.subject_publications.items.len != @as(
                             usize,
                             if (command.*.?.value == .residual) 1 else 0,
                         )) return error.InvalidArchive;
                         if (command.*.?.value == .interact)
                             try validation.interactionReply(command.*.?.value.interact);
                     } else if (event_value.workspace_command) |ref| {
-                        if (event_value.kind != .workspace_progress or
-                            event_value.controller_read != null) return error.InvalidArchive;
+                        const published =
+                            event_value.kind == .workspace_progress or event_value.kind == .cut;
+                        if (!published or event_value.controller_read != null)
+                            return error.InvalidArchive;
                         command.* = try contracts.decodeOwned(
                             workspace.PublicationCommand,
                             validation.a,
@@ -250,22 +259,31 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if ((try validation.replies.getOrPut(reply.id)).found_existing)
                         return error.InvalidArchive;
                 }
-                fn residualEvents(
+                fn subjectEvents(
                     validation: *@This(),
                     event_value: state.Event,
                     command: ?contracts.Decoded(workspace.PublicationCommand),
                     admission: anytype,
                 ) !void {
+                    const subjects = event_value.subject_publications.items;
                     if (event_value.kind == .workspace_progress and
                         event_value.workspace_publications.items.len == 0 and
-                        event_value.residual_publications.items.len == 0)
+                        subjects.len == 0)
                         return error.InvalidArchive;
-                    if (event_value.kind == .controller and
-                        event_value.residual_publications.items.len != 1)
-                        return error.InvalidArchive;
-                    if (event_value.residual_publications.items.len > 1)
-                        return error.InvalidArchive;
-                    for (event_value.residual_publications.items) |item| {
+                    const single = event_value.kind == .controller or event_value.kind == .cut;
+                    if (single and subjects.len != 1) return error.InvalidArchive;
+                    if (subjects.len > 1) return error.InvalidArchive;
+                    for (subjects) |subject| {
+                        if ((subject == .residual) == (event_value.kind == .cut))
+                            return error.InvalidArchive;
+                        const item = switch (subject) {
+                            .residual => |item| item,
+                            .succession => |cut| {
+                                const lift = if (command) |issued| issued.value else null;
+                                try validation.successionCut(event_value, lift, cut);
+                                continue;
+                            },
+                        };
                         try requireArchiveRecord(
                             validation.records,
                             .controller_residual,
@@ -306,6 +324,39 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         }
                         try validation.residuals.put(item.value.id, item);
                     }
+                }
+                fn successionCut(
+                    validation: *@This(),
+                    event_value: state.Event,
+                    command: ?workspace.PublicationCommand,
+                    item: state.CutPublication,
+                ) !void {
+                    try requireArchiveRecord(validation.records, .controller_succession, item.id);
+                    if (!same(event_value.data.bytes, succession_cut)) return error.InvalidArchive;
+                    const a = validation.a;
+                    const bytes = try store(validation.service).object(a, item.observation, null);
+                    var observed = try contracts.decodeOwned(state.ControllerSuccession, a, bytes);
+                    defer observed.deinit();
+                    const row = &observed.value;
+                    if (!contracts.eql(row.id, item.id) or
+                        !contracts.eql(row.task, validation.parent.id)) return error.InvalidArchive;
+                    const after = row.cut orelse return error.InvalidArchive;
+                    const lift = if (command) |issued| switch (issued) {
+                        .lift => |names| if (names.execution == 0 and names.control == 0)
+                            true
+                        else
+                            return error.InvalidArchive,
+                        else => return error.InvalidArchive,
+                    } else false;
+                    try Refusals.cutPublished(
+                        validation.service,
+                        validation.parent,
+                        .{ .succession = row },
+                        validation.cuts.get(item.id),
+                        after,
+                        lift,
+                    );
+                    try validation.cuts.put(item.id, after);
                 }
                 fn readEvent(validation: *@This(), event_value: state.Event) !void {
                     if (event_value.kind == .workspace_read) {
@@ -415,7 +466,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     else
                         null;
                     try validation.validateCommand(event_value, &command, admission);
-                    try validation.residualEvents(event_value, command, admission);
+                    try validation.subjectEvents(event_value, command, admission);
                     try validation.readEvent(event_value);
                     try validation.workEvents(event_value, command, admission);
                 }
@@ -424,6 +475,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         validation.compiler_reads.count() != 0)
                         return error.InvalidArchive;
                     for (validation.records) |row| {
+                        if (row.kind == .controller_succession) {
+                            var succession = try record(
+                                validation.service,
+                                state.ControllerSuccession,
+                                validation.a,
+                                "controller_succession",
+                                row.id,
+                                validation.parent.id,
+                            );
+                            defer succession.deinit();
+                            const published = validation.cuts.get(row.id);
+                            if (!contracts.eql(succession.value.cut, published))
+                                return error.InvalidArchive;
+                        }
                         if (row.kind == .workspace_port_reply and
                             !validation.replies.contains(row.id)) return error.InvalidArchive;
                         if (row.kind == .controller_residual) {

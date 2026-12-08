@@ -373,7 +373,7 @@ fn validateArchiveObjects(
     count: u32,
     body_len: u64,
 ) !void {
-    if (value.version != 3 or count != objects.len) return error.NonPortable;
+    if (value.version != 4 or count != objects.len) return error.NonPortable;
     var total: u64 = 0;
     for (value.objects.items, 0..) |ref, i| {
         if ((i != 0 and std.mem.order(
@@ -484,6 +484,7 @@ fn admissionMethod(kind: state.EventType) ?state.Method {
         .preparation_rejected,
         .controller,
         .execution,
+        .cut,
         .input_required,
         .message_consumed,
         .message_not_consumed,
@@ -564,6 +565,7 @@ const EventFacts = struct {
             .accepted,
             .cancellation_requested,
             .resumed,
+            .cut,
             => return null,
             .execution => {
                 const admitted = self.admission orelse return null;

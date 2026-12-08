@@ -17250,6 +17250,7 @@ pub const ReconstructionCase = enum {
     boot_refused_deterministic,
     boot_refused_reopen,
     boot_refused_cancel,
+    boot_refused_lift,
     residual_outer,
     residual_refused,
     residual_refused_cancel,
@@ -20225,6 +20226,7 @@ fn bootRefusedCase(scenario: ReconstructionCase) bool {
         .boot_refused_deterministic,
         .boot_refused_reopen,
         .boot_refused_cancel,
+        .boot_refused_lift,
         => true,
         else => false,
     };
@@ -20293,6 +20295,7 @@ fn reconstructionBootRefused(fixture: anytype, frame: std.mem.Allocator, current
     switch (fixture.scenario) {
         .boot_refused_reopen => try reconstructionBootReopens(fixture, frame, id),
         .boot_refused_cancel => try reconstructionBootCancel(fixture, frame, id),
+        .boot_refused_lift => try reconstructionBootLift(fixture, frame, id),
         else => {},
     }
     try fixture.service.validateWorkspace(frame, fixture.task);
@@ -23132,17 +23135,18 @@ fn reconstructionForgeResidualPublication(
                 try query.bytes(0),
             )).value;
             const publications = try fixture.scratch.dupe(
-                native.testing.state.ResidualPublication,
-                event.residual_publications.items,
+                native.testing.state.SubjectPublication,
+                event.subject_publications.items,
             );
-            for (publications) |*publication| {
+            for (publications) |*subject| {
+                const publication = &subject.residual;
                 if (!std.meta.eql(publication.value.id, residual.id)) continue;
                 publication.value = later;
                 publication.occurrence = null;
                 replaced = true;
             }
             if (!replaced) continue;
-            event.residual_publications.items = publications;
+            event.subject_publications.items = publications;
             const rewritten = try fixture.namespace.store.putObject(
                 try contracts.encodeOwned(
                     native.testing.state.Event,
@@ -23173,11 +23177,12 @@ fn reconstructionRejectCleanupTime(fixture: anytype, residual: anytype) !void {
         var forged = dispatch orelse return error.MissingResidualCleanupDispatch;
         const replacement = settled orelse return error.MissingResidualCleanupReply;
         const publications = try fixture.scratch.dupe(
-            native.testing.state.ResidualPublication,
-            forged.residual_publications.items,
+            native.testing.state.SubjectPublication,
+            forged.subject_publications.items,
         );
-        forged.residual_publications.items = publications;
-        for (publications) |*publication| {
+        forged.subject_publications.items = publications;
+        for (publications) |*subject| {
+            const publication = &subject.residual;
             if (!std.meta.eql(publication.value.id, residual.id)) continue;
             try std.testing.expectEqualDeep(
                 publication.occurrence.?.id,
@@ -23230,7 +23235,8 @@ fn reconstructionCleanupPublications(
                 fixture.scratch,
                 try query.bytes(0),
             )).value;
-            for (event.residual_publications.items) |publication| {
+            for (event.subject_publications.items) |subject| {
+                const publication = subject.residualOf() orelse continue;
                 if (!std.meta.eql(publication.value.id, residual.id)) continue;
                 const pending = publication.occurrence orelse continue;
                 if (pending.state == .ready) cleanup_occurrence = pending.id;
@@ -23831,12 +23837,12 @@ fn reconstructionForgeRecoveryCapture(
             )).value;
             if (event.revision != admitted_recovery.receipt.revision) continue;
             const publications = try fixture.scratch.dupe(
-                native.testing.state.ResidualPublication,
-                event.residual_publications.items,
+                native.testing.state.SubjectPublication,
+                event.subject_publications.items,
             );
             replaced = try reconstructionCapturedPublications(publications, id, progress);
             if (!replaced) continue;
-            event.residual_publications.items = publications;
+            event.subject_publications.items = publications;
             const forged = try fixture.namespace.store.putObject(
                 try contracts.encodeOwned(
                     native.testing.state.Event,
@@ -23859,12 +23865,13 @@ fn reconstructionForgeRecoveryCapture(
 }
 
 fn reconstructionCapturedPublications(
-    publications: []native.testing.state.ResidualPublication,
+    publications: []native.testing.state.SubjectPublication,
     id: [32]u8,
     progress: anytype,
 ) !bool {
     var replaced = false;
-    for (publications) |*publication| {
+    for (publications) |*subject| {
+        const publication = &subject.residual;
         if (!std.meta.eql(publication.value.id, id)) continue;
         const pending_occurrence = publication.occurrence orelse continue;
         try std.testing.expectEqualDeep(progress.work.occurrence, pending_occurrence.id);
@@ -24357,6 +24364,7 @@ fn reconstructionExecutionOwner(placement_owner: anytype) !void {
         .boot_refused_deterministic,
         .boot_refused_reopen,
         .boot_refused_cancel,
+        .boot_refused_lift,
         => return error.UnheldControllerBoot,
         else => {},
     }
@@ -25186,6 +25194,173 @@ fn refusedTurnCancelKept(fixture: anytype) !void {
     try std.testing.expectEqual(null, ended.outer_operation);
     try service.validateWorkspace(a, task);
     try std.testing.expectError(error.InvalidArchive, forgedKeptCancel(service, a, refused, ended));
+}
+
+fn reconstructionBootLift(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
+    fixture.stage.* = "controller boot lift";
+    native.evaluator.kosmosRefusals().* = .{};
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    const held = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    const refused = held.cut.?;
+    try std.testing.expectEqual(.transient, refused.class.?);
+    const store = &fixture.namespace.store;
+    {
+        var bare = held;
+        bare.cut = .{ .premises = refused.premises, .executable = refused.executable };
+        try store.begin();
+        defer store.rollback();
+        try store.putRecord(Succession, kind, id, fixture.task, bare);
+        try std.testing.expectError(
+            error.InvalidArchive,
+            fixture.service.validateWorkspace(frame, fixture.task),
+        );
+    }
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    var moved = fixture.service.profile;
+    moved.runtime_identity = @splat(43);
+    try reconstructionMoveBinary(fixture, frame, moved);
+    const resumed = try fixture.service.task(frame, fixture.task);
+    const revision = resumed.value.revision;
+    _ = try fixture.service.resumeTask(frame, "t-m6-resume", fixture.task, revision);
+    const row = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    const lifted = row.cut.?;
+    try std.testing.expectEqual(null, lifted.class);
+    try std.testing.expectEqual(moved.runtime_identity, lifted.executable);
+    try std.testing.expect(!contracts.eql(lifted.premises, refused.premises));
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    const unchanged: native.testing.state.CutRecord =
+        .{ .premises = refused.premises, .executable = refused.executable };
+    const forged: native.testing.state.CutRecord =
+        .{ .premises = @splat(9), .executable = lifted.executable };
+    for ([_]native.testing.state.CutRecord{ unchanged, forged }) |cut| {
+        try store.begin();
+        defer store.rollback();
+        try forgeSuccessionLift(store, frame, fixture.task, row, cut);
+        try std.testing.expectError(
+            error.InvalidArchive,
+            fixture.service.validateWorkspace(frame, fixture.task),
+        );
+    }
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    const root = fixture.path_buffer.*[0..fixture.length];
+    const archive = try std.fmt.allocPrint(frame, "{s}/t-m6.par", .{root});
+    _ = try fixture.service.exportCheckpoint(frame, fixture.task, archive);
+    try fixture.service.close(fixture.a);
+    fixture.service_open.* = false;
+    try fixture.namespace.close();
+    fixture.namespace_open.* = false;
+    try successionLiftImported(fixture, frame, moved, archive);
+    fixture.namespace.* = try native.Namespace.open(fixture.a, fixture.io, fixture.path);
+    fixture.namespace_open.* = true;
+    fixture.service.* = try native.tasks.Service(Reconstruction.Types).init(
+        fixture.a,
+        fixture.io,
+        fixture.namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        moved,
+    );
+    fixture.service_open.* = true;
+}
+
+fn reconstructionMoveBinary(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    moved: native.tasks.Profile,
+) !void {
+    try fixture.service.close(fixture.a);
+    fixture.service_open.* = false;
+    const store = &fixture.namespace.store;
+    const Task = native.testing.state.Task;
+    const bytes = try store.taskBytes(frame, fixture.task);
+    var task = (try contracts.decodeOwned(Task, frame, bytes)).value;
+    const previous = task.revision;
+    task.runtime_identity = moved.runtime_identity;
+    task.revision += 1;
+    try store.begin();
+    try store.putTask(task, previous);
+    try fixture.namespace.commit("t-m6.moved-binary");
+    fixture.service.* = try native.tasks.Service(Reconstruction.Types).init(
+        fixture.a,
+        fixture.io,
+        fixture.namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        moved,
+    );
+    fixture.service_open.* = true;
+}
+
+fn successionLiftImported(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    profile: native.tasks.Profile,
+    archive: []const u8,
+) !void {
+    const root = fixture.path_buffer.*[0..fixture.length];
+    const moved_path = try std.fmt.allocPrint(frame, "{s}/t-m6-imported", .{root});
+    var namespace = try native.Namespace.open(fixture.a, fixture.io, moved_path);
+    defer support.expectCleanup(namespace.close());
+    var moved = profile;
+    moved.runtime_identity = @splat(44);
+    var imported = try native.tasks.Service(Reconstruction.Types).init(
+        fixture.a,
+        fixture.io,
+        &namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        moved,
+    );
+    defer support.expectCleanup(imported.close(fixture.a));
+    _ = try imported.importCheckpoint(frame, "t-m6-import", archive);
+    try imported.validateWorkspace(frame, fixture.task);
+}
+
+fn forgeSuccessionLift(
+    store: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    row: native.testing.state.ControllerSuccession,
+    cut: native.testing.state.CutRecord,
+) !void {
+    const State = native.testing.state;
+    var events = try store.database.prepare(
+        "SELECT e.seq, o.body FROM events e JOIN objects o ON o.digest=e.body WHE" ++
+            "RE e.task=? ORDER BY e.seq DESC",
+        &.{.{ .blob = &task }},
+    );
+    defer events.deinit();
+    while (try events.step() == .row) {
+        var event = (try contracts.decodeOwned(State.Event, a, try events.bytes(1))).value;
+        if (event.kind != .cut or event.workspace_command == null) continue;
+        var forged = row;
+        forged.cut = cut;
+        const Succession = State.ControllerSuccession;
+        const snapshot = try store.putObject(try contracts.encodeOwned(Succession, a, forged));
+        const items = event.subject_publications.items;
+        const publications = try a.dupe(State.SubjectPublication, items);
+        publications[0].succession.observation = snapshot;
+        event.subject_publications.items = publications;
+        const rewritten = try store.putObject(try contracts.encodeOwned(State.Event, a, event));
+        try store.database.run(
+            "UPDATE events SET body=? WHERE task=? AND seq=?",
+            &.{
+                .{ .blob = &rewritten.digest },
+                .{ .blob = &task },
+                .{ .integer = @intCast(event.seq) },
+            },
+        );
+        return store.putRecord(Succession, "controller_succession", row.id, task, forged);
+    }
+    return error.MissingLift;
+}
+
+test "T-m6 a succession lift is admitted only under L14" {
+    try reconstructionContinuity(null, .boot_refused_lift);
 }
 
 test "workspace commands validation refuses a refused turn's cut kept under a pending cancel" {

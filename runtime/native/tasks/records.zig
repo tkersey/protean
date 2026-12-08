@@ -188,7 +188,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             kind: state.EventType,
             bytes: []const u8,
             publications: []const state.WorkPublication,
-            residuals: []const state.ResidualPublication,
+            subjects: []const state.SubjectPublication,
             command: ?state.Reference,
             controller_read: ?state.ControllerReadCut,
             root_publication: ?state.RootPublication,
@@ -202,7 +202,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .data = .{ .bytes = bytes },
                 .workspace_publications = .{ .items = publications },
                 .workspace_command = command,
-                .residual_publications = .{ .items = residuals },
+                .subject_publications = .{ .items = subjects },
                 .controller_read = controller_read,
                 .root_publication = root_publication,
             });

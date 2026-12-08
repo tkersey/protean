@@ -699,7 +699,8 @@ export function decodeRecurrenceObservation(observation, schemas) {
   const eventKinds = ['accepted', 'input_required', 'input_accepted', 'message_queued', 'message_consumed',
     'message_not_consumed', 'cancellation_requested', 'parked', 'resumed', 'blocked', 'delivery_unknown',
     'completed', 'failed', 'cancelled', 'imported', 'reconciled', 'workspace', 'workspace_progress',
-    'workspace_read', 'controller', 'controller_requested', 'execution', 'preparation', 'preparation_rejected'];
+    'workspace_read', 'controller', 'controller_requested', 'execution', 'preparation', 'preparation_rejected',
+    'cut'];
   const events = observation.events.map(row => {
     const event = decode('event', row.record_b64);
     assert.equal(event.length, 12);

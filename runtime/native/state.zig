@@ -390,6 +390,20 @@ pub const ResidualPublication = struct {
     cut: ?CutRecord = null,
 };
 
+pub const CutPublication = struct { id: Digest, observation: Reference };
+
+pub const SubjectPublication = union(enum) {
+    residual: ResidualPublication,
+    succession: CutPublication,
+
+    pub fn residualOf(self: SubjectPublication) ?ResidualPublication {
+        return switch (self) {
+            .residual => |item| item,
+            .succession => null,
+        };
+    }
+};
+
 pub const Task = struct {
     id: TaskId,
     application_id: Name,
@@ -621,6 +635,7 @@ pub const EventType = enum {
     execution,
     preparation,
     preparation_rejected,
+    cut,
 };
 pub const ControllerReadCut = struct {
     event_watermark: u64,
@@ -646,7 +661,7 @@ pub const Event = struct {
     /// Snapshots still require checkpoint, occurrence, and provenance validation.
     workspace_publications: contracts.Vector(WorkPublication, null) = .{ .items = &.{} },
     workspace_command: ?Reference = null,
-    residual_publications: contracts.Vector(ResidualPublication, null) = .{ .items = &.{} },
+    subject_publications: contracts.Vector(SubjectPublication, null) = .{ .items = &.{} },
     controller_read: ?ControllerReadCut = null,
     root_publication: ?RootPublication = null,
     preparation_attempt: ?Reference = null,
@@ -727,10 +742,12 @@ pub const RootHistory = struct {
             if (same_controller != (event.kind == .execution)) return error.InvalidArchive;
             if (event.kind == .execution and (event.workspace_command != null or
                 event.workspace_publications.items.len != 0 or
-                event.residual_publications.items.len != 0)) return error.InvalidArchive;
+                event.subject_publications.items.len != 0)) return error.InvalidArchive;
             if (event.kind == .controller) {
-                if (event.residual_publications.items.len != 1) return error.InvalidArchive;
-                const residual = event.residual_publications.items[0].value;
+                if (event.subject_publications.items.len != 1) return error.InvalidArchive;
+                const published = event.subject_publications.items[0].residualOf() orelse
+                    return error.InvalidArchive;
+                const residual = published.value;
                 try self.observeRevision(residual.execution_revision);
                 if (!std.meta.eql(
                     publication.before.controller,

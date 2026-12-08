@@ -347,7 +347,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .workspace_progress,
                 bytes,
                 &.{},
-                &.{try residualPublication(self, a, value)},
+                &.{.{ .residual = try residualPublication(self, a, value) }},
                 null,
                 null,
                 null,

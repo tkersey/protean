@@ -71,10 +71,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             while (try query.step() == .row) {
                 var saved = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
                 defer saved.deinit();
-                for (saved.value.residual_publications.items) |item| if (std.meta.eql(
-                    item.value.id,
-                    id,
-                )) return item.value;
+                for (saved.value.subject_publications.items) |subject| {
+                    const item = subject.residualOf() orelse continue;
+                    if (contracts.eql(item.value.id, id)) return item.value;
+                }
             }
             return error.InvalidArchive;
         }

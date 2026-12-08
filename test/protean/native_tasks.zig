@@ -426,12 +426,13 @@ fn ArchiveFactEvent(comptime Reference: type) type {
             execution,
             preparation,
             preparation_rejected,
+            cut,
         },
         data: protean.contracts.Bytes(48 * 1024),
         workspace_publications: protean.contracts.Vector(ArchiveWorkspacePublication, null),
         workspace_command: ?Reference,
-        residual_publications: protean.contracts.Vector(
-            native.testing.state.ResidualPublication,
+        subject_publications: protean.contracts.Vector(
+            native.testing.state.SubjectPublication,
             null,
         ),
         controller_read: ?struct { event_watermark: u64, execution_revision: u64 },
@@ -523,7 +524,7 @@ fn archiveEventFact(
             if (!std.mem.eql(u8, &blob.reference.digest, &row.body.digest)) continue;
             var event = (try protean.contracts.decodeOwned(Event, a, blob.bytes)).value;
             try std.testing.expectEqual(@as(usize, 0), event.workspace_publications.items.len);
-            try std.testing.expectEqual(@as(usize, 0), event.residual_publications.items.len);
+            try std.testing.expectEqual(@as(usize, 0), event.subject_publications.items.len);
             if (change == .message_not_consumed) {
                 if (event.kind != .message_not_consumed) break;
             } else {

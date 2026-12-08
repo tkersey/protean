@@ -354,14 +354,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             event_value: state.Event,
         ) !?state.Reference {
-            const residuals = event_value.residual_publications.items;
+            const residuals = event_value.subject_publications.items;
             if (residuals.len != 1) return error.InvalidArchive;
+            const residual = residuals[0].residualOf() orelse return error.InvalidArchive;
             var succession = try record(
                 self,
                 state.ControllerSuccession,
                 a,
                 "controller_succession",
-                residuals[0].value.succession,
+                residual.value.succession,
                 event_value.task,
             );
             defer succession.deinit();

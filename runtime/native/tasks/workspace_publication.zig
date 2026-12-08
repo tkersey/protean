@@ -279,7 +279,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 );
                 defer saved_residual.deinit();
                 publication.residuals[0] =
-                    try residualPublication(self, a, saved_residual.value);
+                    .{ .residual = try residualPublication(self, a, saved_residual.value) };
                 publication.residual_count = 1;
             }
             if (related) |id| {
@@ -298,7 +298,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return struct {
                 publications: [2]state.WorkPublication = undefined,
                 publication_count: usize = 0,
-                residuals: [1]state.ResidualPublication = undefined,
+                residuals: [1]state.SubjectPublication = undefined,
                 residual_count: usize = 0,
                 frozen: state.Reference,
                 decoded_work: ?contracts.Decoded(workspace.Work) = null,

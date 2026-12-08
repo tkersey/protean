@@ -272,6 +272,7 @@ fn eventFields(kind: state.EventType) []const EventField {
             .{ .name = "epoch", .kind = .counter },
         },
         .controller_requested => &.{.{ .name = "operation", .kind = .digest }},
+        .cut => &.{.{ .name = "subject", .kind = .name }},
         .accepted,
         .input_accepted,
         .cancellation_requested,

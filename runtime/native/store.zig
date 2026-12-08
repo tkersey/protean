@@ -1923,7 +1923,7 @@ pub const Store = struct {
         try self.collectArchiveEvents(a, task_id, &events);
         try self.collectArchiveOperations(a, task_id, &operations);
         return .{
-            .version = 3,
+            .version = 4,
             .classification = .private,
             .profile = .offline_copy,
             .task = .{ .digest = digest(task_bytes), .bytes = task_bytes.len },

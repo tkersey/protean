@@ -13,6 +13,7 @@ const Refused = evaluator.Driver.Refused;
 
 pub const retries = 3;
 pub const limit = 8;
+pub const succession_cut = "{\"subject\":\"succession\"}";
 
 pub const Turn = union(enum) {
     root: *state.RootOperation,
@@ -462,10 +463,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .succession => |row| {
                     var next = row.*;
                     next.cut = lifted;
-                    const kind = "controller_succession";
-                    const Succession = state.ControllerSuccession;
-                    try store(self).putRecord(Succession, kind, next.id, next.task, next);
-                    try self.namespace.commit("controller.cut-lifted");
+                    var task = parent.*;
+                    task.revision = try std.math.add(u64, parent.revision, 1);
+                    try putSuccession(self, a, &task, &next, try successionLift(self, a));
+                    const transition = "controller.cut-lifted";
+                    try Records.persist(self, a, task, parent.revision, transition, .preserve);
+                    var saved = try self.task(a, parent.id);
+                    defer saved.deinit();
+                    parent.revision = saved.value.revision;
+                    parent.event_high = saved.value.event_high;
+                    parent.schedule = saved.value.schedule;
                 },
                 .work => |row| {
                     var next = row.*;
@@ -537,6 +544,41 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent.schedule = saved.value.schedule;
         }
 
+        fn successionLift(self: *Self, a: std.mem.Allocator) !state.Reference {
+            const command: workspace.PublicationCommand = .{ .lift = .{
+                .execution = 0,
+                .control = 0,
+            } };
+            const bytes = try contracts.encodeOwned(workspace.PublicationCommand, a, command);
+            defer a.free(bytes);
+            return store(self).putObject(bytes);
+        }
+
+        fn putSuccession(
+            self: *Self,
+            a: std.mem.Allocator,
+            task: *state.Task,
+            row: *const state.ControllerSuccession,
+            command: ?state.Reference,
+        ) !void {
+            const Succession = state.ControllerSuccession;
+            const kind = "controller_succession";
+            try store(self).putRecord(Succession, kind, row.id, task.id, row.*);
+            const snapshot = try Records.snapshotRecord(self, Succession, a, kind, row.id, task.id);
+            const cut: state.CutPublication = .{ .id = row.id, .observation = snapshot };
+            try Records.subjectPublicationEvent(
+                self,
+                task,
+                .cut,
+                succession_cut,
+                &.{},
+                &.{.{ .succession = cut }},
+                command,
+                null,
+                null,
+            );
+        }
+
         pub fn liftSubject(
             self: *Self,
             a: std.mem.Allocator,
@@ -572,6 +614,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 })) return true;
             }
             return false;
+        }
+
+        pub fn cutPublished(
+            self: *Self,
+            parent: state.Task,
+            turn: Turn,
+            before: ?state.CutRecord,
+            after: state.CutRecord,
+            lift: bool,
+        ) !void {
+            if (lift) return liftAdmitted(self, parent, turn, before, after);
+            const recomputed = premises(parent, turn, after.executable);
+            if (refusalOf(before, after, recomputed) or reopenOf(before, after, recomputed)) return;
+            return error.InvalidArchive;
         }
 
         pub fn liftAdmitted(
@@ -814,7 +870,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Outcome {
             const subject = turn.subject(parent.id);
             const ends = v == .blocks or v == .abandons;
-            const persists = turn == .residual or (turn != .work and ends);
+            const persists = turn == .residual or turn == .succession or (turn != .work and ends);
             if (persists) task.revision = try std.math.add(u64, parent.revision, 1);
             try store(self).begin();
             defer store(self).rollback();
@@ -854,7 +910,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             staged: Staged,
             command: Command,
         ) !?task_types.Admission {
-            try putRow(self, a, task.*, turn);
+            try putRow(self, a, task, turn);
             try staged.stage(self.certifier);
             switch (turn) {
                 .root => if (v == .abandons) try abandonedEvent(self, task),
@@ -895,14 +951,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
         }
 
-        fn putRow(self: *Self, a: std.mem.Allocator, task: state.Task, turn: Turn) !void {
+        fn putRow(self: *Self, a: std.mem.Allocator, task: *state.Task, turn: Turn) !void {
             switch (turn) {
                 .root => |row| try Controller.putRootOperation(self, a, row.*),
-                .succession => |row| {
-                    const Succession = state.ControllerSuccession;
-                    const kind = "controller_succession";
-                    try store(self).putRecord(Succession, kind, row.id, task.id, row.*);
-                },
+                .succession => |row| try putSuccession(self, a, task, row, null),
                 .residual => |row| try Controller.putResidual(self, row.*),
                 .work => |row| {
                     try Lifecycle.requireCustody(self, a, task.id, row.id);
@@ -1069,8 +1121,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             rows: *Reopened,
             eligible: *std.ArrayList(workspace.Subject),
         ) !void {
-            if (rows.root) |*row| try putRow(self, a, value.*, .{ .root = &row.value });
-            if (rows.boot) |*row| try putRow(self, a, value.*, .{ .succession = &row.value });
+            if (rows.root) |*row| try putRow(self, a, value, .{ .root = &row.value });
+            if (rows.boot) |*row| try putRow(self, a, value, .{ .succession = &row.value });
             var works: std.ArrayList(contracts.Decoded(workspace.Work)) = .empty;
             defer {
                 for (works.items) |*work| work.deinit();

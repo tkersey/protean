@@ -309,9 +309,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = value.execution_revision,
                 .pending = null,
             });
-            try subjectPublicationEvent(self, value, .controller, event_data, &.{}, &.{
-                try residualPublication(self, a, records.residual),
-            }, null, null, .{ .before = .from(parent), .after = .from(value.*) });
+            try subjectPublicationEvent(self, value, .controller, event_data, &.{}, &.{.{
+                .residual = try residualPublication(self, a, records.residual),
+            }}, null, null, .{ .before = .from(parent), .after = .from(value.*) });
             try persistScheduled(
                 self,
                 a,

@@ -533,9 +533,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         const disposition = action.value.residual.command.dispose;
                         if (!contracts.eql(disposition.occurrence, validation.saved.id) or
                             !contracts.eql(disposition.attempt, settled.attempt)) continue;
-                        if (event.value.residual_publications.items.len != 1)
+                        if (event.value.subject_publications.items.len != 1)
                             return error.InvalidArchive;
-                        const item = event.value.residual_publications.items[0];
+                        const item = event.value.subject_publications.items[0].residualOf() orelse
+                            return error.InvalidArchive;
                         const pending = item.occurrence orelse return error.InvalidArchive;
                         if (!contracts.eql(item.value.id, cleanup) or
                             pending.state != .settled_reply or
