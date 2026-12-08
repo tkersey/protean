@@ -641,12 +641,12 @@ pub const Driver = opaque {
 
     fn realization(self: *Driver) !Realization {
         const owner = self.storage();
-        if (!owner.live) return error.InvalidState;
+        if (!owner.live or owner.lost) return error.InvalidState;
         return formOf(owner.host(), owner.resident);
     }
     fn snapshot(self: *Driver, a: std.mem.Allocator) ![]u8 {
         const owner = self.storage();
-        if (!owner.live) return error.InvalidState;
+        if (!owner.live or owner.lost) return error.InvalidState;
         const rooted = try owner.host().checkpoint(owner.resident, a);
         errdefer a.free(rooted.state);
         try ownProducer(rooted.producer, owner.producer);
@@ -654,7 +654,7 @@ pub const Driver = opaque {
     }
     pub fn observeStatistics(self: *Driver) !void {
         const owner = self.storage();
-        if (!owner.live) return error.InvalidState;
+        if (!owner.live or owner.lost) return error.InvalidState;
         try kosmos.Diagnostics.observeStatistics(owner.host(), owner.resident);
         owner.counted = true;
     }
@@ -673,17 +673,17 @@ pub const Driver = opaque {
     }
     pub fn statistics(self: *Driver) !kosmos.Diagnostics.Statistics {
         const owner = self.storage();
-        if (!owner.live) return error.InvalidState;
+        if (!owner.live or owner.lost) return error.InvalidState;
         return kosmos.Diagnostics.statistics(owner.host(), owner.resident);
     }
     pub fn runtimeBinding(self: *Driver) !kosmos.Capsule.Binding {
         const owner = self.storage();
-        if (!owner.live) return error.InvalidState;
+        if (!owner.live or owner.lost) return error.InvalidState;
         return owner.host().runtimeBinding(owner.resident);
     }
     pub fn runtimeBytes(self: *Driver, a: std.mem.Allocator) ![]u8 {
         const owner = self.storage();
-        if (!owner.live) return error.InvalidState;
+        if (!owner.live or owner.lost) return error.InvalidState;
         const host = owner.host();
         const runtime = try host.residentRuntime(owner.resident);
         defer releaseRuntime(host, runtime);
@@ -691,7 +691,7 @@ pub const Driver = opaque {
     }
     pub fn runtimeObservation(self: *Driver, a: std.mem.Allocator) !kosmos.RuntimeObservation {
         const owner = self.storage();
-        if (!owner.live) return error.InvalidState;
+        if (!owner.live or owner.lost) return error.InvalidState;
         return owner.host().runtimeObservation(owner.resident, a);
     }
     pub fn publishCapsule(
@@ -701,7 +701,7 @@ pub const Driver = opaque {
         provenance: kosmos.Capsule.Provenance,
     ) !kosmos.CapsuleReceipt {
         const owner = self.storage();
-        if (!owner.live) return error.InvalidState;
+        if (!owner.live or owner.lost) return error.InvalidState;
         return owner.host().publishCapsule(
             owner.resident,
             a,
@@ -717,7 +717,7 @@ pub const Driver = opaque {
         publisher: kosmos.Capsule.SwitchOwner,
     ) !kosmos.Capsule.SwitchDecision {
         const owner = self.storage();
-        if (!owner.live) return error.InvalidState;
+        if (!owner.live or owner.lost) return error.InvalidState;
         owner.segment_origin = null;
         const approval = try owner.host().approval(selected, owner.parent);
         const decision = try owner.host().realize(
@@ -751,7 +751,7 @@ pub const Driver = opaque {
     }
     pub fn beginAdvance(self: *Driver, control: data.invocation.Control, guest_quantum: u64) !void {
         const owner = self.storage();
-        if (!owner.live) return error.InvalidState;
+        if (!owner.live or owner.lost) return error.InvalidState;
         if (owner.segment_origin) |*origin| origin.begun = null;
         try self.arm();
         self.advanceCall(control, guest_quantum) catch |err| {
@@ -775,7 +775,7 @@ pub const Driver = opaque {
 
     pub fn pump(self: *Driver, base_quantum: u64) !kosmos.Pump {
         const owner = self.storage();
-        if (!owner.live) return error.InvalidState;
+        if (!owner.live or owner.lost) return error.InvalidState;
         try self.reserveRefusal();
         const result = self.pumpCall(base_quantum) catch |err| retried: {
             if (!try self.overflowed(err)) {
@@ -818,7 +818,7 @@ pub const Driver = opaque {
     /// Its bytes remain valid until the next successful mutation or retirement.
     pub fn retainCapsule(self: *Driver, provenance: kosmos.Capsule.Provenance) ![]const u8 {
         const owner = self.storage();
-        if (!owner.live) return error.InvalidState;
+        if (!owner.live or owner.lost) return error.InvalidState;
         const receipt = try owner.host().publishCapsule(
             owner.resident,
             owner.parent,
@@ -961,7 +961,7 @@ pub const Driver = opaque {
         quantum: u64,
     ) !Published {
         const owner = self.storage();
-        if (!owner.live) return error.InvalidState;
+        if (!owner.live or owner.lost) return error.InvalidState;
         const segment: ?Segment = if (owner.segment_origin) |origin| .{
             .input = origin.input,
             .image = origin.image,
@@ -1046,11 +1046,16 @@ pub const Driver = opaque {
         published.outcome.encoded = replaced;
     }
     pub fn lose(self: *Driver) !void {
-        try self.discard();
-        self.storage().lost = true;
+        const owner = self.storage();
+        owner.lost = true;
+        self.discard() catch |err| {
+            if (owner.custody == null) return err;
+            std.log.warn("a lost driver keeps its attempt key: {s}", .{@errorName(err)});
+        };
     }
     pub fn live(self: *Driver) bool {
-        return self.storage().live;
+        const owner = self.storage();
+        return owner.live and !owner.lost;
     }
     pub fn sliced(self: *Driver) bool {
         return slicedRoot(self.storage().producer);
@@ -1109,7 +1114,7 @@ pub const Driver = opaque {
     }
     pub fn rewritten(self: *Driver) !bool {
         const owner = self.storage();
-        if (!owner.live) return error.InvalidState;
+        if (!owner.live or owner.lost) return error.InvalidState;
         return (try Certification.executing(owner.host(), owner.resident)) != null;
     }
     pub fn source(self: *Driver) Source {
@@ -1330,7 +1335,7 @@ pub const Driver = opaque {
     }
     pub fn close(self: *Driver) !void {
         const owner = self.storage();
-        if (!owner.live) return self.ended();
+        if (!owner.live or owner.lost) return self.discard();
         try self.relinquish();
         const before = self.retiring();
         try owner.host().close(owner.resident);
@@ -1355,10 +1360,11 @@ pub const Driver = opaque {
         if (owner.own_program) try owner.program.close();
     }
     /// The task owner may call this only after publishing a checkpoint, or for
-    /// an explicitly nondurable demo. A failure leaves the resident owned/live.
+    /// an explicitly nondurable demo. A failure leaves the resident owned, and
+    /// live only if it was not lost.
     pub fn retire(self: *Driver) !void {
         const owner = self.storage();
-        if (!owner.live) return self.ended();
+        if (!owner.live or owner.lost) return self.discard();
         try self.relinquish();
         const before = self.retiring();
         const ending = try retireResident(owner.host(), owner.resident, owner.parent, .{
@@ -1373,6 +1379,7 @@ pub const Driver = opaque {
     /// allowing all ordinary operations after close to reject before access.
     pub fn destroy(self: *Driver) !void {
         const owner = self.storage();
+        if (owner.live and owner.lost) try self.discard();
         if (owner.live) return error.UnfinishedSession;
         owner.parent.destroy(owner);
     }
@@ -2574,8 +2581,9 @@ const CountedCapture = struct {
     fn reserve(context: *anyopaque) anyerror!void {
         counted(context).reserved += 1;
     }
-    fn refuse(context: *anyopaque, _: Subject, _: u64, _: Refusal, _: Source) anyerror!void {
+    fn refuse(context: *anyopaque, _: Subject, _: u64, refusal: Refusal, _: Source) anyerror!void {
         counted(context).refused += 1;
+        if (refusal == .captured) std.testing.allocator.free(refusal.captured.record);
     }
 };
 
@@ -2700,6 +2708,27 @@ test "a driver whose surrender fails stays live and surrenders again when it end
         try std.testing.expectEqual(1, capture.released);
         try std.testing.expectEqual(0, capture.refused);
     }
+    capture = .{ .refusal = error.OutOfMemory };
+    const lost = try Driver.startReference(a, program, instance, .{ .certified = owned });
+    defer lost.destroy() catch |err| {
+        std.debug.panic("lost driver destruction failed: {s}", .{@errorName(err)});
+    };
+    try lost.arm();
+    const key = lost.storage().armed.?.key;
+    try lost.lose();
+    try std.testing.expect(!lost.live());
+    try std.testing.expectEqual(key, lost.storage().custody.?);
+    try std.testing.expectEqual(1, capture.surrendered);
+    try std.testing.expectError(error.InvalidState, lost.pump(1));
+    try std.testing.expectError(error.OutOfMemory, lost.destroy());
+    try std.testing.expectEqual(key, lost.storage().custody.?);
+    try std.testing.expectEqual(2, capture.surrendered);
+    capture.refusal = null;
+    try lost.retire();
+    try std.testing.expectEqual(null, lost.storage().custody);
+    try std.testing.expectEqual(3, capture.surrendered);
+    try std.testing.expectEqual(1, capture.released);
+    try std.testing.expectEqual(0, capture.refused);
 }
 
 const Loss = enum { surrender, producer };
@@ -2744,9 +2773,10 @@ fn loseAttempt(a: std.mem.Allocator, witness: *Witness, driver: *Driver, loss: L
 }
 
 fn expectLostCapture(capture: CountedCapture, loss: Loss) !void {
-    try std.testing.expectEqual(@intFromBool(loss == .surrender), capture.surrendered);
+    const attempts: u32 = if (loss == .surrender) 3 else 1;
+    try std.testing.expectEqual(attempts, capture.surrendered);
     try std.testing.expectEqual(1, capture.released);
-    try std.testing.expectEqual(0, capture.refused);
+    try std.testing.expectEqual(@intFromBool(loss == .producer), capture.refused);
 }
 
 fn expectLostRoot(
@@ -2792,6 +2822,9 @@ fn expectLostRoot(
         .custody = @splat(2),
         .publication = null,
     }));
+    const kept = root.storage().driver.storage().custody != null;
+    try std.testing.expectEqual(loss == .surrender, kept);
+    capture.refusal = null;
     try root.retire();
     try expectLostCapture(capture, loss);
 }
@@ -2822,6 +2855,8 @@ fn expectLostDriver(a: std.mem.Allocator, launched: Launched, loss: Loss) !void 
         .custody = @splat(2),
         .publication = null,
     }));
+    try std.testing.expectEqual(loss == .surrender, driver.storage().custody != null);
+    capture.refusal = null;
     try driver.retire();
     try expectLostCapture(capture, loss);
 }
