@@ -24861,3 +24861,139 @@ test "T-B9a a residual suspend's retainCapsule OutOfMemory twice is a refusal" {
     try reconstructionContinuity(null, .residual_retain_refused);
     try std.testing.expect(retained_residual_refused);
 }
+
+fn publicationAt(
+    service: anytype,
+    a: std.mem.Allocator,
+    work: native.workspace.Work,
+) !native.testing.state.WorkPublication {
+    const store = &service.namespace.store;
+    var events = try store.database.prepare(
+        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WHE" ++
+            "RE e.task=? AND e.seq=?",
+        &.{ .{ .blob = &work.task }, .{ .integer = @intCast(work.event_watermark) } },
+    );
+    defer events.deinit();
+    try std.testing.expect(try events.step() == .row);
+    const event_value =
+        (try contracts.decodeOwned(native.testing.state.Event, a, try events.bytes(0))).value;
+    for (event_value.workspace_publications.items) |item| {
+        if (contracts.eql(item.work, work.id)) return item;
+    }
+    return error.MissingPublication;
+}
+
+fn replacePublicationAt(
+    service: anytype,
+    a: std.mem.Allocator,
+    work: native.workspace.Work,
+    replacement: native.testing.state.WorkPublication,
+) !void {
+    const store = &service.namespace.store;
+    var events = try store.database.prepare(
+        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WHE" ++
+            "RE e.task=? AND e.seq=?",
+        &.{ .{ .blob = &work.task }, .{ .integer = @intCast(work.event_watermark) } },
+    );
+    defer events.deinit();
+    try std.testing.expect(try events.step() == .row);
+    var event_value =
+        (try contracts.decodeOwned(native.testing.state.Event, a, try events.bytes(0))).value;
+    const publications = try a.dupe(
+        native.testing.state.WorkPublication,
+        event_value.workspace_publications.items,
+    );
+    for (publications) |*item| {
+        if (contracts.eql(item.work, work.id)) item.* = replacement;
+    }
+    event_value.workspace_publications.items = publications;
+    const event_ref = try store.putObject(
+        try contracts.encodeOwned(native.testing.state.Event, a, event_value),
+    );
+    try store.database.run("UPDATE events SET body=? WHERE task=? AND seq=?", &.{ .{
+        .blob = &event_ref.digest,
+    }, .{ .blob = &work.task }, .{ .integer = @intCast(event_value.seq) } });
+}
+
+fn forgedKeptCancel(
+    service: anytype,
+    a: std.mem.Allocator,
+    refused: native.workspace.Work,
+    ended: native.workspace.Work,
+) !void {
+    var facts = try service.prepareWorkspaceValidation(ended.task);
+    defer facts.deinit();
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const kept = try publicationAt(service, a, refused);
+    const replaced = try publicationAt(service, a, ended);
+    var snapshot = (try contracts.decodeOwned(
+        native.workspace.WorkObservation,
+        a,
+        try store.acquiredObject(a, kept.observation, null),
+    )).value;
+    var forged = refused;
+    forged.control_revision = ended.control_revision;
+    forged.cancellation = ended.cancellation;
+    forged.event_watermark = ended.event_watermark;
+    snapshot.work = forged;
+    const rewritten = try store.putObject(
+        try contracts.encodeOwned(native.workspace.WorkObservation, a, snapshot),
+    );
+    try replaceObservationReceipts(store, a, ended.task, replaced.observation, rewritten);
+    var item = kept;
+    item.control_revision = ended.control_revision;
+    item.observation = rewritten.digest;
+    item.control.cancellation = ended.cancellation;
+    try replacePublicationAt(service, a, ended, item);
+    const Work = native.workspace.Work;
+    try store.putTurnRecord(Work, "workspace_work", ended.id, ended.task, forged);
+    var manifest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(service.assets.manifest, &manifest, .{});
+    const index = try store.archiveIndex(a, ended.task, .{
+        .digest = manifest,
+        .bytes = service.assets.manifest.len,
+    });
+    return service.validateWorkspaceRecordsPrepared(a, ended.task, index.records.items, &facts);
+}
+
+fn refusedTurnCancelKept(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "kept-cancel")).id;
+    try parkAtOuterOperation(service, a, task, id);
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 1 };
+    const refused = try pumpRefused(service, a, task, id);
+    try std.testing.expect(refused.outer_operation != null);
+    try std.testing.expect(!refused.cut.?.cancel);
+    _ = try service.workspaceControl(
+        a,
+        "kept-cancel-control",
+        task,
+        id,
+        refused.execution_revision,
+        refused.control_revision,
+        .{ .cancel = .{ .bytes = "stop" } },
+    );
+    const ended = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(null, ended.outer_operation);
+    try service.validateWorkspace(a, task);
+    try std.testing.expectError(error.InvalidArchive, forgedKeptCancel(service, a, refused, ended));
+}
+
+test "workspace commands validation refuses a refused turn's cut kept under a pending cancel" {
+    try withContextOwner(refusedTurnCancelKept);
+}

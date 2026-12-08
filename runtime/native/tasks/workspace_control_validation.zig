@@ -29,6 +29,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const validateWorkspaceGuestWork = GuestValidation.validateWorkspaceGuestWork;
         const slicedWork = GuestValidation.slicedWork;
         const abandonedTurn = GuestValidation.abandonedTurn;
+        const refusedUnderCancel = GuestValidation.refusedUnderCancel;
         const workspaceRuntime = Programs.workspaceRuntimeMetadata;
         const workspaceStoppedAt = Access.workspaceStoppedAt;
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
@@ -114,6 +115,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return issued == .pump or (issued == .control and try ctx.sliced());
                 }
                 fn run(ctx: *@This()) !void {
+                    try refusedUnderCancel(ctx.self, ctx.a, ctx.item);
                     if (try validateObserverSuccessionPublication(
                         ctx.self,
                         ctx.a,

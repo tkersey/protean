@@ -414,6 +414,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const quantum = pending.guest_quantum;
             return abandons(self, a, task_id, item, before, frozen.value, quantum);
         }
+        pub fn refusedUnderCancel(
+            self: *Self,
+            a: std.mem.Allocator,
+            item: state.WorkPublication,
+        ) !void {
+            if (item.outer_operation == null or item.control.cancellation == null or
+                item.control.cancellation_applied) return;
+            var observed = try contracts.decodeOwned(
+                workspace.WorkObservation,
+                a,
+                try store(self).acquiredObject(a, item.observation, null),
+            );
+            defer observed.deinit();
+            const record = observed.value.work.cut orelse return;
+            if (record.class == null) return;
+            const pending = observed.value.work.outer_operation orelse return error.InvalidArchive;
+            var frozen = try contracts.decodeOwned(
+                data.invocation.Control,
+                a,
+                try store(self).object(a, pending.control, null),
+            );
+            defer frozen.deinit();
+            if (frozen.value != .cancel) return error.InvalidArchive;
+        }
         fn abandons(
             self: *Self,
             a: std.mem.Allocator,
