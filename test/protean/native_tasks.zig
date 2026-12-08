@@ -15005,3 +15005,203 @@ test "contract equality compares separately decoded records by value" {
     changed.guest_quantum = 1;
     try std.testing.expect(!contracts.eql(first.value, changed));
 }
+
+var s6b_fault: struct { transition: []const u8 = "", fired: u32 = 0 } = .{};
+
+fn s6bFailTransition(_: *@FieldType(native.Namespace, "store"), transition: []const u8) !void {
+    if (s6b_fault.fired != 0 or !std.mem.eql(u8, transition, s6b_fault.transition)) return;
+    s6b_fault.fired += 1;
+    return error.InjectedFault;
+}
+
+fn s6bRootCut(
+    fixture: *ControllerMicroprogressFixture,
+    id: [16]u8,
+) !?native.testing.state.CutRecord {
+    const identity = native.testing.state.controllerExecutionIdentity(id);
+    const store = &fixture.namespace.store;
+    const bytes = (try store.recordBytes(fixture.frame, "root_operation", identity, id)) orelse
+        return null;
+    const saved =
+        try protean.contracts.decodeOwned(native.testing.state.RootOperation, fixture.frame, bytes);
+    return saved.value.cut;
+}
+
+fn s6bExpectParked(fixture: *ControllerMicroprogressFixture, id: [16]u8, held: HeldAttempt) !void {
+    const parked = (try rootRow(&fixture.namespace, fixture.frame, id)).pending.?.attempt.?;
+    try std.testing.expectEqual(held.key.issuer, parked.issuer);
+    try std.testing.expectEqual(held.key.sequence, parked.sequence);
+}
+
+test "root cut refusal: a fence after a failed settle records no refusal and parks the key" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try refusedOwner(&fixture, .{ .kosmos = error.InvalidInput }, 1);
+    const held = try heldAttempt(&fixture, id);
+    s6b_fault = .{ .transition = "task.blocked" };
+    defer s6b_fault = .{};
+    fixture.namespace.store.observe_transition = s6bFailTransition;
+    for (0..4096) |_| {
+        _ = fixture.service.pump(fixture.frame) catch break;
+        if (s6b_fault.fired != 0) break;
+    } else return error.FaultNotReached;
+    fixture.namespace.store.observe_transition = null;
+    try std.testing.expectEqual(1, s6b_fault.fired);
+    try std.testing.expectEqual(1, injectedFired());
+    try std.testing.expect(fixture.namespace.store.fenced);
+    try restartOwner(&fixture);
+    try s6bExpectParked(&fixture, id, held);
+    try expectUnsettled(&fixture, held);
+    clearInjections();
+    evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .times = 1 };
+    const restarted = (try fixture.service.task(fixture.frame, id)).value;
+    _ = try fixture.service.resumeTask(fixture.frame, "fenced-restart", id, restarted.revision);
+    const blocked = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    try std.testing.expectEqual(1, injectedFired());
+    const after = try fixture.service.certifier.?.pairState(held.pair);
+    try std.testing.expectEqual(held.before.refusals + 1, after.refusals);
+    try std.testing.expectEqual(held.before.ordinal + 1, after.ordinal);
+    if ((try rootRow(&fixture.namespace, fixture.frame, id)).pending) |turn|
+        try std.testing.expectEqual(null, turn.attempt);
+}
+
+fn s6bRequestedTransient(restart: bool) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try refusedOwner(&fixture, .{ .kosmos = error.Busy }, 1);
+    const held = try heldAttempt(&fixture, id);
+    evaluator.kosmos_calls = .{};
+    for (0..4096) |_| {
+        if (injectedFired() != 0) break;
+        _ = try fixture.service.pump(fixture.frame);
+    } else return error.FaultNotReached;
+    try std.testing.expectEqualDeep(
+        @TypeOf(evaluator.kosmos_calls){ .adopt = 1 },
+        evaluator.kosmos_calls,
+    );
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    try std.testing.expectEqual(.transient, (try s6bRootCut(&fixture, id)).?.class.?);
+    try s6bExpectParked(&fixture, id, held);
+    if (restart) {
+        try restartOwner(&fixture);
+        const restarted = (try fixture.service.task(fixture.frame, id)).value;
+        const revision = restarted.revision;
+        _ = try fixture.service.resumeTask(fixture.frame, "transient-restart", id, revision);
+    }
+    const settled = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(1, injectedFired());
+    try std.testing.expectEqual(null, settled.blocker);
+    try std.testing.expectEqual(1, settled.execution_revision);
+    try expectPublishedUnder(&fixture, held);
+}
+
+test "root cut refusal: a requested root's transient publication refusal parks without advancing" {
+    try s6bRequestedTransient(false);
+}
+
+test "root cut refusal: a requested root's transient refusal retries from checkpoint on restart" {
+    try s6bRequestedTransient(true);
+}
+
+fn s6bWaits(fixture: *ControllerMicroprogressFixture, id: [16]u8) bool {
+    return fixture.service.runnableWaits(.{ .task = id });
+}
+
+fn s6bDeadline(fixture: *ControllerMicroprogressFixture, id: [16]u8) ?*i96 {
+    const runnable = &fixture.service.runnable;
+    for (runnable.items(.subject), runnable.items(.until)) |subject, *until| {
+        if (contracts.eql(subject, @as(@TypeOf(subject), .{ .task = id }))) return until;
+    }
+    return null;
+}
+
+test "root cut refusal: seventeen subjects refused transiently each back off" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    var ids: [17][16]u8 = undefined;
+    for (&ids, 0..) |*id, n| {
+        const operation = try std.fmt.allocPrint(fixture.frame, "paced-{d}", .{n});
+        id.* = (try fixture.service.submit(fixture.frame, operation, 10)).receipt.task;
+    }
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .times = std.math.maxInt(u32) };
+    var refused: [17]bool = @splat(false);
+    var count: usize = 0;
+    for (0..1 << 16) |_| {
+        if (count == ids.len) break;
+        const before = injectedFired();
+        _ = try fixture.service.pump(fixture.frame);
+        if (injectedFired() == before) continue;
+        for (ids, &refused) |id, *seen| {
+            if (seen.*) continue;
+            const cut = try s6bRootCut(&fixture, id) orelse continue;
+            if (cut.refusals == 0) continue;
+            seen.* = true;
+            count += 1;
+            try std.testing.expect(s6bWaits(&fixture, id));
+            (s6bDeadline(&fixture, id) orelse return error.MissingDeadline).* =
+                std.math.maxInt(i96);
+        }
+    } else return error.FaultNotReached;
+    try std.testing.expectEqual(ids.len, count);
+}
+
+fn s6bTransientWait(fixture: *ControllerMicroprogressFixture, id: [16]u8, fired: u32) !i96 {
+    for (0..4096) |_| {
+        if (s6bDeadline(fixture, id)) |until| until.* = 0;
+        _ = try fixture.service.pump(fixture.frame);
+        if (injectedFired() < fired) continue;
+        const now = std.Io.Clock.awake.now(fixture.io).nanoseconds;
+        const until = s6bDeadline(fixture, id) orelse return 0;
+        return if (until.* == 0) 0 else until.* - now;
+    }
+    return error.FaultNotReached;
+}
+
+fn s6bExpectWait(waited: i96, milliseconds: i96) !void {
+    const wanted = milliseconds * std.time.ns_per_ms;
+    try std.testing.expect(waited <= wanted and waited > @divTrunc(wanted, 2));
+}
+
+test "root cut refusal: transient waits are 100 then 200 ms, block at the third, reset on reopen" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try refusedOwner(&fixture, .{ .kosmos = error.Busy }, std.math.maxInt(u32));
+    try s6bExpectWait(try s6bTransientWait(&fixture, id, 1), 100);
+    try s6bExpectWait(try s6bTransientWait(&fixture, id, 2), 200);
+    try std.testing.expectEqual(0, try s6bTransientWait(&fixture, id, 3));
+    const blocked = (try fixture.service.task(fixture.frame, id)).value;
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    _ = try fixture.service.resumeTask(fixture.frame, "paced-reopen", id, blocked.revision);
+    try s6bExpectWait(try s6bTransientWait(&fixture, id, 4), 100);
+}
+
+fn s6bOverflowRows(fixture: *ControllerMicroprogressFixture, id: [16]u8) !usize {
+    var rows: usize = 0;
+    const kind = @backingInt(native.certification.Kind.overflow);
+    for (try fixture.namespace.store.certifications(fixture.frame, kind)) |raw| {
+        const row = std.mem.bytesToValue(native.certification.Overflow, raw);
+        if (contracts.eql(row.task, id)) rows += 1;
+    }
+    return rows;
+}
+
+test "root cut refusal: a resumed root's slot-key drop then transient refusal keeps its evidence" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try refusedOwner(&fixture, .{ .kosmos = error.OutOfMemory }, 2);
+    const held = try heldAttempt(&fixture, id);
+    const settled = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(2, injectedFired());
+    try std.testing.expectEqual(null, settled.blocker);
+    try std.testing.expectEqual(1, settled.execution_revision);
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    try expectPublishedUnder(&fixture, held);
+    try std.testing.expectEqual(0, try s6bOverflowRows(&fixture, id));
+}

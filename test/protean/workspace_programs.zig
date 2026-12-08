@@ -24321,3 +24321,33 @@ fn reclassifiedFamily(fixture: anytype) !void {
 test "T-F3 a root classified again after the family cache clears keeps its family" {
     try withContextOwner(reclassifiedFamily);
 }
+
+fn reapedRealization(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    try validatedPolicy(service, null);
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const work = try gcdWork(service, a, validated, "reaped-input");
+    const approve = try switchCommand(a, work, validated.runtime);
+    const teardown = native.evaluator.teardownFaults();
+    defer teardown.* = .{};
+    teardown.* = .{ .err = error.Busy, .times = 2 };
+    _ = try service.workspaceRealize(a, "reaped-switch", validated.task, approve);
+    try std.testing.expectEqual(2, teardown.fired);
+    const switched = (try service.workspaceWork(a, validated.task, work.id)).value;
+    try std.testing.expect(switched.runtime != null);
+    const reaper = service.roots.reaper();
+    try std.testing.expect(!reaper.empty());
+    try reaper.drain();
+    try std.testing.expect(reaper.empty());
+}
+
+test "T-B13 a realization whose discard fails twice still decides and leaves no host behind" {
+    try withContextOwner(reapedRealization);
+}
