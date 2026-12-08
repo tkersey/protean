@@ -13173,7 +13173,7 @@ fn settleRefusal(fixture: *ControllerMicroprogressFixture, id: [16]u8) !native.t
     return error.TurnNotSettled;
 }
 
-const Injected = union(enum) { cut: evaluator.Cut, kosmos: kosmos.Error };
+const Injected = union(enum) { cut: evaluator.Cut, kosmos: kosmos.Error, pump: kosmos.Error };
 
 fn refusedOwner(fixture: *ControllerMicroprogressFixture, injected: Injected, times: u32) ![16]u8 {
     try legacyOwner(fixture);
@@ -13181,6 +13181,7 @@ fn refusedOwner(fixture: *ControllerMicroprogressFixture, injected: Injected, ti
     switch (injected) {
         .cut => |cause| evaluator.refusals = .{ .cause = cause, .times = times },
         .kosmos => |err| evaluator.kosmos_refusals = .{ .err = err, .times = times },
+        .pump => |err| evaluator.kosmos_refusals = .{ .err = err, .times = times, .site = .pump },
     }
     try resumeParked(&fixture.service, fixture.frame, id);
     return id;
@@ -13486,8 +13487,20 @@ test "root cut refusal: an OutOfMemory drop keeps the reopened attempt's key and
     defer fixture.deinit();
     defer clearInjections();
     const id = try refusedOwner(&fixture, .{ .kosmos = error.OutOfMemory }, 1);
-    const held = try heldAttempt(&fixture, id);
-    const settled = try settleRefusal(&fixture, id);
+    try expectDroppedPublication(&fixture, id);
+}
+
+test "root cut refusal: a Capacity drop at a pump retries and keeps the reopened attempt's key" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try refusedOwner(&fixture, .{ .pump = error.Capacity }, 1);
+    try expectDroppedPublication(&fixture, id);
+}
+
+fn expectDroppedPublication(fixture: *ControllerMicroprogressFixture, id: [16]u8) !void {
+    const held = try heldAttempt(fixture, id);
+    const settled = try settleRefusal(fixture, id);
     try std.testing.expectEqual(1, injectedFired());
     try std.testing.expectEqual(null, settled.blocker);
     try std.testing.expectEqual(1, settled.execution_revision);
@@ -13535,6 +13548,8 @@ test "root cut refusal: a fault at the re-park commit leaves the refused attempt
     try std.testing.expectEqual(1, outer_suspend_faults);
     try std.testing.expectEqual(1, injectedFired());
     try restartOwner(&fixture);
+    const restarted = (try fixture.service.task(fixture.frame, id)).value;
+    _ = try fixture.service.resumeTask(fixture.frame, "fault-restart", id, restarted.revision);
     _ = try settleRefusal(&fixture, id);
     const after = try fixture.service.certifier.?.pairState(held.pair);
     try std.testing.expectEqual(held.before.ordinal + 1, after.ordinal);
@@ -13569,8 +13584,9 @@ test "root cut refusal: a fresh program turn keeps its first key across a transi
     try std.testing.expectEqual(1, settled.execution_revision);
     var published: usize = 0;
     for (try fixture.service.certifier.?.jobs(fixture.frame)) |job| {
-        if (!contracts.eql(job.task, id) or job.outcome != .publication) continue;
+        if (!contracts.eql(job.task, id) or job.key.sequence < first) continue;
         try std.testing.expectEqual(first, job.key.sequence);
+        try std.testing.expectEqual(.publication, job.outcome);
         published += 1;
     }
     try std.testing.expectEqual(1, published);
@@ -13623,7 +13639,12 @@ test "root cut refusal: a cancel abandons the turn and runs from its checkpoint"
     try std.testing.expectEqual(.cancelled, cancelled.value.outcome_kind);
     try std.testing.expectEqual(1, injectedFired());
     if (try owner.selection(id)) |chosen| try std.testing.expect(!contracts.eql(chosen.key, key));
-    for (try owner.jobs(frame)) |job| try std.testing.expect(!contracts.eql(job.key, key));
+    var settled: usize = 0;
+    for (try owner.jobs(frame)) |job| if (contracts.eql(job.key, key)) {
+        try std.testing.expectEqual(.refusal, job.outcome);
+        settled += 1;
+    };
+    try std.testing.expectEqual(1, settled);
 }
 
 test "root cut refusal: the resume that reaches the reopen limit is refused" {
@@ -13693,12 +13714,16 @@ test "root cut refusal: a record restarts under new premises" {
 
 fn fenceAttempt(fixture: *ControllerMicroprogressFixture, id: [16]u8) !void {
     const attempt = (try rootRow(&fixture.namespace, fixture.frame, id)).pending.?.attempt.?;
-    try fixture.namespace.store.begin();
-    try fixture.service.certifier.?.importFence(.{
+    try fencePair(fixture, .{
         .artifact = attempt.artifact,
         .compiler = attempt.compiler,
         .code = attempt.code,
-    }, .{});
+    });
+}
+
+fn fencePair(fixture: *ControllerMicroprogressFixture, pair: native.certification.Pair) !void {
+    try fixture.namespace.store.begin();
+    try fixture.service.certifier.?.importFence(pair, .{});
     try fixture.namespace.commit("certification.test-fence");
 }
 
@@ -13805,9 +13830,10 @@ test "root cut refusal: a record is void while its turn's pair is fenced" {
     defer clearInjections();
     const id = try refusedOwner(&fixture, .{ .cut = .producer }, 1);
     const frame = fixture.frame;
+    const held = try heldAttempt(&fixture, id);
     const blocked = try settleRefusal(&fixture, id);
     try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
-    try fenceAttempt(&fixture, id);
+    try fencePair(&fixture, held.pair);
     _ = try fixture.service.resumeTask(frame, "fenced-resume", id, blocked.revision);
     try pumpIdle(&fixture);
     try expectOutcome(&fixture, id, .completed);

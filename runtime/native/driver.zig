@@ -144,8 +144,10 @@ pub threadlocal var refusals: if (watching) struct {
     times: u32 = 0,
     fired: u32 = 0,
 } else void = if (watching) .{} else {};
+pub const RefusalSite = enum { publish, pump };
 pub threadlocal var kosmos_refusals: if (watching) struct {
     err: kosmos.Error = error.Busy,
+    site: RefusalSite = .publish,
     times: u32 = 0,
     fired: u32 = 0,
 } else void = if (watching) .{} else {};
@@ -739,12 +741,27 @@ pub const Driver = opaque {
         const owner = self.storage();
         if (!owner.live) return error.InvalidState;
         try self.reserveRefusal();
-        const result = owner.host().pump(owner.resident, base_quantum) catch |err| {
+        const result = self.pumpCall(base_quantum) catch |err| {
             try self.refuse(err);
             return err;
         };
         self.clearReceipt();
         return result;
+    }
+    fn pumpCall(self: *Driver, base_quantum: u64) !kosmos.Pump {
+        try injected(.pump);
+        const owner = self.storage();
+        return owner.host().pump(owner.resident, base_quantum);
+    }
+    fn injected(site: RefusalSite) kosmos.Failure!void {
+        if (comptime watching) if (kosmos_refusals.times != 0 and kosmos_refusals.site == site) {
+            kosmos_refusals.times -= 1;
+            kosmos_refusals.fired += 1;
+            if (kosmos.Capsule.read(std.heap.page_allocator, "")) |_| {
+                return error.InvalidInput;
+            } else |_| {}
+            return kosmos.Scope.reraise(kosmos_refusals.err, kosmos.Diagnostics.refusal());
+        };
     }
 
     pub fn pumpCut(self: *Driver, base_quantum: u64) !bool {
@@ -1002,14 +1019,7 @@ pub const Driver = opaque {
         control: data.invocation.Control,
         quantum: u64,
     ) kosmos.Failure!kosmos.Publication {
-        if (comptime watching) if (kosmos_refusals.times != 0) {
-            kosmos_refusals.times -= 1;
-            kosmos_refusals.fired += 1;
-            if (kosmos.Capsule.read(std.heap.page_allocator, "")) |_| {
-                return error.InvalidInput;
-            } else |_| {}
-            return kosmos.Scope.reraise(kosmos_refusals.err, kosmos.Diagnostics.refusal());
-        };
+        try injected(.publish);
         const owner = self.storage();
         return owner.host().publish(
             owner.resident,

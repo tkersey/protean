@@ -1113,6 +1113,60 @@ test "native_certification. a lost resident surrenders a transiently refused sel
     try busySelectionExit(.lose);
 }
 
+test "native_certification. an adaptive refusal whose key a writer clears keeps its job" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("writer"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    owner.frozen = 1;
+    try warm(&service, a, certification.probation);
+    _ = try drain(&service);
+    const image = fixture.application.image;
+    const guest = try evaluator.Program.open(a, service.roots.host(), image, .core);
+    defer expectCleanup(guest.close());
+    try std.testing.expect(!try publishUnderPressure(&service, guest, 1, true));
+    owner.frozen = owner.now() + 10 * slice_charge;
+    const input = try protean.contracts.encodeOwned(Types.Input, a, text("writer"));
+    defer a.free(input);
+    const driver = try evaluator.Driver.start(
+        a,
+        guest,
+        .{ .initial_args = input },
+        service.execution(omitted_subject, 1),
+    );
+    defer expectCleanup(driver.destroy());
+    errdefer expectCleanup(driver.discard());
+    defer evaluator.refusals = .{};
+    evaluator.refusals = .{ .cause = .producer, .times = 1 };
+    if (driver.drive(a, .none, 256)) |publication| {
+        a.free(publication.outcome);
+        return error.ExpectedRefusal;
+    } else |err| try std.testing.expectEqual(error.UnsupportedProducer, err);
+    const key = (try owner.ledger(omitted_subject.task)).outstanding;
+    try std.testing.expect(!key.empty());
+    try namespace.store.begin();
+    var cleared = std.mem.zeroes(native.testing.state.OpenAttempt);
+    cleared.issuer = key.issuer;
+    cleared.sequence = key.sequence;
+    try owner.retireAttempt(omitted_subject, cleared);
+    try namespace.commit("test.turn-writer");
+    const jobs = try owner.jobs(a);
+    defer a.free(jobs);
+    var refused: usize = 0;
+    for (jobs) |job| if (contracts.eql(job.key, key)) {
+        try std.testing.expectEqual(.refusal, job.outcome);
+        try std.testing.expectEqual(.adaptive, job.obligation);
+        refused += 1;
+    };
+    try std.testing.expectEqual(1, refused);
+    try driver.discard();
+}
+
 fn schedulingPairs(service: *IdentityFixture.Service) ![2]certification.Pair {
     const owner = service.certifier.?;
     const a = std.testing.allocator;
@@ -3655,14 +3709,28 @@ fn parkedWork(
     return (try service.workspaceWork(scratch, parked.task, parked.work)).value;
 }
 
+fn readvance(service: *OwnerService, scratch: std.mem.Allocator, parked: Parked) !void {
+    const current = (try service.workspaceWork(scratch, parked.task, parked.work)).value;
+    _ = try service.workspaceControl(
+        scratch,
+        "readvance",
+        parked.task,
+        parked.work,
+        current.execution_revision,
+        current.control_revision,
+        .advance,
+    );
+}
+
 fn pumpWork(service: *OwnerService, scratch: std.mem.Allocator, work: native.workspace.Work) !void {
-    _ = service.workspacePump(scratch, "pump", work.task, .{
+    const revisions = .{ work.execution_revision, work.control_revision };
+    const operation = try std.fmt.allocPrint(scratch, "pump-{d}-{d}", revisions);
+    _ = service.workspacePump(scratch, operation, work.task, .{
         .expected = .{
             .work = try workspace_support.workspaceRef(scratch, .work, work.id),
             .execution_revision = work.execution_revision,
             .control_revision = work.control_revision,
         },
-        .base_quantum = 1,
     }) catch |err| if (err != error.PublicationRefused) return err;
 }
 
@@ -3684,8 +3752,10 @@ test "native_certification. a refused parked work turn's settled key leaves the 
     const prior = try owner.pairState(attemptPair(parked.attempt));
     defer evaluator.kosmos_refusals = .{};
     evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .times = 1 };
-    try pumpWork(&service, scratch, try parkedWork(&service, scratch, parked));
-    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    for (0..64) |_| {
+        if (evaluator.kosmos_refusals.fired != 0) break;
+        try pumpWork(&service, scratch, try parkedWork(&service, scratch, parked));
+    } else return error.TurnNotRefused;
     var refused = (try service.workspaceWork(scratch, parked.task, parked.work)).value;
     try std.testing.expectEqual(.publication_refused, refused.blocker.?);
     if (refused.outer_operation) |turn| if (turn.attempt) |kept|
@@ -3695,7 +3765,7 @@ test "native_certification. a refused parked work turn's settled key leaves the 
     const Work = native.workspace.Work;
     try namespace.store.putRecord(Work, "workspace_work", refused.id, refused.task, refused);
     try namespace.commit("test.refusal-premises");
-    try advanceListWork(&service, scratch, .{ .task = parked.task, .work = parked.work });
+    try readvance(&service, scratch, parked);
     for (0..64) |_| {
         const current = (try service.workspaceWork(scratch, parked.task, parked.work)).value;
         if (current.execution_revision != refused.execution_revision) break;
@@ -3717,26 +3787,41 @@ test "native_certification. a work turn deferred at its gate keeps its parked at
     var owned: Owned = undefined;
     try owned.init(parent);
     defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const path = try deferAndSettle(&owned, scratch);
+    const target = try std.fmt.allocPrint(scratch, "{s}.destination", .{owned.path});
+    var destination = try native.Namespace.open(parent, std.testing.io, target);
+    defer expectCleanup(destination.close());
+    var imported = try owned.service(&destination);
+    defer expectCleanup(imported.close(parent));
+    _ = try imported.importCheckpoint(scratch, "import-deferred", path);
+}
+
+fn deferAndSettle(owned: *Owned, scratch: std.mem.Allocator) ![]const u8 {
+    const parent = owned.parent;
     var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
     defer expectCleanup(namespace.close());
     var service = try owned.service(&namespace);
     defer expectCleanup(service.close(parent));
-    var arena = std.heap.ArenaAllocator.init(parent);
-    defer arena.deinit();
-    const scratch = arena.allocator();
-    const parked = try parkWorkspaceTurn(&service, &owned);
+    const parked = try parkWorkspaceTurn(&service, owned);
     service.certifier.?.probe.releasing = exhaustRelease;
     defer service.certifier.?.probe.releasing = null;
     release_failures = 1;
     defer release_failures = 0;
-    try pumpWork(&service, scratch, try parkedWork(&service, scratch, parked));
-    try std.testing.expectEqual(0, release_failures);
+    for (0..64) |_| {
+        if (release_failures == 0) break;
+        try pumpWork(&service, scratch, try parkedWork(&service, scratch, parked));
+    } else return error.TurnNotDeferred;
     const deferred = (try service.workspaceWork(scratch, parked.task, parked.work)).value;
     try std.testing.expectEqual(.certification_deferred, deferred.blocker.?);
     const kept = deferred.outer_operation.?.attempt.?;
     try std.testing.expect(contracts.eql(attemptKey(kept), attemptKey(parked.attempt)));
-    try advanceListWork(&service, scratch, .{ .task = parked.task, .work = parked.work });
     try settleParkedTurn(&service, parked);
+    const path = try std.fmt.allocPrint(scratch, "{s}.bundle", .{owned.path});
+    _ = try service.exportCheckpoint(scratch, parked.task, path);
+    return path;
 }
 
 fn refusedStart(undecodable: bool) !void {
