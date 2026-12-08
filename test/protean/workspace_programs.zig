@@ -5636,6 +5636,10 @@ test "workspace commands abandon a refused work's turn at resume while its cance
     try withContextOwner(refusedCancelResumed);
 }
 
+test "workspace commands validation refuses a deferred hold that drops its turn's attempt key" {
+    try withContextOwner(deferredDroppedTurn);
+}
+
 fn refusedCancelResumed(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
@@ -5684,6 +5688,109 @@ fn refusedCancelResumed(fixture: anytype) !void {
     try std.testing.expectEqual(.cancelled, ended.outcome_kind);
     try std.testing.expectEqual(1, refusals.fired);
     try service.validateWorkspace(a, task);
+}
+
+var deferred_releases: u32 = 0;
+
+fn deferRelease() anyerror!void {
+    if (deferred_releases == 0) return;
+    deferred_releases -= 1;
+    return error.OutOfMemory;
+}
+
+fn deferredDroppedTurn(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "deferred-dropped")).id;
+    try parkAtOuterOperation(service, a, task, id);
+    const owner = service.certifier.?;
+    owner.probe.releasing = deferRelease;
+    defer owner.probe.releasing = null;
+    deferred_releases = 1;
+    defer deferred_releases = 0;
+    const before = (try service.workspaceWork(a, task, id)).value;
+    _ = try service.workspaceControl(
+        a,
+        "deferred-dropped-advance",
+        task,
+        id,
+        before.execution_revision,
+        before.control_revision,
+        .advance,
+    );
+    const held = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expect(held.outer_operation != null);
+    var facts = try service.prepareWorkspaceValidation(task);
+    defer facts.deinit();
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try forgeDroppedTurn(service, a, held);
+    var manifest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(service.assets.manifest, &manifest, .{});
+    const index = try store.archiveIndex(a, task, .{
+        .digest = manifest,
+        .bytes = service.assets.manifest.len,
+    });
+    try std.testing.expectError(
+        error.InvalidArchive,
+        service.validateWorkspaceRecordsPrepared(a, task, index.records.items, &facts),
+    );
+}
+
+fn forgeDroppedTurn(service: anytype, a: std.mem.Allocator, work: native.workspace.Work) !void {
+    const store = &service.namespace.store;
+    var events = try store.database.prepare(
+        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WHE" ++
+            "RE e.task=? AND e.seq=?",
+        &.{ .{ .blob = &work.task }, .{ .integer = @intCast(work.event_watermark) } },
+    );
+    defer events.deinit();
+    try std.testing.expect(try events.step() == .row);
+    var event_value = (try contracts.decodeOwned(
+        native.testing.state.Event,
+        a,
+        try events.bytes(0),
+    )).value;
+    const items = try a.dupe(
+        native.testing.state.WorkPublication,
+        event_value.workspace_publications.items,
+    );
+    for (items) |*item| if (contracts.eql(item.work, work.id)) {
+        var snapshot = (try contracts.decodeOwned(
+            native.workspace.WorkObservation,
+            a,
+            try store.acquiredObject(a, item.observation, null),
+        )).value;
+        snapshot.work.outer_operation = null;
+        const rewritten = try store.putObject(
+            try contracts.encodeOwned(native.workspace.WorkObservation, a, snapshot),
+        );
+        try replaceObservationReceipts(store, a, work.task, item.observation, rewritten);
+        item.observation = rewritten.digest;
+        item.outer_operation = null;
+    };
+    event_value.workspace_publications.items = items;
+    const event_ref = try store.putObject(
+        try contracts.encodeOwned(native.testing.state.Event, a, event_value),
+    );
+    try store.database.run("UPDATE events SET body=? WHERE task=? AND seq=?", &.{ .{
+        .blob = &event_ref.digest,
+    }, .{ .blob = &work.task }, .{ .integer = @intCast(event_value.seq) } });
+    var forged = work;
+    forged.outer_operation = null;
+    try store.putTurnRecord(native.workspace.Work, "workspace_work", work.id, work.task, forged);
 }
 
 test "workspace commands admit a refused work after its own runtime switch" {
