@@ -144,7 +144,7 @@ pub threadlocal var refusals: if (watching) struct {
     times: u32 = 0,
     fired: u32 = 0,
 } else void = if (watching) .{} else {};
-pub const RefusalSite = enum { publish, pump };
+pub const RefusalSite = enum { publish, pump, advance };
 pub threadlocal var kosmos_refusals: if (watching) struct {
     err: kosmos.Error = error.Busy,
     site: RefusalSite = .publish,
@@ -891,14 +891,7 @@ pub const Driver = opaque {
         if (owner.life != .live) return error.InvalidState;
         if (owner.segment_origin) |*origin| origin.begun = null;
         try self.arm();
-        const Site = struct {
-            control: data.invocation.Control,
-            quantum: u64,
-            fn run(site: @This(), driver: *Driver) kosmos.Failure!void {
-                return driver.advanceCall(site.control, site.quantum);
-            }
-        };
-        switch (try self.call(void, Site{ .control = control, .quantum = guest_quantum })) {
+        switch (try self.call(advanceCall, .{ control, guest_quantum })) {
             .ok => {},
             .refused => |refused| return .{ .refused = refused },
         }
@@ -915,13 +908,7 @@ pub const Driver = opaque {
     pub fn pump(self: *Driver, base_quantum: u64) !Outcome(kosmos.Pump) {
         const owner = self.storage();
         if (owner.life != .live) return error.InvalidState;
-        const Site = struct {
-            quantum: u64,
-            fn run(site: @This(), driver: *Driver) kosmos.Failure!kosmos.Pump {
-                return driver.pumpCall(site.quantum);
-            }
-        };
-        const result = switch (try self.call(kosmos.Pump, Site{ .quantum = base_quantum })) {
+        const result = switch (try self.call(pumpCall, .{base_quantum})) {
             .ok => |value| value,
             .refused => |refused| return .{ .refused = refused },
         };
@@ -963,21 +950,7 @@ pub const Driver = opaque {
     ) !Outcome([]const u8) {
         const owner = self.storage();
         if (owner.life != .live) return error.InvalidState;
-        const Site = struct {
-            provenance: kosmos.Capsule.Provenance,
-            fn run(site: @This(), driver: *Driver) kosmos.Failure!kosmos.CapsuleReceipt {
-                const held = driver.storage();
-                kosmosCall("retain_capsule");
-                return held.host().publishCapsule(
-                    held.resident,
-                    held.parent,
-                    .outer_execution,
-                    site.provenance,
-                );
-            }
-        };
-        const Receipt = kosmos.CapsuleReceipt;
-        const receipt = switch (try self.call(Receipt, Site{ .provenance = provenance })) {
+        const receipt = switch (try self.call(retainCall, .{provenance})) {
             .ok => |value| value,
             .refused => |refused| return .{ .refused = refused },
         };
@@ -986,22 +959,32 @@ pub const Driver = opaque {
         owner.capsule_provenance = provenance;
         return .{ .ok = receipt.capsule };
     }
+    fn retainCall(
+        self: *Driver,
+        provenance: kosmos.Capsule.Provenance,
+    ) kosmos.Failure!kosmos.CapsuleReceipt {
+        const owner = self.storage();
+        kosmosCall("retain_capsule");
+        return owner.host().publishCapsule(
+            owner.resident,
+            owner.parent,
+            .outer_execution,
+            provenance,
+        );
+    }
+    fn copyCall(self: *Driver, output: std.mem.Allocator) kosmos.Failure!?[]u8 {
+        const owner = self.storage();
+        const armed = switch (owner.attempt) {
+            .armed => |value| value,
+            else => return null,
+        };
+        kosmosCall("copy_record");
+        return Certification.copyRecord(owner.host(), owner.resident, output, armed.key);
+    }
     pub fn copyAttempt(self: *Driver, output: std.mem.Allocator) !Outcome(?Attempt) {
         const owner = self.storage();
         if (owner.life != .live) return error.InvalidState;
-        const Site = struct {
-            output: std.mem.Allocator,
-            fn run(site: @This(), driver: *Driver) kosmos.Failure!?[]u8 {
-                const held = driver.storage();
-                const armed = switch (held.attempt) {
-                    .armed => |value| value,
-                    else => return null,
-                };
-                kosmosCall("copy_record");
-                return Certification.copyRecord(held.host(), held.resident, site.output, armed.key);
-            }
-        };
-        const record = switch (try self.call(?[]u8, Site{ .output = output })) {
+        const record = switch (try self.call(copyCall, .{output})) {
             .ok => |value| value orelse return .{ .ok = null },
             .refused => |refused| return .{ .refused = refused },
         };
@@ -1169,16 +1152,7 @@ pub const Driver = opaque {
             .quantum = if (origin.begun) |turn| turn.quantum else quantum,
         } else null;
         try self.arm();
-        const Site = struct {
-            output: std.mem.Allocator,
-            control: data.invocation.Control,
-            quantum: u64,
-            fn run(site: @This(), driver: *Driver) kosmos.Failure!kosmos.Publication {
-                return driver.publishCall(site.output, site.control, site.quantum);
-            }
-        };
-        const site: Site = .{ .output = output, .control = control, .quantum = quantum };
-        var published = switch (try self.call(kosmos.Publication, site)) {
+        var published = switch (try self.call(publishCall, .{ output, control, quantum })) {
             .ok => |value| value,
             .refused => |refused| return .{ .refused = refused },
         };
@@ -1218,10 +1192,12 @@ pub const Driver = opaque {
             .owned = contracts.eql(published.producer, owner.producer),
         } };
     }
-    fn call(self: *Driver, comptime T: type, site: anytype) !Outcome(T) {
-        if (site.run(self)) |value| return .{ .ok = value } else |caught| {
+    fn Called(comptime f: anytype) type {
+        return @typeInfo(@typeInfo(@TypeOf(f)).@"fn".return_type.?).error_union.payload;
+    }
+    fn call(self: *Driver, comptime f: anytype, args: anytype) !Outcome(Called(f)) {
+        if (@call(.auto, f, .{self} ++ args)) |value| return .{ .ok = value } else |caught| {
             const first = kosmos.resolve(caught);
-            try hostFault(first.failure);
             const armed = switch (self.storage().attempt) {
                 .armed => |held| held,
                 else => return .{ .refused = try self.refusal(first) },
@@ -1236,10 +1212,8 @@ pub const Driver = opaque {
                 try self.giveBack(armed.key);
                 self.storage().attempt.dropped.held = false;
             }
-            if (site.run(self)) |value| return .{ .ok = value } else |again| {
-                const second = kosmos.resolve(again);
-                try hostFault(second.failure);
-                return .{ .refused = try self.refusal(second) };
+            if (@call(.auto, f, .{self} ++ args)) |value| return .{ .ok = value } else |again| {
+                return .{ .refused = try self.refusal(kosmos.resolve(again)) };
             }
         }
     }
@@ -1374,6 +1348,7 @@ pub const Driver = opaque {
         control: data.invocation.Control,
         guest_quantum: u64,
     ) kosmos.Failure!void {
+        try injected(.advance);
         const owner = self.storage();
         kosmosCall("begin_advance");
         return owner.host().beginAdvance(
@@ -2908,7 +2883,7 @@ const FailingSite = struct {
     err: kosmos.Error,
     runs: *u32,
 
-    fn run(site: FailingSite, _: *Driver) kosmos.Failure!void {
+    fn run(_: *Driver, site: FailingSite) kosmos.Failure!void {
         site.runs.* += 1;
         return site.err;
     }
@@ -2947,7 +2922,8 @@ test "a physical failure drops an armed capture once and retries the call withou
         else => return error.CaptureNotArmed,
     };
     var runs: u32 = 0;
-    const outcome = try driver.call(void, FailingSite{ .err = error.OutOfMemory, .runs = &runs });
+    const site: FailingSite = .{ .err = error.OutOfMemory, .runs = &runs };
+    const outcome = try driver.call(FailingSite.run, .{site});
     try std.testing.expectEqual(2, runs);
     try std.testing.expect(outcome == .refused);
     try std.testing.expectEqual(null, outcome.refused.settlement);
@@ -2989,7 +2965,7 @@ test "a transient failure keeps an armed capture until a retired driver surrende
     };
     for ([_]kosmos.Error{ error.Busy, error.RegistryFull }) |err| {
         var runs: u32 = 0;
-        const outcome = try driver.call(void, FailingSite{ .err = err, .runs = &runs });
+        const outcome = try driver.call(FailingSite.run, .{FailingSite{ .err = err, .runs = &runs }});
         try std.testing.expectEqual(1, runs);
         try std.testing.expect(outcome == .refused);
         try std.testing.expectEqual(null, outcome.refused.settlement);

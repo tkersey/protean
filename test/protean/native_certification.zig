@@ -1211,10 +1211,12 @@ test "native_certification. a restarted driver whose surrender fails returns the
     );
     defer expectCleanup(driver.destroy());
     defer fault.failing = false;
-    try std.testing.expectError(
-        error.InvalidState,
-        driver.beginAdvance(.{ .reply = "unsolicited" }, 256),
-    );
+    evaluator.kosmos_refusals = .{ .site = .advance, .times = 1 };
+    defer evaluator.kosmos_refusals = .{};
+    switch (try driver.beginAdvance(.none, 256)) {
+        .ok => return error.AdvanceAccepted,
+        .refused => |refused| try std.testing.expect(refused.settlement == null),
+    }
     try std.testing.expect(fault.selected > 0);
     const surrendered = fault.surrendered;
     try std.testing.expectError(error.OutOfMemory, driver.discard());
