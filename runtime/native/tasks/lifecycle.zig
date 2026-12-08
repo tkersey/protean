@@ -266,8 +266,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             });
         }
         pub fn retainActive(self: *Self, a: std.mem.Allocator) !bool {
+            const held = self.active orelse return false;
+            const bytes = held.root_control orelse return false;
+            var control = try contracts.decodeOwned(data.invocation.Control, a, bytes);
+            defer control.deinit();
+            const cancel = control.value == .cancel;
             const refused = try retainRootOperation(self, a) orelse return false;
-            _ = try Refusals.refuseCut(self, a, subjectOf(self.active.?), refused, false, .{});
+            _ = try Refusals.refuseCut(self, a, subjectOf(self.active.?), refused, cancel, .{});
             return true;
         }
         pub fn endActive(self: *Self, teardown: evaluator.Teardown) !void {
