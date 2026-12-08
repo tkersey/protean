@@ -5223,8 +5223,10 @@ fn expectSpinRefused(service: anytype, a: std.mem.Allocator, authored: []const u
     for (0..2) |_|
         try std.testing.expectError(error.Limit, driver.drive(a, .none, std.math.maxInt(u64)));
     _ = try (try driver.beginAdvance(.none, std.math.maxInt(u64))).value();
-    for (0..4) |_|
-        try std.testing.expect(try (try driver.pump(native.evaluator.root_base_quantum)).value() == .suspended);
+    for (0..4) |_| {
+        const pumped = try driver.pump(native.evaluator.root_base_quantum);
+        try std.testing.expect(try pumped.value() == .suspended);
+    }
     try driver.discard();
 }
 
@@ -20690,7 +20692,8 @@ fn reconstructionFaultedResidual(fixture: anytype, frame: std.mem.Allocator) !vo
     service.namespace.store.observe_transition = failWorkTransition;
     defer service.namespace.store.observe_transition = null;
     const id = active.subject.residual;
-    const subject: @TypeOf(service.runnable.items(.subject)[0]) = .{ .task = active.task, .residual = id };
+    const subject: @TypeOf(service.runnable.items(.subject)[0]) =
+        .{ .task = active.task, .residual = id };
     for (0..4096) |_| {
         for (service.runnable.items(.subject), 0..) |item, position| {
             if (contracts.eql(item, subject)) service.runnable_cursor = position;
