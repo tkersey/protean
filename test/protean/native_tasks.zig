@@ -13259,31 +13259,42 @@ test "root cut refusal: a deterministic one blocks the task and refuses its resu
     try std.testing.expectEqual(1, injectedFired());
 }
 
-test "root cut refusal: a transient one that clears commits under the turn's original key" {
-    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
-    defer fixture.deinit();
-    defer clearInjections();
-    const id = try refusedOwner(&fixture, .{ .kosmos = error.Busy }, 2);
-    const frame = fixture.frame;
-    const owner = fixture.service.certifier.?;
-    const attempt = (try rootRow(&fixture.namespace, frame, id)).pending.?.attempt.?;
+const HeldAttempt = struct {
+    key: native.certification.Id,
+    pair: native.certification.Pair,
+    before: native.certification.PairState,
+};
+
+fn heldAttempt(fixture: *ControllerMicroprogressFixture, id: [16]u8) !HeldAttempt {
+    const attempt = (try rootRow(&fixture.namespace, fixture.frame, id)).pending.?.attempt.?;
     const pair: native.certification.Pair =
         .{ .artifact = attempt.artifact, .compiler = attempt.compiler, .code = attempt.code };
-    const before = try owner.pairState(pair);
-    const settled = try settleRefusal(&fixture, id);
-    try std.testing.expectEqual(2, injectedFired());
-    try std.testing.expectEqual(null, settled.blocker);
-    try std.testing.expectEqual(1, settled.execution_revision);
-    try std.testing.expectEqual(null, (try rootRow(&fixture.namespace, frame, id)).cut);
-    const after = try owner.pairState(pair);
-    try std.testing.expectEqual(before.ordinal + 1, after.ordinal);
-    try std.testing.expectEqual(before.publications + 1, after.publications);
-    try std.testing.expectEqual(before.refusals, after.refusals);
-    try std.testing.expectEqual(before.overflow, after.overflow);
-    const key: native.certification.Id =
-        .{ .issuer = attempt.issuer, .sequence = attempt.sequence };
+    return .{
+        .key = .{ .issuer = attempt.issuer, .sequence = attempt.sequence },
+        .pair = pair,
+        .before = try fixture.service.certifier.?.pairState(pair),
+    };
+}
+
+fn expectUnsettled(fixture: *ControllerMicroprogressFixture, held: HeldAttempt) !void {
+    const owner = fixture.service.certifier.?;
+    const now = try owner.pairState(held.pair);
+    try std.testing.expectEqual(held.before.ordinal, now.ordinal);
+    try std.testing.expectEqual(held.before.refusals, now.refusals);
+    try std.testing.expectEqual(held.before.overflow, now.overflow);
+    for (try owner.jobs(fixture.frame)) |job|
+        try std.testing.expect(!contracts.eql(job.key, held.key));
+}
+
+fn expectPublishedUnder(fixture: *ControllerMicroprogressFixture, held: HeldAttempt) !void {
+    const owner = fixture.service.certifier.?;
+    const after = try owner.pairState(held.pair);
+    try std.testing.expectEqual(held.before.ordinal + 1, after.ordinal);
+    try std.testing.expectEqual(held.before.publications + 1, after.publications);
+    try std.testing.expectEqual(held.before.refusals, after.refusals);
+    try std.testing.expectEqual(held.before.overflow, after.overflow);
     var published: ?native.certification.Job = null;
-    for (try owner.jobs(frame)) |job| if (contracts.eql(job.key, key)) {
+    for (try owner.jobs(fixture.frame)) |job| if (contracts.eql(job.key, held.key)) {
         try std.testing.expectEqual(null, published);
         published = job;
     };
@@ -13292,10 +13303,93 @@ test "root cut refusal: a transient one that clears commits under the turn's ori
     try std.testing.expect(try fixture.service.certify());
     try std.testing.expect(try fixture.service.certify());
     try std.testing.expect(!try fixture.service.certify());
-    const compared = try owner.pairState(pair);
+    const compared = try owner.pairState(held.pair);
     try std.testing.expectEqual(compared.publications, compared.agreements);
     try std.testing.expectEqual(0, compared.incomplete);
     try std.testing.expectEqual(0, compared.fenced);
+}
+
+fn restartOwner(fixture: *ControllerMicroprogressFixture) !void {
+    try fixture.service.close(fixture.frame);
+    fixture.service_live = false;
+    try fixture.namespace.close();
+    fixture.namespace_live = false;
+    fixture.namespace = try native.Namespace.open(fixture.a, fixture.io, fixture.path);
+    fixture.namespace_live = true;
+    fixture.service = try native.tasks.Service(FairTypes).init(
+        fixture.a,
+        fixture.io,
+        &fixture.namespace,
+        fixture.assets,
+        &fixture.application,
+        fixture.handlers,
+        fixture.profile,
+    );
+    fixture.service_live = true;
+}
+
+test "root cut refusal: a transient one that clears commits under the turn's original key" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try refusedOwner(&fixture, .{ .kosmos = error.Busy }, 2);
+    const held = try heldAttempt(&fixture, id);
+    const settled = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(2, injectedFired());
+    try std.testing.expectEqual(null, settled.blocker);
+    try std.testing.expectEqual(1, settled.execution_revision);
+    try std.testing.expectEqual(null, (try rootRow(&fixture.namespace, fixture.frame, id)).cut);
+    try expectPublishedUnder(&fixture, held);
+}
+
+test "root cut refusal: a blocked transient turn resumes under its key after a restart" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try refusedOwner(&fixture, .{ .kosmos = error.Busy }, 3);
+    const held = try heldAttempt(&fixture, id);
+    const blocked = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(3, injectedFired());
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    try std.testing.expectEqual(null, fixture.service.active);
+    const parked = (try rootRow(&fixture.namespace, fixture.frame, id)).pending.?.attempt.?;
+    try std.testing.expectEqual(held.key.issuer, parked.issuer);
+    try std.testing.expectEqual(held.key.sequence, parked.sequence);
+    try expectUnsettled(&fixture, held);
+    try restartOwner(&fixture);
+    try expectUnsettled(&fixture, held);
+    _ = try fixture.service.resumeTask(fixture.frame, "transient-restart", id, blocked.revision);
+    const settled = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(3, injectedFired());
+    try std.testing.expectEqual(null, settled.blocker);
+    try std.testing.expectEqual(1, settled.execution_revision);
+    try expectPublishedUnder(&fixture, held);
+}
+
+test "root cut refusal: a cancel retires a blocked transient turn's key without settling it" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try refusedOwner(&fixture, .{ .kosmos = error.Busy }, 3);
+    const held = try heldAttempt(&fixture, id);
+    const blocked = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    _ = try fixture.service.requestCancel(fixture.frame, "transient-cancel", id, "stop");
+    try pumpIdle(&fixture);
+    try expectOutcome(&fixture, id, .cancelled);
+    try std.testing.expectEqual(null, (try rootRow(&fixture.namespace, fixture.frame, id)).pending);
+    const owner = fixture.service.certifier.?;
+    const after = try owner.pairState(held.pair);
+    try std.testing.expectEqual(held.before.refusals, after.refusals);
+    try std.testing.expectEqual(held.before.overflow, after.overflow);
+    try std.testing.expectEqual(
+        after.publications - held.before.publications,
+        after.ordinal - held.before.ordinal,
+    );
+    if (try owner.selection(id)) |chosen|
+        try std.testing.expect(!contracts.eql(chosen.key, held.key));
+    for (try owner.jobs(fixture.frame)) |job|
+        try std.testing.expect(!contracts.eql(job.key, held.key));
 }
 
 test "root cut refusal: transient ones block after three tries and refuse a resume after eight" {

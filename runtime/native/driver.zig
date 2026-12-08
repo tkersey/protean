@@ -225,7 +225,7 @@ pub const Execution = union(enum) {
         };
     }
 };
-const Armed = struct { key: Certification.Key, pair: Certification.Pair };
+const Armed = struct { key: Certification.Key, pair: Certification.Pair, parked: bool };
 
 const SegmentOrigin = struct {
     input: kosmos.Capsule.Reference,
@@ -1102,7 +1102,7 @@ pub const Driver = opaque {
             try self.surrender(key);
             return err;
         };
-        owner.armed = .{ .key = key, .pair = pair };
+        owner.armed = .{ .key = key, .pair = pair, .parked = false };
     }
     fn hold(self: *Driver, key: Certification.Key) void {
         const owner = self.storage();
@@ -1202,6 +1202,15 @@ pub const Driver = opaque {
         owner.omission = null;
         try owned.certifier.refuse(owned.certifier.context, owned.subject, refusal, self.source());
     }
+    fn forfeit(self: *Driver) !void {
+        const armed = self.storage().armed orelse return;
+        if (armed.parked) return;
+        const discarded = try self.evidence(std.heap.page_allocator);
+        defer self.relinquish();
+        const attempt = discarded orelse return;
+        defer std.heap.page_allocator.free(attempt.record);
+        try self.surrender(attempt.key);
+    }
     pub fn omission(self: *Driver) ?Omission {
         return self.storage().omission;
     }
@@ -1223,7 +1232,7 @@ pub const Driver = opaque {
         if (owner.armed != null) return error.InvalidState;
         try Certification.adopt(owner.host(), owner.resident, attempt.record);
         owner.omission = null;
-        owner.armed = .{ .key = attempt.key, .pair = attempt.pair };
+        owner.armed = .{ .key = attempt.key, .pair = attempt.pair, .parked = true };
         self.hold(attempt.key);
     }
     pub fn close(self: *Driver) !void {
@@ -1254,6 +1263,7 @@ pub const Driver = opaque {
     pub fn retire(self: *Driver) !void {
         const owner = self.storage();
         if (!owner.live) return self.ended();
+        try self.forfeit();
         const before = self.retiring();
         const ending = try retireResident(owner.host(), owner.resident, owner.parent, .{
             .capsule = owner.capsule,
@@ -2496,6 +2506,43 @@ test "a physical failure drops an armed capture as an omission and reserves its 
     try std.testing.expectEqual(armed.pair, omission.pair);
     try std.testing.expectEqual(.evidence_unavailable, omission.reason);
     try std.testing.expectEqual(2, capture.reserved);
+    try std.testing.expectEqual(1, capture.surrendered);
+    try std.testing.expectEqual(1, capture.released);
+    try std.testing.expectEqual(0, capture.refused);
+}
+
+test "a transient failure keeps an armed capture until a retired driver surrenders it" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .direct);
+    defer launched.close() catch |err| {
+        std.debug.panic("forfeited roots close failed: {s}", .{@errorName(err)});
+    };
+    const program = launched.roots.storage().program;
+    var capture: CountedCapture = .{};
+    const owned: Owned = .{ .certifier = capture.certifier(), .subject = .{ .task = @splat(4) } };
+    const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
+    const driver = try Driver.startReference(a, program, instance, .{ .certified = owned });
+    defer driver.destroy() catch |err| {
+        std.debug.panic("forfeited driver destruction failed: {s}", .{@errorName(err)});
+    };
+    const host = program.storage().host;
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err| {
+        std.debug.panic("forfeited certifier detach failed: {s}", .{@errorName(err)});
+    };
+    try driver.arm();
+    const armed = driver.storage().armed orelse return error.CaptureNotArmed;
+    for ([_]anyerror{ error.Busy, error.RegistryFull }) |err| {
+        try driver.refuse(err);
+        try std.testing.expectEqual(armed, driver.storage().armed.?);
+    }
+    try std.testing.expectEqual(1, capture.reserved);
+    try std.testing.expectEqual(0, capture.surrendered);
+    try std.testing.expectEqual(0, capture.released);
+    try driver.retire();
+    try std.testing.expectEqual(null, driver.storage().armed);
+    try std.testing.expectEqual(1, capture.reserved);
     try std.testing.expectEqual(1, capture.surrendered);
     try std.testing.expectEqual(1, capture.released);
     try std.testing.expectEqual(0, capture.refused);

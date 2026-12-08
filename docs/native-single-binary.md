@@ -759,12 +759,14 @@ controller runtime and realization revision). A transient refusal
 (`OutOfMemory`, `Busy`, `RegistryFull`) is retried in process for at most
 three tries, after 100 ms doubled per try up to 5 s while at most 16 subjects
 wait. A transient refusal takes no pair ordinal. After `Busy` or `RegistryFull`
-the turn keeps its attempt, so its retry settles under the turn's original key;
-`OutOfMemory` drops the attempt's evidence. Every other refusal and a third
-transient try block the subject with blocker `publication_refused` and a
-`blocked` event carrying `error`, `class` and `count`. While a refused root
-turn blocks the task, `task.status` returns
-`refusal` with `error`, `class`, `count` and `reason`. Under unchanged
+a root or residual turn parks its attempt, so a retry, a resume or a restart
+settles under the turn's original key. A work retries from its last parked
+state, under that state's key when it holds one, and a retired resident
+surrenders an attempt it never parked. `OutOfMemory` drops the attempt's
+evidence. Every other refusal and a third transient try block the subject
+with blocker `publication_refused` and a `blocked` event carrying `error`,
+`class` and `count`. While a refused root turn blocks the task, `task.status`
+returns `refusal` with `error`, `class`, `count` and `reason`. Under unchanged
 premises, while the turn's certified pair is not fenced, `task.resume` then
 fails with `PublicationRefused` (-32012, recovery `cancel_or_change_premises`,
 or `change_premises` when the refused turn is a cancel, the same `refusal` in
