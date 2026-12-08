@@ -15618,11 +15618,15 @@ fn s6cL6FirstTurn(cell: S6cCell) !void {
     defer fixture.deinit();
     defer clearInjections();
     try legacyOwner(&fixture);
+    const owner = fixture.service.certifier.?;
+    const before = (try owner.statistics(fixture.frame)).refusals;
     evaluator.kosmos_refusals = cell.injection();
     const refused = fixture.service.submit(fixture.frame, "s6c-first-turn", 10);
     try std.testing.expectError(error.PublicationRefused, refused);
     try expectFirstRefusal(&fixture.service.scheduling, cell);
     try std.testing.expectEqual(cell.fires(), evaluator.kosmos_refusals.fired);
+    const settled = (try owner.statistics(fixture.frame)).refusals - before;
+    try std.testing.expectEqual(@intFromBool(cell.expect() == .deterministic), settled);
     try std.testing.expect(!fixture.namespace.store.fenced);
     try std.testing.expectEqual(null, fixture.service.active);
     clearInjections();
