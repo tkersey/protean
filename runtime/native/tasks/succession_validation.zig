@@ -11,6 +11,7 @@ const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
 const task_types = @import("types.zig");
+const cut_refusals = @import("cut_refusals.zig");
 const same = task_types.same;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
@@ -56,7 +57,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const operation_value = saved.value;
             if (!std.meta.eql(operation_value.id, id) or
                 !std.meta.eql(operation_value.task, parent.id)) return error.InvalidArchive;
+            try validateSuccessionCut(operation_value.cut);
             try validateSuccessionRecord(self, a, parent, operation_value, records, checked);
+        }
+        fn validateSuccessionCut(cut: ?state.CutRecord) !void {
+            const stored = cut orelse return;
+            const class = stored.class orelse {
+                if (stored.refusals != 0 or stored.reopens != 0) return error.InvalidArchive;
+                return;
+            };
+            if (stored.refusals == 0) return error.InvalidArchive;
+            const limited = stored.reopens >= cut_refusals.limit;
+            switch (class) {
+                .transient => if (limited) return error.InvalidArchive,
+                .unclassified => if (!limited or
+                    !same(stored.@"error".text(), "ReopenLimit")) return error.InvalidArchive,
+                .deterministic => {},
+            }
         }
         fn validateSuccessionAdmissionEvent(
             self: *Self,
