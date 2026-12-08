@@ -91,4 +91,26 @@ if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
     cat report >&2
     exit 1
 fi
-printf 'check_added_lines.sh rejects added comments, std.meta.eql calls and stray raisers per file.\n'
+cat > runtime/native/tasks/writes.zig <<'ZIG'
+fn w(row: anytype, task: anytype) void {
+    const cut = row.cut;
+    _ = .{ .cut = cut };
+    row.cut = null;
+    task.blocker = .publication_refused;
+}
+ZIG
+printf 'fn w(row: anytype) void {\n    row.cut = null;\n}\n' > runtime/native/tasks/cut_refusals.zig
+printf 'fn v(row: anytype) void {\n    row.cut = null;\n}\n' > runtime/native/tasks/a_validation.zig
+git add -A
+git commit --quiet -m writers
+status=0
+bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
+expected='runtime/native/tasks/writes.zig:4: added refusal writer: row.cut = null;
+runtime/native/tasks/writes.zig:5: added refusal writer: task.blocker = .publication_refused;
+2 added lines break the added-lines rules.'
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh missed a refusal writer outside cut_refusals (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
+printf 'check_added_lines.sh rejects added comments, std.meta.eql calls, stray raisers and refusal writers per file.\n'

@@ -21,6 +21,10 @@ git diff -U0 --no-color --no-ext-diff --no-renames "$base" "$head" -- '*.zig' | 
     function raiser(path) {
         return path == "runtime/native/tasks/cut_refusals.zig" || path == "runtime/native/host.zig"
     }
+    function writer(body) {
+        return body ~ /^[A-Za-z_][A-Za-z0-9_.]*\.cut = / ||
+            body ~ /blocker = \.publication_refused/ || body ~ /cut_cancel_refused = /
+    }
     function depth(text, from,   count, i, c) {
         count = 0
         for (i = from; i <= length(text); i++) {
@@ -102,6 +106,8 @@ git diff -U0 --no-color --no-ext-diff --no-renames "$base" "$head" -- '*.zig' | 
                 key = call[i]
             } else if (body ~ /error\.PublicationRefused/ && product(file[i]) && !raiser(file[i]))
                 rule = "PublicationRefused raiser"
+            else if (writer(body) && product(file[i]) && file[i] !~ /(cut_refusals|validation)\.zig$/)
+                rule = "refusal writer"
             if (rule == "") continue
             if (removed[key] > 0) { removed[key]--; continue }
             printf "%s: added %s: %s\n", where[i], rule, body
