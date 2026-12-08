@@ -475,6 +475,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const pending = saved.pending orelse return false;
             return validateControllerOperation(self, a, value, pending, null, false);
         }
+        pub fn validateAbandonedRoot(self: *Self, a: std.mem.Allocator, value: state.Task) !void {
+            if (value.cancellation == null or value.cancellation_applied)
+                return error.InvalidArchive;
+            var saved = try rootOperation(self, a, value) orelse return error.InvalidArchive;
+            defer saved.deinit();
+            const row = saved.value;
+            if (row.pending == null) {
+                if (row.cut != null) return error.InvalidArchive;
+                return;
+            }
+            const refused = row.cut orelse return;
+            if (!refused.cancel) return error.InvalidArchive;
+        }
         pub fn validateControllerOperation(
             self: *Self,
             a: std.mem.Allocator,

@@ -15205,3 +15205,50 @@ test "root cut refusal: a resumed root's slot-key drop then transient refusal ke
     try expectPublishedUnder(&fixture, held);
     try std.testing.expectEqual(0, try s6bOverflowRows(&fixture, id));
 }
+
+fn s6bForgedRoot(
+    fixture: *ControllerMicroprogressFixture,
+    id: [16]u8,
+    row: native.testing.state.RootOperation,
+) !void {
+    var facts = try fixture.service.prepareWorkspaceValidation(id);
+    defer facts.deinit();
+    const store = &fixture.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const identity = native.testing.state.controllerExecutionIdentity(id);
+    const Row = native.testing.state.RootOperation;
+    try store.putTurnRecord(Row, "root_operation", identity, id, row);
+    const manifest = fixture.service.assets.manifest;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(manifest, &digest, .{});
+    const index = try store.archiveIndex(fixture.frame, id, .{
+        .digest = digest,
+        .bytes = manifest.len,
+    });
+    const records = index.records.items;
+    return fixture.service.validateWorkspaceRecordsPrepared(fixture.frame, id, records, &facts);
+}
+
+test "root cut refusal: an abandon whose final row keeps the refused cut fails validation" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try refusedOwner(&fixture, .{ .cut = .producer }, std.math.maxInt(u32));
+    const blocked = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    const refused = try rootRow(&fixture.namespace, fixture.frame, id);
+    try std.testing.expect(!refused.cut.?.cancel);
+    clearInjections();
+    _ = try fixture.service.requestCancel(fixture.frame, "forged-abandon", id, "stop");
+    const abandoned = try rootRow(&fixture.namespace, fixture.frame, id);
+    try std.testing.expectEqual(null, abandoned.pending);
+    try std.testing.expectEqual(null, abandoned.cut);
+    try s6bForgedRoot(&fixture, id, abandoned);
+    var stale = abandoned;
+    stale.execution_revision -= 1;
+    try std.testing.expectError(error.InvalidArchive, s6bForgedRoot(&fixture, id, stale));
+    var kept = abandoned;
+    kept.cut = refused.cut;
+    try std.testing.expectError(error.InvalidArchive, s6bForgedRoot(&fixture, id, kept));
+}

@@ -497,6 +497,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     for (validation.captured_reads[validation.captured_read..]) |read|
                         try validation.root_history.observeRead(read);
                     try validation.root_history.finish(validation.parent);
+                    if (validation.root_history.abandoned) try Controller.validateAbandonedRoot(
+                        validation.service,
+                        validation.a,
+                        validation.parent,
+                    );
                 }
                 fn workEvent(
                     validation: *@This(),

@@ -24578,3 +24578,51 @@ fn liftedImport(fixture: anytype) !void {
 test "L14 a lift written before an import validates on the importing binary" {
     try withContextOwner(liftedImport);
 }
+
+fn blockedAbandonForged(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "forged-abandon")).id;
+    try parkAtOuterOperation(service, a, task, id);
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 1 };
+    const refused = try pumpRefused(service, a, task, id);
+    try std.testing.expect(refused.outer_operation != null);
+    try std.testing.expect(!refused.cut.?.cancel);
+    _ = try service.workspaceControl(
+        a,
+        "forged-abandon-cancel",
+        task,
+        id,
+        refused.execution_revision,
+        refused.control_revision,
+        .{ .cancel = .{ .bytes = "stop" } },
+    );
+    const ended = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(refused.execution_revision + 1, ended.execution_revision);
+    try std.testing.expectEqual(null, ended.outer_operation);
+    try std.testing.expectEqual(null, ended.cut);
+    try service.validateWorkspace(a, task);
+    try forgedEarlierCut(service, a, refused, refused.cut.?, ended);
+    var blocking = refused.cut.?;
+    blocking.cancel = true;
+    try std.testing.expectError(
+        error.InvalidArchive,
+        forgedEarlierCut(service, a, refused, blocking, ended),
+    );
+}
+
+test "T-N3 an outer-and-cut-cleared cancel on a row the verdict blocks is rejected" {
+    try withContextOwner(blockedAbandonForged);
+}

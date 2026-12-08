@@ -199,7 +199,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
                 fn abandoned(ctx: *@This()) !bool {
                     const before = ctx.prior orelse return false;
-                    const issued = ctx.command orelse return false;
+                    const issued = ctx.command orelse return ctx.refusalAbandoned(before, 0);
+                    if (issued == .pump) return ctx.refusalAbandoned(before, 1);
                     if (issued != .control or issued.control.command != .cancel) return false;
                     if (before.outer_operation == null) return false;
                     const record = try ctx.cutOf(before) orelse return false;
@@ -211,16 +212,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const control = issued.control;
                     if (control.execution != before.execution_revision or
                         control.control != before.control_revision or
-                        ctx.item.execution_revision != before.execution_revision +| 1 or
                         ctx.item.control_revision != before.control_revision +| 1 or
-                        !contracts.eql(ctx.item.checkpoint, before.checkpoint) or
-                        ctx.item.guest_work != before.guest_work or
-                        ctx.item.guard != null or
-                        !contracts.eql(ctx.item.runtime, before.runtime) or
-                        ctx.item.realization_revision != before.realization_revision or
-                        !contracts.eql(ctx.item.runtime_capsule, before.runtime_capsule) or
-                        ctx.item.runtime_trace != before.runtime_trace or
-                        try ctx.cutOf(ctx.item) != null)
+                        !try ctx.abandonKeeps(before))
                         return error.InvalidArchive;
                     var expected = before.control;
                     if (expected.cancellation == null)
@@ -230,6 +223,45 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     expected.schedule = .queued;
                     if (!contracts.eql(expected, ctx.item.control)) return error.InvalidArchive;
                     return true;
+                }
+
+                fn refusalAbandoned(
+                    ctx: *@This(),
+                    before: state.WorkPublication,
+                    bump: u64,
+                ) !bool {
+                    if (bump != 0) {
+                        const selection = ctx.command.?.pump;
+                        if (selection.expected.execution_revision != before.execution_revision or
+                            selection.expected.control_revision != before.control_revision or
+                            !contracts.eql(
+                                try wp.identity(selection.expected.work, .work),
+                                ctx.item.work,
+                            )) return false;
+                    }
+                    const cancelling = before.control.cancellation != null and
+                        !before.control.cancellation_applied;
+                    if (!cancelling or ctx.item.outer_operation != null or
+                        ctx.item.control_revision != before.control_revision +| bump or
+                        !try ctx.abandonKeeps(before)) return false;
+                    var expected = before.control;
+                    expected.blocker = null;
+                    expected.schedule = .queued;
+                    return contracts.eql(expected, ctx.item.control);
+                }
+
+                fn abandonKeeps(ctx: *@This(), before: state.WorkPublication) !bool {
+                    return ctx.item.execution_revision == before.execution_revision +| 1 and
+                        contracts.eql(ctx.item.checkpoint, before.checkpoint) and
+                        ctx.item.guest_work == before.guest_work and
+                        ctx.item.guard == null and
+                        contracts.eql(ctx.item.observer, before.observer) and
+                        contracts.eql(ctx.item.outer_cursor, before.outer_cursor) and
+                        contracts.eql(ctx.item.runtime, before.runtime) and
+                        ctx.item.realization_revision == before.realization_revision and
+                        contracts.eql(ctx.item.runtime_capsule, before.runtime_capsule) and
+                        ctx.item.runtime_trace == before.runtime_trace and
+                        try ctx.cutOf(ctx.item) == null;
                 }
 
                 fn runtimeProgress(ctx: *@This()) !void {
