@@ -171,10 +171,36 @@ fn switchOn(
     relayed: *Relayed,
     reaper: *evaluator.Reaper,
 ) !void {
-    const host = try kosmos.Host.createWithChecks(a, capacities, input.checks);
-    var private: evaluator.Private = .{ .host = host };
-    var owned = false;
-    errdefer if (!owned) private.release() catch {};
+    var private: evaluator.Private = .{
+        .host = try kosmos.Host.createWithChecks(a, capacities, input.checks),
+    };
+    var claim: Claim = .{
+        .reference = .{ .digest = storage.digest(input.parked), .bytes = input.parked.len },
+        .provenance = input.provenance,
+    };
+    const driver = openParked(a, input, &private, &claim) catch |err| {
+        try private.release();
+        return err;
+    };
+    driver.own(private);
+    errdefer evaluator.discardOrReap(driver, reaper);
+    const decision = try driver.realize(
+        try driver.runtimeBinding(),
+        private.runtimes[1].?,
+        input.provenance,
+        relayed.owner(),
+    );
+    if (decision != .uncertain) try driver.discard();
+    try driver.destroy();
+}
+
+fn openParked(
+    a: std.mem.Allocator,
+    input: Input,
+    private: *evaluator.Private,
+    claim: *Claim,
+) !*evaluator.Driver {
+    const host = private.host.?;
     if (input.issuer) |issuer| {
         try Certification.attach(host, issuer);
         for (input.fences) |pair| try Certification.importFence(host, pair);
@@ -186,11 +212,7 @@ fn switchOn(
     const approval = try host.approval(target, a);
     const policy = approval.policy();
     try host.releasePrepared(try host.prepareWithRuntime(a, input.image.bytes, target, policy));
-    var claim: Claim = .{
-        .reference = .{ .digest = storage.digest(input.parked), .bytes = input.parked.len },
-        .provenance = input.provenance,
-    };
-    const driver = try evaluator.Driver.openCapsule(
+    return evaluator.Driver.openCapsule(
         a,
         host.package(),
         input.image,
@@ -201,17 +223,6 @@ fn switchOn(
         null,
         .parked,
     );
-    driver.own(private);
-    owned = true;
-    errdefer evaluator.endOrReap(driver, .discard, reaper) catch {};
-    const decision = try driver.realize(
-        try driver.runtimeBinding(),
-        target,
-        input.provenance,
-        relayed.owner(),
-    );
-    if (decision != .uncertain) try driver.discard();
-    try driver.destroy();
 }
 
 pub const Kind = enum { work, controller };

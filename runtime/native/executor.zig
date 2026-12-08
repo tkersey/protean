@@ -41,6 +41,7 @@ pub const transient = launch.transient;
 pub const referenceOf = launch.referenceOf;
 pub const Reaper = launch.Reaper;
 pub const endOrReap = launch.endOrReap;
+pub const discardOrReap = launch.discardOrReap;
 pub const Private = launch.Private;
 pub const EndEffect = launch.EndEffect;
 pub const Teardown = launch.Teardown;

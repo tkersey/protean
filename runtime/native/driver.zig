@@ -439,6 +439,10 @@ pub fn endOrReap(driver: *Driver, teardown: Teardown, reaper: *Reaper) !void {
     try driver.destroy();
 }
 
+pub fn discardOrReap(driver: *Driver, reaper: *Reaper) void {
+    endOrReap(driver, .discard, reaper) catch std.debug.assert(reaper.holds(driver));
+}
+
 const SegmentOrigin = struct {
     input: kosmos.Capsule.Reference,
     image: kosmos.Capsule.Reference,
@@ -885,24 +889,51 @@ pub const Driver = opaque {
         const owner = self.storage();
         if (owner.life != .live) return error.InvalidState;
         owner.segment_origin = null;
-        const approval = try owner.host().approval(selected, owner.parent);
-        const decision = try owner.host().realize(
-            owner.resident,
-            expected,
-            selected,
-            provenance,
-            publisher,
-            approval.policy(),
-        );
-        switch (decision) {
+        const args = .{ expected, selected, provenance, publisher };
+        const switched = switch (try self.call(realizeCall, args)) {
+            .ok => |value| value,
+            .refused => |refused| return self.raised(refused),
+        };
+        switch (switched.decision) {
             .committed => {
                 try self.clearReceipt();
-                owner.producer = approval.producer;
+                owner.producer = switched.producer;
             },
             .rejected => {},
             .uncertain => try self.discard(),
         }
-        return decision;
+        return switched.decision;
+    }
+    const Switched = struct {
+        decision: kosmos.Capsule.SwitchDecision,
+        producer: kosmos.ProducingRoot,
+    };
+    fn realizeCall(
+        self: *Driver,
+        expected: kosmos.Capsule.Binding,
+        selected: kosmos.RuntimeArtifact,
+        provenance: kosmos.Capsule.Provenance,
+        publisher: kosmos.Capsule.SwitchOwner,
+    ) kosmos.Failure!Switched {
+        const owner = self.storage();
+        const approval = try owner.host().approval(selected, owner.parent);
+        const policy = approval.policy();
+        return .{
+            .decision = try owner.host().realize(
+                owner.resident,
+                expected,
+                selected,
+                provenance,
+                publisher,
+                policy,
+            ),
+            .producer = approval.producer,
+        };
+    }
+    fn raised(self: *Driver, refused: Refused) kosmos.Failure {
+        if (refused.settlement) |held| if (self.settling()) |owner| owner.free(held);
+        const origin = refused.origin.kosmos;
+        return kosmos.Scope.reraise(origin.err, origin.reason);
     }
     fn clearReceipt(self: *Driver) !void {
         if (self.storage().attempt == .handed) try self.releaseHanded();
@@ -2227,11 +2258,11 @@ pub const Root = opaque {
         const reaper = &owner.roots.reaper;
         self.inherit(next);
         const moved = owner.driver.moveAttempt(next) catch |err| {
-            endOrReap(next, .discard, reaper) catch {};
+            discardOrReap(next, reaper);
             return err;
         };
         if (moved) |refused| {
-            endOrReap(next, .discard, reaper) catch {};
+            discardOrReap(next, reaper);
             return refused;
         }
         const previous = owner.driver;
