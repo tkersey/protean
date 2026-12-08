@@ -58,6 +58,18 @@ pub fn decide(service: anytype, a: std.mem.Allocator, publication: Driver.Public
     return decided;
 }
 
+pub fn refusal(decided: *const Decided, publication: Driver.Publication) ?Driver.Refused {
+    const cause = decided.cause orelse return null;
+    return .{
+        .origin = .{ .cut = .{
+            .cause = cause,
+            .name = decided.name,
+            .settles = Driver.rejectionSettles(publication.certified),
+        } },
+        .pair = if (publication.certified) |certified| certified.pair else null,
+    };
+}
+
 pub fn Result(comptime Types: type) type {
     return struct {
         output: ?contracts.Decoded(Types.Output) = null,
@@ -224,14 +236,7 @@ pub fn beginCut(
         if (staged and gate == .fenced) return .{ .hold = .certification_mismatch };
         return denied(gate);
     }
-    if (decided.cause) |cause| return .{ .refused = .{
-        .origin = .{ .cut = .{
-            .cause = cause,
-            .name = decided.name,
-            .settles = Driver.rejectionSettles(publication.certified),
-        } },
-        .pair = if (publication.certified) |certified| certified.pair else null,
-    } };
+    if (refusal(decided, publication)) |refused| return .{ .refused = refused };
     errdefer store.rollback();
     if (staged) try stage.consume(store, subject);
     return cut.take(gate.release, decided);

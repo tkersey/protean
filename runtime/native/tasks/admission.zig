@@ -1,11 +1,13 @@
 const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
+const evaluator = @import("protean_evaluator");
 const state = @import("../state.zig");
 const storage = @import("../store.zig");
 const root_turns = @import("../root_turns.zig");
 const discovery = @import("../discovery.zig");
 const construction = @import("../program_construction.zig");
+const cuts = @import("certified_publication.zig");
 const task_types = @import("types.zig");
 const Admission = task_types.Admission;
 const name = task_types.name;
@@ -99,6 +101,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             const outcome = publication.outcome;
             defer a.free(outcome);
+            if (try firstCut(self, a, root, publication)) |refused|
+                return Refusals.refuseFirst(self, refused);
             const checkpoint = publication.checkpoint;
             const resources = try a.alloc(state.Reference, self.profile.resources.len);
             defer a.free(resources);
@@ -122,6 +126,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 checkpoint,
                 outcome,
             );
+        }
+        fn firstCut(
+            self: *Self,
+            a: std.mem.Allocator,
+            root: *evaluator.Root,
+            publication: evaluator.Turned,
+        ) !?evaluator.Driver.Refused {
+            const published: evaluator.Driver.Publication = .{
+                .outcome = publication.outcome,
+                .checkpoint = publication.checkpoint,
+                .certified = publication.certified,
+                .owned = publication.owned,
+            };
+            var decided = try cuts.decide(self, a, published);
+            defer decided.deinit();
+            var refused = cuts.refusal(&decided, published) orelse return null;
+            refused.settlement = root.rejected(publication.certified);
+            return refused;
         }
         fn submissionProfileDigest(
             self: *Self,

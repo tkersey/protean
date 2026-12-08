@@ -2075,20 +2075,7 @@ pub const Root = opaque {
     }
     pub fn completed(self: *Root, output: std.mem.Allocator, turn: Request) !Stepped {
         try self.begin(turn);
-        const done = try self.drive(output, std.math.maxInt(u64)) orelse
-            return error.UnfinishedTurn;
-        if (done == .refused) return done;
-        const published = done.turned;
-        const cause = Driver.cutOf(published.owned) orelse return done;
-        output.free(published.outcome);
-        return .{ .refused = .{
-            .origin = .{ .cut = .{
-                .cause = cause,
-                .name = @errorName(Driver.failure(cause)),
-                .settles = Driver.rejectionSettles(published.certified),
-            } },
-            .settlement = self.rejected(published.certified),
-        } };
+        return try self.drive(output, std.math.maxInt(u64)) orelse error.UnfinishedTurn;
     }
     fn turnedOrFailed(self: *Root, stepped_value: Stepped) !Turned {
         return switch (stepped_value) {
