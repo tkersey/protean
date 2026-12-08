@@ -4900,6 +4900,17 @@ test "public session seals a waiting turn while another subject remains runnable
     try std.testing.expectEqual(expected, fixture.namespace.store.sealed_generation.?);
 }
 
+test "public session rounds a positive sub-millisecond idle wait up to a millisecond" {
+    const wait = native.Session(FairTypes).waitMilliseconds;
+    try std.testing.expectEqual(0, wait(.zero));
+    try std.testing.expectEqual(0, wait(.fromNanoseconds(-1)));
+    try std.testing.expectEqual(1, wait(.fromNanoseconds(1)));
+    try std.testing.expectEqual(1, wait(.fromMicroseconds(999)));
+    try std.testing.expectEqual(1, wait(.fromMilliseconds(1)));
+    try std.testing.expectEqual(2, wait(.fromMicroseconds(1001)));
+    try std.testing.expectEqual(std.math.maxInt(c_int), wait(.fromSeconds(1 << 40)));
+}
+
 test "public session batches pure quantum cuts up to the dispatch boundary" {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
