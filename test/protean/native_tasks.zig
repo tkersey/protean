@@ -7491,6 +7491,8 @@ const FairSchedulingFixture = struct {
         try std.testing.expect(try self.service.pump(self.frame) == .idle);
     }
     fn deinit(self: *@This()) void {
+        self.failing.fail_index = std.math.maxInt(usize);
+        self.failing.resize_fail_index = std.math.maxInt(usize);
         if (self.recovered_ready) self.recovered.deinit();
         if (self.resumed_second_ready) self.resumed_second.deinit();
         if (self.resumed_first_ready) self.resumed_first.deinit();
@@ -11270,6 +11272,8 @@ const ControllerMicroprogressFixture = struct {
     }
 
     fn deinit(self: *ControllerMicroprogressFixture) void {
+        self.failing.fail_index = std.math.maxInt(usize);
+        self.failing.resize_fail_index = std.math.maxInt(usize);
         if (self.retried_live) self.retried.deinit();
         if (self.restored_live) self.restored.deinit();
         if (self.imported_live) expectCleanup(self.imported.close(self.frame));
