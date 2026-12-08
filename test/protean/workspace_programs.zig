@@ -25204,7 +25204,7 @@ const s6c_faults = [_]S6cFault{
     .{ .err = error.RegistryFull, .drops = false, .expect = .transient },
 };
 
-const S6cSubject = enum { boot, residual, root };
+const S6cSubject = enum { boot, residual, root, guard };
 
 const S6cCell = struct {
     subject: S6cSubject,
@@ -25451,6 +25451,7 @@ fn s6cScenario(cell: S6cCell) !void {
         .boot => .boot_refused,
         .residual => .residual_refused,
         .root => .operator,
+        .guard => return error.NotAScenario,
     };
     try reconstructionContinuity(null, scenario);
     if (!s6c_cell.?.reached) return error.CellNotReached;
@@ -25460,7 +25461,57 @@ const s6c_residual_sites = [_]S6cSite{
     .adopt, .advance, .pump, .publish, .retain, .copy, .runtime,
 };
 
-test "WORK-C07 L6 no refusal escapes the pump: residual and boot cells" {
+fn s6cGuardCell(fixture: anytype) !void {
+    const cell = s6c_cell.?;
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    service.profile.semantic_construction.?.guard = true;
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "s6c-guard-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const id = try startedWork(service, a, task, start, "s6c-guard");
+    try guardCandidate(service, a, task, id, start.work.start.runtime.selected, "s6c-guard-own");
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    const quantum: u64 = if (cell.site == .runtime) 1 else 1048576;
+    for (0..1 << 12) |pumps| {
+        if (refusals.fired == cell.fires()) break;
+        const current = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expect(!current.terminal());
+        if (refusals.times == 0 and current.guard.?.candidate_segment != null) cell.inject();
+        const operation = try std.fmt.allocPrint(a, "s6c-guard-{d}", .{pumps});
+        _ = try service.workspacePump(a, operation, task, .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = current.execution_revision,
+                .control_revision = current.control_revision,
+            },
+            .base_quantum = quantum,
+        });
+    } else return error.FaultNotReached;
+    try std.testing.expect(!service.namespace.store.fenced);
+    const refused = (try service.workspaceWork(a, task, id)).value;
+    try s6cExpectRecord(refused.cut, cell);
+    refusals.* = .{};
+    if (cell.expect() == .deterministic) {
+        try std.testing.expectEqual(.publication_refused, refused.blocker.?);
+    } else {
+        try std.testing.expectEqual(null, refused.blocker);
+        _ = try pumpGuarded(service, a, task, id);
+    }
+    try service.validateWorkspace(a, task);
+}
+
+test "WORK-C07 L6 no refusal escapes the pump: residual, boot, controller root and guard cells" {
     var failed: u32 = 0;
     for (s6c_faults) |fault| {
         const boot: S6cCell = .{ .subject = .boot, .site = .publish, .fault = fault };
@@ -25480,6 +25531,19 @@ test "WORK-C07 L6 no refusal escapes the pump: residual and boot cells" {
             root.report(err);
             failed += 1;
         };
+        for ([_]S6cSite{ .observe, .runtime }) |site| {
+            const guard: S6cCell = .{ .subject = .guard, .site = site, .fault = fault };
+            s6c_cell = guard;
+            defer s6c_cell = null;
+            withContextOwner(struct {
+                fn run(fixture: anytype) !void {
+                    try s6cGuardCell(fixture);
+                }
+            }.run) catch |err| {
+                guard.report(err);
+                failed += 1;
+            };
+        }
     }
     try std.testing.expectEqual(0, failed);
 }
