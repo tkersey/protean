@@ -397,10 +397,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             before.value.outcome_kind == .cancelled)
                             return error.InvalidArchive;
                         ctx.expected = before.value;
-                        if (ctx.command) |selected| try ctx.selectedCommand(
-                            before,
-                            selected,
-                        ) else try ctx.progress(before);
+                        if (ctx.command) |selected| switch (selected) {
+                            .lift => |lift| try ctx.lifted(before, lift),
+                            else => try ctx.selectedCommand(before, selected),
+                        } else try ctx.progress(before);
                     } else {
                         try ctx.initialPublication();
                     }
@@ -500,6 +500,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     )) return error.InvalidArchive;
                 }
 
+                fn lifted(
+                    ctx: *@This(),
+                    before: state.ResidualPublication,
+                    lift: @FieldType(workspace.PublicationCommand, "lift"),
+                ) !void {
+                    if (lift.execution != before.value.execution_revision or
+                        lift.control != before.value.control_revision or
+                        !contracts.eql(ctx.value, before.value) or
+                        !contracts.eql(ctx.item.occurrence, before.occurrence))
+                        return error.InvalidArchive;
+                    const after = ctx.item.cut orelse return error.InvalidArchive;
+                    var row = state.ControllerResidualObservation.retained(ctx.value);
+                    const turn: cut_refusals.Turn = .{ .residual = &row };
+                    const Refusals = cut_refusals.Operations(Types, Self);
+                    try Refusals.liftAdmitted(ctx.self, ctx.parent, turn, before.cut, after);
+                }
+
                 fn selectedCommand(
                     ctx: *@This(),
                     before: state.ResidualPublication,
@@ -519,7 +536,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ) catch return error.InvalidArchive;
                     const abandoned = selected.residual.command == .cancel and
                         ctx.value.execution_revision != before.value.execution_revision and
-                        if (before.cut) |held| cut_refusals.abandonsRefused(held) else false;
+                        cut_refusals.Verdict.validate(before.cut, .{
+                            .cancelling = true,
+                            .cancel = false,
+                        }, .reopen) == .abandons;
                     if (abandoned) {
                         ctx.expected.execution_revision = std.math.add(
                             u64,
@@ -650,7 +670,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (!cut_refusals.refusalOf(before.cut, after) and
                         !cut_refusals.reopenOf(before.cut, after)) return error.InvalidArchive;
                     const held = ctx.value.blocker == .publication_refused;
-                    if (held != cut_refusals.residualBlocks(after)) return error.InvalidArchive;
+                    const facts: cut_refusals.Facts =
+                        .{ .cancelling = false, .cancel = after.cancel };
+                    const blocks = cut_refusals.Verdict.validate(after, facts, .refusal) == .blocks;
+                    if (held != blocks) return error.InvalidArchive;
                     return true;
                 }
 

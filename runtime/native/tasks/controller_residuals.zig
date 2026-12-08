@@ -379,14 +379,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var saved =
                 try record(self, state.ControllerResidual, a, "controller_residual", id, task_id);
             defer saved.deinit();
-            const value = saved.value;
+            var value = saved.value;
             if (execution != value.execution_revision or control != value.control_revision)
                 return error.StaleRevision;
             if (value.outcome_kind == .completed or value.outcome_kind == .failed or
                 value.outcome_kind == .cancelled)
                 return error.TerminalTask;
             const turn: cut_refusals.Turn = .{ .residual = &value };
-            if (command != .park) try Refusals.admit(self, parent.value, turn, command == .cancel);
+            const input: cut_refusals.Input = .{ .cancel_command = command == .cancel };
+            if (command != .park) try Refusals.admit(self, a, &parent.value, turn, input);
             const rearmed = try rearmControllerResidual(self, a, task_id, value, command);
             return commitResidualControl(
                 self,
@@ -541,8 +542,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.schedule = if (command == .park or refused) .parked else .queued;
             value.blocker = if (refused) .unavailable_environment else null;
             const subject: workspace.Subject = .{ .task = task_id, .residual = id };
-            const decided = try Refusals.current(self, parent, .{ .residual = &initial });
-            if (command == .cancel and cut_refusals.abandonsRefused(decided)) {
+            var row = initial;
+            const input: cut_refusals.Input = .{ .cancel_command = true };
+            const decided = try Refusals.current(self, parent, .{ .residual = &row }, input);
+            if (command == .cancel and cut_refusals.Verdict.plan(decided, .reopen) == .abandons) {
                 value.execution_revision = try std.math.add(u64, value.execution_revision, 1);
                 value.outer_operation = null;
                 value.cut = null;

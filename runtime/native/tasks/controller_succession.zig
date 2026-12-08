@@ -1,5 +1,6 @@
 const kosmos = @import("kosmos");
 const std = @import("std");
+const certification = @import("../certification.zig");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
@@ -73,6 +74,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var value = parent;
             value.revision = try std.math.add(u64, value.revision, 1);
             if (operation_value.diagnostic != null) value.controller_succession = null;
+            if (operation_value.diagnostic != null and value.blocker == .publication_refused)
+                value.blocker = null;
             const parked = operation_value.diagnostic != null and
                 operation_value.operator_admission != null and
                 parent.cancellation == null;
@@ -401,6 +404,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_value: state.ControllerSuccession,
             refused: evaluator.Driver.Refused,
         ) !Step {
+            const transient = switch (refused.origin) {
+                .kosmos => |failure| certification.cutClass(failure.err) == .transient,
+                .cut => false,
+            };
+            if (transient and refused.settlement == null)
+                return Refusals.refuseBoot(self, a, parent, operation_value, refused);
             const failure = Refusals.refuseFirst(self, refused);
             if (store(self).fenced) return failure;
             const report: kosmos.Report = switch (refused.origin) {

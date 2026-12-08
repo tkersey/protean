@@ -332,9 +332,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             publication_command: workspace.PublicationCommand,
         ) !Admission {
             var value = initial;
-            const refused = try Refusals.current(self, parent, .{ .work = &value });
+            const turn: cut_refusals.Turn = .{ .work = &value };
+            const refused = try Refusals.current(self, parent, turn, .{ .cancel_command = true });
             if (command == .cancel and value.outer_operation != null and
-                cut_refusals.abandonsRefused(refused))
+                cut_refusals.Verdict.plan(refused, .reopen) == .abandons)
                 return Refusals.abandonWork(
                     self,
                     a,
@@ -464,17 +465,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try requireCustody(self, a, task_id, work_id);
             var saved = try self.workspaceWork(a, task_id, work_id);
             defer saved.deinit();
-            const value = saved.value;
+            var value = saved.value;
             if (value.execution_revision != expected_execution or
                 value.control_revision != expected_control)
                 return error.StaleRevision;
             if (value.terminal()) return error.InvalidState;
             if (command != .park) try Refusals.admit(
                 self,
-                parent.value,
+                a,
+                &parent.value,
                 .{ .work = &value },
-                command == .cancel or command == .cancel_unknown or
-                    (value.cancellation != null and !value.cancellation_applied),
+                .{ .cancel_command = command == .cancel or command == .cancel_unknown },
             );
             if (command == .cancel_unknown) return cancelUnknownChild(
                 self,

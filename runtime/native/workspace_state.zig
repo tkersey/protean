@@ -537,6 +537,7 @@ pub const PublicationCommand = union(enum) {
     realize_controller: ControllerRealization,
     stop_observing: contracts.workspace.Expected,
     residual: struct { execution: u64, control: u64, command: ResidualCommand },
+    lift: struct { execution: u64, control: u64 },
     build,
     specialize: struct { program: state.Digest, hooks: contracts.workspace.RuntimeHooks = .{} },
     semantic: struct {

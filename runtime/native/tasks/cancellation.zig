@@ -70,7 +70,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 break :compatible true;
             };
             if (needs_cancellation and executable and !value.terminal())
-                try Refusals.gateCancel(self, a, value);
+                try Refusals.gateCancel(self, a, &value);
             var cleanup: ArrayList(workspace.Subject) = .empty;
             defer cleanup.deinit(a);
             if (needs_cancellation) {
@@ -257,9 +257,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try compatible(self, value);
             if (value.revision != expected) return error.StaleRevision;
             if (value.terminal()) return error.TerminalTask;
-            try Refusals.gateResume(self, a, value);
+            try Refusals.gateResume(self, a, &value);
             var root = try Refusals.reopenRoot(self, a, value);
             defer if (root) |*held| held.deinit();
+            var boot = try Refusals.reopenBoot(self, a, value);
+            defer if (boot) |*held| held.deinit();
             try ensureOwnershipCapacity(self, task_id);
             const rearmed = try resumedOccurrence(self, a, value);
             const children = try workspaceIds(self, a, task_id);
@@ -278,6 +280,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 )) try eligible.append(a, .{ .task = task_id, .work = child_id });
             }
             try appendControllerResiduals(self, a, task_id, &eligible);
+            for (eligible.items[1..]) |child| try Refusals.liftSubject(self, a, &value, child);
+            const previous = value.revision;
             value.revision = try std.math.add(u64, value.revision, 1);
             value.schedule = .queued;
             value.blocker = null;
@@ -290,6 +294,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 task_id,
                 pending,
             );
+            if (boot) |held| try store(self).putRecord(
+                state.ControllerSuccession,
+                "controller_succession",
+                held.value.id,
+                task_id,
+                held.value,
+            );
             const reopened = if (root) |held| held.value else null;
             try Refusals.reopenTurns(self, a, &value, reopened, &eligible);
             const admitted =
@@ -298,7 +309,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self,
                 a,
                 value,
-                expected,
+                previous,
                 "task.resume",
                 .preserve,
                 eligible.items,

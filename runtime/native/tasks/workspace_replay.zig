@@ -236,9 +236,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             if ((try validation.replies.getOrPut(reply.id)).found_existing)
                                 return error.InvalidArchive;
                         }
-                    } else if (event_value.workspace_command != null or
-                        (event_value.kind != .workspace_read and
-                            event_value.controller_read != null))
+                    } else if (event_value.workspace_command) |ref| {
+                        // Only an owner's lift of a refusal record rides a progress event.
+                        if (event_value.kind != .workspace_progress or
+                            event_value.controller_read != null) return error.InvalidArchive;
+                        command.* = try contracts.decodeOwned(
+                            workspace.PublicationCommand,
+                            validation.a,
+                            try store(validation.service).object(validation.a, ref, null),
+                        );
+                        if (command.*.?.value != .lift) return error.InvalidArchive;
+                    } else if (event_value.kind != .workspace_read and
+                        event_value.controller_read != null)
                         return error.InvalidArchive;
                 }
                 fn residualEvents(

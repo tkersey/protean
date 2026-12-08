@@ -226,7 +226,7 @@ pub fn Connection(comptime Types: type) type {
             const kind = failureKind(err);
             if (kind == .PublicationRefused) {
                 const record = client.refusal();
-                const recovery = if (record.cancel) "change_premises" else failureRecovery(kind);
+                const recovery = client.refusalHint();
                 var failure = try protocol.failure(a, request.id, kind, recovery);
                 const details = failure.object.getPtr("error").?.object.getPtr("data").?;
                 try json.put(a, details, "refusal", try client_api.refusalJson(a, record));

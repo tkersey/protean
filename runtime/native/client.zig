@@ -178,7 +178,7 @@ pub fn Client(comptime Types: type) type {
             );
             if (repairHint(task.blocker)) |hint|
                 try json.put(a, &result, "repair_hint", json.string(hint));
-            if (task.blocker == .publication_refused) if (try self.cutRefusal(a, id)) |held|
+            if (task.blocker == .publication_refused) if (try self.cutRefusal(a, task)) |held|
                 try json.put(a, &result, "refusal", held);
             try json.put(
                 a,
@@ -572,9 +572,25 @@ pub fn Client(comptime Types: type) type {
         pub fn refusal(self: *Self) state.CutRecord {
             return self.service.scheduling.cut_refusal;
         }
-        fn cutRefusal(self: *Self, a: std.mem.Allocator, id: state.TaskId) !?json.Value {
-            const identity = state.controllerExecutionIdentity(id);
+        /// The recovery of the last refusal: a cancel of a subject whose cancel would itself
+        /// be refused cannot recover it.
+        pub fn refusalHint(self: *Self) []const u8 {
+            if (self.service.scheduling.cut_cancel_refused) return "change_premises";
+            return "cancel_or_change_premises";
+        }
+        fn cutRefusal(self: *Self, a: std.mem.Allocator, task: state.Task) !?json.Value {
             const store = &self.service.namespace.store;
+            if (task.controller_succession) |boot| {
+                const kind = "controller_succession";
+                const bytes = try store.recordBytes(a, kind, boot, task.id) orelse return null;
+                defer a.free(bytes);
+                var saved = try contracts.decodeOwned(state.ControllerSuccession, a, bytes);
+                defer saved.deinit();
+                const record = saved.value.cut orelse return null;
+                if (record.class != null) return try refusalJson(a, record);
+            }
+            const id = task.id;
+            const identity = state.controllerExecutionIdentity(id);
             const bytes = try store.recordBytes(a, "root_operation", identity, id) orelse
                 return null;
             defer a.free(bytes);

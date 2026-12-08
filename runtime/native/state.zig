@@ -318,6 +318,7 @@ pub const ControllerSuccession = struct {
         event: u64,
         occurrence: @import("occurrence.zig").Occurrence,
     } = null,
+    cut: ?CutRecord = null,
 };
 pub const ControllerAdoptionRequest = struct {
     method: Method = .adopt,

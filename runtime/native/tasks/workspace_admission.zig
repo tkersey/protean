@@ -528,6 +528,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     });
                     try ctx.publicationShape();
                     const request = switch (ctx.command) {
+                        .lift => return error.InvalidArchive,
                         .realize_controller => |selection| try ctx.requestRealizeController(
                             selection,
                         ),

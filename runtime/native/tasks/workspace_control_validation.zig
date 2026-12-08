@@ -123,6 +123,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.command,
                     )) return ctx.cutTransition();
                     if (try ctx.abandoned()) return;
+                    if (try ctx.lifted()) return;
 
                     ctx.execution_changed =
                         if (ctx.prior) |before|
@@ -169,13 +170,43 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     );
                 }
 
+                fn lifted(ctx: *@This()) !bool {
+                    const issued = ctx.command orelse return false;
+                    const lift = switch (issued) {
+                        .lift => |selected| selected,
+                        else => return false,
+                    };
+                    const before = ctx.prior orelse return error.InvalidArchive;
+                    if (lift.execution != before.execution_revision or
+                        lift.control != before.control_revision or
+                        ctx.item.execution_revision != before.execution_revision or
+                        ctx.item.control_revision != before.control_revision)
+                        return error.InvalidArchive;
+                    var after = try ctx.observation(ctx.item);
+                    defer after.deinit();
+                    var prior = try ctx.observation(before);
+                    defer prior.deinit();
+                    const record = after.value.work.cut orelse return error.InvalidArchive;
+                    var unlifted = after.value;
+                    unlifted.work.cut = prior.value.work.cut;
+                    unlifted.work.event_watermark = prior.value.work.event_watermark;
+                    if (!contracts.eql(unlifted, prior.value)) return error.InvalidArchive;
+                    const turn: cut_refusals.Turn = .{ .work = &after.value.work };
+                    const prior_cut = prior.value.work.cut;
+                    try Refusals.liftAdmitted(ctx.self, ctx.parent, turn, prior_cut, record);
+                    return true;
+                }
+
                 fn abandoned(ctx: *@This()) !bool {
                     const before = ctx.prior orelse return false;
                     const issued = ctx.command orelse return false;
                     if (issued != .control or issued.control.command != .cancel) return false;
                     if (before.outer_operation == null) return false;
                     const record = try ctx.cutOf(before) orelse return false;
-                    if (!cut_refusals.abandonsRefused(record)) return false;
+                    const facts: cut_refusals.Facts =
+                        .{ .cancelling = true, .cancel = record.cancel };
+                    if (cut_refusals.Verdict.validate(record, facts, .reopen) != .abandons)
+                        return false;
                     if (ctx.item.outer_operation != null) return false;
                     const control = issued.control;
                     if (control.execution != before.execution_revision or
@@ -553,6 +584,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .semantic,
                         .residual,
                         .realize_controller,
+                        .lift,
                         => return error.InvalidArchive,
                         .guard, .unguard => try ctx.commandGuard(decoded),
                         .realize => |selection| try ctx.commandRealize(selection),
@@ -661,13 +693,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     record: state.CutRecord,
                     moment: cut_refusals.Moment,
                 ) bool {
-                    const case: cut_refusals.Case = .{
-                        .record = record,
+                    const facts: cut_refusals.Facts = .{
                         .cancelling = ctx.actual.cancellation != null and
                             !ctx.actual.cancellation_applied,
                         .cancel = record.cancel,
                     };
-                    return cut_refusals.verdict(case, moment) == .blocks;
+                    return cut_refusals.Verdict.validate(record, facts, moment) == .blocks;
                 }
 
                 fn cutOf(ctx: *@This(), publication: state.WorkPublication) !?state.CutRecord {

@@ -1029,12 +1029,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var work = try runtimeWork(self, a, task_id, command.expected);
             defer work.deinit();
             if (work.value.terminal()) return error.InvalidState;
-            try Refusals.admit(
-                self,
-                parent.value,
-                .{ .work = &work.value },
-                work.value.cancellation != null and !work.value.cancellation_applied,
-            );
+            try Refusals.admit(self, a, &parent.value, .{ .work = &work.value }, .{});
             if (workspaceParentStopped(self, parent.value) and
                 work.value.cancellation == null) return error.InvalidState;
             if (try queueControllerTrial(
@@ -1486,13 +1481,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer a.free(bytes);
                 decoded = try contracts.decodeOwned(data.invocation.Control, a, bytes);
                 control = decoded.?.value;
-                if (cut_refusals.verdict(.{
-                    .record = try Refusals.current(self, parent, .{ .work = &initial }),
-                    .cancelling = initial.cancellation != null and !initial.cancellation_applied,
-                    .cancel = control == .cancel,
-                    .quantum = pending.guest_quantum,
-                    .sliced = driver.sliced(),
-                }, .reopen) == .abandons) {
+                var row = initial;
+                const scoped = try Refusals.current(self, parent, .{ .work = &row }, .{
+                    .turn_cancel = control == .cancel,
+                    .in_flight = pending.guest_quantum != 0 and driver.sliced(),
+                });
+                if (cut_refusals.Verdict.plan(scoped, .reopen) == .abandons) {
                     var restarted = initial;
                     restarted.outer_operation = null;
                     restarted.cut = null;

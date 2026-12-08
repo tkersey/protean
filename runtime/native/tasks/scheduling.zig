@@ -250,7 +250,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try subjectAdd(self, .{ .task = parent.id, .residual = id });
                 } else if (!state.Blocker.certification(residual.blocker) and
                     parent.cancellation != null and
-                    try residualCancellationPending(self, a, parent.id, id))
+                    try residualCancellationPending(self, a, parent, residual))
                 {
                     const operation_id = try std.fmt.allocPrint(a, "residual-cancel-{s}-{d}", .{
                         std.fmt.bytesToHex(id, .lower),
@@ -268,6 +268,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .{ .cancel = parent.cancellation.? },
                     ) catch |err| switch (err) {
                         error.UnsettledOccurrence => continue,
+                        error.PublicationRefused => {
+                            try Refusals.cleanupBlocked(self, a, parent, residual);
+                            return true;
+                        },
                         else => return err,
                     };
                     return true;
@@ -278,9 +282,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn residualCancellationPending(
             self: *Self,
             a: std.mem.Allocator,
-            task_id: state.TaskId,
-            id: state.Digest,
+            parent: state.Task,
+            residual: state.ControllerResidual,
         ) !bool {
+            const task_id = parent.id;
+            const id = residual.id;
+            var row = residual;
+            const scoped = try Refusals.current(self, parent, .{ .residual = &row }, .{});
             var query = try store(self).database.prepare(
                 "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
                     "ERE e.task=? ORDER BY e.seq DESC",
@@ -292,6 +300,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var saved = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
                 defer saved.deinit();
                 if (saved.value.kind == .cancellation_requested) return true;
+                if (saved.value.kind == .blocked and
+                    try Refusals.cleanupRecorded(saved.value, residual, scoped.record))
+                    return false;
                 if (saved.value.kind == .reconciled) {
                     var data_value = try json.parse(a, saved.value.data.bytes, .{});
                     defer data_value.deinit();
@@ -374,10 +385,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (try rootOperation(self, a, value)) |held| {
                     var saved = held;
                     defer saved.deinit();
-                    const cut = try Refusals.current(self, value, .{ .root = &saved.value });
-                    const case: cut_refusals.Case =
-                        .{ .record = cut, .cancelling = true, .cancel = cut.cancel };
-                    if (cut_refusals.verdict(case, .reopen) == .abandons)
+                    var lifted = value;
+                    const root: cut_refusals.Turn = .{ .root = &saved.value };
+                    const cut = try Refusals.scope(self, a, &lifted, root, .{});
+                    if (cut_refusals.Verdict.plan(cut, .reopen) == .abandons)
                         return Refusals.abandonRoot(self, a, value, saved.value, .{
                             .settlement = null,
                             .settling = null,

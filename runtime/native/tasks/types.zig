@@ -180,6 +180,8 @@ pub const Scheduling = struct {
     resident_opens: u64 = 0,
     owner_step_ns_max: u64 = 0,
     cut_refusal: state.CutRecord = .{ .premises = @splat(0) },
+    /// A cancel of the refused subject would itself be refused.
+    cut_cancel_refused: bool = false,
     fence_decided: bool = false,
 };
 pub const attempts_count_default: u32 = 32;
