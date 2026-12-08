@@ -13686,10 +13686,14 @@ test "root cut refusal: the resume that reaches the reopen limit is refused" {
     }
     var parked = try fixture.service.task(frame, id);
     defer parked.deinit();
-    for (0..2) |_| try std.testing.expectError(
-        error.PublicationRefused,
-        fixture.service.resumeTask(frame, "reopen-limit", id, parked.value.revision),
-    );
+    for (0..2) |_| {
+        var current = try fixture.service.task(frame, id);
+        defer current.deinit();
+        try std.testing.expectError(
+            error.PublicationRefused,
+            fixture.service.resumeTask(frame, "reopen-limit", id, current.value.revision),
+        );
+    }
     var blocked = try fixture.service.task(frame, id);
     defer blocked.deinit();
     try std.testing.expectEqual(.publication_refused, blocked.value.blocker.?);

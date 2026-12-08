@@ -255,9 +255,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer decoded.deinit();
             var value = decoded.value;
             try compatible(self, value);
-            try Refusals.gateResume(self, a, value);
             if (value.revision != expected) return error.StaleRevision;
             if (value.terminal()) return error.TerminalTask;
+            try Refusals.gateResume(self, a, value);
             var root = try Refusals.reopenRoot(self, a, value);
             defer if (root) |*held| held.deinit();
             try ensureOwnershipCapacity(self, task_id);
