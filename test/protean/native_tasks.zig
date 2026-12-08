@@ -15245,3 +15245,39 @@ test "root cut refusal: an abandon whose final row keeps the refused cut fails v
     kept.cut = refused.cut;
     try std.testing.expectError(error.InvalidArchive, s6bForgedRoot(&fixture, id, kept));
 }
+
+fn s6bParkedRefusal(site: evaluator.RefusalSite, err: kosmos.Error, times: u32) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    const id = try legacyPark(&fixture);
+    try resumeParked(&fixture.service, fixture.frame, id);
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    try std.testing.expect(fixture.service.active.?.root_control != null);
+    const parked = try rootRow(&fixture.namespace, fixture.frame, id);
+    evaluator.kosmos_refusals = .{ .err = err, .times = times, .site = site };
+    try fixture.service.park(fixture.frame);
+    try std.testing.expectEqual(times, evaluator.kosmos_refusals.fired);
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    const row = try rootRow(&fixture.namespace, fixture.frame, id);
+    const record = row.cut.?;
+    try std.testing.expectEqual(.transient, record.class.?);
+    try std.testing.expectEqualStrings(@errorName(err), record.@"error".text());
+    try std.testing.expect(contracts.eql(parked.pending, row.pending));
+    clearInjections();
+    var refused = try fixture.service.task(fixture.frame, id);
+    defer refused.deinit();
+    if (refused.value.schedule == .parked)
+        _ = try fixture.service.resumeTask(fixture.frame, "s6b-resume", id, refused.value.revision);
+    const settled = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(null, settled.blocker);
+}
+
+test "root cut refusal: retainCapsule OutOfMemory twice at a suspend is a refusal value" {
+    try s6bParkedRefusal(.retain, error.OutOfMemory, 2);
+}
+
+test "root cut refusal: copyRecord RegistryFull at a suspend keeps the slot and retries" {
+    try s6bParkedRefusal(.copy, error.RegistryFull, 1);
+}
