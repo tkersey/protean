@@ -727,7 +727,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     attempt,
                     pending.omission,
                     self.execution(.{ .task = parent.id, .work = value.id }, revision),
-                    self.roots.reaper(),
                 );
             } else blk: {
                 const checkpoint = try store(self).object(a, value.checkpoint, null);

@@ -13196,7 +13196,12 @@ fn blockedTurn(fixture: *ControllerMicroprogressFixture, id: [16]u8) !native.tes
     return error.TurnNotBlocked;
 }
 
-const Injected = union(enum) { cut: evaluator.Cut, kosmos: kosmos.Error, pump: kosmos.Error };
+const Injected = union(enum) {
+    cut: evaluator.Cut,
+    kosmos: kosmos.Error,
+    pump: kosmos.Error,
+    adopt: kosmos.Error,
+};
 
 fn refusedOwner(fixture: *ControllerMicroprogressFixture, injected: Injected, times: u32) ![16]u8 {
     try legacyOwner(fixture);
@@ -13205,6 +13210,7 @@ fn refusedOwner(fixture: *ControllerMicroprogressFixture, injected: Injected, ti
         .cut => |cause| evaluator.refusals = .{ .cause = cause, .times = times },
         .kosmos => |err| evaluator.kosmos_refusals = .{ .err = err, .times = times },
         .pump => |err| evaluator.kosmos_refusals = .{ .err = err, .times = times, .site = .pump },
+        .adopt => |err| evaluator.kosmos_refusals = .{ .err = err, .times = times, .site = .adopt },
     }
     try resumeParked(&fixture.service, fixture.frame, id);
     return id;
@@ -13532,6 +13538,57 @@ test "root cut refusal: a Capacity drop at a pump retries and keeps the reopened
     defer clearInjections();
     const id = try refusedOwner(&fixture, .{ .pump = error.Capacity }, 1);
     try expectDroppedPublication(&fixture, id);
+}
+
+fn refusedCut(fixture: *ControllerMicroprogressFixture, id: [16]u8) !native.testing.state.CutRecord {
+    for (0..4096) |_| {
+        for (fixture.service.runnable.items(.until)) |*until| until.* = 0;
+        _ = try fixture.service.pump(fixture.frame);
+        if ((try rootRow(&fixture.namespace, fixture.frame, id)).cut) |cut| return cut;
+    }
+    return error.TurnNotRefused;
+}
+
+test "root cut refusal: a transient refusal at the restore's adopt retries under the slot's key" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try refusedOwner(&fixture, .{ .adopt = error.Busy }, 1);
+    const held = try heldAttempt(&fixture, id);
+    const cut = try refusedCut(&fixture, id);
+    try std.testing.expectEqual(1, injectedFired());
+    try std.testing.expectEqual(1, cut.refusals);
+    try std.testing.expectEqual(.transient, cut.class.?);
+    try std.testing.expectEqualStrings("Busy", cut.@"error".text());
+    const parked = (try rootRow(&fixture.namespace, fixture.frame, id)).pending.?.attempt.?;
+    try std.testing.expectEqual(held.key.issuer, parked.issuer);
+    try std.testing.expectEqual(held.key.sequence, parked.sequence);
+    try expectUnsettled(&fixture, held);
+    const settled = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(null, settled.blocker);
+    try std.testing.expectEqual(1, settled.execution_revision);
+    try expectPublishedUnder(&fixture, held);
+}
+
+test "root cut refusal: a deterministic refusal at the restore's adopt blocks and settles once" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try refusedOwner(&fixture, .{ .adopt = error.InvalidInput }, 1);
+    const held = try heldAttempt(&fixture, id);
+    const blocked = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(1, injectedFired());
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    const row = try rootRow(&fixture.namespace, fixture.frame, id);
+    try std.testing.expectEqual(.deterministic, row.cut.?.class.?);
+    try std.testing.expectEqualStrings("InvalidInput", row.cut.?.@"error".text());
+    try std.testing.expectEqual(null, row.pending.?.attempt);
+    const owner = fixture.service.certifier.?;
+    const after = try owner.pairState(held.pair);
+    try std.testing.expectEqual(held.before.ordinal + 1, after.ordinal);
+    try std.testing.expectEqual(held.before.refusals + 1, after.refusals);
+    for (try owner.jobs(fixture.frame)) |job|
+        try std.testing.expect(!contracts.eql(job.key, held.key));
 }
 
 fn expectDroppedPublication(fixture: *ControllerMicroprogressFixture, id: [16]u8) !void {

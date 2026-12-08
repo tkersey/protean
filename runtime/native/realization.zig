@@ -200,7 +200,6 @@ fn switchOn(
         null,
         null,
         .parked,
-        reaper,
     );
     driver.own(private);
     owned = true;

@@ -334,7 +334,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 attempt,
                 pending.omission,
                 self.execution(.{ .task = value.task, .work = value.id }, revision),
-                self.roots.reaper(),
             );
         }
         pub fn workspaceResident(
