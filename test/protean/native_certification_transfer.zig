@@ -1261,14 +1261,15 @@ test "native_certification. placement carries a selection made before settlement
     try std.testing.expect((try owner.ledger(task)).outstanding.empty());
     destination.namespace.store.rollback();
     try std.testing.expectEqual(selected.key, (try owner.ledger(task)).outstanding);
-    try destination.namespace.store.begin();
-    try owner.retireAttempt(subject, choice);
-    try destination.namespace.commit("test.turn-writer");
-    const returned = try owner.ledger(task);
-    try std.testing.expect(returned.outstanding.empty());
-    try std.testing.expectEqual(0, returned.reserved);
-    try std.testing.expectEqual(0, returned.spent);
-    try std.testing.expectEqual(null, try owner.selection(task));
+    const next = for (0..8) |_| {
+        owner.frozen = owner.now() + 100 * std.time.ns_per_s;
+        if (try owner.adaptive(subject, any_pair, 1, owner.now())) |key| break key;
+    } else return error.CarriedSelectionHeld;
+    const replaced = try owner.ledger(task);
+    try std.testing.expectEqual(certification.Id.of(next), replaced.outstanding);
+    try std.testing.expectEqual(1, replaced.reserved);
+    try std.testing.expectEqual(0, replaced.spent);
+    try std.testing.expectEqual(replaced.outstanding, (try owner.selection(task)).?.key);
 }
 
 const Moving = struct { subject: p.Subject, key: certification.Id, pair: certification.Pair };
