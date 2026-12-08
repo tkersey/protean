@@ -10021,7 +10021,7 @@ test "native_certification. T-N2 a sliced work's transient plan makes no Kosmos 
 }
 
 const s6c_work_sites = [_]evaluator.RefusalSite{
-    .advance, .adopt, .pump, .publish, .retain, .copy,
+    .advance, .adopt, .pump, .publish, .retain, .copy, .runtime,
 };
 
 fn s6cWork(
@@ -10068,7 +10068,7 @@ fn s6cWorkReach(
     const parked = restored orelse try parkWorkspaceTurn(service, owned);
     const started: Started = .{ .task = parked.task, .work = parked.work };
     evaluator.kosmos_refusals = cell.injection();
-    if (cell.site == .retain or cell.site == .copy) {
+    if (cell.site == .retain or cell.site == .copy or cell.site == .runtime) {
         try s6cPumpQuantum(service, scratch, try s6cWork(service, scratch, started), 1);
         return started;
     }

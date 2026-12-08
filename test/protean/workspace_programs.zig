@@ -25323,7 +25323,7 @@ fn s6cPumpResidual(fixture: anytype, frame: std.mem.Allocator, id: [32]u8, fires
 fn s6cResidualReach(fixture: anytype, frame: std.mem.Allocator, id: [32]u8, cell: S6cCell) !void {
     const service = fixture.service;
     switch (cell.site) {
-        .retain, .copy => {
+        .retain, .copy, .runtime => {
             cell.inject();
             try service.park(frame);
         },
@@ -25338,7 +25338,7 @@ fn s6cResidualReach(fixture: anytype, frame: std.mem.Allocator, id: [32]u8, cell
             cell.inject();
             try s6cPumpResidual(fixture, frame, id, cell.fires());
         },
-        .snapshot, .runtime, .observe, .capsule, .take => return error.FaultNotReached,
+        .snapshot, .observe, .capsule, .take => return error.FaultNotReached,
     }
 }
 
@@ -25456,7 +25456,9 @@ fn s6cScenario(cell: S6cCell) !void {
     if (!s6c_cell.?.reached) return error.CellNotReached;
 }
 
-const s6c_residual_sites = [_]S6cSite{ .adopt, .advance, .pump, .publish, .retain, .copy };
+const s6c_residual_sites = [_]S6cSite{
+    .adopt, .advance, .pump, .publish, .retain, .copy, .runtime,
+};
 
 test "WORK-C07 L6 no refusal escapes the pump: residual and boot cells" {
     var failed: u32 = 0;

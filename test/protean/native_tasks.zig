@@ -15548,12 +15548,14 @@ pub fn s6cExpectRecord(record: anytype, cell: S6cCell) !void {
     }
 }
 
-const s6c_root_sites = [_]evaluator.RefusalSite{ .adopt, .pump, .publish, .retain, .copy };
+const s6c_root_sites = [_]evaluator.RefusalSite{
+    .adopt, .pump, .publish, .retain, .copy, .runtime,
+};
 
 fn s6cRootReach(fixture: *ControllerMicroprogressFixture, id: [16]u8, cell: S6cCell) !void {
     const frame = fixture.frame;
     switch (cell.site) {
-        .retain, .copy => {
+        .retain, .copy, .runtime => {
             try resumeParked(&fixture.service, frame, id);
             try std.testing.expectEqual(.progressed, try fixture.service.pump(frame));
             try std.testing.expect(fixture.service.active.?.root_control != null);
@@ -15568,7 +15570,7 @@ fn s6cRootReach(fixture: *ControllerMicroprogressFixture, id: [16]u8, cell: S6cC
                 _ = try fixture.service.pump(frame);
             } else return error.FaultNotReached;
         },
-        .snapshot, .runtime, .observe, .capsule, .take => return error.FaultNotReached,
+        .snapshot, .observe, .capsule, .take => return error.FaultNotReached,
     }
 }
 
