@@ -5368,7 +5368,7 @@ test "workspace commands keep a refused turn's count and class across guest prog
     try withContextOwner(progressKeepsRefusal);
 }
 
-test "workspace validation refuses a cut record changed outside a resume or refusal" {
+test "workspace commands validation refuses a cut record changed outside a resume or refusal" {
     try withContextOwner(forgedCutWork);
 }
 
