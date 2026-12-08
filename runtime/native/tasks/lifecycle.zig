@@ -75,7 +75,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer if (self.owns_roots) self.roots.close() catch |err| {
                 std.log.err("unpublished program cleanup failed: {s}", .{@errorName(err)});
             };
-            self.realizations = try @import("../realization.zig").Realizations.create(a, io);
+            const Realizations = @import("../realization.zig").Realizations;
+            self.realizations = try Realizations.create(a, io, roots.reaper());
             errdefer self.realizations.destroy(a);
             const certifier = try a.create(certification.Owner);
             errdefer a.destroy(certifier);

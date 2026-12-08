@@ -689,7 +689,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const input = try view.input(self, a, eligible);
             defer freeInput(a, input);
             var direct: Direct = .{ .service = self, .a = a, .order = order, .view = &view };
-            const outcome = realization.realize(self.allocator, input, direct.relay());
+            const reaper = self.roots.reaper();
+            const outcome = realization.realize(self.allocator, input, direct.relay(), reaper);
             if (outcome == .decided and outcome.decided.decision == .uncertain)
                 try Lifecycle.retireOwned(self, a, view.subject(), task_types.owns);
             return conclude(outcome, direct.admitted);

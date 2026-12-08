@@ -336,11 +336,40 @@ const Ending = struct {
     program: bool,
 };
 const Life = union(enum) { live, ending: Ending, ended };
+/// The end effects after the surrender, in the order `end` runs them.
+pub const EndEffect = enum { teardown, release, private };
+/// Fails an end effect before its Kosmos call, so `end` resumes there.
 pub threadlocal var teardown_faults: if (watching) struct {
     err: anyerror = error.Busy,
+    effect: EndEffect = .teardown,
     times: u32 = 0,
     fired: u32 = 0,
 } else void = if (watching) .{} else {};
+fn endFault(effect: EndEffect) !void {
+    if (comptime watching) if (teardown_faults.times != 0 and teardown_faults.effect == effect) {
+        teardown_faults.times -= 1;
+        teardown_faults.fired += 1;
+        return teardown_faults.err;
+    };
+}
+/// A host that only its driver uses, with the runtimes admitted on it. The driver's last end
+/// effect releases them, so a driver that a Reaper holds keeps its host.
+pub const Private = struct {
+    host: ?*kosmos.Host = null,
+    runtimes: [2]?kosmos.RuntimeArtifact = .{ null, null },
+
+    /// Releases what is still held; a retry resumes at the first release not yet done.
+    pub fn release(self: *Private) !void {
+        const host = self.host orelse return;
+        try endFault(.private);
+        for (&self.runtimes) |*slot| if (slot.*) |runtime| {
+            try host.releaseRuntime(runtime);
+            slot.* = null;
+        };
+        try host.destroy();
+        self.host = null;
+    }
+};
 pub threadlocal var kosmos_calls: if (watching) struct {
     begin_advance: u32 = 0,
     retain_capsule: u32 = 0,
@@ -391,6 +420,13 @@ pub const Reaper = struct {
     pub fn drain(self: *Reaper) !void {
         while (try self.reapOne()) {}
     }
+    /// Takes every driver another Reaper holds.
+    pub fn adopt(self: *Reaper, other: *Reaper) void {
+        while (other.head) |driver| {
+            other.head = driver.storage().reap_next;
+            self.push(driver);
+        }
+    }
 };
 
 pub fn endOrReap(driver: *Driver, teardown: Teardown, reaper: *Reaper) !void {
@@ -424,6 +460,7 @@ const Storage = struct {
     attempt: Carried = .none,
     evidence: ?[]u8 = null,
     life: Life = .live,
+    private: Private = .{},
     reap_next: ?*Driver = null,
     watch: Watch = unwatched,
     counted: Counted = uncounted,
@@ -1599,10 +1636,17 @@ pub const Driver = opaque {
             ending_value.resident = false;
         }
         if (ending_value.program) {
+            try endFault(.release);
             try owner.program.close();
             ending_value.program = false;
         }
+        try owner.private.release();
         owner.life = .ended;
+    }
+    /// Gives the driver the host it alone runs on; its end releases the host last.
+    pub fn own(self: *Driver, private: Private) void {
+        std.debug.assert(self.storage().private.host == null);
+        self.storage().private = private;
     }
     fn mark(self: *Driver, teardown: Teardown) void {
         const owner = self.storage();
@@ -1624,11 +1668,7 @@ pub const Driver = opaque {
     }
     fn tearDown(self: *Driver, teardown: Teardown) !void {
         const owner = self.storage();
-        if (comptime watching) if (teardown_faults.times != 0) {
-            teardown_faults.times -= 1;
-            teardown_faults.fired += 1;
-            return teardown_faults.err;
-        };
+        try endFault(.teardown);
         switch (teardown) {
             .close => {
                 const before = self.retiring();

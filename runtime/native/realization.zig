@@ -93,12 +93,18 @@ fn pass(point: Point) void {
     }
 }
 
-pub fn realize(a: std.mem.Allocator, input: Input, relay: Relay) Outcome {
+/// A driver whose end fails stays on `reaper`, holding its private host, until a retry ends it.
+pub fn realize(
+    a: std.mem.Allocator,
+    input: Input,
+    relay: Relay,
+    reaper: *evaluator.Reaper,
+) Outcome {
     var scope: kosmos.Scope = .{};
     const prior = kosmos.Scope.exchange(&scope);
     defer _ = kosmos.Scope.exchange(prior);
     var relayed: Relayed = .{ .relay = relay, .input = input, .outer = prior };
-    switchOn(a, input, &relayed) catch |err| {
+    switchOn(a, input, &relayed, reaper) catch |err| {
         if (relayed.decided) |decided| return .{ .decided = decided };
         const failure: anyerror = err;
         if (failure == error.CapturedWorkspaceRefusal) return .{ .refused = .{
@@ -160,18 +166,26 @@ const Claim = struct {
     }
 };
 
-fn switchOn(a: std.mem.Allocator, input: Input, relayed: *Relayed) !void {
+fn switchOn(
+    a: std.mem.Allocator,
+    input: Input,
+    relayed: *Relayed,
+    reaper: *evaluator.Reaper,
+) !void {
     const host = try kosmos.Host.createWithChecks(a, capacities, input.checks);
-    var reaper: evaluator.Reaper = .{};
-    defer if (reaper.empty()) destroyHost(host);
+    // Until the driver owns the host, no resident exists on it, so its release cannot be
+    // refused for one; a failure there leaves the host to the process.
+    var private: evaluator.Private = .{ .host = host };
+    var owned = false;
+    errdefer if (!owned) private.release() catch {};
     if (input.issuer) |issuer| {
         try Certification.attach(host, issuer);
         for (input.fences) |pair| try Certification.importFence(host, pair);
     }
     const source = try host.admitRuntime(a, input.source, storage.digest(input.source));
-    defer if (reaper.empty()) releaseRuntime(host, source);
+    private.runtimes[0] = source;
     const target = try host.admitRuntime(a, input.target, storage.digest(input.target));
-    defer if (reaper.empty()) releaseRuntime(host, target);
+    private.runtimes[1] = target;
     const approval = try host.approval(target, a);
     const policy = approval.policy();
     try host.releasePrepared(try host.prepareWithRuntime(a, input.image.bytes, target, policy));
@@ -189,9 +203,11 @@ fn switchOn(a: std.mem.Allocator, input: Input, relayed: *Relayed) !void {
         null,
         null,
         .parked,
-        &reaper,
+        reaper,
     );
-    errdefer evaluator.endOrReap(driver, .discard, &reaper) catch {};
+    driver.own(private);
+    owned = true;
+    errdefer evaluator.endOrReap(driver, .discard, reaper) catch {};
     const decision = try driver.realize(
         try driver.runtimeBinding(),
         target,
@@ -200,18 +216,6 @@ fn switchOn(a: std.mem.Allocator, input: Input, relayed: *Relayed) !void {
     );
     if (decision != .uncertain) try driver.discard();
     try driver.destroy();
-}
-
-fn destroyHost(host: *kosmos.Host) void {
-    host.destroy() catch |err| {
-        std.debug.panic("realization host destruction failed: {s}", .{@errorName(err)});
-    };
-}
-
-fn releaseRuntime(host: *kosmos.Host, runtime: kosmos.RuntimeArtifact) void {
-    host.releaseRuntime(runtime) catch |err| {
-        std.debug.panic("realization runtime release failed: {s}", .{@errorName(err)});
-    };
 }
 
 pub const Kind = enum { work, controller };
@@ -254,13 +258,19 @@ pub const Job = struct {
     receipt: ?state.Receipt = null,
     phase: std.atomic.Value(Phase) = .init(.running),
     thread: ?jobs.Thread = null,
+    /// The job's driver when its end failed; the owner's Reaper adopts it.
+    reaper: evaluator.Reaper = .{},
 
     fn run(job: *Job) void {
         pass(.started);
-        job.outcome = realize(job_allocator, job.input, .{ .context = job, .publish = relay });
+        const relayed: Relay = .{ .context = job, .publish = relay };
+        job.outcome = realize(job_allocator, job.input, relayed, &job.reaper);
         job.link.lockUncancelable(job.io);
         if (job.phase.load(.acquire) == .abandoned) {
             job.link.unlock(job.io);
+            // No owner remains to adopt an unended driver, so the job ends it here.
+            job.reaper.drain() catch |err|
+                std.log.err("abandoned realization end failed: {s}", .{@errorName(err)});
             return job.destroy();
         }
         job.phase.store(.finished, .release);
@@ -333,11 +343,17 @@ pub const Realizations = struct {
     jobs: [jobs_max]?*Job = @splat(null),
     queue: [jobs_max]?*Switch = @splat(null),
     stale: u64 = 0,
+    reaper: *evaluator.Reaper,
 
-    pub fn create(a: std.mem.Allocator, io: std.Io) !*Realizations {
+    /// `reaper` adopts the driver of a finished job whose end failed.
+    pub fn create(a: std.mem.Allocator, io: std.Io, reaper: *evaluator.Reaper) !*Realizations {
         const self = try a.create(Realizations);
-        self.* = .{ .io = io };
+        self.* = .{ .io = io, .reaper = reaper };
         return self;
+    }
+    fn release(self: *Realizations, job: *Job) void {
+        self.reaper.adopt(&job.reaper);
+        job.destroy();
     }
 
     pub fn destroy(self: *Realizations, a: std.mem.Allocator) void {
@@ -454,7 +470,7 @@ pub const Realizations = struct {
         assert(job.finished());
         for (&self.jobs) |*slot| if (slot.* == job) {
             slot.* = null;
-            job.destroy();
+            self.release(job);
             return;
         };
         unreachable;
@@ -468,7 +484,7 @@ pub const Realizations = struct {
             } else false;
             if (alive) continue;
             slot.* = null;
-            job.destroy();
+            self.release(job);
         };
     }
 
@@ -476,7 +492,7 @@ pub const Realizations = struct {
         self.close();
         for (&self.jobs) |*slot| if (slot.*) |job| {
             slot.* = null;
-            if (!job.abandon()) job.destroy();
+            if (!job.abandon()) self.release(job);
         };
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
