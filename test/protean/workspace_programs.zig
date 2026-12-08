@@ -25204,7 +25204,7 @@ const s6c_faults = [_]S6cFault{
     .{ .err = error.RegistryFull, .drops = false, .expect = .transient },
 };
 
-const S6cSubject = enum { boot, residual };
+const S6cSubject = enum { boot, residual, root };
 
 const S6cCell = struct {
     subject: S6cSubject,
@@ -25343,12 +25343,85 @@ fn s6cResidualReach(fixture: anytype, frame: std.mem.Allocator, id: [32]u8, cell
 
 fn s6cResidualCell(fixture: anytype, frame: std.mem.Allocator) !void {
     const cell = if (s6c_cell) |*held| held else return;
-    if (cell.subject != .residual or cell.reached) return;
+    if (cell.reached) return;
+    if (cell.subject == .root) return s6cRootAdvance(fixture, frame, cell);
+    if (cell.subject != .residual) return;
+    if (cell.site == .advance) return s6cResidualAdvance(fixture, frame, cell);
     const id = s6cResidualTurn(fixture) orelse return;
     fixture.stage.* = "s6c refused controller residual";
+    try s6cResidualReach(fixture, frame, id, cell.*);
+    try s6cResidualSettled(fixture, frame, id, cell);
+}
+
+/// Injects the cell and pumps exactly the subject at `at`: a turn it begins there makes the
+/// cell's advance call, and any other step leaves the injection unfired and cleared.
+fn s6cAdvanceOnce(fixture: anytype, frame: std.mem.Allocator, cell: *S6cCell, at: usize) !bool {
+    const service = fixture.service;
+    const refusals = native.evaluator.kosmosRefusals();
+    service.runnable_cursor = at;
+    service.runnable.items(.until)[at] = 0;
+    cell.inject();
+    _ = try service.pump(frame);
+    if (refusals.fired != 0) return true;
+    refusals.* = .{};
+    return false;
+}
+
+fn s6cResidualAdvance(fixture: anytype, frame: std.mem.Allocator, cell: *S6cCell) !void {
+    if (fixture.progress.residual_refused) return;
+    if (fixture.service.active) |active| {
+        if (active.subject == .residual and active.root_control != null) return;
+    }
+    const at = for (fixture.service.runnable.items(.subject), 0..) |item, at| {
+        if (item.residual != null) break at;
+    } else return;
+    const id = fixture.service.runnable.items(.subject)[at].residual.?;
+    if (!try s6cAdvanceOnce(fixture, frame, cell, at)) return;
+    fixture.stage.* = "s6c refused controller residual advance";
+    return s6cResidualSettled(fixture, frame, id, cell);
+}
+
+fn s6cRootAdvance(fixture: anytype, frame: std.mem.Allocator, cell: *S6cCell) !void {
+    const refusals = native.evaluator.kosmosRefusals();
+    const current = (try fixture.service.task(frame, fixture.task)).value;
+    if (current.controller_runtime == null) return;
+    if (fixture.service.active) |active| {
+        if (active.subject != .root or active.root_control != null) return;
+    }
+    const at = for (fixture.service.runnable.items(.subject), 0..) |item, at| {
+        if (item.work == null and item.residual == null) break at;
+    } else return;
+    if (!try s6cAdvanceOnce(fixture, frame, cell, at)) return;
+    defer refusals.* = .{};
+    cell.reached = true;
+    fixture.stage.* = "s6c refused controller root advance";
+    try std.testing.expectEqual(cell.fires(), refusals.fired);
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    const Root = native.testing.state.RootOperation;
+    const identity = native.testing.state.controllerExecutionIdentity(fixture.task);
+    const row = try reconstructionRecord(Root, fixture, frame, "root_operation", identity);
+    try s6cExpectRecord(row.cut, cell.*);
+    refusals.* = .{};
+    const parked = (try fixture.service.task(frame, fixture.task)).value;
+    if (cell.expect() == .deterministic) {
+        try std.testing.expectEqual(.publication_refused, parked.blocker.?);
+    } else {
+        try std.testing.expectEqual(null, parked.blocker);
+        if (parked.schedule == .parked)
+            _ = try fixture.service.resumeTask(frame, "s6c-served", fixture.task, parked.revision);
+    }
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    fixture.progress.residual_refused = true;
+}
+
+fn s6cResidualSettled(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    cell: *S6cCell,
+) !void {
     const refusals = native.evaluator.kosmosRefusals();
     defer refusals.* = .{};
-    try s6cResidualReach(fixture, frame, id, cell.*);
     cell.reached = true;
     try std.testing.expectEqual(cell.fires(), refusals.fired);
     try std.testing.expect(!fixture.namespace.store.fenced);
@@ -25371,15 +25444,17 @@ fn s6cResidualCell(fixture: anytype, frame: std.mem.Allocator) !void {
 fn s6cScenario(cell: S6cCell) !void {
     s6c_cell = cell;
     defer s6c_cell = null;
+    defer native.evaluator.kosmosRefusals().* = .{};
     const scenario: ReconstructionCase = switch (cell.subject) {
         .boot => .boot_refused,
         .residual => .residual_refused,
+        .root => .operator,
     };
     try reconstructionContinuity(null, scenario);
     if (!s6c_cell.?.reached) return error.CellNotReached;
 }
 
-const s6c_residual_sites = [_]S6cSite{ .adopt, .pump, .publish, .retain, .copy };
+const s6c_residual_sites = [_]S6cSite{ .adopt, .advance, .pump, .publish, .retain, .copy };
 
 test "WORK-C07 L6 no refusal escapes the pump: residual and boot cells" {
     var failed: u32 = 0;
@@ -25396,6 +25471,11 @@ test "WORK-C07 L6 no refusal escapes the pump: residual and boot cells" {
                 failed += 1;
             };
         }
+        const root: S6cCell = .{ .subject = .root, .site = .advance, .fault = fault };
+        s6cScenario(root) catch |err| {
+            root.report(err);
+            failed += 1;
+        };
     }
     try std.testing.expectEqual(0, failed);
 }
