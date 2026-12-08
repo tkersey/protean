@@ -2566,6 +2566,47 @@ test "a transient failure keeps an armed capture until a retired driver surrende
     try std.testing.expectEqual(0, capture.refused);
 }
 
+test "a driver whose surrender fails stays live and surrenders again when it ends" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .direct);
+    defer launched.close() catch |err| {
+        std.debug.panic("ending roots close failed: {s}", .{@errorName(err)});
+    };
+    const program = launched.roots.storage().program;
+    const host = program.storage().host;
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err| {
+        std.debug.panic("ending certifier detach failed: {s}", .{@errorName(err)});
+    };
+    var capture: CountedCapture = .{};
+    const owned: Owned = .{
+        .certifier = capture.certifier(),
+        .subject = .{ .task = @splat(4) },
+        .revision = 1,
+    };
+    const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
+    for ([_]bool{ false, true }) |discarding| {
+        capture = .{ .refusal = error.OutOfMemory };
+        const driver = try Driver.startReference(a, program, instance, .{ .certified = owned });
+        defer driver.destroy() catch |err| {
+            std.debug.panic("ending driver destruction failed: {s}", .{@errorName(err)});
+        };
+        try driver.arm();
+        try std.testing.expect(driver.storage().armed != null);
+        const failed = if (discarding) driver.discard() else driver.retire();
+        try std.testing.expectError(error.OutOfMemory, failed);
+        try std.testing.expect(driver.live());
+        try std.testing.expectEqual(1, capture.surrendered);
+        capture.refusal = null;
+        if (discarding) try driver.discard() else try driver.retire();
+        try std.testing.expect(!driver.live());
+        try std.testing.expectEqual(2, capture.surrendered);
+        try std.testing.expectEqual(1, capture.released);
+        try std.testing.expectEqual(0, capture.refused);
+    }
+}
+
 const Loss = enum { surrender, producer };
 
 test "post-publication failures" {
