@@ -145,7 +145,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(encoded);
             // Kosmos may now be ahead of storage. Any failure below fences all
             // further effects; restart uses the old checkpoint and saved reply.
-            errdefer self.namespace.fence();
+            errdefer Refusals.fenceOf(self);
             try probeRootDrive(self);
             var decided = try cuts.decide(self, a, .{
                 .outcome = encoded,
@@ -169,8 +169,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .restart => return restartRoot(self, a, initial, root, ending),
                 .retry => return retryRoot(self, a, root, ending),
                 .hold => |b| return rejectRoot(self, a, initial, root, ending, holdReason(b)),
-                .refused => |refused| {
-                    try root.reject(publication.certified);
+                .refused => |cut_refused| {
+                    var refused = cut_refused;
+                    refused.settlement = root.rejected(publication.certified);
                     return refuseRoot(self, a, initial, refused, control);
                 },
             };

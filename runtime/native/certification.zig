@@ -538,7 +538,7 @@ pub const Replays = struct {
                     if (!runner.widens(self.cpu_us, self.stalls)) return null;
                     run.stalls += 1;
                 },
-                .restricted => return null,
+                .restricted => unreachable,
             }
             return run;
         }
@@ -588,7 +588,7 @@ pub const Replays = struct {
         output: runner.Output,
     ) !Next {
         const id: Id = .of(key);
-        const reason: runner.Retry = switch (output) {
+        const reason: runner.Retry = switch (restrictedIncomplete(output, key)) {
             .verdict => |known| {
                 self.forget(id);
                 if (matchesAttempt(known, key, pair)) return .{ .decided = known };
@@ -706,6 +706,18 @@ pub fn workAttempts(work: @import("workspace_state.zig").Work) [2]?state.OpenAtt
     return .{ turnAttempt(work.outer_operation), guard };
 }
 
+pub fn workSlots(work: *@import("workspace_state.zig").Work) [2]?*?state.OuterOperation {
+    const guard = if (work.guard) |*held| &held.reference_operation else null;
+    return .{ &work.outer_operation, guard };
+}
+
+pub fn settledKey(settlement: evaluator.Refusal) ?Key {
+    return switch (settlement) {
+        .captured => |held| held.key,
+        .missing => |lost| if (lost.dropped) |dropped| dropped.key else null,
+    };
+}
+
 pub fn retryable(err: anyerror) bool {
     return evaluator.Failure.of(err).retryable();
 }
@@ -716,6 +728,11 @@ pub fn deferrable(err: anyerror) bool {
 
 pub fn cutClass(err: anyerror) state.CutClass {
     return if (evaluator.Failure.of(err).transient()) .transient else .deterministic;
+}
+
+fn restrictedIncomplete(output: runner.Output, key: Key) runner.Output {
+    if (output != .retry or output.retry != .restricted) return output;
+    return .{ .verdict = .{ .incomplete = .{ .key = key, .reason = .capture } } };
 }
 
 pub fn matchesAttempt(verdict: Verdict, key: Key, pair: Pair) bool {
@@ -880,15 +897,8 @@ const Capture = struct {
     bytes: u64,
     record: union(enum) {
         retained: []const u8,
-        saving: []const u8,
-        stored: u64,
-        stored_retained: u64,
         omitted,
     },
-
-    fn adaptive(self: Capture) bool {
-        return self.record == .retained or self.record == .stored_retained;
-    }
 
     fn of(attempt: Attempt) Capture {
         return .{
@@ -897,15 +907,6 @@ const Capture = struct {
             .bytes = attempt.record.len,
             .record = .{ .retained = attempt.record },
         };
-    }
-};
-
-const Marked = struct {
-    key: Id = .{},
-    epoch: u64 = 0,
-
-    fn holds(self: Marked, key: Key, epoch: u64) bool {
-        return self.epoch == epoch and contracts.eql(self.key, Id.of(key));
     }
 };
 
@@ -951,47 +952,10 @@ pub const Overflow = extern struct {
 const Pending = struct {
     owner: *Owner,
     subject: Subject,
-    action: union(enum) {
-        surrender: Key,
-        refusal: struct {
-            allocator: std.mem.Allocator,
-            pair: Pair,
-            revision: u64,
-            arrival: Arrival,
-            image: state.Digest,
-        },
-    },
-    fn releaseCapture(self: *Pending) bool {
-        if (self.action != .refusal) return false;
-        const refusal = &self.action.refusal;
-        if (refusal.arrival != .capture) return false;
-        const capture = &refusal.arrival.capture;
-        switch (capture.record) {
-            .retained, .saving => |bytes| refusal.allocator.free(bytes),
-            .stored_retained, .stored, .omitted => return false,
-        }
-        capture.record = .omitted;
-        return true;
-    }
+    key: Key,
 
     fn flush(self: *Pending) !void {
-        switch (self.action) {
-            .surrender => |key| try self.owner.decide(self.subject, key),
-            .refusal => |refusal| {
-                if (refusal.arrival.key()) |key|
-                    if (try self.owner.parked(self.subject, .of(key))) return;
-                if (try self.owner.record(
-                    self.subject,
-                    refusal.revision,
-                    refusal.pair,
-                    .unobserved,
-                    refusal.arrival,
-                    refusal.image,
-                    .refusal,
-                    null,
-                )) self.owner.arrivals.provisional += 1;
-            },
-        }
+        try self.owner.decide(self.subject, self.key);
     }
 };
 
@@ -1029,7 +993,6 @@ const CaptureSpool = struct {
 const ArrivalOwners = struct {
     id: u64 = 0,
     next: ?*Owner = null,
-    provisional: u64 = 0,
 };
 
 const ArrivalRow = extern struct {
@@ -1037,121 +1000,33 @@ const ArrivalRow = extern struct {
     task: state.TaskId,
     work: state.Digest,
     has_work: u64,
-    kind: enum(u64) { surrender, no_program, no_key, no_evidence, retained, stored, omitted, _ },
-    key: Id = .{},
-    pair: Code = std.mem.zeroes(Code),
-    bytes: u64 = 0,
-    position: u64 = 0,
-    image: state.Digest = @splat(0),
-    revision: u64 = 0,
+    key: Id,
 
-    fn encode(entry: *Pending, spool: *CaptureSpool) !ArrivalRow {
-        var row: ArrivalRow = .{
+    fn encode(entry: *const Pending) ArrivalRow {
+        return .{
             .owner = entry.owner.arrivals.id,
             .task = entry.subject.task,
             .has_work = @intFromBool(entry.subject.work != null),
             .work = entry.subject.work orelse @splat(0),
-            .kind = .surrender,
+            .key = .of(entry.key),
         };
-        switch (entry.action) {
-            .surrender => |key| row.key = .of(key),
-            .refusal => |*refusal| {
-                row.image = refusal.image;
-                row.revision = refusal.revision;
-                row.pair = .of(refusal.pair);
-                switch (refusal.arrival) {
-                    .missing => |missing| {
-                        row.kind = switch (missing.reason) {
-                            .no_program_slot => .no_program,
-                            .key_lease_unavailable => .no_key,
-                            .evidence_unavailable => .no_evidence,
-                        };
-                        if (missing.dropped) |dropped| {
-                            row.key = .of(dropped.key);
-                            row.bytes = dropped.bytes;
-                        }
-                    },
-                    .capture => |*capture| {
-                        row.key = .of(capture.key);
-                        row.bytes = capture.bytes;
-                        if (capture.record == .retained) {
-                            const bytes = capture.record.retained;
-                            const saved = try spool.append(entry.owner.io, bytes);
-                            refusal.allocator.free(bytes);
-                            capture.record = .{ .stored_retained = saved };
-                        }
-                        switch (capture.record) {
-                            .stored_retained, .stored => |offset| {
-                                row.kind = if (capture.record == .stored_retained)
-                                    .retained
-                                else
-                                    .stored;
-                                row.position = offset;
-                            },
-                            .omitted => row.kind = .omitted,
-                            .retained, .saving => unreachable,
-                        }
-                    },
-                }
-            },
-        }
-        return row;
     }
 
     fn decodeEntry(row: ArrivalRow, owner: *Owner) !Pending {
         if (row.has_work > 1 or owner.arrivals.id != row.owner) return error.CorruptState;
-        const subject: Subject = .{
-            .task = row.task,
-            .work = if (row.has_work == 1) row.work else null,
-        };
-        if (row.kind == .surrender) return .{
+        return .{
             .owner = owner,
-            .subject = subject,
-            .action = .{ .surrender = row.key.toKey() },
+            .subject = .{ .task = row.task, .work = if (row.has_work == 1) row.work else null },
+            .key = row.key.toKey(),
         };
-        const pair = row.pair.toPair();
-        const dropped: ?evaluator.Dropped = if (row.key.empty())
-            null
-        else
-            .{ .key = row.key.toKey(), .bytes = row.bytes };
-        const arrival: Arrival = switch (row.kind) {
-            .no_program => .{ .missing = .{ .reason = .no_program_slot, .dropped = dropped } },
-            .no_key => .{ .missing = .{ .reason = .key_lease_unavailable, .dropped = dropped } },
-            .no_evidence => .{ .missing = .{
-                .reason = .evidence_unavailable,
-                .dropped = dropped,
-            } },
-            .retained, .stored, .omitted => .{ .capture = .{
-                .key = row.key.toKey(),
-                .pair = pair,
-                .bytes = row.bytes,
-                .record = switch (row.kind) {
-                    .retained => .{ .stored_retained = row.position },
-                    .stored => .{ .stored = row.position },
-                    .omitted => .omitted,
-                    else => unreachable,
-                },
-            } },
-            else => return error.CorruptState,
-        };
-        return .{ .owner = owner, .subject = subject, .action = .{ .refusal = .{
-            .allocator = owner.allocator,
-            .pair = pair,
-            .revision = row.revision,
-            .image = row.image,
-            .arrival = arrival,
-        } } };
     }
 };
 
 pub const Refusals = struct {
     entries: std.ArrayList(Pending) = .empty,
     count: usize = 0,
-    retained: usize = 0,
-    spool: CaptureSpool = .{},
     rows: CaptureSpool = .{},
     owners: ?*Owner = null,
-    saving: ?usize = null,
     reserve_end: usize = 0,
     flushed: usize = 0,
     epoch: u64 = 0,
@@ -1168,11 +1043,7 @@ pub const Refusals = struct {
     }
 
     fn clearEntries(self: *Refusals) void {
-        for (self.entries.items) |*entry| _ = entry.releaseCapture();
-        self.retained = 0;
-        self.spool.close();
         self.rows.close();
-        self.saving = null;
         self.entries.clearRetainingCapacity();
         self.count = 0;
         self.flushed = 0;
@@ -1190,21 +1061,11 @@ pub const Refusals = struct {
     pub fn acceptStage(self: *Refusals) void {
         if (self.count == 0) return;
         std.debug.assert(self.flushed == self.count);
-        self.finishCounts(true);
         self.clearEntries();
-    }
-
-    fn finishCounts(self: *Refusals, accept: bool) void {
-        var next = self.owners;
-        while (next) |owner| : (next = owner.arrivals.next) {
-            if (accept) owner.queued +|= owner.arrivals.provisional;
-            owner.arrivals.provisional = 0;
-        }
     }
 
     fn reserve(self: *Refusals, a: std.mem.Allocator) !void {
         if (self.entries.items.len < self.reserve_end) return;
-        try self.saveExcess();
         if (self.entries.items.len + 2 > arrival_capacity) try self.spill();
         const needed = self.entries.items.len + 2;
         if (needed > self.entries.capacity) {
@@ -1222,7 +1083,7 @@ pub const Refusals = struct {
             self.entries.items.len = tail.len;
         }
         for (self.entries.items) |*entry| {
-            const row = try ArrivalRow.encode(entry, &self.spool);
+            const row = ArrivalRow.encode(entry);
             _ = try self.rows.append(entry.owner.io, std.mem.asBytes(&row));
             written += 1;
         }
@@ -1242,27 +1103,6 @@ pub const Refusals = struct {
         return error.CorruptState;
     }
 
-    fn saveExcess(self: *Refusals) !void {
-        const index = self.saving orelse return;
-        const entry = &self.entries.items[index];
-        const refusal = &entry.action.refusal;
-        const capture = &refusal.arrival.capture;
-        std.debug.assert(self.retained == pending_capacity + 1 and capture.record == .saving);
-        errdefer self.reserve_end = 0;
-        const store = &entry.owner.namespace.store;
-        const stable = store.batch == null and store.sealed_generation == store.head.generation and
-            !store.fenced and (!store.transaction or store.read_only);
-        const record: @FieldType(Capture, "record") =
-            if (stable and !(try entry.owner.pairState(refusal.pair)).probationary())
-                .omitted
-            else
-                .{ .stored = try self.spool.append(entry.owner.io, capture.record.saving) };
-        refusal.allocator.free(capture.record.saving);
-        capture.record = record;
-        self.retained -= 1;
-        self.saving = null;
-    }
-
     pub fn deinit(self: *Refusals, allocator: std.mem.Allocator) void {
         self.clear();
         self.entries.deinit(allocator);
@@ -1272,7 +1112,6 @@ pub const Refusals = struct {
         if (self.count == 0) return;
         try namespace.store.writing();
         if (self.epoch != namespace.store.transition_epoch) {
-            self.finishCounts(false);
             self.flushed = 0;
             self.epoch = namespace.store.transition_epoch;
         }
@@ -1329,8 +1168,6 @@ pub const Owner = struct {
     decided: [decided_capacity]?Decided = @splat(null),
     stale_holds: u64 = 0,
     waiting: std.AutoArrayHashMapUnmanaged(state.TaskId, void) = .empty,
-    settled: Marked = .{},
-    retired: Marked = .{},
 
     pub fn init(
         a: std.mem.Allocator,
@@ -1401,9 +1238,34 @@ pub const Owner = struct {
             .select = selectAttempt,
             .surrender = surrender,
             .release = releaseCustody,
-            .reserve_refusal = reserveRefusal,
-            .refuse = refuseAttempt,
         };
+    }
+
+    pub fn settleIn(
+        self: *Owner,
+        subject: Subject,
+        revision: u64,
+        settlement: evaluator.Refusal,
+        image: state.Digest,
+    ) !void {
+        std.debug.assert(self.namespace.store.transaction);
+        const pair = switch (settlement) {
+            inline else => |value| value.pair,
+        };
+        const arrival: Arrival = switch (settlement) {
+            .missing => |omitted| .{ .missing = .{
+                .reason = omitted.reason,
+                .dropped = omitted.dropped,
+            } },
+            .captured => |attempt| .{ .capture = Capture.of(attempt) },
+        };
+        if (try self.record(subject, revision, pair, .unobserved, arrival, image, .refusal, null))
+            self.queued +|= 1;
+    }
+
+    pub fn registerSettlement(self: *Owner, settlement: evaluator.Refusal, source: Source) !void {
+        if (settlement != .captured) return;
+        _ = try self.register(settlement.captured.pair.artifact, source);
     }
 
     pub fn keyIssuer(self: *const Owner) u64 {
@@ -1709,9 +1571,6 @@ pub const Owner = struct {
     pub fn retireAttempt(self: *Owner, subject: Subject, key: Key) !void {
         std.debug.assert(self.namespace.store.transaction);
         try self.namespace.refusals.flush(self.namespace);
-        const epoch = self.namespace.store.transition_epoch;
-        if (self.settled.holds(key, epoch)) return;
-        self.retired = .{ .key = .of(key), .epoch = epoch };
         try self.decide(subject, key);
     }
 
@@ -2087,14 +1946,6 @@ pub const Owner = struct {
 
     fn live(self: *Owner, task: state.TaskId, chosen: Selection) !bool {
         if (self.namespace.custody.contains(custodyId(chosen.key.toKey()))) return true;
-        const arrivals = &self.namespace.refusals;
-        for (0..arrivals.count) |index| {
-            const entry = try arrivals.entryAt(self.io, index);
-            if (entry.action != .refusal or !contracts.eql(entry.subject.task, task)) continue;
-            const arrival = entry.action.refusal.arrival;
-            if (arrival == .capture and contracts.eql(arrival.capture.key, chosen.key.toKey()))
-                return true;
-        }
         const subject: Subject = .{
             .task = task,
             .work = if (chosen.has_work != 0) chosen.work else null,
@@ -2320,12 +2171,7 @@ pub const Owner = struct {
         const arrivals = &self.namespace.refusals;
         try arrivals.reserve(self.namespace.allocator);
         _ = custody.remove(custodyId(key));
-        arrivals.append(.{
-            .owner = self,
-            .subject = subject,
-            .action = .{ .surrender = key },
-        });
-        try self.settleUnparked(subject, key);
+        arrivals.append(.{ .owner = self, .subject = subject, .key = key });
     }
 
     pub fn close(self: *Owner, task: state.TaskId) !void {
@@ -2938,7 +2784,7 @@ pub const Owner = struct {
         const capture = if (arrival == .capture) arrival.capture else null;
         if (capture) |attempt| try self.markSettled(attempt.key);
         const adaptive_capture = if (capture) |attempt|
-            !probationary and held == null and attempt.adaptive()
+            !probationary and held == null and attempt.record == .retained
         else
             false;
         const selected = try self.takeSelection(
@@ -2976,9 +2822,6 @@ pub const Owner = struct {
     }
 
     fn markSettled(self: *Owner, key: Key) !void {
-        const epoch = self.namespace.store.transition_epoch;
-        std.debug.assert(!self.retired.holds(key, epoch));
-        self.settled = .{ .key = .of(key), .epoch = epoch };
         try self.namespace.settleCustody(custodyId(key));
     }
 
@@ -3020,11 +2863,8 @@ pub const Owner = struct {
         const obligation: Obligation = if (probationary) .probation else .adaptive;
         const estimate = selected orelse value.estimate;
         const full = probationary and outcome == .refusal and try self.refusalFull(value.*);
-        if (full or (!probationary and !attempt.adaptive())) {
-            const boundary: @FieldType(Overflow, "boundary") = if (full)
-                .probation_refusal_envelope
-            else
-                .pending_capture_capacity;
+        if (full) {
+            const boundary: @FieldType(Overflow, "boundary") = .probation_refusal_envelope;
             try self.omit(
                 value,
                 subject,
@@ -3057,13 +2897,7 @@ pub const Owner = struct {
             return false;
         }
         switch (attempt.record) {
-            .retained, .saving => |bytes| try self.queue(value, job, bytes),
-            .stored, .stored_retained => |position| {
-                const bytes = try self.allocator.alloc(u8, attempt.bytes);
-                defer self.allocator.free(bytes);
-                try self.namespace.refusals.spool.read(self.io, bytes, position);
-                try self.queue(value, job, bytes);
-            },
+            .retained => |bytes| try self.queue(value, job, bytes),
             .omitted => return error.CorruptState,
         }
         return true;
@@ -3311,64 +3145,6 @@ pub const Owner = struct {
             try Certification.importFence(staged, value.pair.toPair());
             try self.markCovered(&candidates, .{ .staged = staged }, value.witness);
         }
-    }
-
-    fn reserveRefusal(context: *anyopaque) !void {
-        const self: *Owner = @ptrCast(@alignCast(context));
-        try self.namespace.refusals.reserve(self.namespace.allocator);
-    }
-
-    fn refuseAttempt(
-        context: *anyopaque,
-        subject: Subject,
-        revision: u64,
-        refused: evaluator.Refusal,
-        source: Source,
-    ) !void {
-        const self: *Owner = @ptrCast(@alignCast(context));
-        const arrivals = &self.namespace.refusals;
-        const pair = switch (refused) {
-            inline else => |value| value.pair,
-        };
-        const arrival: Arrival = switch (refused) {
-            .missing => |omitted| .{ .missing = .{
-                .reason = omitted.reason,
-                .dropped = omitted.dropped,
-            } },
-            .captured => |attempt| .{ .capture = Capture.of(attempt) },
-        };
-        arrivals.append(.{
-            .owner = self,
-            .subject = subject,
-            .action = .{ .refusal = .{
-                .allocator = self.allocator,
-                .pair = pair,
-                .revision = revision,
-                .arrival = arrival,
-                .image = source.image.digest,
-            } },
-        });
-        if (arrival == .capture) {
-            const index = arrivals.entries.items.len - 1;
-            const capture = &arrivals.entries.items[index].action.refusal.arrival.capture;
-            arrivals.retained += 1;
-            if (arrivals.retained > pending_capacity) {
-                capture.record = .{ .saving = arrival.capture.record.retained };
-                arrivals.saving = index;
-                arrivals.saveExcess() catch |err| {
-                    _ = try self.register(pair.artifact, source);
-                    return err;
-                };
-            }
-            if (capture.record != .omitted) _ = try self.register(pair.artifact, source);
-        }
-        try self.settleUnparked(subject, arrival.key());
-    }
-
-    fn settleUnparked(self: *Owner, subject: Subject, key: ?Key) !void {
-        if (!self.quiescent()) return;
-        if (key) |held| if (try self.parked(subject, .of(held))) return;
-        try self.namespace.barrier();
     }
 
     pub const Turn = enum { idle, due };
@@ -3781,16 +3557,13 @@ pub const Owner = struct {
         if (!contracts.eql(value.outstanding, job.key) or job.phase != .running or
             value.spent < job.charged) return error.CorruptState;
         const key = job.key.toKey();
-        const output: runner.Output = switch (result.output) {
+        const settled = restrictedIncomplete(result.output, key);
+        const output: runner.Output = switch (settled) {
             .verdict => |verdict| if (matchesAttempt(verdict, key, job.pair.toPair()))
-                result.output
+                settled
             else
                 .{ .verdict = .{ .incomplete = .{ .key = key, .reason = .origin } } },
-            .retry => |reason| if (reason == .restricted)
-                .{ .verdict = .{ .incomplete = .{ .key = key, .reason = .capture } } }
-            else
-                result.output,
-            .cursor => result.output,
+            .retry, .cursor => settled,
         };
         try self.storeOutput(id, right, output);
         const cost = sliceCost(job.charged, result, parent);

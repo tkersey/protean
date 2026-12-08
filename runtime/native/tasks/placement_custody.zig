@@ -136,7 +136,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .runtime = p.ObjectIdentity.optional(value.runtime),
                 };
             }
-            try retainRootOperation(self, a);
+            _ = try Lifecycle.retainActive(self, a);
             var parent = try self.task(a, subject.task);
             defer parent.deinit();
             var saved = try rootOperation(self, a, parent.value);

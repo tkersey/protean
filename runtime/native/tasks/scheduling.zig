@@ -57,12 +57,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return subjectAdd(self, .{ .task = id });
         }
         pub fn subjectAdd(self: *Self, subject: workspace.Subject) !void {
-            for (self.runnable.items) |item| if (std.meta.eql(item, subject)) return;
+            for (self.runnable.items(.subject)) |item| if (std.meta.eql(item, subject)) return;
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             subjectAppendAssumeCapacity(self, subject);
         }
         pub fn subjectAddAssumeCapacity(self: *Self, subject: workspace.Subject) void {
-            for (self.runnable.items) |item| if (std.meta.eql(item, subject)) return;
+            for (self.runnable.items(.subject)) |item| if (std.meta.eql(item, subject)) return;
             subjectAppendAssumeCapacity(self, subject);
         }
         pub fn runnableAppendAssumeCapacity(self: *Self, id: state.TaskId) void {
@@ -70,11 +70,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn subjectAppendAssumeCapacity(self: *Self, subject: workspace.Subject) void {
             if (self.runnable_cursor == 0) {
-                self.runnable.appendAssumeCapacity(subject);
+                self.runnable.appendAssumeCapacity(.{ .subject = subject });
             } else {
                 // Insert immediately before the logical head, preserving that
                 // head's position after insertion. New work is always last.
-                self.runnable.insertAssumeCapacity(self.runnable_cursor, subject);
+                self.runnable.insertAssumeCapacity(self.runnable_cursor, .{ .subject = subject });
                 self.runnable_cursor += 1;
             }
         }
@@ -101,17 +101,48 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             subjectRemove(self, .{ .task = id });
         }
         pub fn subjectRemove(self: *Self, subject: workspace.Subject) void {
-            for (self.runnable.items, 0..) |item, i| if (std.meta.eql(item, subject)) {
+            for (self.runnable.items(.subject), 0..) |item, i| if (std.meta.eql(item, subject)) {
                 _ = self.runnable.orderedRemove(i);
                 if (i < self.runnable_cursor) self.runnable_cursor -= 1;
-                if (self.runnable_cursor == self.runnable.items.len) self.runnable_cursor = 0;
+                if (self.runnable_cursor == self.runnable.len) self.runnable_cursor = 0;
                 return;
             };
+        }
+        pub fn waiting(self: *Self, subject: workspace.Subject) bool {
+            const index = runnableIndex(self, subject) orelse return false;
+            const until = &self.runnable.items(.until)[index];
+            if (until.* == 0) return false;
+            if (now(self) < until.*) return true;
+            until.* = 0;
+            return false;
+        }
+        pub fn pace(self: *Self, subject: workspace.Subject, refusals: u32) void {
+            const index = runnableIndex(self, subject) orelse return;
+            const step: u6 = @intCast((refusals -| 1) % @import("cut_refusals.zig").retries);
+            const base: i96 = 100 * std.time.ns_per_ms;
+            const wait = @min(5 * std.time.ns_per_s, base << step);
+            self.runnable.items(.until)[index] = now(self) + wait;
+        }
+        pub fn unpace(self: *Self, subject: workspace.Subject) void {
+            const index = runnableIndex(self, subject) orelse return;
+            self.runnable.items(.until)[index] = 0;
+        }
+        fn runnableIndex(self: *Self, subject: workspace.Subject) ?usize {
+            for (self.runnable.items(.subject), 0..) |item, index| {
+                if (std.meta.eql(item, subject)) return index;
+            }
+            return null;
+        }
+        fn now(self: *Self) i96 {
+            return std.Io.Clock.awake.now(self.io).nanoseconds;
         }
         pub fn pump(self: *Self, a: std.mem.Allocator) !Step {
             // At most one bounded Kosmos quantum or one durable environmental
             // transition. The caller services its control channel between calls.
             try allowed(self);
+            self.scheduling.fence_decided = false;
+            const reaper = self.roots.reaper();
+            if (!reaper.empty()) _ = reaper.reapOne() catch false;
             if (try pumpPlacement(self, a)) return .progressed;
             if (self.rechecks.due() and try pumpRecheck(self, a)) return .progressed;
             const step = try pumpScheduled(self, a);
@@ -129,16 +160,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn pumpRunnable(self: *Self, a: std.mem.Allocator) !Step {
             // Scan one round, without charging or preparing blocked leaves.
             // Each actual transition yields back to the host control channel.
-            self.preparations.retain(self.runnable.items);
-            self.realizations.retain(self.runnable.items);
-            const count = self.runnable.items.len;
+            self.preparations.retain(self.runnable.items(.subject));
+            self.realizations.retain(self.runnable.items(.subject));
+            const count = self.runnable.len;
             for (0..count) |_| {
-                if (self.runnable.items.len == 0) break;
-                const id = self.runnable.items[self.runnable_cursor];
+                if (self.runnable.len == 0) break;
+                const id = self.runnable.items(.subject)[self.runnable_cursor];
                 self.runnable_cursor += 1;
-                if (self.runnable_cursor == self.runnable.items.len) self.runnable_cursor = 0;
+                if (self.runnable_cursor == self.runnable.len) self.runnable_cursor = 0;
                 if (self.preparations.blocks(id) or self.realizations.blocks(id)) continue;
-                if (self.verifying(id) or self.scheduling.cut_pacing.waits(id, self.io)) continue;
+                if (self.verifying(id) or waiting(self, id)) continue;
                 const step = (if (id.residual) |residual_id|
                     pumpControllerResidual(self, a, id.task, residual_id)
                 else if (id.work) |work_id|
@@ -170,7 +201,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.resident_turns = 0;
                 return;
             }
-            for (self.runnable.items, 0..) |candidate, position| {
+            for (self.runnable.items(.subject), 0..) |candidate, position| {
                 if (!std.meta.eql(candidate, subject)) continue;
                 self.runnable_cursor = position;
                 self.resident_turns += 1;
@@ -343,12 +374,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (try rootOperation(self, a, value)) |held| {
                     var saved = held;
                     defer saved.deinit();
-                    const cut = saved.value.cut;
-                    const frozen = if (cut) |stored| stored.cancel else false;
+                    const cut = try Refusals.current(self, value, .{ .root = &saved.value });
                     const case: cut_refusals.Case =
-                        .{ .record = cut, .cancelling = true, .cancel = frozen };
+                        .{ .record = cut, .cancelling = true, .cancel = cut.cancel };
                     if (cut_refusals.verdict(case, .reopen) == .abandons)
-                        return Refusals.abandonRoot(self, a, value, saved.value);
+                        return Refusals.abandonRoot(self, a, value, saved.value, .{
+                            .settlement = null,
+                            .settling = null,
+                        });
                 }
             }
             if (self.active) |active| {

@@ -39,6 +39,12 @@ pub const Source = launch.Source;
 pub const slicedRoot = launch.slicedRoot;
 pub const transient = launch.transient;
 pub const referenceOf = launch.referenceOf;
+pub const Reaper = launch.Reaper;
+pub const endOrReap = launch.endOrReap;
+pub const Teardown = launch.Teardown;
+pub const Outcome = launch.Outcome;
+pub const Settlement = launch.Settlement;
+pub const Settling = launch.Settling;
 pub fn refusals() *@TypeOf(launch.refusals) {
     return &launch.refusals;
 }
@@ -47,6 +53,9 @@ pub fn kosmosRefusals() *@TypeOf(launch.kosmos_refusals) {
 }
 pub fn outcomes() *@TypeOf(launch.outcomes) {
     return &launch.outcomes;
+}
+pub fn teardownFaults() *@TypeOf(launch.teardown_faults) {
+    return &launch.teardown_faults;
 }
 
 pub const Outward = struct {
@@ -61,11 +70,14 @@ pub const root_outward = [_]Outward{
     .{ .name = "step", .payload = ?Turned, .pending = true },
     .{ .name = "stepped", .payload = ?Root.Stepped, .pending = true },
     .{ .name = "complete", .payload = Turned },
+    .{ .name = "completed", .payload = Root.Stepped },
     .{ .name = "awaitingPublication", .payload = bool, .pending = true },
     .{ .name = "attemptOpen", .payload = bool, .pending = true },
     .{ .name = "revise", .payload = void },
     .{ .name = "live", .payload = bool, .pending = true },
-    .{ .name = "retainTurn", .payload = Suspension },
+    .{ .name = "retainTurn", .payload = Outcome(Suspension) },
+    .{ .name = "slotCommitted", .payload = void },
+    .{ .name = "driverOf", .payload = *Driver },
     .{ .name = "source", .payload = Source },
     .{ .name = "runtimeBytes", .payload = []u8 },
     .{ .name = "parkCapsule", .payload = []u8 },
@@ -73,7 +85,9 @@ pub const root_outward = [_]Outward{
     .{ .name = "retire", .payload = void },
     .{ .name = "close", .payload = void },
     .{ .name = "lose", .payload = void },
-    .{ .name = "reject", .payload = void },
+    .{ .name = "rejected", .payload = ?Settlement, .pending = true },
+    .{ .name = "end", .payload = void },
+    .{ .name = "reap", .payload = void },
     .{ .name = "destroy", .payload = void },
 };
 
@@ -94,6 +108,7 @@ pub const roots_outward = [_]Outward{
     .{ .name = "startSelected", .payload = *Root },
     .{ .name = "restore", .payload = *Root },
     .{ .name = "origin", .payload = Origin },
+    .{ .name = "reaper", .payload = *Reaper },
 };
 
 comptime {

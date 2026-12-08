@@ -52,6 +52,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceStartAdmitted = Start.workspaceStartAdmitted;
         const Activation = @import("controller_activation.zig").Operations(Types, Self);
         const Context = @import("controller_context.zig").Operations(Types, Self);
+        const Refusals = @import("cut_refusals.zig").Operations(Types, Self);
         const ControllerProtocol = @import("controller_protocol.zig").Operations(Types, Self);
         const ControllerState = @import("controller_state.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
@@ -365,8 +366,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return .progressed;
                 },
                 .hold => |blocker| return parkControllerBoot(self, a, parent, blocker),
-                .refused => |refused| {
-                    try self.active.?.driver.work.reject(publication.certified);
+                .refused => |cut_refused| {
+                    var refused = cut_refused;
+                    refused.settlement = self.active.?.driver.work.rejected(publication.certified);
                     return refusedBoot(self, a, parent, operation_value, refused);
                 },
             };
@@ -399,9 +401,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_value: state.ControllerSuccession,
             refused: evaluator.Driver.Refused,
         ) !Step {
-            try retire(self, a);
-            const failure = evaluator.Driver.failure(refused.origin.cut.cause);
-            const report: kosmos.Report = .{ .failure = failure };
+            const failure = Refusals.refuseFirst(self, refused);
+            if (store(self).fenced) return failure;
+            const report: kosmos.Report = switch (refused.origin) {
+                .kosmos => kosmos.Scope.report(failure),
+                .cut => .{ .failure = failure },
+            };
             return controllerPreparationFailure(self, a, parent, operation_value, report);
         }
         fn parkControllerBoot(
@@ -464,10 +469,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = 0,
                 .driver = .{ .work = driver },
             });
-            const publication = driver.drive(a, .none, 256) catch |err| {
+            const published = driver.publish(a, .none, 256) catch |err| {
                 const report = kosmos.Scope.report(err);
                 try retire(self, a);
                 return controllerPreparationFailure(self, a, parent, operation_value, report);
+            };
+            const publication = switch (published) {
+                .published => |value| value,
+                .refused => |refused| return refusedBoot(self, a, parent, operation_value, refused),
             };
             defer a.free(publication.outcome);
             if (!try controllerBootRequested(a, publication.outcome, input)) {

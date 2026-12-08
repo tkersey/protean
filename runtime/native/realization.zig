@@ -162,15 +162,16 @@ const Claim = struct {
 
 fn switchOn(a: std.mem.Allocator, input: Input, relayed: *Relayed) !void {
     const host = try kosmos.Host.createWithChecks(a, capacities, input.checks);
-    defer destroyHost(host);
+    var reaper: evaluator.Reaper = .{};
+    defer if (reaper.empty()) destroyHost(host);
     if (input.issuer) |issuer| {
         try Certification.attach(host, issuer);
         for (input.fences) |pair| try Certification.importFence(host, pair);
     }
     const source = try host.admitRuntime(a, input.source, storage.digest(input.source));
-    defer releaseRuntime(host, source);
+    defer if (reaper.empty()) releaseRuntime(host, source);
     const target = try host.admitRuntime(a, input.target, storage.digest(input.target));
-    defer releaseRuntime(host, target);
+    defer if (reaper.empty()) releaseRuntime(host, target);
     const approval = try host.approval(target, a);
     const policy = approval.policy();
     try host.releasePrepared(try host.prepareWithRuntime(a, input.image.bytes, target, policy));
@@ -188,8 +189,9 @@ fn switchOn(a: std.mem.Allocator, input: Input, relayed: *Relayed) !void {
         null,
         null,
         .parked,
+        &reaper,
     );
-    errdefer abandon(driver);
+    errdefer evaluator.endOrReap(driver, .discard, &reaper) catch {};
     const decision = try driver.realize(
         try driver.runtimeBinding(),
         target,
@@ -198,15 +200,6 @@ fn switchOn(a: std.mem.Allocator, input: Input, relayed: *Relayed) !void {
     );
     if (decision != .uncertain) try driver.discard();
     try driver.destroy();
-}
-
-fn abandon(driver: *evaluator.Driver) void {
-    driver.discard() catch |err| {
-        std.debug.panic("realization resident discard failed: {s}", .{@errorName(err)});
-    };
-    driver.destroy() catch |err| {
-        std.debug.panic("realization resident destruction failed: {s}", .{@errorName(err)});
-    };
 }
 
 fn destroyHost(host: *kosmos.Host) void {

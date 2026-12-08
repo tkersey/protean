@@ -201,6 +201,20 @@ pub fn settledTurn(record: state.CutRecord, turn: ?state.OuterOperation) ?state.
     return kept;
 }
 
+fn clearSlots(
+    record: state.CutRecord,
+    settlement: ?evaluator.Settlement,
+    work: *workspace.Work,
+) void {
+    const key = certification.settledKey(settlement orelse return) orelse return;
+    for (certification.workSlots(work)) |slot| {
+        const turn = slot orelse continue;
+        const attempt = certification.turnAttempt(turn.*) orelse continue;
+        if (attempt.issuer == key.issuer and attempt.sequence == key.sequence)
+            turn.* = settledTurn(record, turn.*);
+    }
+}
+
 pub fn count(record: state.CutRecord) u32 {
     return if (record.class == .unclassified) record.reopens else record.refusals;
 }
@@ -220,59 +234,6 @@ fn pendingPair(turn: ?state.OuterOperation) ?state.CutPair {
     if (held.omission) |omitted| return pairOf(omitted.pair);
     return null;
 }
-
-pub const Pacing = struct {
-    entries: [16]?Entry = @splat(null),
-    live: u8 = 0,
-    const Entry = struct { subject: workspace.Subject, until: i96 };
-
-    pub fn waits(self: *Pacing, subject: workspace.Subject, io: std.Io) bool {
-        if (self.live == 0) return false;
-        const held = self.slot(subject) orelse return false;
-        if (now(io) < held.*.?.until) return true;
-        self.drop(held);
-        return false;
-    }
-
-    fn pace(self: *Pacing, subject: workspace.Subject, record: state.CutRecord, io: std.Io) void {
-        const at = now(io);
-        const held = self.slot(subject) orelse self.spare(at) orelse return;
-        if (held.* == null) self.live += 1;
-        const step: u6 = @intCast((record.refusals -| 1) % retries);
-        const base: i96 = 100 * std.time.ns_per_ms;
-        held.* = .{ .subject = subject, .until = at + @min(5 * std.time.ns_per_s, base << step) };
-    }
-
-    pub fn clear(self: *Pacing, subject: workspace.Subject) void {
-        if (self.live == 0) return;
-        if (self.slot(subject)) |held| self.drop(held);
-    }
-
-    fn drop(self: *Pacing, held: *?Entry) void {
-        held.* = null;
-        self.live -= 1;
-    }
-
-    fn slot(self: *Pacing, subject: workspace.Subject) ?*?Entry {
-        for (&self.entries) |*held| if (held.*) |entry| {
-            if (contracts.eql(entry.subject, subject)) return held;
-        };
-        return null;
-    }
-
-    fn spare(self: *Pacing, at: i96) ?*?Entry {
-        for (&self.entries) |*held| if (held.* == null) return held;
-        for (&self.entries) |*held| if (held.*.?.until <= at) {
-            self.drop(held);
-            return held;
-        };
-        return null;
-    }
-
-    fn now(io: std.Io) i96 {
-        return std.Io.Clock.awake.now(io).nanoseconds;
-    }
-};
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -321,6 +282,46 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (decide(record, cancelling, .reopen) == .blocks) return raise(self, record);
         }
 
+        pub fn fenceOf(self: *Self) void {
+            if (!self.scheduling.fence_decided) self.namespace.fence();
+        }
+
+        const Staged = struct {
+            settlement: ?evaluator.Settlement,
+            settling: ?evaluator.Settling,
+
+            fn stage(staged: Staged, owner: ?*certification.Owner) !void {
+                const settlement = staged.settlement orelse return;
+                const held = staged.settling orelse return;
+                const certifier = owner orelse return;
+                try certifier.settleIn(held.subject, held.revision, settlement, held.image);
+            }
+        };
+
+        pub fn refuseFirst(self: *Self, value: Refused) anyerror {
+            self.scheduling.fence_decided = true;
+            store(self).rollback();
+            const driver = self.active.?.driver.driverOf();
+            const staged: Staged = .{ .settlement = value.settlement, .settling = driver.settling() };
+            defer if (staged.settlement) |held| if (staged.settling) |owner| owner.free(held);
+            settleFirst(self, driver, staged) catch |err| {
+                self.namespace.fence();
+                return err;
+            };
+            return value.cause();
+        }
+
+        fn settleFirst(self: *Self, driver: *evaluator.Driver, staged: Staged) !void {
+            if (staged.settlement) |held| if (self.certifier) |owner|
+                try owner.registerSettlement(held, driver.source());
+            try Lifecycle.endActive(self, .discard);
+            if (staged.settlement == null or self.certifier == null) return;
+            try store(self).begin();
+            defer store(self).rollback();
+            try staged.stage(self.certifier);
+            try self.namespace.commit("certification.refusal");
+        }
+
         pub fn refuseCut(
             self: *Self,
             a: std.mem.Allocator,
@@ -329,14 +330,40 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             cancel: bool,
             command: Command,
         ) !Outcome {
-            errdefer if (value.settles()) self.namespace.fence();
-            try Lifecycle.release(self, a, .retire);
+            self.scheduling.fence_decided = false;
+            return applyRefusal(self, a, subject, value, cancel, command) catch |err| {
+                self.scheduling.fence_decided = true;
+                return err;
+            };
+        }
+
+        fn applyRefusal(
+            self: *Self,
+            a: std.mem.Allocator,
+            subject: workspace.Subject,
+            value: Refused,
+            cancel: bool,
+            command: Command,
+        ) !Outcome {
+            const driver = self.active.?.driver.driverOf();
+            const staged: Staged = .{ .settlement = value.settlement, .settling = driver.settling() };
+            defer if (staged.settlement) |held| if (staged.settling) |owner| owner.free(held);
+            if (staged.settlement) |held| if (self.certifier) |owner|
+                owner.registerSettlement(held, driver.source()) catch |err| {
+                    self.namespace.fence();
+                    return err;
+                };
+            Lifecycle.endActive(self, .discard) catch |err| {
+                self.namespace.fence();
+                return err;
+            };
+            errdefer if (staged.settlement != null) self.namespace.fence();
             var parent = try self.task(a, subject.task);
             defer parent.deinit();
             if (subject.work) |id|
-                return refuseWork(self, a, parent.value, id, value, cancel, command);
+                return refuseWork(self, a, parent.value, id, value, cancel, command, staged);
             if (subject.residual) |id|
-                return refuseResidual(self, a, parent.value, id, value, cancel);
+                return refuseResidual(self, a, parent.value, id, value, cancel, staged);
             var saved = try Controller.rootOperation(self, a, parent.value);
             defer if (saved) |*held| held.deinit();
             var operation: state.RootOperation = if (saved) |held| held.value else .{
@@ -351,13 +378,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const v = decide(record, cancels(parent.value), .refusal);
             if (v == .abandons)
                 return .{
-                    .step = try abandonRoot(self, a, parent.value, operation),
+                    .step = try abandonRoot(self, a, parent.value, operation, staged),
                     .admitted = null,
                 };
             operation.cut = record;
             try store(self).begin();
             defer store(self).rollback();
             try Controller.putRootOperation(self, a, operation);
+            try staged.stage(self.certifier);
             const blocked = switch (v) {
                 .blocks => |held| held,
                 else => return retry(self, subject, record),
@@ -417,7 +445,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 snapshot,
                 command,
             );
-            self.scheduling.cut_pacing.clear(.{ .task = parent.id, .work = work.id });
+            Scheduling.unpace(self, .{ .task = parent.id, .work = work.id });
             Scheduling.claim(self, parent.id);
             return admitted;
         }
@@ -427,20 +455,37 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             parent: state.Task,
             operation: state.RootOperation,
+            staged: Staged,
         ) !task_types.Step {
+            if (self.active) |active| if (active.subject == .root and
+                contracts.eql(active.task, parent.id)) try Lifecycle.endActive(self, .discard);
             var row = operation;
-            try store(self).begin();
-            defer store(self).rollback();
+            var task = parent;
+            const kept: state.RootCut = .from(task);
+            task.revision = try std.math.add(u64, task.revision, 1);
+            task.execution_revision = try std.math.add(u64, task.execution_revision, 1);
+            if (task.blocker == .publication_refused) task.blocker = null;
+            row.execution_revision = task.execution_revision;
             row.pending = null;
             row.cut = null;
+            try store(self).begin();
+            defer store(self).rollback();
             try Controller.putRootOperation(self, a, row);
-            try self.namespace.commit("controller.turn-abandoned");
-            self.scheduling.cut_pacing.clear(.{ .task = parent.id });
-            const active = self.active orelse return .progressed;
-            if (active.subject != .root) return .progressed;
-            if (!contracts.eql(active.task, parent.id)) return .progressed;
-            try active.driver.root.lose();
-            try Lifecycle.destroyActive(self);
+            try staged.stage(self.certifier);
+            try Records.subjectPublicationEvent(
+                self,
+                &task,
+                .execution,
+                "{}",
+                &.{},
+                &.{},
+                null,
+                null,
+                .{ .before = kept, .after = kept },
+            );
+            const transition = "controller.turn-abandoned";
+            try Records.persist(self, a, task, parent.revision, transition, .preserve);
+            Scheduling.unpace(self, .{ .task = parent.id });
             return .progressed;
         }
 
@@ -451,6 +496,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             id: state.Digest,
             value: Refused,
             cancel: bool,
+            staged: Staged,
         ) !Outcome {
             const subject: workspace.Subject = .{ .task = parent.id, .residual = id };
             const Residual = state.ControllerResidual;
@@ -469,6 +515,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             try Controller.putResidual(self, residual);
+            try staged.stage(self.certifier);
             var task = parent;
             task.revision = try std.math.add(u64, task.revision, 1);
             if (blocked) |held| try blockedEvent(self, a, &task, held);
@@ -476,7 +523,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (blocked == null) {
                 const transient = "controller.cut-refused";
                 try Records.persist(self, a, task, parent.revision, transient, .preserve);
-                self.scheduling.cut_pacing.pace(subject, record, self.io);
+                Scheduling.pace(self, subject, record.refusals);
                 return .{ .step = .progressed, .admitted = null };
             }
             const transition = "controller.residual-held";
@@ -493,6 +540,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value: Refused,
             cancel: bool,
             command: Command,
+            staged: Staged,
         ) !Outcome {
             const subject: workspace.Subject = .{ .task = parent.id, .work = id };
             var saved = try self.workspaceWork(a, parent.id, id);
@@ -506,6 +554,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const record = refused(try current(self, parent, .{ .work = &work }), value, cancel);
             work.cut = record;
             work.outer_operation = settledTurn(record, work.outer_operation);
+            clearSlots(record, value.settlement, &work);
             const v = decide(record, cancels(work), .refusal);
             const blocked = blocking(v);
             work.blocker = if (blocked == null) null else .publication_refused;
@@ -517,6 +566,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (blocked) |held| try blockedEvent(self, a, &task, held);
             work.event_watermark = try std.math.add(u64, task.event_high, 1);
             try Publication.writeWorkspaceWork(self, &work, .replace);
+            try staged.stage(self.certifier);
             const snapshot =
                 try Records.snapshotRecord(self, workspace.Work, a, "workspace_work", id, task.id);
             const admitted = try Publication.workspaceCommit(
@@ -531,7 +581,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 command.command,
             );
             if (blocked != null) return .{ .step = .waiting, .admitted = admitted };
-            if (v == .retries) self.scheduling.cut_pacing.pace(subject, record, self.io);
+            if (v == .retries) Scheduling.pace(self, subject, record.refusals);
             return .{ .step = .progressed, .admitted = admitted };
         }
 
@@ -560,11 +610,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     null,
                     cut,
                 );
-                self.scheduling.cut_pacing.clear(.{ .task = value.id });
+                Scheduling.unpace(self, .{ .task = value.id });
                 const active = self.active orelse return;
                 if (active.subject != .root or !contracts.eql(active.task, value.id)) return;
-                try active.driver.root.lose();
-                return Lifecycle.destroyActive(self);
+                return Lifecycle.endActive(self, .discard);
             }
             if (row.pending == null or record.class != null) return;
             row.cut = try reopenedTurn(self, a, record, row.pending);
@@ -738,7 +787,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
         fn retry(self: *Self, subject: workspace.Subject, record: state.CutRecord) !Outcome {
             try self.namespace.commit("controller.cut-refused");
-            self.scheduling.cut_pacing.pace(subject, record, self.io);
+            Scheduling.pace(self, subject, record.refusals);
             return .{ .step = .progressed, .admitted = null };
         }
 

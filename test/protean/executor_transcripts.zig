@@ -570,7 +570,7 @@ const Run = struct {
             .complete => |value| try self.turn(index, root, value.request, value.fault),
             .retain => {
                 self.heap.watch(null);
-                const retained = root.retainTurn(provenance);
+                const retained = retainedTurn(root, provenance);
                 const suspension = retained catch |err|
                     return t.text(self.a, index, @errorName(err));
                 const capsule = try self.suspended(root, suspension);
@@ -851,7 +851,7 @@ const Run = struct {
         self.heap.watch(null);
         var parked: ?Capsule = null;
         if (self.held != .none) {
-            const retained = root.retainTurn(provenance);
+            const retained = retainedTurn(root, provenance);
             const suspension = retained catch |err| return t.text(self.a, index, @errorName(err));
             parked = try self.suspended(root, suspension);
             self.held = .{ .some = controlKind(suspension.control) };
@@ -924,7 +924,7 @@ const Run = struct {
             try t.text(self.a, index, "retired");
         } else |err| {
             try t.text(self.a, index, @errorName(err));
-            if (root.retainTurn(provenance)) |_| {
+            if (retainedTurn(root, provenance)) |_| {
                 try t.text(self.a, index, "retained to retire");
             } else |retained| try t.text(self.a, index, @errorName(retained));
             if (root.retire()) |_| {
@@ -952,6 +952,13 @@ const Run = struct {
         }
     }
 };
+
+fn retainedTurn(
+    root: *evaluator.Root,
+    retained: kosmos.Capsule.Provenance,
+) anyerror!evaluator.Suspension {
+    return (try root.retainTurn(retained)).value();
+}
 
 fn finished(root: *evaluator.Root, output: std.mem.Allocator) anyerror!evaluator.Turned {
     for (0..finish_steps_max) |_| {

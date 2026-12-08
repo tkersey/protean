@@ -17,6 +17,7 @@ const same = task_types.same;
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const Controller = @import("controller_state.zig").Operations(Types, Self);
+        const Refusals = @import("cut_refusals.zig").Operations(Types, Self);
         const Transport = @import("placement_transport.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
@@ -221,10 +222,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const parked = self.residents.entries[index].active;
             std.debug.assert(parked.root_control == null);
             self.scheduling.resident_releases +|= 1;
-            if (parked.turn) |turn| {
-                self.allocator.free(turn.control);
-                try parked.driver.work.discard();
-            } else try parked.driver.retire();
+            const teardown: evaluator.Teardown = if (parked.turn != null) .discard else .retire;
+            parked.driver.end(teardown) catch |err| {
+                if (parked.turn) |turn| self.allocator.free(turn.control);
+                _ = self.residents.take(index);
+                parked.driver.reap(self.roots.reaper());
+                return err;
+            };
+            if (parked.turn) |turn| self.allocator.free(turn.control);
             _ = self.residents.take(index);
             try parked.driver.destroy();
         }
@@ -253,18 +258,41 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.active = active;
         }
         pub fn release(self: *Self, a: std.mem.Allocator, ending: task_types.Release) !void {
-            if (ending == .retire and !store(self).fenced) try retainRootOperation(self, a);
+            if (ending == .retire and !store(self).fenced) if (try retainActive(self, a)) return;
+            try endActive(self, switch (ending) {
+                .retire => .retire,
+                .close => .close,
+            });
+        }
+        pub fn retainActive(self: *Self, a: std.mem.Allocator) !bool {
+            const refused = try retainRootOperation(self, a) orelse return false;
+            _ = try Refusals.refuseCut(self, a, subjectOf(self.active.?), refused, false, .{});
+            return true;
+        }
+        pub fn endActive(self: *Self, teardown: evaluator.Teardown) !void {
             const active = self.active.?;
             self.scheduling.resident_releases +|= 1;
-            switch (ending) {
-                .retire => try active.driver.retire(),
-                .close => try active.driver.close(),
-            }
+            active.driver.end(teardown) catch |err| {
+                active.driver.reap(self.roots.reaper());
+                freeActive(self);
+                return err;
+            };
             try destroyActive(self);
+        }
+        fn subjectOf(active: task_types.Active) workspace.Subject {
+            return switch (active.subject) {
+                .root, .preparation => .{ .task = active.task },
+                .work => |id| .{ .task = active.task, .work = id },
+                .residual => |id| .{ .task = active.task, .residual = id },
+            };
         }
         pub fn destroyActive(self: *Self) !void {
             const active = self.active.?;
             try active.driver.destroy();
+            freeActive(self);
+        }
+        fn freeActive(self: *Self) void {
+            const active = self.active.?;
             if (active.root_control) |bytes| self.allocator.free(bytes);
             if (active.turn) |turn| self.allocator.free(turn.control);
             self.active = null;
@@ -274,11 +302,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 active.turn != null and task_types.owns(active, subject)
             else
                 false;
-            if (held) {
-                self.scheduling.resident_releases +|= 1;
-                try self.active.?.driver.work.discard();
-                return destroyActive(self);
-            }
+            if (held) return endActive(self, .discard);
             const index = self.residents.owner(subject) orelse return;
             if (self.residents.entries[index].active.turn != null) try retireParked(self, index);
         }
@@ -444,6 +468,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.placement_job = null;
             }
             try retireAll(self, a);
+            try self.roots.reaper().drain();
             self.rechecks.deinit(self.allocator, self.recordingHost());
             self.runtime_cache.release(self.recordingHost());
             if (self.certifier) |owner| {

@@ -403,18 +403,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.cancellation != null,
             );
         }
-        pub fn retainRootOperation(self: *Self, a: std.mem.Allocator) !void {
-            const active = self.active orelse return;
-            if (!active.driver.live()) return;
+        pub fn retainRootOperation(
+            self: *Self,
+            a: std.mem.Allocator,
+        ) !?evaluator.Driver.Refused {
+            const active = self.active orelse return null;
+            if (!active.driver.live()) return null;
             if (active.subject == .residual)
                 return retainResidualOperation(self, a, active);
-            if (active.subject != .root or active.root_control == null) return;
+            if (active.subject != .root or active.root_control == null) return null;
             var saved = try self.task(a, active.task);
             defer saved.deinit();
             if (saved.value.execution_revision != active.execution_revision)
                 return error.CorruptState;
             const root = active.driver.root;
-            const suspension = try root.retainTurn(rootProvenance(saved.value));
+            const suspension = switch (try root.retainTurn(rootProvenance(saved.value))) {
+                .ok => |value| value,
+                .refused => |refused| return refused,
+            };
             defer if (suspension.attempt) |attempt| self.allocator.free(attempt.record);
             const capsule = suspension.capsule;
             const control =
@@ -452,7 +458,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     null,
             });
             try self.namespace.commit("controller.outer-suspend");
+            root.slotCommitted(suspension.attempt != null);
             self.active.?.outer_operation = pending.capsule;
+            return null;
         }
         pub fn validateRootOperation(
             self: *Self,

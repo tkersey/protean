@@ -1,6 +1,7 @@
 const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
+const evaluator = @import("protean_evaluator");
 const state = @import("../state.zig");
 const storage = @import("../store.zig");
 const root_turns = @import("../root_turns.zig");
@@ -26,6 +27,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const store = Lifecycle.store;
         const workspaceStoreProgram = Programs.workspaceStoreProgram;
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
+        const Refusals = @import("cut_refusals.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
@@ -90,14 +92,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = 0,
                 .driver = .{ .root = root },
             });
-            errdefer if (!store(self).fenced) {
-                retire(self, a) catch {
-                    self.namespace.fence();
-                };
+            self.scheduling.fence_decided = false;
+            errdefer Refusals.fenceOf(self);
+            const publication = switch (try root.completed(a, root_turns.admission)) {
+                .turned => |value| value,
+                .refused => |refused| return Refusals.refuseFirst(self, refused),
             };
-            const publication = try root.complete(a, root_turns.admission);
-            // Retain the new receipt if durable admission fails after publish.
-            errdefer self.namespace.fence();
+            if (evaluator.Driver.cutOf(publication.owned)) |cause| {
+                a.free(publication.outcome);
+                return Refusals.refuseFirst(self, .{
+                    .origin = .{ .cut = .{
+                        .cause = cause,
+                        .name = @errorName(evaluator.Driver.failure(cause)),
+                        .settles = publication.certified != null,
+                    } },
+                    .settlement = root.rejected(publication.certified),
+                });
+            }
             const outcome = publication.outcome;
             defer a.free(outcome);
             const checkpoint = publication.checkpoint;

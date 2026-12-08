@@ -4,7 +4,6 @@ const data = @import("horos_data");
 const state = @import("../state.zig");
 const storage = @import("../store.zig");
 const evaluator = @import("protean_evaluator");
-const kosmos = @import("kosmos");
 const cuts = @import("certified_publication.zig");
 const stage = @import("request_stage.zig");
 const workspace = @import("../workspace_state.zig");
@@ -45,6 +44,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Context = @import("controller_context.zig").Operations(Types, Self);
         const Controller = @import("controller_state.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
+        const Refusals = @import("cut_refusals.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
@@ -588,14 +588,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const subject: evaluator.Subject = .{ .task = start.task_id, .work = id };
             const execution = self.execution(subject, start_revision);
             const driver = try workspaceStartDriver(self, a, start, id, image, execution);
-            errdefer if (!store(self).fenced) kosmos.Scope.unrecorded(retire, .{ self, a }) catch
-                self.namespace.fence();
+            self.scheduling.fence_decided = false;
+            errdefer Refusals.fenceOf(self);
             const native_started = std.Io.Clock.awake.now(self.io);
             const sliced = driver.sliced();
-            var publication = try driver.drive(a, .none, startQuantum(driver, null));
+            var publication = switch (try driver.publish(a, .none, startQuantum(driver, null))) {
+                .published => |value| value,
+                .refused => |refused| return Refusals.refuseFirst(self, refused),
+            };
             defer a.free(publication.outcome);
-            var storable = true;
-            errdefer if (storable) self.namespace.fence();
             var basis = stage.Basis{
                 .revision = 0,
                 .control = request,
@@ -604,8 +605,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var decision = try cuts.begin(Types, self, a, subject, null, publication, false, basis);
             defer decision.deinit();
             defer store(self).rollback();
-            storable = decision != .refused;
-            if (!storable) return rejectStart(self, driver, publication.certified, decision);
+            if (decision == .refused) {
+                var refused = decision.refused;
+                refused.settlement = driver.rejected(publication.certified);
+                return Refusals.refuseFirst(self, refused);
+            }
             var blocker: ?state.Blocker = null;
             if (decision != .release) {
                 blocker = initialBlocker(decision);
@@ -639,16 +643,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             if (blocker != null) try retire(self, a);
             return admitted;
-        }
-        fn rejectStart(
-            self: *Self,
-            driver: *evaluator.Driver,
-            certified: ?evaluator.Certified,
-            decision: anytype,
-        ) anyerror {
-            store(self).rollback();
-            driver.reject(certified) catch |err| return err;
-            return evaluator.Driver.failure(decision.refused.origin.cut.cause);
         }
         const WorkIdentity = struct {
             namespace: state.Digest,

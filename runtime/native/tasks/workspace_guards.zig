@@ -54,6 +54,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
         const Access = @import("workspace_access.zig").Operations(Types, Self);
         const Execution = @import("workspace_execution.zig").Operations(Types, Self);
+        const Refusals = @import("cut_refusals.zig").Operations(Types, Self);
         const Inspection = @import("workspace_inspection.zig").Operations(Types, Self);
         const Observations = @import("workspace_observations.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
@@ -807,9 +808,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const driver = try workspaceResident(self, a, provisional);
             errdefer kosmos.Scope.unrecorded(retire, .{ self, a }) catch self.namespace.fence();
             const started = std.Io.Clock.awake.now(self.io);
-            if (guard.reference_operation == null)
-                try driver.beginAdvance(control, guard.guest_quantum);
-            const progress = try driver.pump(base_quantum);
+            const refuse = Execution.refuseWork;
+            if (guard.reference_operation == null or !driver.advancing())
+                switch (try driver.beginAdvance(control, guard.guest_quantum)) {
+                    .ok => {},
+                    .refused => |why| return refuse(self, a, initial, why, control, operation_value),
+                };
+            const progress = switch (try driver.pump(base_quantum)) {
+                .ok => |value| value,
+                .refused => |why| return refuse(self, a, initial, why, control, operation_value),
+            };
             const elapsed = std.math.cast(u64, @max(
                 0,
                 std.Io.Clock.awake.now(self.io).nanoseconds - started.nanoseconds,
@@ -828,8 +836,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     operation_value,
                 );
             if (progress != .suspended) return error.InvalidRuntimeProgress;
-            const capsule = try driver.retainCapsule(runtimeProvenance(work));
-            const attempt = try driver.openAttempt(self.allocator);
+            const capsule = switch (try driver.retainCapsule(runtimeProvenance(work))) {
+                .ok => |bytes| bytes,
+                .refused => |why| return refuse(self, a, initial, why, control, operation_value),
+            };
+            const attempt = switch (try driver.copyAttempt(self.allocator)) {
+                .ok => |copied| copied,
+                .refused => |why| return refuse(self, a, initial, why, control, operation_value),
+            };
             defer if (attempt) |held| self.allocator.free(held.record);
             const code = try driver.runtimeBytes(a);
             defer a.free(code);
@@ -847,6 +861,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
                 operation_value,
             );
+            driver.slotCommitted(attempt != null);
             self.active.?.outer_operation = .{
                 .digest = storage.digest(capsule),
                 .bytes = capsule.len,
@@ -907,7 +922,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     operation_value,
                 );
             }
-            errdefer self.namespace.fence();
+            errdefer Refusals.fenceOf(self);
             return workspaceFinish(
                 self,
                 a,

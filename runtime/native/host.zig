@@ -1214,7 +1214,7 @@ fn driveHuman(
             .waiting, .idle => {
                 if (!humanCanPark(
                     slot.busy(),
-                    service.runnable.items.len != 0,
+                    service.runnable.len != 0,
                     service.placementActive(),
                 )) {
                     if (step == .idle) try slot.idleWait(.fromMilliseconds(20));

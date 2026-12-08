@@ -438,9 +438,15 @@ pub fn twoPhase(
     control: data.invocation.Control,
     quantum: u64,
 ) !evaluator.Driver.Publication {
-    try driver.beginAdvance(control, quantum);
+    switch (try driver.beginAdvance(control, quantum)) {
+        .ok => {},
+        .refused => |refused| return driver.failed(refused),
+    }
     for (0..replay_pumps_max) |_| {
-        if (try driver.pumpCut(evaluator.root_base_quantum)) return driver.drive(a, .none, 0);
+        switch (try driver.pumpCut(evaluator.root_base_quantum)) {
+            .ok => |done| if (done) return driver.drive(a, .none, 0),
+            .refused => |refused| return driver.failed(refused),
+        }
     }
     return error.UnfinishedTurn;
 }

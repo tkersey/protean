@@ -3547,7 +3547,7 @@ fn exerciseCleanupQuestion(
     try std.testing.expectEqual(.waiting_input, try service.status(frame, waiting.value));
     for (0..4) |_| {
         try std.testing.expectEqual(.idle, try service.pump(frame));
-        try std.testing.expectEqual(0, service.runnable.items.len);
+        try std.testing.expectEqual(0, service.runnable.len);
         try std.testing.expectEqual(1, service.owned.items.len);
         try std.testing.expect(try service.shutdownIncomplete(frame));
     }
@@ -4890,13 +4890,13 @@ test "public session seals a waiting turn while another subject remains runnable
         if (try session.advance(fixture.frame) == .waiting) break;
     } else return error.QuestionNotReached;
     _ = try fixture.service.submit(fixture.frame, "other-subject", 4);
-    try fixture.service.runnable.append(fixture.service.allocator, .{
+    try fixture.service.runnable.append(fixture.service.allocator, .{ .subject = .{
         .task = question.receipt.task,
-    });
-    fixture.service.runnable_cursor = fixture.service.runnable.items.len - 1;
+    } });
+    fixture.service.runnable_cursor = fixture.service.runnable.len - 1;
     const expected = try stageBoundaryFixture(&fixture);
     try std.testing.expectEqual(.waiting, try session.advance(fixture.frame));
-    try std.testing.expect(fixture.service.runnable.items.len > 0);
+    try std.testing.expect(fixture.service.runnable.len > 0);
     try std.testing.expectEqual(expected, fixture.namespace.store.sealed_generation.?);
 }
 
@@ -12559,7 +12559,7 @@ test "replay teardown discards an active lane without allocating" {
             .reference,
         );
         lane.driver = driver;
-        try driver.beginAdvance(.none, 256);
+        _ = try (try driver.beginAdvance(.none, 256)).value();
         memory.limit = 0;
     }
     try std.testing.expect(!memory.failed);
@@ -12627,7 +12627,7 @@ fn retainedOutward(
     defer retireOutward(root);
     result.admitted = try completedOutward(a, root, .{ .control = .none, .quantum = 0 });
     try root.begin(.{ .control = .none, .quantum = 256 });
-    const suspension = try root.retainTurn(outward_provenance);
+    const suspension = try (try root.retainTurn(outward_provenance)).value();
     result.retained = try outwardCapsule(a, suspension.capsule);
     result.retained_control = suspension.control;
     result.retained_quantum = suspension.quantum;
@@ -12993,14 +12993,14 @@ fn handTurn(
     try root.begin(request);
     var custody: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(&id, &custody, .{});
-    const suspension = try root.retainTurn(.{
+    const suspension = try (try root.retainTurn(.{
         .execution = native.testing.state.controllerExecutionIdentity(id),
         .custody = custody,
         .publication = .{
             .digest = saved.value.checkpoint.digest,
             .bytes = saved.value.checkpoint.bytes,
         },
-    });
+    })).value();
     if (suspension.attempt) |attempt| service.allocator.free(attempt.record);
     service.active = .{
         .task = id,
@@ -13177,15 +13177,23 @@ fn rootRow(
 
 fn settleRefusal(fixture: *ControllerMicroprogressFixture, id: [16]u8) !native.testing.state.Task {
     for (0..4096) |_| {
-        for (&fixture.service.scheduling.cut_pacing.entries) |*slot| if (slot.*) |*entry| {
-            entry.until = 0;
-        };
+        for (fixture.service.runnable.items(.until)) |*until| until.* = 0;
         _ = try fixture.service.pump(fixture.frame);
         const current = (try fixture.service.task(fixture.frame, id)).value;
         if (current.blocker == .publication_refused or current.execution_revision != 0)
             return current;
     }
     return error.TurnNotSettled;
+}
+
+fn blockedTurn(fixture: *ControllerMicroprogressFixture, id: [16]u8) !native.testing.state.Task {
+    for (0..4096) |_| {
+        for (fixture.service.runnable.items(.until)) |*until| until.* = 0;
+        _ = try fixture.service.pump(fixture.frame);
+        const current = (try fixture.service.task(fixture.frame, id)).value;
+        if (current.blocker == .publication_refused) return current;
+    }
+    return error.TurnNotBlocked;
 }
 
 const Injected = union(enum) { cut: evaluator.Cut, kosmos: kosmos.Error, pump: kosmos.Error };
@@ -13552,28 +13560,28 @@ fn expectDroppedPublication(fixture: *ControllerMicroprogressFixture, id: [16]u8
         try std.testing.expect(!contracts.eql(job.key, held.key));
 }
 
-var outer_suspend_faults: u32 = 0;
+var refusal_commit_faults: u32 = 0;
 
-fn failOuterSuspend(_: *@FieldType(native.Namespace, "store"), transition: []const u8) !void {
-    if (!std.mem.eql(u8, transition, "controller.outer-suspend")) return;
-    outer_suspend_faults += 1;
+fn failRefusalCommit(_: *@FieldType(native.Namespace, "store"), transition: []const u8) !void {
+    if (!std.mem.eql(u8, transition, "task.blocked")) return;
+    refusal_commit_faults += 1;
     return error.InjectedFault;
 }
 
-test "root cut refusal: a fault at the re-park commit leaves the refused attempt settled once" {
+test "root cut refusal: a fault at the refusal's commit leaves the refused attempt settled once" {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     defer clearInjections();
     const id = try refusedOwner(&fixture, .{ .kosmos = error.InvalidInput }, 1);
     const held = try heldAttempt(&fixture, id);
-    outer_suspend_faults = 0;
-    fixture.namespace.store.observe_transition = failOuterSuspend;
+    refusal_commit_faults = 0;
+    fixture.namespace.store.observe_transition = failRefusalCommit;
     for (0..4096) |_| {
         _ = fixture.service.pump(fixture.frame) catch break;
-        if (outer_suspend_faults != 0) break;
+        if (refusal_commit_faults != 0) break;
     } else return error.FaultNotReached;
     fixture.namespace.store.observe_transition = null;
-    try std.testing.expectEqual(1, outer_suspend_faults);
+    try std.testing.expectEqual(1, refusal_commit_faults);
     try std.testing.expectEqual(1, injectedFired());
     try restartOwner(&fixture);
     const restarted = (try fixture.service.task(fixture.frame, id)).value;
@@ -13590,7 +13598,7 @@ test "root cut refusal: a fault at the re-park commit leaves the refused attempt
     try std.testing.expectEqual(1, keyed);
 }
 
-test "root cut refusal: a fresh program turn keeps its first key across a transient refusal" {
+test "root cut refusal: a fresh program turn restarts from its checkpoint under a new key" {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     defer clearInjections();
@@ -13605,7 +13613,9 @@ test "root cut refusal: a fresh program turn keeps its first key across a transi
     } else return error.TurnNotRefused;
     const row = try rootRow(&fixture.namespace, fixture.frame, id);
     try std.testing.expectEqual(.transient, row.cut.?.class.?);
-    try std.testing.expectEqual(first, row.pending.?.attempt.?.sequence);
+    if (row.pending) |turn| try std.testing.expectEqual(null, turn.attempt);
+    try fixture.namespace.barrier();
+    try std.testing.expectEqual(0, fixture.namespace.custody.count());
     const settled = try settleRefusal(&fixture, id);
     try std.testing.expectEqual(1, injectedFired());
     try std.testing.expectEqual(null, settled.blocker);
@@ -13613,7 +13623,7 @@ test "root cut refusal: a fresh program turn keeps its first key across a transi
     var published: usize = 0;
     for (try fixture.service.certifier.?.jobs(fixture.frame)) |job| {
         if (!contracts.eql(job.task, id) or job.key.sequence < first) continue;
-        try std.testing.expectEqual(first, job.key.sequence);
+        try std.testing.expect(job.key.sequence > first);
         try std.testing.expectEqual(.publication, job.outcome);
         published += 1;
     }
@@ -13720,7 +13730,7 @@ test "root cut refusal: a record restarts under new premises" {
         if (injectedFired() == 1) break;
         _ = try fixture.service.pump(frame);
     } else return error.TurnNotSettled;
-    fixture.service.scheduling.cut_pacing = .{};
+    for (fixture.service.runnable.items(.until)) |*until| until.* = 0;
     try fixture.service.park(frame);
     var row = try rootRow(&fixture.namespace, frame, id);
     try std.testing.expect(row.pending != null);
@@ -13811,8 +13821,8 @@ test "root cut refusal: a cancel of a refused cancel turn is refused" {
     const id = try refusedOwner(&fixture, .{ .cut = .producer }, std.math.maxInt(u32));
     const frame = fixture.frame;
     _ = try fixture.service.requestCancel(frame, "first-cancel", id, "stop");
-    const blocked = try settleRefusal(&fixture, id);
-    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    const blocked = try blockedTurn(&fixture, id);
+    try std.testing.expectEqual(1, blocked.execution_revision);
     try std.testing.expect((try rootRow(&fixture.namespace, frame, id)).cut.?.cancel);
     const tries = injectedFired();
     try std.testing.expectError(
@@ -13989,18 +13999,26 @@ test "root cut refusal: an abandoned turn exports after its pair is fenced" {
     _ = try fixture.service.exportCheckpoint(frame, id, fixture.bundle);
 }
 
-test "root cut refusal: a full pacing table still gives three tries" {
+fn waitingSubjects(fixture: *ControllerMicroprogressFixture, until: i96) !void {
+    const service = &fixture.service;
+    try service.runnable.ensureUnusedCapacity(service.allocator, 16);
+    for (0..16) |n| service.runnable.appendAssumeCapacity(.{
+        .subject = .{ .task = @splat(@intCast(n + 1)) },
+        .until = until,
+    });
+}
+
+test "root cut refusal: sixteen waiting subjects still leave three tries" {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     defer clearInjections();
     const id = try refusedOwner(&fixture, .{ .kosmos = error.Busy }, std.math.maxInt(u32));
-    const pacing = &fixture.service.scheduling.cut_pacing;
-    for (&pacing.entries, 0..) |*slot, n| slot.* = .{
-        .subject = .{ .task = @splat(@intCast(n + 1)) },
-        .until = std.math.maxInt(i96),
-    };
-    pacing.live = pacing.entries.len;
+    try waitingSubjects(&fixture, std.math.maxInt(i96));
+    const runnable = &fixture.service.runnable;
     for (0..4096) |_| {
+        for (runnable.items(.subject), runnable.items(.until)) |subject, *until| {
+            if (contracts.eql(subject, @as(@TypeOf(subject), .{ .task = id }))) until.* = 0;
+        }
         _ = try fixture.service.pump(fixture.frame);
         var current = try fixture.service.task(fixture.frame, id);
         defer current.deinit();
@@ -14062,9 +14080,27 @@ test "root cut refusal: a transient one whose record fails to commit leaves stor
     try std.testing.expect(!try faultedRootRefusal(injected, "controller.cut-refused"));
 }
 
-test "root cut refusal: a transient one whose resident fails to retire fences storage" {
-    const injected: Injected = .{ .kosmos = error.Busy };
-    try std.testing.expect(try faultedRootRefusal(injected, "controller.outer-suspend"));
+test "root cut refusal: a transient one whose resident fails to tear down fences storage" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    _ = try refusedOwner(&fixture, .{ .kosmos = error.Busy }, 1);
+    const faults = &evaluator.teardown_faults;
+    faults.* = .{ .times = 1 };
+    defer faults.* = .{};
+    for (0..4096) |_| {
+        _ = fixture.service.pump(fixture.frame) catch break;
+    } else return error.FaultNotReached;
+    try std.testing.expectEqual(1, faults.fired);
+    try std.testing.expectEqual(1, injectedFired());
+    try std.testing.expect(fixture.namespace.store.fenced);
+    const reaper = fixture.service.roots.reaper();
+    try std.testing.expect(!reaper.empty());
+    const surrenders = fixture.namespace.refusals.count;
+    try reaper.drain();
+    try std.testing.expect(reaper.empty());
+    try std.testing.expectEqual(surrenders, fixture.namespace.refusals.count);
+    try std.testing.expectEqual(1, faults.fired);
 }
 
 var abandoned_turns: u32 = 0;
@@ -14100,68 +14136,57 @@ test "root cut refusal: a fence after a cancel reruns the turn" {
     try fencedCancel(false);
 }
 
-test "root cut refusal: a full pacing table still backs off before each try" {
+test "root cut refusal: sixteen waiting subjects still leave a backoff before each try" {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     defer clearInjections();
     const id = try refusedOwner(&fixture, .{ .kosmos = error.Busy }, std.math.maxInt(u32));
-    const pacing = &fixture.service.scheduling.cut_pacing;
     const clock = std.Io.Clock.awake;
-    const filled = clock.now(fixture.io).nanoseconds + 60 * std.time.ns_per_s;
-    for (&pacing.entries, 0..) |*slot, n| slot.* = .{
-        .subject = .{ .task = @splat(@intCast(n + 1)) },
-        .until = filled,
-    };
-    pacing.live = pacing.entries.len;
+    try waitingSubjects(&fixture, clock.now(fixture.io).nanoseconds + 60 * std.time.ns_per_s);
     for (0..4096) |_| {
         if (injectedFired() != 0) break;
         _ = try fixture.service.pump(fixture.frame);
     } else return error.FaultNotReached;
     try std.testing.expectEqual(1, injectedFired());
-    try std.testing.expect(pacing.waits(.{ .task = id }, fixture.io));
+    try std.testing.expect(fixture.service.runnableWaits(.{ .task = id }));
 }
 
-test "root cut refusal: two OutOfMemory drops on a requested turn keep its dropped attempt" {
+test "root cut refusal: two OutOfMemory drops on a requested turn restart it without an omission" {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     defer clearInjections();
     try legacyOwner(&fixture);
     fixture.submitted = try fixture.service.submit(fixture.frame, "requested-drops", 10);
     const id = fixture.submitted.receipt.task;
+    const first = fixture.namespace.attempt_keys.issued + 1;
     evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .times = 2 };
     for (0..4096) |_| {
         if (evaluator.kosmos_refusals.fired == 2) break;
         _ = try fixture.service.pump(fixture.frame);
     } else return error.FaultNotReached;
-    const pending = (try rootRow(&fixture.namespace, fixture.frame, id)).pending.?;
-    const parked = if (pending.omission) |omitted| omitted.dropped else null;
+    if ((try rootRow(&fixture.namespace, fixture.frame, id)).pending) |pending| {
+        try std.testing.expectEqual(null, pending.omission);
+        try std.testing.expectEqual(null, pending.attempt);
+    }
+    try fixture.namespace.barrier();
+    try std.testing.expectEqual(0, fixture.namespace.custody.count());
     const settled = try settleRefusal(&fixture, id);
+    var published: usize = 0;
+    for (try fixture.service.certifier.?.jobs(fixture.frame)) |job| {
+        if (!contracts.eql(job.task, id) or job.key.sequence < first) continue;
+        try std.testing.expect(job.key.sequence > first);
+        try std.testing.expectEqual(.publication, job.outcome);
+        published += 1;
+    }
+    try std.testing.expectEqual(1, published);
     var rows: usize = 0;
-    var carried: usize = 0;
     const kind = @backingInt(native.certification.Kind.overflow);
     for (try fixture.namespace.store.certifications(fixture.frame, kind)) |raw| {
         const row = std.mem.bytesToValue(native.certification.Overflow, raw);
-        if (!contracts.eql(row.task, id) or row.outcome != .publication) continue;
-        rows += 1;
-        const dropped = parked orelse continue;
-        const key: native.certification.Id = .{
-            .issuer = dropped.key.issuer,
-            .sequence = dropped.key.sequence,
-        };
-        if (contracts.eql(row.key, key) and row.bytes == dropped.bytes) carried += 1;
+        if (contracts.eql(row.task, id)) rows += 1;
     }
-    std.debug.print("requested drops: attempt={} parked={} revision={} rows={} carried={}\n", .{
-        pending.attempt != null,
-        parked != null,
-        settled.execution_revision,
-        rows,
-        carried,
-    });
-    const dropped = parked orelse return error.DroppedAttemptLost;
-    try std.testing.expect(dropped.bytes > 0);
     try std.testing.expectEqual(1, settled.execution_revision);
-    try std.testing.expectEqual(1, rows);
-    try std.testing.expectEqual(1, carried);
+    try std.testing.expectEqual(0, rows);
 }
 
 fn pumpFailure(fixture: *ControllerMicroprogressFixture, err: kosmos.Error, times: u32) ![16]u8 {
@@ -14185,8 +14210,7 @@ test "root cut refusal: two OutOfMemory failures at a pump back off without fail
     defer fixture.deinit();
     defer clearInjections();
     const id = try pumpFailure(&fixture, error.OutOfMemory, 2);
-    const pacing = &fixture.service.scheduling.cut_pacing;
-    try std.testing.expect(pacing.waits(.{ .task = id }, fixture.io));
+    try std.testing.expect(fixture.service.runnableWaits(.{ .task = id }));
 }
 
 test "root cut refusal: a semantic failure at a pump blocks its subject without failing the host" {

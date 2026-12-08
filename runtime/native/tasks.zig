@@ -69,7 +69,7 @@ pub fn Service(comptime Types: type) type {
         residents: task_types.Residents = .{},
         /// Only this process's explicit admissions/resumes are runnable. Merely
         /// opening a namespace never resumes a persisted task.
-        runnable: std.ArrayList(workspace.Subject) = .empty,
+        runnable: std.MultiArrayList(task_types.Runnable) = .empty,
         /// Logical queue order is items[cursor..] followed by items[0..cursor].
         /// Advancing a turn must not move every remaining ID.
         runnable_cursor: usize = 0,
@@ -428,6 +428,10 @@ pub fn Service(comptime Types: type) type {
         pub fn pump(self: *Self, a: std.mem.Allocator) !Step {
             const domain = @import("tasks/scheduling.zig").Operations(Types, Self);
             return domain.pump(self, a);
+        }
+        pub fn runnableWaits(self: *Self, subject: workspace.Subject) bool {
+            const domain = @import("tasks/scheduling.zig").Operations(Types, Self);
+            return domain.waiting(self, subject);
         }
         pub fn certify(self: *Self) !bool {
             const owner = self.certifier orelse return false;

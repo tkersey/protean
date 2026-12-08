@@ -1003,7 +1003,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (observer.selection.source.level != .outer_execution or
                     !std.meta.eql(observer.source_work, value.id)) continue;
                 const driver = self.active.?.driver.work;
-                const capsule = try driver.retainCapsule(runtimeProvenance(value.*));
+                const capsule = switch (try driver.retainCapsule(runtimeProvenance(value.*))) {
+                    .ok => |bytes| bytes,
+                    .refused => |why| return driver.failed(why),
+                };
                 const code = try driver.runtimeBytes(a);
                 defer a.free(code);
                 _ = try store(self).putObject(code);

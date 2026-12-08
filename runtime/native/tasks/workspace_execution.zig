@@ -287,18 +287,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (try Lifecycle.fencedAttempt(self, pending.attempt)) {
                 const checkpoint = try store(self).object(a, value.checkpoint, null);
                 defer a.free(checkpoint);
-                const control_bytes = try store(self).object(a, pending.control, null);
-                defer a.free(control_bytes);
-                var control =
-                    try contracts.decodeOwned(data.invocation.Control, a, control_bytes);
-                defer control.deinit();
-                return evaluator.Driver.openRestarted(
+                return evaluator.Driver.openSelected(
                     self.allocator,
                     self.roots.host(),
                     image,
                     .{ .state = checkpoint },
                     runtime,
-                    .{ .control = control.value, .quantum = pending.guest_quantum },
                     self.execution(.{ .task = value.task, .work = value.id }, revision),
                 );
             }
@@ -340,6 +334,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 attempt,
                 pending.omission,
                 self.execution(.{ .task = value.task, .work = value.id }, revision),
+                self.roots.reaper(),
             );
         }
         pub fn workspaceResident(
@@ -1174,9 +1169,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_id: ?[]const u8,
             request: state.Digest,
             command: ?workspace.PublicationCommand,
-        ) !Admission {
-            const capsule = try driver.retainCapsule(runtimeProvenance(initial));
-            const attempt = try driver.openAttempt(self.allocator);
+        ) !Suspended {
+            const capsule = switch (try driver.retainCapsule(runtimeProvenance(initial))) {
+                .ok => |bytes| bytes,
+                .refused => |why| return .{ .refused = why },
+            };
+            const attempt = switch (try driver.copyAttempt(self.allocator)) {
+                .ok => |copied| copied,
+                .refused => |why| return .{ .refused = why },
+            };
             defer if (attempt) |held| self.allocator.free(held.record);
             const code = try driver.runtimeBytes(a);
             defer a.free(code);
@@ -1214,8 +1215,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try snapshotRecord(self, workspace.Work, a, "workspace_work", value.id, value.task),
                 command,
             );
+            driver.slotCommitted(attempt != null);
             self.active.?.outer_operation = value.outer_operation.?.capsule;
-            return admitted;
+            return .{ .admitted = admitted };
         }
         pub fn suspendedSchedule(
             value: workspace.Work,
@@ -1256,8 +1258,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             native_started: anytype,
             operation_value: GuardOperation,
         ) !Stepped {
-            errdefer self.namespace.fence();
-            const progress = try driver.pump(base_quantum);
+            errdefer Refusals.fenceOf(self);
+            const progress = switch (try driver.pump(base_quantum)) {
+                .ok => |value| value,
+                .refused => |why| return refuseWork(self, a, initial, why, control, operation_value),
+            };
             const elapsed = std.math.cast(
                 u64,
                 @max(0, std.Io.Clock.awake.now(self.io).nanoseconds - native_started.nanoseconds),
@@ -1299,7 +1304,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 };
                 return null;
             }
-            return try workspaceSuspendPump(
+            const suspended = try workspaceSuspendPump(
                 self,
                 a,
                 parent,
@@ -1312,7 +1317,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_value.request,
                 operation_value.command,
             );
+            return switch (suspended) {
+                .admitted => |admitted| admitted,
+                .refused => |why| refuseWork(self, a, initial, why, control, operation_value),
+            };
         }
+        const Suspended = union(enum) { admitted: Admission, refused: evaluator.Driver.Refused };
         fn continueTurn(
             self: *Self,
             a: std.mem.Allocator,
@@ -1369,7 +1379,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer parent.deinit();
                 var saved = try self.workspaceWork(a, subject.task, subject.work.?);
                 defer saved.deinit();
-                _ = try workspaceSuspendPump(
+                const suspended = try workspaceSuspendPump(
                     self,
                     a,
                     parent.value,
@@ -1382,6 +1392,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     @splat(0),
                     null,
                 );
+                if (suspended == .refused) {
+                    var control = try contracts.decodeOwned(data.invocation.Control, a, turn.control);
+                    defer control.deinit();
+                    const cancel = control.value == .cancel;
+                    const command: Refusals.Command = .{ .work = saved.value };
+                    _ = try Refusals.refuseCut(self, a, subject, suspended.refused, cancel, command);
+                }
             }
             return error.CorruptState;
         }
@@ -1470,7 +1487,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 decoded = try contracts.decodeOwned(data.invocation.Control, a, bytes);
                 control = decoded.?.value;
                 if (cut_refusals.verdict(.{
-                    .record = initial.cut,
+                    .record = try Refusals.current(self, parent, .{ .work = &initial }),
                     .cancelling = initial.cancellation != null and !initial.cancellation_applied,
                     .cancel = control == .cancel,
                     .quantum = pending.guest_quantum,
@@ -1494,8 +1511,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 control_bytes = try contracts.encodeOwned(data.invocation.Control, a, control);
                 const command = operation_value.command;
                 _ = try workspaceConsumed(self, a, parent, initial, control, command);
-                try driver.beginAdvance(control, guest_quantum);
             }
+            const quantum = if (initial.outer_operation) |pending| pending.guest_quantum else guest_quantum;
+            if (!driver.advancing()) switch (try driver.beginAdvance(control, quantum)) {
+                .ok => {},
+                .refused => |why| return refuseWork(self, a, initial, why, control, operation_value),
+            };
             return workspacePumpDriver(
                 self,
                 a,
@@ -1667,7 +1688,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
             };
             defer a.free(publication.outcome);
-            errdefer self.namespace.fence();
+            errdefer Refusals.fenceOf(self);
             const elapsed = std.math.cast(
                 u64,
                 @max(0, std.Io.Clock.awake.now(self.io).nanoseconds - native_started.nanoseconds),
@@ -1813,8 +1834,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 command,
             );
             if (decision == .refused) {
-                try self.active.?.driver.work.reject(publication.certified);
-                return refuseWork(self, a, initial, decision.refused, control, .{
+                var refused = decision.refused;
+                refused.settlement = self.active.?.driver.work.rejected(publication.certified);
+                return refuseWork(self, a, initial, refused, control, .{
                     .operation_id = operation_id,
                     .request = request,
                     .command = command,

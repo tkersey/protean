@@ -393,7 +393,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (value.cancellation != null) return .cancelling;
             // Worker-owned execution is active while ineligible for another turn.
             if (self.attempts.holdsTask(value.id)) return .running;
-            for (self.runnable.items) |subject| if (subject.work == null and same(
+            for (self.runnable.items(.subject)) |subject| if (subject.work == null and same(
                 &subject.task,
                 &value.id,
             )) return if (value.schedule == .queued) .queued else .running;

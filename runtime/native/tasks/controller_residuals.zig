@@ -546,7 +546,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.execution_revision = try std.math.add(u64, value.execution_revision, 1);
                 value.outer_operation = null;
                 value.cut = null;
-                self.scheduling.cut_pacing.clear(subject);
+                Scheduling.unpace(self, subject);
             }
             try store(self).begin();
             defer store(self).rollback();
@@ -594,8 +594,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .bytes = value.checkpoint.bytes,
             } };
         }
-        pub fn retainResidualOperation(self: *Self, a: std.mem.Allocator, active: Active) !void {
-            if (active.root_control == null) return;
+        pub fn retainResidualOperation(
+            self: *Self,
+            a: std.mem.Allocator,
+            active: Active,
+        ) !?evaluator.Driver.Refused {
+            if (active.root_control == null) return null;
             var saved = try record(
                 self,
                 state.ControllerResidual,
@@ -607,8 +611,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer saved.deinit();
             if (saved.value.execution_revision != active.execution_revision)
                 return error.CorruptState;
-            const capsule = try active.driver.work.retainCapsule(residualProvenance(saved.value));
-            const attempt = try active.driver.work.openAttempt(self.allocator);
+            const driver = active.driver.work;
+            const capsule = switch (try driver.retainCapsule(residualProvenance(saved.value))) {
+                .ok => |bytes| bytes,
+                .refused => |refused| return refused,
+            };
+            const attempt = switch (try driver.copyAttempt(self.allocator)) {
+                .ok => |copied| copied,
+                .refused => |refused| return refused,
+            };
             defer if (attempt) |held| self.allocator.free(held.record);
             const dependencies = try capsuleDependencies(a, capsule);
             defer a.free(dependencies);
@@ -628,7 +639,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             try ControllerState.putResidual(self, saved.value);
             try self.namespace.commit("controller.residual-suspend");
+            driver.slotCommitted(attempt != null);
             self.active.?.outer_operation = saved.value.outer_operation.?.capsule;
+            return null;
         }
         fn restartResidual(
             self: *Self,
@@ -638,21 +651,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             image: storage.Content,
             runtime: kosmos.RuntimeArtifact,
         ) !*evaluator.Driver {
-            const pending = value.outer_operation.?;
             const checkpoint = try store(self).object(a, value.checkpoint, null);
             defer a.free(checkpoint);
-            const control_bytes = try store(self).object(a, pending.control, null);
-            defer a.free(control_bytes);
-            var control = try contracts.decodeOwned(data.invocation.Control, a, control_bytes);
-            defer control.deinit();
             const revision = try std.math.add(u64, value.execution_revision, 1);
-            return evaluator.Driver.openRestarted(
+            return evaluator.Driver.openSelected(
                 self.allocator,
                 self.recordingHost().package(),
                 image,
                 .{ .state = checkpoint },
                 runtime,
-                .{ .control = control.value, .quantum = pending.guest_quantum },
                 self.execution(.{ .task = parent.id, .work = value.id }, revision),
             );
         }
@@ -717,6 +724,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     attempt,
                     pending.omission,
                     self.execution(.{ .task = parent.id, .work = value.id }, revision),
+                    self.roots.reaper(),
                 );
             } else blk: {
                 const checkpoint = try store(self).object(a, value.checkpoint, null);
@@ -777,7 +785,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             parent: state.Task,
             residual: state.ControllerResidual,
-            driver: *evaluator.Driver,
             current: ?contracts.Decoded(occurrence.Occurrence),
         ) !?Step {
             const task_id = parent.id;
@@ -819,8 +826,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             } else if (residual.outcome_kind == .yielded) control = .resume_yield;
             const encoded =
                 try contracts.encodeOwned(data.invocation.Control, self.allocator, control);
-            errdefer self.allocator.free(encoded);
-            try driver.beginAdvance(control, 256);
             self.active.?.root_control = encoded;
             self.active.?.root_quantum = 256;
 
@@ -875,7 +880,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     a,
                     parent,
                     residual,
-                    driver,
                     current,
                 )) |step| return step;
             }
@@ -1068,8 +1072,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             control: data.invocation.Control,
             consumed: ?occurrence.Occurrence,
         ) !Step {
+            const subject: workspace.Subject = .{ .task = parent.id, .residual = residual.id };
+            if (!driver.advancing()) switch (try driver.beginAdvance(control, self.active.?.root_quantum)) {
+                .ok => {},
+                .refused => |refused| return refuseResidual(self, a, subject, refused, control),
+            };
             if (!self.active.?.root_cut_ready) {
-                const progress = try driver.pump(self.roots.baseQuantum());
+                const progress = switch (try driver.pump(self.roots.baseQuantum())) {
+                    .ok => |value| value,
+                    .refused => |refused| return refuseResidual(self, a, subject, refused, control),
+                };
                 if (progress == .suspended) {
                     self.active.?.advanced = true;
                     return .progressed;
@@ -1077,13 +1089,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (progress != .cut) return error.InvalidRuntimeProgress;
                 self.active.?.root_cut_ready = true;
             }
-            const subject: workspace.Subject = .{ .task = parent.id, .residual = residual.id };
             const publication = switch (try driver.publish(a, .none, 0)) {
                 .published => |value| value,
                 .refused => |refused| return refuseResidual(self, a, subject, refused, control),
             };
             defer a.free(publication.outcome);
-            errdefer self.namespace.fence();
+            errdefer Refusals.fenceOf(self);
             self.allocator.free(self.active.?.root_control.?);
             self.active.?.root_control = null;
             self.active.?.root_cut_ready = false;
@@ -1100,8 +1111,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer decision.deinit();
             defer store(self).rollback();
             if (decision == .refused) {
-                try driver.reject(publication.certified);
-                return refuseResidual(self, a, subject, decision.refused, control);
+                var refused = decision.refused;
+                refused.settlement = driver.rejected(publication.certified);
+                return refuseResidual(self, a, subject, refused, control);
             }
             if (decision != .release)
                 return rejectResidual(self, a, parent, residual, decision);

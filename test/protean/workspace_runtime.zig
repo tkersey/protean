@@ -5008,7 +5008,7 @@ fn placementRootSuccession(comptime scenario: anytype, borrow: anytype) !bool {
     const frozen_head = borrow.fixture.source_namespace.*.store.head;
     const frozen_runnable = try borrow.fixture.scratch.*.dupe(
         native.workspace.Subject,
-        borrow.fixture.sender.*.runnable.items,
+        borrow.fixture.sender.*.runnable.items(.subject),
     );
     return placementReplayFrozenBuild(scenario, .{
         .frozen = .{
@@ -10634,7 +10634,7 @@ fn placementInspectFrozenCommandState(comptime scenario: anytype, borrow: anytyp
     );
     try std.testing.expectEqualDeep(
         frozen_view.*.frozen_runnable.*,
-        fixture_view.*.sender.*.runnable.items,
+        fixture_view.*.sender.*.runnable.items(.subject),
     );
     return placementCheckFrozenCommandCut(scenario, .{
         .prior = &borrow,
@@ -11857,8 +11857,8 @@ fn expectObserverGate(
     id: [32]u8,
     resumed: native.workspace.Work,
 ) !void {
-    const subject: @TypeOf(service.runnable.items[0]) = .{ .task = task, .work = id };
-    for (service.runnable.items) |item| {
+    const subject: @TypeOf(service.runnable.items(.subject)[0]) = .{ .task = task, .work = id };
+    for (service.runnable.items(.subject)) |item| {
         if (contracts.eql(item, subject)) break;
     } else return error.ResumedWorkNotRunnable;
     pumpOneQuantum(service, scratch, task, id, "observed-cancel-gated") catch |err| switch (err) {

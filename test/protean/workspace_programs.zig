@@ -5222,9 +5222,9 @@ fn expectSpinRefused(service: anytype, a: std.mem.Allocator, authored: []const u
     defer support.expectCleanup(driver.destroy());
     for (0..2) |_|
         try std.testing.expectError(error.Limit, driver.drive(a, .none, std.math.maxInt(u64)));
-    try driver.beginAdvance(.none, std.math.maxInt(u64));
+    _ = try (try driver.beginAdvance(.none, std.math.maxInt(u64))).value();
     for (0..4) |_|
-        try std.testing.expect(try driver.pump(native.evaluator.root_base_quantum) == .suspended);
+        try std.testing.expect(try (try driver.pump(native.evaluator.root_base_quantum)).value() == .suspended);
     try driver.discard();
 }
 
@@ -17202,7 +17202,7 @@ test "WORK-C07 a residual's transient refusal that fails to record leaves storag
     try reconstructionContinuity(null, .residual_refused_record);
 }
 
-test "WORK-C07 a residual's transient refusal that fails to retire fences storage" {
+test "WORK-C07 a residual's transient refusal that fails to tear down fences storage" {
     try reconstructionContinuity(null, .residual_refused_retire);
 }
 
@@ -20387,10 +20387,10 @@ fn reconstructionRefusedResidual(fixture: anytype, frame: std.mem.Allocator) !vo
     refusals.* = .{ .cause = .producer, .times = std.math.maxInt(u32) };
     const service = fixture.service;
     const task = service.active.?.task;
-    const subject: @TypeOf(service.runnable.items[0]) = .{ .task = task, .residual = id };
+    const subject: @TypeOf(service.runnable.items(.subject)[0]) = .{ .task = task, .residual = id };
     for (0..4096) |_| {
         if (refusals.fired != 0) break;
-        for (service.runnable.items, 0..) |item, position| {
+        for (service.runnable.items(.subject), 0..) |item, position| {
             if (contracts.eql(item, subject)) service.runnable_cursor = position;
         }
         _ = try service.pump(frame);
@@ -20444,9 +20444,9 @@ fn reconstructionRefusedResidual(fixture: anytype, frame: std.mem.Allocator) !vo
 }
 
 fn reconstructionFaultedResidual(fixture: anytype, frame: std.mem.Allocator) !void {
-    const transition = switch (fixture.scenario) {
+    const transition: ?[]const u8 = switch (fixture.scenario) {
         .residual_refused_record => "controller.cut-refused",
-        .residual_refused_retire => "controller.residual-suspend",
+        .residual_refused_retire => null,
         else => return,
     };
     if (fixture.progress.residual_refused) return;
@@ -20456,28 +20456,38 @@ fn reconstructionFaultedResidual(fixture: anytype, frame: std.mem.Allocator) !vo
     const refusals = native.evaluator.kosmosRefusals();
     defer refusals.* = .{};
     refusals.* = .{ .err = error.Busy, .times = 1 };
-    work_fault = .{ .transition = transition };
+    const teardown = native.evaluator.teardownFaults();
+    defer teardown.* = .{};
+    if (transition) |name| work_fault = .{ .transition = name } else teardown.* = .{ .times = 1 };
     defer work_fault = .{};
     service.namespace.store.observe_transition = failWorkTransition;
     defer service.namespace.store.observe_transition = null;
     const id = active.subject.residual;
-    const subject: @TypeOf(service.runnable.items[0]) = .{ .task = active.task, .residual = id };
+    const subject: @TypeOf(service.runnable.items(.subject)[0]) = .{ .task = active.task, .residual = id };
     for (0..4096) |_| {
-        for (service.runnable.items, 0..) |item, position| {
+        for (service.runnable.items(.subject), 0..) |item, position| {
             if (contracts.eql(item, subject)) service.runnable_cursor = position;
         }
         const quiet = refusals.fired == 0;
         _ = service.pump(frame) catch |err| {
-            if (work_fault.fired == 0) return err;
+            if (work_fault.fired + teardown.fired == 0) return err;
             try std.testing.expect(quiet);
             break;
         };
-        if (work_fault.fired != 0) return error.FaultSwallowed;
+        if (work_fault.fired + teardown.fired != 0) return error.FaultSwallowed;
         if (!quiet) return error.FaultNotReached;
     } else return error.UnrefusedResidual;
     const fenced = service.namespace.store.fenced;
-    std.debug.print("faulted residual {s}: fenced={}\n", .{ transition, fenced });
-    try std.testing.expectEqual(fixture.scenario == .residual_refused_retire, fenced);
+    try std.testing.expectEqual(transition == null, fenced);
+    if (transition == null) {
+        const reaper = service.roots.reaper();
+        try std.testing.expect(!reaper.empty());
+        const surrenders = service.namespace.refusals.count;
+        try reaper.drain();
+        try std.testing.expect(reaper.empty());
+        try std.testing.expectEqual(surrenders, service.namespace.refusals.count);
+        try std.testing.expectEqual(1, teardown.fired);
+    }
     fixture.progress.residual_refused = true;
 }
 
@@ -21554,7 +21564,7 @@ fn reconstructionResidualHold(fixture: anytype, a: std.mem.Allocator) !bool {
         id,
     );
     for (0..128) |_| {
-        for (fixture.service.runnable.items, 0..) |queued, index| {
+        for (fixture.service.runnable.items(.subject), 0..) |queued, index| {
             if (contracts.eql(queued.residual, @as(?[32]u8, id))) {
                 fixture.service.runnable_cursor = index;
                 break;
@@ -21575,7 +21585,7 @@ fn reconstructionResidualHold(fixture: anytype, a: std.mem.Allocator) !bool {
         try std.testing.expectEqual(before.execution_revision, held.execution_revision);
         try std.testing.expectEqual(before.checkpoint, held.checkpoint);
         try std.testing.expectEqual(before.current_occurrence, held.current_occurrence);
-        for (fixture.service.runnable.items) |queued|
+        for (fixture.service.runnable.items(.subject)) |queued|
             try std.testing.expect(!contracts.eql(queued.residual, @as(?[32]u8, id)));
         try fixture.service.validateWorkspace(a, fixture.task);
         return true;
@@ -21621,7 +21631,7 @@ fn reconstructionResidualRetry(fixture: anytype, a: std.mem.Allocator) !bool {
     var staged: ?native.certification.Id = null;
     for (0..256) |_| {
         if (ResidualRetry.comparisons >= 2) owner.probe.replay_allocator = null;
-        for (fixture.service.runnable.items, 0..) |queued, index| {
+        for (fixture.service.runnable.items(.subject), 0..) |queued, index| {
             if (contracts.eql(queued.residual, @as(?[32]u8, id))) {
                 fixture.service.runnable_cursor = index;
                 break;
@@ -21684,7 +21694,7 @@ fn reconstructionResidualCustody(fixture: anytype, frame: std.mem.Allocator) !bo
             @splat(77),
         );
         for (0..16) |_| try std.testing.expect(try fixture.service.pump(frame) != .work);
-        for (fixture.service.runnable.items) |queued| try std.testing.expect(
+        for (fixture.service.runnable.items(.subject)) |queued| try std.testing.expect(
             !std.meta.eql(queued.residual, residual_id),
         );
         try fixture.service.placementAbortUnsent(frame, subject, @splat(77));
@@ -23277,7 +23287,7 @@ fn reconstructionRearmUnsentCleanup(fixture: anytype, id: [32]u8) !void {
         )).?,
     )).value;
     try std.testing.expectEqual(.parked, stopped.schedule);
-    for (fixture.service.runnable.items) |queued| try std.testing.expect(
+    for (fixture.service.runnable.items(.subject)) |queued| try std.testing.expect(
         !std.meta.eql(queued.residual, id),
     );
     const advanced = try fixture.service.workspaceCommand(

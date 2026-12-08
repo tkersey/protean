@@ -174,12 +174,13 @@ pub const Work = struct {
         return true;
     }
 };
+pub const Runnable = struct { subject: workspace.Subject, until: i96 = 0 };
 pub const Scheduling = struct {
     resident_releases: u64 = 0,
     resident_opens: u64 = 0,
     owner_step_ns_max: u64 = 0,
-    cut_pacing: @import("cut_refusals.zig").Pacing = .{},
     cut_refusal: state.CutRecord = .{ .premises = @splat(0) },
+    fence_decided: bool = false,
 };
 pub const attempts_count_default: u32 = 32;
 pub const attempts_bytes_default: u64 = 512 * 1024 * 1024;
@@ -533,6 +534,24 @@ pub const Resident = union(enum) {
         switch (self) {
             .root => |root| try root.destroy(),
             .work => |driver| try driver.destroy(),
+        }
+    }
+    pub fn end(self: Resident, teardown: evaluator.Teardown) !void {
+        switch (self) {
+            .root => |root| try root.end(teardown),
+            .work => |driver| try driver.end(teardown),
+        }
+    }
+    pub fn driverOf(self: Resident) *evaluator.Driver {
+        return switch (self) {
+            .root => |root| root.driverOf(),
+            .work => |driver| driver,
+        };
+    }
+    pub fn reap(self: Resident, reaper: *evaluator.Reaper) void {
+        switch (self) {
+            .root => |root| root.reap(),
+            .work => |driver| if (driver.ending()) reaper.push(driver),
         }
     }
 };

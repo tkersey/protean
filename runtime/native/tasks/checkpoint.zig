@@ -281,7 +281,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try db.writing();
             if ((placement == null and db.head.generation != 0) or
                 self.active != null or self.residents.count != 0 or
-                self.runnable.items.len != 0) return error.NonEmptyNamespace;
+                self.runnable.len != 0) return error.NonEmptyNamespace;
             var rows = try db.database.prepare("SELECT id FROM tasks LIMIT 2", &.{});
             defer rows.deinit();
             if (try rows.step() == .done) return .empty;
@@ -761,8 +761,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .{ .state = guest_checkpoint },
                 );
             };
-            defer driver.destroy() catch self.namespace.fence();
-            defer driver.discard() catch self.namespace.fence();
+            defer evaluator.endOrReap(driver, .discard, self.roots.reaper()) catch
+                self.namespace.fence();
             try probeImportValidation(self, driver);
             const publication = try driver.drive(a, .none, 0);
             const observed = publication.outcome;
