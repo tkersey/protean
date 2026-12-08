@@ -11719,6 +11719,14 @@ test "runtime selection resumes a work cancelled behind an unconsumed observer w
     );
 }
 
+test "runtime selection still gates a resumed work behind its unconsumed observer" {
+    try withWorkspaceFixture(
+        "observed-gate-unit",
+        "observed-gate-test",
+        exerciseObservedCancelGate,
+    );
+}
+
 fn exerciseObservedCancelResume(
     a: std.mem.Allocator,
     io: std.Io,
@@ -11726,6 +11734,29 @@ fn exerciseObservedCancelResume(
     application: *native.discovery.Application,
     handlers: native.Registry,
     profile: native.tasks.Profile,
+) !void {
+    return observedCancel(a, io, assets, application, handlers, profile, false);
+}
+
+fn exerciseObservedCancelGate(
+    a: std.mem.Allocator,
+    io: std.Io,
+    assets: native.discovery.Assets,
+    application: *native.discovery.Application,
+    handlers: native.Registry,
+    profile: native.tasks.Profile,
+) !void {
+    return observedCancel(a, io, assets, application, handlers, profile, true);
+}
+
+fn observedCancel(
+    a: std.mem.Allocator,
+    io: std.Io,
+    assets: native.discovery.Assets,
+    application: *native.discovery.Application,
+    handlers: native.Registry,
+    profile: native.tasks.Profile,
+    gated: bool,
 ) !void {
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
@@ -11751,10 +11782,15 @@ fn exerciseObservedCancelResume(
     );
     defer support.expectCleanup(service.close(a));
     const parent = try service.submit(scratch, "parent", .{ 25, 5 });
-    try observedCancelResume(&service, scratch, parent.receipt.task);
+    try observedCancelResume(&service, scratch, parent.receipt.task, gated);
 }
 
-fn observedCancelResume(service: anytype, scratch: std.mem.Allocator, task: [16]u8) !void {
+fn observedCancelResume(
+    service: anytype,
+    scratch: std.mem.Allocator,
+    task: [16]u8,
+    gated: bool,
+) !void {
     const program = try semanticGuestProgram(scratch, service, task, "observed-cancel-program");
     const input = try contracts.encodeOwned(@import(
         "workspace_sources.zig",
@@ -11811,6 +11847,28 @@ fn observedCancelResume(service: anytype, scratch: std.mem.Allocator, task: [16]
     if (resumed.value.blocker) |blocker| try std.testing.expect(blocker != .publication_refused);
     try std.testing.expectEqual(null, resumed.value.cut.?.class);
     try expectNoBlockedEvent(service, scratch, task, watermark);
+    if (gated) try expectObserverGate(service, scratch, task, id, resumed.value);
+}
+
+fn expectObserverGate(
+    service: anytype,
+    scratch: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    resumed: native.workspace.Work,
+) !void {
+    const subject: @TypeOf(service.runnable.items[0]) = .{ .task = task, .work = id };
+    for (service.runnable.items) |item| {
+        if (contracts.eql(item, subject)) break;
+    } else return error.ResumedWorkNotRunnable;
+    pumpOneQuantum(service, scratch, task, id, "observed-cancel-gated") catch |err| switch (err) {
+        error.ObservationBlocked => {},
+        else => return err,
+    };
+    var gate = try service.workspaceWork(scratch, task, id);
+    defer gate.deinit();
+    try std.testing.expectEqual(resumed.execution_revision, gate.value.execution_revision);
+    try std.testing.expect(contracts.eql(gate.value.outer_operation, resumed.outer_operation));
 }
 
 fn outerSelection(

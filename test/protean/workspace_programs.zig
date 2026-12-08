@@ -5632,6 +5632,60 @@ fn refusedPackagedCancelSuspends(fixture: anytype) !void {
     try service.validateWorkspace(a, task);
 }
 
+test "workspace commands abandon a refused work's turn at resume while its cancel is pending" {
+    try withContextOwner(refusedCancelResumed);
+}
+
+fn refusedCancelResumed(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "resumed-cancel")).id;
+    try parkAtOuterOperation(service, a, task, id);
+    const parked = (try service.workspaceWork(a, task, id)).value;
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 1 };
+    _ = try service.workspaceControl(
+        a,
+        "resumed-cancel-control",
+        task,
+        id,
+        parked.execution_revision,
+        parked.control_revision,
+        .{ .cancel = .{ .bytes = "policy revoked" } },
+    );
+    for (0..64) |pumps| {
+        if (refusals.fired != 0) break;
+        const operation = try std.fmt.allocPrint(a, "resumed-cancel-{d}", .{pumps});
+        try pumpSlice(service, a, task, id, operation);
+    } else return error.UnfinishedWork;
+    const refused = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.deterministic, refused.cut.?.class.?);
+    try std.testing.expectEqual(.queued, refused.schedule);
+    try service.park(a);
+    const before = (try service.task(a, task)).value;
+    _ = try service.resumeTask(a, "resumed-cancel-resume", task, before.revision);
+    const resumed = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(null, resumed.blocker);
+    try std.testing.expectEqual(.queued, resumed.schedule);
+    try std.testing.expectEqual(1, resumed.cut.?.reopens);
+    try service.validateWorkspace(a, task);
+    const ended = (try pumpFinished(service, a, task, id, 256)).work;
+    try std.testing.expectEqual(.cancelled, ended.outcome_kind);
+    try std.testing.expectEqual(1, refusals.fired);
+    try service.validateWorkspace(a, task);
+}
+
 test "workspace commands admit a refused work after its own runtime switch" {
     try withContextOwner(refusedRuntimeSwitch);
 }
@@ -20125,6 +20179,21 @@ fn reconstructionRefusedResidual(fixture: anytype, frame: std.mem.Allocator) !vo
         "refused-residual-advance",
         fixture.task,
         .{ .work = .{ .advance = expected } },
+    ));
+    try expectPublicationRefused(try fixture.service.workspaceCommand(
+        frame,
+        "refused-residual-cancel",
+        fixture.task,
+        .{ .work = .{ .cancel = .{ .expected = expected, .reason = .{ .bytes = "operator" } } } },
+    ));
+    try std.testing.expectError(error.PublicationRefused, fixture.service.disposeCapture(
+        frame,
+        "refused-residual-dispose",
+        fixture.task,
+        id,
+        residual.execution_revision,
+        residual.control_revision,
+        .{ .occurrence = @splat(0), .attempt = @splat(0), .value = .{ .bytes = "" } },
     ));
     refusals.* = .{};
     try fixture.service.validateWorkspace(frame, fixture.task);
