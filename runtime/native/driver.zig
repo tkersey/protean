@@ -1373,8 +1373,7 @@ pub const Driver = opaque {
         if (owner.own_program) try owner.program.close();
     }
     /// The task owner may call this only after publishing a checkpoint, or for
-    /// an explicitly nondurable demo. A failure leaves the resident owned, and
-    /// live only if it was not lost.
+    /// an explicitly nondurable demo. A failure leaves the resident owned/live.
     pub fn retire(self: *Driver) !void {
         const owner = self.storage();
         if (!owner.live or owner.lost) return self.discard();
