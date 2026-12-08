@@ -222,7 +222,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             try store(ctx.self).object(ctx.a, operation_value.control, null),
                         );
                         const quantum = operation_value.guest_quantum;
-                        try ctx.continuePending(before, initial.value.work.cut, quantum, slice);
+                        try ctx.continuePending(before, quantum, slice);
                     } else if (cancellation == null)
                         if (before.guard) |guard|
                             if (guard.pending_control) |ref| {
@@ -239,7 +239,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 fn continuePending(
                     ctx: *@This(),
                     before: state.WorkPublication,
-                    cut: ?state.CutRecord,
                     quantum: u64,
                     slice: bool,
                 ) !void {
@@ -250,7 +249,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.task_id,
                         ctx.item,
                         before,
-                        cut,
                         frozen,
                         quantum,
                     )) return;
@@ -413,9 +411,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try store(self).object(a, pending.control, null),
             );
             defer frozen.deinit();
-            const cut = initial.value.work.cut;
             const quantum = pending.guest_quantum;
-            return abandons(self, a, task_id, item, before, cut, frozen.value, quantum);
+            return abandons(self, a, task_id, item, before, frozen.value, quantum);
         }
         fn abandons(
             self: *Self,
@@ -423,7 +420,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             item: state.WorkPublication,
             before: state.WorkPublication,
-            cut: ?state.CutRecord,
             frozen: data.invocation.Control,
             guest_quantum: u64,
         ) !bool {
@@ -433,9 +429,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .cancel = frozen == .cancel,
                 .in_flight = guest_quantum != 0,
             };
-            if (cut_refusals.Verdict.validate(cut, facts, .reopen) != .abandons) return false;
+            if (cut_refusals.Verdict.validate(null, facts, .reopen) != .abandons) return false;
             facts.in_flight = facts.in_flight and try slicedWork(self, a, task_id, item.runtime);
-            return cut_refusals.Verdict.validate(cut, facts, .reopen) == .abandons;
+            return cut_refusals.Verdict.validate(null, facts, .reopen) == .abandons;
         }
         fn sameSegment(
             finished: kosmos.Publication,
