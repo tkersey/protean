@@ -341,6 +341,15 @@ pub threadlocal var teardown_faults: if (watching) struct {
     times: u32 = 0,
     fired: u32 = 0,
 } else void = if (watching) .{} else {};
+pub threadlocal var kosmos_calls: if (watching) struct {
+    begin_advance: u32 = 0,
+    retain_capsule: u32 = 0,
+    copy_record: u32 = 0,
+    adopt: u32 = 0,
+} else void = if (watching) .{} else {};
+fn kosmosCall(comptime site: []const u8) void {
+    if (comptime watching) @field(kosmos_calls, site) += 1;
+}
 pub const Settlement = Refusal;
 pub fn Outcome(comptime T: type) type {
     return union(enum) {
@@ -822,6 +831,7 @@ pub const Driver = opaque {
     ) !kosmos.CapsuleReceipt {
         const owner = self.storage();
         if (owner.life != .live) return error.InvalidState;
+        kosmosCall("retain_capsule");
         return owner.host().publishCapsule(
             owner.resident,
             a,
@@ -957,6 +967,7 @@ pub const Driver = opaque {
             provenance: kosmos.Capsule.Provenance,
             fn run(site: @This(), driver: *Driver) kosmos.Failure!kosmos.CapsuleReceipt {
                 const held = driver.storage();
+                kosmosCall("retain_capsule");
                 return held.host().publishCapsule(
                     held.resident,
                     held.parent,
@@ -986,6 +997,7 @@ pub const Driver = opaque {
                     .armed => |value| value,
                     else => return null,
                 };
+                kosmosCall("copy_record");
                 return Certification.copyRecord(held.host(), held.resident, site.output, armed.key);
             }
         };
@@ -1363,6 +1375,7 @@ pub const Driver = opaque {
         guest_quantum: u64,
     ) kosmos.Failure!void {
         const owner = self.storage();
+        kosmosCall("begin_advance");
         return owner.host().beginAdvance(
             owner.resident,
             control,
@@ -1473,13 +1486,14 @@ pub const Driver = opaque {
             .none, .unselected, .dropped => {},
             .armed => |held| {
                 const host = owner.host();
+                kosmosCall("copy_record");
                 const record =
                     try Certification.copyRecord(host, owner.resident, owner.parent, held.key);
                 defer if (record) |bytes| owner.parent.free(bytes);
-                if (record) |bytes|
-                    try Certification.adopt(successor.host(), successor.resident, bytes)
-                else
-                    try Certification.arm(successor.host(), successor.resident, held.key);
+                if (record) |bytes| {
+                    kosmosCall("adopt");
+                    try Certification.adopt(successor.host(), successor.resident, bytes);
+                } else try Certification.arm(successor.host(), successor.resident, held.key);
             },
         }
         successor.attempt = owner.attempt;
@@ -1577,6 +1591,7 @@ pub const Driver = opaque {
     pub fn adopt(self: *Driver, attempt: Attempt) !void {
         const owner = self.storage();
         if (owner.attempt == .armed or owner.attempt == .handed) return error.InvalidState;
+        kosmosCall("adopt");
         try Certification.adopt(owner.host(), owner.resident, attempt.record);
         owner.attempt = .{ .armed = .{ .key = attempt.key, .pair = attempt.pair } };
     }

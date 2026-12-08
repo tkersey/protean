@@ -57,6 +57,9 @@ pub fn outcomes() *@TypeOf(launch.outcomes) {
 pub fn teardownFaults() *@TypeOf(launch.teardown_faults) {
     return &launch.teardown_faults;
 }
+pub fn kosmosCalls() *@TypeOf(launch.kosmos_calls) {
+    return &launch.kosmos_calls;
+}
 
 pub const Outward = struct {
     name: []const u8,
