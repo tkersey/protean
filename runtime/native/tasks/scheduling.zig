@@ -257,7 +257,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         residual.control_revision,
                     });
                     defer a.free(operation_id);
-                    _ = controllerResidualControl(
+                    const issued = controllerResidualControl(
                         self,
                         a,
                         operation_id,
@@ -266,12 +266,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         residual.execution_revision,
                         residual.control_revision,
                         .{ .cancel = parent.cancellation.? },
-                    ) catch |err| switch (err) {
+                    );
+                    Refusals.cleanup(self, a, parent, residual, issued) catch |err| switch (err) {
                         error.UnsettledOccurrence => continue,
-                        error.PublicationRefused => {
-                            try Refusals.cleanupBlocked(self, a, parent, residual);
-                            return true;
-                        },
                         else => return err,
                     };
                     return true;

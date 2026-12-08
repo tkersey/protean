@@ -237,7 +237,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 return error.InvalidArchive;
                         }
                     } else if (event_value.workspace_command) |ref| {
-                        // Only an owner's lift of a refusal record rides a progress event.
                         if (event_value.kind != .workspace_progress or
                             event_value.controller_read != null) return error.InvalidArchive;
                         command.* = try contracts.decodeOwned(

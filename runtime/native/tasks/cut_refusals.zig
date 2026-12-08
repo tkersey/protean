@@ -45,7 +45,6 @@ pub const Turn = union(enum) {
     }
 };
 
-/// What a decision's caller knows beyond the row.
 pub const Input = struct {
     cancel_command: bool = false,
     in_flight: bool = false,
@@ -159,25 +158,18 @@ pub fn progressed(stored: ?state.CutRecord) ?state.CutRecord {
 pub const Moment = enum { refusal, reopen };
 pub const Blocked = struct { @"error": state.CutName, class: state.CutClass, count: u32 };
 
-/// What a decision reads from the subject's row besides its record.
 pub const Facts = struct {
-    /// A cancellation is set and not applied, or the input is a cancel command.
     cancelling: bool,
-    /// The turn the record belongs to is itself a cancel.
     cancel: bool,
-    /// A sliced turn has run guest quantum since its last suspend.
     in_flight: bool = false,
-    /// The subject restarts from scratch, so a cancel aborts it instead.
     restarts: bool = false,
 };
 
-/// A subject's record under its current premises. Only `current()` builds one.
 pub const Scoped = struct {
     record: state.CutRecord,
     stored: ?state.CutRecord,
     facts: Facts,
 
-    /// The record step n commits in its own transaction before the decision's effect.
     pub fn lift(self: Scoped) ?state.CutRecord {
         const held = self.stored orelse return null;
         return if (contracts.eql(held, self.record)) null else self.record;
@@ -190,12 +182,10 @@ pub const Verdict = union(enum) {
     abandons,
     blocks: Blocked,
 
-    /// The executor's decision on a scoped record.
     pub fn plan(scoped: Scoped, moment: Moment) Verdict {
         return decide(scoped.record, scoped.facts, moment);
     }
 
-    /// A refusal's decision and the record it commits.
     pub fn refusal(
         scoped: Scoped,
         value: Refused,
@@ -207,15 +197,12 @@ pub const Verdict = union(enum) {
         return .{ decide(record, facts, .refusal), record };
     }
 
-    /// A reopen's decision on the record it commits.
     pub fn reopening(scoped: Scoped, next: state.CutRecord) Verdict {
         var facts = scoped.facts;
         facts.cancel = next.cancel;
         return decide(next, facts, .reopen);
     }
 
-    /// A validator's decision on the before row's stored record, which step n makes the
-    /// executor's input.
     pub fn validate(before: ?state.CutRecord, facts: Facts, moment: Moment) Verdict {
         const record = before orelse return decide(null, facts, moment);
         var held = facts;
@@ -333,9 +320,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
         }
 
-        /// Step n: a decision whose scoped record differs from the stored one commits the
-        /// lift alone, in its own transaction, before any effect. The row and the task
-        /// follow the commit.
         pub fn scope(
             self: *Self,
             a: std.mem.Allocator,
@@ -432,7 +416,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent.schedule = saved.value.schedule;
         }
 
-        /// Step n for a subject whose row the caller reloads after the lift.
         pub fn liftSubject(
             self: *Self,
             a: std.mem.Allocator,
@@ -470,8 +453,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return false;
         }
 
-        /// L14: a lift-only transition is admitted only when its record restarts under the
-        /// recomputed premises, and those premises moved or the turn's pair is fenced.
         pub fn liftAdmitted(
             self: *Self,
             parent: state.Task,
@@ -630,9 +611,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return .{ .step = .waiting, .admitted = null };
         }
 
-        /// A controller boot's transient refusal. The boot restarts from scratch, so its park
-        /// writes only the count: it retries after the backoff on its task's runnable entry,
-        /// or blocks the task at the third try.
         pub fn refuseBoot(
             self: *Self,
             a: std.mem.Allocator,
@@ -672,8 +650,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return .waiting;
         }
 
-        /// A resume of a task whose boot holds a refusal counts a reopen. The boot restarts
-        /// from scratch, so every reopen counts; the eighth blocks it.
         pub fn reopenBoot(
             self: *Self,
             a: std.mem.Allocator,
@@ -1112,10 +1088,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return .{ .step = .progressed, .admitted = null };
         }
 
-        /// The owner's cancel of a residual whose refused turn is itself a cancel is refused.
-        /// It is recorded once, as a task transition, for the residual's control revision and
-        /// premises; the scheduler does not issue it again until one of them changes.
-        pub fn cleanupBlocked(
+        pub fn cleanup(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            residual: state.ControllerResidual,
+            issued: anytype,
+        ) !void {
+            _ = issued catch |err| {
+                if (err != error.PublicationRefused) return err;
+                return cleanupBlocked(self, a, parent, residual);
+            };
+        }
+
+        fn cleanupBlocked(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,

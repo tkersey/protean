@@ -93,7 +93,6 @@ fn pass(point: Point) void {
     }
 }
 
-/// A driver whose end fails stays on `reaper`, holding its private host, until a retry ends it.
 pub fn realize(
     a: std.mem.Allocator,
     input: Input,
@@ -173,8 +172,6 @@ fn switchOn(
     reaper: *evaluator.Reaper,
 ) !void {
     const host = try kosmos.Host.createWithChecks(a, capacities, input.checks);
-    // Until the driver owns the host, no resident exists on it, so its release cannot be
-    // refused for one; a failure there leaves the host to the process.
     var private: evaluator.Private = .{ .host = host };
     var owned = false;
     errdefer if (!owned) private.release() catch {};
@@ -258,7 +255,6 @@ pub const Job = struct {
     receipt: ?state.Receipt = null,
     phase: std.atomic.Value(Phase) = .init(.running),
     thread: ?jobs.Thread = null,
-    /// The job's driver when its end failed; the owner's Reaper adopts it.
     reaper: evaluator.Reaper = .{},
 
     fn run(job: *Job) void {
@@ -268,7 +264,6 @@ pub const Job = struct {
         job.link.lockUncancelable(job.io);
         if (job.phase.load(.acquire) == .abandoned) {
             job.link.unlock(job.io);
-            // No owner remains to adopt an unended driver, so the job ends it here.
             job.reaper.drain() catch |err|
                 std.log.err("abandoned realization end failed: {s}", .{@errorName(err)});
             return job.destroy();
@@ -345,7 +340,6 @@ pub const Realizations = struct {
     stale: u64 = 0,
     reaper: *evaluator.Reaper,
 
-    /// `reaper` adopts the driver of a finished job whose end failed.
     pub fn create(a: std.mem.Allocator, io: std.Io, reaper: *evaluator.Reaper) !*Realizations {
         const self = try a.create(Realizations);
         self.* = .{ .io = io, .reaper = reaper };

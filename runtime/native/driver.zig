@@ -336,9 +336,7 @@ const Ending = struct {
     program: bool,
 };
 const Life = union(enum) { live, ending: Ending, ended };
-/// The end effects after the surrender, in the order `end` runs them.
 pub const EndEffect = enum { teardown, release, private };
-/// Fails an end effect before its Kosmos call, so `end` resumes there.
 pub threadlocal var teardown_faults: if (watching) struct {
     err: anyerror = error.Busy,
     effect: EndEffect = .teardown,
@@ -352,13 +350,10 @@ fn endFault(effect: EndEffect) !void {
         return teardown_faults.err;
     };
 }
-/// A host that only its driver uses, with the runtimes admitted on it. The driver's last end
-/// effect releases them, so a driver that a Reaper holds keeps its host.
 pub const Private = struct {
     host: ?*kosmos.Host = null,
     runtimes: [2]?kosmos.RuntimeArtifact = .{ null, null },
 
-    /// Releases what is still held; a retry resumes at the first release not yet done.
     pub fn release(self: *Private) !void {
         const host = self.host orelse return;
         try endFault(.private);
@@ -420,7 +415,6 @@ pub const Reaper = struct {
     pub fn drain(self: *Reaper) !void {
         while (try self.reapOne()) {}
     }
-    /// Takes every driver another Reaper holds.
     pub fn adopt(self: *Reaper, other: *Reaper) void {
         while (other.head) |driver| {
             other.head = driver.storage().reap_next;
@@ -1496,8 +1490,6 @@ pub const Driver = opaque {
         const successor = next.storage();
         std.debug.assert(successor.attempt == .none);
         switch (owner.attempt) {
-            // A handed key's record is inside a publication the owner has not yet staged; a
-            // rebase in that span moves the custody with the root's driver.
             .none, .unselected, .dropped, .handed => {},
             .armed => |held| {
                 const host = owner.host();
@@ -1648,7 +1640,6 @@ pub const Driver = opaque {
         try owner.private.release();
         owner.life = .ended;
     }
-    /// Gives the driver the host it alone runs on; its end releases the host last.
     pub fn own(self: *Driver, private: Private) void {
         std.debug.assert(self.storage().private.host == null);
         self.storage().private = private;

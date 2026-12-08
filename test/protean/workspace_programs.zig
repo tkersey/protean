@@ -20138,8 +20138,6 @@ fn bootRefusedCase(scenario: ReconstructionCase) bool {
     };
 }
 
-/// Refuses a controller boot at its publication once its conversion has completed, and
-/// checks the backoff, the block, the reopens and the cancel of the refused boot.
 fn reconstructionBootRefused(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
     if (!bootRefusedCase(fixture.scenario)) return false;
     const id = current.value.controller_succession orelse return false;
@@ -20208,8 +20206,6 @@ fn reconstructionBootRefused(fixture: anytype, frame: std.mem.Allocator, current
     return true;
 }
 
-/// Pumps until the boot's publication has been refused `count` times in all, and returns
-/// the clock around the pump that refused it.
 fn bootRefusal(fixture: anytype, frame: std.mem.Allocator, count: u32) !struct { i96, i96 } {
     const refusals = native.evaluator.kosmosRefusals();
     for (0..4096) |_| {
@@ -20270,8 +20266,6 @@ fn expectBlockedBoot(
     try std.testing.expectEqualStrings(count, native.json.get(shown, "count").?.string);
 }
 
-/// Every resume of a refused boot counts a reopen, whether or not the boot ran since; the
-/// eighth blocks it.
 fn reconstructionBootReopens(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
     fixture.stage.* = "refused controller boot reopens";
     const Succession = native.testing.state.ControllerSuccession;
@@ -20300,8 +20294,6 @@ fn reconstructionBootReopens(fixture: anytype, frame: std.mem.Allocator, id: [32
     return error.UnblockedBoot;
 }
 
-/// A cancel aborts a blocked boot without counting a reopen, and the succession's end
-/// clears the task's blocker.
 fn reconstructionBootCancel(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
     fixture.stage.* = "refused controller boot cancel";
     const Succession = native.testing.state.ControllerSuccession;

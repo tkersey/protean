@@ -572,8 +572,6 @@ pub fn Client(comptime Types: type) type {
         pub fn refusal(self: *Self) state.CutRecord {
             return self.service.scheduling.cut_refusal;
         }
-        /// The recovery of the last refusal: a cancel of a subject whose cancel would itself
-        /// be refused cannot recover it.
         pub fn refusalHint(self: *Self) []const u8 {
             if (self.service.scheduling.cut_cancel_refused) return "change_premises";
             return "cancel_or_change_premises";

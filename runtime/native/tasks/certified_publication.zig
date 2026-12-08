@@ -58,7 +58,6 @@ pub fn decide(service: anytype, a: std.mem.Allocator, publication: Driver.Public
     return decided;
 }
 
-/// A root turn's result in the task's own types, decoded once by `decideRoot`.
 pub fn Result(comptime Types: type) type {
     return struct {
         output: ?contracts.Decoded(Types.Output) = null,
@@ -71,8 +70,6 @@ pub fn Result(comptime Types: type) type {
     };
 }
 
-/// `decide` for a root turn: its completed or failed result must also decode in the task's
-/// types and fit the store, or the cut refuses it as undecodable or oversize.
 pub fn decideRoot(
     comptime Types: type,
     service: anytype,
