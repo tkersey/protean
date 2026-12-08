@@ -5338,6 +5338,8 @@ fn refusedWork(fixture: anytype) !void {
         },
     } });
     try expectPublicationRefused(advanced);
+    var client: native.client.Client(ContextTypes) = .{ .service = service };
+    try std.testing.expectEqualStrings("cancel_or_change_premises", client.refusalHint());
     try std.testing.expectError(
         error.PublicationRefused,
         service.workspacePump(a, "refused-pump", task, .{ .expected = .{
@@ -5667,6 +5669,54 @@ fn refusedPackagedCancelSuspends(fixture: anytype) !void {
     try std.testing.expectEqual(.cancelled, ended.outcome_kind);
     try std.testing.expectEqual(1, refusals.fired);
     try service.validateWorkspace(a, task);
+}
+
+fn refusedCancelTurnHint(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "hinted-cancel")).id;
+    try parkAtOuterOperation(service, a, task, id);
+    const parked = (try service.workspaceWork(a, task, id)).value;
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 2 };
+    _ = try service.workspaceControl(
+        a,
+        "hinted-cancel-control",
+        task,
+        id,
+        parked.execution_revision,
+        parked.control_revision,
+        .{ .cancel = .{ .bytes = "policy revoked" } },
+    );
+    _ = try expectHeldRefusalAbandoned(service, a, task, id, parked);
+    const refused = try pumpRefused(service, a, task, id);
+    try std.testing.expect(refused.cut.?.cancel);
+    try std.testing.expectEqual(2, refusals.fired);
+    try expectPublicationRefused(try service.workspaceCommand(a, "hinted-advance", task, .{
+        .work = .{ .advance = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = refused.execution_revision,
+            .control_revision = refused.control_revision,
+        } },
+    }));
+    var client: native.client.Client(ContextTypes) = .{ .service = service };
+    try std.testing.expectEqualStrings("change_premises", client.refusalHint());
+    try service.validateWorkspace(a, task);
+}
+
+test "L10 a work refused at its cancel turn hints change_premises" {
+    try withContextOwner(refusedCancelTurnHint);
 }
 
 test "workspace commands abandon a refused work's turn at resume while its cancel is pending" {
@@ -20681,6 +20731,10 @@ fn reconstructionRefusedResidual(fixture: anytype, frame: std.mem.Allocator) !vo
         fixture.task,
         .{ .work = .{ .advance = expected } },
     ));
+    var client: native.client.Client(Reconstruction.Types) = .{ .service = fixture.service };
+    const cancels = !refusedCancelTurn(fixture.scenario);
+    const hint = if (cancels) "cancel_or_change_premises" else "change_premises";
+    try std.testing.expectEqualStrings(hint, client.refusalHint());
     if (fixture.scenario == .residual_refused_blocked_cleanup) {
         refusals.* = .{};
         try reconstructionBlockedCleanup(fixture, frame, id);

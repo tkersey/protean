@@ -13283,6 +13283,7 @@ test "root cut refusal: a deterministic one blocks the task and refuses its resu
         error.PublicationRefused,
         fixture.service.resumeTask(frame, "refused-resume", id, blocked.revision),
     );
+    try std.testing.expectEqualStrings("cancel_or_change_premises", client.refusalHint());
     const details = try native.client.refusalJson(frame, client.refusal());
     try expectRefusalJson(details, "UnsupportedProducer", "deterministic", "1");
     try std.testing.expectEqual(.idle, try fixture.service.pump(frame));
@@ -13891,6 +13892,7 @@ test "root cut refusal: a cancel of a refused cancel turn is refused" {
     );
     var client: native.client.Client(FairTypes) = .{ .service = &fixture.service };
     try std.testing.expect(client.refusal().cancel);
+    try std.testing.expectEqualStrings("change_premises", client.refusalHint());
     try std.testing.expectEqual(.idle, try fixture.service.pump(frame));
     try std.testing.expectEqual(tries, injectedFired());
 }
