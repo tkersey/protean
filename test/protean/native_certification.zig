@@ -9580,6 +9580,33 @@ test "native_certification. T-B16b a work suspend's copyRecord OutOfMemory drops
     try service.validateWorkspace(scratch, parked.task);
 }
 
+test "native_certification. L1 a parked work's slot key has one holder at each barrier" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const parked = try parkWorkspaceTurn(&service, &owned);
+    const key = attemptKey(parked.attempt);
+    try workspace_support.expectKeyLinearity(&service, scratch);
+    try std.testing.expect(!namespace.custody.contains(.{ key.issuer, key.sequence }));
+    var named: usize = 0;
+    for (try workspace_support.committedSlotKeys(&service, scratch)) |slot|
+        named += @intFromBool(slot.issuer == key.issuer and slot.sequence == key.sequence);
+    try std.testing.expectEqual(1, named);
+    evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .site = .pump, .times = 2 };
+    defer evaluator.kosmos_refusals = .{};
+    try pumpWork(&service, scratch, try parkedWork(&service, scratch, parked));
+    try namespace.barrier();
+    try workspace_support.expectKeyLinearity(&service, scratch);
+}
+
 test "native_certification. T-N2 a sliced work's transient plan makes no Kosmos call" {
     const parent = std.testing.allocator;
     var owned: Owned = undefined;
