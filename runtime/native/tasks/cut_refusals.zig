@@ -51,10 +51,10 @@ pub const Input = struct {
     turn_cancel: ?bool = null,
 };
 
-pub fn premises(task: state.Task, turn: Turn) state.Digest {
+pub fn premises(task: state.Task, turn: Turn, executable: state.Digest) state.Digest {
     var digest: Sha256 = .init(.{});
     digest.update(@tagName(turn));
-    digest.update(&task.runtime_identity);
+    digest.update(&executable);
     digest.update(&task.profile.digest);
     switch (turn) {
         .root => {
@@ -312,7 +312,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn current(self: *Self, parent: state.Task, turn: Turn, input: Input) !Scoped {
             const stored = turn.stored();
             const voids = try voided(self, stored, turn.pending());
-            const record = under(stored, premises(parent, turn), voids);
+            var record = under(stored, premises(parent, turn, parent.runtime_identity), voids);
+            record.executable = parent.runtime_identity;
             return .{
                 .record = record,
                 .stored = stored,
@@ -461,9 +462,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             after: state.CutRecord,
         ) !void {
             const prior = before orelse return error.InvalidArchive;
-            const recomputed = premises(parent, turn);
-            if (!contracts.eql(after, state.CutRecord{ .premises = recomputed }))
-                return error.InvalidArchive;
+            const executable = after.executable;
+            const recomputed = premises(parent, turn, executable);
+            const fresh: state.CutRecord = .{ .premises = recomputed, .executable = executable };
+            if (!contracts.eql(after, fresh)) return error.InvalidArchive;
             if (contracts.eql(prior.premises, recomputed) and
                 !try voided(self, prior, turn.pending())) return error.InvalidArchive;
         }

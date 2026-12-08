@@ -244,6 +244,7 @@ pub const CutName = struct {
 pub const CutPair = struct { artifact: Digest, compiler: Digest, code: Digest };
 pub const CutRecord = struct {
     premises: Digest,
+    executable: Digest = @splat(0),
     pair: ?CutPair = null,
     refusals: u32 = 0,
     reopens: u32 = 0,

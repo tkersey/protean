@@ -17252,10 +17252,13 @@ test "WORK-C07 a succession's premises change with its successor runtime" {
     var parent = task;
     parent.runtime_identity = @splat(3);
     parent.profile.digest = @splat(4);
-    const before = turns.premises(parent, .{ .succession = &row });
-    try std.testing.expectEqual(before, turns.premises(parent, .{ .succession = &row }));
+    const executable = parent.runtime_identity;
+    const before = turns.premises(parent, .{ .succession = &row }, executable);
+    const again = turns.premises(parent, .{ .succession = &row }, executable);
+    try std.testing.expectEqual(before, again);
     row.successor = @splat(5);
-    try std.testing.expect(!contracts.eql(before, turns.premises(parent, .{ .succession = &row })));
+    const changed = turns.premises(parent, .{ .succession = &row }, executable);
+    try std.testing.expect(!contracts.eql(before, changed));
 }
 
 test "WORK-C03 reconstruction indexes records and returns through current facts" {
