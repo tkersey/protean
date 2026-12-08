@@ -405,6 +405,14 @@ pub const Reaper = struct {
         while (next) |held| : (next = held.storage().reap_next) if (held == driver) return true;
         return false;
     }
+    pub fn holdsKey(self: *const Reaper, key: Certification.Key) bool {
+        var next = self.head;
+        while (next) |held| : (next = held.storage().reap_next) {
+            const custody = held.custodyKey() orelse continue;
+            if (contracts.eql(custody, key)) return true;
+        }
+        return false;
+    }
     pub fn reapOne(self: *Reaper) !bool {
         const driver = self.head orelse return false;
         try driver.end(.discard);
@@ -1653,17 +1661,24 @@ pub const Driver = opaque {
         std.debug.assert(self.storage().private.host == null);
         self.storage().private = private;
     }
+    pub fn custodyKey(self: *Driver) ?Certification.Key {
+        const owner = self.storage();
+        return switch (owner.life) {
+            .ending => |held| held.key,
+            .ended => null,
+            .live => switch (owner.attempt) {
+                .armed => |held| if (held.slot) null else held.key,
+                .handed => |key| key,
+                .dropped => |held| if (held.held) held.key else null,
+                .none, .unselected => null,
+            },
+        };
+    }
     fn mark(self: *Driver, teardown: Teardown) void {
         const owner = self.storage();
-        const key: ?Certification.Key = switch (owner.attempt) {
-            .armed => |held| if (held.slot) released: {
-                self.releaseSlot(held.key);
-                break :released null;
-            } else held.key,
-            .handed => |key| key,
-            .dropped => |held| if (held.held) held.key else null,
-            .none, .unselected => null,
-        };
+        const key = self.custodyKey();
+        if (owner.attempt == .armed and owner.attempt.armed.slot)
+            self.releaseSlot(owner.attempt.armed.key);
         owner.attempt = .none;
         owner.life = .{ .ending = .{
             .teardown = teardown,
