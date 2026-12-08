@@ -4651,9 +4651,8 @@ test "adaptive cancellation retries the same capture after output allocation fai
         var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
         Adapter.normalization_allocator = exhausted.allocator();
         defer Adapter.normalization_allocator = null;
-        const step = try f.service.pump(a);
+        try std.testing.expectError(error.OutOfMemory, f.service.pump(a));
         try std.testing.expect(exhausted.has_induced_failure);
-        try std.testing.expectEqual(.waiting, std.meta.activeTag(step));
     }
     const Occurrence = native.testing.occurrence.Occurrence;
     const before = try providerRecord(&f, Occurrence, "occurrence", pending.occurrence);
@@ -4667,8 +4666,9 @@ test "adaptive cancellation retries the same capture after output allocation fai
         capture.response.?,
         null,
     ));
-    const parked = (try f.service.task(a, f.task)).value;
-    _ = try f.service.resumeTask(a, "retry-captured-message", f.task, parked.revision);
+    const kept = (try f.service.task(a, f.task)).value;
+    try std.testing.expect(kept.schedule != .parked);
+    try std.testing.expectEqual(null, kept.blocker);
     try std.testing.expectEqual(.progressed, std.meta.activeTag(try f.service.pump(a)));
     const settled = try providerRecord(&f, Capture, "capture", pending.attempt);
     try std.testing.expectEqual(capture.response, settled.response);

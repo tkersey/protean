@@ -19,7 +19,7 @@ export function readArchive(bytes) {
   assert.equal(manifest.length, 11);
   assert.deepEqual(manifest.slice(0, 3), [3, 0, 0]);
   const [,,, taskReference, buildReference, definitions,,,, references, certification] = manifest;
-  assert.equal(certification.length, 3);
+  assert.equal(certification.length, 4);
   let offset = 32 + schemaLength + manifestLength;
   const transport = [...references];
   let grant = null;

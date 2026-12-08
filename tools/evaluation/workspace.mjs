@@ -288,14 +288,14 @@ export function workspaceMetrics(archive, application) {
     if (kind === 9) {
       const work = decodeValue(archive.schemas.get('workspace_work'), archive.object(reference));
       assert.equal(work[0], 3);
-      assert.equal(work.length, 39);
-      stats.work_items++; stats.native_publication_nanoseconds += Number(work[34]);
-      if (conversions.has(Buffer.from(work[1]).toString('hex'))) stats.conversion_publication_nanoseconds += Number(work[34]);
-      stats.checkpoint_publications += Number(work[20]);
-      stats.current_checkpoint_bytes += Number(work[17][1]);
+      assert.equal(work.length, 40);
+      stats.work_items++; stats.native_publication_nanoseconds += Number(work[35]);
+      if (conversions.has(Buffer.from(work[1]).toString('hex'))) stats.conversion_publication_nanoseconds += Number(work[35]);
+      stats.checkpoint_publications += Number(work[21]);
+      stats.current_checkpoint_bytes += Number(work[18][1]);
       for (const ref of [work[11].tag === 1 ? work[11].value : null, work[12].tag === 1 ? work[12].value[1] : null, work[13].tag === 1 ? work[13].value[0] : null])
         if (ref) runtimeCapsules.set(Buffer.from(ref[0]).toString('hex'), Number(ref[1]));
-      if (work[28].tag === 1) stats.result_bytes += Number(work[28].value[1]);
+      if (work[29].tag === 1) stats.result_bytes += Number(work[29].value[1]);
     }
     if (kind !== 4) continue;
     const attempt = attempts.get(Buffer.from(id).toString('hex'));
@@ -741,11 +741,11 @@ export function decodeRecurrenceObservation(observation, schemas) {
       assert.equal(raw.length, 13);
       value = {id: raw[0], task: raw[1]};
     } else if (row.kind === 'workspace_work') {
-      assert.equal(raw.length, 39); assert.equal(raw[0], 3);
-      value = {id: raw[1], task: raw[2], program: raw[8], input: reference(raw[15]),
-        outcome_kind: ['progressed', 'yielded', 'requested', 'completed', 'failed', 'cancelled'][raw[19]],
-        result: reference(optional(raw[28])), result_value: reference(optional(raw[29])),
-        observer_inputs: optional(raw[35]) ? [reference(optional(raw[35])[3]), reference(optional(raw[35])[6])] : []};
+      assert.equal(raw.length, 40); assert.equal(raw[0], 3);
+      value = {id: raw[1], task: raw[2], program: raw[8], input: reference(raw[16]),
+        outcome_kind: ['progressed', 'yielded', 'requested', 'completed', 'failed', 'cancelled'][raw[20]],
+        result: reference(optional(raw[29])), result_value: reference(optional(raw[30])),
+        observer_inputs: optional(raw[36]) ? [reference(optional(raw[36])[3]), reference(optional(raw[36])[6])] : []};
     } else {
       assert.equal(raw.length, row.kind === 'workspace_value' ? 5 : 4);
       value = {id: raw[0], task: raw[1], artifact: reference(raw[2]), description: {}};
