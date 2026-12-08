@@ -9642,3 +9642,179 @@ test "native_certification. T-N2 a sliced work's transient plan makes no Kosmos 
     try std.testing.expect(contracts.eql(held.outer_operation, refused.outer_operation));
     try service.validateWorkspace(scratch, parked.task);
 }
+
+const s6c_work_sites = [_]evaluator.RefusalSite{
+    .advance, .adopt, .pump, .publish, .retain, .copy,
+};
+
+fn s6cWork(
+    service: *OwnerService,
+    scratch: std.mem.Allocator,
+    started: Started,
+) !native.workspace.Work {
+    return (try service.workspaceWork(scratch, started.task, started.work)).value;
+}
+
+fn s6cPumpQuantum(
+    service: *OwnerService,
+    scratch: std.mem.Allocator,
+    work: native.workspace.Work,
+    quantum: u64,
+) !void {
+    const revisions = .{ work.execution_revision, work.control_revision };
+    const operation = try std.fmt.allocPrint(scratch, "s6c-pump-{d}-{d}", revisions);
+    _ = service.workspacePump(scratch, operation, work.task, .{
+        .expected = .{
+            .work = try workspace_support.workspaceRef(scratch, .work, work.id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        },
+        .base_quantum = quantum,
+    }) catch |err| if (err != error.PublicationRefused) return err;
+}
+
+fn s6cWorkReach(
+    service: *OwnerService,
+    owned: *Owned,
+    scratch: std.mem.Allocator,
+    cell: fair.S6cCell,
+    restored: ?Parked,
+) !Started {
+    if (cell.site == .advance) {
+        const started = try startWorkspace(service, owned, scratch);
+        try advanceListWork(service, scratch, started);
+        const before = try s6cWork(service, scratch, started);
+        evaluator.kosmos_refusals = cell.injection();
+        try s6cPumpQuantum(service, scratch, before, 1);
+        return started;
+    }
+    const parked = restored orelse try parkWorkspaceTurn(service, owned);
+    const started: Started = .{ .task = parked.task, .work = parked.work };
+    evaluator.kosmos_refusals = cell.injection();
+    if (cell.site == .retain or cell.site == .copy) {
+        try s6cPumpQuantum(service, scratch, try s6cWork(service, scratch, started), 1);
+        return started;
+    }
+    for (0..64) |_| {
+        if (evaluator.kosmos_refusals.fired == cell.fires()) return started;
+        try pumpWork(service, scratch, try s6cWork(service, scratch, started));
+    }
+    return error.FaultNotReached;
+}
+
+fn s6cWorkServes(
+    service: *OwnerService,
+    scratch: std.mem.Allocator,
+    started: Started,
+    cell: fair.S6cCell,
+) !void {
+    evaluator.kosmos_refusals = .{};
+    try service.validateWorkspace(scratch, started.task);
+    if (cell.expect() == .deterministic) {
+        const blocked = try s6cWork(service, scratch, started);
+        try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+        return;
+    }
+    for (0..64) |_| {
+        const current = try s6cWork(service, scratch, started);
+        if (current.terminal()) break;
+        try pumpWork(service, scratch, current);
+    } else return error.UnfinishedWork;
+    try std.testing.expectEqual(null, (try s6cWork(service, scratch, started)).cut);
+    try service.validateWorkspace(scratch, started.task);
+}
+
+fn s6cRestoredWork(owned: *Owned, cell: fair.S6cCell) !?Parked {
+    if (cell.site != .adopt) return null;
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    return try parkWorkspaceTurn(&service, owned);
+}
+
+fn s6cL6Work(cell: fair.S6cCell) !void {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    const restored = try s6cRestoredWork(&owned, cell);
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    defer evaluator.kosmos_refusals = .{};
+    const started = try s6cWorkReach(&service, &owned, scratch, cell, restored);
+    try std.testing.expectEqual(cell.fires(), evaluator.kosmos_refusals.fired);
+    try std.testing.expect(!namespace.store.fenced);
+    try fair.s6cExpectRecord((try s6cWork(&service, scratch, started)).cut, cell);
+    try s6cWorkServes(&service, scratch, started, cell);
+}
+
+fn s6cL6WorkStart(cell: fair.S6cCell) !void {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    defer evaluator.kosmos_refusals = .{};
+    const task = (try service.submit(scratch, "s6c-parent", .{ 25, 5 })).receipt.task;
+    const document = try native.source_records.encode(
+        scratch,
+        try workspace_sources.listLength(&owned.builder),
+    );
+    var diagnostic: native.program_construction.Diagnostic = .{};
+    const program = try service.workspaceBuild(scratch, "s6c-build", task, document, &diagnostic);
+    const input = try scratch.alloc(u8, 32 * 9 + 1);
+    var writer: horos.data.wire.Writer = .{ .output = input };
+    for (0..32) |index| {
+        try writer.natural(1);
+        try writer.fixed(u64, @intCast(index));
+    }
+    try writer.natural(0);
+    evaluator.kosmos_refusals = cell.injection();
+    try std.testing.expectError(cell.fault.err, service.workspaceStart(
+        scratch,
+        "s6c-start",
+        task,
+        program.receipt.workspace.?,
+        input,
+        .{},
+    ));
+    try std.testing.expectEqual(cell.fires(), evaluator.kosmos_refusals.fired);
+    try std.testing.expect(!namespace.store.fenced);
+    try std.testing.expect(service.active == null);
+    evaluator.kosmos_refusals = .{};
+    const started = try startWorkspace(&service, &owned, scratch);
+    try advanceListWork(&service, scratch, started);
+    const busy: fair.S6cCell = .{ .site = .publish, .fault = fair.s6c_faults[3] };
+    try s6cWorkServes(&service, scratch, started, busy);
+}
+
+test "native_certification. L6 no refusal escapes the pump: work and work-start cells" {
+    var failed: u32 = 0;
+    for (fair.s6c_faults) |fault| {
+        for (s6c_work_sites) |site| {
+            const cell: fair.S6cCell = .{ .site = site, .fault = fault };
+            s6cL6Work(cell) catch |err| {
+                cell.report("work", err);
+                failed += 1;
+            };
+        }
+        const first: fair.S6cCell = .{ .site = .publish, .fault = fault };
+        s6cL6WorkStart(first) catch |err| {
+            first.report("work-start", err);
+            failed += 1;
+        };
+    }
+    try std.testing.expectEqual(0, failed);
+}

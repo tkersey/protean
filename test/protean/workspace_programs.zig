@@ -19953,6 +19953,7 @@ fn reconstructionExecution(fixture: anytype) !bool {
         if (try reconstructionInvalidOffer(fixture, frame, &current)) return true;
         if (try reconstructionBootHold(fixture, frame, &current)) return true;
         if (try reconstructionBootResume(fixture, frame, &current)) return true;
+        if (try s6cBootCell(fixture, frame, &current)) return true;
         if (try reconstructionBootRefused(fixture, frame, &current)) return true;
         if (try reconstructionPreparation(fixture, frame, &current)) continue;
         if (try reconstructionRejectedCandidate(fixture, frame, &current)) return true;
@@ -20673,6 +20674,7 @@ fn reconstructionPump(
         return err;
     };
     try reconstructionOuterResidual(fixture, frame);
+    try s6cResidualCell(fixture, frame);
     try reconstructionRefusedResidual(fixture, frame);
     try reconstructionFaultedResidual(fixture, frame);
     try reconstructionRetainedResidual(fixture, frame);
@@ -24996,4 +24998,211 @@ fn refusedTurnCancelKept(fixture: anytype) !void {
 
 test "workspace commands validation refuses a refused turn's cut kept under a pending cancel" {
     try withContextOwner(refusedTurnCancelKept);
+}
+
+const S6cSite = @FieldType(@TypeOf(native.evaluator.kosmosRefusals().*), "site");
+const S6cExpect = enum { transient, deterministic, absorbed };
+const S6cFault = struct { err: kosmos.Error, drops: bool, expect: S6cExpect };
+
+const s6c_faults = [_]S6cFault{
+    .{ .err = error.InvalidInput, .drops = false, .expect = .deterministic },
+    .{ .err = error.Capacity, .drops = true, .expect = .deterministic },
+    .{ .err = error.OutOfMemory, .drops = true, .expect = .transient },
+    .{ .err = error.Busy, .drops = false, .expect = .transient },
+    .{ .err = error.RegistryFull, .drops = false, .expect = .transient },
+};
+
+const S6cSubject = enum { boot, residual };
+
+const S6cCell = struct {
+    subject: S6cSubject,
+    site: S6cSite,
+    fault: S6cFault,
+    reached: bool = false,
+
+    fn fires(self: S6cCell) u32 {
+        return switch (self.site) {
+            .adopt, .copy => 1,
+            else => if (self.fault.drops) 2 else 1,
+        };
+    }
+    fn expect(self: S6cCell) S6cExpect {
+        if (self.site == .copy and self.fault.drops) return .absorbed;
+        return self.fault.expect;
+    }
+    fn inject(self: S6cCell) void {
+        native.evaluator.kosmosRefusals().* = .{
+            .err = self.fault.err,
+            .site = self.site,
+            .times = self.fires(),
+        };
+    }
+    fn report(self: S6cCell, err: anyerror) void {
+        std.debug.print("L6 cell {s} {s} {s} x{d}: {s}\n", .{
+            @tagName(self.subject),
+            @tagName(self.site),
+            @errorName(self.fault.err),
+            self.fires(),
+            @errorName(err),
+        });
+        if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+    }
+};
+
+var s6c_cell: ?S6cCell = null;
+
+fn s6cExpectRecord(record: anytype, cell: S6cCell) !void {
+    switch (cell.expect()) {
+        .absorbed => if (record) |held| try std.testing.expectEqual(null, held.class),
+        .transient, .deterministic => |class| {
+            const held = record orelse return error.MissingRefusalRecord;
+            try std.testing.expectEqualStrings(@tagName(class), @tagName(held.class.?));
+            try std.testing.expectEqualStrings(@errorName(cell.fault.err), held.@"error".text());
+        },
+    }
+}
+
+fn s6cBootCell(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
+    const cell = if (s6c_cell) |*held| held else return false;
+    if (cell.subject != .boot) return false;
+    const id = current.value.controller_succession orelse return false;
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    const succession = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    if (succession.phase != .preparing or succession.boot != null) return false;
+    const conversion = succession.conversion_work orelse return false;
+    var work = try fixture.service.workspaceWork(frame, fixture.task, conversion);
+    defer work.deinit();
+    if (!work.value.terminal()) return false;
+    fixture.stage.* = "s6c refused controller boot";
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    cell.inject();
+    _ = try bootRefusal(fixture, frame, cell.fires());
+    cell.reached = true;
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    const row = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    if (cell.expect() == .deterministic) {
+        try std.testing.expectEqual(.failed, row.phase);
+        const name = @errorName(cell.fault.err);
+        try std.testing.expectEqualStrings(name, row.diagnostic.?.code.bytes);
+        try std.testing.expectEqual(null, row.cut);
+        return true;
+    }
+    try s6cExpectRecord(row.cut, cell.*);
+    refusals.* = .{};
+    for (0..4096) |_| {
+        if (runnableUntil(fixture.service, fixture.task)) |until| until.* = 0;
+        _ = try fixture.service.pump(frame);
+        const later = try reconstructionRecord(Succession, fixture, frame, kind, id);
+        if (later.phase != .preparing or later.boot != null) break;
+    } else return error.BootNotServed;
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    return true;
+}
+
+fn s6cResidualTurn(fixture: anytype) ?[32]u8 {
+    if (fixture.progress.residual_refused) return null;
+    const active = fixture.service.active orelse return null;
+    if (active.subject != .residual) return null;
+    if (active.root_control == null) return null;
+    return active.subject.residual;
+}
+
+fn s6cPumpResidual(fixture: anytype, frame: std.mem.Allocator, id: [32]u8, fires: u32) !void {
+    const service = fixture.service;
+    const refusals = native.evaluator.kosmosRefusals();
+    const Subject = @TypeOf(service.runnable.items(.subject)[0]);
+    const subject: Subject = .{ .task = fixture.task, .residual = id };
+    for (0..4096) |_| {
+        if (refusals.fired == fires) return;
+        const subjects = service.runnable.items(.subject);
+        for (subjects, service.runnable.items(.until), 0..) |item, *until, at| {
+            if (!contracts.eql(item, subject)) continue;
+            service.runnable_cursor = at;
+            until.* = 0;
+        }
+        _ = try service.pump(frame);
+    }
+    return error.FaultNotReached;
+}
+
+fn s6cResidualReach(fixture: anytype, frame: std.mem.Allocator, id: [32]u8, cell: S6cCell) !void {
+    const service = fixture.service;
+    switch (cell.site) {
+        .retain, .copy => {
+            cell.inject();
+            try service.park(frame);
+        },
+        .adopt => {
+            try service.park(frame);
+            const parked = (try service.task(frame, fixture.task)).value;
+            _ = try service.resumeTask(frame, "s6c-residual-resume", fixture.task, parked.revision);
+            cell.inject();
+            try s6cPumpResidual(fixture, frame, id, cell.fires());
+        },
+        .advance, .pump, .publish => {
+            cell.inject();
+            try s6cPumpResidual(fixture, frame, id, cell.fires());
+        },
+    }
+}
+
+fn s6cResidualCell(fixture: anytype, frame: std.mem.Allocator) !void {
+    const cell = if (s6c_cell) |*held| held else return;
+    if (cell.subject != .residual or cell.reached) return;
+    const id = s6cResidualTurn(fixture) orelse return;
+    fixture.stage.* = "s6c refused controller residual";
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    try s6cResidualReach(fixture, frame, id, cell.*);
+    cell.reached = true;
+    try std.testing.expectEqual(cell.fires(), refusals.fired);
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    const Residual = native.testing.state.ControllerResidual;
+    const kind = "controller_residual";
+    try s6cExpectRecord((try reconstructionRecord(Residual, fixture, frame, kind, id)).cut, cell.*);
+    refusals.* = .{};
+    const parked = (try fixture.service.task(frame, fixture.task)).value;
+    if (parked.schedule == .parked and cell.expect() != .deterministic)
+        _ = try fixture.service.resumeTask(frame, "s6c-served", fixture.task, parked.revision);
+    const served = try reconstructionRecord(Residual, fixture, frame, kind, id);
+    if (cell.expect() == .deterministic)
+        try std.testing.expectEqual(.publication_refused, served.blocker.?)
+    else
+        try std.testing.expectEqual(null, served.blocker);
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    fixture.progress.residual_refused = true;
+}
+
+fn s6cScenario(cell: S6cCell) !void {
+    s6c_cell = cell;
+    defer s6c_cell = null;
+    const scenario: ReconstructionCase = switch (cell.subject) {
+        .boot => .boot_refused,
+        .residual => .residual_refused,
+    };
+    try reconstructionContinuity(null, scenario);
+    if (!s6c_cell.?.reached) return error.CellNotReached;
+}
+
+const s6c_residual_sites = [_]S6cSite{ .adopt, .pump, .publish, .retain, .copy };
+
+test "WORK-C07 L6 no refusal escapes the pump: residual and boot cells" {
+    var failed: u32 = 0;
+    for (s6c_faults) |fault| {
+        const boot: S6cCell = .{ .subject = .boot, .site = .publish, .fault = fault };
+        s6cScenario(boot) catch |err| {
+            boot.report(err);
+            failed += 1;
+        };
+        for (s6c_residual_sites) |site| {
+            const cell: S6cCell = .{ .subject = .residual, .site = site, .fault = fault };
+            s6cScenario(cell) catch |err| {
+                cell.report(err);
+                failed += 1;
+            };
+        }
+    }
+    try std.testing.expectEqual(0, failed);
 }

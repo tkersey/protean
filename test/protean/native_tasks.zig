@@ -15328,3 +15328,196 @@ test "root cut refusal: retainCapsule OutOfMemory twice at a suspend is a refusa
 test "root cut refusal: copyRecord RegistryFull at a suspend keeps the slot and retries" {
     try s6bParkedRefusal(.copy, error.RegistryFull, 1);
 }
+
+pub const S6cExpect = enum { transient, deterministic, absorbed };
+
+pub const S6cFault = struct { err: kosmos.Error, drops: bool, expect: S6cExpect };
+
+pub const s6c_faults = [_]S6cFault{
+    .{ .err = error.InvalidInput, .drops = false, .expect = .deterministic },
+    .{ .err = error.Capacity, .drops = true, .expect = .deterministic },
+    .{ .err = error.OutOfMemory, .drops = true, .expect = .transient },
+    .{ .err = error.Busy, .drops = false, .expect = .transient },
+    .{ .err = error.RegistryFull, .drops = false, .expect = .transient },
+};
+
+pub const S6cCell = struct {
+    site: evaluator.RefusalSite,
+    fault: S6cFault,
+    armed: bool = true,
+
+    pub fn fires(self: S6cCell) u32 {
+        return switch (self.site) {
+            .adopt, .copy => 1,
+            else => if (self.fault.drops and self.armed) 2 else 1,
+        };
+    }
+    pub fn expect(self: S6cCell) S6cExpect {
+        if (self.site == .copy and self.fault.drops) return .absorbed;
+        return self.fault.expect;
+    }
+    pub fn injection(self: S6cCell) @TypeOf(evaluator.kosmos_refusals) {
+        return .{ .err = self.fault.err, .site = self.site, .times = self.fires() };
+    }
+    pub fn report(self: S6cCell, subject: []const u8, err: anyerror) void {
+        std.debug.print("L6 cell {s} {s} {s} x{d}: {s}\n", .{
+            subject,
+            @tagName(self.site),
+            @errorName(self.fault.err),
+            self.fires(),
+            @errorName(err),
+        });
+        if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+    }
+};
+
+pub fn s6cExpectRecord(record: anytype, cell: S6cCell) !void {
+    switch (cell.expect()) {
+        .absorbed => if (record) |held| try std.testing.expectEqual(null, held.class),
+        .transient, .deterministic => |class| {
+            const held = record orelse return error.MissingRefusalRecord;
+            try std.testing.expectEqualStrings(@tagName(class), @tagName(held.class.?));
+            try std.testing.expectEqualStrings(@errorName(cell.fault.err), held.@"error".text());
+        },
+    }
+}
+
+const s6c_root_sites = [_]evaluator.RefusalSite{ .adopt, .pump, .publish, .retain, .copy };
+
+fn s6cRootReach(fixture: *ControllerMicroprogressFixture, id: [16]u8, cell: S6cCell) !void {
+    const frame = fixture.frame;
+    switch (cell.site) {
+        .retain, .copy => {
+            try resumeParked(&fixture.service, frame, id);
+            try std.testing.expectEqual(.progressed, try fixture.service.pump(frame));
+            try std.testing.expect(fixture.service.active.?.root_control != null);
+            evaluator.kosmos_refusals = cell.injection();
+            try fixture.service.park(frame);
+        },
+        .adopt, .pump, .publish, .advance => {
+            evaluator.kosmos_refusals = cell.injection();
+            try resumeParked(&fixture.service, frame, id);
+            for (0..4096) |_| {
+                if (evaluator.kosmos_refusals.fired == cell.fires()) break;
+                _ = try fixture.service.pump(frame);
+            } else return error.FaultNotReached;
+        },
+    }
+}
+
+fn s6cResume(fixture: *ControllerMicroprogressFixture, id: [16]u8, operation: []const u8) !void {
+    var parked = try fixture.service.task(fixture.frame, id);
+    defer parked.deinit();
+    if (parked.value.schedule != .parked) return;
+    _ = try fixture.service.resumeTask(fixture.frame, operation, id, parked.value.revision);
+}
+
+fn s6cRootServes(fixture: *ControllerMicroprogressFixture, id: [16]u8, cell: S6cCell) !void {
+    clearInjections();
+    if (cell.expect() != .deterministic) try s6cResume(fixture, id, "s6c-served");
+    const settled = try settleRefusal(fixture, id);
+    if (cell.expect() == .deterministic) {
+        try std.testing.expectEqual(.publication_refused, settled.blocker.?);
+        return;
+    }
+    try std.testing.expectEqual(null, settled.blocker);
+    try std.testing.expect(settled.execution_revision != 0);
+}
+
+fn s6cL6Root(cell: S6cCell) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    const id = try legacyPark(&fixture);
+    try s6cRootReach(&fixture, id, cell);
+    try std.testing.expectEqual(cell.fires(), evaluator.kosmos_refusals.fired);
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    try s6cExpectRecord(try s6bRootCut(&fixture, id), cell);
+    try s6cRootServes(&fixture, id, cell);
+}
+
+fn s6cL6FirstTurn(cell: S6cCell) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    evaluator.kosmos_refusals = cell.injection();
+    const refused = fixture.service.submit(fixture.frame, "s6c-first-turn", 10);
+    try std.testing.expectError(cell.fault.err, refused);
+    try std.testing.expectEqual(cell.fires(), evaluator.kosmos_refusals.fired);
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    try std.testing.expectEqual(null, fixture.service.active);
+    clearInjections();
+    fixture.submitted = try fixture.service.submit(fixture.frame, "s6c-after-first-turn", 10);
+    try pumpIdle(&fixture);
+    try expectOutcome(&fixture, fixture.submitted.receipt.task, .completed);
+}
+
+fn s6cServeTicks(session: anytype, fixture: *ControllerMicroprogressFixture, fires: u32) !void {
+    for (0..4096) |_| {
+        if (evaluator.kosmos_refusals.fired == fires) return;
+        var frame = std.heap.ArenaAllocator.init(fixture.a);
+        defer frame.deinit();
+        _ = try session.tick(frame.allocator());
+    }
+    return error.FaultNotReached;
+}
+
+fn s6cL6Serve(cell: S6cCell) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    const id = try legacyPark(&fixture);
+    var session = try native.Session(FairTypes).init(&fixture.service);
+    defer session.deinit() catch |err| std.debug.panic("s6c session: {s}", .{@errorName(err)});
+    evaluator.kosmos_refusals = cell.injection();
+    try resumeParked(&fixture.service, fixture.frame, id);
+    try s6cServeTicks(&session, &fixture, cell.fires());
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    try s6cExpectRecord(try s6bRootCut(&fixture, id), cell);
+    clearInjections();
+    var client: native.client.Client(FairTypes) = .{ .service = &fixture.service };
+    var params = native.json.object();
+    const hex = try fixture.frame.dupe(u8, &std.fmt.bytesToHex(id, .lower));
+    try native.json.put(fixture.frame, &params, "task_id", native.json.string(hex));
+    const status = try client.call(fixture.frame, .@"task.status", params);
+    const shown = native.json.get(status, "refusal");
+    if (cell.expect() == .deterministic) {
+        const name = native.json.get(shown orelse return error.MissingRefusal, "error").?.string;
+        try std.testing.expectEqualStrings(@errorName(cell.fault.err), name);
+    } else try std.testing.expect(shown == null);
+    fixture.submitted = try fixture.service.submit(fixture.frame, "s6c-served", 10);
+    for (0..4096) |_| {
+        var frame = std.heap.ArenaAllocator.init(fixture.a);
+        defer frame.deinit();
+        for (fixture.service.runnable.items(.until)) |*until| until.* = 0;
+        if (try session.tick(frame.allocator()) == .idle) break;
+    } else return error.SessionDidNotSettle;
+    try expectOutcome(&fixture, fixture.submitted.receipt.task, .completed);
+}
+
+test "root cut refusal: L6 no refusal escapes the pump: root, first-turn and serve cells" {
+    var failed: u32 = 0;
+    for (s6c_faults) |fault| {
+        for (s6c_root_sites) |site| {
+            const cell: S6cCell = .{ .site = site, .fault = fault };
+            s6cL6Root(cell) catch |err| {
+                cell.report("root", err);
+                failed += 1;
+            };
+        }
+        const first: S6cCell = .{ .site = .publish, .fault = fault };
+        s6cL6FirstTurn(first) catch |err| {
+            first.report("first-turn", err);
+            failed += 1;
+        };
+        const served: S6cCell = .{ .site = .pump, .fault = fault };
+        s6cL6Serve(served) catch |err| {
+            served.report("serve", err);
+            failed += 1;
+        };
+    }
+    try std.testing.expectEqual(0, failed);
+}
