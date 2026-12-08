@@ -15521,3 +15521,214 @@ test "root cut refusal: L6 no refusal escapes the pump: root, first-turn and ser
     }
     try std.testing.expectEqual(0, failed);
 }
+
+const workspace_test_support = @import("workspace_test_support.zig");
+
+pub const S6cClass = enum { kosmos_transient, kosmos_deterministic, owner_certified };
+pub const S6cFailure = enum { record, teardown, none };
+pub const S6cKey = enum { slot, fresh, adaptive };
+
+pub const S6cFenceCell = struct {
+    class: S6cClass,
+    failure: S6cFailure,
+    cancelling: bool = false,
+    key: S6cKey = .slot,
+
+    pub fn settles(self: S6cFenceCell) bool {
+        return self.class != .kosmos_transient;
+    }
+    pub fn fenced(self: S6cFenceCell) bool {
+        return switch (self.failure) {
+            .teardown => true,
+            .record => self.settles(),
+            .none => false,
+        };
+    }
+    pub fn inject(self: S6cFenceCell) void {
+        switch (self.class) {
+            .kosmos_transient => evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 1 },
+            .kosmos_deterministic => evaluator.kosmos_refusals = .{
+                .err = error.InvalidInput,
+                .times = 1,
+            },
+            .owner_certified => evaluator.refusals = .{ .cause = .producer, .times = 1 },
+        }
+        switch (self.failure) {
+            .record => s6c_step_b.armed = true,
+            .teardown => evaluator.teardown_faults = .{ .times = 1 },
+            .none => {},
+        }
+    }
+    pub fn faulted() u32 {
+        return s6c_step_b.fired + evaluator.teardown_faults.fired;
+    }
+    pub fn named(self: S6cFenceCell) bool {
+        return self.key == .adaptive and self.class == .kosmos_transient and
+            self.failure == .record and !self.cancelling;
+    }
+    pub fn report(self: S6cFenceCell, subject: []const u8, err: anyerror) void {
+        std.debug.print("L9 cell {s}{s} {s} {s} cancelling={} key={s}: {s}\n", .{
+            if (self.named()) "T-N1 " else "",
+            subject,
+            @tagName(self.class),
+            @tagName(self.failure),
+            self.cancelling,
+            @tagName(self.key),
+            @errorName(err),
+        });
+        if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+    }
+};
+
+pub var s6c_step_b: struct {
+    armed: bool = false,
+    first_turn: bool = false,
+    fired: u32 = 0,
+    seen: u32 = 0,
+    namespace: ?*native.Namespace = null,
+    key: ?[2]u64 = null,
+    mapped: bool = false,
+    arrived: bool = false,
+} = .{};
+
+const s6c_step_b_transitions = [_][]const u8{
+    "task.blocked",
+    "controller.reopen-limit",
+    "controller.residual-held",
+    "controller.turn-abandoned",
+    "controller.cut-refused",
+    "workspace.publish",
+};
+
+fn s6cStepB(transition: []const u8) bool {
+    if (s6c_step_b.first_turn) return std.mem.eql(u8, transition, "certification.refusal");
+    for (s6c_step_b_transitions) |name| if (std.mem.eql(u8, name, transition)) return true;
+    return false;
+}
+
+pub fn s6cFailStepB(_: *@FieldType(native.Namespace, "store"), transition: []const u8) !void {
+    const held = &s6c_step_b;
+    if (held.seen != 0 or injectedFired() == 0 or !s6cStepB(transition)) return;
+    held.seen += 1;
+    if (held.namespace) |namespace| if (held.key) |key| {
+        held.mapped = namespace.custody.contains(key);
+        for (namespace.refusals.entries.items) |pending| {
+            const id: [2]u64 = .{ pending.key.issuer, pending.key.sequence };
+            held.arrived = held.arrived or std.mem.eql(u64, &id, &key);
+        }
+    };
+    if (!held.armed) return;
+    held.fired += 1;
+    return error.InjectedFault;
+}
+
+pub fn s6cClearFence() void {
+    clearInjections();
+    s6c_step_b = .{};
+    evaluator.teardown_faults = .{};
+}
+
+fn s6cFenceSubject(fixture: *ControllerMicroprogressFixture, cell: S6cFenceCell) ![16]u8 {
+    const frame = fixture.frame;
+    const id = switch (cell.key) {
+        .slot => try legacyPark(fixture),
+        .fresh, .adaptive => fresh: {
+            fixture.submitted = try fixture.service.submit(frame, "s6c-fresh", 10);
+            break :fresh fixture.submitted.receipt.task;
+        },
+    };
+    if (cell.cancelling) _ = try fixture.service.requestCancel(frame, "s6c-cancelling", id, "stop");
+    if (cell.key == .slot) try resumeParked(&fixture.service, frame, id);
+    return id;
+}
+
+fn s6cServed(fixture: *ControllerMicroprogressFixture, id: [16]u8) !void {
+    try s6cResume(fixture, id, "s6c-after-fence");
+    const before = (try fixture.service.task(fixture.frame, id)).value;
+    for (0..4096) |_| {
+        for (fixture.service.runnable.items(.until)) |*until| until.* = 0;
+        _ = try fixture.service.pump(fixture.frame);
+        const current = (try fixture.service.task(fixture.frame, id)).value;
+        if (current.terminal() or current.blocker != null) return;
+        if (current.execution_revision != before.execution_revision) return;
+    }
+    return error.TurnNotServed;
+}
+
+fn s6cL9Root(cell: S6cFenceCell) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer s6cClearFence();
+    try legacyOwner(&fixture);
+    const id = try s6cFenceSubject(&fixture, cell);
+    const store = &fixture.namespace.store;
+    store.observe_transition = s6cFailStepB;
+    defer store.observe_transition = null;
+    cell.inject();
+    for (0..4096) |_| {
+        _ = fixture.service.pump(fixture.frame) catch break;
+        if (S6cFenceCell.faulted() != 0) return error.FaultSwallowed;
+    } else return error.FaultNotReached;
+    try std.testing.expectEqual(1, injectedFired());
+    try std.testing.expectEqual(1, S6cFenceCell.faulted());
+    try std.testing.expectEqual(cell.fenced(), store.fenced);
+    const reaper = fixture.service.roots.reaper();
+    if (cell.failure == .teardown) {
+        try std.testing.expect(!reaper.empty());
+        try reaper.drain();
+    }
+    if (store.fenced) return;
+    try fixture.namespace.barrier();
+    try std.testing.expectEqual(0, fixture.namespace.refusals.count);
+    try workspace_test_support.expectKeyLinearity(&fixture.service, fixture.frame);
+    s6cClearFence();
+    try s6cServed(&fixture, id);
+}
+
+fn s6cL9Admission(cell: S6cFenceCell) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer s6cClearFence();
+    try legacyOwner(&fixture);
+    const store = &fixture.namespace.store;
+    store.observe_transition = s6cFailStepB;
+    defer store.observe_transition = null;
+    cell.inject();
+    s6c_step_b.first_turn = true;
+    if (fixture.service.submit(fixture.frame, "s6c-admission", 10)) |_| {
+        return error.AdmissionAccepted;
+    } else |_| {}
+    try std.testing.expectEqual(1, injectedFired());
+    try std.testing.expectEqual(1, S6cFenceCell.faulted());
+    try std.testing.expectEqual(cell.fenced(), store.fenced);
+    const reaper = fixture.service.roots.reaper();
+    if (cell.failure == .teardown) try reaper.drain();
+    try std.testing.expect(reaper.empty());
+}
+
+const s6c_fence_classes = [_]S6cClass{ .kosmos_transient, .kosmos_deterministic, .owner_certified };
+
+test "root cut refusal: L9 the fence matrix: root and admission cells" {
+    var failed: u32 = 0;
+    for (s6c_fence_classes) |class| for ([_]S6cFailure{ .record, .teardown }) |failure| {
+        for ([_]bool{ false, true }) |cancelling| for ([_]S6cKey{ .slot, .fresh }) |key| {
+            const cell: S6cFenceCell = .{
+                .class = class,
+                .failure = failure,
+                .cancelling = cancelling,
+                .key = key,
+            };
+            s6cL9Root(cell) catch |err| {
+                cell.report("root", err);
+                failed += 1;
+            };
+        };
+        if (class == .kosmos_transient and failure == .record) continue;
+        const first: S6cFenceCell = .{ .class = class, .failure = failure };
+        s6cL9Admission(first) catch |err| {
+            first.report("admission", err);
+            failed += 1;
+        };
+    };
+    try std.testing.expectEqual(0, failed);
+}

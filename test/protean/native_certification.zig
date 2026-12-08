@@ -9818,3 +9818,116 @@ test "native_certification. L6 no refusal escapes the pump: work and work-start 
     }
     try std.testing.expectEqual(0, failed);
 }
+
+var s6c_adaptive: struct {
+    cell: ?fair.S6cFenceCell = null,
+    owner: ?*certification.Owner = null,
+    task: [16]u8 = @splat(0),
+    selected: u32 = 0,
+} = .{};
+
+fn s6cAdaptiveTransition(store: *Store, transition: []const u8) anyerror!void {
+    const held = &s6c_adaptive;
+    const cell = held.cell orelse return;
+    if (held.selected == 0 and std.mem.eql(u8, transition, "certification.selection")) {
+        const chosen = try held.owner.?.selection(held.task) orelse return error.MissingSelection;
+        held.selected += 1;
+        fair.s6c_step_b.key = .{ chosen.key.issuer, chosen.key.sequence };
+        cell.inject();
+        return;
+    }
+    try fair.s6cFailStepB(store, transition);
+}
+
+fn s6cAdaptiveStep(service: anytype, parent: std.mem.Allocator, task: [16]u8) !bool {
+    var frame = std.heap.ArenaAllocator.init(parent);
+    defer frame.deinit();
+    const a = frame.allocator();
+    switch (try service.pump(a)) {
+        .work => |work| try perform(service, parent, a, work),
+        else => {},
+    }
+    var value = try service.task(a, task);
+    defer value.deinit();
+    return value.value.terminal();
+}
+
+fn s6cAdaptiveStopped(cell: fair.S6cFenceCell) anyerror {
+    return switch (cell.failure) {
+        .record => error.InjectedFault,
+        .teardown => error.Busy,
+        .none => error.Unfaulted,
+    };
+}
+
+fn s6cL9Adaptive(cell: fair.S6cFenceCell) !void {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    const path = try fixture.path("s6c-adaptive");
+    var namespace = try native.Namespace.open(parent, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const owner = service.certifier.?;
+    try warm(&service, parent, certification.probation);
+    _ = try drain(&service);
+    var instant = owner.now();
+    owner.frozen = instant;
+    defer fair.s6cClearFence();
+    const task = try submit(&service, parent, "s6c-adaptive", text("s6c-adaptive"));
+    if (cell.cancelling) _ = try service.requestCancel(scratch, "s6c-cancelling", task, "stop");
+    s6c_adaptive = .{ .cell = cell, .owner = owner, .task = task };
+    defer s6c_adaptive = .{};
+    fair.s6c_step_b.namespace = &namespace;
+    namespace.store.observe_transition = s6cAdaptiveTransition;
+    defer namespace.store.observe_transition = null;
+    const stopped = for (0..64) |_| {
+        instant += 1000 * slice_charge;
+        owner.frozen = instant;
+        const finished = s6cAdaptiveStep(&service, parent, task) catch |err| break err;
+        if (cell.failure == .none and fair.s6c_step_b.seen != 0) break error.Unfaulted;
+        if (fair.S6cFenceCell.faulted() != 0) return error.FaultSwallowed;
+        if (finished) return error.NoAdaptiveSelection;
+    } else return error.FaultNotReached;
+    try std.testing.expectEqual(s6cAdaptiveStopped(cell), stopped);
+    const step = fair.s6c_step_b;
+    try std.testing.expectEqual(1, s6c_adaptive.selected);
+    try std.testing.expectEqual(1, evaluator.refusals.fired + evaluator.kosmos_refusals.fired);
+    try std.testing.expectEqual(@intFromBool(cell.failure != .none), fair.S6cFenceCell.faulted());
+    try std.testing.expectEqual(cell.fenced(), namespace.store.fenced);
+    if (cell.failure != .teardown) {
+        try std.testing.expectEqual(1, step.seen);
+        try std.testing.expect(step.arrived != step.mapped);
+        if (!cell.settles()) try std.testing.expect(step.arrived);
+    }
+    if (namespace.store.fenced) return;
+    try namespace.barrier();
+    try std.testing.expect(!namespace.custody.contains(step.key.?));
+    try std.testing.expectEqual(0, namespace.refusals.count);
+    try workspace_support.expectKeyLinearity(&service, scratch);
+}
+
+test "native_certification. L9 the fence matrix: adaptive root cells and T-N1" {
+    var failed: u32 = 0;
+    const classes = [_]fair.S6cClass{ .kosmos_transient, .kosmos_deterministic, .owner_certified };
+    for (classes) |class| for ([_]fair.S6cFailure{ .record, .teardown, .none }) |failure| {
+        for ([_]bool{ false, true }) |cancelling| {
+            const cell: fair.S6cFenceCell = .{
+                .class = class,
+                .failure = failure,
+                .cancelling = cancelling,
+                .key = .adaptive,
+            };
+            s6cL9Adaptive(cell) catch |err| {
+                cell.report("root", err);
+                failed += 1;
+            };
+        }
+    };
+    try std.testing.expectEqual(0, failed);
+}

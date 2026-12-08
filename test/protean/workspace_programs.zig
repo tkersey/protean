@@ -25206,3 +25206,161 @@ test "WORK-C07 L6 no refusal escapes the pump: residual and boot cells" {
     }
     try std.testing.expectEqual(0, failed);
 }
+
+const S6cFenceClass = enum { kosmos_transient, kosmos_deterministic, owner_certified };
+const S6cFenceFailure = enum { record, teardown };
+
+const S6cFenceCell = struct {
+    path: RefusedPath,
+    class: S6cFenceClass,
+    failure: S6cFenceFailure,
+
+    fn settles(self: S6cFenceCell) bool {
+        return self.class != .kosmos_transient;
+    }
+    fn inject(self: S6cFenceCell) void {
+        switch (self.class) {
+            .kosmos_transient => native.evaluator.kosmosRefusals().* = .{
+                .err = error.Busy,
+                .times = 1,
+            },
+            .kosmos_deterministic => native.evaluator.kosmosRefusals().* = .{
+                .err = error.InvalidInput,
+                .times = 1,
+            },
+            .owner_certified => native.evaluator.refusals().* = .{ .cause = .producer, .times = 1 },
+        }
+        switch (self.failure) {
+            .record => s6c_record.armed = true,
+            .teardown => native.evaluator.teardownFaults().* = .{ .times = 1 },
+        }
+    }
+    fn fired() u32 {
+        return native.evaluator.refusals().fired + native.evaluator.kosmosRefusals().fired;
+    }
+    fn faulted() u32 {
+        return s6c_record.fired + native.evaluator.teardownFaults().fired;
+    }
+    fn report(self: S6cFenceCell, err: anyerror) void {
+        std.debug.print("L9 cell work {s} {s} {s}: {s}\n", .{
+            @tagName(self.path),
+            @tagName(self.class),
+            @tagName(self.failure),
+            @errorName(err),
+        });
+        if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+    }
+};
+
+var s6c_record: struct {
+    armed: bool = false,
+    fired: u32 = 0,
+    owner: ?*native.certification.Owner = null,
+    before: u64 = 0,
+    settled: ?bool = null,
+} = .{};
+var s6c_fence: ?S6cFenceCell = null;
+
+const s6c_record_transitions = [_][]const u8{
+    "workspace.publish",
+    "task.blocked",
+    "controller.cut-refused",
+    "controller.turn-abandoned",
+    "controller.residual-held",
+    "controller.reopen-limit",
+};
+
+fn s6cFailRecord(_: *@FieldType(native.Namespace, "store"), transition: []const u8) !void {
+    const held = &s6c_record;
+    if (held.settled != null or S6cFenceCell.fired() == 0) return;
+    for (s6c_record_transitions) |name| if (std.mem.eql(u8, name, transition)) {
+        const owner = held.owner orelse return error.MissingOwner;
+        held.settled = (try owner.statistics(std.testing.allocator)).refusals > held.before;
+        if (!held.armed) return;
+        held.fired += 1;
+        return error.InjectedFault;
+    };
+}
+
+fn s6cClearFence() void {
+    native.evaluator.refusals().* = .{};
+    native.evaluator.kosmosRefusals().* = .{};
+    native.evaluator.teardownFaults().* = .{};
+    s6c_record = .{};
+}
+
+fn s6cL9Work(fixture: anytype) !void {
+    const cell = s6c_fence.?;
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const subject: AuthoredFixture = switch (cell.path) {
+        .sliced => try authoredSliced(fixture, authored, "s6c-fence-sliced"),
+        .one_call => packaged: {
+            const validated = try validatedRuntime(fixture);
+            const id = (try gcdWork(service, a, validated, "s6c-fence-packaged")).id;
+            break :packaged .{ .task = validated.task, .work = id };
+        },
+    };
+    defer s6cClearFence();
+    const owner = service.certifier.?;
+    s6c_record = .{ .owner = owner, .before = (try owner.statistics(a)).refusals };
+    cell.inject();
+    service.namespace.store.observe_transition = s6cFailRecord;
+    defer service.namespace.store.observe_transition = null;
+    for (0..1 << 14) |pumps| {
+        const operation = try std.fmt.allocPrint(a, "s6c-fence-{d}", .{pumps});
+        stepRefusedPath(service, a, subject, cell.path, operation) catch |err| {
+            if (S6cFenceCell.faulted() == 0) return err;
+            break;
+        };
+        if (S6cFenceCell.faulted() != 0) return error.FaultSwallowed;
+        if (S6cFenceCell.fired() != 0) return error.FaultNotReached;
+    } else return error.FaultNotReached;
+    try std.testing.expectEqual(1, S6cFenceCell.fired());
+    try std.testing.expectEqual(1, S6cFenceCell.faulted());
+    const fenced = service.namespace.store.fenced;
+    switch (cell.failure) {
+        .teardown => try std.testing.expect(fenced),
+        .record => {
+            const settled = s6c_record.settled.?;
+            try std.testing.expectEqual(settled, fenced);
+            if (!cell.settles()) try std.testing.expect(!settled);
+            if (cell.path == .one_call) try std.testing.expectEqual(cell.settles(), settled);
+        },
+    }
+    if (fenced) return;
+    try service.namespace.barrier();
+    try std.testing.expectEqual(0, service.namespace.refusals.count);
+    try support.expectKeyLinearity(service, a);
+}
+
+test "workspace commands L9 the fence matrix: work cells" {
+    var failed: u32 = 0;
+    const classes = [_]S6cFenceClass{ .kosmos_transient, .kosmos_deterministic, .owner_certified };
+    for ([_]RefusedPath{ .sliced, .one_call }) |path| {
+        for (classes) |class| {
+            for ([_]S6cFenceFailure{ .record, .teardown }) |failure| {
+                const cell: S6cFenceCell = .{ .path = path, .class = class, .failure = failure };
+                s6c_fence = cell;
+                defer s6c_fence = null;
+                withContextOwner(struct {
+                    fn run(fixture: anytype) !void {
+                        try s6cL9Work(fixture);
+                    }
+                }.run) catch |err| {
+                    cell.report(err);
+                    failed += 1;
+                };
+            }
+        }
+    }
+    try std.testing.expectEqual(0, failed);
+}
