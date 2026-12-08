@@ -53,7 +53,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceStartAdmitted = Start.workspaceStartAdmitted;
         const Activation = @import("controller_activation.zig").Operations(Types, Self);
         const Context = @import("controller_context.zig").Operations(Types, Self);
-        const Refusals = @import("cut_refusals.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const ControllerProtocol = @import("controller_protocol.zig").Operations(Types, Self);
         const ControllerState = @import("controller_state.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);

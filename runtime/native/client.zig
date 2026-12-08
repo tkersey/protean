@@ -3,7 +3,7 @@ const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("state.zig");
-const cut_refusals = @import("tasks/cut_refusals.zig");
+const turn_verdict = @import("tasks/turn_verdict.zig");
 const tasks = @import("tasks.zig");
 const json = @import("json.zig");
 const values = @import("values.zig");
@@ -24,7 +24,7 @@ pub fn refusalJson(a: std.mem.Allocator, record: state.CutRecord) !json.Value {
     var result = json.object();
     try json.put(a, &result, "error", json.string(try a.dupe(u8, record.@"error".text())));
     try json.put(a, &result, "class", json.string(@tagName(record.class orelse .unclassified)));
-    try json.put(a, &result, "count", try counter(a, cut_refusals.count(record)));
+    try json.put(a, &result, "count", try counter(a, turn_verdict.count(record)));
     try json.put(a, &result, "reason", json.string(try a.dupe(u8, record.reason.text())));
     return result;
 }

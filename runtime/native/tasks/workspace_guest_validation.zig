@@ -2,7 +2,7 @@ const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
-const cut_refusals = @import("cut_refusals.zig");
+const turn_verdict = @import("turn_verdict.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
 const evaluator = @import("protean_evaluator");
@@ -423,15 +423,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             frozen: data.invocation.Control,
             guest_quantum: u64,
         ) !bool {
-            var facts: cut_refusals.Facts = .{
+            var facts: turn_verdict.Facts = .{
                 .cancelling = item.control.cancellation != null and
                     !before.control.cancellation_applied,
                 .cancel = frozen == .cancel,
                 .in_flight = guest_quantum != 0,
             };
-            if (cut_refusals.Verdict.validate(null, facts, .reopen) != .abandons) return false;
+            if (turn_verdict.Verdict.validate(null, facts, .reopen) != .abandons) return false;
             facts.in_flight = facts.in_flight and try slicedWork(self, a, task_id, item.runtime);
-            return cut_refusals.Verdict.validate(null, facts, .reopen) == .abandons;
+            return turn_verdict.Verdict.validate(null, facts, .reopen) == .abandons;
         }
         fn sameSegment(
             finished: kosmos.Publication,

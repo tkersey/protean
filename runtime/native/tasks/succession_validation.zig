@@ -11,7 +11,7 @@ const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
 const task_types = @import("types.zig");
-const cut_refusals = @import("cut_refusals.zig");
+const turn_verdict = @import("turn_verdict.zig");
 const same = task_types.same;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
@@ -67,7 +67,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return;
             };
             if (stored.refusals == 0) return error.InvalidArchive;
-            const limited = stored.reopens >= cut_refusals.limit;
+            const limited = stored.reopens >= turn_verdict.limit;
             switch (class) {
                 .transient => if (limited) return error.InvalidArchive,
                 .unclassified => if (!limited or

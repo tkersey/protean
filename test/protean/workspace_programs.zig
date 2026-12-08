@@ -17330,7 +17330,7 @@ test "WORK-C07 a cancelled blocked boot aborts and clears its blocker" {
 }
 
 test "WORK-C07 a succession's premises change with its successor runtime" {
-    const turns = native.testing.cut_refusals;
+    const turns = native.testing.turn_verdict;
     const task: native.testing.state.Task = undefined;
     var row: native.testing.state.ControllerSuccession = undefined;
     row.successor = @splat(1);
@@ -20360,7 +20360,7 @@ fn expectBlockedBoot(
 fn reconstructionBootReopens(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
     fixture.stage.* = "refused controller boot reopens";
     const Succession = native.testing.state.ControllerSuccession;
-    for (1..native.testing.cut_refusals.limit + 1) |reopen| {
+    for (1..native.testing.turn_verdict.limit + 1) |reopen| {
         var task = try fixture.service.task(frame, fixture.task);
         defer task.deinit();
         const operation = try std.fmt.allocPrint(frame, "resume-refused-boot-{d}", .{reopen});
@@ -20369,7 +20369,7 @@ fn reconstructionBootReopens(fixture: anytype, frame: std.mem.Allocator, id: [32
         const kind = "controller_succession";
         const row = try reconstructionRecord(Succession, fixture, frame, kind, id);
         try std.testing.expectEqual(reopen, row.cut.?.reopens);
-        if (reopen == native.testing.cut_refusals.limit) {
+        if (reopen == native.testing.turn_verdict.limit) {
             try std.testing.expectError(error.PublicationRefused, resumed);
             var client: native.client.Client(Reconstruction.Types) = .{
                 .service = fixture.service,
@@ -20809,7 +20809,7 @@ fn reconstructionBlockedCleanup(fixture: anytype, frame: std.mem.Allocator, id: 
     const Residual = native.testing.state.ControllerResidual;
     const held = try reconstructionRecord(Residual, fixture, frame, "controller_residual", id);
     const recorded = (try blockedCleanups(service, fixture.task, frame, id))[2].?;
-    const verdicts = native.testing.cut_refusals;
+    const verdicts = native.testing.turn_verdict;
     try std.testing.expect(try verdicts.cleanupRecorded(recorded, held, held.cut.?));
     var moved = held.cut.?;
     moved.premises[0] +%= 1;

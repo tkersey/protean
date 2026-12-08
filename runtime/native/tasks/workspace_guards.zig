@@ -54,7 +54,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
         const Access = @import("workspace_access.zig").Operations(Types, Self);
         const Execution = @import("workspace_execution.zig").Operations(Types, Self);
-        const Refusals = @import("cut_refusals.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const Inspection = @import("workspace_inspection.zig").Operations(Types, Self);
         const Observations = @import("workspace_observations.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);

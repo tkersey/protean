@@ -7,7 +7,7 @@ const workspace = @import("../workspace_state.zig");
 const build_job = @import("../workspace_build.zig");
 const wp = @import("../workspace_projection.zig");
 const task_types = @import("types.zig");
-const cut_refusals = @import("cut_refusals.zig");
+const turn_verdict = @import("turn_verdict.zig");
 const CompilerReadPosition = task_types.CompilerReadPosition;
 const WorkspaceAdmission = task_types.WorkspaceAdmission;
 const operation = task_types.operation;
@@ -512,8 +512,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return error.InvalidArchive;
                     const after = ctx.item.cut orelse return error.InvalidArchive;
                     var row = state.ControllerResidualObservation.retained(ctx.value);
-                    const turn: cut_refusals.Turn = .{ .residual = &row };
-                    const Refusals = cut_refusals.Operations(Types, Self);
+                    const turn: turn_verdict.Turn = .{ .residual = &row };
+                    const Refusals = turn_verdict.Operations(Types, Self);
                     try Refusals.liftAdmitted(ctx.self, ctx.parent, turn, before.cut, after);
                 }
 
@@ -536,7 +536,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ) catch return error.InvalidArchive;
                     const abandoned = selected.residual.command == .cancel and
                         ctx.value.execution_revision != before.value.execution_revision and
-                        cut_refusals.Verdict.validate(before.cut, .{
+                        turn_verdict.Verdict.validate(before.cut, .{
                             .cancelling = true,
                             .cancel = false,
                         }, .reopen) == .abandons;
@@ -669,19 +669,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (contracts.eql(before.cut, ctx.item.cut)) return false;
                     const after = ctx.item.cut orelse return error.InvalidArchive;
                     var row = state.ControllerResidualObservation.retained(ctx.value);
-                    const turn: cut_refusals.Turn = .{ .residual = &row };
-                    const recomputed = cut_refusals.premises(ctx.parent, turn, after.executable);
-                    const moment: cut_refusals.Moment =
-                        if (cut_refusals.refusalOf(before.cut, after, recomputed))
+                    const turn: turn_verdict.Turn = .{ .residual = &row };
+                    const recomputed = turn_verdict.premises(ctx.parent, turn, after.executable);
+                    const moment: turn_verdict.Moment =
+                        if (turn_verdict.refusalOf(before.cut, after, recomputed))
                             .refusal
-                        else if (cut_refusals.reopenOf(before.cut, after, recomputed))
+                        else if (turn_verdict.reopenOf(before.cut, after, recomputed))
                             .reopen
                         else
                             return error.InvalidArchive;
                     const held = ctx.value.blocker == .publication_refused;
-                    const facts: cut_refusals.Facts =
+                    const facts: turn_verdict.Facts =
                         .{ .cancelling = !ctx.value.cancellation_applied, .cancel = after.cancel };
-                    const blocks = cut_refusals.Verdict.validate(after, facts, moment) == .blocks;
+                    const blocks = turn_verdict.Verdict.validate(after, facts, moment) == .blocks;
                     if (held != blocks) return error.InvalidArchive;
                     return true;
                 }
@@ -690,7 +690,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (ctx.event_value.kind != .workspace_progress) return error.InvalidArchive;
                     if (ctx.value.execution_revision != before.value.execution_revision) {
                         if (!contracts.eql(ctx.item.cut, before.cut) and
-                            !contracts.eql(ctx.item.cut, cut_refusals.progressed(before.cut)))
+                            !contracts.eql(ctx.item.cut, turn_verdict.progressed(before.cut)))
                             return error.InvalidArchive;
                         ctx.expected.execution_revision = std.math.add(
                             u64,

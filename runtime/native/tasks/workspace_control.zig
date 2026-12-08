@@ -11,7 +11,7 @@ const operation = task_types.operation;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
-        const Refusals = @import("cut_refusals.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const compatible = Controller.compatible;
         const delegatedControl = Access.delegatedControl;
         const observerAdvanceAllowed = Observers.observerAdvanceAllowed;

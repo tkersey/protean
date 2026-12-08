@@ -35,7 +35,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const control_ops = @import("workspace_control.zig").Operations(Types, Self);
         const Observations = @import("workspace_observations.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
-        const Refusals = @import("cut_refusals.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const publication_ops = @import("workspace_publication.zig").Operations(Types, Self);
         const Decoded = contracts.Decoded;
         const blocked = Messages.blocked;

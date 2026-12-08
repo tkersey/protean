@@ -24,7 +24,7 @@ fn f(x: u8) void {
     }
 }
 ZIG
-printf 'fn g() !void {\n    return error.PublicationRefused;\n}\n' > runtime/native/tasks/cut_refusals.zig
+printf 'fn g() !void {\n    return error.PublicationRefused;\n}\n' > runtime/native/tasks/turn_verdict.zig
 printf 'test { try expectError(error.PublicationRefused, g()); }\n' > test/t.zig
 git add -A
 git commit --quiet -m head
@@ -99,7 +99,7 @@ fn w(row: anytype, task: anytype) void {
     task.blocker = .publication_refused;
 }
 ZIG
-printf 'fn w(row: anytype) void {\n    row.cut = null;\n}\n' > runtime/native/tasks/cut_refusals.zig
+printf 'fn w(row: anytype) void {\n    row.cut = null;\n}\n' > runtime/native/tasks/turn_verdict.zig
 printf 'fn v(row: anytype) void {\n    row.cut = null;\n}\n' > runtime/native/tasks/a_validation.zig
 git add -A
 git commit --quiet -m writers
@@ -109,7 +109,7 @@ expected='runtime/native/tasks/writes.zig:4: added refusal writer: row.cut = nul
 runtime/native/tasks/writes.zig:5: added refusal writer: task.blocker = .publication_refused;
 2 added lines break the added-lines rules.'
 if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
-    printf 'check_added_lines.sh missed a refusal writer outside cut_refusals (status %s):\n' "$status" >&2
+    printf 'check_added_lines.sh missed a refusal writer outside turn_verdict (status %s):\n' "$status" >&2
     cat report >&2
     exit 1
 fi

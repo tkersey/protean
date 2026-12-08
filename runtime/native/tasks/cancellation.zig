@@ -20,7 +20,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Recovery = @import("work_recovery.zig").Operations(Types, Self);
         const Execution = @import("workspace_execution.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
-        const Refusals = @import("cut_refusals.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const ArrayList = std.ArrayList;
         const appendControllerResiduals = Recovery.appendControllerResiduals;
         const associatedWorkDisposed = Tasks.associatedWorkDisposed;

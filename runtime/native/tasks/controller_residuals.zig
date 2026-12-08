@@ -54,8 +54,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Reconciliation = @import("reconciliation.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
-        const Refusals = @import("cut_refusals.zig").Operations(Types, Self);
-        const cut_refusals = @import("cut_refusals.zig");
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
+        const turn_verdict = @import("turn_verdict.zig");
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
         const Worker = @import("worker_execution.zig").Operations(Types, Self);
@@ -385,8 +385,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (value.outcome_kind == .completed or value.outcome_kind == .failed or
                 value.outcome_kind == .cancelled)
                 return error.TerminalTask;
-            const turn: cut_refusals.Turn = .{ .residual = &value };
-            const input: cut_refusals.Input = .{ .cancel_command = command == .cancel };
+            const turn: turn_verdict.Turn = .{ .residual = &value };
+            const input: turn_verdict.Input = .{ .cancel_command = command == .cancel };
             if (command != .park) try Refusals.admit(self, a, &parent.value, turn, input);
             const rearmed = try rearmControllerResidual(self, a, task_id, value, command);
             return commitResidualControl(
@@ -543,11 +543,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.blocker = if (refused) .unavailable_environment else null;
             const subject: workspace.Subject = .{ .task = task_id, .residual = id };
             var row = initial;
-            const input: cut_refusals.Input = .{ .cancel_command = true };
+            const input: turn_verdict.Input = .{ .cancel_command = true };
             const decided = try Refusals.current(self, parent, .{ .residual = &row }, input);
-            if (command == .cancel and cut_refusals.Verdict.plan(decided, .reopen) == .abandons) {
+            if (command == .cancel and turn_verdict.Verdict.plan(decided, .reopen) == .abandons) {
                 var task = parent;
-                try cut_refusals.abandon(&task, .{ .residual = &value });
+                try turn_verdict.abandon(&task, .{ .residual = &value });
                 Scheduling.unpace(self, subject);
             }
             try store(self).begin();
@@ -627,7 +627,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(dependencies);
             const code = try active.driver.work.runtimeBytes(a);
             defer a.free(code);
-            if (active.advanced) saved.value.cut = cut_refusals.progressed(saved.value.cut);
+            if (active.advanced) saved.value.cut = turn_verdict.progressed(saved.value.cut);
             try store(self).begin();
             defer store(self).rollback();
             _ = try store(self).putObject(code);

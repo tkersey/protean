@@ -2,7 +2,7 @@ const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
-const cut_refusals = @import("cut_refusals.zig");
+const turn_verdict = @import("turn_verdict.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
 const evaluator = @import("protean_evaluator");
@@ -453,7 +453,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = active.execution_revision,
                 .pending = pending,
                 .cut = if (kept) |row|
-                    if (active.advanced) cut_refusals.progressed(row.cut) else row.cut
+                    if (active.advanced) turn_verdict.progressed(row.cut) else row.cut
                 else
                     null,
             });

@@ -26,7 +26,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const store = Lifecycle.store;
         const workspaceStoreProgram = Programs.workspaceStoreProgram;
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
-        const Refusals = @import("cut_refusals.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);

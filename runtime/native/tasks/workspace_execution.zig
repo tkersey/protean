@@ -20,7 +20,7 @@ const Step = task_types.Step;
 const Work = task_types.Work;
 const operation = task_types.operation;
 const same = task_types.same;
-const cut_refusals = @import("cut_refusals.zig");
+const turn_verdict = @import("turn_verdict.zig");
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -68,7 +68,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Succession = @import("controller_succession.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
-        const Refusals = @import("cut_refusals.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const Root = @import("root_execution.zig").Operations(Types, Self);
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
@@ -1194,7 +1194,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.native_publication_nanoseconds +|= elapsed;
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
             value.schedule = suspendedSchedule(value, driver.sliced(), issued.command);
-            value.cut = cut_refusals.progressed(value.cut);
+            value.cut = turn_verdict.progressed(value.cut);
             try writeWorkspaceWork(self, &value, .replace);
             const admitted = try workspaceCommit(
                 self,
@@ -1476,7 +1476,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .turn_cancel = control == .cancel,
                     .in_flight = pending.guest_quantum != 0 and driver.sliced(),
                 });
-                if (cut_refusals.Verdict.plan(scoped, .reopen) == .abandons) {
+                if (turn_verdict.Verdict.plan(scoped, .reopen) == .abandons) {
                     var restarted = initial;
                     restarted.outer_operation = null;
                     restarted.cut = null;

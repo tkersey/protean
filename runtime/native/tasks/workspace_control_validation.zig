@@ -6,7 +6,7 @@ const workspace = @import("../workspace_state.zig");
 const instrument = @import("../workspace_instrument.zig");
 const wp = @import("../workspace_projection.zig");
 const task_types = @import("types.zig");
-const cut_refusals = @import("cut_refusals.zig");
+const turn_verdict = @import("turn_verdict.zig");
 const WorkspaceAdmission = task_types.WorkspaceAdmission;
 const same = task_types.same;
 
@@ -32,7 +32,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceRuntime = Programs.workspaceRuntimeMetadata;
         const workspaceStoppedAt = Access.workspaceStoppedAt;
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
-        const Refusals = cut_refusals.Operations(Types, Self);
+        const Refusals = turn_verdict.Operations(Types, Self);
         const Access = @import("workspace_access.zig").Operations(Types, Self);
         const Execution = @import("workspace_execution.zig").Operations(Types, Self);
         const Guards = @import("workspace_guards.zig").Operations(Types, Self);
@@ -191,7 +191,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     unlifted.work.cut = prior.value.work.cut;
                     unlifted.work.event_watermark = prior.value.work.event_watermark;
                     if (!contracts.eql(unlifted, prior.value)) return error.InvalidArchive;
-                    const turn: cut_refusals.Turn = .{ .work = &after.value.work };
+                    const turn: turn_verdict.Turn = .{ .work = &after.value.work };
                     const prior_cut = prior.value.work.cut;
                     try Refusals.liftAdmitted(ctx.self, ctx.parent, turn, prior_cut, record);
                     return true;
@@ -206,9 +206,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const control = issued.control;
                     const record = try ctx.cutOf(before) orelse
                         return try ctx.cancelAbandoned(before, control);
-                    const facts: cut_refusals.Facts =
+                    const facts: turn_verdict.Facts =
                         .{ .cancelling = true, .cancel = record.cancel };
-                    if (cut_refusals.Verdict.validate(record, facts, .reopen) != .abandons)
+                    if (turn_verdict.Verdict.validate(record, facts, .reopen) != .abandons)
                         return false;
                     if (ctx.item.outer_operation != null) return false;
                     if (!try ctx.cancelAbandoned(before, control)) return error.InvalidArchive;
@@ -667,14 +667,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
 
                 fn refusal(ctx: *@This(), prior: ?state.CutRecord, after: state.CutRecord) !bool {
-                    return cut_refusals.refusalOf(prior, after, try ctx.recomputed(after));
+                    return turn_verdict.refusalOf(prior, after, try ctx.recomputed(after));
                 }
 
                 fn recomputed(ctx: *@This(), after: state.CutRecord) !state.Digest {
                     var decoded = try ctx.observation(ctx.item);
                     defer decoded.deinit();
-                    const turn: cut_refusals.Turn = .{ .work = &decoded.value.work };
-                    return cut_refusals.premises(ctx.parent, turn, after.executable);
+                    const turn: turn_verdict.Turn = .{ .work = &decoded.value.work };
+                    return turn_verdict.premises(ctx.parent, turn, after.executable);
                 }
 
                 fn cutTransition(ctx: *@This()) !void {
@@ -700,7 +700,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (ctx.item.outer_operation == null) return error.InvalidArchive;
                     const turn = before.outer_operation;
                     const advanced = !contracts.eql(ctx.item.outer_operation, turn);
-                    if (advanced and contracts.eql(after, cut_refusals.progressed(prior))) return;
+                    if (advanced and contracts.eql(after, turn_verdict.progressed(prior))) return;
                     return error.InvalidArchive;
                 }
 
@@ -715,7 +715,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const work = decoded.value.work;
                     const after = work.cut orelse return error.InvalidArchive;
                     const prior = try ctx.cutOf(before);
-                    const base = prior orelse cut_refusals.baseOf(after, try ctx.recomputed(after));
+                    const base = prior orelse turn_verdict.baseOf(after, try ctx.recomputed(after));
                     const next =
                         try Refusals.reopenedTurn(ctx.self, ctx.a, base, work.outer_operation);
                     if (!contracts.eql(next, after)) return error.InvalidArchive;
@@ -728,14 +728,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 fn blocks(
                     ctx: *@This(),
                     record: state.CutRecord,
-                    moment: cut_refusals.Moment,
+                    moment: turn_verdict.Moment,
                 ) bool {
-                    const facts: cut_refusals.Facts = .{
+                    const facts: turn_verdict.Facts = .{
                         .cancelling = ctx.actual.cancellation != null and
                             !ctx.actual.cancellation_applied,
                         .cancel = record.cancel,
                     };
-                    return cut_refusals.Verdict.validate(record, facts, moment) == .blocks;
+                    return turn_verdict.Verdict.validate(record, facts, moment) == .blocks;
                 }
 
                 fn cutOf(ctx: *@This(), publication: state.WorkPublication) !?state.CutRecord {

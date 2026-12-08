@@ -7,7 +7,7 @@ const json = @import("../json.zig");
 const workspace = @import("../workspace_state.zig");
 const task_types = @import("types.zig");
 const root_turns = @import("../root_turns.zig");
-const cut_refusals = @import("cut_refusals.zig");
+const turn_verdict = @import("turn_verdict.zig");
 const Step = task_types.Step;
 const same = task_types.same;
 
@@ -35,7 +35,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const resident = Lifecycle.resident;
         const retire = Lifecycle.retire;
         const rootOperation = Controller.rootOperation;
-        const Refusals = @import("cut_refusals.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const settleWorkspaceOne = Recovery.settleWorkspaceOne;
         const store = Lifecycle.store;
         const Residuals = @import("controller_residuals.zig").Operations(Types, Self);
@@ -118,7 +118,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn pace(self: *Self, subject: workspace.Subject, refusals: u32) void {
             const index = runnableIndex(self, subject) orelse return;
-            const step: u6 = @intCast((refusals -| 1) % @import("cut_refusals.zig").retries);
+            const step: u6 = @intCast((refusals -| 1) % @import("turn_verdict.zig").retries);
             const base: i96 = 100 * std.time.ns_per_ms;
             const wait = @min(5 * std.time.ns_per_s, base << step);
             self.runnable.items(.until)[index] = now(self) + wait;
@@ -299,7 +299,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer saved.deinit();
                 if (saved.value.kind == .cancellation_requested) return true;
                 if (saved.value.kind == .blocked and
-                    try cut_refusals.cleanupRecorded(saved.value, residual, scoped.record))
+                    try turn_verdict.cleanupRecorded(saved.value, residual, scoped.record))
                     return false;
                 if (saved.value.kind == .reconciled) {
                     var data_value = try json.parse(a, saved.value.data.bytes, .{});
@@ -384,9 +384,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     var saved = held;
                     defer saved.deinit();
                     var lifted = value;
-                    const root: cut_refusals.Turn = .{ .root = &saved.value };
+                    const root: turn_verdict.Turn = .{ .root = &saved.value };
                     const cut = try Refusals.scope(self, a, &lifted, root, .{});
-                    if (cut_refusals.Verdict.plan(cut, .reopen) == .abandons)
+                    if (turn_verdict.Verdict.plan(cut, .reopen) == .abandons)
                         return Refusals.abandonRoot(self, a, value, saved.value);
                 }
             }
