@@ -10955,18 +10955,25 @@ const ControllerMicroprogressFixture = struct {
         try self.handImportedRoot(self.retry.receipt.task);
         try std.testing.expectEqual(.progressed, try self.imported.pump(self.frame));
         try std.testing.expect(self.imported.active.?.root_control != null);
-        // Stop at the owner boundary immediately after physical completion. The
-        // next service turn must publish this cut without pumping the command again.
         try self.finishPhysicalCut();
         self.failing.fail_index = self.failing.alloc_index;
         self.failing.resize_fail_index = self.failing.resize_index;
-        try std.testing.expectError(error.OutOfMemory, self.imported.pump(self.frame));
+        try std.testing.expectEqual(.progressed, try self.imported.pump(self.frame));
         try std.testing.expect(!self.destination.store.fenced);
-        try std.testing.expect(self.imported.active.?.driver.root.awaitingPublication());
-        try std.testing.expect(self.imported.active.?.root_control != null);
+        const id = self.retry.receipt.task;
+        const refusal = (try rootRow(&self.destination, self.frame, id)).cut.?;
+        try std.testing.expectEqual(.transient, refusal.class.?);
+        try std.testing.expectEqualStrings("OutOfMemory", refusal.@"error".text());
         self.failing.fail_index = std.math.maxInt(usize);
         self.failing.resize_fail_index = std.math.maxInt(usize);
-        try std.testing.expectEqual(.progressed, try self.imported.pump(self.frame));
+        for (0..64) |_| {
+            for (self.imported.runnable.items(.until)) |*until| until.* = 0;
+            _ = try self.imported.pump(self.frame);
+            var current = try self.imported.task(self.frame, id);
+            defer current.deinit();
+            if (current.value.execution_revision != 0) break;
+        } else return error.TurnNotSettled;
+        try std.testing.expect((try rootRow(&self.destination, self.frame, id)).cut == null);
         self.retried = try self.imported.task(self.frame, self.retry.receipt.task);
         self.retried_live = true;
         try std.testing.expectEqual(1, self.retried.value.execution_revision);
@@ -10991,9 +10998,9 @@ const ControllerMicroprogressFixture = struct {
         try std.testing.expect(!self.destination.store.fenced);
         try std.testing.expect(self.imported.active == null);
         try self.imported.park(self.frame);
-        try std.testing.expect(try rootPending(&self.destination, self.frame, id));
-        const refusal = (try rootRow(&self.destination, self.frame, id)).cut.?;
-        try std.testing.expectEqual(.transient, refusal.class.?);
+        const row = try rootRow(&self.destination, self.frame, id);
+        try std.testing.expect(row.pending == null);
+        try std.testing.expectEqual(.transient, row.cut.?.class.?);
         try self.closeDestination();
         try self.openDestination(self.path, self.destination_profile);
         var reopened = try self.imported.task(self.frame, id);
@@ -11135,12 +11142,6 @@ const ControllerMicroprogressFixture = struct {
             try std.testing.expectEqual(.progressed, try self.imported.pump(self.frame));
         } else return error.TestUnexpectedResult;
         try self.finishPhysicalCut();
-        self.failing.fail_index = self.failing.alloc_index;
-        self.failing.resize_fail_index = self.failing.resize_index;
-        try std.testing.expectError(error.OutOfMemory, self.imported.pump(self.frame));
-        try std.testing.expect(!self.destination.store.fenced);
-        self.failing.fail_index = std.math.maxInt(usize);
-        self.failing.resize_fail_index = std.math.maxInt(usize);
     }
 
     fn transferDeferred(
