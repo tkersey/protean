@@ -203,26 +203,35 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (issued == .pump) return ctx.refusalAbandoned(before, 1);
                     if (issued != .control or issued.control.command != .cancel) return false;
                     if (before.outer_operation == null) return false;
-                    const record = try ctx.cutOf(before) orelse return false;
+                    const control = issued.control;
+                    const record = try ctx.cutOf(before) orelse
+                        return try ctx.cancelAbandoned(before, control);
                     const facts: cut_refusals.Facts =
                         .{ .cancelling = true, .cancel = record.cancel };
                     if (cut_refusals.Verdict.validate(record, facts, .reopen) != .abandons)
                         return false;
                     if (ctx.item.outer_operation != null) return false;
-                    const control = issued.control;
+                    if (!try ctx.cancelAbandoned(before, control)) return error.InvalidArchive;
+                    return true;
+                }
+
+                fn cancelAbandoned(
+                    ctx: *@This(),
+                    before: state.WorkPublication,
+                    control: @FieldType(workspace.PublicationCommand, "control"),
+                ) !bool {
                     if (control.execution != before.execution_revision or
                         control.control != before.control_revision or
+                        ctx.item.outer_operation != null or
                         ctx.item.control_revision != before.control_revision +| 1 or
-                        !try ctx.abandonKeeps(before))
-                        return error.InvalidArchive;
+                        !try ctx.abandonKeeps(before)) return false;
                     var expected = before.control;
                     if (expected.cancellation == null)
                         expected.cancellation = control.command.cancel;
                     expected.cancellation_applied = false;
                     expected.blocker = null;
                     expected.schedule = .queued;
-                    if (!contracts.eql(expected, ctx.item.control)) return error.InvalidArchive;
-                    return true;
+                    return contracts.eql(expected, ctx.item.control);
                 }
 
                 fn refusalAbandoned(
