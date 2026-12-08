@@ -25255,6 +25255,7 @@ fn s6cExpectRecord(record: anytype, cell: S6cCell) !void {
 }
 
 fn s6cBootCell(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
+    if (try s6cBootFenceCell(fixture, frame, current)) return true;
     const cell = if (s6c_cell) |*held| held else return false;
     if (cell.subject != .boot) return false;
     const id = current.value.controller_succession orelse return false;
@@ -25342,6 +25343,7 @@ fn s6cResidualReach(fixture: anytype, frame: std.mem.Allocator, id: [32]u8, cell
 }
 
 fn s6cResidualCell(fixture: anytype, frame: std.mem.Allocator) !void {
+    try s6cResidualFenceCell(fixture, frame);
     const cell = if (s6c_cell) |*held| held else return;
     if (cell.reached) return;
     if (cell.subject == .root) return s6cRootAdvance(fixture, frame, cell);
@@ -25488,33 +25490,35 @@ const S6cFenceClass = enum {
 };
 const S6cFenceFailure = enum { record, teardown };
 
+fn s6cInjectFence(class: S6cFenceClass, failure: S6cFenceFailure) void {
+    switch (class) {
+        .kosmos_transient => native.evaluator.kosmosRefusals().* = .{
+            .err = error.Busy,
+            .times = 1,
+        },
+        .kosmos_deterministic => native.evaluator.kosmosRefusals().* = .{
+            .err = error.InvalidInput,
+            .times = 1,
+        },
+        .owner_certified, .owner_uncertified => native.evaluator.refusals().* = .{
+            .cause = .producer,
+            .times = 1,
+        },
+    }
+    switch (failure) {
+        .record => s6c_record.armed = true,
+        .teardown => native.evaluator.teardownFaults().* = .{ .times = 1 },
+    }
+}
+
 const S6cFenceCell = struct {
     path: RefusedPath,
     class: S6cFenceClass,
     failure: S6cFenceFailure,
+    cancelling: bool = false,
 
     fn settles(self: S6cFenceCell) bool {
         return self.path == .one_call and self.class != .kosmos_transient;
-    }
-    fn inject(self: S6cFenceCell) void {
-        switch (self.class) {
-            .kosmos_transient => native.evaluator.kosmosRefusals().* = .{
-                .err = error.Busy,
-                .times = 1,
-            },
-            .kosmos_deterministic => native.evaluator.kosmosRefusals().* = .{
-                .err = error.InvalidInput,
-                .times = 1,
-            },
-            .owner_certified, .owner_uncertified => native.evaluator.refusals().* = .{
-                .cause = .producer,
-                .times = 1,
-            },
-        }
-        switch (self.failure) {
-            .record => s6c_record.armed = true,
-            .teardown => native.evaluator.teardownFaults().* = .{ .times = 1 },
-        }
     }
     fn fired() u32 {
         return native.evaluator.refusals().fired + native.evaluator.kosmosRefusals().fired;
@@ -25523,10 +25527,11 @@ const S6cFenceCell = struct {
         return s6c_record.fired + native.evaluator.teardownFaults().fired;
     }
     fn report(self: S6cFenceCell, err: anyerror) void {
-        std.debug.print("L9 cell work {s} {s} {s}: {s}\n", .{
+        std.debug.print("L9 cell work {s} {s} {s} cancelling={}: {s}\n", .{
             @tagName(self.path),
             @tagName(self.class),
             @tagName(self.failure),
+            self.cancelling,
             @errorName(err),
         });
         if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
@@ -25543,6 +25548,7 @@ var s6c_record: struct {
 var s6c_fence: ?S6cFenceCell = null;
 
 const s6c_record_transitions = [_][]const u8{
+    "certification.refusal",
     "workspace.publish",
     "task.blocked",
     "controller.cut-refused",
@@ -25591,12 +25597,29 @@ fn s6cL9Work(fixture: anytype) !void {
         },
     };
     defer s6cClearFence();
+    if (cell.cancelling) {
+        // Parking first releases the resident unfaulted, so the cancel turn's refusal owns the
+        // only teardown.
+        try parkAtOuterOperation(service, a, subject.task, subject.work);
+        try service.park(a);
+    }
     const owner = service.certifier.?;
     s6c_record = .{ .owner = owner, .before = (try owner.statistics(a)).refusals };
-    cell.inject();
+    s6cInjectFence(cell.class, cell.failure);
     service.namespace.store.observe_transition = s6cFailRecord;
     defer service.namespace.store.observe_transition = null;
-    for (0..1 << 14) |pumps| {
+    if (cell.cancelling) {
+        const parked = (try service.workspaceWork(a, subject.task, subject.work)).value;
+        if (service.workspaceControl(
+            a,
+            "s6c-fence-cancel",
+            subject.task,
+            subject.work,
+            parked.execution_revision,
+            parked.control_revision,
+            .{ .cancel = .{ .bytes = "s6c cancelling" } },
+        )) |_| return error.FaultNotReached else |err| if (S6cFenceCell.faulted() == 0) return err;
+    } else for (0..1 << 14) |pumps| {
         const operation = try std.fmt.allocPrint(a, "s6c-fence-{d}", .{pumps});
         stepRefusedPath(service, a, subject, cell.path, operation) catch |err| {
             if (S6cFenceCell.faulted() == 0) return err;
@@ -25605,14 +25628,23 @@ fn s6cL9Work(fixture: anytype) !void {
         if (S6cFenceCell.faulted() != 0) return error.FaultSwallowed;
         if (S6cFenceCell.fired() != 0) return error.FaultNotReached;
     } else return error.FaultNotReached;
+    try s6cExpectFence(service, a, cell.failure, cell.settles());
+}
+
+fn s6cExpectFence(
+    service: anytype,
+    a: std.mem.Allocator,
+    failure: S6cFenceFailure,
+    settles: bool,
+) !void {
     try std.testing.expectEqual(1, S6cFenceCell.fired());
     try std.testing.expectEqual(1, S6cFenceCell.faulted());
     const fenced = service.namespace.store.fenced;
-    switch (cell.failure) {
+    switch (failure) {
         .teardown => try std.testing.expect(fenced),
         .record => {
-            try std.testing.expectEqual(cell.settles(), s6c_record.settled.?);
-            try std.testing.expectEqual(cell.settles(), fenced);
+            try std.testing.expectEqual(settles, s6c_record.settled.?);
+            try std.testing.expectEqual(settles, fenced);
         },
     }
     if (fenced) return;
@@ -25621,13 +25653,115 @@ fn s6cL9Work(fixture: anytype) !void {
     try support.expectKeyLinearity(service, a);
 }
 
-test "workspace commands L9 the fence matrix: work cells" {
+const S6cScenarioFence = struct {
+    subject: enum { residual, boot },
+    class: S6cFenceClass,
+    failure: S6cFenceFailure,
+    cancelling: bool = false,
+    reached: bool = false,
+
+    fn settles(self: S6cScenarioFence) bool {
+        return self.class != .kosmos_transient;
+    }
+    fn scenario(self: S6cScenarioFence) ReconstructionCase {
+        return switch (self.subject) {
+            .boot => .boot_refused,
+            .residual => if (self.cancelling) .residual_refused else .residual_refused_record,
+        };
+    }
+    fn report(self: S6cScenarioFence, err: anyerror) void {
+        std.debug.print("L9 cell {s} {s} {s} cancelling={}: {s}\n", .{
+            @tagName(self.subject),
+            @tagName(self.class),
+            @tagName(self.failure),
+            self.cancelling,
+            @errorName(err),
+        });
+        if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+    }
+};
+
+var s6c_scenario_fence: ?S6cScenarioFence = null;
+
+fn s6cFenceStep(fixture: anytype, frame: std.mem.Allocator, subject: anytype) !void {
+    const service = fixture.service;
+    const owner = service.certifier.?;
+    s6c_record = .{ .owner = owner, .before = (try owner.statistics(frame)).refusals };
+    const cell = s6c_scenario_fence.?;
+    s6cInjectFence(cell.class, cell.failure);
+    service.namespace.store.observe_transition = s6cFailRecord;
+    defer service.namespace.store.observe_transition = null;
+    for (0..4096) |_| {
+        const items = service.runnable.items(.subject);
+        for (items, service.runnable.items(.until), 0..) |item, *until, at| {
+            if (!contracts.eql(item, subject)) continue;
+            service.runnable_cursor = at;
+            until.* = 0;
+        }
+        _ = service.pump(frame) catch |err| {
+            if (S6cFenceCell.faulted() == 0) return err;
+            break;
+        };
+        if (S6cFenceCell.faulted() != 0) return error.FaultSwallowed;
+        if (S6cFenceCell.fired() != 0) return error.FaultNotReached;
+    } else return error.FaultNotReached;
+    s6c_scenario_fence.?.reached = true;
+    try s6cExpectFence(service, frame, cell.failure, cell.settles());
+    if (cell.failure == .teardown) try service.roots.reaper().drain();
+}
+
+fn s6cResidualFenceCell(fixture: anytype, frame: std.mem.Allocator) !void {
+    const cell = s6c_scenario_fence orelse return;
+    if (cell.subject != .residual or cell.reached or fixture.progress.residual_refused) return;
+    const active = fixture.service.active orelse return;
+    if (active.subject != .residual or active.root_control == null) return;
+    fixture.stage.* = "s6c fenced controller residual";
+    defer s6cClearFence();
+    const Subject = @TypeOf(fixture.service.runnable.items(.subject)[0]);
+    const subject: Subject = .{ .task = active.task, .residual = active.subject.residual };
+    try s6cFenceStep(fixture, frame, subject);
+    fixture.progress.residual_refused = true;
+}
+
+fn s6cBootFenceCell(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
+    const cell = s6c_scenario_fence orelse return false;
+    if (cell.subject != .boot or cell.reached) return false;
+    const id = current.value.controller_succession orelse return false;
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    const succession = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    if (succession.phase != .preparing or succession.boot != null) return false;
+    const conversion = succession.conversion_work orelse return false;
+    var work = try fixture.service.workspaceWork(frame, fixture.task, conversion);
+    defer work.deinit();
+    if (!work.value.terminal()) return false;
+    fixture.stage.* = "s6c fenced controller boot";
+    defer s6cClearFence();
+    const Subject = @TypeOf(fixture.service.runnable.items(.subject)[0]);
+    try s6cFenceStep(fixture, frame, Subject{ .task = fixture.task });
+    return true;
+}
+
+fn s6cScenarioFenceCell(cell: S6cScenarioFence) !void {
+    s6c_scenario_fence = cell;
+    defer s6c_scenario_fence = null;
+    defer s6cClearFence();
+    try reconstructionContinuity(null, cell.scenario());
+    if (!s6c_scenario_fence.?.reached) return error.CellNotReached;
+}
+
+test "workspace commands L9 the fence matrix: work, residual and boot cells" {
     var failed: u32 = 0;
-    for ([_]RefusedPath{ .sliced, .one_call }) |path| {
+    for ([_]RefusedPath{ .sliced, .one_call }) |path| for ([_]bool{ false, true }) |cancelling| {
         const owner: S6cFenceClass = if (path == .sliced) .owner_uncertified else .owner_certified;
         for ([_]S6cFenceClass{ .kosmos_transient, .kosmos_deterministic, owner }) |class| {
             for ([_]S6cFenceFailure{ .record, .teardown }) |failure| {
-                const cell: S6cFenceCell = .{ .path = path, .class = class, .failure = failure };
+                const cell: S6cFenceCell = .{
+                    .path = path,
+                    .class = class,
+                    .failure = failure,
+                    .cancelling = cancelling,
+                };
                 s6c_fence = cell;
                 defer s6c_fence = null;
                 withContextOwner(struct {
@@ -25639,6 +25773,31 @@ test "workspace commands L9 the fence matrix: work cells" {
                     failed += 1;
                 };
             }
+        }
+    };
+    for ([_]S6cFenceClass{ .kosmos_transient, .kosmos_deterministic, .owner_certified }) |class| {
+        for ([_]S6cFenceFailure{ .record, .teardown }) |failure| {
+            for ([_]bool{ false, true }) |cancelling| {
+                const residual: S6cScenarioFence = .{
+                    .subject = .residual,
+                    .class = class,
+                    .failure = failure,
+                    .cancelling = cancelling,
+                };
+                s6cScenarioFenceCell(residual) catch |err| {
+                    residual.report(err);
+                    failed += 1;
+                };
+            }
+            const boot: S6cScenarioFence = .{
+                .subject = .boot,
+                .class = class,
+                .failure = failure,
+            };
+            s6cScenarioFenceCell(boot) catch |err| {
+                boot.report(err);
+                failed += 1;
+            };
         }
     }
     try std.testing.expectEqual(0, failed);
