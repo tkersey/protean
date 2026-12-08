@@ -14634,6 +14634,63 @@ fn importFaults(
     return error.UnfinishedImportFaults;
 }
 
+test "T-B14 an import validation driver whose discard fails is reaped, fences, and the service close retries it" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    try fixture.initImageWithLength(4096);
+    try fixture.initApplication();
+    try fixture.initPaths();
+    fixture.launch.selection = .direct;
+    try fixture.initOwner();
+    try RealizationTranscript.install(fixture.frame, &fixture.service, fixture.launch.witness());
+    const id = try directPark(&fixture);
+    const root = fixture.path_buffer[0..fixture.length];
+    const path = try std.fmt.allocPrint(fixture.frame, "{s}/reaped-export.bundle", .{root});
+    _ = try fixture.service.exportCheckpoint(fixture.frame, id, path);
+    try fixture.service.close(fixture.frame);
+    fixture.service_live = false;
+    try fixture.namespace.close();
+    fixture.namespace_live = false;
+    const destination = try std.fmt.allocPrint(fixture.frame, "{s}/import-reaped", .{root});
+    var namespace = try native.Namespace.open(fixture.a, fixture.io, destination);
+    defer expectCleanup(namespace.close());
+    var profile = fixture.profile;
+    var launch: Launch = .{ .selection = .direct };
+    defer launch.close();
+    try launch.roots(fixture.a, fixture.application.image, &profile);
+    var service = try native.tasks.Service(FairTypes).init(
+        fixture.a,
+        fixture.io,
+        &namespace,
+        fixture.assets,
+        &fixture.application,
+        fixture.handlers,
+        profile,
+    );
+    var service_live = true;
+    defer if (service_live) expectCleanup(service.close(fixture.frame));
+    service.import_validation_probe = ReapedValidation.observe;
+    ReapedValidation.calls = 0;
+    defer evaluator.teardown_faults = .{};
+    const imported = service.importCheckpoint(fixture.frame, "reaped-import", path);
+    try std.testing.expect(std.meta.isError(imported));
+    try std.testing.expectEqual(1, evaluator.teardown_faults.fired);
+    try std.testing.expect(namespace.store.fenced);
+    const reaper = service.roots.reaper();
+    try std.testing.expect(!reaper.empty());
+    service_live = false;
+    try service.close(fixture.frame);
+    try std.testing.expect(reaper.empty());
+}
+
+const ReapedValidation = struct {
+    var calls: usize = 0;
+    fn observe(_: *evaluator.Driver) anyerror!void {
+        calls += 1;
+        if (calls == 2) evaluator.teardown_faults = .{ .effect = .teardown, .times = 1 };
+    }
+};
+
 const TransientAllocation = struct {
     parent: std.mem.Allocator,
     index: usize = 0,

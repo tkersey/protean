@@ -9218,7 +9218,7 @@ test "native_certification. a replay killed at a lower inherited CPU limit close
     try std.testing.expect(fresh == .retry);
 }
 
-fn failedEndEffect(effect: evaluator.EndEffect) !void {
+fn failedEndEffect(effect: evaluator.EndEffect, surrender: bool) !void {
     const a = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
     try fixture.init(a, &.{});
@@ -9254,9 +9254,17 @@ fn failedEndEffect(effect: evaluator.EndEffect) !void {
         .refused => |refused| try std.testing.expect(refused.settlement == null),
     }
     try std.testing.expect(driver.attemptOpen());
-    const surrendered = fault.surrendered;
     evaluator.teardown_faults = .{ .effect = effect, .times = 1 };
     defer evaluator.teardown_faults = .{};
+    const surrendered = fault.surrendered + @intFromBool(surrender);
+    if (surrender) {
+        fault.failing = true;
+        defer fault.failing = false;
+        try std.testing.expectError(error.OutOfMemory, driver.discard());
+        try std.testing.expect(driver.ending());
+        try std.testing.expectEqual(surrendered, fault.surrendered);
+        try std.testing.expectEqual(0, evaluator.teardown_faults.fired);
+    }
     try std.testing.expectError(error.Busy, driver.discard());
     try std.testing.expect(driver.ending());
     try std.testing.expectEqual(surrendered + 1, fault.surrendered);
@@ -9269,11 +9277,15 @@ fn failedEndEffect(effect: evaluator.EndEffect) !void {
 }
 
 test "native_certification. a failed end resumes at a failed teardown without a second surrender" {
-    try failedEndEffect(.teardown);
+    try failedEndEffect(.teardown, false);
+}
+
+test "native_certification. a failed end resumes at a failed surrender, then at a failed teardown, surrendering once" {
+    try failedEndEffect(.teardown, true);
 }
 
 test "native_certification. a failed end resumes at a failed program release" {
-    try failedEndEffect(.release);
+    try failedEndEffect(.release, false);
 }
 
 test "native_certification. a failed end resumes at its private host's release" {

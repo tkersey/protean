@@ -3167,6 +3167,30 @@ fn readRefused(a: std.mem.Allocator, outcome: Outcome([]u8)) !bool {
     }
 }
 
+test "T-B13 a finish whose program release fails returns the error and resumes" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const host = try testHost(a);
+    defer destroyHost(host);
+    const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
+    const driver = try Driver.open(a, host.package(), .of(&image), instance, .reference);
+    defer driver.destroy() catch |err| {
+        std.debug.panic("finished driver destruction failed: {s}", .{@errorName(err)});
+    };
+    const program = driver.storage().program;
+    const stale = try program.prepare(a, &image);
+    try host.releasePrepared(stale);
+    const prepared = program.storage().prepared;
+    program.storage().prepared = stale;
+    try std.testing.expectError(error.InvalidHandle, driver.discard());
+    try std.testing.expect(!driver.live());
+    try std.testing.expect(driver.ending());
+    try std.testing.expectEqual(0, program.storage().residents);
+    program.storage().prepared = prepared;
+    try driver.discard();
+    try std.testing.expect(!driver.live() and !driver.ending());
+}
+
 test "a take that runs out of memory drops the capture and its omission settles once on the retry" {
     const a = std.testing.allocator;
     const image = try yieldingImage();
@@ -3311,6 +3335,182 @@ test "a read that fails after a publication leaves the handed key with that publ
         }
     }
 }
+
+test "T-B23 the first OutOfMemory at publish never reaches the verdict even when the allocator is exhausted" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .direct);
+    defer launched.close() catch |err| {
+        std.debug.panic("exhausted roots close failed: {s}", .{@errorName(err)});
+    };
+    const roots = launched.roots.storage();
+    var capture: CountedCapture = .{};
+    const owned: Owned = .{
+        .certifier = capture.certifier(),
+        .subject = .{ .task = @splat(4) },
+        .revision = 1,
+    };
+    const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
+    const host = roots.program.storage().host;
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err| {
+        std.debug.panic("exhausted certifier detach failed: {s}", .{@errorName(err)});
+    };
+    const driver = try Driver.startReference(a, roots.program, instance, .{ .certified = owned });
+    defer driver.destroy() catch |err| {
+        std.debug.panic("exhausted driver destruction failed: {s}", .{@errorName(err)});
+    };
+    defer driver.discard() catch |err| {
+        std.debug.panic("exhausted driver discard failed: {s}", .{@errorName(err)});
+    };
+    driver.watch(roots, @splat(4));
+    _ = try (try driver.beginAdvance(.none, 256)).value();
+    for (0..cut_pumps_max) |_| {
+        if (try (try driver.pumpCut(root_base_quantum)).value()) break;
+    } else return error.UnfinishedTurn;
+    try std.testing.expect(driver.attemptOpen());
+    var frame = std.heap.ArenaAllocator.init(a);
+    defer frame.deinit();
+    var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const parent = driver.storage().parent;
+    driver.storage().parent = exhausted.allocator();
+    defer kosmos_refusals = .{};
+    kosmos_refusals = .{ .err = error.OutOfMemory, .site = .publish, .times = 1 };
+    const published = driver.publish(frame.allocator(), .none, 0);
+    driver.storage().parent = parent;
+    const value = try published;
+    try std.testing.expect(value == .published);
+    try std.testing.expectEqual(1, kosmos_refusals.fired);
+    try std.testing.expect(!exhausted.has_induced_failure);
+    try std.testing.expectEqual(1, capture.surrendered);
+    try std.testing.expectEqual(1, capture.released);
+    const certified = value.published.certified orelse return error.ReportMissing;
+    try std.testing.expectEqual(null, certified.attempt);
+    try std.testing.expect(certified.dropped != null);
+}
+
+const Constructed = enum { open, selected, started, reference, capsule };
+const Rooted = enum { started, selected, restored };
+
+test "L5 a driver whose first step fails is still owned" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .direct);
+    defer launched.close() catch |err| {
+        std.debug.panic("owned roots close failed: {s}", .{@errorName(err)});
+    };
+    const roots = launched.roots;
+    const program = roots.storage().program;
+    const host = program.storage().host;
+    const runtime = try foreignRuntime(a, host);
+    defer releaseForTest(host, runtime);
+    const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
+    const capsule = try parkedCapsule(a, roots);
+    defer a.free(capsule);
+    var accepting: u8 = 0;
+    const verifier: kosmos.Capsule.Verifier = .{ .context = &accepting, .claim = acceptClaim };
+    defer kosmos_refusals = .{};
+    defer teardown_faults = .{};
+    var reaper: Reaper = .{};
+    for (std.enums.values(Constructed)) |constructed| {
+        const driver = switch (constructed) {
+            .open => try Driver.open(a, roots.host(), .of(&image), instance, .reference),
+            .selected => try Driver.openSelected(
+                a,
+                roots.host(),
+                .of(&image),
+                instance,
+                runtime,
+                .reference,
+            ),
+            .started => try Driver.start(a, program, instance, .reference),
+            .reference => try roots.reference(a, instance),
+            .capsule => try Driver.openCapsule(
+                a,
+                roots.host(),
+                .of(&image),
+                null,
+                capsule,
+                verifier,
+                null,
+                null,
+                .reference,
+            ),
+        };
+        try failFirstStep(driver, constructed == .capsule);
+        teardown_faults = .{ .times = 1 };
+        try std.testing.expectError(error.Busy, endOrReap(driver, .discard, &reaper));
+        try std.testing.expect(reaper.holds(driver));
+    }
+    try reaper.drain();
+    try std.testing.expect(reaper.empty());
+    for (std.enums.values(Rooted)) |rooted| {
+        const root = switch (rooted) {
+            .started => try roots.start(a, @splat(9), instance, .reference),
+            .selected => try roots.startSelected(
+                a,
+                @splat(9),
+                .of(&image),
+                instance,
+                runtime,
+                .reference,
+            ),
+            .restored => try roots.restore(a, @splat(9), .of(&image), null, capsule, verifier, .{
+                .control = .none,
+                .quantum = 256,
+                .cut_ready = false,
+            }, .reference),
+        };
+        const driver = root.storage().driver;
+        try failFirstStep(driver, rooted == .restored);
+        teardown_faults = .{ .times = 1 };
+        try std.testing.expectError(error.Busy, root.end(.discard));
+        root.reap();
+        try std.testing.expect(roots.reaper().holds(driver));
+    }
+    try roots.reaper().drain();
+    try std.testing.expect(roots.reaper().empty());
+}
+
+fn failFirstStep(driver: *Driver, restored: bool) !void {
+    const site: RefusalSite = if (restored) .pump else .advance;
+    kosmos_refusals = .{ .err = error.Busy, .site = site, .times = 1 };
+    const refused = if (restored)
+        (try driver.pump(root_base_quantum)) == .refused
+    else
+        (try driver.beginAdvance(.none, 256)) == .refused;
+    try std.testing.expect(refused);
+    try std.testing.expectEqual(1, kosmos_refusals.fired);
+}
+
+fn parkedCapsule(a: std.mem.Allocator, roots: *Roots) ![]u8 {
+    const driver = try roots.reference(a, .{ .initial_args = &.{ 1, 42 } });
+    defer driver.destroy() catch |err| {
+        std.debug.panic("parked driver destruction failed: {s}", .{@errorName(err)});
+    };
+    defer driver.discard() catch |err| {
+        std.debug.panic("parked driver discard failed: {s}", .{@errorName(err)});
+    };
+    driver.watch(roots.storage(), @splat(9));
+    _ = try (try driver.beginAdvance(.none, 256)).value();
+    for (0..cut_pumps_max) |_| {
+        if (try (try driver.pumpCut(root_base_quantum)).value()) break;
+    } else return error.UnfinishedTurn;
+    const provenance: kosmos.Capsule.Provenance = .{
+        .execution = @splat(1),
+        .custody = @splat(2),
+        .publication = null,
+    };
+    const receipt = try (try driver.publishCapsule(a, .outer_execution, provenance)).value();
+    return receipt.capsule;
+}
+
+fn acceptClaim(
+    _: *anyopaque,
+    _: kosmos.Capsule.Reference,
+    _: kosmos.Capsule.Record,
+    _: kosmos.Capsule.Reference,
+) kosmos.Capsule.ClaimError!void {}
 
 test "a transient failure keeps an armed capture until a retired driver surrenders it" {
     const a = std.testing.allocator;
