@@ -1,7 +1,6 @@
 const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
-const evaluator = @import("protean_evaluator");
 const state = @import("../state.zig");
 const storage = @import("../store.zig");
 const root_turns = @import("../root_turns.zig");
@@ -98,17 +97,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .turned => |value| value,
                 .refused => |refused| return Refusals.refuseFirst(self, refused),
             };
-            if (evaluator.Driver.cutOf(publication.owned)) |cause| {
-                a.free(publication.outcome);
-                return Refusals.refuseFirst(self, .{
-                    .origin = .{ .cut = .{
-                        .cause = cause,
-                        .name = @errorName(evaluator.Driver.failure(cause)),
-                        .settles = publication.certified != null,
-                    } },
-                    .settlement = root.rejected(publication.certified),
-                });
-            }
             const outcome = publication.outcome;
             defer a.free(outcome);
             const checkpoint = publication.checkpoint;
