@@ -15681,6 +15681,50 @@ fn s6cL6Serve(cell: S6cCell) !void {
     try expectOutcome(&fixture, fixture.submitted.receipt.task, .completed);
 }
 
+fn s6cRootCutOf(
+    namespace: *native.Namespace,
+    frame: std.mem.Allocator,
+    id: [16]u8,
+) !?native.testing.state.CutRecord {
+    const identity = native.testing.state.controllerExecutionIdentity(id);
+    const bytes = (try namespace.store.recordBytes(frame, "root_operation", identity, id)) orelse
+        return null;
+    const RootOperation = native.testing.state.RootOperation;
+    return (try protean.contracts.decodeOwned(RootOperation, frame, bytes)).value.cut;
+}
+
+fn s6cL6Rehome(cell: S6cCell) !void {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    defer clearInjections();
+    try fairRealizationOwner(&fixture, .direct);
+    const witness = fixture.launch.witness();
+    witness.require(false);
+    const frame = fixture.frame;
+    const id = try directYielder(&fixture, "s6c-rehome");
+    try witness.convertUndeclared(fixture.service.active.?.driver.root);
+    evaluator.kosmos_refusals = cell.injection();
+    _ = try fixture.service.pump(frame);
+    try std.testing.expectEqual(cell.fires(), evaluator.kosmos_refusals.fired);
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    try s6cExpectRecord(try s6cRootCutOf(&fixture.namespace, frame, id), cell);
+    clearInjections();
+    const refused = (try fixture.service.task(frame, id)).value;
+    if (cell.expect() == .deterministic) {
+        try std.testing.expectEqual(.publication_refused, refused.blocker.?);
+        return;
+    }
+    try std.testing.expectEqual(null, refused.blocker);
+    for (0..64) |_| {
+        for (fixture.service.runnable.items(.until)) |*until| until.* = 0;
+        _ = try fixture.service.pump(frame);
+        const active = fixture.service.active orelse continue;
+        if (!contracts.eql(active.task, id)) continue;
+        if (try witness.rootRealization(active.driver.root) == .direct) break;
+    } else return error.RootNotReturnedHome;
+    try std.testing.expectEqual(null, (try fixture.service.task(frame, id)).value.blocker);
+}
+
 test "root cut refusal: L6 no refusal escapes the pump: root, first-turn and serve cells" {
     var failed: u32 = 0;
     for (s6c_faults) |fault| {
@@ -15699,6 +15743,11 @@ test "root cut refusal: L6 no refusal escapes the pump: root, first-turn and ser
         const served: S6cCell = .{ .site = .pump, .fault = fault };
         s6cL6Serve(served) catch |err| {
             served.report("serve", err);
+            failed += 1;
+        };
+        const rehome: S6cCell = .{ .site = .snapshot, .fault = fault, .armed = false };
+        s6cL6Rehome(rehome) catch |err| {
+            rehome.report("root-rehome", err);
             failed += 1;
         };
     }
