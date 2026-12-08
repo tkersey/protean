@@ -13412,6 +13412,88 @@ test "root cut refusal: a deterministic one settles its job under the refused tu
     try std.testing.expectEqual(blocked.execution_revision + 1, refused.?.revision);
 }
 
+fn expectRefusalSettled(
+    fixture: *ControllerMicroprogressFixture,
+    held: HeldAttempt,
+    revision: u64,
+) !void {
+    const owner = fixture.service.certifier.?;
+    const after = try owner.pairState(held.pair);
+    try std.testing.expectEqual(held.before.ordinal + 1, after.ordinal);
+    try std.testing.expectEqual(held.before.refusals + 1, after.refusals);
+    var settled: usize = 0;
+    for (try owner.jobs(fixture.frame)) |job| if (contracts.eql(job.key, held.key)) {
+        try std.testing.expectEqual(.refusal, job.outcome);
+        try std.testing.expectEqual(after.ordinal, job.ordinal);
+        try std.testing.expectEqual(revision, job.revision);
+        settled += 1;
+    };
+    const kind = @backingInt(native.certification.Kind.overflow);
+    for (try fixture.namespace.store.certifications(fixture.frame, kind)) |raw| {
+        const row = std.mem.bytesToValue(native.certification.Overflow, raw);
+        if (!contracts.eql(row.key, held.key)) continue;
+        try std.testing.expectEqual(.refusal, row.outcome);
+        try std.testing.expectEqual(after.ordinal, row.ordinal);
+        try std.testing.expectEqual(revision, row.revision);
+        try std.testing.expect(row.bytes > 0);
+        settled += 1;
+    }
+    try std.testing.expectEqual(1, settled);
+}
+
+test "root cut refusal: an owner refusal after publication settles the captured attempt" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try refusedOwner(&fixture, .{ .cut = .producer }, 1);
+    const held = try heldAttempt(&fixture, id);
+    const blocked = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(1, injectedFired());
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    try expectRefusalSettled(&fixture, held, blocked.execution_revision + 1);
+}
+
+test "root cut refusal: a Kosmos refusal settles the captured attempt" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try refusedOwner(&fixture, .{ .kosmos = error.InvalidInput }, 1);
+    const held = try heldAttempt(&fixture, id);
+    const blocked = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(1, injectedFired());
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    try expectRefusalSettled(&fixture, held, blocked.execution_revision + 1);
+}
+
+test "root cut refusal: a fresh program turn keeps its first key across a transient refusal" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    fixture.submitted = try fixture.service.submit(fixture.frame, "fresh-transient", 10);
+    const id = fixture.submitted.receipt.task;
+    const first = fixture.namespace.attempt_keys.issued + 1;
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 1 };
+    for (0..64) |_| {
+        _ = try fixture.service.pump(fixture.frame);
+        if (injectedFired() != 0) break;
+    } else return error.TurnNotRefused;
+    const row = try rootRow(&fixture.namespace, fixture.frame, id);
+    try std.testing.expectEqual(.transient, row.cut.?.class.?);
+    try std.testing.expectEqual(first, row.pending.?.attempt.?.sequence);
+    const settled = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(1, injectedFired());
+    try std.testing.expectEqual(null, settled.blocker);
+    try std.testing.expectEqual(1, settled.execution_revision);
+    var published: usize = 0;
+    for (try fixture.service.certifier.?.jobs(fixture.frame)) |job| {
+        if (!contracts.eql(job.task, id) or job.outcome != .publication) continue;
+        try std.testing.expectEqual(first, job.key.sequence);
+        published += 1;
+    }
+    try std.testing.expectEqual(1, published);
+}
+
 test "root cut refusal: transient ones block after three tries and refuse a resume after eight" {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();

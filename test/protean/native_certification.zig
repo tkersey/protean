@@ -1047,6 +1047,72 @@ test "native_certification. queued probation allows a funded first adaptive comp
     try expectBudget(owner, omitted_subject);
 }
 
+const AttemptExit = enum { retire, discard, lose };
+
+fn busySelectionExit(comptime exit: AttemptExit) !void {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("busy-exit"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    owner.frozen = 1;
+    try warm(&service, a, certification.probation);
+    const image = fixture.application.image;
+    const guest = try evaluator.Program.open(a, service.roots.host(), image, .core);
+    defer expectCleanup(guest.close());
+    try std.testing.expect(!try publishUnderPressure(&service, guest, 1, true));
+    owner.frozen = owner.now() + 10 * slice_charge;
+    const input = try protean.contracts.encodeOwned(Types.Input, a, text("busy-exit"));
+    defer a.free(input);
+    const driver = try evaluator.Driver.start(
+        a,
+        guest,
+        .{ .initial_args = input },
+        service.execution(omitted_subject, 1),
+    );
+    defer expectCleanup(driver.destroy());
+    defer evaluator.kosmos_refusals = .{};
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 1 };
+    if (driver.drive(a, .none, 256)) |publication| {
+        a.free(publication.outcome);
+        return error.ExpectedTransientRefusal;
+    } else |err| try std.testing.expect(evaluator.transient(err));
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    try std.testing.expect(driver.attemptOpen());
+    const chosen = try owner.selection(omitted_subject.task) orelse
+        return error.MissingSelection;
+    const held = try owner.ledger(omitted_subject.task);
+    try std.testing.expectEqual(held.outstanding, chosen.key);
+    try std.testing.expect(held.reserved > 0);
+    switch (exit) {
+        .retire => try driver.retire(),
+        .discard => try driver.discard(),
+        .lose => try driver.lose(),
+    }
+    try namespace.barrier();
+    try std.testing.expectEqual(null, try owner.selection(omitted_subject.task));
+    const after = try owner.ledger(omitted_subject.task);
+    try std.testing.expect(after.outstanding.empty());
+    try std.testing.expectEqual(0, after.reserved);
+    try expectBudget(owner, omitted_subject);
+}
+
+test "native_certification. a retired resident surrenders a transiently refused selection" {
+    try busySelectionExit(.retire);
+}
+
+test "native_certification. a discarded resident surrenders a transiently refused selection" {
+    try busySelectionExit(.discard);
+}
+
+test "native_certification. a lost resident surrenders a transiently refused selection" {
+    try busySelectionExit(.lose);
+}
+
 fn schedulingPairs(service: *IdentityFixture.Service) ![2]certification.Pair {
     const owner = service.certifier.?;
     const a = std.testing.allocator;

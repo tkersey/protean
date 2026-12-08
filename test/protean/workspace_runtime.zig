@@ -11711,6 +11711,161 @@ fn reopenWork(
     }
 }
 
+test "runtime selection resumes a work cancelled behind an unconsumed observer without a refusal" {
+    try withWorkspaceFixture(
+        "observed-cancel-unit",
+        "observed-cancel-test",
+        exerciseObservedCancelResume,
+    );
+}
+
+fn exerciseObservedCancelResume(
+    a: std.mem.Allocator,
+    io: std.Io,
+    assets: native.discovery.Assets,
+    application: *native.discovery.Application,
+    handlers: native.Registry,
+    profile: native.tasks.Profile,
+) !void {
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var path_buffer: [4096]u8 = undefined;
+    const length = try temp.dir.realPath(io, &path_buffer);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var namespace = try native.Namespace.open(
+        a,
+        io,
+        try std.fmt.allocPrint(scratch, "{s}/state", .{path_buffer[0..length]}),
+    );
+    defer support.expectCleanup(namespace.close());
+    var service = try native.tasks.Service(OwnerTypes).init(
+        a,
+        io,
+        &namespace,
+        assets,
+        application,
+        handlers,
+        profile,
+    );
+    defer support.expectCleanup(service.close(a));
+    const parent = try service.submit(scratch, "parent", .{ 25, 5 });
+    try observedCancelResume(&service, scratch, parent.receipt.task);
+}
+
+fn observedCancelResume(service: anytype, scratch: std.mem.Allocator, task: [16]u8) !void {
+    const program = try semanticGuestProgram(scratch, service, task, "observed-cancel-program");
+    const input = try contracts.encodeOwned(@import(
+        "workspace_sources.zig",
+    ).SemanticGuestInput, scratch, .{ .yields = 300, .seed = 100 });
+    const started = try service.workspaceStart(
+        scratch,
+        "observed-cancel-start",
+        task,
+        program,
+        input,
+        .{ .continuation = .owner_scheduled },
+    );
+    const id = started.receipt.workspace.?;
+    try pumpOneQuantum(service, scratch, task, id, "observed-cancel-pump");
+    var flight = try service.workspaceWork(scratch, task, id);
+    defer flight.deinit();
+    try std.testing.expect(flight.value.outer_operation != null);
+    const selection = try outerSelection(service, scratch, task, program, flight.value);
+    const observed =
+        try service.workspaceObserve(scratch, "observed-cancel-observer", task, selection);
+    var observer = try service.workspaceWork(scratch, task, observed.receipt.workspace.?);
+    defer observer.deinit();
+    try pumpOneQuantum(service, scratch, task, id, "observed-cancel-ahead");
+    var ahead = try service.workspaceWork(scratch, task, id);
+    defer ahead.deinit();
+    try std.testing.expect(observer.value.observer.?.consumed_revision != null);
+    try std.testing.expect(!contracts.eql(
+        ahead.value.outer_operation.?.capsule,
+        flight.value.outer_operation.?.capsule,
+    ));
+    try std.testing.expect(ahead.value.outer_operation != null);
+    _ = try service.workspaceControl(
+        scratch,
+        "observed-cancel",
+        task,
+        id,
+        ahead.value.execution_revision,
+        ahead.value.control_revision,
+        .{ .cancel = .{ .bytes = "cancel behind an unconsumed observer" } },
+    );
+    var cancelled = try service.workspaceWork(scratch, task, id);
+    defer cancelled.deinit();
+    try std.testing.expectEqual(.queued, cancelled.value.schedule);
+    try std.testing.expectEqual(.observation_blocked, cancelled.value.blocker.?);
+    try std.testing.expect(cancelled.value.outer_operation != null);
+    try std.testing.expectEqual(null, cancelled.value.cut);
+    try service.park(scratch);
+    var parked = try service.task(scratch, task);
+    defer parked.deinit();
+    const watermark = parked.value.event_high;
+    _ = try service.resumeTask(scratch, "observed-cancel-resume", task, parked.value.revision);
+    var resumed = try service.workspaceWork(scratch, task, id);
+    defer resumed.deinit();
+    if (resumed.value.blocker) |blocker| try std.testing.expect(blocker != .publication_refused);
+    try std.testing.expectEqual(null, resumed.value.cut.?.class);
+    try expectNoBlockedEvent(service, scratch, task, watermark);
+}
+
+fn outerSelection(
+    service: anytype,
+    scratch: std.mem.Allocator,
+    task: [16]u8,
+    program: [32]u8,
+    work: native.workspace.Work,
+) !contracts.workspace.Observe {
+    var builder = source.Builder.init(scratch);
+    defer builder.deinit();
+    const module = try @import("workspace_sources.zig").outerCutObserver(&builder);
+    const text = try native.source_records.encode(scratch, module);
+    var diagnostic: native.program_construction.Diagnostic = .{};
+    const built =
+        try service.workspaceBuild(scratch, "observed-cancel-outer", task, text, &diagnostic);
+    return .{
+        .program = try workspaceRef(scratch, .program, built.receipt.workspace.?),
+        .source = .{ .expected = .{
+            .work = try workspaceRef(scratch, .work, work.id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        }, .realization_revision = 0, .nodes = .{ .all = .{} }, .level = .outer_execution },
+        .accumulator = try observerAccumulator(service, scratch, task, program),
+        .policy = .{
+            .delivery = .lossless,
+            .granularity = .one_guest_step,
+            .continuation = .owner_scheduled,
+        },
+    };
+}
+
+fn expectNoBlockedEvent(
+    service: anytype,
+    scratch: std.mem.Allocator,
+    task: [16]u8,
+    watermark: u64,
+) !void {
+    var query = try service.namespace.store.database.prepare(
+        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body " ++
+            "WHERE e.task=? AND e.seq>?",
+        &.{ .{ .blob = &task }, .{ .integer = @intCast(watermark) } },
+    );
+    defer query.deinit();
+    var events: usize = 0;
+    while (try query.step() == .row) {
+        var event =
+            try contracts.decodeOwned(native.testing.state.Event, scratch, try query.bytes(0));
+        defer event.deinit();
+        try std.testing.expect(event.value.kind != .blocked);
+        events += 1;
+    }
+    try std.testing.expect(events != 0);
+}
+
 test "runtime selection current observer ownership bounds retained fold reads" {
     try withWorkspaceFixture(
         "observer-owner-unit",
