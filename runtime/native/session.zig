@@ -87,7 +87,9 @@ pub fn Session(comptime Types: type) type {
         }
 
         pub fn waitMilliseconds(duration: std.Io.Duration) c_int {
-            return @intCast(std.math.clamp(duration.toMilliseconds(), 0, std.math.maxInt(c_int)));
+            const limit = @as(i96, std.math.maxInt(c_int)) * std.time.ns_per_ms;
+            const nanoseconds = std.math.clamp(duration.nanoseconds, 0, limit);
+            return @intCast(@divFloor(nanoseconds + std.time.ns_per_ms - 1, std.time.ns_per_ms));
         }
 
         pub fn verifying(self: *const Self) bool {
