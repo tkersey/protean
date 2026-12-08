@@ -667,12 +667,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 fn cutChanged(ctx: *@This(), before: state.ResidualPublication) !bool {
                     if (contracts.eql(before.cut, ctx.item.cut)) return false;
                     const after = ctx.item.cut orelse return error.InvalidArchive;
-                    if (!cut_refusals.refusalOf(before.cut, after) and
-                        !cut_refusals.reopenOf(before.cut, after)) return error.InvalidArchive;
+                    var row = state.ControllerResidualObservation.retained(ctx.value);
+                    const turn: cut_refusals.Turn = .{ .residual = &row };
+                    const recomputed = cut_refusals.premises(ctx.parent, turn, after.executable);
+                    const moment: cut_refusals.Moment =
+                        if (cut_refusals.refusalOf(before.cut, after, recomputed))
+                            .refusal
+                        else if (cut_refusals.reopenOf(before.cut, after, recomputed))
+                            .reopen
+                        else
+                            return error.InvalidArchive;
                     const held = ctx.value.blocker == .publication_refused;
                     const facts: cut_refusals.Facts =
-                        .{ .cancelling = false, .cancel = after.cancel };
-                    const blocks = cut_refusals.Verdict.validate(after, facts, .refusal) == .blocks;
+                        .{ .cancelling = !ctx.value.cancellation_applied, .cancel = after.cancel };
+                    const blocks = cut_refusals.Verdict.validate(after, facts, moment) == .blocks;
                     if (held != blocks) return error.InvalidArchive;
                     return true;
                 }

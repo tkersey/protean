@@ -130,21 +130,22 @@ pub fn reopened(record: state.CutRecord, pair: ?state.CutPair) state.CutRecord {
     return next;
 }
 
-pub fn refusalOf(prior: ?state.CutRecord, after: state.CutRecord) bool {
+pub fn refusalOf(prior: ?state.CutRecord, after: state.CutRecord, recomputed: state.Digest) bool {
     if (after.class == null) return false;
-    const bases = [_]?state.CutRecord{ prior, .{ .premises = after.premises } };
-    for (bases) |candidate| {
-        const base = candidate orelse continue;
-        if (contracts.eql(base.premises, after.premises) and
-            after.refusals == base.refusals +| 1 and
-            after.reopens == base.reopens) return true;
-    }
-    return false;
+    const base = prior orelse baseOf(after, recomputed);
+    return contracts.eql(base.premises, after.premises) and
+        contracts.eql(base.executable, after.executable) and
+        after.refusals == base.refusals +| 1 and after.reopens == base.reopens;
 }
 
-pub fn reopenOf(prior: ?state.CutRecord, after: state.CutRecord) bool {
-    const base = prior orelse return false;
+pub fn baseOf(after: state.CutRecord, recomputed: state.Digest) state.CutRecord {
+    return .{ .premises = recomputed, .executable = after.executable };
+}
+
+pub fn reopenOf(prior: ?state.CutRecord, after: state.CutRecord, recomputed: state.Digest) bool {
+    const base = prior orelse baseOf(after, recomputed);
     return contracts.eql(base.premises, after.premises) and
+        contracts.eql(base.executable, after.executable) and
         after.refusals == base.refusals and after.reopens == base.reopens +| 1;
 }
 

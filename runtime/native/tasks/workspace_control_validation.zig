@@ -223,7 +223,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         try ctx.cutOf(ctx.item) != null)
                         return error.InvalidArchive;
                     var expected = before.control;
-                    if (expected.cancellation == null) expected.cancellation = control.command.cancel;
+                    if (expected.cancellation == null)
+                        expected.cancellation = control.command.cancel;
                     expected.cancellation_applied = false;
                     expected.blocker = null;
                     expected.schedule = .queued;
@@ -618,22 +619,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const after = try ctx.cutOf(ctx.item) orelse return false;
                     const prior = try ctx.cutOf(before);
                     const same_cut = contracts.eql(@as(?state.CutRecord, after), prior);
-                    if (same_cut or !refusal(prior, after)) return false;
+                    if (same_cut or !try ctx.refusal(prior, after)) return false;
                     ctx.cut_rule = .refused;
                     ctx.expected.schedule = .queued;
                     return true;
                 }
 
-                fn refusal(prior: ?state.CutRecord, after: state.CutRecord) bool {
-                    if (after.class == null) return false;
-                    const bases = [_]?state.CutRecord{ prior, .{ .premises = after.premises } };
-                    for (bases) |candidate| {
-                        const base = candidate orelse continue;
-                        if (contracts.eql(base.premises, after.premises) and
-                            after.refusals == base.refusals +| 1 and
-                            after.reopens == base.reopens) return true;
-                    }
-                    return false;
+                fn refusal(ctx: *@This(), prior: ?state.CutRecord, after: state.CutRecord) !bool {
+                    return cut_refusals.refusalOf(prior, after, try ctx.recomputed(after));
+                }
+
+                fn recomputed(ctx: *@This(), after: state.CutRecord) !state.Digest {
+                    var decoded = try ctx.observation(ctx.item);
+                    defer decoded.deinit();
+                    const turn: cut_refusals.Turn = .{ .work = &decoded.value.work };
+                    return cut_refusals.premises(ctx.parent, turn, after.executable);
                 }
 
                 fn cutTransition(ctx: *@This()) !void {
@@ -646,7 +646,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (contracts.eql(after, prior)) return;
                     switch (ctx.cut_rule) {
                         .reopened => return,
-                        .refused => if (after) |record| if (refusal(prior, record) and
+                        .refused => if (after) |record| if (try ctx.refusal(prior, record) and
                             ctx.blocks(record, .refusal) ==
                                 (ctx.actual.blocker == .publication_refused)) return,
                         .cleared => if (after == null) return,
@@ -674,14 +674,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const work = decoded.value.work;
                     const after = work.cut orelse return error.InvalidArchive;
                     const prior = try ctx.cutOf(before);
-                    const bases = [_]?state.CutRecord{ prior, .{ .premises = after.premises } };
-                    for (bases) |candidate| {
-                        const base = candidate orelse continue;
-                        if (!contracts.eql(base.premises, after.premises)) continue;
-                        const next =
-                            try Refusals.reopenedTurn(ctx.self, ctx.a, base, work.outer_operation);
-                        if (contracts.eql(next, after)) break;
-                    } else return error.InvalidArchive;
+                    const base = prior orelse cut_refusals.baseOf(after, try ctx.recomputed(after));
+                    const next =
+                        try Refusals.reopenedTurn(ctx.self, ctx.a, base, work.outer_operation);
+                    if (!contracts.eql(next, after)) return error.InvalidArchive;
                     ctx.cut_rule = .reopened;
                     if (!ctx.blocks(after, .reopen)) return;
                     ctx.expected.blocker = .publication_refused;

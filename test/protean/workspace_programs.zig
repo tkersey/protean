@@ -24351,3 +24351,230 @@ fn reapedRealization(fixture: anytype) !void {
 test "T-B13 a realization whose discard fails twice still decides and leaves no host behind" {
     try withContextOwner(reapedRealization);
 }
+
+fn forgedCutValidation(
+    service: anytype,
+    a: std.mem.Allocator,
+    work: native.workspace.Work,
+    cut: native.testing.state.CutRecord,
+) !void {
+    var facts = try service.prepareWorkspaceValidation(work.task);
+    defer facts.deinit();
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try forgeLastCut(service, a, work, cut);
+    var manifest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(service.assets.manifest, &manifest, .{});
+    const index = try store.archiveIndex(a, work.task, .{
+        .digest = manifest,
+        .bytes = service.assets.manifest.len,
+    });
+    return service.validateWorkspaceRecordsPrepared(a, work.task, index.records.items, &facts);
+}
+
+fn forgedFirstRefusal(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "forged-premise")).id;
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 1 };
+    const refused = try pumpRefused(service, a, task, id);
+    const record = refused.cut.?;
+    try std.testing.expectEqual(1, record.refusals);
+    try std.testing.expectEqual(0, record.reopens);
+    try service.validateWorkspace(a, task);
+    try forgedCutValidation(service, a, refused, record);
+    var forged = record;
+    forged.premises = @splat(7);
+    try std.testing.expectError(
+        error.InvalidArchive,
+        forgedCutValidation(service, a, refused, forged),
+    );
+}
+
+test "B-6 a first refusal under a premise digest the validator does not recompute is rejected" {
+    try withContextOwner(forgedFirstRefusal);
+}
+
+fn forgedEarlierCut(
+    service: anytype,
+    a: std.mem.Allocator,
+    earlier: native.workspace.Work,
+    cut: native.testing.state.CutRecord,
+    current: native.workspace.Work,
+) !void {
+    var facts = try service.prepareWorkspaceValidation(current.task);
+    defer facts.deinit();
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try forgeLastCut(service, a, earlier, cut);
+    const Work = native.workspace.Work;
+    try store.putTurnRecord(Work, "workspace_work", current.id, current.task, current);
+    var manifest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(service.assets.manifest, &manifest, .{});
+    const index = try store.archiveIndex(a, current.task, .{
+        .digest = manifest,
+        .bytes = service.assets.manifest.len,
+    });
+    return service.validateWorkspaceRecordsPrepared(a, current.task, index.records.items, &facts);
+}
+
+fn liftedAt(service: anytype, a: std.mem.Allocator, task: [16]u8, id: [32]u8) !u64 {
+    const store = &service.namespace.store;
+    var events = try store.database.prepare(
+        "SELECT e.seq, o.body FROM events e JOIN objects o ON o.digest=e.body WHE" ++
+            "RE e.task=? ORDER BY e.seq",
+        &.{.{ .blob = &task }},
+    );
+    defer events.deinit();
+    var found: ?u64 = null;
+    while (try events.step() == .row) {
+        const bytes = try events.bytes(1);
+        const event_value = (try contracts.decodeOwned(native.testing.state.Event, a, bytes)).value;
+        const ref = event_value.workspace_command orelse continue;
+        if (event_value.kind != .workspace_progress) continue;
+        const object = try store.object(a, ref, null);
+        const command =
+            (try contracts.decodeOwned(native.workspace.PublicationCommand, a, object)).value;
+        if (command != .lift) continue;
+        for (event_value.workspace_publications.items) |item| if (contracts.eql(item.work, id)) {
+            try std.testing.expectEqual(null, found);
+            found = @intCast(try events.integer(0));
+        };
+    }
+    return found orelse error.MissingLift;
+}
+
+fn fencedLift(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "fenced-lift")).id;
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 1 };
+    const refused = try pumpRefused(service, a, task, id);
+    const record = refused.cut.?;
+    const held = record.pair.?;
+    try service.namespace.store.begin();
+    try service.certifier.?.importFence(.{
+        .artifact = held.artifact,
+        .compiler = held.compiler,
+        .code = held.code,
+    }, .{});
+    try service.namespace.commit("workspace.test-fence");
+    const finished = try pumpFinished(service, a, task, id, 1048576);
+    try std.testing.expectEqual(.completed, finished.work.outcome_kind);
+    try std.testing.expectEqual(1, refusals.fired);
+    try service.validateWorkspace(a, task);
+    const current = (try service.workspaceWork(a, task, id)).value;
+    var lifted = refused;
+    lifted.event_watermark = try liftedAt(service, a, task, id);
+    try std.testing.expect(lifted.event_watermark > refused.event_watermark);
+    const executable = record.executable;
+    try std.testing.expectEqual(service.profile.runtime_identity, executable);
+    const recomputed: native.testing.state.CutRecord =
+        .{ .premises = record.premises, .executable = executable };
+    try forgedEarlierCut(service, a, lifted, recomputed, current);
+    const forged: native.testing.state.CutRecord =
+        .{ .premises = @splat(9), .executable = executable };
+    try std.testing.expectError(
+        error.InvalidArchive,
+        forgedEarlierCut(service, a, lifted, forged, current),
+    );
+    const elsewhere: native.testing.state.CutRecord =
+        .{ .premises = record.premises, .executable = @splat(9) };
+    try std.testing.expectError(
+        error.InvalidArchive,
+        forgedEarlierCut(service, a, lifted, elsewhere, current),
+    );
+    var unfenced = record;
+    unfenced.pair = .{ .artifact = @splat(5), .compiler = held.compiler, .code = held.code };
+    try std.testing.expectError(
+        error.InvalidArchive,
+        forgedEarlierCut(service, a, refused, unfenced, current),
+    );
+}
+
+test "T-B19 a bare lift is admitted only when its pair is fenced or its premises changed" {
+    try withContextOwner(fencedLift);
+}
+
+fn liftedImport(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        fixture.a.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "lifted-import")).id;
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 1 };
+    const refused = try pumpRefused(service, a, task, id);
+    const held = refused.cut.?.pair.?;
+    try service.namespace.store.begin();
+    try service.certifier.?.importFence(.{
+        .artifact = held.artifact,
+        .compiler = held.compiler,
+        .code = held.code,
+    }, .{});
+    try service.namespace.commit("workspace.test-fence");
+    const finished = try pumpFinished(service, a, task, id, 1048576);
+    try std.testing.expectEqual(.completed, finished.work.outcome_kind);
+    try std.testing.expect(try liftedAt(service, a, task, id) > refused.event_watermark);
+    const root = fixture.path_buffer.*[0..fixture.length];
+    const archive = try std.fmt.allocPrint(a, "{s}/lifted-archive", .{root});
+    _ = try service.exportCheckpoint(a, task, archive);
+    var moved = service.profile;
+    moved.runtime_identity = @splat(43);
+    try service.close(fixture.a);
+    fixture.service_open.* = false;
+    try fixture.namespace.close();
+    fixture.namespace_open.* = false;
+    try validateMoved(fixture, moved, task, archive);
+    fixture.namespace.* = try native.Namespace.open(fixture.a, fixture.io, fixture.path);
+    fixture.namespace_open.* = true;
+    fixture.service.* = try native.tasks.Service(ContextTypes).init(
+        fixture.a,
+        fixture.io,
+        fixture.namespace,
+        fixture.assets,
+        &fixture.application.*,
+        fixture.handlers.*,
+        fixture.profile,
+    );
+    fixture.service_open.* = true;
+}
+
+test "L14 a lift written before an import validates on the importing binary" {
+    try withContextOwner(liftedImport);
+}
