@@ -384,6 +384,16 @@ fn pendingPair(turn: ?state.OuterOperation) ?state.CutPair {
     return null;
 }
 
+pub const Reopened = struct {
+    root: ?contracts.Decoded(state.RootOperation),
+    boot: ?contracts.Decoded(state.ControllerSuccession),
+
+    pub fn deinit(self: *Reopened) void {
+        if (self.root) |*held| held.deinit();
+        if (self.boot) |*held| held.deinit();
+    }
+};
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const Access = @import("workspace_access.zig").Operations(Types, Self);
@@ -622,7 +632,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.scheduling.fence_decided = true;
             store(self).rollback();
             const driver = self.active.?.driver.driverOf();
-            const staged: Staged = .{ .settlement = value.settlement, .settling = driver.settling() };
+            const staged: Staged = .{
+                .settlement = value.settlement,
+                .settling = driver.settling(),
+            };
             defer if (staged.settlement) |held| if (staged.settling) |owner| owner.free(held);
             settleFirst(self, driver, staged) catch |err| {
                 self.namespace.fence();
@@ -666,7 +679,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             command: Command,
         ) !Outcome {
             const driver = self.active.?.driver.driverOf();
-            const staged: Staged = .{ .settlement = value.settlement, .settling = driver.settling() };
+            const staged: Staged = .{
+                .settlement = value.settlement,
+                .settling = driver.settling(),
+            };
             defer if (staged.settlement) |held| if (staged.settling) |owner| owner.free(held);
             {
                 var lifted = try self.task(a, subject.task);
@@ -813,20 +829,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             staged: Staged,
             command: Command,
         ) !?task_types.Admission {
-            switch (turn) {
-                .root => |row| try Controller.putRootOperation(self, a, row.*),
-                .succession => |row| {
-                    const Succession = state.ControllerSuccession;
-                    const kind = "controller_succession";
-                    try store(self).putRecord(Succession, kind, row.id, task.id, row.*);
-                },
-                .residual => |row| try Controller.putResidual(self, row.*),
-                .work => |row| {
-                    try Lifecycle.requireCustody(self, a, task.id, row.id);
-                    row.event_watermark = try std.math.add(u64, task.event_high, 1);
-                    try Publication.writeWorkspaceWork(self, row, .replace);
-                },
-            }
+            try putRow(self, a, task.*, turn);
             try staged.stage(self.certifier);
             switch (turn) {
                 .root => if (v == .abandons) try abandonedEvent(self, task),
@@ -867,7 +870,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
         }
 
-        pub fn reopenBoot(
+        fn putRow(self: *Self, a: std.mem.Allocator, task: state.Task, turn: Turn) !void {
+            switch (turn) {
+                .root => |row| try Controller.putRootOperation(self, a, row.*),
+                .succession => |row| {
+                    const Succession = state.ControllerSuccession;
+                    const kind = "controller_succession";
+                    try store(self).putRecord(Succession, kind, row.id, task.id, row.*);
+                },
+                .residual => |row| try Controller.putResidual(self, row.*),
+                .work => |row| {
+                    try Lifecycle.requireCustody(self, a, task.id, row.id);
+                    row.event_watermark = try std.math.add(u64, task.event_high, 1);
+                    try Publication.writeWorkspaceWork(self, row, .replace);
+                },
+            }
+        }
+
+        pub fn reopenTask(self: *Self, a: std.mem.Allocator, value: state.Task) !Reopened {
+            var root = try reopenRoot(self, a, value);
+            errdefer if (root) |*held| held.deinit();
+            return .{ .root = root, .boot = try reopenBoot(self, a, value) };
+        }
+
+        fn reopenBoot(
             self: *Self,
             a: std.mem.Allocator,
             value: state.Task,
@@ -882,29 +908,28 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return null;
         }
 
+        pub fn cancelAbandons(self: *Self, parent: state.Task, value: *workspace.Work) !bool {
+            if (value.outer_operation == null) return false;
+            const input: Input = .{ .cancel_command = true };
+            const scoped = try current(self, parent, .{ .work = value }, input);
+            return Verdict.plan(scoped, .reopen) == .abandons;
+        }
+
         pub fn abandonWork(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
             initial: workspace.Work,
             reason: state.Reason,
-            operation_id: []const u8,
-            request: state.Digest,
-            command: workspace.PublicationCommand,
+            issued: Command,
         ) !task_types.Admission {
-            if (reason.bytes.len > 256 or !std.unicode.utf8ValidateSlice(reason.bytes))
-                return error.InvalidParams;
+            try task_types.validReason(reason);
             var work = initial;
             if (work.cancellation == null) work.cancellation = reason;
             work.control_revision = try std.math.add(u64, work.control_revision, 1);
             var task = parent;
             const turn: Turn = .{ .work = &work };
             try abandon(&task, turn);
-            const issued: Command = .{
-                .operation_id = operation_id,
-                .request = request,
-                .command = command,
-            };
             const v: Verdict = .abandons;
             const done = try commit(self, a, parent, &task, turn, .refusal, v, 0, .none, issued);
             Scheduling.claim(self, parent.id);
@@ -987,7 +1012,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try admit(self, a, value, .{ .root = &saved.value }, .{});
         }
 
-        pub fn reopenRoot(
+        fn reopenRoot(
             self: *Self,
             a: std.mem.Allocator,
             value: state.Task,
@@ -1016,10 +1041,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             value: *state.Task,
-            root: ?state.RootOperation,
+            rows: *Reopened,
             eligible: *std.ArrayList(workspace.Subject),
         ) !void {
-            if (root) |row| try Controller.putRootOperation(self, a, row);
+            if (rows.root) |*row| try putRow(self, a, value.*, .{ .root = &row.value });
+            if (rows.boot) |*row| try putRow(self, a, value.*, .{ .succession = &row.value });
             var works: std.ArrayList(contracts.Decoded(workspace.Work)) = .empty;
             defer {
                 for (works.items) |*work| work.deinit();

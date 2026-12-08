@@ -579,10 +579,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return workspaceGuardFailure(self, a, parent, work, bytes, report, operation_value);
             };
             defer if (progress == .complete) freeSegment(self.allocator, progress.complete);
-            guard.candidate_nanoseconds +|= std.math.cast(u64, @max(
-                0,
-                std.Io.Clock.awake.now(self.io).nanoseconds - started.nanoseconds,
-            )) orelse std.math.maxInt(u64);
+            guard.candidate_nanoseconds +|= task_types.elapsedSince(self.io, started);
             guard.failure = null;
             guard.reason = null;
             if (progress == .complete and progress.complete.stage == .initialized) {
@@ -799,7 +796,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             control: data.invocation.Control,
             encoded: []const u8,
             base_quantum: u64,
-            operation_value: GuardOperation,
+            issued: GuardOperation,
         ) !Stepped {
             var work = initial;
             const guard = &work.guard.?;
@@ -812,16 +809,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (guard.reference_operation == null or !driver.advancing())
                 switch (try driver.beginAdvance(control, guard.guest_quantum)) {
                     .ok => {},
-                    .refused => |why| return refuse(self, a, initial, why, control, operation_value),
+                    .refused => |why| return refuse(self, a, initial, why, control, issued),
                 };
             const progress = switch (try driver.pump(base_quantum)) {
                 .ok => |value| value,
-                .refused => |why| return refuse(self, a, initial, why, control, operation_value),
+                .refused => |why| return refuse(self, a, initial, why, control, issued),
             };
-            const elapsed = std.math.cast(u64, @max(
-                0,
-                std.Io.Clock.awake.now(self.io).nanoseconds - started.nanoseconds,
-            )) orelse std.math.maxInt(u64);
+            const elapsed = task_types.elapsedSince(self.io, started);
             guard.reference_nanoseconds +|= elapsed;
             if (progress == .cut)
                 return workspaceGuardCompare(
@@ -833,34 +827,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     encoded,
                     driver,
                     elapsed,
-                    operation_value,
+                    issued,
                 );
             if (progress != .suspended) return error.InvalidRuntimeProgress;
             const capsule = switch (try driver.retainCapsule(runtimeProvenance(work))) {
                 .ok => |bytes| bytes,
-                .refused => |why| return refuse(self, a, initial, why, control, operation_value),
+                .refused => |why| return refuse(self, a, initial, why, control, issued),
             };
             const attempt = switch (try driver.copyAttempt(self.allocator)) {
                 .ok => |copied| copied,
-                .refused => |why| return refuse(self, a, initial, why, control, operation_value),
+                .refused => |why| return refuse(self, a, initial, why, control, issued),
             };
             defer if (attempt) |held| self.allocator.free(held.record);
             const code = try driver.runtimeBytes(a);
             defer a.free(code);
-            const admitted = try workspaceGuardRetain(
-                self,
-                a,
-                parent,
-                work,
-                encoded,
-                .{
-                    .reference = capsule,
-                    .code = code,
-                    .attempt = attempt,
-                    .omission = driver.omission(),
-                },
-                operation_value,
-            );
+            const admitted = try workspaceGuardRetain(self, a, parent, work, encoded, .{
+                .reference = capsule,
+                .code = code,
+                .attempt = attempt,
+                .omission = driver.omission(),
+            }, issued);
             driver.slotCommitted(attempt != null);
             self.active.?.outer_operation = .{
                 .digest = storage.digest(capsule),
@@ -898,10 +884,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             publication.guest_work = observed.guest_work;
             defer a.free(publication.outcome);
-            const preparation_elapsed = std.math.cast(u64, @max(
-                0,
-                std.Io.Clock.awake.now(self.io).nanoseconds - started.nanoseconds,
-            )) orelse std.math.maxInt(u64);
+            const preparation_elapsed = task_types.elapsedSince(self.io, started);
             guard.reference_nanoseconds +|= preparation_elapsed;
             const agrees =
                 std.meta.eql(storage.digest(publication.checkpoint), segment.checkpoint.digest) and

@@ -304,7 +304,10 @@ const Carried = union(enum) {
             .dropped => |held| .{
                 .pair = held.pair,
                 .reason = .evidence_unavailable,
-                .dropped = if (held.started) .{ .key = held.key, .bytes = held.bytes orelse 0 } else null,
+                .dropped = if (held.started)
+                    .{ .key = held.key, .bytes = held.bytes orelse 0 }
+                else
+                    null,
             },
             .none, .armed, .handed => null,
         };
@@ -1482,7 +1485,9 @@ pub const Driver = opaque {
             self.source(),
         )) {
             .skipped => {
-                owner.attempt = .{ .unselected = .{ .pair = pair, .reason = .evidence_unavailable } };
+                owner.attempt = .{
+                    .unselected = .{ .pair = pair, .reason = .evidence_unavailable },
+                };
                 return;
             },
             .omitted => |reason| {
@@ -3078,7 +3083,8 @@ test "a transient failure keeps an armed capture until a retired driver surrende
     };
     for ([_]kosmos.Error{ error.Busy, error.RegistryFull }) |err| {
         var runs: u32 = 0;
-        const outcome = try driver.call(FailingSite.run, .{FailingSite{ .err = err, .runs = &runs }});
+        const site: FailingSite = .{ .err = err, .runs = &runs };
+        const outcome = try driver.call(FailingSite.run, .{site});
         try std.testing.expectEqual(1, runs);
         try std.testing.expect(outcome == .refused);
         try std.testing.expectEqual(null, outcome.refused.settlement);

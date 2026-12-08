@@ -267,11 +267,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         residual.control_revision,
                         .{ .cancel = parent.cancellation.? },
                     );
-                    const progressed = Refusals.cleanup(self, a, parent, residual, issued) catch |err|
-                        switch (err) {
-                            error.UnsettledOccurrence => continue,
-                            else => return err,
-                        };
+                    const cleaned = Refusals.cleanup(self, a, parent, residual, issued);
+                    const progressed = cleaned catch |err| switch (err) {
+                        error.UnsettledOccurrence => continue,
+                        else => return err,
+                    };
                     if (progressed) return true;
                 }
             }

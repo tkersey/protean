@@ -620,10 +620,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 decision = try cuts.begin(Types, self, a, subject, null, publication, false, basis);
                 if (decision != .release) return error.InvalidInitialCheckpoint;
             }
-            const native_ns = std.math.cast(
-                u64,
-                @max(0, std.Io.Clock.awake.now(self.io).nanoseconds - native_started.nanoseconds),
-            ) orelse std.math.maxInt(u64);
+            const native_ns = task_types.elapsedSince(self.io, native_started);
             const admitted = try workspaceCreateStartedWork(
                 self,
                 a,

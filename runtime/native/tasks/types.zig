@@ -882,6 +882,16 @@ pub const GuardOperation = struct {
     command: ?workspace.PublicationCommand,
 };
 
+pub fn elapsedSince(io: std.Io, started: std.Io.Timestamp) u64 {
+    const nanoseconds = std.Io.Clock.awake.now(io).nanoseconds - started.nanoseconds;
+    return std.math.cast(u64, @max(0, nanoseconds)) orelse std.math.maxInt(u64);
+}
+
+pub fn validReason(reason: state.Reason) !void {
+    if (reason.bytes.len > 256 or !std.unicode.utf8ValidateSlice(reason.bytes))
+        return error.InvalidParams;
+}
+
 pub const GuardRetention = struct {
     candidate: ?[]const u8 = null,
     segment: ?kosmos.ExperimentSegment = null,

@@ -369,10 +369,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return .progressed;
                 },
                 .hold => |blocker| return parkControllerBoot(self, a, parent, blocker),
-                .refused => |cut_refused| {
-                    var refused = cut_refused;
+                .refused => |*refused| {
                     refused.settlement = self.active.?.driver.work.rejected(publication.certified);
-                    return refusedBoot(self, a, parent, operation_value, refused);
+                    return refusedBoot(self, a, parent, operation_value, refused.*);
                 },
             };
             operation_value.boot = .{
@@ -490,13 +489,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(publication.outcome);
             if (!try controllerBootRequested(a, publication.outcome, input)) {
                 try retire(self, a);
-                return controllerPreparationFailure(
-                    self,
-                    a,
-                    parent,
-                    operation_value,
-                    .{ .failure = error.InvalidControllerBoot },
-                );
+                const report: kosmos.Report = .{ .failure = error.InvalidControllerBoot };
+                return controllerPreparationFailure(self, a, parent, operation_value, report);
             }
             return commitControllerBoot(
                 self,

@@ -20274,8 +20274,9 @@ fn reconstructionBootRefused(fixture: anytype, frame: std.mem.Allocator, current
             try reconstructionBootRestart(fixture, frame);
             var reopened = try fixture.service.task(frame, fixture.task);
             defer reopened.deinit();
+            const resumed = "resume-restarted-boot";
             const revision = reopened.value.revision;
-            _ = try fixture.service.resumeTask(frame, "resume-restarted-boot", fixture.task, revision);
+            _ = try fixture.service.resumeTask(frame, resumed, fixture.task, revision);
             if (runnableUntil(fixture.service, fixture.task)) |entry|
                 try std.testing.expectEqual(0, entry.*);
             const kept = try reconstructionRecord(Succession, fixture, frame, kind, id);
@@ -20737,16 +20738,12 @@ fn reconstructionRefusedResidual(fixture: anytype, frame: std.mem.Allocator) !vo
     const cancels = !refusedCancelTurn(fixture.scenario);
     const hint = if (cancels) "cancel_or_change_premises" else "change_premises";
     try std.testing.expectEqualStrings(hint, client.refusalHint());
-    if (fixture.scenario == .residual_refused_blocked_cleanup) {
-        refusals.* = .{};
-        try reconstructionBlockedCleanup(fixture, frame, id);
-        fixture.progress.residual_refused = true;
-        return;
-    }
     if (fixture.scenario != .residual_refused) {
         refusals.* = .{};
         if (fixture.scenario == .residual_refused_cancel)
             try reconstructionRefusedCancel(fixture, frame, id, expected)
+        else if (fixture.scenario == .residual_refused_blocked_cleanup)
+            try reconstructionBlockedCleanup(fixture, frame, id)
         else
             try reconstructionRefusedCleanup(fixture, frame, id);
         fixture.progress.residual_refused = true;

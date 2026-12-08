@@ -1160,9 +1160,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             control_bytes: ?[]const u8,
             guest_quantum: u64,
             elapsed: u64,
-            operation_id: ?[]const u8,
-            request: state.Digest,
-            command: ?workspace.PublicationCommand,
+            issued: GuardOperation,
         ) !Suspended {
             const capsule = switch (try driver.retainCapsule(runtimeProvenance(initial))) {
                 .ok => |bytes| bytes,
@@ -1195,19 +1193,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.runtime_dependencies = .{ .items = &.{} };
             value.native_publication_nanoseconds +|= elapsed;
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
-            value.schedule = suspendedSchedule(value, driver.sliced(), command);
+            value.schedule = suspendedSchedule(value, driver.sliced(), issued.command);
             value.cut = cut_refusals.progressed(value.cut);
             try writeWorkspaceWork(self, &value, .replace);
             const admitted = try workspaceCommit(
                 self,
                 a,
                 parent,
-                operation_id,
-                request,
+                issued.operation_id,
+                issued.request,
                 value.id,
                 .work,
                 try snapshotRecord(self, workspace.Work, a, "workspace_work", value.id, value.task),
-                command,
+                issued.command,
             );
             driver.slotCommitted(attempt != null);
             self.active.?.outer_operation = value.outer_operation.?.capsule;
@@ -1250,25 +1248,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             guest_quantum: u64,
             base_quantum: u64,
             native_started: anytype,
-            operation_value: GuardOperation,
+            issued: GuardOperation,
         ) !Stepped {
             errdefer Refusals.fenceOf(self);
             const progress = switch (try driver.pump(base_quantum)) {
                 .ok => |value| value,
-                .refused => |why| return refuseWork(self, a, initial, why, control, operation_value),
+                .refused => |why| return refuseWork(self, a, initial, why, control, issued),
             };
-            const elapsed = std.math.cast(
-                u64,
-                @max(0, std.Io.Clock.awake.now(self.io).nanoseconds - native_started.nanoseconds),
-            ) orelse std.math.maxInt(u64);
+            const elapsed = task_types.elapsedSince(self.io, native_started);
             if (progress == .cut) {
                 // The operation already applied its control. Publish the cut
                 // with a read-only zero-quantum observation, never another reply.
                 var publication = switch (try driver.publish(a, .none, 0)) {
                     .published => |value| value,
-                    .refused => |why| {
-                        return refuseWork(self, a, initial, why, control, operation_value);
-                    },
+                    .refused => |why| return refuseWork(self, a, initial, why, control, issued),
                 };
                 defer a.free(publication.outcome);
                 publication.guest_work = progress.cut.guest_work;
@@ -1280,13 +1273,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     control,
                     publication,
                     elapsed,
-                    operation_value.operation_id,
-                    operation_value.request,
-                    operation_value.command,
+                    issued.operation_id,
+                    issued.request,
+                    issued.command,
                 );
             }
             if (progress != .suspended) return error.InvalidRuntimeProgress;
-            if (operation_value.command == null and driver.sliced() and self.residents.holds()) {
+            if (issued.command == null and driver.sliced() and self.residents.holds()) {
                 self.active.?.turn = .{
                     .control = try contracts.encodeOwned(
                         data.invocation.Control,
@@ -1307,13 +1300,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 control_bytes,
                 guest_quantum,
                 elapsed,
-                operation_value.operation_id,
-                operation_value.request,
-                operation_value.command,
+                issued,
             );
             return switch (suspended) {
                 .admitted => |admitted| admitted,
-                .refused => |why| refuseWork(self, a, initial, why, control, operation_value),
+                .refused => |why| refuseWork(self, a, initial, why, control, issued),
             };
         }
         const Suspended = union(enum) { admitted: Admission, refused: evaluator.Driver.Refused };
@@ -1382,16 +1373,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     turn.control,
                     turn.quantum,
                     turn.elapsed,
-                    null,
-                    @splat(0),
-                    null,
+                    .{ .operation_id = null, .request = @splat(0), .command = null },
                 );
                 if (suspended == .refused) {
-                    var control = try contracts.decodeOwned(data.invocation.Control, a, turn.control);
+                    const Control = data.invocation.Control;
+                    var control = try contracts.decodeOwned(Control, a, turn.control);
                     defer control.deinit();
                     const cancel = control.value == .cancel;
                     const command: Refusals.Command = .{ .work = saved.value };
-                    _ = try Refusals.refuseCut(self, a, subject, suspended.refused, cancel, command);
+                    const refused = suspended.refused;
+                    _ = try Refusals.refuseCut(self, a, subject, refused, cancel, command);
                 }
             }
             return error.CorruptState;
@@ -1468,7 +1459,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             guest_quantum: u64,
             base_quantum: u64,
             native_started: anytype,
-            operation_value: GuardOperation,
+            issued: GuardOperation,
         ) !Stepped {
             var control = explicit;
             var decoded: ?contracts.Decoded(data.invocation.Control) = null;
@@ -1495,20 +1486,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         parent,
                         restarted,
                         base_quantum,
-                        operation_value.operation_id,
-                        operation_value.request,
-                        operation_value.command,
+                        issued.operation_id,
+                        issued.request,
+                        issued.command,
                     );
                 }
             } else {
                 control_bytes = try contracts.encodeOwned(data.invocation.Control, a, control);
-                const command = operation_value.command;
+                const command = issued.command;
                 _ = try workspaceConsumed(self, a, parent, initial, control, command);
             }
-            const quantum = if (initial.outer_operation) |pending| pending.guest_quantum else guest_quantum;
+            const quantum = if (initial.outer_operation) |pending|
+                pending.guest_quantum
+            else
+                guest_quantum;
             if (!driver.advancing()) switch (try driver.beginAdvance(control, quantum)) {
                 .ok => {},
-                .refused => |why| return refuseWork(self, a, initial, why, control, operation_value),
+                .refused => |why| return refuseWork(self, a, initial, why, control, issued),
             };
             return workspacePumpDriver(
                 self,
@@ -1521,7 +1515,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 guest_quantum,
                 base_quantum,
                 native_started,
-                operation_value,
+                issued,
             );
         }
         pub fn workspaceConsumed(
@@ -1682,10 +1676,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             defer a.free(publication.outcome);
             errdefer Refusals.fenceOf(self);
-            const elapsed = std.math.cast(
-                u64,
-                @max(0, std.Io.Clock.awake.now(self.io).nanoseconds - native_started.nanoseconds),
-            ) orelse std.math.maxInt(u64);
+            const elapsed = task_types.elapsedSince(self.io, native_started);
             return workspaceFinish(
                 self,
                 a,

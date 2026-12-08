@@ -1074,7 +1074,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             consumed: ?occurrence.Occurrence,
         ) !Step {
             const subject: workspace.Subject = .{ .task = parent.id, .residual = residual.id };
-            if (!driver.advancing()) switch (try driver.beginAdvance(control, self.active.?.root_quantum)) {
+            const quantum = self.active.?.root_quantum;
+            if (!driver.advancing()) switch (try driver.beginAdvance(control, quantum)) {
                 .ok => {},
                 .refused => |refused| return refuseResidual(self, a, subject, refused, control),
             };
