@@ -548,7 +548,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ) catch return error.InvalidArchive;
                         if (ctx.item.cut != null) return error.InvalidArchive;
                         try ctx.clearedTurn(admitted);
-                    } else if (!contracts.eql(before.cut, ctx.item.cut)) return error.InvalidArchive;
+                    } else if (!contracts.eql(before.cut, ctx.item.cut))
+                        return error.InvalidArchive;
                     const refused = if (before.occurrence) |old|
                         old.state == .refused and selected.residual.command != .dispose
                     else

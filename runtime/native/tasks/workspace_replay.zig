@@ -221,21 +221,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             usize,
                             if (command.*.?.value == .residual) 1 else 0,
                         )) return error.InvalidArchive;
-                        if (command.*.?.value == .interact) {
-                            const reply = try workspaceInteractionReply(
-                                validation.service,
-                                validation.a,
-                                validation.parent.id,
-                                command.*.?.value.interact,
-                            );
-                            try requireArchiveRecord(
-                                validation.records,
-                                .workspace_port_reply,
-                                reply.id,
-                            );
-                            if ((try validation.replies.getOrPut(reply.id)).found_existing)
-                                return error.InvalidArchive;
-                        }
+                        if (command.*.?.value == .interact)
+                            try validation.interactionReply(command.*.?.value.interact);
                     } else if (event_value.workspace_command) |ref| {
                         if (event_value.kind != .workspace_progress or
                             event_value.controller_read != null) return error.InvalidArchive;
@@ -247,6 +234,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (command.*.?.value != .lift) return error.InvalidArchive;
                     } else if (event_value.kind != .workspace_read and
                         event_value.controller_read != null)
+                        return error.InvalidArchive;
+                }
+                fn interactionReply(
+                    validation: *@This(),
+                    interact: @FieldType(workspace.PublicationCommand, "interact"),
+                ) !void {
+                    const reply = try workspaceInteractionReply(
+                        validation.service,
+                        validation.a,
+                        validation.parent.id,
+                        interact,
+                    );
+                    try requireArchiveRecord(validation.records, .workspace_port_reply, reply.id);
+                    if ((try validation.replies.getOrPut(reply.id)).found_existing)
                         return error.InvalidArchive;
                 }
                 fn residualEvents(
