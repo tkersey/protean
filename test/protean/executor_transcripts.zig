@@ -924,19 +924,11 @@ const Run = struct {
             try t.text(self.a, index, "retired");
         } else |err| {
             try t.text(self.a, index, @errorName(err));
-            if (retainedTurn(root, provenance)) |_| {
-                try t.text(self.a, index, "retained to retire");
-            } else |retained| try t.text(self.a, index, @errorName(retained));
-            if (root.retire()) |_| {
-                try t.text(self.a, index, "retired");
-            } else |again| {
-                try t.text(self.a, index, @errorName(again));
-                root.close() catch |closed| std.debug.panic(
-                    "walk root neither retires nor closes: {s}",
-                    .{@errorName(closed)},
-                );
-                try t.text(self.a, index, "closed");
-            }
+            root.end(.discard) catch |discarded| std.debug.panic(
+                "walk root neither retires nor discards: {s}",
+                .{@errorName(discarded)},
+            );
+            try t.text(self.a, index, "discarded");
         }
         root.destroy() catch |err| std.debug.panic("walk root destroy: {s}", .{@errorName(err)});
         self.root = null;

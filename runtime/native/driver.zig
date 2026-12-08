@@ -1638,7 +1638,9 @@ pub const Driver = opaque {
         switch (owner.life) {
             .ended => return error.InvalidState,
             .live => self.mark(teardown),
-            .ending => {},
+            .ending => |*held| if (held.resident) {
+                held.teardown = teardown;
+            },
         }
         const ending_value = &owner.life.ending;
         if (ending_value.key) |key| {
