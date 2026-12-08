@@ -144,7 +144,7 @@ pub threadlocal var refusals: if (watching) struct {
     times: u32 = 0,
     fired: u32 = 0,
 } else void = if (watching) .{} else {};
-pub const RefusalSite = enum { publish, pump, advance };
+pub const RefusalSite = enum { publish, pump, advance, retain, copy, adopt };
 pub threadlocal var kosmos_refusals: if (watching) struct {
     err: kosmos.Error = error.Busy,
     site: RefusalSite = .publish,
@@ -1001,6 +1001,7 @@ pub const Driver = opaque {
         provenance: kosmos.Capsule.Provenance,
     ) kosmos.Failure!kosmos.CapsuleReceipt {
         const owner = self.storage();
+        try injected(.retain);
         kosmosCall("retain_capsule");
         return owner.host().publishCapsule(
             owner.resident,
@@ -1015,6 +1016,7 @@ pub const Driver = opaque {
             .armed => |value| value,
             else => return null,
         };
+        try injected(.copy);
         kosmosCall("copy_record");
         return Certification.copyRecord(owner.host(), owner.resident, output, armed.key);
     }
@@ -1499,11 +1501,13 @@ pub const Driver = opaque {
             .none, .unselected, .dropped, .handed => {},
             .armed => |held| {
                 const host = owner.host();
+                try injected(.copy);
                 kosmosCall("copy_record");
                 const record =
                     try Certification.copyRecord(host, owner.resident, owner.parent, held.key);
                 defer if (record) |bytes| owner.parent.free(bytes);
                 if (record) |bytes| {
+                    try injected(.adopt);
                     kosmosCall("adopt");
                     try Certification.adopt(successor.host(), successor.resident, bytes);
                 } else try Certification.arm(successor.host(), successor.resident, held.key);
@@ -1604,6 +1608,7 @@ pub const Driver = opaque {
     pub fn adopt(self: *Driver, attempt: Attempt) !void {
         const owner = self.storage();
         if (owner.attempt == .armed or owner.attempt == .handed) return error.InvalidState;
+        try injected(.adopt);
         kosmosCall("adopt");
         try Certification.adopt(owner.host(), owner.resident, attempt.record);
         owner.attempt = .{ .armed = .{ .key = attempt.key, .pair = attempt.pair } };
