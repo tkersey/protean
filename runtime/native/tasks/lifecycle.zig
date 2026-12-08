@@ -225,6 +225,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.scheduling.resident_releases +|= 1;
             const teardown: evaluator.Teardown = if (parked.turn != null) .discard else .retire;
             parked.driver.end(teardown) catch |err| {
+                if (parked.driver.live()) return err;
                 if (parked.turn) |turn| self.allocator.free(turn.control);
                 _ = self.residents.take(index);
                 parked.driver.reap(self.roots.reaper());
@@ -279,6 +280,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const active = self.active.?;
             self.scheduling.resident_releases +|= 1;
             active.driver.end(teardown) catch |err| {
+                if (active.driver.live()) return err;
                 active.driver.reap(self.roots.reaper());
                 freeActive(self);
                 return err;
