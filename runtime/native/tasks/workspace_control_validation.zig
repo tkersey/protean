@@ -122,6 +122,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.prior,
                         ctx.command,
                     )) return ctx.cutTransition();
+                    if (try ctx.abandoned()) return;
 
                     ctx.execution_changed =
                         if (ctx.prior) |before|
@@ -166,6 +167,37 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.command,
                         ctx.prefix,
                     );
+                }
+
+                fn abandoned(ctx: *@This()) !bool {
+                    const before = ctx.prior orelse return false;
+                    const issued = ctx.command orelse return false;
+                    if (issued != .control or issued.control.command != .cancel) return false;
+                    if (before.outer_operation == null) return false;
+                    const record = try ctx.cutOf(before) orelse return false;
+                    if (!cut_refusals.abandonsRefused(record)) return false;
+                    if (ctx.item.outer_operation != null) return false;
+                    const control = issued.control;
+                    if (control.execution != before.execution_revision or
+                        control.control != before.control_revision or
+                        ctx.item.execution_revision != before.execution_revision +| 1 or
+                        ctx.item.control_revision != before.control_revision +| 1 or
+                        !contracts.eql(ctx.item.checkpoint, before.checkpoint) or
+                        ctx.item.guest_work != before.guest_work or
+                        ctx.item.guard != null or
+                        !contracts.eql(ctx.item.runtime, before.runtime) or
+                        ctx.item.realization_revision != before.realization_revision or
+                        !contracts.eql(ctx.item.runtime_capsule, before.runtime_capsule) or
+                        ctx.item.runtime_trace != before.runtime_trace or
+                        try ctx.cutOf(ctx.item) != null)
+                        return error.InvalidArchive;
+                    var expected = before.control;
+                    if (expected.cancellation == null) expected.cancellation = control.command.cancel;
+                    expected.cancellation_applied = false;
+                    expected.blocker = null;
+                    expected.schedule = .queued;
+                    if (!contracts.eql(expected, ctx.item.control)) return error.InvalidArchive;
+                    return true;
                 }
 
                 fn runtimeProgress(ctx: *@This()) !void {

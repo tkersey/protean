@@ -4000,7 +4000,30 @@ fn refusedParkedControl(fenced: bool, command: native.workspace.Command, reruns:
         refused.execution_revision,
         after.execution_revision,
     });
-    try std.testing.expectEqual(reruns, rerunsWorkTurn(refused, after));
+    if (fenced or command != .cancel)
+        return std.testing.expectEqual(reruns, rerunsWorkTurn(refused, after));
+    try expectAbandonShape(refused, after);
+    const path = try std.fmt.allocPrint(scratch, "{s}.abandon.bundle", .{owned.path});
+    _ = try service.exportCheckpoint(scratch, parked.task, path);
+    for (0..64) |_| {
+        const current = (try service.workspaceWork(scratch, parked.task, parked.work)).value;
+        if (current.cancellation_applied or current.terminal())
+            return std.testing.expectEqual(reruns, rerunsWorkTurn(refused, current));
+        try pumpWork(&service, scratch, current);
+    }
+    return error.CancellationNotApplied;
+}
+
+fn expectAbandonShape(refused: native.workspace.Work, after: native.workspace.Work) !void {
+    try std.testing.expectEqual(refused.execution_revision + 1, after.execution_revision);
+    try std.testing.expectEqual(refused.control_revision + 1, after.control_revision);
+    try std.testing.expect(contracts.eql(refused.checkpoint, after.checkpoint));
+    try std.testing.expectEqual(refused.outcome_kind, after.outcome_kind);
+    try std.testing.expectEqual(refused.guest_work, after.guest_work);
+    try std.testing.expectEqual(null, after.outer_operation);
+    try std.testing.expectEqual(null, after.cut);
+    try std.testing.expectEqual(null, after.blocker);
+    try std.testing.expect(after.cancellation != null and !after.cancellation_applied);
 }
 
 fn rerunsWorkTurn(refused: native.workspace.Work, after: native.workspace.Work) bool {

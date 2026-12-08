@@ -20500,6 +20500,8 @@ fn reconstructionRefusedCancel(
     expected: contracts.workspace.Expected,
 ) !void {
     fixture.stage.* = "refused residual hint";
+    const Refused = native.testing.state.ControllerResidual;
+    const refused = try reconstructionRecord(Refused, fixture, frame, "controller_residual", id);
     const recovery = try reconstructionRefusedHint(fixture, frame, id, expected);
     const offers_cancel = std.mem.indexOf(u8, recovery, "cancel") != null;
     fixture.stage.* = "refused residual cancel";
@@ -20511,8 +20513,21 @@ fn reconstructionRefusedCancel(
     );
     try std.testing.expect(!offers_cancel or cancelled.disposition != .rejected);
     try std.testing.expect(cancelled.disposition != .rejected);
-    fixture.stage.* = "refused residual abandon";
+    fixture.stage.* = "refused residual abandon shape";
     const Residual = native.testing.state.ControllerResidual;
+    const abandoned = try reconstructionRecord(Residual, fixture, frame, "controller_residual", id);
+    try std.testing.expectEqual(refused.execution_revision + 1, abandoned.execution_revision);
+    try std.testing.expectEqual(refused.control_revision + 1, abandoned.control_revision);
+    try std.testing.expect(contracts.eql(refused.checkpoint, abandoned.checkpoint));
+    try std.testing.expect(contracts.eql(refused.outcome, abandoned.outcome));
+    try std.testing.expectEqual(refused.outcome_kind, abandoned.outcome_kind);
+    try std.testing.expectEqual(null, abandoned.outer_operation);
+    try std.testing.expectEqual(null, abandoned.cut);
+    try std.testing.expectEqual(null, abandoned.blocker);
+    try std.testing.expectEqual(refused.cancellation_applied, abandoned.cancellation_applied);
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    fixture.stage.* = "refused residual abandon";
+
     for (0..256) |_| {
         const residual =
             try reconstructionRecord(Residual, fixture, frame, "controller_residual", id);

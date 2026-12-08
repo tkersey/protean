@@ -7,6 +7,7 @@ const workspace = @import("../workspace_state.zig");
 const build_job = @import("../workspace_build.zig");
 const wp = @import("../workspace_projection.zig");
 const task_types = @import("types.zig");
+const cut_refusals = @import("cut_refusals.zig");
 const CompilerReadPosition = task_types.CompilerReadPosition;
 const WorkspaceAdmission = task_types.WorkspaceAdmission;
 const operation = task_types.operation;
@@ -516,6 +517,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.expected.control_revision,
                         1,
                     ) catch return error.InvalidArchive;
+                    const abandoned = selected.residual.command == .cancel and
+                        ctx.value.execution_revision != before.value.execution_revision and
+                        if (before.cut) |held| cut_refusals.abandonsRefused(held) else false;
+                    if (abandoned) {
+                        ctx.expected.execution_revision = std.math.add(
+                            u64,
+                            ctx.expected.execution_revision,
+                            1,
+                        ) catch return error.InvalidArchive;
+                        if (ctx.item.cut != null) return error.InvalidArchive;
+                        try ctx.clearedTurn(admitted);
+                    } else if (!contracts.eql(before.cut, ctx.item.cut)) return error.InvalidArchive;
                     const refused = if (before.occurrence) |old|
                         old.state == .refused and selected.residual.command != .dispose
                     else
@@ -551,6 +564,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     }
                     if (!std.meta.eql(pending, ctx.item.occurrence)) return error.InvalidArchive;
                     try ctx.receiptObservation(admitted);
+                }
+
+                fn clearedTurn(ctx: *@This(), admitted: WorkspaceAdmission) !void {
+                    var observed = try contracts.decodeOwned(
+                        state.ControllerResidual,
+                        ctx.a,
+                        try store(ctx.self).object(ctx.a, admitted.observation orelse
+                            return error.InvalidArchive, null),
+                    );
+                    defer observed.deinit();
+                    if (observed.value.outer_operation != null or observed.value.cut != null)
+                        return error.InvalidArchive;
                 }
 
                 fn deliveryProgress(ctx: *@This(), before: state.ResidualPublication) !void {
@@ -619,9 +644,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (!std.meta.eql(ctx.expected, ctx.value)) return error.InvalidArchive;
                 }
 
+                fn cutChanged(ctx: *@This(), before: state.ResidualPublication) !bool {
+                    if (contracts.eql(before.cut, ctx.item.cut)) return false;
+                    const after = ctx.item.cut orelse return error.InvalidArchive;
+                    if (!cut_refusals.refusalOf(before.cut, after) and
+                        !cut_refusals.reopenOf(before.cut, after)) return error.InvalidArchive;
+                    const held = ctx.value.blocker == .publication_refused;
+                    if (held != cut_refusals.residualBlocks(after)) return error.InvalidArchive;
+                    return true;
+                }
+
                 fn progress(ctx: *@This(), before: state.ResidualPublication) !void {
                     if (ctx.event_value.kind != .workspace_progress) return error.InvalidArchive;
                     if (ctx.value.execution_revision != before.value.execution_revision) {
+                        if (!contracts.eql(ctx.item.cut, before.cut) and
+                            !contracts.eql(ctx.item.cut, cut_refusals.progressed(before.cut)))
+                            return error.InvalidArchive;
                         ctx.expected.execution_revision = std.math.add(
                             u64,
                             ctx.expected.execution_revision,
@@ -640,8 +678,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             return error.InvalidArchive;
                         try validateResidualObservation(ctx.self, ctx.a, ctx.value);
                     } else if (state.Blocker.held(ctx.value.blocker)) {
+                        _ = try ctx.cutChanged(before);
                         ctx.expected.schedule = .parked;
                         ctx.expected.blocker = ctx.value.blocker;
+                        if (!contracts.eql(ctx.expected, ctx.value) or
+                            !contracts.eql(before.occurrence, ctx.item.occurrence))
+                            return error.InvalidArchive;
+                    } else if (try ctx.cutChanged(before)) {
+                        ctx.expected.blocker = null;
                         if (!contracts.eql(ctx.expected, ctx.value) or
                             !contracts.eql(before.occurrence, ctx.item.occurrence))
                             return error.InvalidArchive;

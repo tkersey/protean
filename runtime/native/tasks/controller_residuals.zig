@@ -329,7 +329,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer saved.deinit();
                 pending = saved.value;
             }
-            return .{ .value = .from(value), .occurrence = pending };
+            return .{ .value = .from(value), .occurrence = pending, .cut = value.cut };
         }
         pub fn residualProgressEvent(
             self: *Self,
@@ -386,7 +386,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.outcome_kind == .cancelled)
                 return error.TerminalTask;
             const turn: cut_refusals.Turn = .{ .residual = &value };
-            if (command != .park) try Refusals.admit(self, parent.value, turn, false);
+            if (command != .park) try Refusals.admit(self, parent.value, turn, command == .cancel);
             const rearmed = try rearmControllerResidual(self, a, task_id, value, command);
             return commitResidualControl(
                 self,
@@ -540,6 +540,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const refused = if (rearmed) |pending| pending.state == .refused else false;
             value.schedule = if (command == .park or refused) .parked else .queued;
             value.blocker = if (refused) .unavailable_environment else null;
+            const subject: workspace.Subject = .{ .task = task_id, .residual = id };
+            const decided = try Refusals.current(self, parent, .{ .residual = &initial });
+            if (command == .cancel and cut_refusals.abandonsRefused(decided)) {
+                value.execution_revision = try std.math.add(u64, value.execution_revision, 1);
+                value.outer_operation = null;
+                value.cut = null;
+                self.scheduling.cut_pacing.clear(subject);
+            }
             try store(self).begin();
             defer store(self).rollback();
             if (command == .dispose) try retainDisposition(self, a, rearmed.?, command.dispose);
@@ -573,7 +581,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .command = command,
                 } },
             );
-            const subject: workspace.Subject = .{ .task = task_id, .residual = id };
             if (value.schedule == .parked) subjectRemove(self, subject) else {
                 Scheduling.claim(self, task_id);
             }

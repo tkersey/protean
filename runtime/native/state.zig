@@ -385,6 +385,7 @@ pub const ControllerResidualObservation = struct {
 pub const ResidualPublication = struct {
     value: ControllerResidualObservation,
     occurrence: ?@import("occurrence.zig").Occurrence,
+    cut: ?CutRecord = null,
 };
 
 pub const Task = struct {
@@ -676,6 +677,7 @@ pub const RootHistory = struct {
     cut: ?RootCut = null,
     advance_revision: u64 = 0,
     previous_revision: u64 = 0,
+    abandoned: bool = false,
 
     pub fn init(task: Task) RootHistory {
         return .{
@@ -740,13 +742,16 @@ pub const RootHistory = struct {
             }
             try self.observeCut(publication.before);
             self.cut = publication.after;
+            self.abandoned = contracts.eql(publication.before, publication.after);
             self.advances = std.math.add(u64, self.advances, 1) catch
                 return error.InvalidArchive;
             self.advance_revision = event.revision;
         } else if (event.revision == self.advance_revision) switch (event.kind) {
             .message_consumed, .message_not_consumed, .completed, .failed, .cancelled => {},
+            .cancellation_requested => if (!self.abandoned) return error.InvalidArchive,
             else => return error.InvalidArchive,
         };
+
         self.previous_revision = event.revision;
         self.event_watermark = event.seq;
     }

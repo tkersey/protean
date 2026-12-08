@@ -13652,8 +13652,6 @@ test "root cut refusal: a cancel abandons the turn and runs from its checkpoint"
     const attempt = (try rootRow(&fixture.namespace, frame, id)).pending.?.attempt.?;
     _ = try settleRefusal(&fixture, id);
     _ = try fixture.service.requestCancel(frame, "refused-cancel", id, "stop");
-    try std.testing.expect((try rootRow(&fixture.namespace, frame, id)).pending != null);
-    try std.testing.expectEqual(.progressed, try fixture.service.pump(frame));
     const row = try rootRow(&fixture.namespace, frame, id);
     try std.testing.expect(row.pending == null and row.cut == null);
     const owner = fixture.service.certifier.?;
@@ -14198,6 +14196,44 @@ test "root cut refusal: a semantic failure at a pump blocks its subject without 
     const id = try pumpFailure(&fixture, error.Limit, 1);
     const blocked = try settleRefusal(&fixture, id);
     try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+}
+
+test "root cut refusal: a cancel abandons a refused turn in its own transition" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try refusedOwner(&fixture, .{ .cut = .producer }, std.math.maxInt(u32));
+    const blocked = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    const before = try rootRow(&fixture.namespace, fixture.frame, id);
+    clearInjections();
+    _ = try fixture.service.requestCancel(fixture.frame, "abandon-shape", id, "stop");
+    const task = (try fixture.service.task(fixture.frame, id)).value;
+    const after = try rootRow(&fixture.namespace, fixture.frame, id);
+    std.debug.print("root abandon: revision {d}->{d} execution {d}->{d} root {d}->{d} " ++
+        "pending={} cut={} blocker={}\n", .{
+        blocked.revision,
+        task.revision,
+        blocked.execution_revision,
+        task.execution_revision,
+        before.execution_revision,
+        after.execution_revision,
+        after.pending != null,
+        after.cut != null,
+        task.blocker != null,
+    });
+    try std.testing.expectEqual(blocked.revision + 1, task.revision);
+    try std.testing.expectEqual(blocked.execution_revision + 1, task.execution_revision);
+    try std.testing.expectEqual(before.execution_revision + 1, after.execution_revision);
+    try std.testing.expect(contracts.eql(blocked.checkpoint, task.checkpoint));
+    try std.testing.expect(contracts.eql(blocked.outcome, task.outcome));
+    try std.testing.expectEqual(blocked.outcome_kind, task.outcome_kind);
+    try std.testing.expectEqual(null, after.pending);
+    try std.testing.expectEqual(null, after.cut);
+    try std.testing.expectEqual(null, task.blocker);
+    try std.testing.expect(task.cancellation != null and !task.cancellation_applied);
+    const path = try std.fmt.allocPrint(fixture.frame, "{s}.abandon.bundle", .{fixture.path});
+    _ = try fixture.service.exportCheckpoint(fixture.frame, id, path);
 }
 
 fn pointerFree(comptime Root: type) bool {

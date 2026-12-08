@@ -566,7 +566,11 @@ const EventFacts = struct {
             .resumed,
             => return null,
             .execution => {
-                if (self.admission != null) return error.InvalidArchive;
+                const admitted = self.admission orelse return null;
+                const publication = self.event.root_publication orelse return error.InvalidArchive;
+                if (admitted.method != .cancel or
+                    !contracts.eql(publication.before, publication.after))
+                    return error.InvalidArchive;
                 return null;
             },
             // These may precede later progress and have no retained receipt or

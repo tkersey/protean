@@ -5,6 +5,7 @@ const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const workspace = @import("../workspace_state.zig");
 const task_types = @import("types.zig");
+const cut_refusals = @import("cut_refusals.zig");
 const Admission = task_types.Admission;
 const Work = task_types.Work;
 const operation = task_types.operation;
@@ -331,6 +332,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             publication_command: workspace.PublicationCommand,
         ) !Admission {
             var value = initial;
+            const refused = try Refusals.current(self, parent, .{ .work = &value });
+            if (command == .cancel and value.outer_operation != null and
+                cut_refusals.abandonsRefused(refused))
+                return Refusals.abandonWork(
+                    self,
+                    a,
+                    parent,
+                    value,
+                    command.cancel,
+                    operation_id,
+                    request,
+                    publication_command,
+                );
             if (command == .cancel) if (try workspaceObservationCancellation(
                 self,
                 a,
