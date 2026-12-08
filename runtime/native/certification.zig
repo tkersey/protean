@@ -1500,10 +1500,6 @@ pub const Owner = struct {
         try self.namespace.store.putCertification(@backingInt(kind), id, std.mem.asBytes(&value));
     }
 
-    pub fn settleArrivals(self: *Owner) !void {
-        if (self.quiescent()) try self.namespace.barrier();
-    }
-
     fn quiescent(self: *Owner) bool {
         const store = &self.namespace.store;
         return !store.transaction and !store.projecting and !store.fenced;
@@ -2329,6 +2325,7 @@ pub const Owner = struct {
             .subject = subject,
             .action = .{ .surrender = key },
         });
+        try self.settleUnparked(subject, key);
     }
 
     pub fn close(self: *Owner, task: state.TaskId) !void {
@@ -3365,6 +3362,13 @@ pub const Owner = struct {
             }
             if (capture.record != .omitted) _ = try self.register(pair.artifact, source);
         }
+        try self.settleUnparked(subject, arrival.key());
+    }
+
+    fn settleUnparked(self: *Owner, subject: Subject, key: ?Key) !void {
+        if (!self.quiescent()) return;
+        if (key) |held| if (try self.parked(subject, .of(held))) return;
+        try self.namespace.barrier();
     }
 
     pub const Turn = enum { idle, due };

@@ -592,8 +592,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.namespace.fence();
             const native_started = std.Io.Clock.awake.now(self.io);
             const sliced = driver.sliced();
-            var publication = driver.drive(a, .none, startQuantum(driver, null)) catch |err|
-                return startRefused(self, err);
+            var publication = try driver.drive(a, .none, startQuantum(driver, null));
             defer a.free(publication.outcome);
             var storable = true;
             errdefer if (storable) self.namespace.fence();
@@ -649,11 +648,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) anyerror {
             store(self).rollback();
             driver.reject(certified) catch |err| return err;
-            return startRefused(self, evaluator.Driver.failure(decision.refused.origin.cut.cause));
-        }
-        fn startRefused(self: *Self, err: anyerror) anyerror {
-            if (self.certifier) |owner| owner.settleArrivals() catch |failed| return failed;
-            return err;
+            return evaluator.Driver.failure(decision.refused.origin.cut.cause);
         }
         const WorkIdentity = struct {
             namespace: state.Digest,
