@@ -1113,6 +1113,167 @@ test "native_certification. a lost resident surrenders a transiently refused sel
     try busySelectionExit(.lose);
 }
 
+test "native_certification. a discarded driver refuses to be lost" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("lost-ended"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const image = fixture.application.image;
+    const guest = try evaluator.Program.open(a, service.roots.host(), image, .core);
+    defer expectCleanup(guest.close());
+    const input = try protean.contracts.encodeOwned(Types.Input, a, text("lost-ended"));
+    defer a.free(input);
+    const driver = try evaluator.Driver.start(
+        a,
+        guest,
+        .{ .initial_args = input },
+        service.execution(omitted_subject, 1),
+    );
+    defer expectCleanup(driver.destroy());
+    try driver.discard();
+    try std.testing.expectError(error.InvalidState, driver.lose());
+}
+
+const SurrenderFault = struct {
+    inner: evaluator.Certifier,
+    selected: u32 = 0,
+    surrendered: u32 = 0,
+
+    fn certifier(self: *SurrenderFault) evaluator.Certifier {
+        return .{
+            .context = self,
+            .select = select,
+            .surrender = surrender,
+            .reserve_refusal = reserve,
+            .refuse = refuse,
+        };
+    }
+    fn of(context: *anyopaque) *SurrenderFault {
+        return @ptrCast(@alignCast(context));
+    }
+    fn select(
+        context: *anyopaque,
+        subject: evaluator.Subject,
+        pair: Certification.Pair,
+        source: evaluator.Source,
+    ) anyerror!evaluator.CaptureSelection {
+        const self = of(context);
+        self.selected += 1;
+        return self.inner.select(self.inner.context, subject, pair, source);
+    }
+    fn surrender(context: *anyopaque, _: evaluator.Subject, _: Certification.Key) anyerror!void {
+        of(context).surrendered += 1;
+        return error.OutOfMemory;
+    }
+    fn reserve(context: *anyopaque) anyerror!void {
+        const self = of(context);
+        return self.inner.reserve_refusal(self.inner.context);
+    }
+    fn refuse(
+        context: *anyopaque,
+        subject: evaluator.Subject,
+        revision: u64,
+        refusal: evaluator.Refusal,
+        source: evaluator.Source,
+    ) anyerror!void {
+        const self = of(context);
+        return self.inner.refuse(self.inner.context, subject, revision, refusal, source);
+    }
+};
+
+test "native_certification. a restarted driver whose surrender fails returns the failure" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    const root = try fixture.path("restart-surrender");
+    var namespace = try native.Namespace.open(a, std.testing.io, root);
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const input = try protean.contracts.encodeOwned(Types.Input, a, text("restart-surrender"));
+    defer a.free(input);
+    var fault: SurrenderFault = .{ .inner = service.certifier.?.certifier() };
+    const execution: evaluator.Execution = .{ .certified = .{
+        .certifier = fault.certifier(),
+        .subject = omitted_subject,
+        .revision = 1,
+    } };
+    const restarted = evaluator.Driver.openRestarted(
+        a,
+        service.roots.host(),
+        fixture.application.image,
+        .{ .initial_args = input },
+        null,
+        .{ .control = .{ .reply = "unsolicited" }, .quantum = 256 },
+        execution,
+    );
+    std.debug.print("restarted surrender: selected={} surrendered={}\n", .{
+        fault.selected,
+        fault.surrendered,
+    });
+    if (restarted) |driver| {
+        defer expectCleanup(driver.destroy());
+        defer expectCleanup(driver.discard());
+        return error.AdvanceAccepted;
+    } else |_| {}
+    try std.testing.expect(fault.selected > 0);
+    try std.testing.expect(fault.surrendered > 0);
+}
+
+var start_fault: u32 = 0;
+
+fn failStartRefusal(_: *Store, transition: []const u8) anyerror!void {
+    if (evaluator.refusals.fired == 0 or start_fault != 0) return;
+    if (!std.mem.eql(u8, transition, "certification.refusal")) return;
+    start_fault += 1;
+    return error.InjectedFault;
+}
+
+test "native_certification. a start refusal whose settlement fails keeps its record" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const task = (try service.submit(scratch, "parent", .{ 25, 5 })).receipt.task;
+    const document = try native.source_records.encode(
+        scratch,
+        try workspace_sources.listLength(&owned.builder),
+    );
+    var diagnostic: native.program_construction.Diagnostic = .{};
+    const program = try service.workspaceBuild(scratch, "build", task, document, &diagnostic);
+    const input = try scratch.alloc(u8, 32 * 9 + 1);
+    var writer: horos.data.wire.Writer = .{ .output = input };
+    for (0..32) |index| {
+        try writer.natural(1);
+        try writer.fixed(u64, @intCast(index));
+    }
+    try writer.natural(0);
+    defer evaluator.refusals = .{};
+    evaluator.refusals = .{ .cause = .producer, .times = 1 };
+    start_fault = 0;
+    namespace.store.observe_transition = failStartRefusal;
+    defer namespace.store.observe_transition = null;
+    const id = program.receipt.workspace.?;
+    try std.testing.expectError(
+        error.InjectedFault,
+        service.workspaceStart(scratch, "start", task, id, input, .{}),
+    );
+    try std.testing.expectEqual(1, evaluator.refusals.fired);
+    try std.testing.expectEqual(1, start_fault);
+}
+
 test "native_certification. an adaptive refusal whose key a writer clears keeps its job" {
     const a = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
@@ -3777,6 +3938,76 @@ test "native_certification. a refused parked work turn's settled key leaves the 
     try std.testing.expectEqual(1, settled);
     const after = try owner.pairState(attemptPair(parked.attempt));
     try std.testing.expectEqual(prior.ordinal + 2, after.ordinal);
+}
+
+test "native_certification. a refused work's turn cancelled after its pair's fence reruns" {
+    try refusedParkedControl(true, .{ .cancel = .{ .bytes = "stop" } }, true);
+}
+
+test "native_certification. a refused work's turn cancelled without a fence is abandoned" {
+    try refusedParkedControl(false, .{ .cancel = .{ .bytes = "stop" } }, false);
+}
+
+test "native_certification. a refused work's turn advanced after its pair's fence reruns" {
+    try refusedParkedControl(true, .advance, true);
+}
+
+fn refusedParkedControl(fenced: bool, command: native.workspace.Command, reruns: bool) !void {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const parked = try parkWorkspaceTurn(&service, &owned);
+    defer evaluator.kosmos_refusals = .{};
+    evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .times = 1 };
+    for (0..64) |_| {
+        if (evaluator.kosmos_refusals.fired != 0) break;
+        try pumpWork(&service, scratch, try parkedWork(&service, scratch, parked));
+    } else return error.TurnNotRefused;
+    const refused = (try service.workspaceWork(scratch, parked.task, parked.work)).value;
+    try std.testing.expectEqual(.publication_refused, refused.blocker.?);
+    try std.testing.expectEqual(.deterministic, refused.cut.?.class.?);
+    try std.testing.expect(refused.outer_operation != null);
+    if (fenced) {
+        try namespace.store.begin();
+        try service.certifier.?.importFence(attemptPair(parked.attempt), .{});
+        try namespace.commit("certification.test-fence");
+    }
+    _ = try service.workspaceControl(
+        scratch,
+        "refused-turn-control",
+        parked.task,
+        parked.work,
+        refused.execution_revision,
+        refused.control_revision,
+        command,
+    );
+    const after = (try service.workspaceWork(scratch, parked.task, parked.work)).value;
+    std.debug.print("refused turn control {s}: outcome={s} applied={} pending={} cut={} " ++
+        "execution={d}->{d}\n", .{
+        @tagName(command),
+        @tagName(after.outcome_kind),
+        after.cancellation_applied,
+        after.outer_operation != null,
+        after.cut != null,
+        refused.execution_revision,
+        after.execution_revision,
+    });
+    try std.testing.expectEqual(reruns, rerunsWorkTurn(refused, after));
+}
+
+fn rerunsWorkTurn(refused: native.workspace.Work, after: native.workspace.Work) bool {
+    if (after.cancellation_applied) return false;
+    if (after.terminal()) return after.outcome_kind != .cancelled;
+    const pending = after.outer_operation orelse return true;
+    return contracts.eql(pending.control, refused.outer_operation.?.control);
 }
 
 test "native_certification. a work turn deferred at its gate keeps its parked attempt" {
