@@ -191,7 +191,7 @@ pub const Certifier = struct {
     surrender: ?*const fn (*anyopaque, Subject, Certification.Key) anyerror!void = null,
     release: ?*const fn (*anyopaque, Certification.Key) void = null,
     reserve_refusal: *const fn (*anyopaque) anyerror!void,
-    refuse: *const fn (*anyopaque, Subject, Refusal, Source) anyerror!void,
+    refuse: *const fn (*anyopaque, Subject, u64, Refusal, Source) anyerror!void,
 };
 pub const Certified = struct {
     pair: Certification.Pair,
@@ -212,7 +212,7 @@ pub fn transient(err: anyerror) bool {
         else => false,
     };
 }
-pub const Owned = struct { certifier: Certifier, subject: Subject };
+pub const Owned = struct { certifier: Certifier, subject: Subject, revision: u64 };
 pub const Execution = union(enum) {
     certified: Owned,
     reference,
@@ -1200,7 +1200,9 @@ pub const Driver = opaque {
         else
             return;
         owner.omission = null;
-        try owned.certifier.refuse(owned.certifier.context, owned.subject, refusal, self.source());
+        const certifier = owned.certifier;
+        const subject = owned.subject;
+        try certifier.refuse(certifier.context, subject, owned.revision, refusal, self.source());
     }
     fn forfeit(self: *Driver) !void {
         const armed = self.storage().armed orelse return;
@@ -1213,6 +1215,9 @@ pub const Driver = opaque {
     }
     pub fn omission(self: *Driver) ?Omission {
         return self.storage().omission;
+    }
+    pub fn revise(self: *Driver, revision: u64) void {
+        if (self.storage().owned) |*owned| owned.revision = revision;
     }
     pub fn attemptOpen(self: *Driver) bool {
         return self.storage().armed != null;
@@ -1696,6 +1701,11 @@ pub const Root = opaque {
     }
     pub fn runtimeBytes(self: *Root, a: std.mem.Allocator) ![]u8 {
         return self.storage().driver.runtimeBytes(a);
+    }
+    pub fn revise(self: *Root, revision: u64) void {
+        const owner = self.storage();
+        if (owner.owned) |*owned| owned.revision = revision;
+        owner.driver.revise(revision);
     }
     pub fn attemptOpen(self: *Root) bool {
         return self.storage().driver.attemptOpen();
@@ -2395,7 +2405,7 @@ const SkippedCapture = struct {
         return .skipped;
     }
     fn reserve(_: *anyopaque) anyerror!void {}
-    fn refuse(_: *anyopaque, _: Subject, _: Refusal, _: Source) anyerror!void {}
+    fn refuse(_: *anyopaque, _: Subject, _: u64, _: Refusal, _: Source) anyerror!void {}
 };
 
 test "a core turn of a direct program plans its capture on the core reference" {
@@ -2412,7 +2422,7 @@ test "a core turn of a direct program plans its capture on the core reference" {
         .select = SkippedCapture.select,
         .reserve_refusal = SkippedCapture.reserve,
         .refuse = SkippedCapture.refuse,
-    }, .subject = .{ .task = @splat(3) } };
+    }, .subject = .{ .task = @splat(3) }, .revision = 1 };
     const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
     const driver = try Driver.startReference(a, program, instance, .{ .certified = owned });
     defer driver.destroy() catch |err| {
@@ -2469,7 +2479,7 @@ const CountedCapture = struct {
     fn reserve(context: *anyopaque) anyerror!void {
         counted(context).reserved += 1;
     }
-    fn refuse(context: *anyopaque, _: Subject, _: Refusal, _: Source) anyerror!void {
+    fn refuse(context: *anyopaque, _: Subject, _: u64, _: Refusal, _: Source) anyerror!void {
         counted(context).refused += 1;
     }
 };
@@ -2483,7 +2493,11 @@ test "a physical failure drops an armed capture as an omission and reserves its 
     };
     const program = launched.roots.storage().program;
     var capture: CountedCapture = .{};
-    const owned: Owned = .{ .certifier = capture.certifier(), .subject = .{ .task = @splat(4) } };
+    const owned: Owned = .{
+        .certifier = capture.certifier(),
+        .subject = .{ .task = @splat(4) },
+        .revision = 1,
+    };
     const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
     const driver = try Driver.startReference(a, program, instance, .{ .certified = owned });
     defer driver.destroy() catch |err| {
@@ -2520,7 +2534,11 @@ test "a transient failure keeps an armed capture until a retired driver surrende
     };
     const program = launched.roots.storage().program;
     var capture: CountedCapture = .{};
-    const owned: Owned = .{ .certifier = capture.certifier(), .subject = .{ .task = @splat(4) } };
+    const owned: Owned = .{
+        .certifier = capture.certifier(),
+        .subject = .{ .task = @splat(4) },
+        .revision = 1,
+    };
     const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
     const driver = try Driver.startReference(a, program, instance, .{ .certified = owned });
     defer driver.destroy() catch |err| {
@@ -2604,7 +2622,11 @@ fn expectLostRoot(
     loss: Loss,
 ) !void {
     var capture = lossCapture(loss);
-    const owned: Owned = .{ .certifier = capture.certifier(), .subject = .{ .task = @splat(5) } };
+    const owned: Owned = .{
+        .certifier = capture.certifier(),
+        .subject = .{ .task = @splat(5) },
+        .revision = 1,
+    };
     const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
     const root = switch (origin) {
         .program => try launched.roots.start(a, @splat(5), instance, .{ .certified = owned }),
@@ -2640,7 +2662,11 @@ fn expectLostRoot(
 
 fn expectLostDriver(a: std.mem.Allocator, launched: Launched, loss: Loss) !void {
     var capture = lossCapture(loss);
-    const owned: Owned = .{ .certifier = capture.certifier(), .subject = .{ .task = @splat(6) } };
+    const owned: Owned = .{
+        .certifier = capture.certifier(),
+        .subject = .{ .task = @splat(6) },
+        .revision = 1,
+    };
     const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
     const roots = launched.roots.storage();
     const driver = try Driver.startReference(a, roots.program, instance, .{ .certified = owned });

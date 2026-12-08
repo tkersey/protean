@@ -444,9 +444,11 @@ pub fn Service(comptime Types: type) type {
             if (subject.work != null or subject.residual != null) return false;
             return owner.verifying(subject.task);
         }
-        pub fn execution(self: *Self, subject: evaluator.Subject) evaluator.Execution {
+        pub fn execution(self: *Self, subject: evaluator.Subject, next: u64) evaluator.Execution {
             const owner = self.certifier orelse return .reference;
-            return .{ .certified = .{ .certifier = owner.certifier(), .subject = subject } };
+            const owned: evaluator.Owned =
+                .{ .certifier = owner.certifier(), .subject = subject, .revision = next };
+            return .{ .certified = owned };
         }
         pub fn certifyDue(self: *Self) !bool {
             const owner = self.certifier orelse return false;

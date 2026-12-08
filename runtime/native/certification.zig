@@ -932,6 +932,7 @@ const Pending = struct {
         refusal: struct {
             allocator: std.mem.Allocator,
             pair: Pair,
+            revision: u64,
             arrival: Arrival,
             image: state.Digest,
         },
@@ -957,7 +958,7 @@ const Pending = struct {
             .refusal => |refusal| {
                 if (try self.owner.record(
                     self.subject,
-                    0,
+                    refusal.revision,
                     refusal.pair,
                     .unobserved,
                     refusal.arrival,
@@ -1018,6 +1019,7 @@ const ArrivalRow = extern struct {
     bytes: u64 = 0,
     position: u64 = 0,
     image: state.Digest = @splat(0),
+    revision: u64 = 0,
 
     fn encode(entry: *Pending, spool: *CaptureSpool) !ArrivalRow {
         var row: ArrivalRow = .{
@@ -1031,6 +1033,7 @@ const ArrivalRow = extern struct {
             .surrender => |key| row.key = .of(key),
             .refusal => |*refusal| {
                 row.image = refusal.image;
+                row.revision = refusal.revision;
                 row.pair = .of(refusal.pair);
                 switch (refusal.arrival) {
                     .missing => |reason| row.kind = switch (reason) {
@@ -1097,6 +1100,7 @@ const ArrivalRow = extern struct {
         return .{ .owner = owner, .subject = subject, .action = .{ .refusal = .{
             .allocator = owner.allocator,
             .pair = pair,
+            .revision = row.revision,
             .image = row.image,
             .arrival = arrival,
         } } };
@@ -3219,6 +3223,7 @@ pub const Owner = struct {
     fn refuseAttempt(
         context: *anyopaque,
         subject: Subject,
+        revision: u64,
         refused: evaluator.Refusal,
         source: Source,
     ) !void {
@@ -3237,6 +3242,7 @@ pub const Owner = struct {
             .action = .{ .refusal = .{
                 .allocator = self.allocator,
                 .pair = pair,
+                .revision = revision,
                 .arrival = arrival,
                 .image = source.image.digest,
             } },

@@ -12970,7 +12970,7 @@ fn handTurn(
         service.allocator,
         id,
         .{ .state = checkpoint },
-        service.execution(.{ .task = id }),
+        service.execution(.{ .task = id }, saved.value.execution_revision + 1),
     );
     const control: protocol.Control =
         if (saved.value.outcome_kind == .yielded) .resume_yield else .none;
@@ -13390,6 +13390,26 @@ test "root cut refusal: a cancel retires a blocked transient turn's key without 
         try std.testing.expect(!contracts.eql(chosen.key, held.key));
     for (try owner.jobs(fixture.frame)) |job|
         try std.testing.expect(!contracts.eql(job.key, held.key));
+}
+
+test "root cut refusal: a deterministic one settles its job under the refused turn's revision" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try refusedOwner(&fixture, .{ .kosmos = error.InvalidInput }, 1);
+    const held = try heldAttempt(&fixture, id);
+    const blocked = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(1, injectedFired());
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    var refused: ?native.certification.Job = null;
+    for (try fixture.service.certifier.?.jobs(fixture.frame)) |job| {
+        if (!contracts.eql(job.key, held.key)) continue;
+        try std.testing.expectEqual(null, refused);
+        refused = job;
+    }
+    try std.testing.expectEqual(.refusal, refused.?.outcome);
+    try std.testing.expectEqual(held.before.ordinal + 1, refused.?.ordinal);
+    try std.testing.expectEqual(blocked.execution_revision + 1, refused.?.revision);
 }
 
 test "root cut refusal: transient ones block after three tries and refuse a resume after eight" {

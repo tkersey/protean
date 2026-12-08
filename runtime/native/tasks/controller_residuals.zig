@@ -654,6 +654,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(control_bytes);
             var control = try contracts.decodeOwned(data.invocation.Control, a, control_bytes);
             defer control.deinit();
+            const revision = try std.math.add(u64, value.execution_revision, 1);
             return evaluator.Driver.openRestarted(
                 self.allocator,
                 self.recordingHost().package(),
@@ -661,7 +662,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .state = checkpoint },
                 runtime,
                 .{ .control = control.value, .quantum = pending.guest_quantum },
-                self.execution(.{ .task = parent.id, .work = value.id }),
+                self.execution(.{ .task = parent.id, .work = value.id }, revision),
             );
         }
         fn residualResident(
@@ -678,6 +679,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return active.driver.work;
                 try retire(self, a);
             }
+            const revision = try std.math.add(u64, value.execution_revision, 1);
             const binding = try controllerBinding(self, a, parent, value.controller);
             const image = try store(self).objectContent(a, binding.image, null);
             defer a.free(image.bytes);
@@ -723,7 +725,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .{ .context = &owner, .claim = Owner.claim },
                     attempt,
                     pending.omission,
-                    self.execution(.{ .task = parent.id, .work = value.id }),
+                    self.execution(.{ .task = parent.id, .work = value.id }, revision),
                 );
             } else blk: {
                 const checkpoint = try store(self).object(a, value.checkpoint, null);
@@ -734,7 +736,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     image,
                     .{ .state = checkpoint },
                     runtime,
-                    self.execution(.{ .task = parent.id, .work = value.id }),
+                    self.execution(.{ .task = parent.id, .work = value.id }, revision),
                 );
             };
             Lifecycle.install(self, .{
@@ -1022,6 +1024,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try residualProgressEvent(self, a, &value, residual);
             try persist(self, a, value, parent.revision, "controller.residual", .preserve);
             self.active.?.execution_revision = residual.execution_revision;
+            self.active.?.driver.revise(try std.math.add(u64, residual.execution_revision, 1));
             if (terminal) {
                 subjectRemove(self, .{ .task = task_id, .residual = id });
                 std.debug.assert(self.active.?.driver.work == driver);

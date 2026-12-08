@@ -475,6 +475,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (self.active) |*active| {
                 active.outer_operation = null;
                 active.execution_revision = value.execution_revision;
+                active.driver.revise(try std.math.add(u64, value.execution_revision, 1));
             }
             if (value.terminal()) try settleTerminalRoot(self, a, value);
             return .progressed;

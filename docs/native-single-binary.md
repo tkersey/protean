@@ -473,8 +473,9 @@ a restart abandons the unissued remainder.
 
 The namespace records a missed probationary capture or a dropped refusal with
 the pair and its settlement ordinal in the same transaction. The row identifies the task, optional work, revision, outcome,
-obligation, reason and replay estimate. When capture bytes existed, the row also
-retains the attempt key and original byte count. The operator report keeps the
+obligation, reason and replay estimate. A refused turn's row, like its job, carries
+the revision its publication would have carried. When capture bytes existed, the
+row also retains the attempt key and original byte count. The operator report keeps the
 chronological first-32 counters and reports publications and refusals across the
 entire probation window, including separate compared and omitted counts.
 Later comparisons can complete the 32 captures while the chronological first-32

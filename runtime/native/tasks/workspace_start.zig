@@ -18,6 +18,7 @@ const StartDelegation = task_types.StartDelegation;
 const Work = task_types.Work;
 const operation = task_types.operation;
 const same = task_types.same;
+const start_revision: u64 = 1;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -406,6 +407,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .work = prior.*.id,
             });
             self.active.?.execution_revision = saved.execution_revision;
+            self.active.?.driver.revise(try std.math.add(u64, saved.execution_revision, 1));
             return admitted;
         }
         fn workspaceInitialWork(
@@ -430,7 +432,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .checkpoint = undefined,
                 .outcome = undefined,
                 .outcome_kind = .progressed,
-                .execution_revision = 1,
+                .execution_revision = start_revision,
                 .native_publication_nanoseconds = native_ns,
                 .control_revision = 1,
                 .schedule = .parked,
@@ -584,7 +586,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: state.Digest,
         ) !Admission {
             const subject: evaluator.Subject = .{ .task = start.task_id, .work = id };
-            const execution = self.execution(subject);
+            const execution = self.execution(subject, start_revision);
             const driver = try workspaceStartDriver(self, a, start, id, image, execution);
             errdefer if (!store(self).fenced) kosmos.Scope.unrecorded(retire, .{ self, a }) catch
                 self.namespace.fence();

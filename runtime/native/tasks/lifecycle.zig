@@ -349,6 +349,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer a.free(image.bytes);
                 const attempt = try openAttempt(self, a, operation_value.attempt);
                 defer if (attempt) |held| a.free(held.record);
+                const revision = try std.math.add(u64, value.execution_revision, 1);
                 break :restored try self.roots.restore(
                     self.allocator,
                     value.id,
@@ -363,7 +364,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .omission = operation_value.omission,
                         .attempt = attempt,
                     },
-                    self.execution(.{ .task = value.id }),
+                    self.execution(.{ .task = value.id }, revision),
                 );
             } else restored: {
                 const checkpoint = try store(self).object(a, value.checkpoint, null);

@@ -84,7 +84,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(execution_input);
             const root = try self.roots.start(self.allocator, task_id, .{
                 .initial_args = execution_input,
-            }, self.execution(.{ .task = task_id }));
+            }, self.execution(.{ .task = task_id }, 0));
             Lifecycle.install(self, .{
                 .task = task_id,
                 .execution_revision = 0,
@@ -109,6 +109,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try owner.admit(task_id);
                 const certified = publication.certified;
                 try owner.settle(.{ .task = task_id }, 0, certified, root.source(), null);
+                root.revise(1);
             }
             return persistSubmittedTask(
                 self,

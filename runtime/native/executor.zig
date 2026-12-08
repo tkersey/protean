@@ -61,6 +61,7 @@ pub const root_outward = [_]Outward{
     .{ .name = "complete", .payload = Turned },
     .{ .name = "awaitingPublication", .payload = bool, .pending = true },
     .{ .name = "attemptOpen", .payload = bool, .pending = true },
+    .{ .name = "revise", .payload = void },
     .{ .name = "live", .payload = bool, .pending = true },
     .{ .name = "retainTurn", .payload = Suspension },
     .{ .name = "source", .payload = Source },

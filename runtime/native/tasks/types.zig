@@ -497,6 +497,13 @@ pub const Resident = union(enum) {
     root: *evaluator.Root,
     work: *evaluator.Driver,
 
+    pub fn revise(self: Resident, revision: u64) void {
+        switch (self) {
+            .root => |root| root.revise(revision),
+            .work => |driver| driver.revise(revision),
+        }
+    }
+
     pub fn attemptOpen(self: Resident) bool {
         return switch (self) {
             .root => |root| root.attemptOpen(),

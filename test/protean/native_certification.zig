@@ -2220,7 +2220,7 @@ fn overlapProbation(service: anytype, guest: *evaluator.Program) !certification.
         a,
         guest,
         .{ .initial_args = input },
-        service.execution(early_subject),
+        service.execution(early_subject, 1),
     );
     defer expectCleanup(early.destroy());
     defer expectCleanup(early.discard());
@@ -2304,7 +2304,7 @@ fn heldBesidePending(service: anytype, guest: *evaluator.Program) !void {
     const input = try protean.contracts.encodeOwned(Types.Input, a, text("held"));
     defer a.free(input);
     const subject: certification.Subject = .{ .task = @splat(94) };
-    const execution = service.execution(subject);
+    const execution = service.execution(subject, 1);
     const driver = try evaluator.Driver.start(a, guest, .{ .initial_args = input }, execution);
     defer expectCleanup(driver.destroy());
     defer expectCleanup(driver.discard());
@@ -2497,7 +2497,7 @@ fn drainProbationRefusals(fixture: *IdentityFixture, path: []const u8) !void {
         const key = (try owner.lease());
         const captured = try parent.dupe(u8, "refused-capture");
         try certifier.reserve_refusal(certifier.context);
-        try certifier.refuse(certifier.context, .{ .task = @splat(9) }, .{ .captured = .{
+        try certifier.refuse(certifier.context, .{ .task = @splat(9) }, 1, .{ .captured = .{
             .key = key,
             .pair = pair,
             .record = captured,
@@ -3246,7 +3246,7 @@ fn publishUnderPressure(
         a,
         guest,
         .{ .initial_args = input },
-        service.execution(omitted_subject),
+        service.execution(omitted_subject, 1),
     );
     defer expectCleanup(driver.destroy());
     defer expectCleanup(driver.discard());
@@ -3304,7 +3304,7 @@ fn splitTurn(service: anytype, guest: *evaluator.Program, comptime probationary:
         a,
         guest,
         .{ .initial_args = input },
-        service.execution(omitted_subject),
+        service.execution(omitted_subject, 1),
     );
     defer expectCleanup(driver.destroy());
     defer expectCleanup(driver.discard());
@@ -3400,7 +3400,7 @@ fn omittedRefusal(service: anytype, guest: *evaluator.Program) !void {
         a,
         guest,
         .{ .initial_args = input },
-        service.execution(omitted_subject),
+        service.execution(omitted_subject, 1),
     );
     defer expectCleanup(driver.destroy());
     defer expectCleanup(driver.discard());
@@ -3435,12 +3435,81 @@ fn omittedRefusal(service: anytype, guest: *evaluator.Program) !void {
     try std.testing.expectEqual(.probation, row.obligation);
     try std.testing.expectEqual(omitted_subject.task, row.task);
     try std.testing.expectEqual(omitted_subject.work.?, row.work);
+    try std.testing.expectEqual(1, row.revision);
     try std.testing.expectEqual(0, row.bytes);
     try std.testing.expect(row.key.empty());
 }
 
 test "native_certification. an unarmed probation refusal keeps its ordinal and omission" {
     try withGuestProgram(omittedRefusal);
+}
+
+fn pinVacantSlots(service: anytype) !void {
+    const owner = service.certifier.?;
+    const source = service.roots.source();
+    for (0..certification.program_capacity) |index| {
+        var artifact: [32]u8 = @splat(0xee);
+        artifact[0] = @intCast(index);
+        if (!try owner.register(artifact, source)) return;
+        try occupy(service.namespace, artifact, source.image.digest, index);
+    }
+    return error.SlotsNeverFilled;
+}
+
+fn refusedWorkTurn(pinned: bool) !void {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const started = try startWorkspace(&service, &owned, scratch);
+    try advanceListWork(&service, scratch, started);
+    const before = try service.workspaceWork(scratch, started.task, started.work);
+    if (pinned) {
+        _ = try drain(&service);
+        try pinVacantSlots(&service);
+    }
+    defer evaluator.kosmos_refusals = .{};
+    evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .times = 1 };
+    _ = service.workspacePump(scratch, "refused", started.task, .{
+        .expected = .{
+            .work = try workspace_support.workspaceRef(scratch, .work, started.work),
+            .execution_revision = before.value.execution_revision,
+            .control_revision = before.value.control_revision,
+        },
+    }) catch |err| if (err != error.PublicationRefused) return err;
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    const revision = before.value.execution_revision + 1;
+    var refusals: usize = 0;
+    if (pinned) {
+        const kind = @backingInt(certification.Kind.overflow);
+        for (try namespace.store.certifications(scratch, kind)) |raw| {
+            const row = std.mem.bytesToValue(certification.Overflow, raw);
+            if (row.outcome != .refusal or !contracts.eql(row.work, started.work)) continue;
+            try std.testing.expectEqual(.no_program_slot, row.boundary);
+            try std.testing.expectEqual(revision, row.revision);
+            refusals += 1;
+        }
+    } else for (try service.certifier.?.jobs(scratch)) |job| {
+        if (job.outcome != .refusal or !contracts.eql(job.work, started.work)) continue;
+        try std.testing.expectEqual(revision, job.revision);
+        refusals += 1;
+    }
+    try std.testing.expectEqual(1, refusals);
+}
+
+test "native_certification. a refused work turn's job carries the turn's revision" {
+    try refusedWorkTurn(false);
+}
+
+test "native_certification. a dropped work refusal's omission carries the turn's revision" {
+    try refusedWorkTurn(true);
 }
 
 fn persistedSlotPressure(recover: bool) !void {
@@ -4509,7 +4578,7 @@ test "native_certification. a driver executes rewritten code only under a certif
     defer frame.deinit();
     const checkpoint = try admittedCheckpoint(&service, frame.allocator());
     const subject: certification.Subject = .{ .task = @splat(11) };
-    const certified = try drivenPair(&service, &fixture, checkpoint, service.execution(subject));
+    const certified = try drivenPair(&service, &fixture, checkpoint, service.execution(subject, 1));
     try std.testing.expect(certified != null);
     try std.testing.expectEqual(null, try drivenPair(&service, &fixture, checkpoint, .reference));
 }
@@ -4534,7 +4603,7 @@ test "a fence committed by import, then the fenced pair is armed or reopened" {
     try namespace.commit("certification.test-fence");
     const prior = try owner.pairState(pair);
     try std.testing.expectEqual(null, try drivenPair(&service, &fixture, checkpoint, .parked));
-    const execution = service.execution(.{ .task = @splat(11) });
+    const execution = service.execution(.{ .task = @splat(11) }, 1);
     try std.testing.expectEqual(null, try drivenPair(&service, &fixture, checkpoint, execution));
     const published = try owner.pairState(pair);
     try std.testing.expectEqual(prior.ordinal, published.ordinal);
@@ -4722,6 +4791,7 @@ test "native_certification. a fenced guarded request compares its stored segment
 
 const RefusalLimit = enum { pending_capture_capacity, probation_refusal_envelope };
 const excess_refusals = 6;
+const scheduled_revision: u64 = 7;
 
 fn overflowSchedule(
     service: *IdentityFixture.Service,
@@ -4753,7 +4823,7 @@ fn overflowSchedule(
         const captured = try std.testing.allocator.alloc(u8, ordinal);
         @memset(captured, 0x3c);
         const subject: certification.Subject = .{ .task = @splat(9), .work = @splat(19) };
-        try certifier.refuse(certifier.context, subject, .{ .captured = .{
+        try certifier.refuse(certifier.context, subject, scheduled_revision, .{ .captured = .{
             .key = key,
             .pair = pair,
             .record = captured,
@@ -4828,7 +4898,7 @@ fn capturedRefusal(
         return error.ExpectedSemanticRefusal;
     } else |err| try std.testing.expectEqual(error.InvalidState, native.kosmos.Scope.code(err));
     const bytes = (try Certification.takeRecord(owner.host, resident, a, key)).?;
-    try certifier.refuse(certifier.context, adaptive_subject, .{ .captured = .{
+    try certifier.refuse(certifier.context, adaptive_subject, 1, .{ .captured = .{
         .key = key,
         .pair = pair,
         .record = bytes,
@@ -4938,7 +5008,8 @@ fn missingRefusal(
 ) !void {
     const certifier = owner.certifier();
     try certifier.reserve_refusal(certifier.context);
-    try certifier.refuse(certifier.context, .{ .task = @splat(index) }, .{ .missing = .{
+    const revision = @as(u64, index) + 1;
+    try certifier.refuse(certifier.context, .{ .task = @splat(index) }, revision, .{ .missing = .{
         .pair = pair,
         .reason = .key_lease_unavailable,
     } }, source);
@@ -4992,6 +5063,7 @@ test "native_certification. missing refusals bound resident metadata and keep th
         const row = std.mem.bytesToValue(certification.Overflow, raw);
         try std.testing.expectEqual(@as([16]u8, @splat(@intCast(i))), row.task);
         try std.testing.expectEqual(.key_lease_unavailable, row.boundary);
+        try std.testing.expectEqual(i + 1, row.revision);
     }
 }
 
@@ -5037,7 +5109,7 @@ fn expectDurableOverflows(boundary: RefusalLimit) !void {
         try std.testing.expectEqual(@as([16]u8, @splat(9)), row.task);
         try std.testing.expectEqual(1, row.has_work);
         try std.testing.expectEqual(@as([32]u8, @splat(19)), row.work);
-        try std.testing.expectEqual(0, row.revision);
+        try std.testing.expectEqual(scheduled_revision, row.revision);
         try std.testing.expectEqual(ordinal, row.ordinal);
         try std.testing.expectEqual(index, row.bytes);
         try std.testing.expectEqual(certification.estimate_default, row.estimate);
@@ -5084,7 +5156,7 @@ test "native_certification. retrying a selected refusal settlement preserves one
     try namespace.store.begin();
     defer namespace.store.rollback();
     try certifier.reserve_refusal(certifier.context);
-    try certifier.refuse(certifier.context, subject, .{ .captured = .{
+    try certifier.refuse(certifier.context, subject, 1, .{ .captured = .{
         .key = key,
         .pair = pair,
         .record = try a.dupe(u8, "invalid-capture"),
@@ -6070,7 +6142,7 @@ fn readmitRefusal(service: *IdentityFixture.Service, overflow: u64) !void {
     const certifier = owner.certifier();
     const key = (try owner.lease());
     try certifier.reserve_refusal(certifier.context);
-    try certifier.refuse(certifier.context, .{ .task = @splat(9) }, .{ .captured = .{
+    try certifier.refuse(certifier.context, .{ .task = @splat(9) }, 1, .{ .captured = .{
         .key = key,
         .pair = pair,
         .record = try std.testing.allocator.dupe(u8, "retained"),
@@ -6116,7 +6188,7 @@ test "native_certification. staging a full arrival queue makes room for another 
     defer namespace.store.rollback();
     for (keys) |key| {
         try certifier.reserve_refusal(certifier.context);
-        try certifier.refuse(certifier.context, adaptive_subject, .{ .captured = .{
+        try certifier.refuse(certifier.context, adaptive_subject, 1, .{ .captured = .{
             .key = key,
             .pair = pair,
             .record = try a.dupe(u8, "refused"),

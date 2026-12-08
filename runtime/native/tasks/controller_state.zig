@@ -215,12 +215,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value: state.Task,
             instance: data.invocation.Instance,
         ) !*evaluator.Root {
+            const revision = try std.math.add(u64, value.execution_revision, 1);
             if (try programRoot(self, a, value))
                 return self.roots.start(
                     self.allocator,
                     value.id,
                     instance,
-                    self.execution(.{ .task = value.id }),
+                    self.execution(.{ .task = value.id }, revision),
                 );
             const reference = try rootImage(self, a, value);
             const image = try store(self).objectContent(a, reference, null);
@@ -234,7 +235,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 image,
                 instance,
                 runtime,
-                self.execution(.{ .task = value.id }),
+                self.execution(.{ .task = value.id }, revision),
             );
         }
         pub fn referenceRootDriver(

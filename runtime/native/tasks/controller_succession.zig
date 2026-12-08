@@ -440,13 +440,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 reference,
             );
             defer @import("types.zig").releaseRuntime(host, runtime);
+            const revision = try std.math.add(u64, parent.revision, 1);
             const driver = evaluator.Driver.openSelected(
                 self.allocator,
                 host.package(),
                 image,
                 .{ .initial_args = input },
                 runtime,
-                self.execution(.{ .task = parent.id, .work = operation_value.id }),
+                self.execution(.{ .task = parent.id, .work = operation_value.id }, revision),
             ) catch |err| return controllerPreparationFailure(
                 self,
                 a,

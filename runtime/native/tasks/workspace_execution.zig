@@ -283,6 +283,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 null,
                 pending,
             );
+            const revision = try std.math.add(u64, value.execution_revision, 1);
             if (try Lifecycle.fencedAttempt(self, pending.attempt)) {
                 const checkpoint = try store(self).object(a, value.checkpoint, null);
                 defer a.free(checkpoint);
@@ -298,7 +299,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .{ .state = checkpoint },
                     runtime,
                     .{ .control = control.value, .quantum = pending.guest_quantum },
-                    self.execution(.{ .task = value.task, .work = value.id }),
+                    self.execution(.{ .task = value.task, .work = value.id }, revision),
                 );
             }
             const bytes = try store(self).object(a, pending.capsule, null);
@@ -338,7 +339,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
                 attempt,
                 pending.omission,
-                self.execution(.{ .task = value.task, .work = value.id }),
+                self.execution(.{ .task = value.task, .work = value.id }, revision),
             );
         }
         pub fn workspaceResident(
@@ -362,6 +363,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     )) return active.driver.work;
                 try retire(self, a);
             }
+            const revision = try std.math.add(u64, value.execution_revision, 1);
             var artifact = try self.workspaceProgram(a, value.task, value.program);
             defer artifact.deinit();
             const image =
@@ -394,7 +396,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     image,
                     .{ .state = checkpoint },
                     runtime,
-                    self.execution(.{ .task = value.task, .work = value.id }),
+                    self.execution(.{ .task = value.task, .work = value.id }, revision),
                 );
             Lifecycle.install(self, .{
                 .task = value.task,
@@ -1893,6 +1895,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             self.active.?.execution_revision = value.execution_revision;
             self.active.?.outer_operation = null;
+            self.active.?.driver.revise(try std.math.add(u64, value.execution_revision, 1));
             return admitted;
         }
     };
