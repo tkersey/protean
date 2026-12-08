@@ -85,7 +85,7 @@ pub const root_outward = [_]Outward{
     .{ .name = "slotCommitted", .payload = void },
     .{ .name = "driverOf", .payload = *Driver },
     .{ .name = "source", .payload = Source },
-    .{ .name = "runtimeBytes", .payload = []u8 },
+    .{ .name = "runtimeBytes", .payload = Outcome([]u8) },
     .{ .name = "parkCapsule", .payload = []u8 },
     .{ .name = "realize", .payload = kosmos.Capsule.SwitchDecision },
     .{ .name = "retire", .payload = void },

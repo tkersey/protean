@@ -184,12 +184,7 @@ fn switchOn(
     };
     driver.own(private);
     errdefer evaluator.discardOrReap(driver, reaper);
-    const decision = try driver.realize(
-        try driver.runtimeBinding(),
-        private.runtimes[1].?,
-        input.provenance,
-        relayed.owner(),
-    );
+    const decision = try driver.realize(private.runtimes[1].?, input.provenance, relayed.owner());
     if (decision != .uncertain) try driver.discard();
     try driver.destroy();
 }

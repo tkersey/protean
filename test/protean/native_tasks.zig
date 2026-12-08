@@ -12649,7 +12649,7 @@ fn executorOutward(a: std.mem.Allocator, selected: evaluator.Realization) !Execu
     }, .reference);
     defer retireOutward(realized);
     _ = try completedOutward(a, realized, .{ .control = .none, .quantum = 0 });
-    result.runtime = outwardDigest(try realized.runtimeBytes(a));
+    result.runtime = outwardDigest(try (try realized.runtimeBytes(a)).value());
     var publication: OutwardPublication = .{};
     result.decision = try realized.realize(runtime, outward_provenance, .{
         .context = &publication,

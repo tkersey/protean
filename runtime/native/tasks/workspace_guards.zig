@@ -839,7 +839,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .refused => |why| return refuse(self, a, initial, why, control, issued),
             };
             defer if (attempt) |held| self.allocator.free(held.record);
-            const code = try driver.runtimeBytes(a);
+            const code = switch (try driver.runtimeBytes(a)) {
+                .ok => |bytes| bytes,
+                .refused => |why| return refuse(self, a, initial, why, control, issued),
+            };
             defer a.free(code);
             const admitted = try workspaceGuardRetain(self, a, parent, work, encoded, .{
                 .reference = capsule,
@@ -868,7 +871,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var work = initial;
             const guard = &work.guard.?;
             const started = std.Io.Clock.awake.now(self.io);
-            const observed = try driver.runtimeObservation(a);
+            const observed = switch (try driver.runtimeObservation(a)) {
+                .ok => |value| value,
+                .refused => |why| return Execution.refuseWork(
+                    self,
+                    a,
+                    initial,
+                    why,
+                    control,
+                    operation_value,
+                ),
+            };
             defer a.free(observed.observation);
             const segment = guard.candidate_segment.?;
             var publication = switch (try driver.publish(a, .none, 0)) {

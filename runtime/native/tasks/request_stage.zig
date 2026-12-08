@@ -95,11 +95,14 @@ pub const Outer = struct {
     ) !?Outer {
         if (value.trace == null) return null;
         const checkpoint = value.checkpoint;
-        const receipt = try driver.publishCapsule(a, .outer_execution, .{
+        const receipt = switch (try driver.publishCapsule(a, .outer_execution, .{
             .execution = subject.work.?,
             .custody = storage.digest(&subject.task),
             .publication = .{ .digest = storage.digest(checkpoint), .bytes = checkpoint.len },
-        });
+        })) {
+            .ok => |published| published,
+            .refused => |why| return driver.failed(why),
+        };
         return .{ .allocator = a, .bytes = receipt.capsule };
     }
 

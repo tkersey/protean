@@ -636,6 +636,7 @@ const BuildGraph = struct {
         lint.dependOn(&s.b.addSystemCommand(&.{ "sh", "tools/check_zig_paths.sh" }).step);
         lint.dependOn(&s.b.addSystemCommand(&.{ "sh", "tools/check_turn_writers.sh" }).step);
         lint.dependOn(&s.b.addSystemCommand(&.{ "sh", "tools/check_cut_causes.sh" }).step);
+        lint.dependOn(&s.b.addSystemCommand(&.{ "sh", "tools/check_kosmos_calls.sh" }).step);
         s.sha256Entry(lint);
         s.fast = s.b.step("check", "Run focused authoring and bundled Clang checks");
         s.fast.dependOn(lint);

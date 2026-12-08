@@ -1007,7 +1007,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .ok => |bytes| bytes,
                     .refused => |why| return driver.failed(why),
                 };
-                const code = try driver.runtimeBytes(a);
+                const code = switch (try driver.runtimeBytes(a)) {
+                    .ok => |bytes| bytes,
+                    .refused => |why| return driver.failed(why),
+                };
                 defer a.free(code);
                 _ = try store(self).putObject(code);
                 value.runtime_capsule = try store(self).putObject(capsule);

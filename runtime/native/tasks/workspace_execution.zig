@@ -93,13 +93,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             outer: ?@import("request_stage.zig").Outer,
         ) !workspace.RuntimeTrace {
             const driver = self.active.?.driver.work;
-            const bytes = if (outer) |saved| saved.bytes else (try driver.publishCapsule(
+            const bytes = if (outer) |saved| saved.bytes else switch (try driver.publishCapsule(
                 a,
                 .outer_execution,
                 runtimeProvenance(value),
-            )).capsule;
+            )) {
+                .ok => |receipt| receipt.capsule,
+                .refused => |why| return driver.failed(why),
+            };
             defer if (outer == null) a.free(bytes);
-            const code = try driver.runtimeBytes(a);
+            const code = switch (try driver.runtimeBytes(a)) {
+                .ok => |held| held,
+                .refused => |why| return driver.failed(why),
+            };
             defer a.free(code);
             _ = try store(self).putObject(code);
             return .{
@@ -1171,7 +1177,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .refused => |why| return .{ .refused = why },
             };
             defer if (attempt) |held| self.allocator.free(held.record);
-            const code = try driver.runtimeBytes(a);
+            const code = switch (try driver.runtimeBytes(a)) {
+                .ok => |bytes| bytes,
+                .refused => |why| return .{ .refused = why },
+            };
             defer a.free(code);
             try store(self).begin();
             defer store(self).rollback();

@@ -625,7 +625,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer if (attempt) |held| self.allocator.free(held.record);
             const dependencies = try capsuleDependencies(a, capsule);
             defer a.free(dependencies);
-            const code = try active.driver.work.runtimeBytes(a);
+            const code = switch (try driver.runtimeBytes(a)) {
+                .ok => |bytes| bytes,
+                .refused => |refused| return refused,
+            };
             defer a.free(code);
             if (active.advanced) turn_verdict.progress(&saved.value.cut);
             try store(self).begin();

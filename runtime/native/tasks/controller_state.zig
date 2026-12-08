@@ -428,7 +428,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(control);
             const dependencies = try capsuleDependencies(a, capsule);
             defer a.free(dependencies);
-            const code = try root.runtimeBytes(a);
+            const code = switch (try root.runtimeBytes(a)) {
+                .ok => |bytes| bytes,
+                .refused => |refused| return refused,
+            };
             defer a.free(code);
             var prior = try rootOperation(self, a, saved.value);
             defer if (prior) |*held| held.deinit();

@@ -586,7 +586,9 @@ const Run = struct {
                 try t.noteCut(self.a, index, "retained", &value, &cut);
             },
             .runtime => {
-                const bytes = root.runtimeBytes(self.a) catch |err|
+                const outcome = root.runtimeBytes(self.a) catch |err|
+                    return t.text(self.a, index, @errorName(err));
+                const bytes = outcome.value() catch |err|
                     return t.text(self.a, index, @errorName(err));
                 try t.note(self.a, index, "runtime", bytes);
             },

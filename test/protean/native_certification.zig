@@ -7368,7 +7368,7 @@ test "native_concurrency. a realized switch stores the capsules of the in-place 
     const work = try fixture.work(agent.base);
     const driver = (service.active orelse return error.MissingResident).driver.work;
     var oracle: SwitchOracle = .{ .a = scratch };
-    const decision = try driver.realize(try driver.runtimeBinding(), target, .{
+    const decision = try driver.realize(target, .{
         .execution = work.id,
         .custody = native.testing.digest(&work.task),
         .publication = .{ .digest = work.checkpoint.digest, .bytes = work.checkpoint.bytes },
@@ -9368,6 +9368,62 @@ test "native_certification. T-B7 a sliced work's transient refusal retries from 
     } else return error.UnfinishedWork;
     try std.testing.expectEqual(.publication, job.outcome);
     try service.validateWorkspace(scratch, parked.task);
+}
+
+test "native_certification. a client cut of a parked work holding its slot attempt is answered, and a refused one settles the attempt once" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const parked = try parkWorkspaceTurn(&service, &owned);
+    const held = try parkedWork(&service, scratch, parked);
+    const key = attemptKey(parked.attempt);
+    const owner = service.certifier.?;
+    const prior = try owner.pairState(parkedPair(parked));
+    _ = try requestParkedCut(&service, scratch, parked, held, "held-cut");
+    const answered = try parkedWork(&service, scratch, parked);
+    try std.testing.expectEqual(held.control_revision + 1, answered.control_revision);
+    try std.testing.expect(answered.runtime_capsule != null);
+    try std.testing.expect(contracts.eql(held.outer_operation, answered.outer_operation));
+    try std.testing.expect(service.active.?.driver.work.attemptOpen());
+    try std.testing.expectEqual(null, try keyedJob(owner, scratch, key));
+    defer evaluator.kosmos_refusals = .{};
+    evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .site = .capsule, .times = 1 };
+    const refused = requestParkedCut(&service, scratch, parked, answered, "refused-cut");
+    try std.testing.expectError(error.InvalidInput, refused);
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    try std.testing.expect(!namespace.store.fenced);
+    const blocked = try parkedWork(&service, scratch, parked);
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    try std.testing.expect(blocked.cut != null);
+    const job = try keyedJob(owner, scratch, key) orelse return error.SettlementLost;
+    try std.testing.expectEqual(.refusal, job.outcome);
+    try std.testing.expectEqual(prior.ordinal + 1, job.ordinal);
+    try service.validateWorkspace(scratch, parked.task);
+}
+
+fn requestParkedCut(
+    service: *OwnerService,
+    scratch: std.mem.Allocator,
+    parked: Parked,
+    work: native.workspace.Work,
+    operation: []const u8,
+) !void {
+    _ = try service.workspaceRequestCut(scratch, operation, parked.task, .{
+        .expected = .{
+            .work = try workspace_support.workspaceRef(scratch, .work, parked.work),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        },
+        .level = .outer_execution,
+    });
 }
 
 var suspend_fault: struct { armed: bool = false, fired: u32 = 0 } = .{};

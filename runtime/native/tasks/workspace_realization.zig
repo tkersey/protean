@@ -5,6 +5,7 @@ const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
 const kosmos = @import("kosmos");
+const evaluator = @import("protean_evaluator");
 const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
@@ -75,6 +76,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const writeWorkspaceWork = Publication.writeWorkspaceWork;
         const Controller = @import("controller_state.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Root = @import("root_execution.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
@@ -236,10 +238,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer work.deinit();
             try Observations.requireRuntimePolicy(self, a, task_id, work.value.runtime);
             const driver = try workspaceResident(self, a, work.value);
-            const capsule_receipt = try driver.publishCapsule(a, switch (command.level) {
+            const kind: kosmos.Capsule.Kind = switch (command.level) {
                 .guest_cut => .guest_cut,
                 .outer_execution => .outer_execution,
-            }, runtimeProvenance(work.value));
+            };
+            const capsule_receipt =
+                switch (try driver.publishCapsule(a, kind, runtimeProvenance(work.value))) {
+                    .ok => |value| value,
+                    .refused => |why| return refuseCutRequest(self, a, work.value, why),
+                };
             defer a.free(capsule_receipt.capsule);
             if (parent.value.observers_present) {
                 var published = work.value;
@@ -251,7 +258,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try observerSourceRevision(self, a, work.value, .outer_execution))
                     try observerAdvanceAllowedFor(self, a, work.value, .outer_execution);
             }
-            const code = try driver.runtimeBytes(a);
+            const code = switch (try driver.runtimeBytes(a)) {
+                .ok => |bytes| bytes,
+                .refused => |why| return refuseCutRequest(self, a, work.value, why),
+            };
             defer a.free(code);
             try store(self).begin();
             defer store(self).rollback();
@@ -283,6 +293,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ),
                 .{ .request_cut = command },
             );
+        }
+        fn refuseCutRequest(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: workspace.Work,
+            refused: evaluator.Driver.Refused,
+        ) anyerror {
+            const subject: workspace.Subject = .{ .task = work.task, .work = work.id };
+            _ = try Refusals.refuseCut(self, a, subject, refused, false, .{ .work = work });
+            return refused.cause();
         }
         pub fn controllerRuntimeAt(
             self: *Self,
@@ -1074,9 +1094,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer program.deinit();
             const image = try store(self).objectContent(a, program.value.description.image, null);
             errdefer a.free(image.bytes);
-            const parked = (try driver.publishCapsule(a, .outer_execution, provenance)).capsule;
+            const parked = switch (try driver.publishCapsule(a, .outer_execution, provenance)) {
+                .ok => |receipt| receipt.capsule,
+                .refused => |why| return driver.failed(why),
+            };
             errdefer a.free(parked);
-            const source = try driver.runtimeBytes(a);
+            const source = switch (try driver.runtimeBytes(a)) {
+                .ok => |bytes| bytes,
+                .refused => |why| return driver.failed(why),
+            };
             errdefer a.free(source);
             return .{
                 .image = image,
@@ -1289,7 +1315,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer a.free(image.bytes);
             const parked = try root.parkCapsule(a, provenance);
             errdefer a.free(parked);
-            const source = try root.runtimeBytes(a);
+            const source = switch (try root.runtimeBytes(a)) {
+                .ok => |bytes| bytes,
+                .refused => |why| return root.driverOf().failed(why),
+            };
             errdefer a.free(source);
             return .{
                 .image = image,
