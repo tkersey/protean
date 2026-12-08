@@ -4381,6 +4381,38 @@ fn refuseOversizeResult(
     try std.testing.expectEqualStrings("Capacity", refusal.@"error".text());
 }
 
+test "T-B12 an admission's first turn is refused through the cut decision's closed set" {
+    try withLargeUtf8Owner(refuseFirstTurnCauses);
+}
+
+fn refuseFirstTurnCauses(
+    _: std.mem.Allocator,
+    a: std.mem.Allocator,
+    service: *native.tasks.Service(LargeUtf8Types),
+) !void {
+    defer evaluator.outcomes = .{};
+    evaluator.outcomes = .{ .kind = .undecodable, .times = 1 };
+    const undecodable = service.submit(a, "undecodable-first-turn", .{ .bytes = "first" });
+    try std.testing.expectError(error.InvalidEncoding, undecodable);
+    try std.testing.expectEqual(1, evaluator.outcomes.fired);
+    try std.testing.expect(!service.namespace.store.fenced);
+    try std.testing.expect(service.active == null);
+    const owner = service.certifier.?;
+    const prepared = try owner.host.derive(service.roots.source().prepared, .core);
+    defer expectCleanup(owner.host.releasePrepared(prepared));
+    const pair = (try evaluator.Certification.planned(owner.host, prepared)).?;
+    try service.namespace.store.begin();
+    try owner.importFence(pair, .{});
+    try service.namespace.commit("certification.test-fence");
+    const text = try a.alloc(u8, 64 * 1024);
+    @memset(text, 0);
+    try service.namespace.store.database.limitLength(32 * 1024);
+    const oversize = service.submit(a, "oversize-first-turn", .{ .bytes = text });
+    try std.testing.expectError(error.Capacity, oversize);
+    try std.testing.expect(!service.namespace.store.fenced);
+    try std.testing.expect(service.active == null);
+}
+
 fn withLargeUtf8Owner(
     comptime exercise: fn (
         std.mem.Allocator,
