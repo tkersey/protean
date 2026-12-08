@@ -245,6 +245,9 @@ pub const Failure = enum {
             .capacity, .semantic => false,
         };
     }
+    pub fn settles(self: Failure) bool {
+        return !self.transient();
+    }
     pub fn retryable(self: Failure) bool {
         return switch (self) {
             .registry, .memory, .capacity => true,
@@ -916,10 +919,20 @@ pub const Driver = opaque {
     pub const Refused = struct {
         origin: union(enum) {
             kosmos: struct { err: kosmos.Error, reason: []const u8 },
-            cut: struct { cause: Cut, name: []const u8 },
+            cut: struct { cause: Cut, name: []const u8, settles: bool },
         },
         pair: ?Certification.Pair = null,
+
+        pub fn settles(self: Refused) bool {
+            return switch (self.origin) {
+                .kosmos => |held| Failure.of(held.err).settles(),
+                .cut => |held| held.settles,
+            };
+        }
     };
+    pub fn rejectionSettles(published: ?Certified) bool {
+        return published != null;
+    }
     pub const Published = union(enum) { published: Publication, refused: Refused };
 
     pub fn cutOf(owned: bool) ?Cut {
@@ -1273,7 +1286,7 @@ pub const Driver = opaque {
         const owned = owner.owned orelse return;
         const class = Failure.of(err);
         if (class.drops()) _ = try self.overflowed(err);
-        if (class.transient()) return;
+        if (!class.settles()) return;
         const armed = owner.armed;
         const attempt = try self.evidence(owner.parent);
         const refusal: Refusal = if (attempt) |held|
@@ -1296,14 +1309,14 @@ pub const Driver = opaque {
     }
     pub fn reject(self: *Driver, published: ?Certified) !void {
         const owner = self.storage();
-        if (owner.owned) |owned| if (published) |value| {
-            const refusal = value.refusal();
+        if (rejectionSettles(published)) {
+            const refusal = published.?.refusal();
             if (refusal == .captured) {
                 std.debug.assert(owner.evidence.?.ptr == refusal.captured.record.ptr);
                 owner.evidence = null;
             }
-            try self.settleRefusal(owned, refusal);
-        };
+            try self.settleRefusal(owner.owned.?, refusal);
+        }
         try self.lose();
     }
     pub fn omission(self: *Driver) ?Omission {

@@ -268,7 +268,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             cancel: bool,
             command: Command,
         ) !Outcome {
-            errdefer self.namespace.fence();
+            errdefer if (value.settles()) self.namespace.fence();
             try Lifecycle.release(self, a, .retire);
             var parent = try self.task(a, subject.task);
             defer parent.deinit();

@@ -174,7 +174,11 @@ pub fn beginCut(
         return denied(gate);
     }
     if (decided.cause) |cause| return .{ .refused = .{
-        .origin = .{ .cut = .{ .cause = cause, .name = decided.name } },
+        .origin = .{ .cut = .{
+            .cause = cause,
+            .name = decided.name,
+            .settles = Driver.rejectionSettles(publication.certified),
+        } },
         .pair = if (publication.certified) |certified| certified.pair else null,
     } };
     errdefer store.rollback();
