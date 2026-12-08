@@ -594,10 +594,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.namespace.fence();
             const native_started = std.Io.Clock.awake.now(self.io);
             const sliced = driver.sliced();
-            var publication = driver.drive(a, .none, startQuantum(driver, null)) catch |err| {
-                if (self.certifier) |owner| try owner.settleArrivals();
-                return err;
-            };
+            var publication = driver.drive(a, .none, startQuantum(driver, null)) catch |err|
+                return startRefused(self, err);
             defer a.free(publication.outcome);
             var storable = true;
             errdefer if (storable) self.namespace.fence();
@@ -610,12 +608,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer decision.deinit();
             defer store(self).rollback();
             storable = decision != .refused;
-            if (!storable) {
-                store(self).rollback();
-                try driver.reject(publication.certified);
-                if (self.certifier) |owner| try owner.settleArrivals();
-                return evaluator.Driver.failure(decision.refused.origin.cut.cause);
-            }
+            if (!storable) return rejectStart(self, driver, publication.certified, decision);
             var blocker: ?state.Blocker = null;
             if (decision != .release) {
                 blocker = initialBlocker(decision);
@@ -649,6 +642,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             if (blocker != null) try retire(self, a);
             return admitted;
+        }
+        fn rejectStart(
+            self: *Self,
+            driver: *evaluator.Driver,
+            certified: ?evaluator.Certified,
+            decision: anytype,
+        ) anyerror {
+            store(self).rollback();
+            driver.reject(certified) catch |err| return err;
+            return startRefused(self, evaluator.Driver.failure(decision.refused.origin.cut.cause));
+        }
+        fn startRefused(self: *Self, err: anyerror) anyerror {
+            if (self.certifier) |owner| owner.settleArrivals() catch |failed| return failed;
+            return err;
         }
         const WorkIdentity = struct {
             namespace: state.Digest,

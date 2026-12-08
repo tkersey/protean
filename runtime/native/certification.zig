@@ -706,19 +706,17 @@ pub fn workAttempts(work: @import("workspace_state.zig").Work) [2]?state.OpenAtt
     return .{ turnAttempt(work.outer_operation), guard };
 }
 
-pub fn attemptIds(attempts: []const ?state.OpenAttempt, ids: []?Id) void {
-    for (attempts, ids) |attempt, *id| id.* = if (attempt) |held|
-        .{ .issuer = held.issuer, .sequence = held.sequence }
-    else
-        null;
+fn attemptId(attempt: ?state.OpenAttempt) ?Id {
+    const held = attempt orelse return null;
+    return .{ .issuer = held.issuer, .sequence = held.sequence };
 }
 
 pub fn sameAttempts(left: []const ?state.OpenAttempt, right: []const ?state.OpenAttempt) bool {
-    var held: [2]?Id = undefined;
-    var stored: [2]?Id = undefined;
-    attemptIds(left, held[0..left.len]);
-    attemptIds(right, stored[0..right.len]);
-    return std.meta.eql(held, stored);
+    if (left.len != right.len) return false;
+    for (left, right) |held, stored| {
+        if (!contracts.eql(attemptId(held), attemptId(stored))) return false;
+    }
+    return true;
 }
 
 pub fn retryable(err: anyerror) bool {
@@ -2954,12 +2952,7 @@ pub const Owner = struct {
             .refusal => value.probationary(),
         };
         const capture = if (arrival == .capture) arrival.capture else null;
-        if (capture) |attempt| {
-            const epoch = self.namespace.store.transition_epoch;
-            std.debug.assert(!self.retired.holds(attempt.key, epoch));
-            self.settled = .{ .key = .of(attempt.key), .epoch = epoch };
-            try self.namespace.settleCustody(custodyId(attempt.key));
-        }
+        if (capture) |attempt| try self.markSettled(attempt.key);
         const adaptive_capture = if (capture) |attempt|
             !probationary and held == null and attempt.adaptive()
         else
@@ -2990,34 +2983,43 @@ pub const Owner = struct {
                 if (adaptive_capture) selected else null,
             );
         } else if (probationary) {
-            const missing = arrival.missing;
-            const reason: @FieldType(Overflow, "boundary") = switch (missing.reason) {
-                .no_program_slot => .no_program_slot,
-                .key_lease_unavailable => .key_lease_unavailable,
-                .evidence_unavailable => .evidence_unavailable,
-            };
-            const dropped: ?Capture = if (missing.dropped) |lost| .{
-                .key = lost.key,
-                .pair = pair,
-                .bytes = lost.bytes,
-                .record = .omitted,
-            } else null;
-            const estimate = value.estimate;
-            try self.omit(
-                &value,
-                subject,
-                revision,
-                outcome,
-                .probation,
-                dropped,
-                estimate,
-                reason,
-            );
+            try self.omitMissing(&value, subject, revision, outcome, pair, arrival.missing);
         } else value.unchecked += 1;
         try self.put(.pair, std.mem.asBytes(&value.pair), value);
         if (outcome == .publication)
             try self.expose(subject, revision, pair, held != null, try self.fenced(pair));
         return queued;
+    }
+
+    fn markSettled(self: *Owner, key: Key) !void {
+        const epoch = self.namespace.store.transition_epoch;
+        std.debug.assert(!self.retired.holds(key, epoch));
+        self.settled = .{ .key = .of(key), .epoch = epoch };
+        try self.namespace.settleCustody(custodyId(key));
+    }
+
+    fn omitMissing(
+        self: *Owner,
+        value: *PairState,
+        subject: Subject,
+        revision: u64,
+        outcome: Outcome,
+        pair: Pair,
+        missing: Missing,
+    ) !void {
+        const reason: @FieldType(Overflow, "boundary") = switch (missing.reason) {
+            .no_program_slot => .no_program_slot,
+            .key_lease_unavailable => .key_lease_unavailable,
+            .evidence_unavailable => .evidence_unavailable,
+        };
+        const dropped: ?Capture = if (missing.dropped) |lost| .{
+            .key = lost.key,
+            .pair = pair,
+            .bytes = lost.bytes,
+            .record = .omitted,
+        } else null;
+        const estimate = value.estimate;
+        try self.omit(value, subject, revision, outcome, .probation, dropped, estimate, reason);
     }
 
     fn oblige(
