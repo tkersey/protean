@@ -706,19 +706,6 @@ pub fn workAttempts(work: @import("workspace_state.zig").Work) [2]?state.OpenAtt
     return .{ turnAttempt(work.outer_operation), guard };
 }
 
-fn attemptId(attempt: ?state.OpenAttempt) ?Id {
-    const held = attempt orelse return null;
-    return .{ .issuer = held.issuer, .sequence = held.sequence };
-}
-
-pub fn sameAttempts(left: []const ?state.OpenAttempt, right: []const ?state.OpenAttempt) bool {
-    if (left.len != right.len) return false;
-    for (left, right) |held, stored| {
-        if (!contracts.eql(attemptId(held), attemptId(stored))) return false;
-    }
-    return true;
-}
-
 pub fn retryable(err: anyerror) bool {
     return evaluator.Failure.of(err).retryable();
 }

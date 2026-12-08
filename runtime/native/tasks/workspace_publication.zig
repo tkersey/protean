@@ -209,7 +209,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn writeWorkspaceWork(
             self: *Self,
             work: *workspace.Work,
-            mode: union(enum) { create, replace: workspace.Work },
+            mode: enum { create, replace },
         ) !void {
             try Lifecycle.dropTurn(self, .{ .task = work.task, .work = work.id });
             work.outer_cursor = try workspaceOuterCursor(work.*);
@@ -221,21 +221,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     work.task,
                     work.*,
                 ),
-                .replace => |prior| try putWorkspaceWork(self, work.*, prior),
+                .replace => try putWorkspaceWork(self, work.*),
             }
         }
-        pub fn putWorkspaceWork(self: *Self, work: workspace.Work, prior: workspace.Work) !void {
-            const keys = certification.workAttempts;
-            if (std.debug.runtime_safety) {
-                var stored = try self.workspaceWork(self.allocator, work.task, work.id);
-                defer stored.deinit();
-                std.debug.assert(certification.sameAttempts(&keys(stored.value), &keys(prior)));
-            }
+        pub fn putWorkspaceWork(self: *Self, work: workspace.Work) !void {
             const Row = workspace.Work;
+            const owner = self.certifier orelse
+                return store(self).putTurnRecord(Row, "workspace_work", work.id, work.task, work);
+            var prior = try Programs.retainedWorkspaceWork(self, self.allocator, work.task, work.id);
+            defer prior.deinit();
             try store(self).putTurnRecord(Row, "workspace_work", work.id, work.task, work);
-            const owner = self.certifier orelse return;
+            const keys = certification.workAttempts;
             const subject: certification.Subject = .{ .task = work.task, .work = work.id };
-            try owner.retireDisplaced(subject, &keys(prior), &keys(work));
+            try owner.retireDisplaced(subject, &keys(prior.value), &keys(work));
         }
         fn prepareWorkspaceCommitPublication(
             self: *Self,

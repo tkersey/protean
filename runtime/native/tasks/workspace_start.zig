@@ -258,7 +258,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const record_value = bound.record;
                 var target = try self.workspaceWork(a, start.task_id, record_value.work);
                 defer target.deinit();
-                const prior = target.value;
                 if (target.value.control_revision + 1 != record_value.control_revision or
                     !std.meta.eql(target.value.current_port, record_value.port) or
                     target.value.cancellation != null) return error.StaleRevision;
@@ -271,7 +270,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 target.value.policy = bound.policy;
                 target.value.event_watermark = parent.event_high + 1;
                 target.value.schedule = .parked;
-                try writeWorkspaceWork(self, &target.value, .{ .replace = prior });
+                try writeWorkspaceWork(self, &target.value, .replace);
                 try store(self).createRecord(
                     workspace.Delegation,
                     "workspace_delegation",
@@ -344,11 +343,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             id: state.Digest,
         ) !void {
             if (predecessor) |prior| {
-                const stored = prior.*;
                 prior.*.observer.?.successor = id;
                 prior.*.control_revision = try std.math.add(u64, prior.*.control_revision, 1);
                 prior.*.event_watermark = try std.math.add(u64, parent.event_high, 1);
-                try writeWorkspaceWork(self, &prior.*, .{ .replace = stored });
+                try writeWorkspaceWork(self, &prior.*, .replace);
             }
             if (start.preparation) |initial| {
                 var prepared = initial;

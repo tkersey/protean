@@ -827,7 +827,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
             try store(self).begin();
             defer store(self).rollback();
-            try writeWorkspaceWork(self, &value, .{ .replace = initial });
+            try writeWorkspaceWork(self, &value, .replace);
             _ = try workspaceCommit(
                 self,
                 a,
@@ -1110,7 +1110,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .request = pending.value.request,
                 }),
             );
-            try writeWorkspaceWork(self, &value, .{ .replace = initial });
+            try writeWorkspaceWork(self, &value, .replace);
             const admitted = try workspaceCommit(
                 self,
                 a,
@@ -1202,7 +1202,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
             value.schedule = suspendedSchedule(value, driver.sliced(), command);
             value.cut = cut_refusals.progressed(value.cut);
-            try writeWorkspaceWork(self, &value, .{ .replace = initial });
+            try writeWorkspaceWork(self, &value, .replace);
             const admitted = try workspaceCommit(
                 self,
                 a,
@@ -1765,7 +1765,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             try requireCustody(self, a, value.task, value.id);
-            try writeWorkspaceWork(self, &value, .{ .replace = saved.value });
+            try writeWorkspaceWork(self, &value, .replace);
             return workspaceCommit(
                 self,
                 a,
@@ -1881,7 +1881,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer if (value.runtime_capsule != null) a.free(value.runtime_dependencies.items);
             if (value.outcome_kind == .completed and value.delegation != null)
                 try workspaceDelegatedResult(self, a, parent, &value);
-            try writeWorkspaceWork(self, &value, .{ .replace = initial });
+            try writeWorkspaceWork(self, &value, .replace);
             const admitted = try workspaceCommit(
                 self,
                 a,

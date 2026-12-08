@@ -355,7 +355,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             try store(self).begin();
             defer store(self).rollback();
-            try Controller.putResidual(self, saved.value, residual);
+            try Controller.putResidual(self, residual);
             if (retry_now) return retry(self, subject, record);
             var task = parent;
             task.revision = try std.math.add(u64, task.revision, 1);
@@ -398,7 +398,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var task = parent;
             if (!kept) try blockedEvent(self, a, &task, record);
             work.event_watermark = try std.math.add(u64, task.event_high, 1);
-            try Publication.writeWorkspaceWork(self, &work, .{ .replace = saved.value });
+            try Publication.writeWorkspaceWork(self, &work, .replace);
             const snapshot =
                 try Records.snapshotRecord(self, workspace.Work, a, "workspace_work", id, task.id);
             const admitted = try Publication.workspaceCommit(
@@ -517,7 +517,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             for (works.items, publications) |*saved, *publication| {
                 const work = &saved.value;
                 work.event_watermark = try std.math.add(u64, value.event_high, 1);
-                try Publication.writeWorkspaceWork(self, work, .{ .replace = work.* });
+                try Publication.writeWorkspaceWork(self, work, .replace);
                 const ref = try wp.reference(a, .work, work.id);
                 const observed = try Access.freezeWorkspaceWork(self, a, value.id, ref, false);
                 const snapshot = try contracts.encodeOwned(workspace.WorkObservation, a, observed);
@@ -576,7 +576,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var saved =
                 try Records.record(self, Residual, a, "controller_residual", id, parent.id);
             defer saved.deinit();
-            const prior = saved.value;
             const row = &saved.value;
             const record = try current(self, parent.*, .{ .residual = row });
             if (row.outer_operation == null and record.class == null) return true;
@@ -587,7 +586,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 row.schedule = .parked;
                 try blockedEvent(self, a, parent, row.cut.?);
             }
-            try Controller.putResidual(self, prior, row.*);
+            try Controller.putResidual(self, row.*);
             if (blocks) try Residuals.residualProgressEvent(self, a, parent, row.*);
             return !blocks;
         }

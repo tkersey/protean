@@ -370,22 +370,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const kept = certification.turnAttempt(value.pending);
             try owner.retireDisplaced(.{ .task = value.task }, &.{held}, &.{kept});
         }
-        pub fn putResidual(
-            self: *Self,
-            prior: state.ControllerResidual,
-            next: state.ControllerResidual,
-        ) !void {
+        pub fn putResidual(self: *Self, next: state.ControllerResidual) !void {
             const Residual = state.ControllerResidual;
             const kind = "controller_residual";
-            const held = certification.turnAttempt(prior.outer_operation);
-            if (std.debug.runtime_safety) {
-                var stored = try record(self, Residual, self.allocator, kind, next.id, next.task);
-                defer stored.deinit();
-                const kept = certification.turnAttempt(stored.value.outer_operation);
-                std.debug.assert(certification.sameAttempts(&.{kept}, &.{held}));
-            }
+            const owner = self.certifier orelse
+                return store(self).putTurnRecord(Residual, kind, next.id, next.task, next);
+            var prior = try record(self, Residual, self.allocator, kind, next.id, next.task);
+            defer prior.deinit();
             try store(self).putTurnRecord(Residual, kind, next.id, next.task, next);
-            const owner = self.certifier orelse return;
+            const held = certification.turnAttempt(prior.value.outer_operation);
             const next_attempt = certification.turnAttempt(next.outer_operation);
             const subject: certification.Subject = .{ .task = next.task, .work = next.id };
             try owner.retireDisplaced(subject, &.{held}, &.{next_attempt});

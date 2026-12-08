@@ -865,17 +865,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer residual.deinit();
                 if (!equal(residual.value.current_occurrence, pending.id))
                     return error.StaleOccurrence;
-                const prior = residual.value;
                 residual.value.schedule = schedule;
                 residual.value.blocker = blocker;
-                try Controller.putResidual(self, prior, residual.value);
+                try Controller.putResidual(self, residual.value);
                 try residualProgressEvent(self, a, parent, residual.value);
                 return;
             }
             const id = pending.work orelse return;
             var work = try retainedWorkspaceWork(self, a, parent.id, id);
             defer work.deinit();
-            const prior = work.value;
             if (!equal(work.value.current_occurrence, pending.id))
                 return error.StaleOccurrence;
             // Completion makes work eligible; it does not revoke a later park.
@@ -883,7 +881,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 work.value.schedule != .parked) work.value.schedule = schedule;
             work.value.blocker = blocker;
             work.value.event_watermark = try std.math.add(u64, parent.event_high, 1);
-            try writeWorkspaceWork(self, &work.value, .{ .replace = prior });
+            try writeWorkspaceWork(self, &work.value, .replace);
             const event_data = try std.fmt.allocPrint(a, "{{\"workspace_id\":\"{s}\"}}", .{
                 std.fmt.bytesToHex(id, .lower),
             });

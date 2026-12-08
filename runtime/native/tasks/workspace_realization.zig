@@ -240,7 +240,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (workspaceParentStopped(self, parent.value)) return error.InvalidState;
             var work = try runtimeWork(self, a, task_id, command.expected);
             defer work.deinit();
-            const prior = work.value;
             try Observations.requireRuntimePolicy(self, a, task_id, work.value.runtime);
             const driver = try workspaceResident(self, a, work.value);
             const capsule_receipt = try driver.publishCapsule(a, switch (command.level) {
@@ -271,7 +270,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(work.value.runtime_dependencies.items);
             work.value.control_revision = try std.math.add(u64, work.value.control_revision, 1);
             work.value.event_watermark = parent.value.event_high + 1;
-            try writeWorkspaceWork(self, &work.value, .{ .replace = prior });
+            try writeWorkspaceWork(self, &work.value, .replace);
             return workspaceCommit(
                 self,
                 a,
@@ -1120,7 +1119,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             next.realization_revision = try std.math.add(u64, next.realization_revision, 1);
             next.control_revision = try std.math.add(u64, next.control_revision, 1);
             next.event_watermark = view.parent.value.event_high + 1;
-            try writeWorkspaceWork(self, &next, .{ .replace = work });
+            try writeWorkspaceWork(self, &next, .replace);
             const dependencies = [_]state.Reference{
                 source_code,
                 target_code,
