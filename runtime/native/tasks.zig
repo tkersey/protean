@@ -45,6 +45,8 @@ const PlacementPending = task_types.PlacementPending;
 const RuntimeCaches = task_types.RuntimeCaches;
 
 const TestCount = if (@import("builtin").is_test) u64 else void;
+const ImportProbe =
+    if (@import("builtin").is_test) ?*const fn (*evaluator.Driver) anyerror!void else void;
 const test_count_zero: TestCount = if (@import("builtin").is_test) 0 else {};
 
 pub var isolated_checks: if (@import("builtin").is_test) ?*kosmos.Checks else void =
@@ -89,6 +91,7 @@ pub fn Service(comptime Types: type) type {
         placement_pending: std.ArrayList(PlacementPending) = .empty,
         placement_job: ?PlacementJob = null,
         rechecks: @import("guest_rechecks.zig") = .{},
+        carried_fences: []const state.ArchiveFence = &.{},
         checked_workspace_programs: std.AutoHashMapUnmanaged(state.Digest, u64) = .empty,
         checked_workspace_runtimes: std.AutoHashMapUnmanaged(CompilerFact, u64) = .empty,
         runtime_cache: RuntimeCaches = .{},
@@ -98,10 +101,7 @@ pub fn Service(comptime Types: type) type {
         compiler_facts: ?*CompilerFacts = null,
         root_drive_probe: if (@import("builtin").is_test) ?*const fn () anyerror!void else void =
             if (@import("builtin").is_test) null else {},
-        import_validation_probe: if (@import("builtin").is_test)
-            ?*const fn (*evaluator.Driver) anyerror!void
-        else
-            void = if (@import("builtin").is_test) null else {},
+        import_validation_probe: ImportProbe = if (@import("builtin").is_test) null else {},
         work_identity_probe: if (@import("builtin").is_test) ?state.Digest else void =
             if (@import("builtin").is_test) null else {},
         // Import may use ordinary mutation projections only through an existing

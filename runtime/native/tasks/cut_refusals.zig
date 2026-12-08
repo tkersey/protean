@@ -560,7 +560,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const fresh: state.CutRecord = .{ .premises = recomputed, .executable = executable };
             if (!contracts.eql(after, fresh)) return error.InvalidArchive;
             if (contracts.eql(prior.premises, recomputed) and
-                !try voided(self, prior, turn.pending())) return error.InvalidArchive;
+                !try voided(self, prior, turn.pending()) and
+                !carried(self, prior, turn.pending())) return error.InvalidArchive;
+        }
+
+        fn carried(self: *Self, stored: state.CutRecord, turn: ?state.OuterOperation) bool {
+            for ([_]?state.CutPair{ stored.pair, pendingPair(turn) }) |candidate| {
+                const pair = candidate orelse continue;
+                for (self.carried_fences) |fence| {
+                    const sent: state.CutPair = .{
+                        .artifact = fence.pair.artifact,
+                        .compiler = fence.pair.compiler,
+                        .code = fence.pair.code,
+                    };
+                    if (contracts.eql(sent, pair)) return true;
+                }
+            }
+            return false;
         }
 
         fn raise(self: *Self, scoped: Scoped, record: state.CutRecord) error{PublicationRefused} {

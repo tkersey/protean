@@ -263,6 +263,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // original operation identities and all related input history.
             try store(self).restoreArchiveIndex(a, manifest, value);
             try validateArchiveAdmissions(self, a, value, manifest);
+            self.carried_fences = manifest.certification.fences.items;
+            defer self.carried_fences = &.{};
             try validateWorkspaceArchive(self, a, value, manifest.records.items, .retain);
             // This transaction contains untrusted, unpublished archive data.
             // Reuse the closure validator without treating semantic rejection
