@@ -25400,7 +25400,12 @@ test "WORK-C07 L6 no refusal escapes the pump: residual and boot cells" {
     try std.testing.expectEqual(0, failed);
 }
 
-const S6cFenceClass = enum { kosmos_transient, kosmos_deterministic, owner_certified };
+const S6cFenceClass = enum {
+    kosmos_transient,
+    kosmos_deterministic,
+    owner_certified,
+    owner_uncertified,
+};
 const S6cFenceFailure = enum { record, teardown };
 
 const S6cFenceCell = struct {
@@ -25409,7 +25414,7 @@ const S6cFenceCell = struct {
     failure: S6cFenceFailure,
 
     fn settles(self: S6cFenceCell) bool {
-        return self.class != .kosmos_transient;
+        return self.path == .one_call and self.class != .kosmos_transient;
     }
     fn inject(self: S6cFenceCell) void {
         switch (self.class) {
@@ -25421,7 +25426,10 @@ const S6cFenceCell = struct {
                 .err = error.InvalidInput,
                 .times = 1,
             },
-            .owner_certified => native.evaluator.refusals().* = .{ .cause = .producer, .times = 1 },
+            .owner_certified, .owner_uncertified => native.evaluator.refusals().* = .{
+                .cause = .producer,
+                .times = 1,
+            },
         }
         switch (self.failure) {
             .record => s6c_record.armed = true,
@@ -25523,10 +25531,8 @@ fn s6cL9Work(fixture: anytype) !void {
     switch (cell.failure) {
         .teardown => try std.testing.expect(fenced),
         .record => {
-            const settled = s6c_record.settled.?;
-            try std.testing.expectEqual(settled, fenced);
-            if (!cell.settles()) try std.testing.expect(!settled);
-            if (cell.path == .one_call) try std.testing.expectEqual(cell.settles(), settled);
+            try std.testing.expectEqual(cell.settles(), s6c_record.settled.?);
+            try std.testing.expectEqual(cell.settles(), fenced);
         },
     }
     if (fenced) return;
@@ -25537,9 +25543,9 @@ fn s6cL9Work(fixture: anytype) !void {
 
 test "workspace commands L9 the fence matrix: work cells" {
     var failed: u32 = 0;
-    const classes = [_]S6cFenceClass{ .kosmos_transient, .kosmos_deterministic, .owner_certified };
     for ([_]RefusedPath{ .sliced, .one_call }) |path| {
-        for (classes) |class| {
+        const owner: S6cFenceClass = if (path == .sliced) .owner_uncertified else .owner_certified;
+        for ([_]S6cFenceClass{ .kosmos_transient, .kosmos_deterministic, owner }) |class| {
             for ([_]S6cFenceFailure{ .record, .teardown }) |failure| {
                 const cell: S6cFenceCell = .{ .path = path, .class = class, .failure = failure };
                 s6c_fence = cell;

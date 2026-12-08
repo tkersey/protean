@@ -15701,7 +15701,12 @@ test "root cut refusal: L6 no refusal escapes the pump: root, first-turn and ser
 
 const workspace_test_support = @import("workspace_test_support.zig");
 
-pub const S6cClass = enum { kosmos_transient, kosmos_deterministic, owner_certified };
+pub const S6cClass = enum {
+    kosmos_transient,
+    kosmos_deterministic,
+    owner_certified,
+    owner_uncertified,
+};
 pub const S6cFailure = enum { record, teardown, none };
 pub const S6cKey = enum { slot, fresh, adaptive };
 
@@ -15712,7 +15717,7 @@ pub const S6cFenceCell = struct {
     key: S6cKey = .slot,
 
     pub fn settles(self: S6cFenceCell) bool {
-        return self.class != .kosmos_transient;
+        return self.class == .kosmos_deterministic or self.class == .owner_certified;
     }
     pub fn fenced(self: S6cFenceCell) bool {
         return switch (self.failure) {
@@ -15728,7 +15733,10 @@ pub const S6cFenceCell = struct {
                 .err = error.InvalidInput,
                 .times = 1,
             },
-            .owner_certified => evaluator.refusals = .{ .cause = .producer, .times = 1 },
+            .owner_certified, .owner_uncertified => evaluator.refusals = .{
+                .cause = .producer,
+                .times = 1,
+            },
         }
         switch (self.failure) {
             .record => s6c_step_b.armed = true,
@@ -15832,11 +15840,21 @@ fn s6cServed(fixture: *ControllerMicroprogressFixture, id: [16]u8) !void {
     return error.TurnNotServed;
 }
 
+fn s6cFenceOwner(fixture: *ControllerMicroprogressFixture, class: S6cClass) !void {
+    if (class != .owner_uncertified) return legacyOwner(fixture);
+    try fixture.initImageWithLength(law_image_length);
+    try fixture.initApplication();
+    try fixture.initPaths();
+    fixture.launch.selection = .direct;
+    try fixture.initOwner();
+    try std.testing.expectEqual(.direct, fixture.launch.witness().realization());
+}
+
 fn s6cL9Root(cell: S6cFenceCell) !void {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     defer s6cClearFence();
-    try legacyOwner(&fixture);
+    try s6cFenceOwner(&fixture, cell.class);
     const id = try s6cFenceSubject(&fixture, cell);
     const store = &fixture.namespace.store;
     store.observe_transition = s6cFailStepB;
@@ -15866,7 +15884,7 @@ fn s6cL9Admission(cell: S6cFenceCell) !void {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     defer s6cClearFence();
-    try legacyOwner(&fixture);
+    try s6cFenceOwner(&fixture, cell.class);
     const store = &fixture.namespace.store;
     store.observe_transition = s6cFailStepB;
     defer store.observe_transition = null;
@@ -15883,12 +15901,11 @@ fn s6cL9Admission(cell: S6cFenceCell) !void {
     try std.testing.expect(reaper.empty());
 }
 
-const s6c_fence_classes = [_]S6cClass{ .kosmos_transient, .kosmos_deterministic, .owner_certified };
-
 test "root cut refusal: L9 the fence matrix: root and admission cells" {
     var failed: u32 = 0;
-    for (s6c_fence_classes) |class| for ([_]S6cFailure{ .record, .teardown }) |failure| {
+    for (std.enums.values(S6cClass)) |class| for ([_]S6cFailure{ .record, .teardown }) |failure| {
         for ([_]bool{ false, true }) |cancelling| for ([_]S6cKey{ .slot, .fresh }) |key| {
+            if (class == .owner_uncertified and key == .slot) continue;
             const cell: S6cFenceCell = .{
                 .class = class,
                 .failure = failure,
@@ -15900,8 +15917,8 @@ test "root cut refusal: L9 the fence matrix: root and admission cells" {
                 failed += 1;
             };
         };
-        if (class == .kosmos_transient and failure == .record) continue;
         const first: S6cFenceCell = .{ .class = class, .failure = failure };
+        if (failure == .record and !first.settles()) continue;
         s6cL9Admission(first) catch |err| {
             first.report("admission", err);
             failed += 1;
