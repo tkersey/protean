@@ -66,7 +66,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const task = Tasks.task;
         const taskCleanupComplete = Tasks.taskCleanupComplete;
         const toJson = values.toJson;
-        const jsonLength = values.jsonLength;
         const unclaim = Scheduling.unclaim;
         const workspaceContentCustody = Programs.workspaceContentCustody;
         const findCandidateRow = Observations.findCandidateRow;
@@ -147,19 +146,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // further effects; restart uses the old checkpoint and saved reply.
             errdefer Refusals.fenceOf(self);
             try probeRootDrive(self);
-            var decided = try cuts.decide(self, a, .{
+            var checked: cuts.Result(Types) = .{};
+            defer checked.deinit();
+            var decided = try cuts.decideRoot(Types, self, a, .{
                 .outcome = encoded,
                 .checkpoint = publication.checkpoint,
                 .certified = publication.certified,
                 .owned = publication.owned,
-            });
+            }, &checked);
             defer decided.deinit();
-            var checked_output: ?Decoded(Types.Output) = null;
-            defer if (checked_output) |*checked| checked.deinit();
-            var checked_failure: ?Decoded(Types.Failure) = null;
-            defer if (checked_failure) |*checked| checked.deinit();
-            if (decided.cause == null)
-                try checkRootResult(self, a, &decided, &checked_output, &checked_failure);
             const ending = if (decided.outcome) |held| endingOf(held.value) else .retire;
             var gated = try gateRoot(self, a, initial, root, publication, &decided, control);
             defer gated.deinit();
@@ -176,7 +171,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
             };
             const outcome = cut.outcome();
-            validateRootResult(self, a, initial, checked_output, checked_failure) catch |err| {
+            validateRootResult(self, a, initial, checked.output, checked.failure) catch |err| {
                 if (err != error.InvalidResultReference) return err;
                 return rejectRoot(self, a, initial, root, .close, "InvalidResultReference");
             };
@@ -190,8 +185,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 publication.checkpoint,
                 encoded,
                 outcome,
-                checked_output,
-                checked_failure,
+                checked.output,
+                checked.failure,
                 .{
                     .certified = cut.publication.certified,
                     .source = root.source(),
@@ -212,39 +207,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const subject: workspace.Subject = .{ .task = initial.id };
             const cancel = control == .cancel;
             return (try Refusals.refuseCut(self, a, subject, refused, cancel, .{})).step;
-        }
-        fn checkRootResult(
-            self: *Self,
-            a: std.mem.Allocator,
-            decided: *cuts.Decided,
-            output: *?Decoded(Types.Output),
-            failure: *?Decoded(Types.Failure),
-        ) !void {
-            const limit = try store(self).database.blobLimit();
-            const length = switch (decided.outcome.?.value) {
-                .completed => |bytes| measured: {
-                    output.* = decodeOwned(Types.Output, a, bytes) catch |err| {
-                        if (err == error.OutOfMemory) return err;
-                        return decided.refuse(.undecodable, err);
-                    };
-                    break :measured jsonLength(Types.Output, output.*.?.value) catch |err| {
-                        if (err == error.OutOfMemory) return err;
-                        return decided.refuse(.undecodable, err);
-                    };
-                },
-                .failed => |failed| measured: {
-                    failure.* = decodeOwned(Types.Failure, a, failed.value) catch |err| {
-                        if (err == error.OutOfMemory) return err;
-                        return decided.refuse(.undecodable, err);
-                    };
-                    break :measured jsonLength(Types.Failure, failure.*.?.value) catch |err| {
-                        if (err == error.OutOfMemory) return err;
-                        return decided.refuse(.undecodable, err);
-                    };
-                },
-                else => return,
-            };
-            if (length > limit) decided.refuse(.oversize, error.Capacity);
         }
         fn validateRootResult(
             self: *Self,

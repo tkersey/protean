@@ -58,6 +58,60 @@ pub fn decide(service: anytype, a: std.mem.Allocator, publication: Driver.Public
     return decided;
 }
 
+/// A root turn's result in the task's own types, decoded once by `decideRoot`.
+pub fn Result(comptime Types: type) type {
+    return struct {
+        output: ?contracts.Decoded(Types.Output) = null,
+        failure: ?contracts.Decoded(Types.Failure) = null,
+
+        pub fn deinit(self: *@This()) void {
+            if (self.output) |*held| held.deinit();
+            if (self.failure) |*held| held.deinit();
+        }
+    };
+}
+
+/// `decide` for a root turn: its completed or failed result must also decode in the task's
+/// types and fit the store, or the cut refuses it as undecodable or oversize.
+pub fn decideRoot(
+    comptime Types: type,
+    service: anytype,
+    a: std.mem.Allocator,
+    publication: Driver.Publication,
+    result: *Result(Types),
+) !Decided {
+    var decided = try decide(service, a, publication);
+    errdefer decided.deinit();
+    if (decided.cause != null) return decided;
+    const limit = try service.namespace.store.database.blobLimit();
+    const length = switch (decided.outcome.?.value) {
+        .completed => |bytes| try measured(Types.Output, a, bytes, &result.output, &decided),
+        .failed => |failed| try measured(Types.Failure, a, failed.value, &result.failure, &decided),
+        else => return decided,
+    };
+    if (length) |held| if (held > limit) decided.refuse(.oversize, error.Capacity);
+    return decided;
+}
+
+fn measured(
+    comptime T: type,
+    a: std.mem.Allocator,
+    bytes: []const u8,
+    decoded: *?contracts.Decoded(T),
+    decided: *Decided,
+) !?usize {
+    decoded.* = contracts.decodeOwned(T, a, bytes) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        decided.refuse(.undecodable, err);
+        return null;
+    };
+    return @import("../values.zig").jsonLength(T, decoded.*.?.value) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        decided.refuse(.undecodable, err);
+        return null;
+    };
+}
+
 pub const Released = struct {
     recovered: ?contracts.Decoded(stage.Stage) = null,
     outer: ?stage.Outer = null,
