@@ -267,11 +267,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         residual.control_revision,
                         .{ .cancel = parent.cancellation.? },
                     );
-                    Refusals.cleanup(self, a, parent, residual, issued) catch |err| switch (err) {
-                        error.UnsettledOccurrence => continue,
-                        else => return err,
-                    };
-                    return true;
+                    const progressed = Refusals.cleanup(self, a, parent, residual, issued) catch |err|
+                        switch (err) {
+                            error.UnsettledOccurrence => continue,
+                            else => return err,
+                        };
+                    if (progressed) return true;
                 }
             }
             return false;
@@ -298,7 +299,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer saved.deinit();
                 if (saved.value.kind == .cancellation_requested) return true;
                 if (saved.value.kind == .blocked and
-                    try Refusals.cleanupRecorded(saved.value, residual, scoped.record))
+                    try cut_refusals.cleanupRecorded(saved.value, residual, scoped.record))
                     return false;
                 if (saved.value.kind == .reconciled) {
                     var data_value = try json.parse(a, saved.value.data.bytes, .{});
@@ -386,10 +387,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const root: cut_refusals.Turn = .{ .root = &saved.value };
                     const cut = try Refusals.scope(self, a, &lifted, root, .{});
                     if (cut_refusals.Verdict.plan(cut, .reopen) == .abandons)
-                        return Refusals.abandonRoot(self, a, value, saved.value, .{
-                            .settlement = null,
-                            .settling = null,
-                        });
+                        return Refusals.abandonRoot(self, a, value, saved.value);
                 }
             }
             if (self.active) |active| {

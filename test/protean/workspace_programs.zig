@@ -5572,11 +5572,53 @@ fn refusedPackagedCancel(fixture: anytype) !void {
     refusals.* = .{ .cause = .producer, .times = 1 };
     const work = try pumpRefused(service, a, task, id);
     try std.testing.expectEqual(.deterministic, work.cut.?.class.?);
+    _ = try service.workspaceControl(
+        a,
+        "refused-packaged-cancel",
+        task,
+        id,
+        work.execution_revision,
+        work.control_revision,
+        .{ .cancel = .{ .bytes = "policy revoked" } },
+    );
+    const abandoned = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(work.control_revision + 1, abandoned.control_revision);
+    try expectAbandonedWork(work, abandoned);
+    try service.validateWorkspace(a, task);
     try cancelRevoked(service, a, task, id);
     const ended = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expectEqual(.cancelled, ended.outcome_kind);
     try std.testing.expectEqual(1, refusals.fired);
     try service.validateWorkspace(a, task);
+}
+
+fn expectAbandonedWork(refused: native.workspace.Work, abandoned: native.workspace.Work) !void {
+    try std.testing.expectEqual(refused.execution_revision + 1, abandoned.execution_revision);
+    try std.testing.expect(contracts.eql(refused.checkpoint, abandoned.checkpoint));
+    try std.testing.expect(contracts.eql(refused.outcome, abandoned.outcome));
+    try std.testing.expectEqual(refused.outcome_kind, abandoned.outcome_kind);
+    try std.testing.expectEqual(refused.guest_work, abandoned.guest_work);
+    try std.testing.expect(!contracts.eql(abandoned.outer_operation, refused.outer_operation));
+    try std.testing.expectEqual(null, abandoned.cut);
+    try std.testing.expectEqual(null, abandoned.blocker);
+    try std.testing.expect(abandoned.cancellation != null and !abandoned.cancellation_applied);
+}
+
+fn expectHeldRefusalAbandoned(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    parked: native.workspace.Work,
+) !native.workspace.Work {
+    try std.testing.expect(parked.outer_operation != null and parked.cut == null);
+    try std.testing.expectEqual(1, native.evaluator.refusals().fired);
+    const abandoned = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(parked.control_revision + 1, abandoned.control_revision);
+    try std.testing.expectEqual(null, abandoned.outer_operation);
+    try std.testing.expectEqual(.queued, abandoned.schedule);
+    try expectAbandonedWork(parked, abandoned);
+    return abandoned;
 }
 
 fn refusedPackagedCancelSuspends(fixture: anytype) !void {
@@ -5607,27 +5649,20 @@ fn refusedPackagedCancelSuspends(fixture: anytype) !void {
         parked.control_revision,
         .{ .cancel = .{ .bytes = "policy revoked" } },
     );
-    for (0..64) |pumps| {
-        if (refusals.fired != 0) break;
-        const operation = try std.fmt.allocPrint(a, "suspended-cancel-{d}", .{pumps});
-        try pumpSlice(service, a, task, id, operation);
-    } else return error.UnfinishedWork;
-    const refused = (try service.workspaceWork(a, task, id)).value;
-    try std.testing.expectEqual(.deterministic, refused.cut.?.class.?);
-    try std.testing.expect(refused.outer_operation != null);
+    const abandoned = try expectHeldRefusalAbandoned(service, a, task, id, parked);
+    try service.validateWorkspace(a, task);
     _ = try service.workspacePump(a, "suspended-cancel-turn", task, .{
         .expected = .{
             .work = try workspaceRef(a, .work, id),
-            .execution_revision = refused.execution_revision,
-            .control_revision = refused.control_revision,
+            .execution_revision = abandoned.execution_revision,
+            .control_revision = abandoned.control_revision,
         },
         .base_quantum = 1,
     });
     const suspended = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expect(!suspended.terminal());
     try std.testing.expect(suspended.outer_operation != null);
-    try std.testing.expect(!contracts.eql(suspended.outer_operation, refused.outer_operation));
-    try std.testing.expectEqual(null, suspended.cut);
+    try service.validateWorkspace(a, task);
     const ended = (try pumpFinished(service, a, task, id, 256)).work;
     try std.testing.expectEqual(.cancelled, ended.outcome_kind);
     try std.testing.expectEqual(1, refusals.fired);
@@ -5670,21 +5705,15 @@ fn refusedCancelResumed(fixture: anytype) !void {
         parked.control_revision,
         .{ .cancel = .{ .bytes = "policy revoked" } },
     );
-    for (0..64) |pumps| {
-        if (refusals.fired != 0) break;
-        const operation = try std.fmt.allocPrint(a, "resumed-cancel-{d}", .{pumps});
-        try pumpSlice(service, a, task, id, operation);
-    } else return error.UnfinishedWork;
-    const refused = (try service.workspaceWork(a, task, id)).value;
-    try std.testing.expectEqual(.deterministic, refused.cut.?.class.?);
-    try std.testing.expectEqual(.queued, refused.schedule);
+    const abandoned = try expectHeldRefusalAbandoned(service, a, task, id, parked);
     try service.park(a);
     const before = (try service.task(a, task)).value;
     _ = try service.resumeTask(a, "resumed-cancel-resume", task, before.revision);
     const resumed = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expectEqual(null, resumed.blocker);
     try std.testing.expectEqual(.queued, resumed.schedule);
-    try std.testing.expectEqual(1, resumed.cut.?.reopens);
+    try std.testing.expectEqual(null, resumed.cut);
+    try std.testing.expectEqual(abandoned.execution_revision, resumed.execution_revision);
     try service.validateWorkspace(a, task);
     const ended = (try pumpFinished(service, a, task, id, 256)).work;
     try std.testing.expectEqual(.cancelled, ended.outcome_kind);
@@ -17177,6 +17206,7 @@ pub const ReconstructionCase = enum {
     residual_refused_cleanup,
     residual_refused_record,
     residual_refused_retire,
+    residual_refused_blocked_cleanup,
     late_placement,
     model_mobility,
     invalid_offer,
@@ -17202,6 +17232,10 @@ test "WORK-C07 a cancel abandons a controller residual's refused turn" {
 
 test "WORK-C07 a task cancel cleans up a controller residual refused at its cut" {
     try reconstructionContinuity(null, .residual_refused_cleanup);
+}
+
+test "WORK-C07 a blocked automatic residual cancel records one transition and idles" {
+    try reconstructionContinuity(null, .residual_refused_blocked_cleanup);
 }
 
 test "WORK-C07 a residual's transient refusal that fails to record leaves storage open" {
@@ -20594,13 +20628,17 @@ fn reconstructionPump(
 
 fn refusedResidualTarget(fixture: anytype, frame: std.mem.Allocator) !?[32]u8 {
     switch (fixture.scenario) {
-        .residual_refused, .residual_refused_cancel, .residual_refused_cleanup => {},
+        .residual_refused,
+        .residual_refused_cancel,
+        .residual_refused_cleanup,
+        .residual_refused_blocked_cleanup,
+        => {},
         else => return null,
     }
     if (fixture.progress.residual_refused) return null;
     const active = fixture.service.active orelse return null;
     if (active.subject != .residual or active.root_control == null) return null;
-    if (fixture.scenario != .residual_refused) {
+    if (!refusedCancelTurn(fixture.scenario)) {
         var control =
             try contracts.decodeOwned(data.invocation.Control, frame, active.root_control.?);
         defer control.deinit();
@@ -20631,7 +20669,7 @@ fn reconstructionRefusedResidual(fixture: anytype, frame: std.mem.Allocator) !vo
     try std.testing.expectEqual(.deterministic, residual.cut.?.class.?);
     try std.testing.expectEqual(1, residual.cut.?.refusals);
     try std.testing.expectEqual(1, refusals.fired);
-    try std.testing.expectEqual(fixture.scenario == .residual_refused, residual.cut.?.cancel);
+    try std.testing.expectEqual(refusedCancelTurn(fixture.scenario), residual.cut.?.cancel);
     const expected: contracts.workspace.Expected = .{
         .work = try workspaceRef(frame, .residual, id),
         .execution_revision = residual.execution_revision,
@@ -20643,6 +20681,12 @@ fn reconstructionRefusedResidual(fixture: anytype, frame: std.mem.Allocator) !vo
         fixture.task,
         .{ .work = .{ .advance = expected } },
     ));
+    if (fixture.scenario == .residual_refused_blocked_cleanup) {
+        refusals.* = .{};
+        try reconstructionBlockedCleanup(fixture, frame, id);
+        fixture.progress.residual_refused = true;
+        return;
+    }
     if (fixture.scenario != .residual_refused) {
         refusals.* = .{};
         if (fixture.scenario == .residual_refused_cancel)
@@ -20670,6 +20714,104 @@ fn reconstructionRefusedResidual(fixture: anytype, frame: std.mem.Allocator) !vo
     refusals.* = .{};
     try fixture.service.validateWorkspace(frame, fixture.task);
     fixture.progress.residual_refused = true;
+}
+
+fn refusedCancelTurn(scenario: ReconstructionCase) bool {
+    return scenario == .residual_refused or scenario == .residual_refused_blocked_cleanup;
+}
+
+fn reconstructionBlockedCleanup(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
+    fixture.stage.* = "blocked residual cleanup";
+    const service = fixture.service;
+    _ = try service.requestCancel(frame, "blocked-cleanup-cancel", fixture.task, "Cancel it");
+    var before = (try service.task(frame, fixture.task)).value;
+    for (0..256) |_| {
+        const step = try service.pump(frame);
+        if (step == .work) try service.acquire(frame, step.work, &.{});
+        const after = (try service.task(frame, fixture.task)).value;
+        const blocked, const revision, _ = try blockedCleanups(service, fixture.task, frame, id);
+        if (blocked != 0) {
+            try std.testing.expect(revision > before.revision and revision <= after.revision);
+            try std.testing.expectEqual(1, try eventsAt(service, fixture.task, revision));
+            break;
+        }
+        before = after;
+    } else return error.CleanupNotBlocked;
+    try pumpIdle(service, frame);
+    const idle = (try service.task(frame, fixture.task)).value;
+    for (0..8) |_| try std.testing.expectEqual(.idle, try service.pump(frame));
+    const still = (try service.task(frame, fixture.task)).value;
+    try std.testing.expectEqual(idle.revision, still.revision);
+    try std.testing.expectEqual(1, (try blockedCleanups(service, fixture.task, frame, id))[0]);
+    try service.validateWorkspace(frame, fixture.task);
+    fixture.stage.* = "blocked cleanup beside a runnable task";
+    const other = (try service.submit(frame, "blocked-other", .{ .items = &.{2} })).receipt.task;
+    const queued = (try service.task(frame, other)).value;
+    try pumpIdle(service, frame);
+    try std.testing.expect((try service.task(frame, other)).value.revision > queued.revision);
+    const unchanged = (try service.task(frame, fixture.task)).value;
+    try std.testing.expectEqual(idle.revision, unchanged.revision);
+    try std.testing.expectEqual(1, (try blockedCleanups(service, fixture.task, frame, id))[0]);
+    fixture.stage.* = "blocked cleanup reissue gate";
+    const Residual = native.testing.state.ControllerResidual;
+    const held = try reconstructionRecord(Residual, fixture, frame, "controller_residual", id);
+    const recorded = (try blockedCleanups(service, fixture.task, frame, id))[2].?;
+    const verdicts = native.testing.cut_refusals;
+    try std.testing.expect(try verdicts.cleanupRecorded(recorded, held, held.cut.?));
+    var moved = held.cut.?;
+    moved.premises[0] +%= 1;
+    try std.testing.expect(!try verdicts.cleanupRecorded(recorded, held, moved));
+    var controlled = held;
+    controlled.control_revision += 1;
+    try std.testing.expect(!try verdicts.cleanupRecorded(recorded, controlled, held.cut.?));
+    try service.validateWorkspace(frame, fixture.task);
+}
+
+fn pumpIdle(service: anytype, frame: std.mem.Allocator) !void {
+    for (0..256) |_| {
+        const step = try service.pump(frame);
+        if (step == .idle) return;
+        if (step == .work) try service.acquire(frame, step.work, &.{});
+    }
+    return error.UnfinishedWork;
+}
+
+fn eventsAt(service: anytype, task: [16]u8, revision: u64) !i64 {
+    var query = try service.namespace.store.database.prepare(
+        "SELECT count(*) FROM events WHERE task=? AND revision=?",
+        &.{ .{ .blob = &task }, .{ .integer = @intCast(revision) } },
+    );
+    defer query.deinit();
+    try std.testing.expectEqual(.row, try query.step());
+    return query.integer(0);
+}
+
+fn blockedCleanups(
+    service: anytype,
+    task: [16]u8,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+) !struct { usize, u64, ?native.testing.state.Event } {
+    var query = try service.namespace.store.database.prepare(
+        "SELECT o.body, e.revision FROM events e JOIN objects o ON o.digest=e.body WHERE e.task=?",
+        &.{.{ .blob = &task }},
+    );
+    defer query.deinit();
+    const hex = std.fmt.bytesToHex(id, .lower);
+    const marker = try std.fmt.allocPrint(frame, "\"residual\":\"{s}\"", .{&hex});
+    var found: usize = 0;
+    var revision: u64 = 0;
+    var last: ?native.testing.state.Event = null;
+    while (try query.step() == .row) {
+        const Event = native.testing.state.Event;
+        const event = try contracts.decodeOwned(Event, frame, try query.bytes(0));
+        if (event.value.kind != .blocked) continue;
+        if (std.mem.indexOf(u8, event.value.data.bytes, marker) == null) continue;
+        found += 1;
+        revision = @intCast(try query.integer(1));
+        last = event.value;
+    }
+    return .{ found, revision, last };
 }
 
 fn reconstructionFaultedResidual(fixture: anytype, frame: std.mem.Allocator) !void {
@@ -20728,6 +20870,7 @@ fn refusedResidualCase(scenario: ReconstructionCase) bool {
         .residual_refused_cleanup,
         .residual_refused_record,
         .residual_refused_retire,
+        .residual_refused_blocked_cleanup,
         => true,
         else => false,
     };

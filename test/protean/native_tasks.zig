@@ -13540,7 +13540,10 @@ test "root cut refusal: a Capacity drop at a pump retries and keeps the reopened
     try expectDroppedPublication(&fixture, id);
 }
 
-fn refusedCut(fixture: *ControllerMicroprogressFixture, id: [16]u8) !native.testing.state.CutRecord {
+fn refusedCut(
+    fixture: *ControllerMicroprogressFixture,
+    id: [16]u8,
+) !native.testing.state.CutRecord {
     for (0..4096) |_| {
         for (fixture.service.runnable.items(.until)) |*until| until.* = 0;
         _ = try fixture.service.pump(fixture.frame);
@@ -14291,18 +14294,6 @@ test "root cut refusal: a cancel abandons a refused turn in its own transition" 
     _ = try fixture.service.requestCancel(fixture.frame, "abandon-shape", id, "stop");
     const task = (try fixture.service.task(fixture.frame, id)).value;
     const after = try rootRow(&fixture.namespace, fixture.frame, id);
-    std.debug.print("root abandon: revision {d}->{d} execution {d}->{d} root {d}->{d} " ++
-        "pending={} cut={} blocker={}\n", .{
-        blocked.revision,
-        task.revision,
-        blocked.execution_revision,
-        task.execution_revision,
-        before.execution_revision,
-        after.execution_revision,
-        after.pending != null,
-        after.cut != null,
-        task.blocker != null,
-    });
     try std.testing.expectEqual(blocked.revision + 1, task.revision);
     try std.testing.expectEqual(blocked.execution_revision + 1, task.execution_revision);
     try std.testing.expectEqual(before.execution_revision + 1, after.execution_revision);

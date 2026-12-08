@@ -546,9 +546,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const input: cut_refusals.Input = .{ .cancel_command = true };
             const decided = try Refusals.current(self, parent, .{ .residual = &row }, input);
             if (command == .cancel and cut_refusals.Verdict.plan(decided, .reopen) == .abandons) {
-                value.execution_revision = try std.math.add(u64, value.execution_revision, 1);
-                value.outer_operation = null;
-                value.cut = null;
+                var task = parent;
+                try cut_refusals.abandon(&task, .{ .residual = &value });
                 Scheduling.unpace(self, subject);
             }
             try store(self).begin();

@@ -4003,18 +4003,13 @@ fn refusedParkedControl(fenced: bool, command: native.workspace.Command, reruns:
         command,
     );
     const after = (try service.workspaceWork(scratch, parked.task, parked.work)).value;
-    std.debug.print("refused turn control {s}: outcome={s} applied={} pending={} cut={} " ++
-        "execution={d}->{d}\n", .{
-        @tagName(command),
-        @tagName(after.outcome_kind),
-        after.cancellation_applied,
-        after.outer_operation != null,
-        after.cut != null,
-        refused.execution_revision,
-        after.execution_revision,
-    });
-    if (fenced or command != .cancel)
-        return std.testing.expectEqual(reruns, rerunsWorkTurn(refused, after));
+    if (fenced or command != .cancel) {
+        try std.testing.expectEqual(reruns, rerunsWorkTurn(refused, after));
+        try pumpWork(&service, scratch, after);
+        const path = try std.fmt.allocPrint(scratch, "{s}.rerun.bundle", .{owned.path});
+        _ = try service.exportCheckpoint(scratch, parked.task, path);
+        return;
+    }
     try expectAbandonShape(refused, after);
     const path = try std.fmt.allocPrint(scratch, "{s}.abandon.bundle", .{owned.path});
     _ = try service.exportCheckpoint(scratch, parked.task, path);
@@ -5453,10 +5448,11 @@ fn settleRefusal(
     defer if (settlement == .captured) std.testing.allocator.free(settlement.captured.record);
     try owner.registerSettlement(settlement, source);
     const store = &owner.namespace.store;
-    if (store.transaction) return owner.settleIn(subject, revision, settlement, source.image.digest);
+    const image = source.image.digest;
+    if (store.transaction) return owner.settleIn(subject, revision, settlement, image);
     try store.begin();
     errdefer store.rollback();
-    try owner.settleIn(subject, revision, settlement, source.image.digest);
+    try owner.settleIn(subject, revision, settlement, image);
     try owner.namespace.commit("certification.refusal");
 }
 
