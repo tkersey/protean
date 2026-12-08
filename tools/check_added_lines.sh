@@ -21,31 +21,87 @@ git diff -U0 --no-color --no-ext-diff --no-renames "$base" "$head" -- '*.zig' | 
     function raiser(path) {
         return path == "runtime/native/tasks/cut_refusals.zig" || path == "runtime/native/host.zig"
     }
-    /^\+\+\+ / { path = substr($0, 7); next }
-    /^--- / { next }
+    function depth(text, from,   count, i, c) {
+        count = 0
+        for (i = from; i <= length(text); i++) {
+            c = substr(text, i, 1)
+            if (c == "(") count++
+            else if (c == ")") count--
+        }
+        return count
+    }
+    function finish(k) {
+        if (sign == "-") removed["C" SUBSEP path SUBSEP calls[k]]++
+        else call[owner[k]] = "C" SUBSEP path SUBSEP calls[k]
+    }
+    function flush(   k) {
+        for (k = 1; k <= open; k++) finish(k)
+        open = 0
+        sign = ""
+    }
+    function extend(kind, body, index_,   k, kept, at) {
+        if (kind != sign) flush()
+        sign = kind
+        kept = 0
+        for (k = 1; k <= open; k++) {
+            calls[k] = calls[k] " " body
+            opened[k] += depth(body, 1)
+            if (opened[k] <= 0) finish(k)
+            else {
+                kept++
+                calls[kept] = calls[k]
+                opened[kept] = opened[k]
+                owner[kept] = owner[k]
+            }
+        }
+        open = kept
+        at = index(body, "meta.eql(")
+        if (at == 0) return
+        open++
+        calls[open] = body
+        opened[open] = depth(body, at + 8)
+        owner[open] = index_
+        if (opened[open] <= 0) {
+            finish(open)
+            open--
+        }
+    }
+    /^\+\+\+ / { flush(); path = substr($0, 7); next }
+    /^--- / { flush(); next }
     /^@@ / {
+        flush()
         split($3, range, ",")
         line = substr(range[1], 2) + 0
         next
     }
-    /^-/ { removed[trim(substr($0, 2))]++; next }
+    /^-/ {
+        body = trim(substr($0, 2))
+        removed["L" SUBSEP path SUBSEP body]++
+        extend("-", body, 0)
+        next
+    }
     /^\+/ {
         added++
         text[added] = substr($0, 2)
         where[added] = path ":" line
         file[added] = path
         line++
+        extend("+", trim(text[added]), added)
     }
     END {
+        flush()
         for (i = 1; i <= added; i++) {
             body = trim(text[i])
             rule = ""
+            key = "L" SUBSEP file[i] SUBSEP body
             if (body ~ /^\/\// && body !~ /^\/\/ *(zig fmt:|tiger:)/) rule = "comment"
-            else if (body ~ /meta\.eql/) rule = "std.meta.eql"
-            else if (body ~ /error\.PublicationRefused/ && product(file[i]) && !raiser(file[i]))
+            else if (body ~ /meta\.eql/) {
+                rule = "std.meta.eql"
+                key = call[i]
+            } else if (body ~ /error\.PublicationRefused/ && product(file[i]) && !raiser(file[i]))
                 rule = "PublicationRefused raiser"
             if (rule == "") continue
-            if (removed[body] > 0) { removed[body]--; continue }
+            if (removed[key] > 0) { removed[key]--; continue }
             printf "%s: added %s: %s\n", where[i], rule, body
             found++
         }

@@ -824,7 +824,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const packaged = try self.roots.retainRuntime();
                 errdefer task_types.releaseRuntime(host, packaged);
                 if (!contracts.eql(runtime_ref.digest, try host.artifactIdentity(packaged)) or
-                    !std.meta.eql(
+                    !contracts.eql(
                         runtime_ref,
                         try store(self).objectReference(runtime_ref.digest, null),
                     ))

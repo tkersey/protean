@@ -1007,7 +1007,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             candidate.value.program,
                         );
                         defer runtime.deinit();
-                        if (!std.meta.eql(
+                        if (!contracts.eql(
                             runtime.record.value.artifact,
                             candidate.value.description.code,
                         )) return error.InvalidArchive;
