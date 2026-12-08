@@ -17257,6 +17257,7 @@ pub const ReconstructionCase = enum {
     residual_refused_record,
     residual_refused_retire,
     residual_refused_blocked_cleanup,
+    residual_retain_refused,
     late_placement,
     model_mobility,
     invalid_offer,
@@ -20673,6 +20674,7 @@ fn reconstructionPump(
     try reconstructionOuterResidual(fixture, frame);
     try reconstructionRefusedResidual(fixture, frame);
     try reconstructionFaultedResidual(fixture, frame);
+    try reconstructionRetainedResidual(fixture, frame);
     return step;
 }
 
@@ -20925,6 +20927,7 @@ fn refusedResidualCase(scenario: ReconstructionCase) bool {
         .residual_refused_record,
         .residual_refused_retire,
         .residual_refused_blocked_cleanup,
+        .residual_retain_refused,
         => true,
         else => false,
     };
@@ -24822,4 +24825,42 @@ fn blockedAbandonForged(fixture: anytype) !void {
 
 test "T-N3 an outer-and-cut-cleared cancel on a row the verdict blocks is rejected" {
     try withContextOwner(blockedAbandonForged);
+}
+
+fn reconstructionRetainedResidual(fixture: anytype, frame: std.mem.Allocator) !void {
+    if (fixture.scenario != .residual_retain_refused or fixture.progress.residual_refused) return;
+    const active = fixture.service.active orelse return;
+    if (active.subject != .residual or active.root_control == null) return;
+    var control =
+        try contracts.decodeOwned(data.invocation.Control, frame, active.root_control.?);
+    defer control.deinit();
+    if (control.value != .cancel) return;
+    const id = active.subject.residual;
+    const service = fixture.service;
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.OutOfMemory, .site = .retain, .times = 2 };
+    try service.park(frame);
+    try std.testing.expectEqual(2, refusals.fired);
+    try std.testing.expect(!service.namespace.store.fenced);
+    const Residual = native.testing.state.ControllerResidual;
+    const residual = try reconstructionRecord(Residual, fixture, frame, "controller_residual", id);
+    const record = residual.cut.?;
+    try std.testing.expectEqual(.transient, record.class.?);
+    try std.testing.expectEqualStrings("OutOfMemory", record.@"error".text());
+    try std.testing.expect(record.cancel);
+    try std.testing.expect(!residual.cancellation_applied);
+    try std.testing.expectEqual(null, residual.blocker);
+    refusals.* = .{};
+    try service.validateWorkspace(frame, fixture.task);
+    fixture.progress.residual_refused = true;
+    retained_residual_refused = true;
+}
+
+var retained_residual_refused = false;
+
+test "T-B9a a residual suspend's retainCapsule OutOfMemory twice is a refusal" {
+    retained_residual_refused = false;
+    try reconstructionContinuity(null, .residual_retain_refused);
+    try std.testing.expect(retained_residual_refused);
 }
