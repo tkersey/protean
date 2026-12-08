@@ -57,12 +57,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return subjectAdd(self, .{ .task = id });
         }
         pub fn subjectAdd(self: *Self, subject: workspace.Subject) !void {
-            for (self.runnable.items(.subject)) |item| if (std.meta.eql(item, subject)) return;
+            for (self.runnable.items(.subject)) |item| if (contracts.eql(item, subject)) return;
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             subjectAppendAssumeCapacity(self, subject);
         }
         pub fn subjectAddAssumeCapacity(self: *Self, subject: workspace.Subject) void {
-            for (self.runnable.items(.subject)) |item| if (std.meta.eql(item, subject)) return;
+            for (self.runnable.items(.subject)) |item| if (contracts.eql(item, subject)) return;
             subjectAppendAssumeCapacity(self, subject);
         }
         pub fn runnableAppendAssumeCapacity(self: *Self, id: state.TaskId) void {
@@ -101,7 +101,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             subjectRemove(self, .{ .task = id });
         }
         pub fn subjectRemove(self: *Self, subject: workspace.Subject) void {
-            for (self.runnable.items(.subject), 0..) |item, i| if (std.meta.eql(item, subject)) {
+            for (self.runnable.items(.subject), 0..) |item, i| if (contracts.eql(item, subject)) {
                 _ = self.runnable.orderedRemove(i);
                 if (i < self.runnable_cursor) self.runnable_cursor -= 1;
                 if (self.runnable_cursor == self.runnable.len) self.runnable_cursor = 0;
@@ -129,7 +129,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn runnableIndex(self: *Self, subject: workspace.Subject) ?usize {
             for (self.runnable.items(.subject), 0..) |item, index| {
-                if (std.meta.eql(item, subject)) return index;
+                if (contracts.eql(item, subject)) return index;
             }
             return null;
         }
