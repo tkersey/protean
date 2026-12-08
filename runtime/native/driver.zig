@@ -1457,8 +1457,9 @@ pub const Driver = opaque {
         const successor = next.storage();
         std.debug.assert(successor.attempt == .none);
         switch (owner.attempt) {
-            .handed => return error.InvalidState,
-            .none, .unselected, .dropped => {},
+            // A handed key's record is inside a publication the owner has not yet staged; a
+            // rebase in that span moves the custody with the root's driver.
+            .none, .unselected, .dropped, .handed => {},
             .armed => |held| {
                 const host = owner.host();
                 kosmosCall("copy_record");
