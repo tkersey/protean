@@ -12218,8 +12218,9 @@ fn faultSettledDrive(
         frame.fail_index = std.math.maxInt(usize);
         fixture.failing.fail_index = std.math.maxInt(usize);
         if (result) |step| {
-            try std.testing.expect(RootDriveProbe.fired and step == .progressed);
+            try std.testing.expect(step == .progressed);
             try std.testing.expect(unfenced != 0 and !fixture.namespace.store.fenced);
+            if (!RootDriveProbe.fired) try retryRefusedDrive(fixture, id);
             return false;
         } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
         if (RootDriveProbe.fired) {
@@ -12236,6 +12237,19 @@ fn faultSettledDrive(
         unfenced += 1;
     }
     return error.UnfinishedSettledFaults;
+}
+
+fn retryRefusedDrive(fixture: *FairSchedulingFixture, id: [16]u8) !void {
+    const refusal = (try rootRow(&fixture.namespace, fixture.frame, id)).cut.?;
+    try std.testing.expectEqual(.transient, refusal.class.?);
+    try std.testing.expectEqualStrings("OutOfMemory", refusal.@"error".text());
+    for (0..64) |_| {
+        RootDriveProbe.fired = false;
+        for (fixture.service.runnable.items(.until)) |*until| until.* = 0;
+        _ = try fixture.service.pump(fixture.frame);
+        if (RootDriveProbe.fired) break;
+    } else return error.TurnNotSettled;
+    try std.testing.expect(!fixture.namespace.store.fenced);
 }
 
 fn storageFaultSettledDrive(fixture: *FairSchedulingFixture) !void {
