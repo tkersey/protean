@@ -9,7 +9,6 @@ const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
 const task_types = @import("types.zig");
-const evaluator = @import("protean_evaluator");
 const Admission = task_types.Admission;
 const ControllerRuntimeCut = task_types.ControllerRuntimeCut;
 const SelectedRuntime = task_types.SelectedRuntime;
@@ -142,7 +141,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (self.runtime_cache.families.get(root)) |checked|
                 if (store(self).acceptsValidation(checked.stamp)) return checked.family;
             const family = try classifyRoot(self, a, root);
-            self.runtime_cache.families.put(self.allocator, root, .{
+            self.runtime_cache.rememberFamily(self.allocator, root, .{
                 .family = family,
                 .stamp = store(self).validationStamp(),
             }) catch |err| switch (err) {
@@ -200,27 +199,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 rec.guest.image,
                 rec.dependencies,
             );
-            const host = self.recordingHost();
-            const root = try host.approvedRootIdentity(runtime);
-            const packaged = try packagedRoot(self);
-            if (rec.dependencies.len == 2) {
-                if (contracts.eql(root, packaged)) return;
-                const manifest = try host.runtimeManifest(runtime, a);
-                defer a.free(manifest.text);
-                if (manifest.lineage == null) {
-                    if (same(manifest.policy, "kosmos.source-root/1")) return error.InvalidArchive;
-                    return;
-                }
-                if (try rootFamily(self, a, packaged, root) != .packaged)
-                    return error.InvalidArchive;
-                return;
+            const root = try self.recordingHost().approvedRootIdentity(runtime);
+            const family = rootFamily(self, a, try packagedRoot(self), root) catch |err|
+                switch (err) {
+                    error.IncompatibleRuntime => return error.InvalidArchive,
+                    else => return err,
+                };
+            switch (family) {
+                .packaged => if (rec.dependencies.len != 2) return error.InvalidArchive,
+                .authored => {
+                    if (rec.dependencies.len != 3) return error.InvalidArchive;
+                    const producer = rec.dependencies[2];
+                    if (!contracts.eql(root, producer.digest)) return error.InvalidArchive;
+                    const ref = try store(self).objectReference(root, null);
+                    if (ref.bytes != producer.bytes) return error.InvalidArchive;
+                },
             }
-            const producer = rec.dependencies[2];
-            if (!contracts.eql(root, producer.digest)) return error.InvalidArchive;
-            const ref = try store(self).objectReference(root, null);
-            if (ref.bytes != producer.bytes or
-                try rootFamily(self, a, packaged, root) != .authored)
-                return error.InvalidArchive;
         }
         pub fn workspaceRequestCut(
             self: *Self,
@@ -1193,7 +1187,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             else
                 null;
             const host = self.recordingHost();
-            const artifact = try controllerRuntime(self, a, order.task, image, target);
+            const artifact = if (selected) |item| copied: {
+                var program = try self.workspaceProgram(a, order.task, item.record.value.program);
+                defer program.deinit();
+                if (!contracts.eql(image, program.value.description.image))
+                    return error.InvalidRuntime;
+                break :copied try host.copyRuntime(item.admitted);
+            } else try self.roots.retainRuntime();
             errdefer releaseRuntime(host, artifact);
             const next = try host.approvedRootIdentity(artifact);
             const prior = try producerRoot(

@@ -24217,3 +24217,104 @@ fn reconstructionOuterResidual(fixture: anytype, frame: std.mem.Allocator) !void
 test "OWN-02 sibling control reaches the peer while a model call holds its move and task archive" {
     try delegatedAnswerFixture(@import("workspace_placement_attempts.zig"));
 }
+
+fn boundedFamilies(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const input = try gcdWork(service, a, validated, "bounded-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const families = &service.runtime_cache.families;
+    const root = native.testing.digest(authored);
+    _ = families.remove(root);
+    const bound = native.evaluator.host_capacities.runtime;
+    var filler: u32 = 0;
+    while (families.count() < bound) : (filler += 1) {
+        var other: [32]u8 = @splat(0xa5);
+        std.mem.writeInt(u32, other[0..4], filler, .little);
+        try families.put(service.allocator, other, .{ .family = .packaged, .stamp = 0 });
+    }
+    const work = try startedWork(service, a, validated.task, start, "bounded-start");
+    try parkAtOuterOperation(service, a, validated.task, work);
+    try service.park(a);
+    const finished = try pumpFinished(service, a, validated.task, work, 1048576);
+    try std.testing.expectEqual(.completed, finished.work.outcome_kind);
+    try std.testing.expect(families.count() <= bound);
+    const checked = families.get(root) orelse return error.UnclassifiedRoot;
+    try std.testing.expect(checked.family == .authored);
+}
+
+test "T-F3 root family checks stay within the runtime bound and still classify a new root" {
+    try withContextOwner(boundedFamilies);
+}
+
+fn parkOuterAs(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    operation: []const u8,
+) !void {
+    const before = (try service.workspaceWork(a, task, id)).value;
+    _ = try service.workspacePump(a, operation, task, .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = before.execution_revision,
+            .control_revision = before.control_revision,
+        },
+        .base_quantum = 1,
+    });
+    const parked = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(parked.outer_operation != null);
+}
+
+fn reclassifiedFamily(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const input = try gcdWork(service, a, validated, "reclassified-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const first = try startedWork(service, a, validated.task, start, "reclassified-first");
+    try parkOuterAs(service, a, validated.task, first, "reclassified-held-first");
+    try service.park(a);
+    _ = try pumpFinished(service, a, validated.task, first, 1048576);
+    const caches = &service.runtime_cache;
+    const root = native.testing.digest(authored);
+    const classified = (caches.families.get(root) orelse return error.UnclassifiedRoot).family;
+    const bound = native.evaluator.host_capacities.runtime;
+    var filler: u32 = 0;
+    while (caches.families.contains(root)) : (filler += 1) {
+        if (filler > bound) return error.FamiliesNeverCleared;
+        var other: [32]u8 = @splat(0x5a);
+        std.mem.writeInt(u32, other[0..4], filler, .little);
+        try caches.rememberFamily(service.allocator, other, .{ .family = .packaged, .stamp = 0 });
+        try std.testing.expect(caches.families.count() <= bound);
+    }
+    const second = try startedWork(service, a, validated.task, start, "reclassified-second");
+    try parkOuterAs(service, a, validated.task, second, "reclassified-held-second");
+    try service.park(a);
+    const finished = try pumpFinished(service, a, validated.task, second, 1048576);
+    try std.testing.expectEqual(.completed, finished.work.outcome_kind);
+    const again = caches.families.get(root) orelse return error.UnclassifiedRoot;
+    try std.testing.expectEqualDeep(classified, again.family);
+}
+
+test "T-F3 a root classified again after the family cache clears keeps its family" {
+    try withContextOwner(reclassifiedFamily);
+}

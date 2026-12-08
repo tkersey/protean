@@ -972,6 +972,17 @@ pub const RuntimeCaches = struct {
         for (self.entries[0..self.count]) |entry| releaseRuntime(host, entry.artifact);
         self.count = 0;
     }
+
+    pub fn rememberFamily(
+        self: *RuntimeCaches,
+        allocator: std.mem.Allocator,
+        root: state.Digest,
+        checked: CheckedFamily,
+    ) error{OutOfMemory}!void {
+        if (self.families.count() >= evaluator.host_capacities.runtime and
+            !self.families.contains(root)) self.families.clearRetainingCapacity();
+        try self.families.put(allocator, root, checked);
+    }
 };
 
 pub fn packagedIdentity(roots: *evaluator.Roots) !kosmos.Digest {
