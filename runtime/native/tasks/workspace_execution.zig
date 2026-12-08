@@ -1469,13 +1469,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer a.free(bytes);
                 decoded = try contracts.decodeOwned(data.invocation.Control, a, bytes);
                 control = decoded.?.value;
-                if (cut_refusals.abandons(
-                    initial.cancellation != null and !initial.cancellation_applied,
-                    initial.cut,
-                    control == .cancel,
-                    pending.guest_quantum,
-                    driver.sliced(),
-                )) {
+                if (cut_refusals.verdict(.{
+                    .record = initial.cut,
+                    .cancelling = initial.cancellation != null and !initial.cancellation_applied,
+                    .cancel = control == .cancel,
+                    .quantum = pending.guest_quantum,
+                    .sliced = driver.sliced(),
+                }, .reopen) == .abandons) {
                     var restarted = initial;
                     restarted.outer_operation = null;
                     restarted.cut = null;

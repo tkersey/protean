@@ -582,7 +582,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (contracts.eql(after, prior)) return;
                     switch (ctx.cut_rule) {
                         .reopened => return,
-                        .refused => if (after) |record| if (refusal(prior, record)) return,
+                        .refused => if (after) |record| if (refusal(prior, record) and
+                            ctx.blocks(record, .refusal) ==
+                                (ctx.actual.blocker == .publication_refused)) return,
                         .cleared => if (after == null) return,
                         .carried => {},
                     }
@@ -617,9 +619,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (contracts.eql(next, after)) break;
                     } else return error.InvalidArchive;
                     ctx.cut_rule = .reopened;
-                    if (!cut_refusals.refuses(after)) return;
+                    if (!ctx.blocks(after, .reopen)) return;
                     ctx.expected.blocker = .publication_refused;
                     ctx.expected.schedule = .parked;
+                }
+
+                fn blocks(
+                    ctx: *@This(),
+                    record: state.CutRecord,
+                    moment: cut_refusals.Moment,
+                ) bool {
+                    const case: cut_refusals.Case = .{
+                        .record = record,
+                        .cancelling = ctx.actual.cancellation != null and
+                            !ctx.actual.cancellation_applied,
+                        .cancel = record.cancel,
+                    };
+                    return cut_refusals.verdict(case, moment) == .blocks;
                 }
 
                 fn cutOf(ctx: *@This(), publication: state.WorkPublication) !?state.CutRecord {

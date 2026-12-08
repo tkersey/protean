@@ -108,26 +108,62 @@ pub fn progressed(stored: ?state.CutRecord) ?state.CutRecord {
     return record;
 }
 
-pub fn retried(record: state.CutRecord) bool {
+pub const Case = struct {
+    record: ?state.CutRecord,
+    cancelling: bool,
+    cancel: bool,
+    quantum: u64 = 0,
+    sliced: bool = false,
+};
+pub const Moment = enum { refusal, reopen };
+pub const Blocked = struct { @"error": state.CutName, class: state.CutClass, count: u32 };
+pub const Verdict = union(enum) { runs, retries, abandons, blocks: Blocked };
+
+pub fn verdict(case: Case, moment: Moment) Verdict {
+    if (abandons(case)) return .abandons;
+    const record = case.record orelse return .runs;
+    const class = record.class orelse return .runs;
+    switch (moment) {
+        .refusal => if (retried(record)) return .retries,
+        .reopen => if (!refuses(record)) return .runs,
+    }
+    return .{ .blocks = .{
+        .@"error" = record.@"error",
+        .class = class,
+        .count = count(record),
+    } };
+}
+
+fn decide(record: state.CutRecord, cancelling: bool, moment: Moment) Verdict {
+    const case: Case = .{ .record = record, .cancelling = cancelling, .cancel = record.cancel };
+    return verdict(case, moment);
+}
+
+fn retried(record: state.CutRecord) bool {
     return record.class == .transient and record.refusals < limit and
         record.refusals % retries != 0;
 }
 
-pub fn refuses(record: state.CutRecord) bool {
+fn refuses(record: state.CutRecord) bool {
     const class = record.class orelse return false;
     return class != .transient or record.refusals >= limit;
 }
 
-pub fn abandons(
-    cancelling: bool,
-    stored: ?state.CutRecord,
-    frozen_cancel: bool,
-    guest_quantum: u64,
-    sliced: bool,
-) bool {
-    if (!cancelling or frozen_cancel) return false;
-    const held = if (stored) |record| record.class != null else false;
-    return held or (sliced and guest_quantum != 0);
+fn abandons(case: Case) bool {
+    if (!case.cancelling or case.cancel) return false;
+    const held = if (case.record) |record| record.class != null else false;
+    return held or (case.sliced and case.quantum != 0);
+}
+
+fn cancels(row: anytype) bool {
+    return row.cancellation != null and !row.cancellation_applied;
+}
+
+fn blocking(judged: Verdict) ?Blocked {
+    return switch (judged) {
+        .blocks => |held| held,
+        else => null,
+    };
 }
 
 pub fn settledTurn(record: state.CutRecord, turn: ?state.OuterOperation) ?state.OuterOperation {
@@ -255,9 +291,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
         pub fn admit(self: *Self, parent: state.Task, turn: Turn, cancelling: bool) !void {
             const record = try current(self, parent, turn);
-            if (!refuses(record)) return;
-            if (abandons(cancelling, record, record.cancel, 0, false)) return;
-            return raise(self, record);
+            if (decide(record, cancelling, .reopen) == .blocks) return raise(self, record);
         }
 
         pub fn refuseCut(
@@ -287,9 +321,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const prior = try current(self, parent.value, .{ .root = &operation });
             const record = refused(prior, value, cancel);
             operation.pending = settledTurn(record, operation.pending);
-            const cancelling = parent.value.cancellation != null and
-                !parent.value.cancellation_applied;
-            if (abandons(cancelling, record, cancel, 0, false))
+            const v = decide(record, cancels(parent.value), .refusal);
+            if (v == .abandons)
                 return .{
                     .step = try abandonRoot(self, a, parent.value, operation),
                     .admitted = null,
@@ -298,12 +331,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             try Controller.putRootOperation(self, a, operation);
-            if (retried(record)) return retry(self, subject, record);
+            const blocked = switch (v) {
+                .blocks => |held| held,
+                else => return retry(self, subject, record),
+            };
             var task = parent.value;
             task.revision = try std.math.add(u64, task.revision, 1);
             task.blocker = .publication_refused;
             task.schedule = .parked;
-            try blockedEvent(self, a, &task, record);
+            try blockedEvent(self, a, &task, blocked);
             try Records.persist(self, a, task, parent.value.revision, "task.blocked", .preserve);
             Scheduling.runnableRemove(self, task.id);
             return .{ .step = .waiting, .admitted = null };
@@ -348,18 +384,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const record = refused(prior, value, cancel);
             residual.cut = record;
             residual.outer_operation = settledTurn(record, residual.outer_operation);
-            const retry_now = retried(record);
-            if (!retry_now) {
+            const blocked = blocking(decide(record, false, .refusal));
+            if (blocked != null) {
                 residual.blocker = .publication_refused;
                 residual.schedule = .parked;
             }
             try store(self).begin();
             defer store(self).rollback();
             try Controller.putResidual(self, residual);
-            if (retry_now) return retry(self, subject, record);
+            const held = blocked orelse return retry(self, subject, record);
             var task = parent;
             task.revision = try std.math.add(u64, task.revision, 1);
-            try blockedEvent(self, a, &task, record);
+            try blockedEvent(self, a, &task, held);
             try Residuals.residualProgressEvent(self, a, &task, residual);
             const transition = "controller.residual-held";
             try Records.persist(self, a, task, parent.revision, transition, .preserve);
@@ -388,15 +424,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const record = refused(try current(self, parent, .{ .work = &work }), value, cancel);
             work.cut = record;
             work.outer_operation = settledTurn(record, work.outer_operation);
-            const cancelling = work.cancellation != null and !work.cancellation_applied;
-            const kept = retried(record) or abandons(cancelling, record, cancel, 0, false);
-            work.blocker = if (kept) null else .publication_refused;
-            work.schedule = if (kept) .queued else .parked;
+            const v = decide(record, cancels(work), .refusal);
+            const blocked = blocking(v);
+            work.blocker = if (blocked == null) null else .publication_refused;
+            work.schedule = if (blocked == null) .queued else .parked;
             try store(self).begin();
             defer store(self).rollback();
             try Lifecycle.requireCustody(self, a, parent.id, id);
             var task = parent;
-            if (!kept) try blockedEvent(self, a, &task, record);
+            if (blocked) |held| try blockedEvent(self, a, &task, held);
             work.event_watermark = try std.math.add(u64, task.event_high, 1);
             try Publication.writeWorkspaceWork(self, &work, .replace);
             const snapshot =
@@ -412,8 +448,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 snapshot,
                 command.command,
             );
-            if (!kept) return .{ .step = .waiting, .admitted = admitted };
-            if (retried(record)) self.scheduling.cut_pacing.pace(subject, record, self.io);
+            if (blocked != null) return .{ .step = .waiting, .admitted = admitted };
+            if (v == .retries) self.scheduling.cut_pacing.pace(subject, record, self.io);
             return .{ .step = .progressed, .admitted = admitted };
         }
 
@@ -455,8 +491,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn gateResume(self: *Self, a: std.mem.Allocator, value: state.Task) !void {
             var saved = try Controller.rootOperation(self, a, value) orelse return;
             defer saved.deinit();
-            const cancelling = value.cancellation != null and !value.cancellation_applied;
-            try admit(self, value, .{ .root = &saved.value }, cancelling);
+            try admit(self, value, .{ .root = &saved.value }, cancels(value));
         }
 
         pub fn reopenRoot(
@@ -474,8 +509,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             const next = try reopenedTurn(self, a, record, row.pending);
             row.cut = next;
-            const cancelling = value.cancellation != null and !value.cancellation_applied;
-            if (!refuses(next) or abandons(cancelling, next, next.cancel, 0, false)) return saved;
+            const blocked = blocking(decide(next, cancels(value), .reopen)) orelse
+                return saved;
             var task = value;
             task.revision = try std.math.add(u64, task.revision, 1);
             task.blocker = .publication_refused;
@@ -483,7 +518,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             try Controller.putRootOperation(self, a, row.*);
-            try blockedEvent(self, a, &task, next);
+            try blockedEvent(self, a, &task, blocked);
             const transition = "controller.reopen-limit";
             try Records.persist(self, a, task, value.revision, transition, .preserve);
             Scheduling.runnableRemove(self, task.id);
@@ -509,8 +544,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     work.deinit();
                     return err;
                 };
-                const cut = work.value.cut.?;
-                if (work.value.blocker != null) try blockedEvent(self, a, value, cut);
+                if (reopenedWork(work.value)) |held| try blockedEvent(self, a, value, held);
             };
             const publications = try a.alloc(state.WorkPublication, works.items.len);
             defer a.free(publications);
@@ -551,11 +585,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const record = try current(self, parent, .{ .work = work });
             try Lifecycle.requireCustody(self, a, parent.id, id);
             work.cut = try reopenedTurn(self, a, record, turn);
-            if (refuses(work.cut.?)) {
+            if (reopenedWork(work.*) != null) {
                 work.blocker = .publication_refused;
                 work.schedule = .parked;
             }
             return saved;
+        }
+
+        fn reopenedWork(work: workspace.Work) ?Blocked {
+            return blocking(decide(work.cut.?, cancels(work), .reopen));
         }
 
         fn reopenChild(
@@ -567,7 +605,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !bool {
             if (subject.work) |id| {
                 for (works) |work| {
-                    if (contracts.eql(work.value.id, id)) return work.value.blocker == null;
+                    if (contracts.eql(work.value.id, id)) return reopenedWork(work.value) == null;
                 }
                 return true;
             }
@@ -580,15 +618,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const record = try current(self, parent.*, .{ .residual = row });
             if (row.outer_operation == null and record.class == null) return true;
             row.cut = try reopenedTurn(self, a, record, row.outer_operation);
-            const blocks = refuses(row.cut.?);
-            if (blocks) {
+            const blocked = blocking(decide(row.cut.?, false, .reopen));
+            if (blocked) |held| {
                 row.blocker = .publication_refused;
                 row.schedule = .parked;
-                try blockedEvent(self, a, parent, row.cut.?);
+                try blockedEvent(self, a, parent, held);
             }
             try Controller.putResidual(self, row.*);
-            if (blocks) try Residuals.residualProgressEvent(self, a, parent, row.*);
-            return !blocks;
+            if (blocked != null) try Residuals.residualProgressEvent(self, a, parent, row.*);
+            return blocked == null;
         }
 
         fn retry(self: *Self, subject: workspace.Subject, record: state.CutRecord) !Outcome {
@@ -597,16 +635,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return .{ .step = .progressed, .admitted = null };
         }
 
-        pub fn blockedEvent(
+        fn blockedEvent(
             self: *Self,
             a: std.mem.Allocator,
             value: *state.Task,
-            record: state.CutRecord,
+            blocked: Blocked,
         ) !void {
             try Records.event(self, value, .blocked, try std.fmt.allocPrint(
                 a,
                 "{{\"error\":\"{s}\",\"class\":\"{s}\",\"count\":\"{d}\"}}",
-                .{ record.@"error".text(), @tagName(record.class.?), count(record) },
+                .{ blocked.@"error".text(), @tagName(blocked.class), blocked.count },
             ));
         }
     };

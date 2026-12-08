@@ -385,12 +385,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (value.outcome_kind == .completed or value.outcome_kind == .failed or
                 value.outcome_kind == .cancelled)
                 return error.TerminalTask;
-            if (command != .park) try Refusals.admit(
-                self,
-                parent.value,
-                .{ .residual = &value },
-                !value.cancellation_applied,
-            );
+            const turn: cut_refusals.Turn = .{ .residual = &value };
+            if (command != .park) try Refusals.admit(self, parent.value, turn, false);
             const rearmed = try rearmControllerResidual(self, a, task_id, value, command);
             return commitResidualControl(
                 self,

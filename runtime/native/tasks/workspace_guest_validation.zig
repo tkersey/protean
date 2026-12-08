@@ -427,12 +427,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             frozen: data.invocation.Control,
             guest_quantum: u64,
         ) !bool {
-            const cancelling = item.control.cancellation != null and
-                !before.control.cancellation_applied;
-            const cancel = frozen == .cancel;
-            if (!cut_refusals.abandons(cancelling, cut, cancel, guest_quantum, true)) return false;
-            const sliced = try slicedWork(self, a, task_id, item.runtime);
-            return cut_refusals.abandons(cancelling, cut, cancel, guest_quantum, sliced);
+            var case: cut_refusals.Case = .{
+                .record = cut,
+                .cancelling = item.control.cancellation != null and
+                    !before.control.cancellation_applied,
+                .cancel = frozen == .cancel,
+                .quantum = guest_quantum,
+                .sliced = true,
+            };
+            if (cut_refusals.verdict(case, .reopen) != .abandons) return false;
+            case.sliced = try slicedWork(self, a, task_id, item.runtime);
+            return cut_refusals.verdict(case, .reopen) == .abandons;
         }
         fn sameSegment(
             finished: kosmos.Publication,

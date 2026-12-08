@@ -345,7 +345,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     defer saved.deinit();
                     const cut = saved.value.cut;
                     const frozen = if (cut) |stored| stored.cancel else false;
-                    if (cut_refusals.abandons(true, cut, frozen, 0, false))
+                    const case: cut_refusals.Case =
+                        .{ .record = cut, .cancelling = true, .cancel = frozen };
+                    if (cut_refusals.verdict(case, .reopen) == .abandons)
                         return Refusals.abandonRoot(self, a, value, saved.value);
                 }
             }
