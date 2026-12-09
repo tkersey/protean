@@ -8,6 +8,7 @@ const certification = @import("../certification.zig");
 const Sha256 = @import("protean_content").Sha256;
 const task_types = @import("types.zig");
 const wp = @import("../workspace_projection.zig");
+const json = @import("../json.zig");
 const Refused = evaluator.Driver.Refused;
 
 pub const retries = 3;
@@ -123,6 +124,16 @@ pub fn refused(record: state.CutRecord, value: Refused, cancel: bool) state.CutR
     }
     if (value.pair) |pair| next.pair = pairOf(pair);
     return next;
+}
+
+pub fn refusalJson(a: std.mem.Allocator, record: state.CutRecord) !json.Value {
+    var result = json.object();
+    try json.put(a, &result, "error", json.string(try a.dupe(u8, record.@"error".text())));
+    try json.put(a, &result, "class", json.string(@tagName(record.class orelse .unclassified)));
+    const counted = try std.fmt.allocPrint(a, "{d}", .{count(record)});
+    try json.put(a, &result, "count", json.string(counted));
+    try json.put(a, &result, "reason", json.string(try a.dupe(u8, record.reason.text())));
+    return result;
 }
 
 pub fn reopened(record: state.CutRecord, pair: ?state.CutPair) state.CutRecord {
@@ -646,6 +657,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return err;
             };
             return value.cause();
+        }
+
+        pub fn refuseRequest(self: *Self, value: Refused) anyerror {
+            const failure = refuseFirst(self, value);
+            if (store(self).fenced) return failure;
+            self.scheduling.cut_refusal = refused(.{ .premises = @splat(0) }, value, false);
+            self.scheduling.cut_cancel_refused = true;
+            return error.PublicationRefused;
         }
 
         fn settleFirst(self: *Self, driver: *evaluator.Driver, staged: Staged) !void {

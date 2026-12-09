@@ -97,12 +97,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer Refusals.fenceOf(self);
             const publication = switch (try root.completed(a, root_turns.admission)) {
                 .turned => |value| value,
-                .refused => |refused| return Refusals.refuseFirst(self, refused),
+                .refused => |refused| return Refusals.refuseRequest(self, refused),
             };
             const outcome = publication.outcome;
             defer a.free(outcome);
             if (try firstCut(self, a, root, publication)) |refused|
-                return Refusals.refuseFirst(self, refused);
+                return Refusals.refuseRequest(self, refused);
             const checkpoint = publication.checkpoint;
             const resources = try a.alloc(state.Reference, self.profile.resources.len);
             defer a.free(resources);

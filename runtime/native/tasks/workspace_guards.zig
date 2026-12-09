@@ -899,13 +899,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(publication.outcome);
             const preparation_elapsed = task_types.elapsedSince(self.io, started);
             guard.reference_nanoseconds +|= preparation_elapsed;
-            const agrees =
-                std.meta.eql(storage.digest(publication.checkpoint), segment.checkpoint.digest) and
-                publication.checkpoint.len == segment.checkpoint.bytes and
-                std.meta.eql(storage.digest(observed.observation), segment.observation.digest) and
-                observed.observation.len == segment.observation.bytes and
-                observed.guest_work == segment.guest_work;
-            if (!agrees) {
+            if (!segmentAgrees(segment, publication.checkpoint, observed)) {
                 try retire(self, a);
                 guard.disposition = .diverged;
                 return try workspaceGuardRetain(
@@ -933,4 +927,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
         }
     };
+}
+
+fn segmentAgrees(segment: anytype, checkpoint: []const u8, observed: anytype) bool {
+    return std.meta.eql(storage.digest(checkpoint), segment.checkpoint.digest) and
+        checkpoint.len == segment.checkpoint.bytes and
+        std.meta.eql(storage.digest(observed.observation), segment.observation.digest) and
+        observed.observation.len == segment.observation.bytes and
+        observed.guest_work == segment.guest_work;
 }

@@ -3299,33 +3299,10 @@ test "a read that fails after a publication leaves the handed key with that publ
     const attempt = certified.attempt orelse return error.CaptureNotHanded;
     try std.testing.expectEqual(attempt.key, driver.storage().attempt.handed);
     defer kosmos_refusals = .{};
-    const provenance: kosmos.Capsule.Provenance = .{
-        .execution = @splat(1),
-        .custody = @splat(2),
-        .publication = null,
-    };
     for ([_]RefusalSite{ .runtime, .observe, .capsule }) |site| {
         for ([_]kosmos.Error{ error.OutOfMemory, error.InvalidInput }) |err| {
             kosmos_refusals = .{ .err = err, .site = site, .times = 1 };
-            const refused = switch (site) {
-                .runtime => try readRefused(a, try driver.runtimeBytes(a)),
-                .observe => observed: {
-                    const outcome = try driver.runtimeObservation(a);
-                    if (outcome == .ok) a.free(outcome.ok.observation);
-                    if (outcome == .refused)
-                        try std.testing.expectEqual(null, outcome.refused.settlement);
-                    break :observed outcome == .refused;
-                },
-                .capsule => captured: {
-                    const outcome = try driver.publishCapsule(a, .outer_execution, provenance);
-                    if (outcome == .ok) a.free(outcome.ok.capsule);
-                    if (outcome == .refused)
-                        try std.testing.expectEqual(null, outcome.refused.settlement);
-                    break :captured outcome == .refused;
-                },
-                else => unreachable,
-            };
-            try std.testing.expect(refused);
+            try std.testing.expect(try handedReadRefused(a, driver, site));
             try std.testing.expectEqual(1, kosmos_refusals.fired);
             try std.testing.expectEqual(attempt.key, driver.storage().attempt.handed);
             try std.testing.expectEqual(attempt.record.ptr, driver.storage().evidence.?.ptr);
@@ -3336,7 +3313,7 @@ test "a read that fails after a publication leaves the handed key with that publ
     }
 }
 
-test "T-B23 the first OutOfMemory at publish never reaches the verdict even when the allocator is exhausted" {
+test "T-B23 a first publish OutOfMemory never reaches the verdict under an exhausted allocator" {
     const a = std.testing.allocator;
     const image = try yieldingImage();
     const launched = try launch(a, .of(&image), .direct);
@@ -3389,6 +3366,30 @@ test "T-B23 the first OutOfMemory at publish never reaches the verdict even when
     try std.testing.expect(certified.dropped != null);
 }
 
+fn handedReadRefused(a: std.mem.Allocator, driver: *Driver, site: RefusalSite) !bool {
+    const provenance: kosmos.Capsule.Provenance = .{
+        .execution = @splat(1),
+        .custody = @splat(2),
+        .publication = null,
+    };
+    switch (site) {
+        .runtime => return readRefused(a, try driver.runtimeBytes(a)),
+        .observe => {
+            const outcome = try driver.runtimeObservation(a);
+            if (outcome == .ok) a.free(outcome.ok.observation);
+            if (outcome == .refused) try std.testing.expectEqual(null, outcome.refused.settlement);
+            return outcome == .refused;
+        },
+        .capsule => {
+            const outcome = try driver.publishCapsule(a, .outer_execution, provenance);
+            if (outcome == .ok) a.free(outcome.ok.capsule);
+            if (outcome == .refused) try std.testing.expectEqual(null, outcome.refused.settlement);
+            return outcome == .refused;
+        },
+        else => unreachable,
+    }
+}
+
 const Constructed = enum { open, selected, started, reference, capsule };
 const Rooted = enum { started, selected, restored };
 
@@ -3413,30 +3414,9 @@ test "L5 a driver whose first step fails is still owned" {
     defer teardown_faults = .{};
     var reaper: Reaper = .{};
     for (std.enums.values(Constructed)) |constructed| {
-        const driver = switch (constructed) {
-            .open => try Driver.open(a, roots.host(), .of(&image), instance, .reference),
-            .selected => try Driver.openSelected(
-                a,
-                roots.host(),
-                .of(&image),
-                instance,
-                runtime,
-                .reference,
-            ),
-            .started => try Driver.start(a, program, instance, .reference),
-            .reference => try roots.reference(a, instance),
-            .capsule => try Driver.openCapsule(
-                a,
-                roots.host(),
-                .of(&image),
-                null,
-                capsule,
-                verifier,
-                null,
-                null,
-                .reference,
-            ),
-        };
+        const image_content: Content = .of(&image);
+        const driver =
+            try constructedDriver(a, roots, image_content, runtime, capsule, verifier, constructed);
         try failFirstStep(driver, constructed == .capsule);
         teardown_faults = .{ .times = 1 };
         try std.testing.expectError(error.Busy, endOrReap(driver, .discard, &reaper));
@@ -3470,6 +3450,36 @@ test "L5 a driver whose first step fails is still owned" {
     }
     try roots.reaper().drain();
     try std.testing.expect(roots.reaper().empty());
+}
+
+fn constructedDriver(
+    a: std.mem.Allocator,
+    roots: anytype,
+    image: Content,
+    runtime: anytype,
+    capsule: []const u8,
+    verifier: kosmos.Capsule.Verifier,
+    constructed: Constructed,
+) !*Driver {
+    const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
+    const program = roots.storage().program;
+    return switch (constructed) {
+        .open => Driver.open(a, roots.host(), image, instance, .reference),
+        .selected => Driver.openSelected(a, roots.host(), image, instance, runtime, .reference),
+        .started => Driver.start(a, program, instance, .reference),
+        .reference => roots.reference(a, instance),
+        .capsule => Driver.openCapsule(
+            a,
+            roots.host(),
+            image,
+            null,
+            capsule,
+            verifier,
+            null,
+            null,
+            .reference,
+        ),
+    };
 }
 
 fn failFirstStep(driver: *Driver, restored: bool) !void {

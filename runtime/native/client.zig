@@ -20,14 +20,7 @@ pub fn identifier(comptime length: usize, value: json.Value) ![length]u8 {
 fn hexadecimal(a: std.mem.Allocator, bytes: anytype) !json.Value {
     return json.string(try a.dupe(u8, &std.fmt.bytesToHex(bytes, .lower)));
 }
-pub fn refusalJson(a: std.mem.Allocator, record: state.CutRecord) !json.Value {
-    var result = json.object();
-    try json.put(a, &result, "error", json.string(try a.dupe(u8, record.@"error".text())));
-    try json.put(a, &result, "class", json.string(@tagName(record.class orelse .unclassified)));
-    try json.put(a, &result, "count", try counter(a, turn_verdict.count(record)));
-    try json.put(a, &result, "reason", json.string(try a.dupe(u8, record.reason.text())));
-    return result;
-}
+pub const refusalJson = turn_verdict.refusalJson;
 
 fn counter(a: std.mem.Allocator, value: u64) !json.Value {
     return json.string(try std.fmt.allocPrint(a, "{d}", .{value}));

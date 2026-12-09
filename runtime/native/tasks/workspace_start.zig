@@ -571,6 +571,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn startQuantum(driver: *evaluator.Driver, blocker: ?state.Blocker) u64 {
             return if (blocker != null or driver.sliced()) 0 else 256;
         }
+        fn refuseStart(
+            self: *Self,
+            start: WorkspaceStartAdmission,
+            refused: evaluator.Driver.Refused,
+        ) anyerror {
+            if (start.preparation != null) return Refusals.refuseFirst(self, refused);
+            return Refusals.refuseRequest(self, refused);
+        }
         fn workspacePublishStartedDriver(
             self: *Self,
             a: std.mem.Allocator,
@@ -594,7 +602,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const sliced = driver.sliced();
             var publication = switch (try driver.publish(a, .none, startQuantum(driver, null))) {
                 .published => |value| value,
-                .refused => |refused| return Refusals.refuseFirst(self, refused),
+                .refused => |refused| return refuseStart(self, start, refused),
             };
             defer a.free(publication.outcome);
             var basis = stage.Basis{
@@ -608,7 +616,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (decision == .refused) {
                 var refused = decision.refused;
                 refused.settlement = driver.rejected(publication.certified);
-                return Refusals.refuseFirst(self, refused);
+                return refuseStart(self, start, refused);
             }
             var blocker: ?state.Blocker = null;
             if (decision != .release) {

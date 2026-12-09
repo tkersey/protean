@@ -248,16 +248,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .refused => |why| return refuseCutRequest(self, a, work.value, why),
                 };
             defer a.free(capsule_receipt.capsule);
-            if (parent.value.observers_present) {
-                var published = work.value;
-                published.runtime_capsule = .{
-                    .digest = storage.digest(capsule_receipt.capsule),
-                    .bytes = capsule_receipt.capsule.len,
-                };
-                if (try observerSourceRevision(self, a, published, .outer_execution) !=
-                    try observerSourceRevision(self, a, work.value, .outer_execution))
-                    try observerAdvanceAllowedFor(self, a, work.value, .outer_execution);
-            }
+            if (parent.value.observers_present)
+                try requireCutObservers(self, a, work.value, capsule_receipt.capsule);
             const code = switch (try driver.runtimeBytes(a)) {
                 .ok => |bytes| bytes,
                 .refused => |why| return refuseCutRequest(self, a, work.value, why),
@@ -293,6 +285,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ),
                 .{ .request_cut = command },
             );
+        }
+        fn requireCutObservers(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: workspace.Work,
+            capsule: []const u8,
+        ) !void {
+            var published = work;
+            published.runtime_capsule = .{
+                .digest = storage.digest(capsule),
+                .bytes = capsule.len,
+            };
+            if (try observerSourceRevision(self, a, published, .outer_execution) !=
+                try observerSourceRevision(self, a, work, .outer_execution))
+                try observerAdvanceAllowedFor(self, a, work, .outer_execution);
         }
         fn refuseCutRequest(
             self: *Self,

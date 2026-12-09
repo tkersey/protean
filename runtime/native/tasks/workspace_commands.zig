@@ -6,6 +6,7 @@ const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
 const json = @import("../json.zig");
+const turn_verdict = @import("turn_verdict.zig");
 const values = @import("../values.zig");
 const workspace = @import("../workspace_state.zig");
 const build_job = @import("../workspace_build.zig");
@@ -152,8 +153,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 command.placement,
             }) catch |err| {
                 if (propagated(self, err)) return err;
-                const failure = refusal.caught(err);
-                return workspaceRejection(a, failure.name(), failure.reason);
+                return workspaceFailure(self, a, refusal, err);
             };
             const executed = refusal.run(workspaceExecute, .{
                 self,
@@ -165,8 +165,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 observers,
             }) catch |err| {
                 if (propagated(self, err)) return err;
-                const failure = refusal.caught(err);
-                return workspaceRejection(a, failure.name(), failure.reason);
+                return workspaceFailure(self, a, refusal, err);
             };
             // Admission is durable. Projection failures must never rewrite it
             // as a rejected operation; callers can retry its retained receipt.
@@ -220,6 +219,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .program = program,
                 .evidence = evidence,
             };
+        }
+        fn workspaceFailure(
+            self: *Self,
+            a: std.mem.Allocator,
+            refusal: RefusalScope,
+            err: anyerror,
+        ) !wc.Reply {
+            const failure = refusal.caught(err);
+            if (err != error.PublicationRefused)
+                return workspaceRejection(a, failure.name(), failure.reason);
+            var rejected = json.object();
+            try json.put(a, &rejected, "error", json.string(failure.name()));
+            const recorded = self.scheduling.cut_refusal;
+            try json.put(a, &rejected, "refusal", try turn_verdict.refusalJson(a, recorded));
+            return .{ .disposition = .rejected, .observation_json = .{
+                .bytes = try json.canonical(a, rejected),
+            } };
         }
         pub fn workspaceRejection(
             a: std.mem.Allocator,
