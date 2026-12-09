@@ -346,6 +346,8 @@ pub fn abandon(task: *state.Task, turn: Turn) !void {
             row.guard = null;
             row.blocker = null;
             row.schedule = .queued;
+            row.runtime_capsule = null;
+            row.runtime_dependencies = .{ .items = &.{} };
         },
     }
     switch (turn) {

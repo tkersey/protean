@@ -270,7 +270,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         contracts.eql(ctx.item.outer_cursor, before.outer_cursor) and
                         contracts.eql(ctx.item.runtime, before.runtime) and
                         ctx.item.realization_revision == before.realization_revision and
-                        contracts.eql(ctx.item.runtime_capsule, before.runtime_capsule) and
+                        ctx.item.runtime_capsule == null and
                         ctx.item.runtime_trace == before.runtime_trace and
                         try ctx.cutOf(ctx.item) == null;
                 }
