@@ -1,0 +1,6 @@
+[{"file":"runtime/native/driver.zig","line":2342,"old":".refused => |refused| return refused,","new":".refused => |refused| if (true) return error.S6cEscaped else return refused,"},
+{"file":"runtime/native/tasks/controller_state.zig","line":433,"old":".refused => |refused| return refused,","new":".refused => |refused| if (true) return error.S6cEscaped else return refused,"},
+{"file":"runtime/native/tasks/workspace_execution.zig","line":1182,"old":".refused => |why| return .{ .refused = why },","new":".refused => |why| if (true) return error.S6cEscaped else return .{ .refused = why },"},
+{"file":"runtime/native/tasks/controller_residuals.zig","line":630,"old":".refused => |refused| return refused,","new":".refused => |refused| if (true) return error.S6cEscaped else return refused,"},
+{"file":"runtime/native/tasks/workspace_guards.zig","line":844,"old":".refused => |why| return refuse(","new":".refused => |why| if (true) return error.S6cEscaped else return refuse("},
+{"file":"runtime/native/tasks/workspace_guards.zig","line":876,"old":".refused => |why| return Execution.refuseWork(","new":".refused => |why| if (true) return error.S6cEscaped else return Execution.refuseWork("}]

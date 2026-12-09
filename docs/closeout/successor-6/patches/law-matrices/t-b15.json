@@ -1,0 +1,1 @@
+[{"file":"runtime/native/driver.zig","line":1651,"old":"const dropped = if (report) |omitted| omitted.dropped else null;","new":"const dropped = if (report) |omitted| (if (contracts.eql(omitted.pair, pair)) omitted.dropped else null) else null;"}]

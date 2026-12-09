@@ -1,0 +1,1 @@
+[{"file":"runtime/native/driver.zig","line":1520,"old":".armed, .dropped => return,","new":".armed => return,"},{"file":"runtime/native/driver.zig","line":1522,"old":".none, .unselected => owner.attempt = .none,","new":".none, .unselected, .dropped => owner.attempt = .none,"}]

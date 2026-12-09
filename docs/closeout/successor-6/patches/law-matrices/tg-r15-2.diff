@@ -1,0 +1,13 @@
+diff --git a/runtime/native/driver.zig b/runtime/native/driver.zig
+index c0af4375..4803e4f9 100644
+--- a/runtime/native/driver.zig
++++ b/runtime/native/driver.zig
+@@ -1015,7 +1015,7 @@ pub const Driver = opaque {
+         if (owner.life != .live) return error.InvalidState;
+         const result = switch (try self.call(pumpCall, .{base_quantum})) {
+             .ok => |value| value,
+-            .refused => |refused| return .{ .refused = refused },
++            .refused => |refused| return self.failed(refused),
+         };
+         try self.clearReceipt();
+         return .{ .ok = result };

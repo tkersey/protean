@@ -1,0 +1,74 @@
+diff --git a/runtime/native/driver.zig b/runtime/native/driver.zig
+index c0af4375..e83bd6ff 100644
+--- a/runtime/native/driver.zig
++++ b/runtime/native/driver.zig
+@@ -2339,7 +2339,7 @@ pub const Root = opaque {
+         const owner = self.storage();
+         const state = switch (try owner.driver.snapshot(owner.allocator)) {
+             .ok => |value| value,
+-            .refused => |refused| return refused,
++            .refused => |refused| if (true) return error.S6cEscaped else return refused,
+         };
+         defer owner.allocator.free(state);
+         const next = try Driver.start(
+diff --git a/runtime/native/tasks/controller_residuals.zig b/runtime/native/tasks/controller_residuals.zig
+index cfdae879..b592ef90 100644
+--- a/runtime/native/tasks/controller_residuals.zig
++++ b/runtime/native/tasks/controller_residuals.zig
+@@ -627,7 +627,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
+             defer a.free(dependencies);
+             const code = switch (try driver.runtimeBytes(a)) {
+                 .ok => |bytes| bytes,
+-                .refused => |refused| return refused,
++                .refused => |refused| if (true) return error.S6cEscaped else return refused,
+             };
+             defer a.free(code);
+             if (active.advanced) turn_verdict.progress(&saved.value.cut);
+diff --git a/runtime/native/tasks/controller_state.zig b/runtime/native/tasks/controller_state.zig
+index d4bf9d34..dc320b70 100644
+--- a/runtime/native/tasks/controller_state.zig
++++ b/runtime/native/tasks/controller_state.zig
+@@ -430,7 +430,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
+             defer a.free(dependencies);
+             const code = switch (try root.runtimeBytes(a)) {
+                 .ok => |bytes| bytes,
+-                .refused => |refused| return refused,
++                .refused => |refused| if (true) return error.S6cEscaped else return refused,
+             };
+             defer a.free(code);
+             var prior = try rootOperation(self, a, saved.value);
+diff --git a/runtime/native/tasks/workspace_execution.zig b/runtime/native/tasks/workspace_execution.zig
+index 82cd6b9b..c7d0c50f 100644
+--- a/runtime/native/tasks/workspace_execution.zig
++++ b/runtime/native/tasks/workspace_execution.zig
+@@ -1179,7 +1179,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
+             defer if (attempt) |held| self.allocator.free(held.record);
+             const code = switch (try driver.runtimeBytes(a)) {
+                 .ok => |bytes| bytes,
+-                .refused => |why| return .{ .refused = why },
++                .refused => |why| if (true) return error.S6cEscaped else return .{ .refused = why },
+             };
+             defer a.free(code);
+             try store(self).begin();
+diff --git a/runtime/native/tasks/workspace_guards.zig b/runtime/native/tasks/workspace_guards.zig
+index 0a97a37b..d672b026 100644
+--- a/runtime/native/tasks/workspace_guards.zig
++++ b/runtime/native/tasks/workspace_guards.zig
+@@ -841,7 +841,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
+             defer if (attempt) |held| self.allocator.free(held.record);
+             const code = switch (try driver.runtimeBytes(a)) {
+                 .ok => |bytes| bytes,
+-                .refused => |why| return refuse(self, a, initial, why, control, issued),
++                .refused => |why| if (true) return error.S6cEscaped else return refuse(self, a, initial, why, control, issued),
+             };
+             defer a.free(code);
+             const admitted = try workspaceGuardRetain(self, a, parent, work, encoded, .{
+@@ -873,7 +873,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
+             const started = std.Io.Clock.awake.now(self.io);
+             const observed = switch (try driver.runtimeObservation(a)) {
+                 .ok => |value| value,
+-                .refused => |why| return Execution.refuseWork(
++                .refused => |why| if (true) return error.S6cEscaped else return Execution.refuseWork(
+                     self,
+                     a,
+                     initial,

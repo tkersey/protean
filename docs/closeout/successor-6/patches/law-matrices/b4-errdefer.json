@@ -1,0 +1,1 @@
+[{"file":"runtime/native/tasks/turn_verdict.zig","line":708,"old":"errdefer if (staged.settlement != null) self.namespace.fence();","new":"errdefer if (staged.settlement != null or self.namespace.refusals.count != 0) self.namespace.fence();"}]

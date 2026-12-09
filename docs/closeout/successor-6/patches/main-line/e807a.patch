@@ -1,0 +1,358 @@
+diff --git a/runtime/native/driver.zig b/runtime/native/driver.zig
+index a50f3e96..aa11d216 100644
+--- a/runtime/native/driver.zig
++++ b/runtime/native/driver.zig
+@@ -144,7 +144,7 @@ pub threadlocal var refusals: if (watching) struct {
+     times: u32 = 0,
+     fired: u32 = 0,
+ } else void = if (watching) .{} else {};
+-pub const RefusalSite = enum { publish, pump };
++pub const RefusalSite = enum { publish, pump, adopt };
+ pub threadlocal var kosmos_refusals: if (watching) struct {
+     err: kosmos.Error = error.Busy,
+     site: RefusalSite = .publish,
+@@ -1341,6 +1341,7 @@ pub const Driver = opaque {
+     pub fn adopt(self: *Driver, attempt: Attempt) !void {
+         const owner = self.storage();
+         if (owner.armed != null) return error.InvalidState;
++        try injected(.adopt);
+         try Certification.adopt(owner.host(), owner.resident, attempt.record);
+         owner.omission = null;
+         owner.armed = .{ .key = attempt.key, .pair = attempt.pair };
+@@ -2073,6 +2074,29 @@ pub const Witness = opaque {
+     }
+ };
+ 
++test "T-B13 a finish whose program release fails returns the error and resumes" {
++    const a = std.testing.allocator;
++    const image = try yieldingImage();
++    const host = try testHost(a);
++    defer destroyHost(host);
++    const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
++    const driver = try Driver.open(a, host.package(), .of(&image), instance, .reference);
++    defer driver.destroy() catch |err| {
++        std.debug.panic("finished driver destruction failed: {s}", .{@errorName(err)});
++    };
++    const program = driver.storage().program;
++    const stale = try program.prepare(a, &image);
++    try host.releasePrepared(stale);
++    const prepared = program.storage().prepared;
++    program.storage().prepared = stale;
++    try std.testing.expectError(error.InvalidHandle, driver.discard());
++    try std.testing.expect(!driver.live());
++    try std.testing.expectEqual(0, program.storage().residents);
++    program.storage().prepared = prepared;
++    try driver.discard();
++    try std.testing.expect(!driver.live());
++}
++
+ fn testHost(a: std.mem.Allocator) !*kosmos.Host {
+     return kosmos.Host.create(a, host_capacities);
+ }
+diff --git a/test/protean/native_certification.zig b/test/protean/native_certification.zig
+index a55bd776..1bababfb 100644
+--- a/test/protean/native_certification.zig
++++ b/test/protean/native_certification.zig
+@@ -9262,3 +9262,150 @@ test "native_certification. a replay killed at a lower inherited CPU limit close
+     const fresh = try replays.settle(a, key, pair, .{ .retry = .operational });
+     try std.testing.expect(fresh == .retry);
+ }
++
++fn keyedJob(
++    owner: *certification.Owner,
++    a: std.mem.Allocator,
++    key: certification.Id,
++) !?certification.Job {
++    var found: ?certification.Job = null;
++    for (try owner.jobs(a)) |job| if (contracts.eql(job.key, key)) {
++        try std.testing.expectEqual(null, found);
++        found = job;
++    };
++    return found;
++}
++
++test "native_certification. L12 a refusal under a guard reference key is recorded" {
++    const parent = std.testing.allocator;
++    var owned: Owned = undefined;
++    try owned.init(parent);
++    defer owned.deinit();
++    var arena = std.heap.ArenaAllocator.init(parent);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
++    defer expectCleanup(namespace.close());
++    var service = try owned.service(&namespace);
++    defer expectCleanup(service.close(parent));
++    const owner = service.certifier.?;
++    var roots: [1][32]u8 = .{@splat(0)};
++    const started = try guardedQuestion(&service, a, &roots);
++    const suspended = try suspendGuardReference(&service, a, started);
++    const pending = suspended.guard.?.reference_operation orelse
++        return error.ReferenceNotSuspended;
++    const attempt = pending.attempt orelse return error.AttemptNotRetained;
++    const key = attemptKey(attempt);
++    const prior = try owner.pairState(attemptPair(attempt));
++    defer evaluator.kosmos_refusals = .{};
++    evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .site = .pump, .times = 1 };
++    const guarded = pumpGuarded(&service, a, started, "refused-reference", 65536);
++    if (guarded) |_| {} else |err| if (err != error.PublicationRefused) return err;
++    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
++    try std.testing.expect(!namespace.store.fenced);
++    const refused = (try service.workspaceWork(a, started.task, started.work)).value;
++    try std.testing.expectEqual(.publication_refused, refused.blocker.?);
++    if (refused.guard) |guard| if (guard.reference_operation) |turn| if (turn.attempt) |held|
++        try std.testing.expect(!contracts.eql(attemptKey(held), key));
++    const job = try keyedJob(owner, a, key) orelse return error.SettlementLost;
++    try std.testing.expectEqual(.refusal, job.outcome);
++    try std.testing.expectEqual(prior.ordinal + 1, job.ordinal);
++    try namespace.barrier();
++    try std.testing.expect(!namespace.custody.contains(.{ key.issuer, key.sequence }));
++    try service.validateWorkspace(a, started.task);
++}
++
++test "native_certification. T-B7 a sliced work's transient refusal under an adaptive key retries from its parked state" {
++    const parent = std.testing.allocator;
++    var owned: Owned = undefined;
++    try owned.init(parent);
++    defer owned.deinit();
++    var arena = std.heap.ArenaAllocator.init(parent);
++    defer arena.deinit();
++    const scratch = arena.allocator();
++    const pair = try probedWorkPair(&owned);
++    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
++    defer expectCleanup(namespace.close());
++    var service = try owned.service(&namespace);
++    defer expectCleanup(service.close(parent));
++    const owner = service.certifier.?;
++    const parked = try parkAdaptiveTurn(&service, &owned, scratch, pair);
++    const held = try parkedWork(&service, scratch, parked);
++    const key = attemptKey(parked.attempt);
++    const before = try owner.pairState(pair);
++    evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .site = .pump, .times = 2 };
++    defer evaluator.kosmos_refusals = .{};
++    try pumpWork(&service, scratch, held);
++    try std.testing.expectEqual(2, evaluator.kosmos_refusals.fired);
++    const refused = try parkedWork(&service, scratch, parked);
++    try std.testing.expect(!namespace.store.fenced);
++    try std.testing.expectEqual(.transient, refused.cut.?.class.?);
++    try std.testing.expect(contracts.eql(held.outer_operation, refused.outer_operation));
++    const after = try owner.pairState(pair);
++    try std.testing.expectEqual(before.ordinal, after.ordinal);
++    try std.testing.expectEqual(before.refusals, after.refusals);
++    try std.testing.expectEqual(before.overflow, after.overflow);
++    try std.testing.expectEqual(null, try keyedJob(owner, scratch, key));
++    try namespace.barrier();
++    try std.testing.expect(!namespace.custody.contains(.{ key.issuer, key.sequence }));
++    const kept = try owner.selection(parked.task) orelse return error.SelectionLost;
++    try std.testing.expect(contracts.eql(kept.key, key));
++    try service.validateWorkspace(scratch, parked.task);
++    const job = for (0..64) |_| {
++        if (try keyedJob(owner, scratch, key)) |job| break job;
++        try pumpWork(&service, scratch, try parkedWork(&service, scratch, parked));
++    } else return error.UnfinishedWork;
++    try std.testing.expectEqual(.publication, job.outcome);
++    try std.testing.expectEqual(.adaptive, job.obligation);
++    if (try owner.selection(parked.task)) |chosen|
++        try std.testing.expect(!contracts.eql(chosen.key, key));
++    try service.validateWorkspace(scratch, parked.task);
++}
++
++fn probedWorkPair(owned: *Owned) !certification.Pair {
++    var arena = std.heap.ArenaAllocator.init(owned.parent);
++    defer arena.deinit();
++    const path = try std.fmt.allocPrint(arena.allocator(), "{s}.probe", .{owned.path});
++    var namespace = try native.Namespace.open(owned.parent, std.testing.io, path);
++    defer expectCleanup(namespace.close());
++    var service = try owned.service(&namespace);
++    defer expectCleanup(service.close(owned.parent));
++    return attemptPair((try parkWorkspaceTurn(&service, owned)).attempt);
++}
++
++fn parkAdaptiveTurn(
++    service: *OwnerService,
++    owned: *Owned,
++    scratch: std.mem.Allocator,
++    pair: certification.Pair,
++) !Parked {
++    const owner = service.certifier.?;
++    const code: certification.Code = .of(pair);
++    const passed: certification.PairState = .{
++        .pair = code,
++        .ordinal = certification.probation,
++        .publications = certification.probation,
++        .compared_publications = certification.probation,
++        .agreements = certification.probation,
++    };
++    try service.namespace.store.begin();
++    try service.namespace.store.putCertification(
++        @backingInt(certification.Kind.pair),
++        std.mem.asBytes(&code),
++        std.mem.asBytes(&passed),
++    );
++    try service.namespace.commit("certification.test-probation");
++    var instant = owner.now();
++    owner.frozen = instant;
++    const started = try startWorkspace(service, owned, scratch);
++    const estimate = (try owner.pairState(pair)).estimate;
++    const subject: certification.Subject = .{ .task = started.task };
++    try std.testing.expectEqual(null, try owner.adaptive(subject, pair, estimate, instant));
++    instant += 100 * slice_charge;
++    owner.frozen = instant;
++    try advanceListWork(service, scratch, started);
++    const parked = try parkStartedWorkspaceTurn(service, scratch, started);
++    const chosen = try owner.selection(parked.task) orelse return error.NoAdaptiveSelection;
++    try std.testing.expect(contracts.eql(chosen.key, attemptKey(parked.attempt)));
++    return parked;
++}
+diff --git a/test/protean/native_certification_transfer.zig b/test/protean/native_certification_transfer.zig
+index c6ff161f..1479b0c0 100644
+--- a/test/protean/native_certification_transfer.zig
++++ b/test/protean/native_certification_transfer.zig
+@@ -1517,3 +1517,61 @@ test "native_certification. moved deferred unstaged work publishes on its next a
+     try moveDeferred(.start);
+     try moveDeferred(.request);
+ }
++
++fn incompleteStaged(verdict: certification.Verdict) certification.Verdict {
++    return switch (verdict) {
++        .agreement => |v| .{ .incomplete = .{ .key = v.key, .reason = .capture } },
++        else => verdict,
++    };
++}
++
++test "native_certification. a PrivateStageUnavailable import refused at its cut is recorded" {
++    const parent = std.testing.allocator;
++    var fixture: Fixture = undefined;
++    try fixture.init(parent, &.{});
++    defer fixture.deinit();
++    const a = fixture.arena.allocator();
++    const target = try identity(&fixture, "staged-destination");
++    var placed: Placed = undefined;
++    var task: [16]u8 = undefined;
++    const offered = offered: {
++        var source: Site = undefined;
++        try source.open(&fixture, "staged-source", true);
++        defer source.close(&fixture);
++        task = try base.submit(&source.service, parent, "staged", base.text("staged"));
++        source.owner().probe.verdict = incompleteStaged;
++        try base.blockedTask(&source.service, parent, task);
++        const subject: certification.Subject = .{ .task = task };
++        const store = &source.namespace.store;
++        const raw = (try certification.request_stage.bytes(a, store, subject)).?;
++        try std.testing.expect(raw.len > 0);
++        try placed.configure(&source, target, task);
++        break :offered try offer(&fixture, &source, task, "staged.bundle");
++    };
++    var destination: Site = undefined;
++    try destination.open(&fixture, "staged-destination", false);
++    defer destination.close(&fixture);
++    try accept(&fixture, &placed, &destination, offered);
++    const owner = destination.owner();
++    const service = &destination.service;
++    const subject: certification.Subject = .{ .task = task };
++    const store = &destination.namespace.store;
++    const private = certification.request_stage.load(a, store, subject);
++    try std.testing.expectError(error.PrivateStageUnavailable, private);
++    const before = (try owner.statistics(a)).refusals;
++    const parked = (try service.task(a, task)).value;
++    _ = try service.resumeTask(a, "resume-staged", task, parked.revision);
++    const refusals = native.evaluator.kosmosRefusals();
++    defer refusals.* = .{};
++    refusals.* = .{ .err = error.InvalidInput, .site = .publish, .times = 1 };
++    for (0..64) |_| {
++        if (refusals.fired != 0) break;
++        var frame = std.heap.ArenaAllocator.init(parent);
++        defer frame.deinit();
++        _ = try service.pump(frame.allocator());
++    } else return error.FaultNotReached;
++    try std.testing.expect(!destination.namespace.store.fenced);
++    try destination.namespace.barrier();
++    try std.testing.expectEqual(0, destination.namespace.refusals.count);
++    try std.testing.expectEqual(before + 1, (try owner.statistics(a)).refusals);
++}
+diff --git a/test/protean/native_tasks.zig b/test/protean/native_tasks.zig
+index 1e87846e..d822db68 100644
+--- a/test/protean/native_tasks.zig
++++ b/test/protean/native_tasks.zig
+@@ -13188,7 +13188,12 @@ fn settleRefusal(fixture: *ControllerMicroprogressFixture, id: [16]u8) !native.t
+     return error.TurnNotSettled;
+ }
+ 
+-const Injected = union(enum) { cut: evaluator.Cut, kosmos: kosmos.Error, pump: kosmos.Error };
++const Injected = union(enum) {
++    cut: evaluator.Cut,
++    kosmos: kosmos.Error,
++    pump: kosmos.Error,
++    adopt: kosmos.Error,
++};
+ 
+ fn refusedOwner(fixture: *ControllerMicroprogressFixture, injected: Injected, times: u32) ![16]u8 {
+     try legacyOwner(fixture);
+@@ -13197,6 +13202,7 @@ fn refusedOwner(fixture: *ControllerMicroprogressFixture, injected: Injected, ti
+         .cut => |cause| evaluator.refusals = .{ .cause = cause, .times = times },
+         .kosmos => |err| evaluator.kosmos_refusals = .{ .err = err, .times = times },
+         .pump => |err| evaluator.kosmos_refusals = .{ .err = err, .times = times, .site = .pump },
++        .adopt => |err| evaluator.kosmos_refusals = .{ .err = err, .times = times, .site = .adopt },
+     }
+     try resumeParked(&fixture.service, fixture.frame, id);
+     return id;
+@@ -13526,6 +13532,59 @@ test "root cut refusal: a Capacity drop at a pump retries and keeps the reopened
+     try expectDroppedPublication(&fixture, id);
+ }
+ 
++fn refusedCut(fixture: *ControllerMicroprogressFixture, id: [16]u8) !native.testing.state.CutRecord {
++    for (0..4096) |_| {
++        for (&fixture.service.scheduling.cut_pacing.entries) |*slot| if (slot.*) |*entry| {
++            entry.until = 0;
++        };
++        _ = try fixture.service.pump(fixture.frame);
++        if ((try rootRow(&fixture.namespace, fixture.frame, id)).cut) |cut| return cut;
++    }
++    return error.TurnNotRefused;
++}
++
++test "root cut refusal: a transient refusal at the restore's adopt retries under the slot's key" {
++    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
++    defer fixture.deinit();
++    defer clearInjections();
++    const id = try refusedOwner(&fixture, .{ .adopt = error.Busy }, 1);
++    const held = try heldAttempt(&fixture, id);
++    const cut = try refusedCut(&fixture, id);
++    try std.testing.expectEqual(1, injectedFired());
++    try std.testing.expectEqual(1, cut.refusals);
++    try std.testing.expectEqual(.transient, cut.class.?);
++    try std.testing.expectEqualStrings("Busy", cut.@"error".text());
++    const parked = (try rootRow(&fixture.namespace, fixture.frame, id)).pending.?.attempt.?;
++    try std.testing.expectEqual(held.key.issuer, parked.issuer);
++    try std.testing.expectEqual(held.key.sequence, parked.sequence);
++    try expectUnsettled(&fixture, held);
++    const settled = try settleRefusal(&fixture, id);
++    try std.testing.expectEqual(null, settled.blocker);
++    try std.testing.expectEqual(1, settled.execution_revision);
++    try expectPublishedUnder(&fixture, held);
++}
++
++test "root cut refusal: a deterministic refusal at the restore's adopt blocks and settles once" {
++    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
++    defer fixture.deinit();
++    defer clearInjections();
++    const id = try refusedOwner(&fixture, .{ .adopt = error.InvalidInput }, 1);
++    const held = try heldAttempt(&fixture, id);
++    const blocked = try settleRefusal(&fixture, id);
++    try std.testing.expectEqual(1, injectedFired());
++    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
++    const row = try rootRow(&fixture.namespace, fixture.frame, id);
++    try std.testing.expectEqual(.deterministic, row.cut.?.class.?);
++    try std.testing.expectEqualStrings("InvalidInput", row.cut.?.@"error".text());
++    try std.testing.expectEqual(null, row.pending.?.attempt);
++    const owner = fixture.service.certifier.?;
++    const after = try owner.pairState(held.pair);
++    try std.testing.expectEqual(held.before.ordinal + 1, after.ordinal);
++    try std.testing.expectEqual(held.before.refusals + 1, after.refusals);
++    for (try owner.jobs(fixture.frame)) |job|
++        try std.testing.expect(!contracts.eql(job.key, held.key));
++}
++
+ fn expectDroppedPublication(fixture: *ControllerMicroprogressFixture, id: [16]u8) !void {
+     const held = try heldAttempt(fixture, id);
+     const settled = try settleRefusal(fixture, id);

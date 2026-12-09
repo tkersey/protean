@@ -1,0 +1,1 @@
+[{"file":"runtime/native/tasks/turn_verdict.zig","line":672,"old":"self.scheduling.fence_decided = true;","new":"{}"}]

@@ -1,0 +1,13 @@
+diff --git a/runtime/native/tasks/admission.zig b/runtime/native/tasks/admission.zig
+index 1fea01e2..dd710a95 100644
+--- a/runtime/native/tasks/admission.zig
++++ b/runtime/native/tasks/admission.zig
+@@ -97,7 +97,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
+             errdefer Refusals.fenceOf(self);
+             const publication = switch (try root.completed(a, root_turns.admission)) {
+                 .turned => |value| value,
+-                .refused => |refused| return Refusals.refuseFirst(self, refused),
++                .refused => |refused| return root.driverOf().failed(refused),
+             };
+             const outcome = publication.outcome;
+             defer a.free(outcome);
