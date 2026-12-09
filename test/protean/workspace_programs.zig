@@ -17259,6 +17259,7 @@ pub const ReconstructionCase = enum {
     residual_refused_retire,
     residual_refused_blocked_cleanup,
     residual_retain_refused,
+    residual_retain_published,
     late_placement,
     model_mobility,
     invalid_offer,
@@ -20683,6 +20684,7 @@ fn reconstructionPump(
     try reconstructionRefusedResidual(fixture, frame);
     try reconstructionFaultedResidual(fixture, frame);
     try reconstructionRetainedResidual(fixture, frame);
+    try s6bPublishedResidual(fixture, frame);
     return step;
 }
 
@@ -20932,6 +20934,7 @@ fn refusedResidualCase(scenario: ReconstructionCase) bool {
         .residual_refused_retire,
         .residual_refused_blocked_cleanup,
         .residual_retain_refused,
+        .residual_retain_published,
         => true,
         else => false,
     };
@@ -22022,6 +22025,7 @@ fn reconstructionResidualHold(fixture: anytype, a: std.mem.Allocator) !bool {
         for (fixture.service.runnable.items(.subject)) |queued|
             try std.testing.expect(!contracts.eql(queued.residual, @as(?[32]u8, id)));
         try fixture.service.validateWorkspace(a, fixture.task);
+        try s6bHoldFloor(fixture, a, before, held);
         return true;
     }
     return error.ResidualRequestWasNotHeld;
@@ -24837,7 +24841,9 @@ test "T-N3 an outer-and-cut-cleared cancel on a row the verdict blocks is reject
 }
 
 fn reconstructionRetainedResidual(fixture: anytype, frame: std.mem.Allocator) !void {
-    if (fixture.scenario != .residual_retain_refused or fixture.progress.residual_refused) return;
+    const retained = fixture.scenario == .residual_retain_refused or
+        fixture.scenario == .residual_retain_published;
+    if (!retained or fixture.progress.residual_refused) return;
     const active = fixture.service.active orelse return;
     if (active.subject != .residual or active.root_control == null) return;
     var control =
@@ -24864,9 +24870,98 @@ fn reconstructionRetainedResidual(fixture: anytype, frame: std.mem.Allocator) !v
     try service.validateWorkspace(frame, fixture.task);
     fixture.progress.residual_refused = true;
     retained_residual_refused = true;
+    s6b_refused_residual = .{
+        .id = id,
+        .execution = residual.execution_revision,
+        .turn = residual.outer_operation,
+    };
 }
 
 var retained_residual_refused = false;
+var s6b_refused_residual: ?struct {
+    id: [32]u8,
+    execution: u64,
+    turn: ?native.testing.state.OuterOperation,
+} = null;
+var s6b_residual_progressed = false;
+var s6b_residual_published = false;
+
+fn s6bPublishedResidual(fixture: anytype, frame: std.mem.Allocator) !void {
+    if (fixture.scenario != .residual_retain_published or s6b_residual_published) return;
+    const refused = s6b_refused_residual orelse return;
+    const Residual = native.testing.state.ControllerResidual;
+    const kind = "controller_residual";
+    const residual = try reconstructionRecord(Residual, fixture, frame, kind, refused.id);
+    if (residual.execution_revision != refused.execution) {
+        try std.testing.expectEqual(null, residual.cut);
+        try s6bExportImport(fixture, frame, "published");
+        s6b_residual_published = true;
+        return;
+    }
+    if (s6b_residual_progressed or residual.outer_operation == null) return;
+    if (contracts.eql(residual.outer_operation, refused.turn)) return;
+    try s6bExportImport(fixture, frame, "progressed");
+    s6b_residual_progressed = true;
+}
+
+var s6b_hold_dropped: ?bool = null;
+
+fn s6bHoldFloor(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    before: native.testing.state.ControllerResidual,
+    held: native.testing.state.ControllerResidual,
+) !void {
+    const dropped = before.outer_operation orelse {
+        s6b_hold_dropped = false;
+        return std.testing.expectEqual(before.floor, held.floor);
+    };
+    s6b_hold_dropped = true;
+    const Service = native.tasks.Service(Reconstruction.Types);
+    const Refusals = native.testing.turn_verdict.Operations(Reconstruction.Types, Service);
+    const at = (try Refusals.position(fixture.service, a, dropped.capsule, 0)).at;
+    try std.testing.expectEqual(null, held.outer_operation);
+    try std.testing.expectEqual(at.revision + 1, held.floor.?);
+}
+
+fn s6bExportImport(fixture: anytype, frame: std.mem.Allocator, label: []const u8) !void {
+    const service = fixture.service;
+    try service.validateWorkspace(frame, fixture.task);
+    const root = fixture.path_buffer.*[0..fixture.length];
+    const archive = try std.fmt.allocPrint(frame, "{s}/s6b-{s}.archive", .{ root, label });
+    _ = try service.exportCheckpoint(frame, fixture.task, archive);
+    const path = try std.fmt.allocPrint(frame, "{s}/s6b-{s}-imported", .{ root, label });
+    const a = std.testing.allocator;
+    var namespace = try native.Namespace.open(a, service.io, path);
+    defer support.expectCleanup(namespace.close());
+    var imported = try native.tasks.Service(Reconstruction.Types).init(
+        a,
+        service.io,
+        &namespace,
+        service.assets,
+        service.application,
+        service.handlers,
+        service.profile,
+    );
+    defer support.expectCleanup(imported.close(a));
+    _ = try imported.importCheckpoint(frame, label, archive);
+    try imported.validateWorkspace(frame, fixture.task);
+}
+
+test "T-m6 a residual's refusal, unpublished progress and publication export and import" {
+    s6b_refused_residual = null;
+    s6b_residual_progressed = false;
+    s6b_residual_published = false;
+    try reconstructionContinuity(null, .residual_retain_published);
+    try std.testing.expect(s6b_residual_published);
+    try std.testing.expect(s6b_residual_progressed);
+}
+
+test "T-m6 a held residual request floors above the turn it drops" {
+    s6b_hold_dropped = null;
+    try reconstructionContinuity(null, .residual_request_hold);
+    try std.testing.expectEqual(true, s6b_hold_dropped.?);
+}
 
 test "T-B9a a residual suspend's retainCapsule OutOfMemory twice is a refusal" {
     retained_residual_refused = false;

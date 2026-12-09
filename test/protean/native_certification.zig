@@ -9984,6 +9984,56 @@ test "native_certification. L1 a parked work's slot key has one holder at each b
     try workspace_support.expectKeyLinearity(&service, scratch);
 }
 
+test "native_certification. T-m6 a fenced work's restart floors its first new capsule" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    const owner = service.certifier.?;
+    const parked = try parkWorkspaceTurn(&service, &owned);
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const Refusals = native.testing.turn_verdict.Operations(OwnerTypes, OwnerService);
+    const before = try service.workspaceWork(scratch, parked.task, parked.work);
+    const dropped = before.value.outer_operation.?;
+    const floor = (try Refusals.position(&service, scratch, dropped.capsule, 0)).at.revision + 1;
+    const pair: certification.Pair = .{
+        .artifact = parked.attempt.artifact,
+        .compiler = parked.attempt.compiler,
+        .code = parked.attempt.code,
+    };
+    try namespace.store.begin();
+    try owner.importFence(pair, .{});
+    try namespace.commit("certification.test-fence");
+    var newer: usize = 0;
+    for (0..64) |round| {
+        const current = try service.workspaceWork(scratch, parked.task, parked.work);
+        const pending = current.value.outer_operation orelse break;
+        std.debug.print("S6BDIAGW {d} exec={d} blocker={any} schedule={any} same={any} floor={d} rowfloor={any}\n", .{ round, current.value.execution_revision, current.value.blocker, current.value.schedule, contracts.eql(pending.capsule, dropped.capsule), floor, current.value.floor });
+        if (!contracts.eql(pending.capsule, dropped.capsule)) {
+            const now = try Refusals.position(&service, scratch, pending.capsule, 0);
+            try std.testing.expect(now.at.revision >= floor);
+            newer += 1;
+            break;
+        }
+        const operation = try std.fmt.allocPrint(scratch, "floored-{d}", .{round});
+        _ = try service.workspacePump(scratch, operation, parked.task, .{
+            .expected = .{
+                .work = try workspace_support.workspaceRef(scratch, .work, parked.work),
+                .execution_revision = current.value.execution_revision,
+                .control_revision = current.value.control_revision,
+            },
+            .base_quantum = 1,
+        });
+    } else return error.TurnNotSettled;
+    try std.testing.expect(newer > 0);
+}
+
 test "native_certification. T-N2 a sliced work's transient plan makes no Kosmos call" {
     const parent = std.testing.allocator;
     var owned: Owned = undefined;

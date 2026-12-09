@@ -15492,6 +15492,505 @@ test "root cut refusal: retainCapsule OutOfMemory twice at a suspend is a refusa
     try s6bParkedRefusal(.retain, error.OutOfMemory, 2);
 }
 
+test "T-m6 root a root bare lift with unchanged premises and an unfenced pair is rejected" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try refusedOwner(&fixture, .{ .kosmos = error.Busy }, 3);
+    const blocked = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    const frame = fixture.frame;
+    const row = try rootRow(&fixture.namespace, frame, id);
+    const refused = row.cut.?;
+    try std.testing.expectEqual(.transient, refused.class.?);
+    try fixture.service.validateWorkspace(frame, id);
+    var bare = row;
+    bare.cut = .{ .premises = refused.premises, .executable = refused.executable };
+    const store = &fixture.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const Root = native.testing.state.RootOperation;
+    try store.putTurnRecord(Root, "root_operation", bare.id, id, bare);
+    try std.testing.expectError(
+        error.InvalidArchive,
+        fixture.service.validateWorkspace(frame, id),
+    );
+}
+
+fn s6bForgeRootCut(
+    fixture: *ControllerMicroprogressFixture,
+    id: [16]u8,
+    row: native.testing.state.RootOperation,
+) !void {
+    try fixture.service.validateWorkspace(fixture.frame, id);
+    const store = &fixture.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const Root = native.testing.state.RootOperation;
+    try store.putTurnRecord(Root, "root_operation", row.id, id, row);
+    try std.testing.expectError(
+        error.InvalidArchive,
+        fixture.service.validateWorkspace(fixture.frame, id),
+    );
+}
+
+test "T-m6 root a forged clear with the refused turn still present is rejected" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    const id = try legacyPark(&fixture);
+    try resumeParked(&fixture.service, fixture.frame, id);
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    const parked = try rootRow(&fixture.namespace, fixture.frame, id);
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 1, .site = .retain };
+    try fixture.service.park(fixture.frame);
+    clearInjections();
+    const row = try rootRow(&fixture.namespace, fixture.frame, id);
+    try std.testing.expectEqual(.transient, row.cut.?.class.?);
+    try std.testing.expect(row.pending != null);
+    try std.testing.expect(contracts.eql(parked.pending, row.pending));
+    var cleared = row;
+    cleared.cut = null;
+    try s6bForgeRootCut(&fixture, id, cleared);
+}
+
+test "T-m6 root a forged reopen reset with no progress is rejected" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try refusedOwner(&fixture, .{ .kosmos = error.Busy }, 3);
+    const blocked = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    _ = try fixture.service.resumeTask(fixture.frame, "t-m6-reopen", id, blocked.revision);
+    const row = try rootRow(&fixture.namespace, fixture.frame, id);
+    try std.testing.expect(row.cut.?.reopens > 0);
+    var reset = row;
+    reset.cut.?.reopens = 0;
+    try s6bForgeRootCut(&fixture, id, reset);
+}
+
+fn s6bFencePending(fixture: *ControllerMicroprogressFixture, id: [16]u8) !void {
+    const row = try rootRow(&fixture.namespace, fixture.frame, id);
+    const attempt = row.pending.?.attempt.?;
+    const pair: native.certification.Pair = .{
+        .artifact = attempt.artifact,
+        .compiler = attempt.compiler,
+        .code = attempt.code,
+    };
+    try fixture.namespace.store.begin();
+    try fixture.service.certifier.?.importFence(pair, .{});
+    try fixture.namespace.commit("certification.test-fence");
+}
+
+test "T-m6 root a fenced restart keeps the lifted cut and its at" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try refusedOwner(&fixture, .{ .kosmos = error.Busy }, 3);
+    const blocked = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    const frame = fixture.frame;
+    clearInjections();
+    try s6bFencePending(&fixture, id);
+    _ = try fixture.service.resumeTask(frame, "t-m6-restart", id, blocked.revision);
+    const lifted = (try rootRow(&fixture.namespace, frame, id)).cut.?;
+    try std.testing.expectEqual(null, lifted.class);
+    try std.testing.expectEqual(0, lifted.refusals);
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(frame));
+    const restarted = try rootRow(&fixture.namespace, frame, id);
+    const s6b_task = (try fixture.service.task(frame, id)).value;
+    std.debug.print("S6BDIAG4 lifted={any}\nS6BDIAG4 row={any}\nS6BDIAG4 task exec={d} blocked exec={d} active={any}\n", .{ lifted, restarted, s6b_task.execution_revision, blocked.execution_revision, fixture.service.active != null });
+    try std.testing.expectEqual(null, restarted.pending);
+    try std.testing.expect(contracts.eql(restarted.cut, @as(?@TypeOf(lifted), lifted)));
+    try fixture.service.validateWorkspace(frame, id);
+}
+
+const S6bDenied = struct { id: [16]u8, seen: u64 };
+
+fn s6bSeen(fixture: *ControllerMicroprogressFixture, id: [16]u8, seen: u64) !u64 {
+    const pending = (try rootRow(&fixture.namespace, fixture.frame, id)).pending orelse
+        return seen;
+    var at = try S6bWalk.Refusals.position(&fixture.service, fixture.frame, pending.capsule, 0);
+    defer at.deinit();
+    return @max(seen, at.at.revision);
+}
+
+fn s6bDeniedRoot(fixture: *ControllerMicroprogressFixture) !S6bDenied {
+    const id = try refusedOwner(fixture, .{ .kosmos = error.Busy }, 1);
+    const frame = fixture.frame;
+    for (0..4096) |_| {
+        if (injectedFired() != 0) break;
+        for (fixture.service.runnable.items(.until)) |*until| until.* = 0;
+        _ = try fixture.service.pump(frame);
+    } else return error.UnrefusedRoot;
+    const refused = (try rootRow(&fixture.namespace, frame, id)).cut.?;
+    try std.testing.expectEqual(1, refused.refusals);
+    const certification = native.certification;
+    try certification.request_stage.save(fixture.service.certifier.?, .{ .task = id }, .{
+        .revision = 0,
+        .control = @splat(23),
+        .control_revision = 1,
+    }, fixture.service.roots.source(), .{
+        .checkpoint = "held checkpoint",
+        .outcome = try frame.dupe(u8, "held request"),
+        .certified = .{ .pair = std.mem.zeroes(certification.Pair), .attempt = null },
+    }, null);
+    var seen = try s6bSeen(fixture, id, 0);
+    for (0..4096) |s6b_round| {
+        for (fixture.service.runnable.items(.until)) |*until| until.* = 0;
+        const s6b_step = try fixture.service.pump(frame);
+        const current = (try fixture.service.task(frame, id)).value;
+        if (s6b_round < 12 or s6b_round == 4095) {
+            const s6b_row = try rootRow(&fixture.namespace, frame, id);
+            std.debug.print("S6BDIAGD {d} step={any} blocker={any} schedule={any} exec={d} outcome={any} pending={any} cut={any}\n", .{ s6b_round, s6b_step, current.blocker, current.schedule, current.execution_revision, current.outcome_kind, s6b_row.pending != null, s6b_row.cut });
+        }
+        if (current.blocker == .denied) break;
+        seen = try s6bSeen(fixture, id, seen);
+    } else return error.UndeniedRoot;
+    return .{ .id = id, .seen = seen };
+}
+
+test "T-m6 root a deny keeps the refused cut and its counts" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = (try s6bDeniedRoot(&fixture)).id;
+    const row = try rootRow(&fixture.namespace, fixture.frame, id);
+    try std.testing.expectEqual(null, row.pending);
+    try std.testing.expectEqual(1, row.cut.?.refusals);
+    try std.testing.expectEqual(.transient, row.cut.?.class.?);
+    try fixture.service.validateWorkspace(fixture.frame, id);
+}
+
+test "T-m6 root Cancel abandons a refused turn after a deny" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = (try s6bDeniedRoot(&fixture)).id;
+    const frame = fixture.frame;
+    const denied = (try fixture.service.task(frame, id)).value;
+    _ = try fixture.service.requestCancel(frame, "t-m6-deny-cancel", id, "Cancel it");
+    const cancelled = (try fixture.service.task(frame, id)).value;
+    try std.testing.expectEqual(denied.execution_revision + 1, cancelled.execution_revision);
+    const row = try rootRow(&fixture.namespace, frame, id);
+    try std.testing.expectEqual(null, row.cut);
+    try fixture.service.validateWorkspace(frame, id);
+}
+
+test "T-m6 root a premise change after a deny lifts the kept cut and keeps its at" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = (try s6bDeniedRoot(&fixture)).id;
+    const frame = fixture.frame;
+    const denied = (try rootRow(&fixture.namespace, frame, id)).cut.?;
+    try std.testing.expect(denied.at != null);
+    var switched = (try fixture.service.task(frame, id)).value;
+    try std.testing.expect(switched.controller_runtime == null);
+    switched.controller_runtime = switched.input;
+    switched.revision += 1;
+    const store = &fixture.namespace.store;
+    try store.begin();
+    try store.putTask(switched, switched.revision - 1);
+    try fixture.namespace.commit("test.controller-runtime");
+    _ = try fixture.service.resumeTask(frame, "t-m6-deny-lift", id, switched.revision);
+    const lifted = (try rootRow(&fixture.namespace, frame, id)).cut.?;
+    try std.testing.expectEqual(null, lifted.class);
+    try std.testing.expectEqual(0, lifted.refusals);
+    try std.testing.expect(!contracts.eql(lifted.premises, denied.premises));
+    try std.testing.expect(contracts.eql(lifted.at, denied.at));
+}
+
+const S6bLives = struct {
+    id: [16]u8,
+    before: [3]native.testing.state.OuterOperation,
+    after: native.testing.state.OuterOperation,
+};
+
+fn s6bResume(fixture: *ControllerMicroprogressFixture, id: [16]u8) !void {
+    var parked = try fixture.service.task(fixture.frame, id);
+    defer parked.deinit();
+    if (parked.value.schedule != .parked) return;
+    const revision = parked.value.revision;
+    const operation = try std.fmt.allocPrint(fixture.frame, "t-m6-resume-{d}", .{revision});
+    _ = try fixture.service.resumeTask(fixture.frame, operation, id, revision);
+}
+
+fn s6bSuspended(fixture: *ControllerMicroprogressFixture, id: [16]u8) !S6bWalk.Operation {
+    try s6bResume(fixture, id);
+    for (fixture.service.runnable.items(.until)) |*until| until.* = 0;
+    const s6b_step = try fixture.service.pump(fixture.frame);
+    const s6b_task = (try fixture.service.task(fixture.frame, id)).value;
+    std.debug.print("S6BDIAGS step={any} exec={d} schedule={any} blocker={any} active={any}\n", .{ s6b_step, s6b_task.execution_revision, s6b_task.schedule, s6b_task.blocker, fixture.service.active != null });
+    try std.testing.expectEqual(.progressed, s6b_step);
+    try fixture.service.park(fixture.frame);
+    const row = try rootRow(&fixture.namespace, fixture.frame, id);
+    if (row.pending) |s6b_pending| std.debug.print("S6BDIAGS outer={d}\n", .{(try S6bWalk.Refusals.position(&fixture.service, fixture.frame, s6b_pending.capsule, 0)).at.revision});
+    try std.testing.expectEqual(0, row.execution_revision);
+    return row.pending.?;
+}
+
+fn s6bOwner(fixture: *ControllerMicroprogressFixture) !void {
+    try fixture.initImageWithLength(8 * law_image_length);
+    try fixture.initApplication();
+    try fixture.initPaths();
+    try fixture.initOwner();
+    try std.testing.expectEqual(.core, fixture.launch.witness().realization());
+}
+
+fn s6bBefore(fixture: *ControllerMicroprogressFixture) !S6bLives {
+    try s6bOwner(fixture);
+    const id = try legacyPark(fixture);
+    var lives: S6bLives = .{ .id = id, .before = undefined, .after = undefined };
+    lives.before[0] = (try rootRow(&fixture.namespace, fixture.frame, id)).pending.?;
+    for (lives.before[1..]) |*operation| operation.* = try s6bSuspended(fixture, id);
+    try s6bFencePending(fixture, id);
+    try s6bResume(fixture, id);
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    const restarted = try rootRow(&fixture.namespace, fixture.frame, id);
+    std.debug.print("S6BDIAGB restarted={any} exec={d}\n", .{ restarted, (try fixture.service.task(fixture.frame, id)).value.execution_revision });
+    try std.testing.expectEqual(null, restarted.pending);
+    return lives;
+}
+
+fn s6bLives(fixture: *ControllerMicroprogressFixture) !S6bLives {
+    var lives = try s6bBefore(fixture);
+    try fixture.service.park(fixture.frame);
+    const restarted = try rootRow(&fixture.namespace, fixture.frame, lives.id);
+    try std.testing.expectEqual(0, restarted.execution_revision);
+    lives.after = restarted.pending.?;
+    return lives;
+}
+
+const S6bWalk = struct {
+    const turns = native.testing.turn_verdict;
+    const Refusals = turns.Operations(FairTypes, native.tasks.Service(FairTypes));
+    const Cut = native.testing.state.CutRecord;
+    const At = native.testing.state.CutAt;
+    const Operation = native.testing.state.OuterOperation;
+
+    service: *native.tasks.Service(FairTypes),
+    frame: std.mem.Allocator,
+    parent: native.testing.state.Task,
+    row: native.testing.state.RootOperation,
+
+    fn of(fixture: *ControllerMicroprogressFixture, id: [16]u8) !S6bWalk {
+        return .{
+            .service = &fixture.service,
+            .frame = fixture.frame,
+            .parent = (try fixture.service.task(fixture.frame, id)).value,
+            .row = try rootRow(&fixture.namespace, fixture.frame, id),
+        };
+    }
+    fn at(walk: *S6bWalk, operation: Operation) !At {
+        var held = try Refusals.position(walk.service, walk.frame, operation.capsule, 0);
+        defer held.deinit();
+        return held.at;
+    }
+    fn record(walk: *S6bWalk, operation: Operation) !kosmos.Capsule.Record {
+        const held = try Refusals.position(walk.service, walk.frame, operation.capsule, 0);
+        return held.record().?;
+    }
+    fn refused(walk: *S6bWalk, held: Operation, reopens: u32) !Cut {
+        const executable = walk.parent.runtime_identity;
+        return .{
+            .premises = turns.premises(walk.parent, .{ .root = &walk.row }, executable),
+            .executable = executable,
+            .refusals = 1,
+            .reopens = reopens,
+            .class = .transient,
+            .at = try walk.at(held),
+        };
+    }
+    fn admitted(walk: *S6bWalk, last: Cut, after: Cut, lift: bool) !?turns.Moment {
+        const turn: turns.Turn = .{ .root = &walk.row };
+        return Refusals.cutAdmitted(walk.service, walk.frame, walk.parent, turn, last, after, lift);
+    }
+    fn carried(walk: *S6bWalk, last: Cut, kept: Cut) !void {
+        const turn: turns.Turn = .{ .root = &walk.row };
+        return Refusals.cutCarried(walk.service, walk.frame, walk.parent, turn, last, kept);
+    }
+};
+
+test "T-m6 root a refusal after dropped progress keeps the progressed at and passes the walk" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const lives = try s6bLives(&fixture);
+    var walk: S6bWalk = try .of(&fixture, lives.id);
+    const c = try walk.record(lives.before[1]);
+    const y = try walk.record(lives.before[2]);
+    const z = try walk.record(lives.after);
+    try std.testing.expect(S6bWalk.turns.follows(y, c));
+    try std.testing.expect(z.guest_revision < c.guest_revision);
+    const last = try walk.refused(lives.before[1], 2);
+    const capsule = lives.before[2].capsule;
+    const service = walk.service;
+    const moved = (try S6bWalk.Refusals.progressedAt(service, walk.frame, last, capsule, null)).?;
+    try std.testing.expectEqual(0, moved.reopens);
+    try std.testing.expect(contracts.eql(moved.at, @as(?S6bWalk.At, try walk.at(lives.before[2]))));
+    var after = moved;
+    after.refusals += 1;
+    after.at = try S6bWalk.Refusals.stampTurn(service, walk.frame, moved.at, lives.after, 0);
+    try std.testing.expect(contracts.eql(after.at, moved.at));
+    try std.testing.expectEqual(.refusal, (try walk.admitted(last, after, false)).?);
+    try walk.carried(last, moved);
+    var stamped = after;
+    stamped.at = try walk.at(lives.after);
+    try std.testing.expectError(error.InvalidArchive, walk.admitted(last, stamped, false));
+}
+
+test "T-m6 root a forged reset that names an unpublished earlier capsule is rejected" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const lives = try s6bLives(&fixture);
+    var walk: S6bWalk = try .of(&fixture, lives.id);
+    const last = try walk.refused(lives.before[2], 2);
+    for ([_]native.testing.state.OuterOperation{ lives.before[1], lives.after }) |named| {
+        var reset = last;
+        reset.reopens = 0;
+        reset.at = try walk.at(named);
+        try std.testing.expectError(error.InvalidArchive, walk.admitted(last, reset, false));
+        try std.testing.expectError(error.InvalidArchive, walk.carried(last, reset));
+        var refused = reset;
+        refused.refusals += 1;
+        try std.testing.expectError(error.InvalidArchive, walk.admitted(last, refused, false));
+    }
+}
+
+fn s6bEncoded(comptime Value: type, value: Value) !usize {
+    const bytes = try protean.contracts.encodeOwned(Value, std.testing.allocator, value);
+    defer std.testing.allocator.free(bytes);
+    return bytes.len;
+}
+
+test "T-m6 root a lift after a later-lifetime capsule above the stamp passes the walk" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const lives = try s6bLives(&fixture);
+    var walk: S6bWalk = try .of(&fixture, lives.id);
+    const c = try walk.record(lives.before[2]);
+    const x = try walk.record(lives.after);
+    try std.testing.expect(x.outer_revision > c.outer_revision);
+    try std.testing.expect(x.guest_revision < c.guest_revision);
+    try std.testing.expect(contracts.eql(walk.row.pending, @as(?S6bWalk.Operation, lives.after)));
+    var last = try walk.refused(lives.before[2], 0);
+    const premises = last.premises;
+    last.premises = @splat(9);
+    const lifted: S6bWalk.Cut = .{
+        .premises = premises,
+        .executable = last.executable,
+        .at = last.at,
+    };
+    try std.testing.expectEqual(null, try walk.admitted(last, lifted, true));
+}
+
+test "T-m6 root a fenced restart floors the next lifetime across a discarded driver" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const lives = try s6bBefore(&fixture);
+    const frame = fixture.frame;
+    var walk: S6bWalk = try .of(&fixture, lives.id);
+    var highest: u64 = 0;
+    for (lives.before) |held| highest = @max(highest, (try walk.record(held)).outer_revision);
+    const floor = (try rootRow(&fixture.namespace, frame, lives.id)).floor.?;
+    std.debug.print("S6BDIAGA highest={d} floor={d} row={any} active={any}\n", .{ highest, floor, try rootRow(&fixture.namespace, frame, lives.id), fixture.service.active != null });
+    try std.testing.expectEqual(highest + 1, floor);
+    const Lifecycle = native.testing.lifecycle.Operations(FairTypes, @TypeOf(fixture.service));
+    try Lifecycle.endActive(&fixture.service, .discard);
+    const s6b_after = (try fixture.service.task(frame, lives.id)).value;
+    std.debug.print("S6BDIAGA after discard: schedule={any} blocker={any} active={any}\n", .{ s6b_after.schedule, s6b_after.blocker, fixture.service.active != null });
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(frame));
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 1, .site = .retain };
+    try fixture.service.park(frame);
+    clearInjections();
+    const stamped = (try rootRow(&fixture.namespace, frame, lives.id)).cut.?.at.?;
+    try std.testing.expectEqual(null, stamped.capsule);
+    try std.testing.expect(stamped.revision >= floor);
+    const first = try s6bSuspended(&fixture, lives.id);
+    try std.testing.expect((try walk.record(first)).outer_revision > highest);
+}
+
+test "T-m6 root a deny floors the next lifetime above the dropped capsule" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const denied = try s6bDeniedRoot(&fixture);
+    const frame = fixture.frame;
+    const floor = (try rootRow(&fixture.namespace, frame, denied.id)).floor.?;
+    try std.testing.expect(floor > denied.seen);
+    const parked = (try fixture.service.task(frame, denied.id)).value;
+    _ = try fixture.service.resumeTask(frame, "t-m6-deny-floor", denied.id, parked.revision);
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(frame));
+    try fixture.service.park(frame);
+    const first = (try rootRow(&fixture.namespace, frame, denied.id)).pending.?;
+    var walk: S6bWalk = try .of(&fixture, denied.id);
+    try std.testing.expect((try walk.record(first)).outer_revision >= floor);
+}
+
+test "T-m6 root a stamp with nothing pending holds until a capsule passes its revision" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const lives = try s6bBefore(&fixture);
+    const frame = fixture.frame;
+    const id = lives.id;
+    const floor = (try rootRow(&fixture.namespace, frame, id)).floor.?;
+    for (0..2) |_| {
+        for (fixture.service.runnable.items(.until)) |*until| until.* = 0;
+        try std.testing.expectEqual(.progressed, try fixture.service.pump(frame));
+    }
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 1, .site = .retain };
+    try fixture.service.park(frame);
+    clearInjections();
+    const stamped = (try rootRow(&fixture.namespace, frame, id)).cut.?.at.?;
+    try std.testing.expectEqual(null, stamped.capsule);
+    try std.testing.expect(stamped.revision > floor + 1);
+    var walk: S6bWalk = try .of(&fixture, id);
+    const early = try s6bSuspended(&fixture, id);
+    const outer = (try walk.record(early)).outer_revision;
+    try std.testing.expect(outer > floor and outer <= stamped.revision);
+    const held = (try rootRow(&fixture.namespace, frame, id)).cut.?;
+    try std.testing.expect(contracts.eql(held.at, @as(?S6bWalk.At, stamped)));
+    for (0..64) |_| {
+        const next = try s6bSuspended(&fixture, id);
+        if ((try walk.record(next)).outer_revision <= stamped.revision) continue;
+        const moved = (try rootRow(&fixture.namespace, frame, id)).cut.?;
+        try std.testing.expect(contracts.eql(moved.at, @as(?S6bWalk.At, try walk.at(next))));
+        try std.testing.expectEqual(0, moved.reopens);
+        return;
+    }
+    return error.NoLaterCapsule;
+}
+
+test "T-m6 sizes: an unset at or floor costs one byte" {
+    const State = native.testing.state;
+    try std.testing.expectEqual(1, try s6bEncoded(?State.CutAt, null));
+    try std.testing.expectEqual(1, try s6bEncoded(?u64, null));
+    const cut: State.CutRecord = .{ .premises = @splat(1) };
+    const base = try s6bEncoded(State.CutRecord, cut);
+    try std.testing.expectEqual(206, base);
+    var stamped = cut;
+    stamped.at = .{ .capsule = .{ .digest = @splat(2), .bytes = 3 }, .revision = 4 };
+    try std.testing.expectEqual(base + 49, try s6bEncoded(State.CutRecord, stamped));
+    stamped.at = .{ .revision = 4 };
+    try std.testing.expectEqual(base + 9, try s6bEncoded(State.CutRecord, stamped));
+    const root: State.RootOperation = .{
+        .id = @splat(5),
+        .task = @splat(6),
+        .execution_revision = 0,
+        .pending = null,
+    };
+    var floored = root;
+    floored.floor = 7;
+    const Root = State.RootOperation;
+    try std.testing.expectEqual(try s6bEncoded(Root, root) + 8, try s6bEncoded(Root, floored));
+}
+
 test "root cut refusal: copyRecord RegistryFull at a suspend keeps the slot and retries" {
     try s6bParkedRefusal(.copy, error.RegistryFull, 1);
 }
