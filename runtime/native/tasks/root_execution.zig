@@ -491,8 +491,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             _ = try retryRoot(self, a, root, ending);
             var saved = try Controller.rootOperation(self, a, initial) orelse return .progressed;
             defer saved.deinit();
-            const operation = saved.value.pending orelse return .progressed;
-            _ = try Lifecycle.restartRetained(self, a, initial, operation);
+            if (saved.value.pending == null) return .progressed;
+            _ = try Lifecycle.restartRetained(self, a, initial, saved.value);
             return .progressed;
         }
         fn rejectRoot(
@@ -511,6 +511,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.revision = try std.math.add(u64, value.revision, 1);
             value.blocker = .denied;
             value.schedule = .parked;
+            var saved = try Controller.rootOperation(self, a, initial);
+            defer if (saved) |*held| held.deinit();
+            const kept: ?state.RootOperation = if (saved) |held|
+                if (held.value.execution_revision == value.execution_revision) held.value else null
+            else
+                null;
             try store(self).begin();
             defer store(self).rollback();
             try putRootOperation(self, a, .{
@@ -518,6 +524,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .task = value.id,
                 .execution_revision = value.execution_revision,
                 .pending = null,
+                .cut = if (kept) |row| row.cut else null,
+                .floor = if (kept) |row|
+                    try Refusals.floorOf(self, a, row.floor, row.pending)
+                else
+                    null,
             });
             const detail = try std.fmt.allocPrint(a, "{{\"reason\":\"{s}\"}}", .{reason});
             defer a.free(detail);

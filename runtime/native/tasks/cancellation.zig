@@ -59,7 +59,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var decoded = try task(self, a, task_id);
             defer decoded.deinit();
             var value = decoded.value;
-            const previous = value.revision;
             const needs_cancellation =
                 !value.terminal() or !try associatedWorkDisposed(self, a, task_id);
             const queue_root = self.attempts.find(.{ .task = task_id }) == null;
@@ -71,6 +70,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             if (needs_cancellation and executable and !value.terminal())
                 try Refusals.gateCancel(self, a, &value);
+            const previous = value.revision;
             var cleanup: ArrayList(workspace.Subject) = .empty;
             defer cleanup.deinit(a);
             if (needs_cancellation) {

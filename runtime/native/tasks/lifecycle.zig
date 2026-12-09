@@ -329,7 +329,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer saved.deinit();
             const operation = saved.value.pending orelse return null;
             if (!try fencedAttempt(self, operation.attempt)) return null;
-            return try restartRetained(self, a, value, operation);
+            return try restartRetained(self, a, value, saved.value);
         }
         fn reusableRoot(active: task_types.Active, value: state.Task) bool {
             return active.subject == .root and same(&active.task, &value.id) and
@@ -401,7 +401,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             } else restored: {
                 const checkpoint = try store(self).object(a, value.checkpoint, null);
                 defer a.free(checkpoint);
-                break :restored try rootResident(self, a, value, .{ .state = checkpoint });
+                const floor = if (pending) |saved| saved.value.floor orelse 0 else 0;
+                break :restored try rootResident(self, a, value, .{ .state = checkpoint }, floor);
             };
             install(self, .{
                 .task = value.id,
@@ -434,9 +435,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             value: state.Task,
-            operation: state.OuterOperation,
+            row: state.RootOperation,
         ) !*evaluator.Root {
             std.debug.assert(self.active == null);
+            const operation = row.pending orelse return error.CorruptState;
+            const floor = try Refusals.floorOf(self, a, row.floor, row.pending);
             if (operation.guest_quantum > @import("../root_turns.zig").guest_quantum)
                 return error.InvalidArchive;
             const root_control = try store(self).object(self.allocator, operation.control, null);
@@ -450,11 +453,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .task = value.id,
                 .execution_revision = value.execution_revision,
                 .pending = null,
+                .cut = row.cut,
+                .floor = floor,
             });
             try self.namespace.commit("controller.outer-restart");
             const checkpoint = try store(self).object(a, value.checkpoint, null);
             defer a.free(checkpoint);
-            const root = try rootResident(self, a, value, .{ .state = checkpoint });
+            const root = try rootResident(self, a, value, .{ .state = checkpoint }, floor orelse 0);
             install(self, .{
                 .task = value.id,
                 .execution_revision = value.execution_revision,

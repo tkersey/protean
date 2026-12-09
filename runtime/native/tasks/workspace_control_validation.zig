@@ -669,7 +669,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
 
                 fn refusal(ctx: *@This(), prior: ?state.CutRecord, after: state.CutRecord) !bool {
-                    return turn_verdict.refusalOf(prior, after, try ctx.recomputed(after));
+                    const premise = try ctx.recomputed(after);
+                    if (!turn_verdict.refusalOf(prior, after, premise)) return false;
+                    var decoded = try ctx.observation(ctx.item);
+                    defer decoded.deinit();
+                    const turn: turn_verdict.Turn = .{ .work = &decoded.value.work };
+                    const base = if (prior) |record| record.at else null;
+                    const parent = ctx.parent;
+                    const a = ctx.a;
+                    Refusals.stampAdmitted(ctx.self, a, parent, turn, base, after.at) catch |err|
+                        switch (err) {
+                            error.InvalidArchive => return false,
+                            else => return err,
+                        };
+                    return true;
                 }
 
                 fn recomputed(ctx: *@This(), after: state.CutRecord) !state.Digest {
@@ -699,10 +712,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (after == null) return;
                         return error.InvalidArchive;
                     }
-                    if (ctx.item.outer_operation == null) return error.InvalidArchive;
+                    const pending = ctx.item.outer_operation orelse return error.InvalidArchive;
                     const turn = before.outer_operation;
-                    const advanced = !contracts.eql(ctx.item.outer_operation, turn);
-                    if (advanced and contracts.eql(after, turn_verdict.progressed(prior))) return;
+                    if (contracts.eql(ctx.item.outer_operation, turn)) return error.InvalidArchive;
+                    const next = try Refusals.progressedAt(ctx.self, ctx.a, prior, pending, null);
+                    if (contracts.eql(after, next)) return;
                     return error.InvalidArchive;
                 }
 

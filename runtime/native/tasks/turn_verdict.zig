@@ -9,11 +9,13 @@ const Sha256 = @import("protean_content").Sha256;
 const task_types = @import("types.zig");
 const wp = @import("../workspace_projection.zig");
 const json = @import("../json.zig");
+const kosmos = @import("kosmos");
 const Refused = evaluator.Driver.Refused;
 
 pub const retries = 3;
 pub const limit = 8;
 pub const succession_cut = "{\"subject\":\"succession\"}";
+pub const root_cut = "{\"subject\":\"root\"}";
 
 pub const Turn = union(enum) {
     root: *state.RootOperation,
@@ -103,8 +105,16 @@ fn revision(digest: *Sha256, value: u64) void {
 
 pub fn under(stored: ?state.CutRecord, premise: state.Digest, voided: bool) state.CutRecord {
     const held = stored orelse return .{ .premises = premise };
-    if (voided or !contracts.eql(held.premises, premise)) return .{ .premises = premise };
+    if (voided or !contracts.eql(held.premises, premise))
+        return .{ .premises = premise, .at = held.at };
     return held;
+}
+
+pub fn follows(after: kosmos.Capsule.Record, before: kosmos.Capsule.Record) bool {
+    return contracts.eql(after.provenance, before.provenance) and
+        contracts.eql(after.artifact, before.artifact) and
+        after.outer_revision > before.outer_revision and
+        after.guest_revision >= before.guest_revision;
 }
 
 pub fn refused(record: state.CutRecord, value: Refused, cancel: bool) state.CutRecord {
@@ -173,10 +183,6 @@ pub fn progressed(stored: ?state.CutRecord) ?state.CutRecord {
     if (record.class == null) return null;
     record.reopens = 0;
     return record;
-}
-
-pub fn progress(cut: *?state.CutRecord) void {
-    cut.* = progressed(cut.*);
 }
 
 pub const Moment = enum { refusal, reopen };
@@ -334,16 +340,19 @@ pub fn abandon(task: *state.Task, turn: Turn) !void {
             task.execution_revision = try std.math.add(u64, task.execution_revision, 1);
             row.execution_revision = task.execution_revision;
             row.pending = null;
+            row.floor = null;
             if (task.blocker == .publication_refused) task.blocker = null;
         },
         .residual => |row| {
             row.execution_revision = try std.math.add(u64, row.execution_revision, 1);
             row.outer_operation = null;
+            row.floor = null;
             if (row.blocker == .publication_refused) row.blocker = null;
         },
         .work => |row| {
             row.execution_revision = try std.math.add(u64, row.execution_revision, 1);
             row.outer_operation = null;
+            row.floor = null;
             row.guard = null;
             row.blocker = null;
             row.schedule = .queued;
@@ -419,6 +428,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Residuals = @import("controller_residuals.zig").Operations(Types, Self);
+        const Guards = @import("workspace_guards.zig").Operations(Types, Self);
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Publication = @import("workspace_publication.zig").Operations(Types, Self);
         const store = Lifecycle.store;
@@ -457,22 +467,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .root => |row| {
                     var next = row.*;
                     next.cut = lifted;
-                    try Controller.putRootOperation(self, a, next);
-                    try self.namespace.commit("controller.cut-lifted");
+                    try liftTask(self, a, parent, .{ .root = &next });
                 },
                 .succession => |row| {
                     var next = row.*;
                     next.cut = lifted;
-                    var task = parent.*;
-                    task.revision = try std.math.add(u64, parent.revision, 1);
-                    try putSuccession(self, a, &task, &next, try successionLift(self, a));
-                    const transition = "controller.cut-lifted";
-                    try Records.persist(self, a, task, parent.revision, transition, .preserve);
-                    var saved = try self.task(a, parent.id);
-                    defer saved.deinit();
-                    parent.revision = saved.value.revision;
-                    parent.event_high = saved.value.event_high;
-                    parent.schedule = saved.value.schedule;
+                    try liftTask(self, a, parent, .{ .succession = &next });
                 },
                 .work => |row| {
                     var next = row.*;
@@ -544,14 +544,44 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent.schedule = saved.value.schedule;
         }
 
-        fn successionLift(self: *Self, a: std.mem.Allocator) !state.Reference {
+        fn liftTask(self: *Self, a: std.mem.Allocator, parent: *state.Task, turn: Turn) !void {
+            var task = parent.*;
+            task.revision = try std.math.add(u64, parent.revision, 1);
             const command: workspace.PublicationCommand = .{ .lift = .{
                 .execution = 0,
                 .control = 0,
             } };
             const bytes = try contracts.encodeOwned(workspace.PublicationCommand, a, command);
             defer a.free(bytes);
-            return store(self).putObject(bytes);
+            const lift = try store(self).putObject(bytes);
+            switch (turn) {
+                .root => |row| try putRoot(self, a, &task, row, lift),
+                .succession => |row| try putSuccession(self, a, &task, row, lift),
+                .residual, .work => return error.CorruptState,
+            }
+            const transition = "controller.cut-lifted";
+            try Records.persist(self, a, task, parent.revision, transition, .preserve);
+            var saved = try self.task(a, parent.id);
+            defer saved.deinit();
+            parent.revision = saved.value.revision;
+            parent.event_high = saved.value.event_high;
+            parent.schedule = saved.value.schedule;
+        }
+
+        fn putRoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            task: *state.Task,
+            row: *const state.RootOperation,
+            command: ?state.Reference,
+        ) !void {
+            try Controller.putRootOperation(self, a, row.*);
+            if (row.cut == null) return;
+            const Root = state.RootOperation;
+            const kind = "root_operation";
+            const snapshot = try Records.snapshotRecord(self, Root, a, kind, row.id, task.id);
+            const cut: state.CutPublication = .{ .id = row.id, .observation = snapshot };
+            try publishCut(self, task, .{ .root = cut }, command);
         }
 
         fn putSuccession(
@@ -566,13 +596,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).putRecord(Succession, kind, row.id, task.id, row.*);
             const snapshot = try Records.snapshotRecord(self, Succession, a, kind, row.id, task.id);
             const cut: state.CutPublication = .{ .id = row.id, .observation = snapshot };
+            try publishCut(self, task, .{ .succession = cut }, command);
+        }
+
+        fn publishCut(
+            self: *Self,
+            task: *state.Task,
+            publication: state.SubjectPublication,
+            command: ?state.Reference,
+        ) !void {
             try Records.subjectPublicationEvent(
                 self,
                 task,
                 .cut,
-                succession_cut,
+                if (publication == .root) root_cut else succession_cut,
                 &.{},
-                &.{.{ .succession = cut }},
+                &.{publication},
                 command,
                 null,
                 null,
@@ -602,6 +641,251 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
         }
 
+        pub const Position = struct {
+            at: state.CutAt,
+            decoded: ?contracts.Decoded(kosmos.Capsule.Envelope) = null,
+
+            pub fn record(self: *const Position) ?kosmos.Capsule.Record {
+                const held = self.decoded orelse return null;
+                return held.value.record;
+            }
+            pub fn deinit(self: *Position) void {
+                if (self.decoded) |*held| held.deinit();
+            }
+        };
+
+        pub fn position(
+            self: *Self,
+            a: std.mem.Allocator,
+            capsule: ?state.Reference,
+            revision_now: u64,
+        ) !Position {
+            const ref = capsule orelse return .{ .at = .{ .revision = revision_now } };
+            const bytes = try store(self).object(a, ref, null);
+            defer a.free(bytes);
+            return positionOf(a, ref, bytes);
+        }
+
+        fn positionOf(a: std.mem.Allocator, ref: state.Reference, bytes: []const u8) !Position {
+            const decoded = try task_types.readCapsule(a, bytes);
+            const outer = decoded.value.record.outer_revision;
+            return .{ .at = .{ .capsule = ref, .revision = outer }, .decoded = decoded };
+        }
+
+        pub fn later(
+            self: *Self,
+            a: std.mem.Allocator,
+            after: state.CutAt,
+            record: ?kosmos.Capsule.Record,
+            before: ?state.CutAt,
+        ) !bool {
+            const held = before orelse return true;
+            if (contracts.eql(after, held)) return false;
+            const moved = record orelse return after.revision > held.revision;
+            if (held.capsule == null) return after.revision > held.revision;
+            var prior = try position(self, a, held.capsule, held.revision);
+            defer prior.deinit();
+            return follows(moved, prior.record().?);
+        }
+
+        pub fn stamp(
+            self: *Self,
+            a: std.mem.Allocator,
+            at: ?state.CutAt,
+            now: state.CutAt,
+            record: ?kosmos.Capsule.Record,
+        ) !?state.CutAt {
+            const held = at orelse return now;
+            if (contracts.eql(held, now) or try later(self, a, now, record, at)) return now;
+            return at;
+        }
+
+        pub fn stampTurn(
+            self: *Self,
+            a: std.mem.Allocator,
+            at: ?state.CutAt,
+            pending: ?state.OuterOperation,
+            revision_now: u64,
+        ) !?state.CutAt {
+            const capsule = if (pending) |held| held.capsule else null;
+            var now = try position(self, a, capsule, revision_now);
+            defer now.deinit();
+            return stamp(self, a, at, now.at, now.record());
+        }
+
+        pub fn progressedAt(
+            self: *Self,
+            a: std.mem.Allocator,
+            stored: ?state.CutRecord,
+            capsule: state.Reference,
+            bytes: ?[]const u8,
+        ) !?state.CutRecord {
+            const held = stored orelse return null;
+            var now = if (bytes) |content|
+                try positionOf(a, capsule, content)
+            else
+                try position(self, a, capsule, 0);
+            defer now.deinit();
+            if (!try later(self, a, now.at, now.record(), held.at)) return stored;
+            var next = progressed(stored) orelse return null;
+            next.at = now.at;
+            return next;
+        }
+
+        pub fn floorOf(
+            self: *Self,
+            a: std.mem.Allocator,
+            floor: ?u64,
+            pending: ?state.OuterOperation,
+        ) !?u64 {
+            const held = pending orelse return floor;
+            var dropped = try position(self, a, held.capsule, 0);
+            defer dropped.deinit();
+            return try std.math.add(u64, dropped.at.revision, 1);
+        }
+
+        fn provenanceOf(parent: state.Task, turn: Turn) ?kosmos.Capsule.Provenance {
+            return switch (turn) {
+                .root => Controller.rootProvenance(parent),
+                .residual => |row| Residuals.residualProvenance(row.*),
+                .work => |row| Guards.runtimeProvenance(row.*),
+                .succession => null,
+            };
+        }
+
+        fn anchored(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            turn: Turn,
+            at: state.CutAt,
+            exact: bool,
+        ) !Position {
+            var held = try position(self, a, at.capsule, at.revision);
+            errdefer held.deinit();
+            const record = held.record() orelse return held;
+            const provenance = provenanceOf(parent, turn) orelse return error.InvalidArchive;
+            const owner = contracts.eql(record.provenance.execution, provenance.execution) and
+                contracts.eql(record.provenance.custody, provenance.custody);
+            if (record.outer_revision != at.revision or !owner or
+                (exact and !contracts.eql(record.provenance, provenance)))
+                return error.InvalidArchive;
+            return held;
+        }
+
+        pub fn stampAdmitted(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            turn: Turn,
+            base: ?state.CutAt,
+            after: ?state.CutAt,
+        ) !void {
+            if (contracts.eql(base, after)) return;
+            const held = after orelse return error.InvalidArchive;
+            var now = try anchored(self, a, parent, turn, held, turn != .root);
+            defer now.deinit();
+            const next = try stamp(self, a, base, held, now.record());
+            if (!contracts.eql(next, after)) return error.InvalidArchive;
+        }
+
+        pub fn progressAdmitted(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            turn: Turn,
+            last: ?state.CutAt,
+            after: ?state.CutAt,
+            exact: bool,
+        ) !bool {
+            const held = after orelse return false;
+            var now = try anchored(self, a, parent, turn, held, exact);
+            defer now.deinit();
+            return later(self, a, held, now.record(), last);
+        }
+
+        pub fn cutAdmitted(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            turn: Turn,
+            last: ?state.CutRecord,
+            after: state.CutRecord,
+            lift: bool,
+        ) !?Moment {
+            const exact = turn != .root;
+            var bases: [3]?state.CutRecord = .{ last, null, null };
+            var count_bases: usize = 1;
+            if (last) |held| {
+                if (held.class == null) {
+                    count_bases += 1;
+                } else if (try progressAdmitted(self, a, parent, turn, held.at, after.at, exact)) {
+                    var moved = progressed(held).?;
+                    moved.at = after.at;
+                    bases[count_bases] = moved;
+                    count_bases += 1;
+                }
+            }
+            for (bases[0..count_bases]) |base| {
+                const moment = cutPublished(self, a, parent, turn, base, after, lift) catch |err|
+                    switch (err) {
+                        error.InvalidArchive => continue,
+                        else => return err,
+                    };
+                return moment;
+            }
+            return error.InvalidArchive;
+        }
+
+        pub fn cutCarried(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            turn: Turn,
+            last: ?state.CutRecord,
+            kept: ?state.CutRecord,
+        ) !void {
+            if (contracts.eql(last, kept)) return;
+            const prior = last orelse return error.InvalidArchive;
+            const held = kept orelse {
+                if (prior.class == null) return;
+                return error.InvalidArchive;
+            };
+            var moved = progressed(prior) orelse return error.InvalidArchive;
+            moved.at = held.at;
+            const at = held.at orelse return error.InvalidArchive;
+            if (!contracts.eql(moved, held) or at.capsule == null or
+                !try progressAdmitted(self, a, parent, turn, prior.at, held.at, true))
+                return error.InvalidArchive;
+        }
+
+        pub fn residualCarried(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            turn: Turn,
+            last: state.ResidualPublication,
+            kept: state.ResidualPublication,
+        ) !void {
+            try cutCarried(self, a, parent, turn, last.cut, kept.cut);
+            var masked = kept;
+            masked.cut = last.cut;
+            if (!contracts.eql(last, masked)) return error.InvalidArchive;
+        }
+
+        pub fn progressTurn(
+            self: *Self,
+            a: std.mem.Allocator,
+            turn: Turn,
+            capsule: state.Reference,
+            bytes: ?[]const u8,
+        ) !void {
+            switch (turn) {
+                .succession => return error.CorruptState,
+                inline else => |row| row.cut = try progressedAt(self, a, row.cut, capsule, bytes),
+            }
+        }
+
         fn voided(self: *Self, stored: ?state.CutRecord, turn: ?state.OuterOperation) !bool {
             const owner = self.certifier orelse return false;
             const record = stored orelse return false;
@@ -618,16 +902,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
         pub fn cutPublished(
             self: *Self,
+            a: std.mem.Allocator,
             parent: state.Task,
             turn: Turn,
             before: ?state.CutRecord,
             after: state.CutRecord,
             lift: bool,
-        ) !void {
-            if (lift) return liftAdmitted(self, parent, turn, before, after);
+        ) !?Moment {
+            if (lift) {
+                try liftAdmitted(self, parent, turn, before, after);
+                return null;
+            }
             const recomputed = premises(parent, turn, after.executable);
-            if (refusalOf(before, after, recomputed) or reopenOf(before, after, recomputed)) return;
-            return error.InvalidArchive;
+            const moment: Moment = if (refusalOf(before, after, recomputed))
+                .refusal
+            else if (reopenOf(before, after, recomputed))
+                .reopen
+            else
+                return error.InvalidArchive;
+            const base = if (before) |held| held.at else null;
+            try stampAdmitted(self, a, parent, turn, base, after.at);
+            return moment;
         }
 
         pub fn liftAdmitted(
@@ -640,7 +935,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const prior = before orelse return error.InvalidArchive;
             const executable = after.executable;
             const recomputed = premises(parent, turn, executable);
-            const fresh: state.CutRecord = .{ .premises = recomputed, .executable = executable };
+            const fresh: state.CutRecord =
+                .{ .premises = recomputed, .executable = executable, .at = prior.at };
             if (!contracts.eql(after, fresh)) return error.InvalidArchive;
             if (contracts.eql(prior.premises, recomputed) and
                 !try voided(self, prior, turn.pending()) and
@@ -760,6 +1056,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             command: Command,
         ) !Outcome {
             const driver = self.active.?.driver.driverOf();
+            const revision_now = try driver.outerRevision();
             const staged: Staged = .{
                 .settlement = value.settlement,
                 .settling = driver.settling(),
@@ -795,7 +1092,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     work.cancellation = initial.cancellation;
                     if (work.cancellation != null) work.guard = null;
                 }
-                return refuse(self, a, task, .{ .work = work }, value, cancel, staged, command);
+                const turn: Turn = .{ .work = work };
+                return refuse(self, a, task, turn, value, cancel, staged, command, revision_now);
             }
             if (subject.residual) |id| {
                 const Residual = state.ControllerResidual;
@@ -803,7 +1101,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var saved = try Records.record(self, Residual, a, kind, id, task.id);
                 defer saved.deinit();
                 const turn: Turn = .{ .residual = &saved.value };
-                return refuse(self, a, task, turn, value, cancel, staged, command);
+                return refuse(self, a, task, turn, value, cancel, staged, command, revision_now);
             }
             var saved = try Controller.rootOperation(self, a, task);
             defer if (saved) |*held| held.deinit();
@@ -813,7 +1111,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = task.execution_revision,
                 .pending = null,
             };
-            return refuse(self, a, task, .{ .root = &operation }, value, cancel, staged, command);
+            const turn: Turn = .{ .root = &operation };
+            return refuse(self, a, task, turn, value, cancel, staged, command, revision_now);
         }
 
         pub fn refuseBoot(
@@ -834,7 +1133,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.namespace.fence();
                 return err;
             };
-            return (try refuse(self, a, task, turn, value, false, .none, .{})).step;
+            return (try refuse(self, a, task, turn, value, false, .none, .{}, 0)).step;
         }
 
         fn refuse(
@@ -846,9 +1145,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             cancel: bool,
             staged: Staged,
             command: Command,
+            revision_now: u64,
         ) !Outcome {
             const prior = try current(self, parent, turn, .{});
-            const v, const record = Verdict.refusal(prior, value, cancel);
+            const v, var record = Verdict.refusal(prior, value, cancel);
+            if (turn != .succession)
+                record.at = try stampTurn(self, a, record.at, turn.pending(), revision_now);
             settle(turn, record, value.settlement);
             var task = parent;
             try apply(&task, turn, .refusal, v, record);
@@ -869,8 +1171,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             command: Command,
         ) !Outcome {
             const subject = turn.subject(parent.id);
-            const ends = v == .blocks or v == .abandons;
-            const persists = turn == .residual or turn == .succession or (turn != .work and ends);
+            const persists = turn != .work;
             if (persists) task.revision = try std.math.add(u64, parent.revision, 1);
             try store(self).begin();
             defer store(self).rollback();
@@ -888,7 +1189,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .retries, .runs => "controller.cut-refused",
                 };
                 try Records.persist(self, a, task.*, parent.revision, transition, .preserve);
-            } else if (turn != .work) try self.namespace.commit("controller.cut-refused");
+            }
             switch (v) {
                 .blocks => switch (turn) {
                     .root, .succession => Scheduling.runnableRemove(self, parent.id),
@@ -953,7 +1254,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
         fn putRow(self: *Self, a: std.mem.Allocator, task: *state.Task, turn: Turn) !void {
             switch (turn) {
-                .root => |row| try Controller.putRootOperation(self, a, row.*),
+                .root => |row| try putRoot(self, a, task, row, null),
                 .succession => |row| try putSuccession(self, a, task, row, null),
                 .residual => |row| try Controller.putResidual(self, row.*),
                 .work => |row| {
@@ -1037,9 +1338,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const scoped = try current(self, value.*, turn, .{ .cancel_command = true });
             if (value.blocker == .publication_refused) value.blocker = null;
             const v = Verdict.plan(scoped, .reopen);
-            if (row.pending != null and v == .abandons) {
+            if (v == .abandons) {
                 try abandon(value, turn);
-                try Controller.putRootOperation(self, a, row.*);
+                try putRoot(self, a, value, row, null);
                 try abandonedEvent(self, value);
                 Scheduling.unpace(self, .{ .task = value.id });
                 const active = self.active orelse return;
@@ -1049,7 +1350,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (row.pending == null or scoped.record.class != null) return;
             const next = try reopenedTurn(self, a, scoped.record, row.pending);
             try apply(value, turn, .reopen, v, next);
-            try Controller.putRootOperation(self, a, row.*);
+            try putRoot(self, a, value, row, null);
         }
 
         pub fn reopenedTurn(
@@ -1059,6 +1360,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             turn: ?state.OuterOperation,
         ) !state.CutRecord {
             var next = reopened(record, pendingPair(turn));
+            if (turn) |held| next.at = try stampTurn(self, a, record.at, held, 0);
             if (next.class == .unclassified and record.class == null) {
                 const pending = turn orelse return next;
                 const bytes = try store(self).object(a, pending.control, null);

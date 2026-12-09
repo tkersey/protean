@@ -736,9 +736,20 @@ pub const Driver = opaque {
         runtime: ?kosmos.RuntimeArtifact,
         execution: Execution,
     ) !*Driver {
+        return openFloored(a, host, image, instance, runtime, execution, 0);
+    }
+    pub fn openFloored(
+        a: std.mem.Allocator,
+        host: *kosmos.PackageHost,
+        image: Content,
+        instance: data.invocation.Instance,
+        runtime: ?kosmos.RuntimeArtifact,
+        execution: Execution,
+        floor: u64,
+    ) !*Driver {
         const program = try Program.openSelected(a, host, image, runtime, .core);
         errdefer program.destroyUnreferenced();
-        const driver = try start(a, program, instance, execution);
+        const driver = try startFloored(a, program, instance, execution, floor);
         driver.storage().own_program = true;
         return driver;
     }
@@ -822,6 +833,11 @@ pub const Driver = opaque {
         const owner = self.storage();
         if (owner.life != .live) return error.InvalidState;
         return formOf(owner.host(), owner.resident);
+    }
+    pub fn outerRevision(self: *Driver) !u64 {
+        const owner = self.storage();
+        if (owner.life != .live) return error.InvalidState;
+        return owner.host().residentRevision(owner.resident);
     }
     fn snapshot(self: *Driver, a: std.mem.Allocator) !Outcome([]u8) {
         const owner = self.storage();
@@ -1112,8 +1128,17 @@ pub const Driver = opaque {
         instance: data.invocation.Instance,
         execution: Execution,
     ) !*Driver {
+        return startFloored(a, program, instance, execution, 0);
+    }
+    pub fn startFloored(
+        a: std.mem.Allocator,
+        program: *Program,
+        instance: data.invocation.Instance,
+        execution: Execution,
+        floor: u64,
+    ) !*Driver {
         const prepared = try program.executable(execution);
-        return startPrepared(a, program, prepared, instance, execution.owned());
+        return startPrepared(a, program, prepared, instance, execution.owned(), floor);
     }
     fn startReference(
         a: std.mem.Allocator,
@@ -1125,7 +1150,7 @@ pub const Driver = opaque {
             .certified, .parked => program.reference(),
             .reference => try program.base(),
         };
-        return startPrepared(a, program, prepared, instance, execution.owned());
+        return startPrepared(a, program, prepared, instance, execution.owned(), 0);
     }
     fn startPrepared(
         a: std.mem.Allocator,
@@ -1133,6 +1158,7 @@ pub const Driver = opaque {
         prepared: kosmos.Prepared,
         instance: data.invocation.Instance,
         owned: ?Owned,
+        floor: u64,
     ) !*Driver {
         const owner = try a.create(Storage);
         errdefer a.destroy(owner);
@@ -1148,7 +1174,7 @@ pub const Driver = opaque {
             .own_program = false,
             .resident = switch (instance) {
                 .initial_args => |args| try host.start(prepared, a, args),
-                .state => |state| try host.restore(prepared, a, state, producer),
+                .state => |state| try host.restoreFloored(prepared, a, state, producer, floor),
             },
             .checkpoint = null,
             .capsule = null,
@@ -1974,10 +2000,20 @@ pub const Roots = opaque {
         instance: data.invocation.Instance,
         execution: Execution,
     ) !*Root {
+        return self.startFloored(a, subject, instance, execution, 0);
+    }
+    pub fn startFloored(
+        self: *Roots,
+        a: std.mem.Allocator,
+        subject: [16]u8,
+        instance: data.invocation.Instance,
+        execution: Execution,
+        floor: u64,
+    ) !*Root {
         const owner = try a.create(RootStorage);
         errdefer a.destroy(owner);
         const program = self.storage().program;
-        const driver = try Driver.start(a, program, instance, execution);
+        const driver = try Driver.startFloored(a, program, instance, execution, floor);
         return self.adopt(a, owner, driver, subject, originOf(
             program,
             program.storage().image,
@@ -1993,20 +2029,33 @@ pub const Roots = opaque {
         runtime: kosmos.RuntimeArtifact,
         execution: Execution,
     ) !*Root {
+        return self.startSelectedFloored(a, subject, image, instance, runtime, execution, 0);
+    }
+    pub fn startSelectedFloored(
+        self: *Roots,
+        a: std.mem.Allocator,
+        subject: [16]u8,
+        image: Content,
+        instance: data.invocation.Instance,
+        runtime: kosmos.RuntimeArtifact,
+        execution: Execution,
+        floor: u64,
+    ) !*Root {
         const owner = try a.create(RootStorage);
         errdefer a.destroy(owner);
         const program = self.storage().program;
         const identity = try self.storage().host.artifactIdentity(runtime);
         const derived = originOf(program, capsuleReference(image), identity);
         const driver = switch (derived) {
-            .program => try Driver.start(a, program, instance, execution),
-            .selected => try Driver.openSelected(
+            .program => try Driver.startFloored(a, program, instance, execution, floor),
+            .selected => try Driver.openFloored(
                 a,
                 self.host(),
                 image,
                 instance,
                 runtime,
                 execution,
+                floor,
             ),
         };
         return self.adopt(a, owner, driver, subject, derived, instance, execution);

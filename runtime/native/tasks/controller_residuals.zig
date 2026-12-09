@@ -630,7 +630,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .refused => |refused| return refused,
             };
             defer a.free(code);
-            if (active.advanced) turn_verdict.progress(&saved.value.cut);
             try store(self).begin();
             defer store(self).rollback();
             _ = try store(self).putObject(code);
@@ -642,6 +641,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .attempt = if (attempt) |held| try self.certifier.?.retain(held) else null,
                 .omission = active.driver.work.omission(),
             };
+            saved.value.floor = null;
+            const turn: turn_verdict.Turn = .{ .residual = &saved.value };
+            const capsule_ref = saved.value.outer_operation.?.capsule;
+            if (active.advanced) try Refusals.progressTurn(self, a, turn, capsule_ref, capsule);
             try ControllerState.putResidual(self, saved.value);
             try self.namespace.commit("controller.residual-suspend");
             driver.slotCommitted(attempt != null);
@@ -659,13 +662,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const checkpoint = try store(self).object(a, value.checkpoint, null);
             defer a.free(checkpoint);
             const revision = try std.math.add(u64, value.execution_revision, 1);
-            return evaluator.Driver.openSelected(
+            const floor = try Refusals.floorOf(self, a, value.floor, value.outer_operation);
+            return evaluator.Driver.openFloored(
                 self.allocator,
                 self.recordingHost().package(),
                 image,
                 .{ .state = checkpoint },
                 runtime,
                 self.execution(.{ .task = parent.id, .work = value.id }, revision),
+                floor orelse 0,
             );
         }
         fn residualResident(
@@ -733,13 +738,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             } else blk: {
                 const checkpoint = try store(self).object(a, value.checkpoint, null);
                 defer a.free(checkpoint);
-                break :blk try evaluator.Driver.openSelected(
+                break :blk try evaluator.Driver.openFloored(
                     self.allocator,
                     self.recordingHost().package(),
                     image,
                     .{ .state = checkpoint },
                     runtime,
                     self.execution(.{ .task = parent.id, .work = value.id }, revision),
+                    value.floor orelse 0,
                 );
             };
             Lifecycle.install(self, .{
@@ -1038,8 +1044,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return .progressed;
             }
             var residual = initial;
+            residual.floor = try Refusals.floorOf(self, a, initial.floor, initial.outer_operation);
             residual.outer_operation = null;
-            residual.cut = null;
             if (decision == .restart) {
                 _ = try residualResident(self, a, parent, residual);
                 return .progressed;

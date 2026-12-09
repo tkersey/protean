@@ -514,7 +514,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     var row = state.ControllerResidualObservation.retained(ctx.value);
                     const turn: turn_verdict.Turn = .{ .residual = &row };
                     const Refusals = turn_verdict.Operations(Types, Self);
-                    try Refusals.liftAdmitted(ctx.self, ctx.parent, turn, before.cut, after);
+                    const parent = ctx.parent;
+                    const last = before.cut;
+                    _ = try Refusals.cutAdmitted(ctx.self, ctx.a, parent, turn, last, after, true);
                 }
 
                 fn selectedCommand(
@@ -670,14 +672,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const after = ctx.item.cut orelse return error.InvalidArchive;
                     var row = state.ControllerResidualObservation.retained(ctx.value);
                     const turn: turn_verdict.Turn = .{ .residual = &row };
-                    const recomputed = turn_verdict.premises(ctx.parent, turn, after.executable);
-                    const moment: turn_verdict.Moment =
-                        if (turn_verdict.refusalOf(before.cut, after, recomputed))
-                            .refusal
-                        else if (turn_verdict.reopenOf(before.cut, after, recomputed))
-                            .reopen
-                        else
-                            return error.InvalidArchive;
+                    const Refusals = turn_verdict.Operations(Types, Self);
+                    const parent = ctx.parent;
+                    const last = before.cut;
+                    const a = ctx.a;
+                    const admitted =
+                        try Refusals.cutAdmitted(ctx.self, a, parent, turn, last, after, false);
+                    const moment = admitted orelse return error.InvalidArchive;
                     const held = ctx.value.blocker == .publication_refused;
                     const facts: turn_verdict.Facts =
                         .{ .cancelling = !ctx.value.cancellation_applied, .cancel = after.cancel };
@@ -689,9 +690,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 fn progress(ctx: *@This(), before: state.ResidualPublication) !void {
                     if (ctx.event_value.kind != .workspace_progress) return error.InvalidArchive;
                     if (ctx.value.execution_revision != before.value.execution_revision) {
-                        if (!contracts.eql(ctx.item.cut, before.cut) and
-                            !contracts.eql(ctx.item.cut, turn_verdict.progressed(before.cut)))
-                            return error.InvalidArchive;
+                        if (ctx.item.cut != null) return error.InvalidArchive;
                         ctx.expected.execution_revision = std.math.add(
                             u64,
                             ctx.expected.execution_revision,

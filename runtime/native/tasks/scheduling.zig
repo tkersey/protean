@@ -365,7 +365,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             var decoded = try self.task(a, id);
             defer decoded.deinit();
-            const value = decoded.value;
+            var value = decoded.value;
             if (value.terminal()) {
                 runnableRemove(self, id);
                 if (try self.taskCleanupComplete(a, value)) unclaim(self, id);
@@ -383,9 +383,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (try rootOperation(self, a, value)) |held| {
                     var saved = held;
                     defer saved.deinit();
-                    var lifted = value;
                     const root: turn_verdict.Turn = .{ .root = &saved.value };
-                    const cut = try Refusals.scope(self, a, &lifted, root, .{});
+                    const cut = try Refusals.scope(self, a, &value, root, .{});
                     if (turn_verdict.Verdict.plan(cut, .reopen) == .abandons)
                         return Refusals.abandonRoot(self, a, value, saved.value);
                 }

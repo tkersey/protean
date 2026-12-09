@@ -331,6 +331,7 @@ pub const Work = struct {
     runtime_trace: ?RuntimeTrace = null,
     outer_operation: ?OuterOperation = null,
     cut: ?state.CutRecord = null,
+    floor: ?u64 = null,
     runtime_dependencies: contracts.Vector(state.Reference, null) = .{ .items = &.{} },
     input: state.Reference,
     input_value: ?state.Reference = null,

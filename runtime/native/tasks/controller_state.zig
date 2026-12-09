@@ -31,6 +31,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
         const Realization = @import("workspace_realization.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         pub fn acceptsMessages(self: *Self) bool {
             for (self.handlers.entries) |entry| if (entry.declaration.kind == .inbox) return true;
             return false;
@@ -215,14 +216,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             value: state.Task,
             instance: data.invocation.Instance,
+            floor: u64,
         ) !*evaluator.Root {
             const revision = try std.math.add(u64, value.execution_revision, 1);
             if (try programRoot(self, a, value))
-                return self.roots.start(
+                return self.roots.startFloored(
                     self.allocator,
                     value.id,
                     instance,
                     self.execution(.{ .task = value.id }, revision),
+                    floor,
                 );
             const reference = try rootImage(self, a, value);
             const image = try store(self).objectContent(a, reference, null);
@@ -230,13 +233,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const runtime =
                 try controllerRuntime(self, a, value.id, reference, value.controller_runtime);
             defer task_types.releaseRuntime(self.recordingHost(), runtime);
-            return self.roots.startSelected(
+            return self.roots.startSelectedFloored(
                 self.allocator,
                 value.id,
                 image,
                 instance,
                 runtime,
                 self.execution(.{ .task = value.id }, revision),
+                floor,
             );
         }
         pub fn referenceRootDriver(
@@ -439,8 +443,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             _ = try store(self).putObject(code);
+            const capsule_ref = try store(self).putObject(capsule);
             const pending: state.OuterOperation = .{
-                .capsule = try store(self).putObject(capsule),
+                .capsule = capsule_ref,
                 .dependencies = .{ .items = dependencies },
                 .control = try store(self).putObject(control),
                 .guest_quantum = suspension.quantum,
@@ -456,7 +461,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = active.execution_revision,
                 .pending = pending,
                 .cut = if (kept) |row|
-                    if (active.advanced) turn_verdict.progressed(row.cut) else row.cut
+                    if (active.advanced)
+                        try Refusals.progressedAt(self, a, row.cut, capsule_ref, capsule)
+                    else
+                        row.cut
                 else
                     null,
             });

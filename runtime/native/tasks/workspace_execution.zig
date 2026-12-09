@@ -221,6 +221,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.runtime_trace = null;
             value.outer_operation = null;
             value.cut = null;
+            value.floor = null;
             value.runtime_dependencies = .{ .items = &.{} };
             const outcome = released.outcome();
             value.checkpoint = try store(self).putObject(publication.checkpoint);
@@ -293,13 +294,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (try Lifecycle.fencedAttempt(self, pending.attempt)) {
                 const checkpoint = try store(self).object(a, value.checkpoint, null);
                 defer a.free(checkpoint);
-                return evaluator.Driver.openSelected(
+                const floor = try Refusals.floorOf(self, a, value.floor, pending);
+                return evaluator.Driver.openFloored(
                     self.allocator,
                     self.roots.host(),
                     image,
                     .{ .state = checkpoint },
                     runtime,
                     self.execution(.{ .task = value.task, .work = value.id }, revision),
+                    floor orelse 0,
                 );
             }
             const bytes = try store(self).object(a, pending.capsule, null);
@@ -390,13 +393,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const driver = if (value.outer_operation) |pending|
                 try workspaceRestoreCapsule(self, a, value, pending, image, runtime)
             else
-                try evaluator.Driver.openSelected(
+                try evaluator.Driver.openFloored(
                     self.allocator,
                     host.package(),
                     image,
                     .{ .state = checkpoint },
                     runtime,
                     self.execution(.{ .task = value.task, .work = value.id }, revision),
+                    value.floor orelse 0,
                 );
             Lifecycle.install(self, .{
                 .task = value.task,
@@ -1203,7 +1207,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.native_publication_nanoseconds +|= elapsed;
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
             value.schedule = suspendedSchedule(value, driver.sliced(), issued.command);
-            turn_verdict.progress(&value.cut);
+            value.floor = null;
+            const capsule_ref = value.outer_operation.?.capsule;
+            try Refusals.progressTurn(self, a, .{ .work = &value }, capsule_ref, capsule);
             try writeWorkspaceWork(self, &value, .replace);
             const admitted = try workspaceCommit(
                 self,
@@ -1487,6 +1493,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 });
                 if (turn_verdict.Verdict.plan(scoped, .reopen) == .abandons) {
                     var restarted = initial;
+                    restarted.floor = try Refusals.floorOf(self, a, initial.floor, pending);
                     restarted.outer_operation = null;
                     restarted.cut = null;
                     return workspacePumpWork(
@@ -1716,6 +1723,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !workspace.Work {
             try retire(self, a);
             var restarted = initial;
+            restarted.floor = try Refusals.floorOf(self, a, initial.floor, initial.outer_operation);
             restarted.outer_operation = null;
             restarted.cut = null;
             if (restarted.guard) |*guard| guard.reference_operation = null;
@@ -1771,7 +1779,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.control_revision = initial.control_revision;
             value.cancellation = initial.cancellation;
             if (value.cancellation != null) value.guard = null;
-            if (blocker != .certification_deferred) value.outer_operation = null;
+            if (blocker != .certification_deferred) {
+                value.floor = try Refusals.floorOf(self, a, value.floor, value.outer_operation);
+                value.outer_operation = null;
+            }
             value.cut = null;
             value.schedule = .parked;
             value.blocker = blocker;

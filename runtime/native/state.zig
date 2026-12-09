@@ -252,13 +252,16 @@ pub const CutRecord = struct {
     cancel: bool = false,
     @"error": CutName = .{},
     reason: CutName = .{},
+    at: ?CutAt = null,
 };
+pub const CutAt = struct { capsule: ?Reference = null, revision: u64 = 0 };
 pub const RootOperation = struct {
     id: Digest,
     task: TaskId,
     execution_revision: u64,
     pending: ?OuterOperation,
     cut: ?CutRecord = null,
+    floor: ?u64 = null,
 };
 
 /// Growing task metadata retains immutable object identities without a count quota.
@@ -345,6 +348,7 @@ pub const ControllerResidual = struct {
     outer_operation: ?OuterOperation = null,
     runtime: ?Reference = null,
     cut: ?CutRecord = null,
+    floor: ?u64 = null,
 };
 
 pub const ControllerResidualObservation = struct {
@@ -380,6 +384,7 @@ pub const ControllerResidualObservation = struct {
         ).@"struct".field_names) |field| @field(result, field) = @field(value, field);
         result.outer_operation = null;
         result.cut = null;
+        result.floor = null;
         return result;
     }
 };
@@ -395,11 +400,12 @@ pub const CutPublication = struct { id: Digest, observation: Reference };
 pub const SubjectPublication = union(enum) {
     residual: ResidualPublication,
     succession: CutPublication,
+    root: CutPublication,
 
     pub fn residualOf(self: SubjectPublication) ?ResidualPublication {
         return switch (self) {
             .residual => |item| item,
-            .succession => null,
+            .succession, .root => null,
         };
     }
 };
