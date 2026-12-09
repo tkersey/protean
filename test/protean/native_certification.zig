@@ -3984,14 +3984,26 @@ fn refusedParkedControl(fenced: bool, command: native.workspace.Command, reruns:
         if (evaluator.kosmos_refusals.fired != 0) break;
         try pumpWork(&service, scratch, try parkedWork(&service, scratch, parked));
     } else return error.TurnNotRefused;
+    try controlRefusedWork(&service, &owned, scratch, parked, fenced, command, reruns);
+}
+
+fn controlRefusedWork(
+    service: *OwnerService,
+    owned: *Owned,
+    scratch: std.mem.Allocator,
+    parked: Parked,
+    fenced: bool,
+    command: native.workspace.Command,
+    reruns: bool,
+) !void {
     const refused = (try service.workspaceWork(scratch, parked.task, parked.work)).value;
     try std.testing.expectEqual(.publication_refused, refused.blocker.?);
     try std.testing.expectEqual(.deterministic, refused.cut.?.class.?);
     try std.testing.expect(refused.outer_operation != null);
     if (fenced) {
-        try namespace.store.begin();
+        try service.namespace.store.begin();
         try service.certifier.?.importFence(attemptPair(parked.attempt), .{});
-        try namespace.commit("certification.test-fence");
+        try service.namespace.commit("certification.test-fence");
     }
     _ = try service.workspaceControl(
         scratch,
@@ -4005,7 +4017,7 @@ fn refusedParkedControl(fenced: bool, command: native.workspace.Command, reruns:
     const after = (try service.workspaceWork(scratch, parked.task, parked.work)).value;
     if (fenced or command != .cancel) {
         try std.testing.expectEqual(reruns, rerunsWorkTurn(refused, after));
-        try pumpWork(&service, scratch, after);
+        try pumpWork(service, scratch, after);
         const path = try std.fmt.allocPrint(scratch, "{s}.rerun.bundle", .{owned.path});
         _ = try service.exportCheckpoint(scratch, parked.task, path);
         return;
@@ -4017,7 +4029,7 @@ fn refusedParkedControl(fenced: bool, command: native.workspace.Command, reruns:
         const current = (try service.workspaceWork(scratch, parked.task, parked.work)).value;
         if (current.cancellation_applied or current.terminal())
             return std.testing.expectEqual(reruns, rerunsWorkTurn(refused, current));
-        try pumpWork(&service, scratch, current);
+        try pumpWork(service, scratch, current);
     }
     return error.CancellationNotApplied;
 }
@@ -4031,6 +4043,8 @@ fn expectAbandonShape(refused: native.workspace.Work, after: native.workspace.Wo
     try std.testing.expectEqual(null, after.outer_operation);
     try std.testing.expectEqual(null, after.cut);
     try std.testing.expectEqual(null, after.blocker);
+    try std.testing.expectEqual(null, after.runtime_capsule);
+    try std.testing.expectEqual(0, after.runtime_dependencies.items.len);
     try std.testing.expect(after.cancellation != null and !after.cancellation_applied);
 }
 
@@ -9280,7 +9294,7 @@ test "native_certification. a failed end resumes at a failed teardown without a 
     try failedEndEffect(.teardown, false);
 }
 
-test "native_certification. a failed end resumes at a failed surrender, then at a failed teardown, surrendering once" {
+test "native_certification. a failed end resumes at a failed surrender, then its teardown, once" {
     try failedEndEffect(.teardown, true);
 }
 
@@ -9382,7 +9396,21 @@ test "native_certification. T-B7 a sliced work's transient refusal retries from 
     try service.validateWorkspace(scratch, parked.task);
 }
 
-test "native_certification. a client cut of a parked work holding its slot attempt is answered, and a refused one settles the attempt once" {
+test "native_certification. a parked work's client cut is answered; a refused one settles once" {
+    try refusedClientCut(.answered);
+}
+
+test "native_certification. a cancel abandons a refused client cut" {
+    try refusedClientCut(.cancelled);
+}
+
+test "native_certification. a refused client cut lifts once its pair is fenced" {
+    try refusedClientCut(.lifted);
+}
+
+const ClientCutEnd = enum { answered, cancelled, lifted };
+
+fn refusedClientCut(end: ClientCutEnd) !void {
     const parent = std.testing.allocator;
     var owned: Owned = undefined;
     try owned.init(parent);
@@ -9419,6 +9447,65 @@ test "native_certification. a client cut of a parked work holding its slot attem
     try std.testing.expectEqual(.refusal, job.outcome);
     try std.testing.expectEqual(prior.ordinal + 1, job.ordinal);
     try service.validateWorkspace(scratch, parked.task);
+    switch (end) {
+        .answered => {},
+        .cancelled => {
+            const stop: native.workspace.Command = .{ .cancel = .{ .bytes = "stop" } };
+            try controlRefusedWork(&service, &owned, scratch, parked, false, stop, false);
+        },
+        .lifted => try liftRefusedWork(&service, &owned, scratch, parked),
+    }
+}
+
+fn liftRefusedWork(
+    service: *OwnerService,
+    owned: *Owned,
+    scratch: std.mem.Allocator,
+    parked: Parked,
+) !void {
+    const refused = try parkedWork(service, scratch, parked);
+    try service.namespace.store.begin();
+    try service.certifier.?.importFence(attemptPair(parked.attempt), .{});
+    try service.namespace.commit("certification.test-fence");
+    try pumpWork(service, scratch, refused);
+    const lifted = try parkedWork(service, scratch, parked);
+    if (lifted.cut) |record| try std.testing.expectEqual(null, record.class);
+    try std.testing.expect(lifted.blocker != .publication_refused);
+    const lift = try liftRevisions(service, scratch, parked.task);
+    try std.testing.expectEqual(refused.execution_revision, lift.execution);
+    try std.testing.expectEqual(refused.control_revision, lift.control);
+    try std.testing.expectEqual(refused.control_revision + 1, lifted.control_revision);
+    try std.testing.expect(!service.namespace.store.fenced);
+    try service.validateWorkspace(scratch, parked.task);
+    const path = try std.fmt.allocPrint(scratch, "{s}.lift.bundle", .{owned.path});
+    _ = try service.exportCheckpoint(scratch, parked.task, path);
+}
+
+fn liftRevisions(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    task: [16]u8,
+) !@FieldType(native.workspace.PublicationCommand, "lift") {
+    const store = &service.namespace.store;
+    var events = try store.database.prepare(
+        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WHE" ++
+            "RE e.task=? ORDER BY e.seq",
+        &.{.{ .blob = &task }},
+    );
+    defer events.deinit();
+    while (try events.step() == .row) {
+        const bytes = try events.bytes(0);
+        const event_value = (try contracts.decodeOwned(native.testing.state.Event, a, bytes)).value;
+        const ref = event_value.workspace_command orelse continue;
+        const object = try store.object(a, ref, null);
+        const command =
+            (try contracts.decodeOwned(native.workspace.PublicationCommand, a, object)).value;
+        switch (command) {
+            .lift => |lift| return lift,
+            else => {},
+        }
+    }
+    return error.MissingLift;
 }
 
 fn requestParkedCut(
@@ -9438,7 +9525,229 @@ fn requestParkedCut(
     });
 }
 
+test "native_certification. L12 a refusal under a guard reference key is recorded" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    const owner = service.certifier.?;
+    var roots: [1][32]u8 = .{@splat(0)};
+    const started = try guardedQuestion(&service, a, &roots);
+    const suspended = try suspendGuardReference(&service, a, started);
+    const pending = suspended.guard.?.reference_operation orelse
+        return error.ReferenceNotSuspended;
+    const attempt = pending.attempt orelse return error.AttemptNotRetained;
+    const key = attemptKey(attempt);
+    const prior = try owner.pairState(attemptPair(attempt));
+    defer evaluator.kosmos_refusals = .{};
+    evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .site = .pump, .times = 1 };
+    const guarded = pumpGuarded(&service, a, started, "refused-reference", 65536);
+    if (guarded) |_| {} else |err| if (err != error.PublicationRefused) return err;
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    try std.testing.expect(!namespace.store.fenced);
+    const refused = (try service.workspaceWork(a, started.task, started.work)).value;
+    try std.testing.expectEqual(.publication_refused, refused.blocker.?);
+    if (refused.guard) |guard| if (guard.reference_operation) |turn| if (turn.attempt) |held|
+        try std.testing.expect(!contracts.eql(attemptKey(held), key));
+    const job = try keyedJob(owner, a, key) orelse return error.SettlementLost;
+    try std.testing.expectEqual(.refusal, job.outcome);
+    try std.testing.expectEqual(prior.ordinal + 1, job.ordinal);
+    try namespace.barrier();
+    try std.testing.expect(!namespace.custody.contains(.{ key.issuer, key.sequence }));
+    try service.validateWorkspace(a, started.task);
+}
+
+test "native_certification. T-B7 an adaptive key's transient work refusal retries from its park" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const pair = try probedWorkPair(&owned);
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    const owner = service.certifier.?;
+    const parked = try parkAdaptiveTurn(&service, &owned, scratch, pair);
+    const held = try parkedWork(&service, scratch, parked);
+    const key = attemptKey(parked.attempt);
+    const before = try owner.pairState(pair);
+    evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .site = .pump, .times = 2 };
+    defer evaluator.kosmos_refusals = .{};
+    try pumpWork(&service, scratch, held);
+    try std.testing.expectEqual(2, evaluator.kosmos_refusals.fired);
+    const refused = try parkedWork(&service, scratch, parked);
+    try std.testing.expect(!namespace.store.fenced);
+    try std.testing.expectEqual(.transient, refused.cut.?.class.?);
+    try std.testing.expect(contracts.eql(held.outer_operation, refused.outer_operation));
+    const after = try owner.pairState(pair);
+    try std.testing.expectEqual(before.ordinal, after.ordinal);
+    try std.testing.expectEqual(before.refusals, after.refusals);
+    try std.testing.expectEqual(before.overflow, after.overflow);
+    try std.testing.expectEqual(null, try keyedJob(owner, scratch, key));
+    try namespace.barrier();
+    try std.testing.expect(!namespace.custody.contains(.{ key.issuer, key.sequence }));
+    const kept = try owner.selection(parked.task) orelse return error.SelectionLost;
+    try std.testing.expect(contracts.eql(kept.key, key));
+    try service.validateWorkspace(scratch, parked.task);
+    const job = for (0..64) |_| {
+        if (try keyedJob(owner, scratch, key)) |job| break job;
+        try pumpWork(&service, scratch, try parkedWork(&service, scratch, parked));
+    } else return error.UnfinishedWork;
+    try std.testing.expectEqual(.publication, job.outcome);
+    try std.testing.expectEqual(.adaptive, job.obligation);
+    if (try owner.selection(parked.task)) |chosen|
+        try std.testing.expect(!contracts.eql(chosen.key, key));
+    try service.validateWorkspace(scratch, parked.task);
+}
+
+test "native_certification. T-M1 a warm work's dropped slot key has its selection taken" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const pair = try probedWorkPair(&owned);
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    const owner = service.certifier.?;
+    const parked = try parkAdaptiveTurn(&service, &owned, scratch, pair);
+    const held = try parkedWork(&service, scratch, parked);
+    const key = attemptKey(parked.attempt);
+    try std.testing.expect(namespace.custody.contains(.{ key.issuer, key.sequence }));
+    evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .site = .pump, .times = 1 };
+    defer evaluator.kosmos_refusals = .{};
+    try pumpWork(&service, scratch, held);
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    try std.testing.expect(!namespace.store.fenced);
+    const next = try parkedWork(&service, scratch, parked);
+    if (next.outer_operation) |turn| if (turn.attempt) |attempt|
+        try std.testing.expect(!contracts.eql(attemptKey(attempt), key));
+    try namespace.barrier();
+    try std.testing.expect(!namespace.custody.contains(.{ key.issuer, key.sequence }));
+    if (try owner.selection(parked.task)) |chosen|
+        try std.testing.expect(!contracts.eql(chosen.key, key));
+    try std.testing.expect(!contracts.eql((try owner.ledger(parked.task)).outstanding, key));
+    try workspace_support.expectKeyLinearity(&service, scratch);
+    try service.validateWorkspace(scratch, parked.task);
+}
+
+fn probedWorkPair(owned: *Owned) !certification.Pair {
+    var arena = std.heap.ArenaAllocator.init(owned.parent);
+    defer arena.deinit();
+    const path = try std.fmt.allocPrint(arena.allocator(), "{s}.probe", .{owned.path});
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    return attemptPair((try parkWorkspaceTurn(&service, owned)).attempt);
+}
+
+fn parkAdaptiveTurn(
+    service: *OwnerService,
+    owned: *Owned,
+    scratch: std.mem.Allocator,
+    pair: certification.Pair,
+) !Parked {
+    const owner = service.certifier.?;
+    const code: certification.Code = .of(pair);
+    const passed: certification.PairState = .{
+        .pair = code,
+        .ordinal = certification.probation,
+        .publications = certification.probation,
+        .compared_publications = certification.probation,
+        .agreements = certification.probation,
+    };
+    try service.namespace.store.begin();
+    try service.namespace.store.putCertification(
+        @backingInt(certification.Kind.pair),
+        std.mem.asBytes(&code),
+        std.mem.asBytes(&passed),
+    );
+    try service.namespace.commit("certification.test-probation");
+    var instant = owner.now();
+    owner.frozen = instant;
+    const started = try startWorkspace(service, owned, scratch);
+    const estimate = (try owner.pairState(pair)).estimate;
+    const subject: certification.Subject = .{ .task = started.task };
+    try std.testing.expectEqual(null, try owner.adaptive(subject, pair, estimate, instant));
+    instant += 100 * slice_charge;
+    owner.frozen = instant;
+    try advanceListWork(service, scratch, started);
+    const parked = parkStartedWorkspaceTurn(service, scratch, started) catch |err| {
+        const work = (try service.workspaceWork(scratch, started.task, started.work)).value;
+        const omission = if (work.outer_operation) |turn| turn.omission else null;
+        const work_subject: certification.Subject = .{ .task = started.task, .work = started.work };
+        const late = try owner.adaptive(work_subject, pair, estimate, instant);
+        std.debug.print("adaptive park: {any} {any} {any}\n", .{
+            omission,
+            try owner.ledger(started.task),
+            late,
+        });
+        return err;
+    };
+    const chosen = try owner.selection(parked.task) orelse return error.NoAdaptiveSelection;
+    try std.testing.expect(contracts.eql(chosen.key, attemptKey(parked.attempt)));
+    return parked;
+}
+
 var suspend_fault: struct { armed: bool = false, fired: u32 = 0 } = .{};
+
+test "native_certification. a refused first work turn reaches its start command with the refusal" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    const started = try startWorkspace(&service, &owned, a);
+    const work = (try service.workspaceWork(a, started.task, started.work)).value;
+    const input = work.input_value orelse return error.MissingInput;
+    defer evaluator.kosmos_refusals = .{};
+    evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .site = .publish, .times = 1 };
+    const reply = try service.workspaceCommand(a, "refused-start", started.task, .{ .work = .{
+        .start = .{
+            .program = try workspace_support.workspaceRef(a, .program, work.program),
+            .input = .{ .reference = try workspace_support.workspaceRef(a, .value, input.digest) },
+            .policy = .{},
+        },
+    } });
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    try std.testing.expect(!namespace.store.fenced);
+    try std.testing.expectEqual(.rejected, reply.disposition);
+    const observed = reply.observation_json.bytes;
+    const value = (try native.json.parseAsset(a, observed, observed.len)).value;
+    try std.testing.expectEqualStrings("PublicationRefused", value.object.get("error").?.string);
+    const refusal = (value.object.get("refusal") orelse return error.RefusalMissing).object;
+    try std.testing.expectEqualStrings("InvalidInput", refusal.get("error").?.string);
+    try std.testing.expectEqualStrings("deterministic", refusal.get("class").?.string);
+    try std.testing.expectEqualStrings("1", refusal.get("count").?.string);
+    try std.testing.expect(refusal.get("reason").?.string.len != 0);
+    try fair.expectFirstRefusal(&service.scheduling, .{
+        .site = .publish,
+        .fault = .{ .err = error.InvalidInput, .drops = false, .expect = .deterministic },
+    });
+    try service.validateWorkspace(a, started.task);
+}
 
 fn failSuspendCommit(_: *@FieldType(native.Namespace, "store"), transition: []const u8) !void {
     if (!suspend_fault.armed or suspend_fault.fired != 0) return;
@@ -9850,7 +10159,7 @@ fn s6cL6WorkStart(cell: fair.S6cCell) !void {
     }
     try writer.natural(0);
     evaluator.kosmos_refusals = cell.injection();
-    try std.testing.expectError(cell.fault.err, service.workspaceStart(
+    try std.testing.expectError(error.PublicationRefused, service.workspaceStart(
         scratch,
         "s6c-start",
         task,
@@ -9858,6 +10167,7 @@ fn s6cL6WorkStart(cell: fair.S6cCell) !void {
         input,
         .{},
     ));
+    try fair.expectFirstRefusal(&service.scheduling, cell);
     try std.testing.expectEqual(cell.fires(), evaluator.kosmos_refusals.fired);
     try std.testing.expect(!namespace.store.fenced);
     try std.testing.expect(service.active == null);

@@ -9,32 +9,38 @@ const p = native.placement;
 
 const Fixture = base.IdentityFixture;
 
-const Site = struct {
-    namespace: native.Namespace,
-    service: Fixture.Service,
+const Site = SiteOf(Fixture);
 
-    fn open(self: *Site, fixture: *Fixture, name: []const u8, hold: bool) !void {
-        const parent = fixture.parent;
-        self.namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path(name));
-        errdefer expectCleanup(self.namespace.close());
-        self.service = try fixture.open(&self.namespace, hold);
-    }
+fn SiteOf(comptime F: type) type {
+    return struct {
+        const Self = @This();
+        namespace: native.Namespace,
+        service: F.Service,
 
-    fn close(self: *Site, fixture: *Fixture) void {
-        expectCleanup(self.service.close(fixture.arena.allocator()));
-        expectCleanup(self.namespace.close());
-    }
+        fn open(self: *Self, fixture: *F, name: []const u8, hold: bool) !void {
+            const parent = fixture.parent;
+            const path = try fixture.path(name);
+            self.namespace = try native.Namespace.open(parent, std.testing.io, path);
+            errdefer expectCleanup(self.namespace.close());
+            self.service = try fixture.open(&self.namespace, hold);
+        }
 
-    fn owner(self: *Site) *certification.Owner {
-        return self.service.certifier.?;
-    }
+        fn close(self: *Self, fixture: *F) void {
+            expectCleanup(self.service.close(fixture.arena.allocator()));
+            expectCleanup(self.namespace.close());
+        }
 
-    fn fence(self: *Site, pair: certification.Pair, witness: certification.Witness) !void {
-        try self.namespace.store.begin();
-        try self.owner().importFence(pair, witness);
-        try self.namespace.commit("certification.test-notice");
-    }
-};
+        fn owner(self: *Self) *certification.Owner {
+            return self.service.certifier.?;
+        }
+
+        fn fence(self: *Self, pair: certification.Pair, witness: certification.Witness) !void {
+            try self.namespace.store.begin();
+            try self.owner().importFence(pair, witness);
+            try self.namespace.commit("certification.test-notice");
+        }
+    };
+}
 
 fn exposures(a: std.mem.Allocator, site: *Site, task: [16]u8) ![]certification.Exposure {
     const rows = try site.namespace.store.certifications(
@@ -286,7 +292,7 @@ const Placed = struct {
     }
 };
 
-fn identity(fixture: *Fixture, name: []const u8) !native.testing.state.Digest {
+fn identity(fixture: anytype, name: []const u8) !native.testing.state.Digest {
     const path = try fixture.path(name);
     var namespace = try native.Namespace.open(fixture.parent, std.testing.io, path);
     defer expectCleanup(namespace.close());
@@ -295,7 +301,7 @@ fn identity(fixture: *Fixture, name: []const u8) !native.testing.state.Digest {
 
 const Offered = struct { offer: p.Signed(p.Offer), bundle: []const u8 };
 
-fn offer(fixture: *Fixture, source: *Site, task: [16]u8, name: []const u8) !Offered {
+fn offer(fixture: anytype, source: anytype, task: [16]u8, name: []const u8) !Offered {
     const a = fixture.arena.allocator();
     const subject: p.Subject = .{ .task = task };
     const bundle = try fixture.path(name);
@@ -307,7 +313,7 @@ fn offer(fixture: *Fixture, source: *Site, task: [16]u8, name: []const u8) !Offe
     };
 }
 
-fn accept(fixture: *Fixture, placed: *Placed, destination: *Site, offered: Offered) !void {
+fn accept(fixture: anytype, placed: *Placed, destination: anytype, offered: Offered) !void {
     destination.service.profile.placement = &placed.destination_config;
     const a = fixture.arena.allocator();
     const decision = try destination.service.placementAccept(
@@ -1516,4 +1522,62 @@ fn moveDeferred(case: DeferredCase) !void {
 test "native_certification. moved deferred unstaged work publishes on its next advance" {
     try moveDeferred(.start);
     try moveDeferred(.request);
+}
+
+fn incompleteStaged(verdict: certification.Verdict) certification.Verdict {
+    return switch (verdict) {
+        .agreement => |v| .{ .incomplete = .{ .key = v.key, .reason = .capture } },
+        else => verdict,
+    };
+}
+
+test "native_certification. a PrivateStageUnavailable import refused at its cut is recorded" {
+    const parent = std.testing.allocator;
+    var fixture: base.FairFixture = undefined;
+    try fixture.init(parent, &base.fairDeclarations());
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const target = try identity(&fixture, "staged-destination");
+    var placed: Placed = undefined;
+    var task: [16]u8 = undefined;
+    const offered = offered: {
+        var source: SiteOf(base.FairFixture) = undefined;
+        try source.open(&fixture, "staged-source", true);
+        defer source.close(&fixture);
+        task = try base.submit(&source.service, parent, "staged", @as(u32, 1));
+        source.owner().probe.verdict = incompleteStaged;
+        try base.blockedTask(&source.service, parent, task);
+        const subject: certification.Subject = .{ .task = task };
+        const store = &source.namespace.store;
+        const raw = (try certification.request_stage.bytes(a, store, subject)).?;
+        try std.testing.expect(raw.len > 0);
+        try placed.configure(&source, target, task);
+        break :offered try offer(&fixture, &source, task, "staged.bundle");
+    };
+    var destination: SiteOf(base.FairFixture) = undefined;
+    try destination.open(&fixture, "staged-destination", false);
+    defer destination.close(&fixture);
+    try accept(&fixture, &placed, &destination, offered);
+    const owner = destination.owner();
+    const service = &destination.service;
+    const subject: certification.Subject = .{ .task = task };
+    const store = &destination.namespace.store;
+    const private = certification.request_stage.load(a, store, subject);
+    try std.testing.expectError(error.PrivateStageUnavailable, private);
+    const before = (try owner.statistics(a)).refusals;
+    const parked = (try service.task(a, task)).value;
+    _ = try service.resumeTask(a, "resume-staged", task, parked.revision);
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.InvalidInput, .site = .publish, .times = 1 };
+    for (0..64) |_| {
+        if (refusals.fired != 0) break;
+        var frame = std.heap.ArenaAllocator.init(parent);
+        defer frame.deinit();
+        _ = try service.pump(frame.allocator());
+    } else return error.FaultNotReached;
+    try std.testing.expect(!destination.namespace.store.fenced);
+    try destination.namespace.barrier();
+    try std.testing.expectEqual(0, destination.namespace.refusals.count);
+    try std.testing.expectEqual(before + 1, (try owner.statistics(a)).refusals);
 }

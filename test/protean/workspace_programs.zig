@@ -19954,6 +19954,7 @@ fn reconstructionExecution(fixture: anytype) !bool {
         if (try reconstructionBootHold(fixture, frame, &current)) return true;
         if (try reconstructionBootResume(fixture, frame, &current)) return true;
         if (try s6cBootCell(fixture, frame, &current)) return true;
+        if (try s6eBootCell(fixture, frame, &current)) return true;
         if (try reconstructionBootRefused(fixture, frame, &current)) return true;
         if (try reconstructionPreparation(fixture, frame, &current)) continue;
         if (try reconstructionRejectedCandidate(fixture, frame, &current)) return true;
@@ -20675,6 +20676,7 @@ fn reconstructionPump(
     };
     try reconstructionOuterResidual(fixture, frame);
     try s6cResidualCell(fixture, frame);
+    try s6eResidualCell(fixture, frame);
     try reconstructionRefusedResidual(fixture, frame);
     try reconstructionFaultedResidual(fixture, frame);
     try reconstructionRetainedResidual(fixture, frame);
@@ -24864,6 +24866,196 @@ test "T-B9a a residual suspend's retainCapsule OutOfMemory twice is a refusal" {
     try std.testing.expect(retained_residual_refused);
 }
 
+const S6eCell = enum { plan_residual, plan_boot, fence_residual };
+var s6e_cell: ?S6eCell = null;
+var s6e_reached = false;
+
+fn s6eScenario(cell: S6eCell, scenario: ReconstructionCase) !void {
+    s6e_cell = cell;
+    s6e_reached = false;
+    defer s6e_cell = null;
+    try reconstructionContinuity(null, scenario);
+    if (!s6e_reached) return error.CellNotReached;
+}
+
+fn s6eExpectNoPlanCalls(calls: anytype) !void {
+    if (calls.begin_advance + calls.retain_capsule + calls.copy_record == 0) return;
+    std.debug.print("transient plan Kosmos calls: {any}\n", .{calls});
+    return error.PlanCalledKosmos;
+}
+
+fn s6eBootCell(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
+    const cell = s6e_cell orelse return false;
+    if (cell != .plan_boot or s6e_reached) return false;
+    const id = current.value.controller_succession orelse return false;
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    const succession = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    if (succession.phase != .preparing or succession.boot != null) return false;
+    const conversion = succession.conversion_work orelse return false;
+    var work = try fixture.service.workspaceWork(frame, fixture.task, conversion);
+    defer work.deinit();
+    if (!work.value.terminal()) return false;
+    fixture.stage.* = "T-N2 boot transient plan";
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+    const calls = native.evaluator.kosmosCalls();
+    calls.* = .{};
+    _ = try bootRefusal(fixture, frame, 1);
+    s6e_reached = true;
+    try s6eExpectNoPlanCalls(calls.*);
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    const row = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    try std.testing.expectEqual(.transient, row.cut.?.class.?);
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    return true;
+}
+
+fn s6eResidualCell(fixture: anytype, frame: std.mem.Allocator) !void {
+    const cell = s6e_cell orelse return;
+    if (cell == .plan_boot or s6e_reached) return;
+    const id = s6cResidualTurn(fixture) orelse return;
+    switch (cell) {
+        .plan_residual => try s6eResidualPlan(fixture, frame, id),
+        .fence_residual => try s6eResidualFence(fixture, frame, id),
+        .plan_boot => unreachable,
+    }
+    s6e_reached = true;
+    fixture.progress.residual_refused = true;
+}
+
+fn s6eResidualPlan(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
+    fixture.stage.* = "T-N2 residual transient plan";
+    const service = fixture.service;
+    try service.park(frame);
+    const parked = (try service.task(frame, fixture.task)).value;
+    _ = try service.resumeTask(frame, "s6e-plan-resume", fixture.task, parked.revision);
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .site = .pump, .times = 1 };
+    const calls = native.evaluator.kosmosCalls();
+    calls.* = .{};
+    try s6cPumpResidual(fixture, frame, id, 1);
+    try s6eExpectNoPlanCalls(calls.*);
+    try std.testing.expect(!service.namespace.store.fenced);
+    const Residual = native.testing.state.ControllerResidual;
+    const row = try reconstructionRecord(Residual, fixture, frame, "controller_residual", id);
+    try std.testing.expectEqual(.transient, row.cut.?.class.?);
+    try service.validateWorkspace(frame, fixture.task);
+}
+
+fn s6eResidualFence(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
+    fixture.stage.* = "T-B1 residual parks its key";
+    const Residual = native.testing.state.ControllerResidual;
+    const kind = "controller_residual";
+    try fixture.service.park(frame);
+    const parked = try reconstructionRecord(Residual, fixture, frame, kind, id);
+    const turn = parked.outer_operation orelse return error.TurnNotParked;
+    const attempt = turn.attempt orelse return error.AttemptNotRetained;
+    const pair: native.certification.Pair = .{
+        .artifact = attempt.artifact,
+        .compiler = attempt.compiler,
+        .code = attempt.code,
+    };
+    const before = try fixture.service.certifier.?.pairState(pair);
+    fixture.stage.* = "T-B1 residual refusal at a failed merge";
+    try s6eRefuseResidual(fixture, frame, id, "s6e-held-resume", "controller.residual-held");
+    try std.testing.expect(fixture.namespace.store.fenced);
+    fixture.stage.* = "T-B1 residual restart";
+    try s6eReopen(fixture);
+    const kept = try reconstructionRecord(Residual, fixture, frame, kind, id);
+    const still = (kept.outer_operation orelse return error.TurnLost).attempt orelse
+        return error.AttemptLost;
+    try std.testing.expectEqual(attempt.issuer, still.issuer);
+    try std.testing.expectEqual(attempt.sequence, still.sequence);
+    const unsettled = try fixture.service.certifier.?.pairState(pair);
+    try std.testing.expectEqual(before.refusals, unsettled.refusals);
+    try std.testing.expectEqual(before.ordinal, unsettled.ordinal);
+    fixture.stage.* = "T-B1 residual refusal after restart";
+    s6eRefuseResidual(fixture, frame, id, "s6e-restart-resume", null) catch |err| {
+        std.debug.print("T-B1 restart cut: {any}\n", .{kept.cut});
+        return err;
+    };
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    const settled = try reconstructionRecord(Residual, fixture, frame, kind, id);
+    try std.testing.expectEqual(.publication_refused, settled.blocker.?);
+    if (settled.outer_operation) |left| try std.testing.expectEqual(null, left.attempt);
+    const after = try fixture.service.certifier.?.pairState(pair);
+    try std.testing.expectEqual(before.refusals + 1, after.refusals);
+    try std.testing.expectEqual(before.ordinal + 1, after.ordinal);
+    try fixture.service.validateWorkspace(frame, fixture.task);
+}
+
+fn s6eRefuseResidual(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    operation: []const u8,
+    transition: ?[]const u8,
+) !void {
+    const service = fixture.service;
+    const current = (try service.task(frame, fixture.task)).value;
+    if (current.schedule == .parked)
+        _ = try service.resumeTask(frame, operation, fixture.task, current.revision);
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.InvalidInput, .site = .publish, .times = 1 };
+    work_fault = .{ .transition = transition orelse "" };
+    defer work_fault = .{};
+    service.namespace.store.observe_transition = failWorkTransition;
+    defer service.namespace.store.observe_transition = null;
+    const Subject = @TypeOf(service.runnable.items(.subject)[0]);
+    const subject: Subject = .{ .task = fixture.task, .residual = id };
+    for (0..4096) |_| {
+        if (refusals.fired != 0) break;
+        const subjects = service.runnable.items(.subject);
+        for (subjects, service.runnable.items(.until), 0..) |item, *until, at| {
+            if (!contracts.eql(item, subject)) continue;
+            service.runnable_cursor = at;
+            until.* = 0;
+        }
+        _ = service.pump(frame) catch |err| {
+            if (work_fault.fired == 0) return err;
+            break;
+        };
+    } else return error.FaultNotReached;
+    try std.testing.expectEqual(1, refusals.fired);
+    try std.testing.expectEqual(@intFromBool(transition != null), work_fault.fired);
+}
+
+fn s6eReopen(fixture: anytype) !void {
+    const profile = fixture.service.profile;
+    try fixture.service.close(fixture.a);
+    fixture.service_open.* = false;
+    try fixture.namespace.close();
+    fixture.namespace_open.* = false;
+    fixture.namespace.* = try native.Namespace.open(fixture.a, fixture.io, fixture.path);
+    fixture.namespace_open.* = true;
+    fixture.service.* = try native.tasks.Service(Reconstruction.Types).init(
+        fixture.a,
+        fixture.io,
+        fixture.namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        profile,
+    );
+    fixture.service_open.* = true;
+}
+
+test "T-N2 a residual's transient plan makes no Kosmos call" {
+    try s6eScenario(.plan_residual, .residual_refused);
+}
+
+test "T-N2 a controller boot's transient plan makes no Kosmos call" {
+    try s6eScenario(.plan_boot, .boot_refused);
+}
+
+test "T-B1 a residual fenced at its failed merge records no refusal while its row parks the key" {
+    try s6eScenario(.fence_residual, .residual_refused);
+}
+
 fn publicationAt(
     service: anytype,
     a: std.mem.Allocator,
@@ -25145,6 +25337,7 @@ fn s6cResidualReach(fixture: anytype, frame: std.mem.Allocator, id: [32]u8, cell
             cell.inject();
             try s6cPumpResidual(fixture, frame, id, cell.fires());
         },
+        .snapshot, .runtime, .observe, .capsule, .take => return error.FaultNotReached,
     }
 }
 
