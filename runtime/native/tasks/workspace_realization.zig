@@ -237,6 +237,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var work = try runtimeWork(self, a, task_id, command.expected);
             defer work.deinit();
             try Observations.requireRuntimePolicy(self, a, task_id, work.value.runtime);
+            if (command.level == .guest_cut and work.value.outer_operation != null)
+                return error.GuestCutUnavailable;
             const driver = try workspaceResident(self, a, work.value);
             const kind: kosmos.Capsule.Kind = switch (command.level) {
                 .guest_cut => .guest_cut,

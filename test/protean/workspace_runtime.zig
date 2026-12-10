@@ -3670,6 +3670,9 @@ fn runtimeSelectionCheckSuspendedCut(capture: anytype) !void {
             .level = .guest_cut,
         }),
     );
+    var unchanged = try service.workspaceWork(scratch, parent.receipt.task, suspended.*.value.id);
+    defer unchanged.deinit();
+    try std.testing.expectEqualDeep(suspended.*.value, unchanged.value);
     try std.testing.expectError(
         error.GuestCutUnavailable,
         service.workspaceRealize(
