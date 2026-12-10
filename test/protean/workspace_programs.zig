@@ -24621,6 +24621,49 @@ test "B-6 a first refusal under a premise digest the validator does not recomput
     try withContextOwner(forgedFirstRefusal);
 }
 
+test "B-6 first refusal and reopen use the premises of their own turn" {
+    const turns = native.testing.turn_verdict;
+    const first: [32]u8 = @splat(1);
+    const second: [32]u8 = @splat(2);
+    const base = turns.under(null, first, false);
+    const record = turns.refused(base, .{
+        .origin = .{ .kosmos = .{ .err = error.Busy, .reason = "busy" } },
+    }, false);
+    const reopen = turns.reopened(base, null);
+    try std.testing.expect(turns.refusalOf(null, record, first));
+    try std.testing.expect(!turns.refusalOf(null, record, second));
+    try std.testing.expect(turns.reopenOf(null, reopen, first));
+    try std.testing.expect(!turns.reopenOf(null, reopen, second));
+    try std.testing.expect(!turns.refusalOf(null, reopen, first));
+    try std.testing.expect(!turns.reopenOf(null, record, first));
+}
+
+test "T-N3 cancellation uses the current refused turn on execution and replay" {
+    const turns = native.testing.turn_verdict;
+    const premise: [32]u8 = @splat(1);
+    const base = turns.under(null, premise, false);
+    const failure = native.evaluator.Driver.Refused{
+        .origin = .{ .kosmos = .{ .err = error.InvalidInput, .reason = "InvalidControl" } },
+    };
+    for ([_]bool{ false, true }) |cancel_turn| {
+        const prior = turns.refused(base, failure, cancel_turn);
+        for ([_]bool{ false, true }) |fenced| {
+            const scoped: turns.Scoped = .{
+                .stored = prior,
+                .record = turns.under(prior, premise, fenced),
+                .facts = .{ .cancelling = true, .cancel = cancel_turn },
+            };
+            const live = turns.Verdict.plan(scoped, .reopen);
+            const replay = turns.Verdict.validate(scoped.record, scoped.facts, .reopen);
+            const expected: std.meta.Tag(turns.Verdict) = if (fenced)
+                .runs
+            else if (cancel_turn) .blocks else .abandons;
+            try std.testing.expectEqual(expected, std.meta.activeTag(live));
+            try std.testing.expectEqualDeep(live, replay);
+        }
+    }
+}
+
 fn forgedEarlierCut(
     service: anytype,
     a: std.mem.Allocator,
@@ -24708,17 +24751,20 @@ fn fencedLift(fixture: anytype) !void {
     try std.testing.expect(lifted.event_watermark > refused.event_watermark);
     const executable = record.executable;
     try std.testing.expectEqual(service.profile.runtime_identity, executable);
-    const recomputed: native.testing.state.CutRecord =
-        .{ .premises = record.premises, .executable = executable };
+    const recomputed: native.testing.state.CutRecord = .{
+        .premises = record.premises,
+        .executable = executable,
+        .at = record.at,
+    };
     try forgedEarlierCut(service, a, lifted, recomputed, current);
-    const forged: native.testing.state.CutRecord =
-        .{ .premises = @splat(9), .executable = executable };
+    var forged = recomputed;
+    forged.premises = @splat(9);
     try std.testing.expectError(
         error.InvalidArchive,
         forgedEarlierCut(service, a, lifted, forged, current),
     );
-    const elsewhere: native.testing.state.CutRecord =
-        .{ .premises = record.premises, .executable = @splat(9) };
+    var elsewhere = recomputed;
+    elsewhere.executable = @splat(9);
     try std.testing.expectError(
         error.InvalidArchive,
         forgedEarlierCut(service, a, lifted, elsewhere, current),
@@ -25043,9 +25089,24 @@ fn s6eResidualPlan(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void
     try s6eExpectNoPlanCalls(calls.*);
     try std.testing.expect(!service.namespace.store.fenced);
     const Residual = native.testing.state.ControllerResidual;
-    const row = try reconstructionRecord(Residual, fixture, frame, "controller_residual", id);
+    var row = try reconstructionRecord(Residual, fixture, frame, "controller_residual", id);
     try std.testing.expectEqual(.transient, row.cut.?.class.?);
     try service.validateWorkspace(frame, fixture.task);
+    const turns = native.testing.turn_verdict;
+    const Service = native.tasks.Service(Reconstruction.Types);
+    const Replay = turns.Operations(Reconstruction.Types, Service);
+    var parent = try service.task(frame, fixture.task);
+    defer parent.deinit();
+    const turn: turns.Turn = .{ .residual = &row };
+    const first = turns.reopened(row.cut.?, null);
+    const moment =
+        try Replay.cutAdmitted(service, frame, parent.value, turn, row.cut, first, false);
+    try std.testing.expectEqual(turns.Moment.reopen, moment orelse return error.ReopenMissing);
+    const second = turns.reopened(first, null);
+    try std.testing.expectError(
+        error.InvalidArchive,
+        Replay.cutAdmitted(service, frame, parent.value, turn, row.cut, second, false),
+    );
 }
 
 fn s6eResidualFence(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
