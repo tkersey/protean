@@ -216,7 +216,7 @@ groups on direct and lockstep, the same groups as the hosted `native`, `laws`,
 `realization-direct` and `realization-lockstep` lanes. Full local qualification
 on macOS runs the same five lanes in this order with their fallback deadlines.
 The first lane's deadline counts from `zig build` start. The native lane runs two
-Zig build commands with up to two jobs each. The default configuration builds
+Zig build commands with up to four jobs each. The default configuration builds
 the authoring, hash, HTTPS and law checks and the retained concurrency tests.
 The other configuration supplies the same packaged core to the product and the
 retained ahead tests. Each starts its dependent tests as soon as its build

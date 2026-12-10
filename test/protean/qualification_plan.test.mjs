@@ -173,13 +173,15 @@ if (args[0] === 'build') {
     assert.deepEqual(ahead.slice(1, ahead.indexOf('-Doptimize=safe')), ['protean', 'build-native-ahead-check']);
     assert(!core.some(arg => arg.startsWith('-Dahead=')));
     assert(ahead.some(arg => arg.startsWith('-Dahead=')));
-    assert(builds.every(args => args.some(arg => /^-j[12]$/.test(arg))));
     assert.match(output, /suite binary .*native-checks\/verification\/native-owner-concurrency/);
     assert.match(output, /suite binary .*product\/verification\/native-ahead/);
     for (const group of ['native-smoke', 'native-placement', 'realization-placement', 'concurrency', 'ahead'])
       assert.equal([...output.matchAll(new RegExp('^Passed ' + group + ' ', 'gm'))].length, 1, group);
     const individual = calls(mac(['--group', 'concurrency-tests,ahead-tests']));
     assert.equal(individual.length, 2);
+    const ordinaryJobs = Number(individual[0].find(arg => /^-j[0-9]+$/.test(arg)).slice(2));
+    const pairedJobs = '-j' + Math.min(4, ordinaryJobs);
+    assert(builds.every(args => args.includes(pairedJobs)));
     assert(individual.every(args => !args.includes('check-native-laws') && !args.includes('protean')));
     assert(individual[0].some(arg => arg.endsWith('/concurrency-tests')));
     assert(individual[1].some(arg => arg.endsWith('/ahead-tests')));

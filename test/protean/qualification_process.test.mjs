@@ -128,12 +128,17 @@ test('a helper registered under another time zone is still reported and reaped',
   const directory = mkdtempSync(join(tmpdir(), 'protean-zone-group-'));
   const record = join(directory, 'pid');
   const script = `
+    import assert from 'node:assert/strict';
     import {writeFileSync} from 'node:fs';
+    import {text} from 'node:stream/consumers';
     import {spawnQualificationGroup} from ${JSON.stringify(api)};
-    const helper = spawnQualificationGroup('sleep', ['30'], {stdio: 'ignore', env: {...process.env, TZ: 'Pacific/Kiritimati'}});
-    helper.unref();
-    await new Promise(resolve => setTimeout(resolve, 300));
-    writeFileSync(${JSON.stringify(record)}, String(helper.pid));`;
+    const helper = spawnQualificationGroup('/bin/sh', ['-c', 'echo "$$"; exec /bin/sleep 30 >&-'], {
+      stdio: ['ignore', 'pipe', 'ignore'], env: {...process.env, TZ: 'Pacific/Kiritimati'},
+    });
+    const ready = (await text(helper.stdout)).trim();
+    assert.equal(ready, String(helper.pid));
+    writeFileSync(${JSON.stringify(record)}, ready);
+    helper.unref();`;
   try {
     await assert.rejects(runQualificationCommand(process.execPath, ['--input-type=module', '-e', script],
       {deadline: performance.now() + 10000, cwd: tmpdir(), stdio: 'ignore'}), /left live processes/);

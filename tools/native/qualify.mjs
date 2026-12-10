@@ -241,7 +241,7 @@ function inventory(work, prefix, host = measuredHost) {
     }
     const width = options.indexOf('-j' + jobs);
     assert(width >= 0);
-    options[width] = '-j' + Math.min(2, jobs);
+    options[width] = '-j' + Math.min(4, jobs);
     return {groups, command: [zig, 'build', ...targets, ...options]};
   }
   const nativeBuilds = batchNative ? [combinedBuild('native-build-and-tests', 'concurrency-tests'),
