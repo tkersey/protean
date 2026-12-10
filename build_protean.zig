@@ -1579,6 +1579,18 @@ const BuildGraph = struct {
         tests.use_llvm = true;
         s.native_graph.runGrouped(concurrent, tests, groups.items);
         s.retainedCheck("native-owner-concurrency", tests);
+        const host = s.b.graph.host.result;
+        if (host.os.tag == .macos and host.cpu.arch == .aarch64 and s.optimize == .safe and
+            s.ahead == null and s.realizations.tests == .core)
+        {
+            var combined_filters = filters.clone(s.b.allocator) catch @panic("out of memory");
+            for (s.groups.laws) |group| {
+                combined_filters.appendSlice(s.b.allocator, group) catch @panic("out of memory");
+            }
+            const combined = s.native_graph.compileTests(suite, combined_filters.items);
+            combined.use_llvm = true;
+            s.retainedCheck("native-owner-laws-concurrency", combined);
+        }
     }
 
     fn realizationControls(s: *BuildGraph, laws: *std.Build.Step) void {

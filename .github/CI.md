@@ -216,11 +216,13 @@ groups on direct and lockstep, the same groups as the hosted `native`, `laws`,
 `realization-direct` and `realization-lockstep` lanes. Full local qualification
 on macOS runs the same five lanes in this order with their fallback deadlines.
 The first lane's deadline counts from `zig build` start. The native lane runs two
-Zig build commands with up to four jobs each. The default configuration builds
-the authoring, hash, HTTPS and law checks and the retained concurrency tests.
-The other configuration supplies the same packaged core to the product and the
-retained ahead tests. Each starts its dependent tests as soon as its build
-finishes. Both share the lane deadline and failure cancels the other command.
+Zig build commands with up to four jobs each. After setup and ahead-root
+preparation, one branch starts the packaged-core product and ahead tests. The
+other runs TigerStyle and its launcher checks, then builds the authoring, hash,
+HTTPS and realization-blind checks. It compiles one default-core LLVM owner
+test executable for the law and concurrency groups. Each branch starts its
+dependent tests when its build finishes. Both share the lane deadline and a
+failure cancels the other branch.
 
 In the fallback, the native job passes its six-field product identity directly
 to the downstream job in the same run. The downstream job executes
@@ -233,9 +235,10 @@ executables, runs the recovery fixture and runs its owner groups on the same Mac
 
 The laws are the `laws` group: `laws-tests` compiles only the root-execution
 law tests of the owner task suite, and `laws` runs them in five groups, each
-its own process. On macOS the `native` lane's `check-native-laws` compiles
-them in the default configuration and runs them the same way. The law runner
-executes up to four groups at once on macOS, so one waits. A failing law prints `law failed with
+its own process. The macOS native lane uses the same five law groups and four
+concurrency groups with its shared executable. The law group that imports the
+owner suites runs the common unnamed test once. The runner executes up to
+four groups at a time. A failing law prints `law failed with
 error.NAME` before the runner's `Failed Zig test NAME` line, so a law failure is
 distinguishable from a compile, runner or environmental failure, which reports
 no law. The tests and the realizations they drive:
@@ -898,7 +901,7 @@ one of them. Each group of a host's inventory is either run by one of its lanes,
 directly or as a prerequisite, or listed under `omitted` for that host, and
 `zig build qualify` refuses a table that breaks this for either host. macOS
 omits `authoring-https`, `laws` and `downstream`, whose checks its
-`native-build-and-tests` and `downstream-identity` groups run; Linux omits the
+`native-build-and-tests`, `concurrency` and `downstream-identity` groups run; Linux omits the
 promotion proof and its fixture, as above, and `downstream`.
 The first lane's deadline counts from `zig build` start. `zig build qualify`
 terminates commands and descendants at the deadline and reports unfinished

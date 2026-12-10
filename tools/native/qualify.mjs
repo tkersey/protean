@@ -195,7 +195,7 @@ function inventory(work, prefix, host = measuredHost) {
   built('laws-tests', buildIn(home('laws-tests'), 'build-native-laws-check', 'check-realization-blind'));
   add('laws', grouped('laws-tests', 'native-laws', groups.laws, [], 'laws'), ['laws-tests']);
   if (host === supportedHosts[0]) add('native-build-and-tests', buildIn(home('native-checks'), 'check-protean', 'check-native-hash',
-    'check-native-https', 'check-native-laws'), ['setup']);
+    'check-native-https', batchNative ? 'check-realization-blind' : 'check-native-laws'), ['setup']);
   if (host === supportedHosts[1]) {
     for (const [name, executable, filters] of [
       ['owner-tasks', 'native-owner-tasks', groups.owner],
@@ -221,9 +221,11 @@ function inventory(work, prefix, host = measuredHost) {
       retained(tests, 'native-recovery-crash')], [tests]);
     add(name, grouped(tests, 'native-owner-realization', owner, matrices), [tests, name + '-recovery']);
   }
-  const concurrency = ownerConcurrencyGroups(groups);
-  built('concurrency-tests', buildIn(home('concurrency-tests'), 'build-native-owner-concurrency-check'));
-  add('concurrency', grouped('concurrency-tests', 'native-owner-concurrency', concurrency, [], 'concurrency'), ['concurrency-tests']);
+  const ownerCheck = batchNative ? 'native-owner-laws-concurrency' : 'native-owner-concurrency';
+  const concurrency = batchNative ? [...groups.laws, ...groups.concurrency.map(index => groups.owner[index])] :
+    ownerConcurrencyGroups(groups);
+  built('concurrency-tests', buildIn(home('concurrency-tests'), 'build-' + ownerCheck + '-check'));
+  add('concurrency', grouped('concurrency-tests', ownerCheck, concurrency, [], 'concurrency'), ['concurrency-tests']);
   add('downstream-identity', [process.execPath, 'test/protean/installations.mjs', inputs, join(product, 'bin/protean')],
     ['product']);
   add('downstream', [process.execPath, 'test/protean/installations.mjs', inputs], ['setup']);
@@ -360,10 +362,16 @@ try {
     }
     for (const name of lane.groups) {
       if (ran.has(name)) { pending.shift(); continue; }
-      if (nativeBuilds && lane.name === 'native' && name === 'native-build-and-tests') {
+      if (nativeBuilds && lane.name === 'native' && name === 'tigerstyle') {
         assert(nativeBuilds.every(build => build.groups.every(group =>
           lane.groups.includes(group) && commands.get(group).needs.every(need => ran.has(need)))));
         await runQualificationPair(nativeBuilds.map(({groups, command}) => async signal => {
+          if (groups.includes('native-build-and-tests')) {
+            for (const group of ['tigerstyle', 'tigerstyle-integration']) {
+              assert(lane.groups.includes(group));
+              await run([group], commands.get(group).command, signal);
+            }
+          }
           await run(groups, command, signal);
           for (const group of lane.groups) {
             const test = commands.get(group);
