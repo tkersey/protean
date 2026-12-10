@@ -26146,35 +26146,41 @@ fn s6cScenarioFenceCell(cell: S6cScenarioFence) !void {
     try std.testing.expectEqual(cell.class == .owner_uncertified, reference);
 }
 
-test "workspace commands L9 the fence matrix: work cells" {
+fn s6cL9WorkCells(failure: S6cFenceFailure) !void {
     var failed: u32 = 0;
     for ([_]RefusedPath{ .sliced, .one_call }) |path| for ([_]bool{ false, true }) |cancelling| {
         const owner: S6cFenceClass = if (path == .sliced) .owner_uncertified else .owner_certified;
         for ([_]S6cFenceClass{ .kosmos_transient, .kosmos_deterministic, owner }) |class| {
-            for ([_]S6cFenceFailure{ .record, .teardown }) |failure| {
-                const cell: S6cFenceCell = .{
-                    .path = path,
-                    .class = class,
-                    .failure = failure,
-                    .cancelling = cancelling,
-                };
-                s6c_fence = cell;
-                defer s6c_fence = null;
-                withContextOwner(struct {
-                    fn run(fixture: anytype) !void {
-                        try s6cL9Work(fixture);
-                    }
-                }.run) catch |err| {
-                    cell.report(err);
-                    failed += 1;
-                };
-            }
+            const cell: S6cFenceCell = .{
+                .path = path,
+                .class = class,
+                .failure = failure,
+                .cancelling = cancelling,
+            };
+            s6c_fence = cell;
+            defer s6c_fence = null;
+            withContextOwner(struct {
+                fn run(fixture: anytype) !void {
+                    try s6cL9Work(fixture);
+                }
+            }.run) catch |err| {
+                cell.report(err);
+                failed += 1;
+            };
         }
     };
     try std.testing.expectEqual(0, failed);
 }
 
-test "workspace commands L9 the fence matrix: residual cells" {
+test "workspace commands L9 the fence matrix: work record failures" {
+    try s6cL9WorkCells(.record);
+}
+
+test "workspace commands L9 the fence matrix: work teardown failures" {
+    try s6cL9WorkCells(.teardown);
+}
+
+test "workspace commands L9 the fence matrix: residual and boot cells" {
     var failed: u32 = 0;
     for (std.enums.values(S6cFenceClass)) |class| {
         for ([_]S6cFenceFailure{ .record, .teardown }) |failure| {
@@ -26190,15 +26196,6 @@ test "workspace commands L9 the fence matrix: residual cells" {
                     failed += 1;
                 };
             }
-        }
-    }
-    try std.testing.expectEqual(0, failed);
-}
-
-test "workspace commands L9 the fence matrix: boot cells" {
-    var failed: u32 = 0;
-    for (std.enums.values(S6cFenceClass)) |class| {
-        for ([_]S6cFenceFailure{ .record, .teardown }) |failure| {
             const boot: S6cScenarioFence = .{
                 .subject = .boot,
                 .class = class,

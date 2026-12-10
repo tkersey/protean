@@ -159,8 +159,9 @@ LLVM. `zig build check-native-owner-tasks` runs the entire owner executable.
 The hosted owner and workspace jobs each distribute one compiled executable
 across parallel run jobs. Each job validates the entire test inventory, then
 takes its share by rotating through the workers in group and executable order.
-The workspace suite assigns isolated matrix tests first so its work, residual
-and boot fence cases can run on separate workers.
+The workspace suite assigns isolated matrix tests first. The work fence
+tests for record and teardown failures run on separate workers. A third
+worker runs the residual and boot fence cases.
 `PROTEAN_QUALIFICATION_SHARD` identifies the part and total for one prebuilt
 Linux suite. Each selected L6 and L9 matrix still gets its own process.
 The terminal gate checks every expected partition name and its conclusion on
