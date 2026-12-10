@@ -2318,8 +2318,7 @@ pub const Root = opaque {
     ) ![]u8 {
         const owner = self.storage();
         if (owner.turn != null) return error.InvalidState;
-        try self.declareCoreEpisode();
-        if (owner.origin == .program) if (try self.rebase() != null) return error.InvalidState;
+        try self.prepareCoreRequest();
         const receipt = switch (try owner.driver.publishCapsule(a, .outer_execution, provenance)) {
             .ok => |value| value,
             .refused => |refused| return owner.driver.failed(refused),
@@ -2334,14 +2333,20 @@ pub const Root = opaque {
     ) !kosmos.Capsule.SwitchDecision {
         const owner = self.storage();
         const identity = try owner.roots.host.artifactIdentity(selected);
-        try self.declareCoreEpisode();
-        if (owner.origin == .program) if (try self.rebase() != null) return error.InvalidState;
+        try self.prepareCoreRequest();
         var relay: Relay = .{ .publisher = publisher };
         const decision = try owner.driver.realize(selected, provenance, relay.owner());
         if (decision != .committed) return decision;
         const image = owner.driver.storage().program.storage().image;
         owner.origin = originOf(owner.roots.program, image, identity);
         return decision;
+    }
+    fn prepareCoreRequest(self: *Root) !void {
+        try self.declareCoreEpisode();
+        const owner = self.storage();
+        if (owner.origin == .program) {
+            if (try self.rebase()) |refused| return owner.driver.raised(refused);
+        }
     }
     fn rebase(self: *Root) !?Driver.Refused {
         const owner = self.storage();
@@ -2936,6 +2941,51 @@ fn foreignRuntime(a: std.mem.Allocator, host: *kosmos.Host) !kosmos.RuntimeArtif
     });
     defer a.free(compiled);
     return host.admitRuntime(a, compiled, referenceOf(compiled).digest);
+}
+
+test "park and realization return a program root's snapshot refusal to the requester" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .direct);
+    defer launched.close() catch |err| {
+        std.debug.panic("refusal fixture close failed: {s}", .{@errorName(err)});
+    };
+    const roots = launched.roots;
+    const runtime = try roots.retainRuntime();
+    defer releaseForTest(kosmos.recordingHost(roots.host()), runtime);
+    const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
+    const root = try roots.start(a, @splat(7), instance, .reference);
+    defer root.destroy() catch |err| {
+        std.debug.panic("refused root destruction failed: {s}", .{@errorName(err)});
+    };
+    defer root.retire() catch |err| {
+        std.debug.panic("refused root retirement failed: {s}", .{@errorName(err)});
+    };
+    const provenance: kosmos.Capsule.Provenance = .{
+        .execution = @splat(1),
+        .custody = @splat(2),
+        .publication = null,
+    };
+    var publisher: Recorded = .{};
+    defer kosmos_refusals = .{};
+    try std.testing.expectError(error.InvalidInput, kosmos.Capsule.read(a, ""));
+    const reason = kosmos.Diagnostics.refusal();
+    try std.testing.expect(reason.len != 0);
+    kosmos_refusals = .{ .err = error.Busy, .site = .snapshot, .times = 2 };
+    var scope: kosmos.Scope = .{};
+    try std.testing.expectError(error.Busy, scope.run(Root.parkCapsule, .{ root, a, provenance }));
+    try std.testing.expectEqualStrings(
+        reason,
+        scope.reason orelse return error.RefusalReasonMissing,
+    );
+    const args = .{ root, runtime, provenance, publisher.publisher() };
+    try std.testing.expectError(error.Busy, scope.run(Root.realize, args));
+    try std.testing.expectEqualStrings(
+        reason,
+        scope.reason orelse return error.RefusalReasonMissing,
+    );
+    try std.testing.expectEqual(2, kosmos_refusals.fired);
+    try std.testing.expectEqual(0, publisher.decisions);
 }
 
 test "a root's origin follows its image and runtime wherever it is started restored or realized" {
