@@ -342,6 +342,12 @@ pub fn apply(
     }
 }
 
+pub fn endOuter(row: anytype, next_floor: ?u64) void {
+    row.outer_operation = null;
+    row.cut = null;
+    row.floor = next_floor;
+}
+
 pub fn abandon(task: *state.Task, turn: Turn) !void {
     switch (turn) {
         .succession => return error.CorruptState,
@@ -349,28 +355,24 @@ pub fn abandon(task: *state.Task, turn: Turn) !void {
             task.execution_revision = try std.math.add(u64, task.execution_revision, 1);
             row.execution_revision = task.execution_revision;
             row.pending = null;
+            row.cut = null;
             row.floor = null;
             if (task.blocker == .publication_refused) task.blocker = null;
         },
         .residual => |row| {
             row.execution_revision = try std.math.add(u64, row.execution_revision, 1);
-            row.outer_operation = null;
-            row.floor = null;
+            endOuter(row, null);
             if (row.blocker == .publication_refused) row.blocker = null;
         },
         .work => |row| {
             row.execution_revision = try std.math.add(u64, row.execution_revision, 1);
-            row.outer_operation = null;
-            row.floor = null;
+            endOuter(row, null);
             row.guard = null;
             row.blocker = null;
             row.schedule = .queued;
             row.runtime_capsule = null;
             row.runtime_dependencies = .{ .items = &.{} };
         },
-    }
-    switch (turn) {
-        inline else => |row| row.cut = null,
     }
 }
 

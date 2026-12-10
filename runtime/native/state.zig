@@ -379,12 +379,13 @@ pub const ControllerResidualObservation = struct {
 
     pub fn retained(value: ControllerResidualObservation) ControllerResidual {
         var result: ControllerResidual = undefined;
-        inline for (@typeInfo(
-            ControllerResidualObservation,
-        ).@"struct".field_names) |field| @field(result, field) = @field(value, field);
-        result.outer_operation = null;
-        result.cut = null;
-        result.floor = null;
+        const fields = @typeInfo(ControllerResidual).@"struct";
+        inline for (fields.field_names, fields.field_types, fields.field_attrs) |name, T, attr| {
+            @field(result, name) = if (@hasField(ControllerResidualObservation, name))
+                @field(value, name)
+            else
+                comptime attr.defaultValue(T).?;
+        }
         return result;
     }
 };

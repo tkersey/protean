@@ -219,9 +219,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.blocker = null;
             value.runtime_capsule = null;
             value.runtime_trace = null;
-            value.outer_operation = null;
-            value.cut = null;
-            value.floor = null;
+            turn_verdict.endOuter(value, null);
             value.runtime_dependencies = .{ .items = &.{} };
             const outcome = released.outcome();
             value.checkpoint = try store(self).putObject(publication.checkpoint);
@@ -1493,9 +1491,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 });
                 if (turn_verdict.Verdict.plan(scoped, .reopen) == .abandons) {
                     var restarted = initial;
-                    restarted.floor = try Refusals.floorOf(self, a, initial.floor, pending);
-                    restarted.outer_operation = null;
-                    restarted.cut = null;
+                    const floor = try Refusals.floorOf(self, a, initial.floor, pending);
+                    turn_verdict.endOuter(&restarted, floor);
                     return workspacePumpWork(
                         self,
                         a,
