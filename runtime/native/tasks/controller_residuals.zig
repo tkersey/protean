@@ -994,6 +994,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             residual.current_occurrence = null;
             residual.outer_operation = null;
             residual.cut = null;
+            residual.floor = null;
             residual.schedule = .queued;
             var value = parent;
             value.revision = try std.math.add(u64, value.revision, 1);

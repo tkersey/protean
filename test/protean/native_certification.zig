@@ -4056,6 +4056,14 @@ fn rerunsWorkTurn(refused: native.workspace.Work, after: native.workspace.Work) 
 }
 
 test "native_certification. a work turn deferred at its gate keeps its parked attempt" {
+    try checkDeferredWork(false);
+}
+
+test "native_certification. T-m6 a deferred work turn keeps its previous refusal" {
+    try checkDeferredWork(true);
+}
+
+fn checkDeferredWork(refuse_first: bool) !void {
     const parent = std.testing.allocator;
     var owned: Owned = undefined;
     try owned.init(parent);
@@ -4063,7 +4071,7 @@ test "native_certification. a work turn deferred at its gate keeps its parked at
     var arena = std.heap.ArenaAllocator.init(parent);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const path = try deferAndSettle(&owned, scratch);
+    const path = try deferAndSettle(&owned, scratch, refuse_first);
     const target = try std.fmt.allocPrint(scratch, "{s}.destination", .{owned.path});
     var destination = try native.Namespace.open(parent, std.testing.io, target);
     defer expectCleanup(destination.close());
@@ -4072,23 +4080,34 @@ test "native_certification. a work turn deferred at its gate keeps its parked at
     _ = try imported.importCheckpoint(scratch, "import-deferred", path);
 }
 
-fn deferAndSettle(owned: *Owned, scratch: std.mem.Allocator) ![]const u8 {
+fn deferAndSettle(owned: *Owned, scratch: std.mem.Allocator, refuse_first: bool) ![]const u8 {
     const parent = owned.parent;
     var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
     defer expectCleanup(namespace.close());
     var service = try owned.service(&namespace);
     defer expectCleanup(service.close(parent));
     const parked = try parkWorkspaceTurn(&service, owned);
+    if (refuse_first) {
+        evaluator.kosmos_refusals = .{ .err = error.Busy, .site = .pump, .times = 1 };
+        defer evaluator.kosmos_refusals = .{};
+        try pumpWork(&service, scratch, try parkedWork(&service, scratch, parked));
+        try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    }
     service.certifier.?.probe.releasing = exhaustRelease;
     defer service.certifier.?.probe.releasing = null;
     release_failures = 1;
     defer release_failures = 0;
-    for (0..64) |_| {
-        if (release_failures == 0) break;
-        try pumpWork(&service, scratch, try parkedWork(&service, scratch, parked));
+    const before = for (0..64) |_| {
+        const current = try parkedWork(&service, scratch, parked);
+        try pumpWork(&service, scratch, current);
+        if (release_failures == 0) break current;
     } else return error.TurnNotDeferred;
     const deferred = (try service.workspaceWork(scratch, parked.task, parked.work)).value;
     try std.testing.expectEqual(.certification_deferred, deferred.blocker.?);
+    if (refuse_first) {
+        try std.testing.expectEqual(.transient, before.cut.?.class.?);
+        try std.testing.expect(contracts.eql(before.cut, deferred.cut));
+    }
     const kept = deferred.outer_operation.?.attempt.?;
     try std.testing.expect(contracts.eql(attemptKey(kept), attemptKey(parked.attempt)));
     try settleParkedTurn(&service, parked);
@@ -10012,11 +10031,12 @@ test "native_certification. T-m6 a fenced work's restart floors its first new ca
     try namespace.store.begin();
     try owner.importFence(pair, .{});
     try namespace.commit("certification.test-fence");
+    const Lifecycle = native.testing.lifecycle.Operations(OwnerTypes, OwnerService);
+    if (service.active != null) try Lifecycle.endActive(&service, .discard);
     var newer: usize = 0;
     for (0..64) |round| {
         const current = try service.workspaceWork(scratch, parked.task, parked.work);
         const pending = current.value.outer_operation orelse break;
-        std.debug.print("S6BDIAGW {d} exec={d} blocker={any} schedule={any} same={any} floor={d} rowfloor={any}\n", .{ round, current.value.execution_revision, current.value.blocker, current.value.schedule, contracts.eql(pending.capsule, dropped.capsule), floor, current.value.floor });
         if (!contracts.eql(pending.capsule, dropped.capsule)) {
             const now = try Refusals.position(&service, scratch, pending.capsule, 0);
             try std.testing.expect(now.at.revision >= floor);

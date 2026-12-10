@@ -1146,11 +1146,20 @@ pub const Driver = opaque {
         instance: data.invocation.Instance,
         execution: Execution,
     ) !*Driver {
+        return startReferenceFloored(a, program, instance, execution, 0);
+    }
+    fn startReferenceFloored(
+        a: std.mem.Allocator,
+        program: *Program,
+        instance: data.invocation.Instance,
+        execution: Execution,
+        floor: u64,
+    ) !*Driver {
         const prepared = switch (execution) {
             .certified, .parked => program.reference(),
             .reference => try program.base(),
         };
-        return startPrepared(a, program, prepared, instance, execution.owned(), 0);
+        return startPrepared(a, program, prepared, instance, execution.owned(), floor);
     }
     fn startPrepared(
         a: std.mem.Allocator,
@@ -2355,11 +2364,12 @@ pub const Root = opaque {
             .refused => |refused| return refused,
         };
         defer owner.allocator.free(state);
-        const next = try Driver.startReference(
+        const next = try Driver.startReferenceFloored(
             owner.allocator,
             owner.roots.program,
             .{ .state = state },
             self.execution(),
+            try owner.driver.outerRevision(),
         );
         return self.swap(next);
     }
@@ -2396,11 +2406,12 @@ pub const Root = opaque {
             .refused => |refused| return refused,
         };
         defer owner.allocator.free(state);
-        const next = try Driver.start(
+        const next = try Driver.startFloored(
             owner.allocator,
             owner.roots.program,
             .{ .state = state },
             self.execution(),
+            try owner.driver.outerRevision(),
         );
         if (try self.swap(next)) |refused| return refused;
         owner.core_episode = false;

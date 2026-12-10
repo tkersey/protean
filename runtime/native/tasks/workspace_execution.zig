@@ -1725,7 +1725,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var restarted = initial;
             restarted.floor = try Refusals.floorOf(self, a, initial.floor, initial.outer_operation);
             restarted.outer_operation = null;
-            restarted.cut = null;
             if (restarted.guard) |*guard| guard.reference_operation = null;
             return restarted;
         }
@@ -1783,7 +1782,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.floor = try Refusals.floorOf(self, a, value.floor, value.outer_operation);
                 value.outer_operation = null;
             }
-            value.cut = null;
             value.schedule = .parked;
             value.blocker = blocker;
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
