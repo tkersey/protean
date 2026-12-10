@@ -10085,9 +10085,13 @@ test "native_certification. L1 a rebase moves a handed key with the root's drive
     }
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    _ = try root.complete(arena.allocator(), .{ .control = .none, .quantum = 256 });
+    const publication = try root.complete(arena.allocator(), .{ .control = .none, .quantum = 256 });
+    const certified = publication.certified orelse return error.MissingCertification;
+    const attempt = certified.attempt orelse return error.MissingHandedKey;
+    const expected = try arena.allocator().dupe(u8, attempt.record);
     const before = root.driverOf();
     const key = before.custodyKey() orelse return error.MissingHandedKey;
+    try std.testing.expect(contracts.eql(key, attempt.key));
     try std.testing.expect(!before.attemptOpen() and before.live());
     const custody = namespace.custody.count();
     try expectCustodyHeld(&namespace, roots, root);
@@ -10101,6 +10105,21 @@ test "native_certification. L1 a rebase moves a handed key with the root's drive
     try std.testing.expect(!roots.reaper().holdsKey(key));
     try std.testing.expectEqual(custody, namespace.custody.count());
     try expectCustodyHeld(&namespace, roots, root);
+    const settlement = root.rejected(certified) orelse return error.ExpectedRefusal;
+    const settling = after.settling().?;
+    defer settling.free(settlement);
+    try std.testing.expect(settlement == .captured);
+    try std.testing.expect(contracts.eql(key, settlement.captured.key));
+    try std.testing.expectEqualSlices(u8, expected, settlement.captured.record);
+    try std.testing.expectEqual(null, after.custodyKey());
+    try owner.registerSettlement(settlement, root.source());
+    try namespace.store.begin();
+    defer namespace.store.rollback();
+    try owner.settleIn(settling.subject, settling.revision, settlement, settling.image);
+    try namespace.commit("certification.refusal");
+    const job = try queuedJob(owner, .of(key)) orelse return error.MissingRefusalJob;
+    try std.testing.expectEqual(.refusal, job.outcome);
+    try std.testing.expectEqual(.probation, job.obligation);
 }
 
 fn suspendRefusal(site: evaluator.RefusalSite, fault: native.kosmos.Error, times: u32) !void {

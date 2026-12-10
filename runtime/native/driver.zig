@@ -855,7 +855,6 @@ pub const Driver = opaque {
     fn snapshot(self: *Driver, a: std.mem.Allocator) !Outcome([]u8) {
         const owner = self.storage();
         if (owner.life != .live) return error.InvalidState;
-        if (owner.attempt == .handed) try self.releaseHanded();
         const rooted = switch (try self.call(snapshotCall, .{a})) {
             .ok => |value| value,
             .refused => |refused| return .{ .refused = refused },
@@ -1653,6 +1652,11 @@ pub const Driver = opaque {
         switch (try self.call(moveCall, .{next})) {
             .ok => {},
             .refused => |refused| return refused,
+        }
+        if (owner.attempt == .handed) {
+            std.debug.assert(successor.evidence == null);
+            successor.evidence = owner.evidence.?;
+            owner.evidence = null;
         }
         successor.attempt = owner.attempt;
         owner.attempt = .none;
@@ -3447,7 +3451,7 @@ test "a read that fails after a publication leaves the handed key with that publ
     defer driver.destroy() catch |err| {
         std.debug.panic("handed driver destruction failed: {s}", .{@errorName(err)});
     };
-    defer driver.discard() catch |err| {
+    errdefer if (driver.live()) driver.discard() catch |err| {
         std.debug.panic("handed driver discard failed: {s}", .{@errorName(err)});
     };
     driver.watch(roots, @splat(4));
@@ -3461,7 +3465,7 @@ test "a read that fails after a publication leaves the handed key with that publ
     const attempt = certified.attempt orelse return error.CaptureNotHanded;
     try std.testing.expectEqual(attempt.key, driver.storage().attempt.handed);
     defer kosmos_refusals = .{};
-    for ([_]RefusalSite{ .runtime, .observe, .capsule }) |site| {
+    for ([_]RefusalSite{ .snapshot, .runtime, .observe, .capsule }) |site| {
         for ([_]kosmos.Error{ error.OutOfMemory, error.InvalidInput }) |err| {
             kosmos_refusals = .{ .err = err, .site = site, .times = 1 };
             try std.testing.expect(try handedReadRefused(a, driver, site));
@@ -3473,6 +3477,10 @@ test "a read that fails after a publication leaves the handed key with that publ
             try std.testing.expectEqual(0, capture.released);
         }
     }
+    try driver.discard();
+    try std.testing.expectEqual(null, driver.custodyKey());
+    try std.testing.expectEqual(1, capture.surrendered);
+    try std.testing.expectEqual(1, capture.released);
 }
 
 test "T-B23 a first publish OutOfMemory never reaches the verdict under an exhausted allocator" {
@@ -3535,6 +3543,7 @@ fn handedReadRefused(a: std.mem.Allocator, driver: *Driver, site: RefusalSite) !
         .publication = null,
     };
     switch (site) {
+        .snapshot => return readRefused(a, try driver.snapshot(a)),
         .runtime => return readRefused(a, try driver.runtimeBytes(a)),
         .observe => {
             const outcome = try driver.runtimeObservation(a);
