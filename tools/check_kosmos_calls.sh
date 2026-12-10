@@ -46,6 +46,7 @@ Driver.drop
 Driver.executingPair
 Driver.injected
 Driver.observeStatistics
+Driver.outerRevision
 Driver.pairOf
 Driver.realization
 Driver.retiring

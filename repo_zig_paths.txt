@@ -97,7 +97,6 @@ runtime/native/tasks/controller_protocol.zig
 runtime/native/tasks/controller_residuals.zig
 runtime/native/tasks/controller_state.zig
 runtime/native/tasks/controller_succession.zig
-runtime/native/tasks/turn_verdict.zig
 runtime/native/tasks/lifecycle.zig
 runtime/native/tasks/messages.zig
 runtime/native/tasks/placement_control.zig
@@ -111,6 +110,7 @@ runtime/native/tasks/root_execution.zig
 runtime/native/tasks/scheduling.zig
 runtime/native/tasks/succession_validation.zig
 runtime/native/tasks/task_queries.zig
+runtime/native/tasks/turn_verdict.zig
 runtime/native/tasks/types.zig
 runtime/native/tasks/work_recovery.zig
 runtime/native/tasks/worker_execution.zig

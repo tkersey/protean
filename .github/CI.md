@@ -263,6 +263,11 @@ build's default through `Roots.openDefault`, which returns no witness. Host
 status, the tests and PAREDROS read the realization, the fallback count and the
 observer through the witness their launch returned.
 
+`tools/check_kosmos_calls.sh` allows `Driver.outerRevision` to read the
+resident revision under a Kosmos lease. The read allocates no memory. A
+refusal uses it after the failed call returns, and a root changing evaluators
+uses it to carry the current revision into its replacement driver.
+
 Scheduling, admission, lifecycle, workspace and recovery code give each turn's
 `root_turns.request`, or for admission's first publication
 `root_turns.admission` (no control, quantum 0), to `Root.begin`, which only
