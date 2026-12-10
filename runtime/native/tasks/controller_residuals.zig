@@ -980,7 +980,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             residual.cancellation_applied = residual.cancellation_applied or control == .cancel;
             residual.execution_revision = try std.math.add(u64, residual.execution_revision, 1);
             residual.current_occurrence = null;
-            turn_verdict.endOuter(residual, null);
+            turn_verdict.endOuter(&residual, null);
             residual.schedule = .queued;
             var value = parent;
             value.revision = try std.math.add(u64, value.revision, 1);
