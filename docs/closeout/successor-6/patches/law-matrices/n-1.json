@@ -1,1 +1,0 @@
-[{"file":"runtime/native/tasks/turn_verdict.zig","line":704,"old":"Lifecycle.endActive(self, .discard) catch |err| {","new":"if (staged.settlement == null) driver.slotCommitted(true); Lifecycle.endActive(self, .discard) catch |err| {"}]
