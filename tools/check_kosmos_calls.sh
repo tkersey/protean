@@ -29,10 +29,10 @@ raw=$(printf '%s\n' "$observed" | grep -vxF "$called" || true)
 # Kosmos calls outside `call`, each with the reason it cannot fail transiently while an attempt is armed:
 # adoptCall: runs inside moveCall, or from adoptSlot, which defers its failure to the next call's refusal.
 # arm, pairOf: run before Certification.arm sets `armed`; the attempt is none there.
-# drop, executingPair: call's own failure path, which builds the Outcome.
+# drop, readExecutingPair: build the refusal outcome; a transient pair read retains the drop.
 # take: settle's read of an armed record on that path; when it runs out of memory, settle drops the capture and the refusal turns transient.
 # certified: runs after publishCall returned, once handed() left the attempt handed or none.
-# realization, description, rewritten: allocation-free reads of the resident under a lease.
+# realization, description, outerRevision, rewritten: allocation-free resident reads under a lease.
 # startPrepared: construction; a driver has no attempt before it exists.
 # tearDown: runs inside end, after mark set the attempt to none.
 # injected: the refusal seam inside the call functions.
@@ -43,11 +43,11 @@ Driver.arm
 Driver.certified
 Driver.description
 Driver.drop
-Driver.executingPair
 Driver.injected
 Driver.observeStatistics
 Driver.outerRevision
 Driver.pairOf
+Driver.readExecutingPair
 Driver.realization
 Driver.retiring
 Driver.rewritten
