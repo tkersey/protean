@@ -14708,7 +14708,10 @@ fn tm1CountSelections(_: *@FieldType(native.Namespace, "store"), transition: []c
     if (std.mem.eql(u8, transition, "certification.selection")) tm1_selections += 1;
 }
 
-fn tm1AdaptiveSlot(fixture: *ControllerMicroprogressFixture) !struct { [16]u8, HeldAttempt } {
+fn tm1AdaptiveSlot(
+    fixture: *ControllerMicroprogressFixture,
+    lifetime: enum { retained, retired },
+) !struct { [16]u8, HeldAttempt } {
     try legacyOwner(fixture);
     const probe = try legacyPark(fixture);
     const pair = (try heldAttempt(fixture, probe)).pair;
@@ -14740,13 +14743,21 @@ fn tm1AdaptiveSlot(fixture: *ControllerMicroprogressFixture) !struct { [16]u8, H
     owner.frozen = instant;
     try handRoot(fixture, id);
     try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
-    try fixture.service.park(fixture.frame);
+    const Lifecycle = native.testing.lifecycle.Operations(FairTypes, @TypeOf(fixture.service));
+    switch (lifetime) {
+        .retired => try fixture.service.park(fixture.frame),
+        .retained => try std.testing.expect(!try Lifecycle.retainActive(
+            &fixture.service,
+            fixture.frame,
+        )),
+    }
     const held = try heldAttempt(fixture, id);
     const chosen = try owner.selection(id) orelse return error.NoAdaptiveSelection;
     try std.testing.expect(contracts.eql(chosen.key, held.key));
     try fixture.namespace.barrier();
     const custody: [2]u64 = .{ held.key.issuer, held.key.sequence };
-    try std.testing.expect(!fixture.namespace.custody.contains(custody));
+    const mapped = fixture.namespace.custody.contains(custody);
+    try std.testing.expectEqual(lifetime == .retained, mapped);
     return .{ id, held };
 }
 
@@ -14764,7 +14775,7 @@ test "root cut refusal: T-M1 a slot-named key's selection is taken once its slot
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     defer clearInjections();
-    const id, const held = try tm1AdaptiveSlot(&fixture);
+    const id, const held = try tm1AdaptiveSlot(&fixture, .retired);
     const owner = fixture.service.certifier.?;
     evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 3 };
     try resumeParked(&fixture.service, fixture.frame, id);
@@ -14787,9 +14798,8 @@ test "root cut refusal: T-M1 a root's slot key dropped in process has its select
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     defer clearInjections();
-    const id, const held = try tm1AdaptiveSlot(&fixture);
+    const id, const held = try tm1AdaptiveSlot(&fixture, .retained);
     evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .site = .pump, .times = 1 };
-    try resumeParked(&fixture.service, fixture.frame, id);
     for (0..64) |_| {
         if (injectedFired() != 0) break;
         for (fixture.service.runnable.items(.until)) |*until| until.* = 0;
@@ -14797,6 +14807,10 @@ test "root cut refusal: T-M1 a root's slot key dropped in process has its select
     } else return error.FaultNotReached;
     try std.testing.expectEqual(1, injectedFired());
     try std.testing.expect(!fixture.namespace.store.fenced);
+    const custody: [2]u64 = .{ held.key.issuer, held.key.sequence };
+    try std.testing.expect(!fixture.namespace.custody.contains(custody));
+    const Lifecycle = native.testing.lifecycle.Operations(FairTypes, @TypeOf(fixture.service));
+    try std.testing.expect(!try Lifecycle.retainActive(&fixture.service, fixture.frame));
     try fixture.namespace.barrier();
     try tm1ExpectTaken(&fixture, id, held);
 }

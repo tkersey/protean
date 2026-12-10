@@ -29,6 +29,7 @@ pub const Omission = launch.Omission;
 pub const Dropped = launch.Dropped;
 pub const Failure = launch.Failure;
 pub const CaptureSelection = launch.CaptureSelection;
+pub const observeKey = launch.observeKey;
 pub const MissingCapture = launch.MissingCapture;
 pub const Refusal = launch.Refusal;
 pub const Certifier = launch.Certifier;

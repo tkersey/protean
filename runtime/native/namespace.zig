@@ -776,7 +776,14 @@ pub const Namespace = struct {
         self.refusals.acceptStage();
         self.fences.staged();
         if (self.settled_epoch == epoch) {
-            for (self.settled.items) |id| _ = self.custody.remove(id);
+            for (self.settled.items) |id| {
+                if (self.custody.remove(id)) {
+                    @import("protean_evaluator").observeKey(.{
+                        .issuer = id[0],
+                        .sequence = id[1],
+                    }, .settle);
+                }
+            }
         }
         self.settled.clearRetainingCapacity();
     }

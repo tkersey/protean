@@ -193,6 +193,15 @@ pub const Omission = struct {
     reason: MissingCapture,
     dropped: ?Dropped = null,
 };
+pub const KeyEvent = enum { arm, hand, drop, settle, surrender };
+const KeyObserver = *const fn (Certification.Key, KeyEvent) void;
+pub threadlocal var key_observer: if (watching) ?KeyObserver else void =
+    if (watching) null else {};
+
+pub fn observeKey(key: Certification.Key, event: KeyEvent) void {
+    if (comptime watching) if (key_observer) |observe| observe(key, event);
+}
+
 pub const CaptureSelection = union(enum) {
     skipped,
     omitted: MissingCapture,
@@ -1387,6 +1396,7 @@ pub const Driver = opaque {
             .bytes = bytes,
             .held = !armed.slot,
         } };
+        observeKey(armed.key, .drop);
     }
     fn refusal(self: *Driver, resolved: kosmos.Resolved) !Refused {
         const owner = self.storage();
@@ -1585,6 +1595,7 @@ pub const Driver = opaque {
             return err;
         };
         owner.attempt = .{ .armed = .{ .key = key, .pair = pair } };
+        observeKey(key, .arm);
     }
     fn giveBack(self: *Driver, key: Certification.Key) !void {
         const owned = self.storage().owned orelse return;
@@ -1661,6 +1672,7 @@ pub const Driver = opaque {
         };
         std.debug.assert(contracts.eql(record.key, armed.key));
         owner.attempt = .{ .handed = armed.key };
+        observeKey(armed.key, .hand);
         return .{ .key = armed.key, .pair = armed.pair, .record = record.record };
     }
     fn certified(self: *Driver, handover: ?kosmos.Evidence) !?Certified {

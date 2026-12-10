@@ -1015,6 +1015,39 @@ fn surrenderBySettlement(
     try namespace.commit("certification.test-surrender");
 }
 
+const KeyEvents = struct {
+    const Entry = struct { key: certification.Key, event: evaluator.KeyEvent };
+    threadlocal var entries: std.ArrayList(Entry) = .empty;
+
+    fn observe(key: certification.Key, event: evaluator.KeyEvent) void {
+        entries.append(std.testing.allocator, .{ .key = key, .event = event }) catch
+            @panic("key observation allocation failed");
+    }
+
+    fn start() void {
+        std.debug.assert(evaluator.key_observer == null);
+        evaluator.key_observer = observe;
+    }
+
+    fn stop() void {
+        evaluator.key_observer = null;
+        entries.deinit(std.testing.allocator);
+        entries = .empty;
+    }
+
+    fn expect(expected: []const evaluator.KeyEvent) !void {
+        try std.testing.expectEqual(expected.len, entries.items.len);
+        const key = entries.items[0].key;
+        var terminals: usize = 0;
+        for (entries.items, expected) |entry, event| {
+            try std.testing.expectEqual(key, entry.key);
+            try std.testing.expectEqual(event, entry.event);
+            if (entry.event == .settle or entry.event == .surrender) terminals += 1;
+        }
+        try std.testing.expectEqual(1, terminals);
+    }
+};
+
 test "native_certification. queued probation allows a funded first adaptive comparison" {
     const a = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
@@ -1036,7 +1069,10 @@ test "native_certification. queued probation allows a funded first adaptive comp
     defer expectCleanup(guest.close());
     try std.testing.expect(!try publishUnderPressure(&service, guest, 1, true));
     owner.frozen = owner.now() + 10 * slice_charge;
+    KeyEvents.start();
+    defer KeyEvents.stop();
     try std.testing.expect(try publishUnderPressure(&service, guest, 2, true));
+    try KeyEvents.expect(&.{ .arm, .hand, .settle });
     const queued = try owner.pairState(pair);
     try std.testing.expectEqual(1, queued.selected);
     try std.testing.expectEqual(0, queued.replay_nanoseconds);
@@ -1075,6 +1111,8 @@ fn busySelectionExit(comptime exit: AttemptExit) !void {
         service.execution(omitted_subject, 1),
     );
     defer expectCleanup(driver.destroy());
+    KeyEvents.start();
+    defer KeyEvents.stop();
     defer evaluator.kosmos_refusals = .{};
     evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 1 };
     if (driver.drive(a, .none, 256)) |publication| {
@@ -1094,6 +1132,7 @@ fn busySelectionExit(comptime exit: AttemptExit) !void {
         .lose => try driver.lose(),
     }
     try namespace.barrier();
+    try KeyEvents.expect(&.{ .arm, .surrender });
     try std.testing.expectEqual(null, try owner.selection(omitted_subject.task));
     const after = try owner.ledger(omitted_subject.task);
     try std.testing.expect(after.outstanding.empty());

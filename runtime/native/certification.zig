@@ -2172,6 +2172,7 @@ pub const Owner = struct {
         try arrivals.reserve(self.namespace.allocator);
         _ = custody.remove(custodyId(key));
         arrivals.append(.{ .owner = self, .subject = subject, .key = key });
+        evaluator.observeKey(key, .surrender);
     }
 
     pub fn close(self: *Owner, task: state.TaskId) !void {
