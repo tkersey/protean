@@ -13023,7 +13023,7 @@ fn handRoot(fixture: *ControllerMicroprogressFixture, id: [16]u8) !void {
     try handTurn(&fixture.service, &fixture.namespace, fixture.frame, id);
 }
 
-fn handTurn(
+pub fn handTurn(
     service: anytype,
     namespace: *native.Namespace,
     frame: std.mem.Allocator,

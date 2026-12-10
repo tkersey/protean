@@ -1532,6 +1532,11 @@ fn incompleteStaged(verdict: certification.Verdict) certification.Verdict {
 }
 
 test "native_certification. a PrivateStageUnavailable import refused at its cut is recorded" {
+    try refusedPrivateStage(false);
+    try refusedPrivateStage(true);
+}
+
+fn refusedPrivateStage(sliced: bool) !void {
     const parent = std.testing.allocator;
     var fixture: base.FairFixture = undefined;
     try fixture.init(parent, &base.fairDeclarations());
@@ -1567,6 +1572,14 @@ test "native_certification. a PrivateStageUnavailable import refused at its cut 
     const before = (try owner.statistics(a)).refusals;
     const parked = (try service.task(a, task)).value;
     _ = try service.resumeTask(a, "resume-staged", task, parked.revision);
+    const held: ?certification.Id = if (sliced) blk: {
+        try @import("native_tasks.zig").handTurn(service, &destination.namespace, a, task);
+        const root = service.active.?.driver.root;
+        try std.testing.expect(root.attemptOpen());
+        const key = root.driverOf().custodyKey() orelse return error.MissingCaptureKey;
+        try std.testing.expectEqual(owner.keyIssuer(), key.issuer);
+        break :blk .of(key);
+    } else null;
     const refusals = native.evaluator.kosmosRefusals();
     defer refusals.* = .{};
     refusals.* = .{ .err = error.InvalidInput, .site = .publish, .times = 1 };
@@ -1580,4 +1593,13 @@ test "native_certification. a PrivateStageUnavailable import refused at its cut 
     try destination.namespace.barrier();
     try std.testing.expectEqual(0, destination.namespace.refusals.count);
     try std.testing.expectEqual(before + 1, (try owner.statistics(a)).refusals);
+    if (held) |key| {
+        for (try owner.jobs(a)) |job| {
+            if (!Wire.eql(job.key, key)) continue;
+            try std.testing.expect(Wire.eql(task, job.task));
+            try std.testing.expectEqual(.refusal, job.outcome);
+            try std.testing.expect(job.bytes != 0);
+            break;
+        } else return error.MissingRefusalEvidence;
+    }
 }
