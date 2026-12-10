@@ -21616,12 +21616,11 @@ fn reconstructionOperatorAdmission(
         var preparing = try fixture.service.task(frame, fixture.task);
         defer preparing.deinit();
         fixture.progress.first_succession = preparing.value.controller_succession.?;
-        try std.testing.expect(
-            !std.meta.eql(
-                fixture.progress.first_succession.?,
-                preparing.value.controller_interaction.?,
-            ),
-        );
+        try std.testing.expect(!std.mem.eql(
+            u8,
+            &fixture.progress.first_succession.?,
+            &preparing.value.controller_interaction.?,
+        ));
         fixture.progress.operator_params = params;
         fixture.stage.* = "operator preparing export";
         _ = try fixture.service.exportCheckpoint(
