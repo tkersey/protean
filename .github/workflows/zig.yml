@@ -195,7 +195,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     outputs:
-      shards: '["1/4","2/4","3/4","4/4"]'
+      shards: '["1/7","2/7","3/7","4/7","5/7","6/7","7/7"]'
     env:
       LANE: workspace-general
       LANE_GROUPS: workspace-general

@@ -4747,7 +4747,7 @@ fn validatedRuntime(fixture: anytype) !Validated {
 fn gcdWork(
     service: anytype,
     a: std.mem.Allocator,
-    validated: Validated,
+    subject: anytype,
     name: []const u8,
 ) !native.workspace.Work {
     const input = try contracts.encodeOwned(
@@ -4756,8 +4756,8 @@ fn gcdWork(
         .{ 7540113804746346429, 4660046610375530309 },
     );
     const started =
-        try service.workspaceStart(a, name, validated.task, validated.program, input, .{});
-    const work = try service.workspaceWork(a, validated.task, started.receipt.workspace.?);
+        try service.workspaceStart(a, name, subject.task, subject.program, input, .{});
+    const work = try service.workspaceWork(a, subject.task, started.receipt.workspace.?);
     try std.testing.expect(!work.value.terminal());
     return work.value;
 }
@@ -4768,7 +4768,7 @@ fn compiledPair(
     validated: Validated,
     work: native.workspace.Work,
 ) !kosmos.Diagnostics.Certification.Pair {
-    const start = try selectedStart(a, validated, work, validated.runtime);
+    const start = try selectedStart(a, validated.program, work, validated.runtime);
     const started = try service.workspaceCommand(a, "probe-start", validated.task, start);
     try std.testing.expectEqual(.observed, started.disposition);
     const active = service.active orelse return error.MissingResident;
@@ -4910,7 +4910,7 @@ fn packagedReturnAfterRevocation(fixture: anytype) !void {
     const work = try gcdWork(service, a, validated, "base-return");
     const approve = try switchCommand(a, work, validated.runtime);
     _ = try service.workspaceRealize(a, "approve-derived", validated.task, approve);
-    const start = try selectedStart(a, validated, work, validated.runtime);
+    const start = try selectedStart(a, validated.program, work, validated.runtime);
     const started = try service.workspaceCommand(a, "selected-start", validated.task, start);
     try std.testing.expect(started.disposition != .rejected);
     const derived = (try service.workspaceWork(a, validated.task, work.id)).value;
@@ -4999,16 +4999,16 @@ fn authoredRoot(service: anytype, a: std.mem.Allocator) ![]u8 {
 fn authoredStart(
     service: anytype,
     a: std.mem.Allocator,
-    validated: Validated,
+    subject: anytype,
     input: native.workspace.Work,
     authored: []const u8,
 ) !contracts.workspace.Command {
     const identity = native.testing.digest(authored);
-    const task = validated.task;
+    const task = subject.task;
     const binding =
-        try service.workspaceInstallRoot(a, task, validated.program, authored, identity);
+        try service.workspaceInstallRoot(a, task, subject.program, authored, identity);
     const runtime = try workspaceRef(a, .runtime, binding.digest);
-    const start = try selectedStart(a, validated, input, runtime);
+    const start = try selectedStart(a, subject.program, input, runtime);
     try inspectAuthored(service, a, task, start, "inspect-authored");
     return start;
 }
@@ -5065,12 +5065,12 @@ fn parkAtOuterOperation(service: anytype, a: std.mem.Allocator, task: [16]u8, id
 
 fn selectedStart(
     a: std.mem.Allocator,
-    validated: Validated,
+    program: [32]u8,
     work: native.workspace.Work,
     runtime: contracts.workspace.Ref,
 ) !contracts.workspace.Command {
     return .{ .work = .{ .start = .{
-        .program = try workspaceRef(a, .program, validated.program),
+        .program = try workspaceRef(a, .program, program),
         .input = .{ .reference = try workspaceRef(a, .value, work.input_value.?.digest) },
         .runtime = .{ .selected = runtime },
         .policy = .{},
@@ -25952,6 +25952,26 @@ fn s6cClearFence() void {
     s6c_record = .{};
 }
 
+fn s6cFenceWorkSubject(fixture: anytype, path: RefusedPath, authored: []const u8) !AuthoredFixture {
+    const service = fixture.service;
+    const a = fixture.scratch;
+    const parent = try service.submit(a, "seed", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } });
+    const task = parent.receipt.task;
+    const document = try native.source_records.encode(a, fixture.gcd_module);
+    var diagnostic: native.program_construction.Diagnostic = .{};
+    const build = try service.workspaceBuild(a, "fence-program", task, document, &diagnostic);
+    const program = .{ .task = task, .program = build.receipt.workspace.? };
+    const name = if (path == .sliced) "sliced-input" else "s6c-fence-packaged";
+    const work = try gcdWork(service, a, program, name);
+    if (path == .one_call) return .{ .task = task, .work = work.id };
+    const start = try authoredStart(service, a, program, work, authored);
+    const id = try startedWork(service, a, task, start, "s6c-fence-sliced");
+    return .{ .task = task, .work = id };
+}
+
 fn s6cL9Work(fixture: anytype) !void {
     const cell = s6c_fence.?;
     const a = fixture.scratch;
@@ -25964,14 +25984,7 @@ fn s6cL9Work(fixture: anytype) !void {
         service.allocator.free(roots);
         service.profile = profile;
     }
-    const subject: AuthoredFixture = switch (cell.path) {
-        .sliced => try authoredSliced(fixture, authored, "s6c-fence-sliced"),
-        .one_call => packaged: {
-            const validated = try validatedRuntime(fixture);
-            const id = (try gcdWork(service, a, validated, "s6c-fence-packaged")).id;
-            break :packaged .{ .task = validated.task, .work = id };
-        },
-    };
+    const subject = try s6cFenceWorkSubject(fixture, cell.path, authored);
     defer s6cClearFence();
     if (cell.cancelling) {
         try parkAtOuterOperation(service, a, subject.task, subject.work);
