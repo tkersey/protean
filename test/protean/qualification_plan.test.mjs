@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
+import {chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
@@ -94,7 +94,7 @@ test('a hosted build job may extend its lane only to the budget of the build it 
     assert.throws(() => list(linux, '--budget-seconds', '901', '--group', groups), groups);
 });
 
-test('the qualification loop preserves selected groups and Linux owner assignments across modes', () => {
+test('the qualification loop preserves selected groups, Linux owner assignments and macOS native configurations', () => {
   const scratch = mkdtempSync(join(tmpdir(), 'protean-loop-'));
   const repo = join(scratch, 'repo');
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
@@ -107,7 +107,13 @@ test('the qualification loop preserves selected groups and Linux owner assignmen
     mkdirSync(join(repo, 'conformance/protean'), {recursive: true});
     for (const file of ['dependencies.lock.json', 'native-dependencies.lock.json'])
       copyFileSync(join(root, 'conformance/protean', file), join(repo, 'conformance/protean', file));
-    writeFileSync(join(repo, 'tools/native/qualification_tests.mjs'), "console.log('owner assignment', process.argv.at(-1));\n");
+    writeFileSync(join(repo, 'tools/test-tiger-style.sh'), 'exit 77\n');
+    writeFileSync(join(repo, 'tools/native/ahead_roots.mjs'), "console.log('prepared ahead roots');\n");
+    mkdirSync(join(repo, 'test/protean'), {recursive: true});
+    for (const file of ['native_placement', 'native_adaptive'])
+      writeFileSync(join(repo, 'test/protean', file + '.mjs'), "console.log('product probe', process.argv.slice(1));\n");
+    writeFileSync(join(repo, 'tools/native/qualification_tests.mjs'),
+      "console.log('owner assignment', process.argv.at(-1)); console.log('suite binary', process.argv[2]);\n");
     const git = (...args) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false',
       '-c', 'user.name=qualification', '-c', 'user.email=qualification@example.invalid', '-C', repo, ...args], {env});
     git('init', '--quiet');
@@ -132,6 +138,51 @@ test('the qualification loop preserves selected groups and Linux owner assignmen
       {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: '/usr/bin/true', GITHUB_ACTIONS: actions}});
       assert.deepEqual([...output.matchAll(/^owner assignment (.+)$/gm)].map(row => row[1]), assignments);
     }
+    const fakeZig = join(scratch, 'zig.mjs');
+    writeFileSync(fakeZig, `#!${process.execPath}
+import {existsSync, writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+const args = process.argv.slice(2);
+if (args[0] === 'build') {
+  console.log('zig args', JSON.stringify(args));
+  if (process.env.PAIR) {
+    const core = args.includes('check-native-laws');
+    writeFileSync(join(process.env.PAIR, String(core)), '');
+    const end = Date.now() + 3000;
+    while (!existsSync(join(process.env.PAIR, String(!core)))) {
+      if (Date.now() > end) throw Error('the two native builds never overlapped');
+      await delay(10);
+    }
+  }
+}
+`);
+    chmodSync(fakeZig, 0o755);
+    const darwin = "Object.defineProperty(process,'platform',{value:'darwin'});Object.defineProperty(process,'arch',{value:'arm64'});";
+    const mac = (options, opts) => execFileSync(process.execPath, ['--import', 'data:text/javascript,' +
+      encodeURIComponent(darwin), 'tools/native/qualify.mjs', join(scratch, 'local'), join(scratch, 'global'), '', ...options],
+    {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: fakeZig, ...opts}});
+    const calls = output => [...output.matchAll(/^zig args (.+)$/gm)].map(row => JSON.parse(row[1]));
+    const output = mac(['--lane', 'native'], {PAIR: scratch});
+    const builds = calls(output);
+    assert.equal(builds.length, 2);
+    const core = builds.find(args => args.includes('check-native-laws'));
+    const ahead = builds.find(args => args.includes('protean'));
+    assert.deepEqual(core.slice(1, core.indexOf('-Doptimize=safe')), ['check-protean', 'check-native-hash',
+      'check-native-https', 'check-native-laws', 'build-native-owner-concurrency-check']);
+    assert.deepEqual(ahead.slice(1, ahead.indexOf('-Doptimize=safe')), ['protean', 'build-native-ahead-check']);
+    assert(!core.some(arg => arg.startsWith('-Dahead=')));
+    assert(ahead.some(arg => arg.startsWith('-Dahead=')));
+    assert(builds.every(args => args.some(arg => /^-j[12]$/.test(arg))));
+    assert.match(output, /suite binary .*native-checks\/verification\/native-owner-concurrency/);
+    assert.match(output, /suite binary .*product\/verification\/native-ahead/);
+    for (const group of ['native-smoke', 'native-placement', 'realization-placement', 'concurrency', 'ahead'])
+      assert.equal([...output.matchAll(new RegExp('^Passed ' + group + ' ', 'gm'))].length, 1, group);
+    const individual = calls(mac(['--group', 'concurrency-tests,ahead-tests']));
+    assert.equal(individual.length, 2);
+    assert(individual.every(args => !args.includes('check-native-laws') && !args.includes('protean')));
+    assert(individual[0].some(arg => arg.endsWith('/concurrency-tests')));
+    assert(individual[1].some(arg => arg.endsWith('/ahead-tests')));
   } finally {
     rmSync(scratch, {recursive: true, force: true});
   }

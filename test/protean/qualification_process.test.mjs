@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
-import {runQualificationCommand, spawnQualificationGroup} from '../../tools/native/qualification_process.mjs';
+import {runQualificationCommand, runQualificationPair, spawnQualificationGroup} from '../../tools/native/qualification_process.mjs';
 
 const module = new URL('../../tools/evaluation/workspace.mjs', import.meta.url).href;
 const worker = `
@@ -162,4 +162,21 @@ test('a registration is never observed without its start time', async () => {
   } finally {
     rmSync(directory, {recursive: true, force: true});
   }
+});
+
+test('a failed native build cancels its peer and waits for descendant cleanup', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'protean-native-pair-'));
+  const ready = join(directory, 'ready');
+  const deadline = performance.now() + 10000;
+  try {
+    await assert.rejects(runQualificationPair([
+      signal => runQualificationCommand(process.execPath, ['--input-type=module', '-e', controller, ready], {signal, deadline}),
+      async () => {
+        while (!existsSync(ready) && performance.now() < deadline) await delay(5);
+        assert(existsSync(ready), 'peer process tree must start');
+        throw new Error('other build failed');
+      },
+    ], new AbortController().signal), /other build failed/);
+    assert.deepEqual(JSON.parse(readFileSync(ready)).map(alive), [false, false, false]);
+  } finally { rmSync(directory, {recursive: true, force: true}); }
 });

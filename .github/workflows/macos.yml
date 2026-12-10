@@ -5,16 +5,16 @@ permissions:
   contents: read
   actions: read
 jobs:
-  lane:
+  native:
     name: macOS fallback / ${{ matrix.lane }}
     runs-on: [self-hosted, macOS, ARM64]
-    timeout-minutes: ${{ matrix.lane == 'promotion' && 100 || 20 }}
+    timeout-minutes: 20
     strategy:
-      fail-fast: false
-      max-parallel: 1
       matrix:
-        lane: [native, promotion, downstream, realization-direct, realization-lockstep]
-    steps:
+        lane: [native]
+    outputs:
+      product-identity: ${{ steps.qualify.outputs.product-identity }}
+    steps: &qualify-lane
       - name: Record the lane start
         run: echo "LANE_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,11 +31,26 @@ jobs:
           use-tool-cache: true
           use-cache: false
       - name: Qualify the lane
+        id: qualify
+        env:
+          LANE: ${{ matrix.lane }}
         run: |
           if [ -n "${PROTEAN_CI_CACHE:-}" ]; then
             export ZIG_GLOBAL_CACHE_DIR="$PROTEAN_CI_CACHE/zig-global" ZIG_LOCAL_CACHE_DIR="$PROTEAN_CI_CACHE/zig-local"
           fi
-          zig build qualify -- --lane "${{ matrix.lane }}"
+          if [ "$LANE" = native ]; then
+            export PROTEAN_PRODUCT_IDENTITY="$(mktemp "$RUNNER_TEMP/protean-product.XXXXXXXX")"
+            zig build qualify -- --lane native
+            identity=$(jq -ce 'select(length == 6 and all(.[]; . != null))' "$PROTEAN_PRODUCT_IDENTITY")
+            echo "product-identity=$identity" >> "$GITHUB_OUTPUT"
+          elif [ "$LANE" = downstream ]; then
+            export PROTEAN_DOWNSTREAM_IDENTITY="$(mktemp "$RUNNER_TEMP/protean-downstream.XXXXXXXX")"
+            zig build qualify -- --group downstream
+            jq -en --argjson product "$PRODUCT_IDENTITY" --slurpfile consumer "$PROTEAN_DOWNSTREAM_IDENTITY" \
+              '$consumer == [$product] and ($product | length == 6 and all(.[]; . != null))'
+          else
+            zig build qualify -- --lane "$LANE"
+          fi
       - name: Require the lane within its budget
         env:
           RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -53,14 +68,29 @@ jobs:
           elapsed=$(( $(date +%s) - LANE_STARTED ))
           echo "Lane $LANE from its start through qualification: ${elapsed}s (maximum ${budget}s $decision)" | tee -a "$GITHUB_STEP_SUMMARY"
           test "$elapsed" -le "$budget"
+  lane:
+    name: macOS fallback / ${{ matrix.lane }}
+    needs: native
+    env:
+      PRODUCT_IDENTITY: ${{ needs.native.outputs.product-identity }}
+    if: ${{ !cancelled() }}
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: ${{ matrix.lane == 'promotion' && 100 || 20 }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        lane: [promotion, downstream, realization-direct, realization-lockstep]
+    steps: *qualify-lane
   macos:
     name: macOS fallback
-    needs: lane
+    needs: [native, lane]
     if: ${{ always() }}
     runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 5
     steps:
       - name: Require every lane
         env:
+          NATIVE: ${{ needs.native.result }}
           LANES: ${{ needs.lane.result }}
-        run: test "$LANES" = success
+        run: test "$NATIVE" = success && test "$LANES" = success

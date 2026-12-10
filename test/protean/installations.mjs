@@ -134,7 +134,8 @@ async function verify() {
     if (existsSync(join(seed, name))) copyFileSync(join(seed, name), join(inputs, name));
   run(zig, ['run', join(source, 'tools/native/dependencies.zig'), '--', 'setup', sourceLock, nativeLock, inputs, zig]);
   const prefixDir = join(scratch, 'installed');
-  const buildArgs = ['build', '--fork', packageAlias, '-Doptimize=safe', `-Dsqlite-source=${join(inputs, 'sqlite')}`, '--prefix', prefixDir, '--prefix-exe-dir', 'executables', '--summary', 'all'];
+  const jobs = process.platform === 'darwin' && process.env.PROTEAN_QUALIFICATION_COMMIT ? ['-j4'] : [];
+  const buildArgs = ['build', '--fork', packageAlias, ...jobs, '-Doptimize=safe', `-Dsqlite-source=${join(inputs, 'sqlite')}`, '--prefix', prefixDir, '--prefix-exe-dir', 'executables', '--summary', 'all'];
   run(zig, buildArgs, consumer, {timeout: budget - 120_000});
   for (const path of [join(consumer, 'zig-pkg', lock.boundary.package.zigHash, 'src/root.zig'),
     join(consumer, 'zig-pkg', lock.world.package.zigHash, 'build.zig')]) {

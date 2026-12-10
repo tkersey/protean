@@ -5,7 +5,7 @@ import {copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, 
 import {availableParallelism, totalmem} from 'node:os';
 import {basename, dirname, isAbsolute, join, resolve} from 'node:path';
 import {ownerConcurrencyGroups} from './qualification_inventory.mjs';
-import {runQualificationCommand} from './qualification_process.mjs';
+import {runQualificationCommand, runQualificationPair} from './qualification_process.mjs';
 import {acquireWorkspace, gitEnvironment} from './qualification_workspace.mjs';
 import {groupBudget, laneBudget, laneSeconds, promotionBuildSeconds} from './qualification_budget.mjs';
 
@@ -139,7 +139,10 @@ function packQualifiedProduct(work, prefix, stage, archive) {
 }
 
 function inventory(work, prefix, host = measuredHost) {
-  const home = name => join(artifacts ?? prefix, name);
+  const batchNative = host === supportedHosts[0] && mode === 'full' && !selection &&
+    (!laneName || laneName === 'native') && budgetSeconds <= laneSeconds;
+  const shared = batchNative ? new Map([['concurrency-tests', 'native-checks'], ['ahead-tests', 'product']]) : new Map();
+  const home = name => join(artifacts ?? prefix, shared.get(name) ?? name);
   const product = home('product');
   const groups = JSON.parse(readFileSync(join(work, 'tools/native/qualification_groups.json')));
   const direct = ['-Dtarget=x86_64-linux-musl', '-Dnative-direct=true'];
@@ -224,7 +227,26 @@ function inventory(work, prefix, host = measuredHost) {
   add('downstream-identity', [process.execPath, 'test/protean/installations.mjs', inputs, join(product, 'bin/protean')],
     ['product']);
   add('downstream', [process.execPath, 'test/protean/installations.mjs', inputs], ['setup']);
-  return {commands, full: fullLanes(host, commands), product, promotions};
+  function combinedBuild(...groups) {
+    const targets = [];
+    let options;
+    for (const group of groups) {
+      const args = commands.get(group).command;
+      assert.deepEqual(args.slice(0, 2), [zig, 'build']);
+      const split = args.findIndex((arg, i) => i > 1 && arg.startsWith('-'));
+      assert(split > 2);
+      targets.push(...args.slice(2, split));
+      options ??= args.slice(split);
+      assert.deepEqual(args.slice(split), options, 'combined targets must share their build configuration');
+    }
+    const width = options.indexOf('-j' + jobs);
+    assert(width >= 0);
+    options[width] = '-j' + Math.min(2, jobs);
+    return {groups, command: [zig, 'build', ...targets, ...options]};
+  }
+  const nativeBuilds = batchNative ? [combinedBuild('native-build-and-tests', 'concurrency-tests'),
+    combinedBuild('product', 'ahead-tests')] : null;
+  return {commands, full: fullLanes(host, commands), product, promotions, nativeBuilds};
 }
 
 function fullLanes(host, commands) {
@@ -297,7 +319,7 @@ try {
   const directory = join(slots, 'checkout-' + lease.slot);
   mkdirSync(directory, {recursive: true});
   const work = checkout(directory, candidate);
-  const {commands, full, product, promotions} = inventory(work, lease.path);
+  const {commands, full, product, promotions, nativeBuilds} = inventory(work, lease.path);
   const lanes = plan(commands, full);
   const proof = new Set(selected(commands, ['promotion'], 'full'));
   pending = lanes.flatMap(lane => lane.groups);
@@ -319,9 +341,8 @@ try {
     const recordedLane = measured.get('lane-' + lane.name);
     console.log('Starting lane', lane.name,
       ...(recordedLane ? [`(recorded ${recordedLane.cold} s cold, ${recordedLane.warm} s warm)`] : []));
-    for (const name of lane.groups) {
-      if (ran.has(name)) { pending.shift(); continue; }
-      const {command} = commands.get(name);
+    async function run(groups, command, signal) {
+      const name = groups[0], label = groups.join(' + ');
       const [program, ...args] = typeof command === 'function' ? command() : command;
       const groupEnv = {...env, PROTEAN_QUALIFICATION_BUDGET_SECONDS: String(groupBudget(name, limit)),
         ...(['promotion-export', 'promotion'].includes(name) ? {PROTEAN_PROMOTION_DIR: promotions} : {})};
@@ -329,13 +350,28 @@ try {
       const conditional = name === 'tigerstyle-integration' && !selection?.includes(name);
       if (name === 'setup') seedArchives(work);
       const recorded = measured.get(name);
-      console.log('Starting', name,
-        ...(recorded ? [`(recorded ${recorded.cold} s cold, ${recorded.warm} s warm)`] : []));
-      const code = await runQualificationCommand(program, args, {cwd: work, env: groupEnv, signal: controller.signal,
+      console.log('Starting', label,
+        ...(recorded && groups.length === 1 ? [`(recorded ${recorded.cold} s cold, ${recorded.warm} s warm)`] : []));
+      const code = await runQualificationCommand(program, args, {cwd: work, env: groupEnv, signal,
         deadline: laneDeadline, allowedExitCodes: conditional ? [0, 77] : [0]});
       if (code === 77) { skipped++; console.log('Skipped', name, '(launcher inputs unchanged)'); }
-      else { passed++; console.log('Passed', name, seconds(performance.now() - start)); }
-      ran.add(name);
+      else { passed += groups.length; console.log('Passed', label, seconds(performance.now() - start)); }
+      for (const group of groups) ran.add(group);
+    }
+    for (const name of lane.groups) {
+      if (ran.has(name)) { pending.shift(); continue; }
+      if (nativeBuilds && lane.name === 'native' && name === 'native-build-and-tests') {
+        assert(nativeBuilds.every(build => build.groups.every(group =>
+          lane.groups.includes(group) && commands.get(group).needs.every(need => ran.has(need)))));
+        await runQualificationPair(nativeBuilds.map(({groups, command}) => async signal => {
+          await run(groups, command, signal);
+          for (const group of lane.groups) {
+            const test = commands.get(group);
+            if (test.needs.length && test.needs.every(need => groups.includes(need)))
+              await run([group], test.command, signal);
+          }
+        }), controller.signal);
+      } else await run([name], commands.get(name).command, controller.signal);
       pending.shift();
     }
     assert(performance.now() < laneDeadline, 'lane ' + lane.name + ' exceeded its ' + limit + ' s deadline');
@@ -360,7 +396,7 @@ try {
     selection?.join(', ') ?? candidate);
 } catch (error) {
   console.error(error.message);
-  console.error('Incomplete qualification. Remaining groups:', (planned ?? pending).join(', '));
+  console.error('Incomplete qualification. Remaining groups:', (planned ?? pending).filter(group => !ran.has(group)).join(', '));
   process.exitCode = 1;
 } finally {
   lease?.release();

@@ -191,15 +191,13 @@ starts.
 
 The macOS workflow runs five lanes on the self-hosted runner, one job each and
 one at a time (`max-parallel: 1`), then a terminal `macOS fallback` job that
-requires all five. Each lane runs `zig build qualify -- --lane NAME`, and its
-job fails unless it finishes within 600 seconds of the lane's own start, the
-per-lane budget the owner chose on 2026-11-26. The `promotion` lane builds the
-one-entry AOT promotion proof, so under the budget the owner gave that build on
-2026-12-05 its job fails unless it finishes within 5,400 seconds of its start,
-its qualification deadline is 5,400 seconds and its job timeout 100 minutes. The
-other lanes' job timeout is 20 minutes. It is a backstop against a runaway job,
-not the time gate: the budget step decides the time, and a job stopped by its
-timeout has not passed. A lane job also spends time on the runner before its first
+requires all five. The native, downstream and realization jobs must finish
+within 600 seconds of each lane's start under the 2026-11-26 budget. The
+`promotion` lane builds the one-entry AOT promotion proof. The 2026-12-05
+budget for that job and its qualification deadline are both 5,400 seconds.
+GitHub stops a runaway promotion job after 100 minutes and other lane jobs
+after 20 minutes. The budget step measures elapsed time. A job that times
+out before qualification finishes has an incomplete result. A lane job also spends time on the runner before its first
 step, which a 10-minute timeout left too short for a lane that finished close to
 its budget. The stage budgets apply to the hosted workflow. The `lanes` list in
 `tools/native/qualification_groups.json` records the five fallback selections
@@ -217,15 +215,27 @@ So the fallback runs the owner laws, certification, recovery-crash and placement
 groups on direct and lockstep, the same groups as the hosted `native`, `laws`,
 `realization-direct` and `realization-lockstep` lanes. Full local qualification
 on macOS runs the same five lanes in this order with their fallback deadlines.
-The first lane's deadline counts from `zig build` start. A fallback lane builds
-and runs on the same Mac. Each realization lane builds its test executables,
-runs the recovery fixture, then runs its owner groups.
+The first lane's deadline counts from `zig build` start. The native lane runs two
+Zig build commands with up to two jobs each. The default configuration builds
+the authoring, hash, HTTPS and law checks and the retained concurrency tests.
+The other configuration supplies the same packaged core to the product and the
+retained ahead tests. Each starts its dependent tests as soon as its build
+finishes. Both share the lane deadline and failure cancels the other command.
+
+In the fallback, the native job passes its six-field product identity directly
+to the downstream job in the same run. The downstream job executes
+`zig build qualify -- --group downstream`, builds and exercises the independent
+consumer from fresh sources with up to four build jobs, and compares its
+identity with the native result before checking its clock. Full local qualification
+compares against the native lane's product in the same workspace. Running `--lane downstream` by itself
+also builds the reference product. Each realization lane builds its test
+executables, runs the recovery fixture and runs its owner groups on the same Mac.
 
 The laws are the `laws` group: `laws-tests` compiles only the root-execution
 law tests of the owner task suite, and `laws` runs them in five groups, each
 its own process. On macOS the `native` lane's `check-native-laws` compiles
-them in the same build as the product and runs them the same way; macOS
-qualification runs at most four groups at once, so one waits. A failing law prints `law failed with
+them in the default configuration and runs them the same way. The law runner
+executes up to four groups at once on macOS, so one waits. A failing law prints `law failed with
 error.NAME` before the runner's `Failed Zig test NAME` line, so a law failure is
 distinguishable from a compile, runner or environmental failure, which reports
 no law. The tests and the realizations they drive:
