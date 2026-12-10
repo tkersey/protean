@@ -227,11 +227,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             err: anyerror,
         ) !wc.Reply {
             const failure = refusal.caught(err);
-            if (err != error.PublicationRefused)
+            const recorded = turn_verdict.recordedRefusal(&self.scheduling, err) orelse
                 return workspaceRejection(a, failure.name(), failure.reason);
             var rejected = json.object();
             try json.put(a, &rejected, "error", json.string(failure.name()));
-            const recorded = self.scheduling.cut_refusal;
             try json.put(a, &rejected, "refusal", try turn_verdict.refusalJson(a, recorded));
             return .{ .disposition = .rejected, .observation_json = .{
                 .bytes = try json.canonical(a, rejected),

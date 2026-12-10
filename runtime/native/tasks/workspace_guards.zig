@@ -930,9 +930,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 }
 
 fn segmentAgrees(segment: anytype, checkpoint: []const u8, observed: anytype) bool {
-    return std.meta.eql(storage.digest(checkpoint), segment.checkpoint.digest) and
+    return contracts.eql(storage.digest(checkpoint), segment.checkpoint.digest) and
         checkpoint.len == segment.checkpoint.bytes and
-        std.meta.eql(storage.digest(observed.observation), segment.observation.digest) and
+        contracts.eql(storage.digest(observed.observation), segment.observation.digest) and
         observed.observation.len == segment.observation.bytes and
         observed.guest_work == segment.guest_work;
 }

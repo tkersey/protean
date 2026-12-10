@@ -137,6 +137,10 @@ pub fn refused(record: state.CutRecord, value: Refused, cancel: bool) state.CutR
     return next;
 }
 
+pub fn recordedRefusal(scheduling: *const task_types.Scheduling, err: anyerror) ?state.CutRecord {
+    return if (err == error.PublicationRefused) scheduling.cut_refusal else null;
+}
+
 pub fn refusalJson(a: std.mem.Allocator, record: state.CutRecord) !json.Value {
     var result = json.object();
     try json.put(a, &result, "error", json.string(try a.dupe(u8, record.@"error".text())));
