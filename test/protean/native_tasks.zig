@@ -16115,6 +16115,46 @@ pub fn expectFirstRefusal(scheduling: anytype, cell: S6cCell) !void {
     try std.testing.expect(scheduling.cut_cancel_refused);
 }
 
+test "a first task submit refusal requests changed premises on the wire" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    const a = fixture.frame;
+    var client: native.client.Client(FairTypes) = .{ .service = &fixture.service };
+    var connection: native.testing.Connection(FairTypes) = .{
+        .application = &fixture.application,
+        .artifact_identity = fixture.application.image_identity,
+        .instance = "first-turn",
+        .client = &client,
+        .initialized = true,
+    };
+    const json = native.json;
+    var input = json.object();
+    try json.put(a, &input, "schema_id", json.string(FairTypes.input_schema_id));
+    try json.put(a, &input, "value", try json.number(a, 10));
+    var params = json.object();
+    try json.put(a, &params, "client_operation_id", json.string("first-turn-refusal"));
+    try json.put(a, &params, "application_id", json.string(FairTypes.application_id));
+    try json.put(a, &params, "profile_id", json.string(fixture.service.profile.id));
+    try json.put(a, &params, "input", input);
+    evaluator.kosmos_refusals = .{ .site = .publish, .err = error.InvalidInput, .times = 1 };
+    const result = try connection.call(a, .{
+        .id = .{ .integer = 1 },
+        .method = .@"task.submit",
+        .params = params,
+    });
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    const failure = json.get(result, "error") orelse return error.MissingFailure;
+    const code = json.get(failure, "code") orelse return error.MissingCode;
+    try std.testing.expectEqualStrings("-32012", code.number_string);
+    const details = json.get(failure, "data") orelse return error.MissingDetails;
+    const kind = try json.text(json.get(details, "kind").?);
+    try std.testing.expectEqualStrings("PublicationRefused", kind);
+    const recovery = try json.text(json.get(details, "recovery").?);
+    try std.testing.expectEqualStrings("change_premises", recovery);
+}
+
 fn s6cL6FirstTurn(cell: S6cCell) !void {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();

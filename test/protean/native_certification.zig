@@ -9742,6 +9742,8 @@ test "native_certification. a refused first work turn reaches its start command 
     try std.testing.expectEqualStrings("deterministic", refusal.get("class").?.string);
     try std.testing.expectEqualStrings("1", refusal.get("count").?.string);
     try std.testing.expect(refusal.get("reason").?.string.len != 0);
+    var client: native.client.Client(OwnerTypes) = .{ .service = &service };
+    try std.testing.expectEqualStrings("change_premises", client.refusalHint());
     try fair.expectFirstRefusal(&service.scheduling, .{
         .site = .publish,
         .fault = .{ .err = error.InvalidInput, .drops = false, .expect = .deterministic },
