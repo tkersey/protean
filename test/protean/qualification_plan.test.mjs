@@ -12,7 +12,7 @@ const essential = ['tigerstyle', 'tigerstyle-integration', 'setup', 'product', '
   'realization-lockstep-recovery', 'realization-lockstep'];
 const hosts = [
   {platform: 'darwin', arch: 'arm64', required: ['native-build-and-tests', 'promotion']},
-  {platform: 'linux', arch: 'x64', required: ['authoring-https', 'laws', 'direct-smoke']},
+  {platform: 'linux', arch: 'x64', required: ['authoring-https', 'laws', 'direct-smoke', 'owner-tasks', 'workspace-general']},
 ];
 
 function list({platform, arch}, ...options) {
@@ -45,6 +45,20 @@ for (const host of hosts) {
     assert.deepEqual([...essential, ...host.required].filter(group => !planned.has(group)), []);
   });
 }
+
+test('hosted owner and workspace suites build once and run from the handed-off executable', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'protean-handoff-'));
+  try {
+    for (const suite of ['owner-tasks', 'workspace-general']) {
+      const plan = (...mode) => lanes(list(hosts[1], ...mode, '--group', suite))[0].groups.map(row => row.group);
+      assert.deepEqual(plan('--build-only', directory), ['setup', suite + '-tests']);
+      mkdirSync(join(directory, suite + '-tests'));
+      assert.deepEqual(plan('--prebuilt', directory), [suite]);
+    }
+  } finally {
+    rmSync(directory, {recursive: true, force: true});
+  }
+});
 
 test('every group a promotion lane runs receives a budget it admits', () => {
   for (const host of hosts) {

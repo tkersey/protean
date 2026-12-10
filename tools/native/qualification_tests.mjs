@@ -3,7 +3,7 @@ import {spawn} from 'node:child_process';
 import {appendFileSync} from 'node:fs';
 import {partition} from './qualification_inventory.mjs';
 
-const [executable, encodedGroups, encodedSelection] = process.argv.slice(2);
+const [executable, encodedGroups, encodedSelection, encodedIndependent] = process.argv.slice(2);
 const progress = process.env.PROTEAN_QUALIFICATION_PROGRESS;
 function report(line) {
   process.stderr.write(line);
@@ -11,7 +11,10 @@ function report(line) {
 }
 const groups = JSON.parse(encodedGroups);
 assert(groups.length > 0 && groups.every(group => group.length > 0 && group.every(filter => typeof filter === 'string' && filter.length > 0)));
-const selectedGroups = encodedSelection === undefined ? groups.map((_, index) => index) : JSON.parse(encodedSelection);
+const independent = JSON.parse(encodedIndependent ?? '[]');
+assert(Array.isArray(independent) && independent.every(filter => typeof filter === 'string' && filter.length > 0));
+const selectAll = encodedSelection === undefined || encodedSelection === 'all';
+const selectedGroups = selectAll ? groups.map((_, index) => index) : JSON.parse(encodedSelection);
 assert(Array.isArray(selectedGroups) && selectedGroups.length > 0);
 assert(selectedGroups.every(index => Number.isInteger(index) && index >= 0 && index < groups.length));
 assert.equal(new Set(selectedGroups).size, selectedGroups.length, 'duplicate selected group');
@@ -106,20 +109,37 @@ try {
   for (const inventory of inventories) assert.deepEqual(inventory, names);
   const partitions = partition(names, groups);
   const selectedCount = selectedGroups.reduce((sum, group) => sum + partitions[group].length, 0);
-  const queue = clients.entries();
-  const results = new Array(clients.length);
+  const batches = [];
+  for (const [index, group] of selectedGroups.entries()) {
+    const regular = [], isolated = [];
+    for (const test of partitions[group]) {
+      if (independent.some(filter => names[test].includes(filter))) isolated.push([test]);
+      else regular.push(test);
+    }
+    const parts = regular.length ? [...isolated, regular] : isolated;
+    for (const [part, indices] of parts.entries()) {
+      const runner = part === 0 ? clients[index] : client(group);
+      if (part !== 0) {
+        clients.push(runner);
+        assert.deepEqual(await runner.metadata(), names);
+      }
+      batches.push({group, indices, runner});
+    }
+  }
+  const queue = batches.entries();
+  const results = new Array(batches.length);
   const width = process.platform === 'darwin' && process.env.PROTEAN_QUALIFICATION_COMMIT ? 4 : clients.length;
   async function runGroups() {
-    for (const [index, value] of queue) {
-      const [result] = await Promise.allSettled([value.run(partitions[selectedGroups[index]], names)]);
+    for (const [index, {runner, indices}] of queue) {
+      const [result] = await Promise.allSettled([runner.run(indices, names)]);
       results[index] = result;
     }
   }
   await Promise.all(Array.from({length: Math.min(width, clients.length)}, runGroups));
   for (const [i, result] of results.entries()) if (result.status === 'rejected')
-    process.stderr.write(`Zig test group ${selectedGroups[i] + 1}: ${result.reason}\n`);
+    process.stderr.write(`Zig test group ${batches[i].group + 1}: ${result.reason}\n`);
   const passed = results.reduce((sum, result) => sum + (result.status === 'fulfilled' ? result.value : 0), 0);
-  const inventory = encodedSelection === undefined ? '' : ` (${names.length} tests in complete inventory)`;
+  const inventory = selectAll ? '' : ` (${names.length} tests in complete inventory)`;
   process.stdout.write(`${passed}/${selectedCount} tests passed across ${clients.length} independent groups${inventory}.\n`);
   assert(results.every(result => result.status === 'fulfilled') && passed === selectedCount, 'incomplete Zig test qualification');
 } finally {

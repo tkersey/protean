@@ -179,6 +179,24 @@ jobs:
       LANE_GROUPS: concurrency
       LANE_HANDS_OFF: 'true'
     steps: *build-steps
+  build-owner-tasks:
+    name: Build / owner-tasks / linux-x86_64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      LANE: owner-tasks
+      LANE_GROUPS: owner-tasks
+      LANE_HANDS_OFF: 'true'
+    steps: *build-steps
+  build-workspace-general:
+    name: Build / workspace-general / linux-x86_64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      LANE: workspace-general
+      LANE_GROUPS: workspace-general
+      LANE_HANDS_OFF: 'true'
+    steps: *build-steps
   build-ahead:
     name: Build / ahead / linux-x86_64
     runs-on: ubuntu-22.04
@@ -305,6 +323,24 @@ jobs:
       LANE: concurrency
       LANE_GROUPS: concurrency
     steps: *run-steps
+  run-owner-tasks:
+    name: Run / owner-tasks / linux-x86_64
+    needs: build-owner-tasks
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      LANE: owner-tasks
+      LANE_GROUPS: owner-tasks
+    steps: *run-steps
+  run-workspace-general:
+    name: Run / workspace-general / linux-x86_64
+    needs: build-workspace-general
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      LANE: workspace-general
+      LANE_GROUPS: workspace-general
+    steps: *run-steps
   run-ahead:
     name: Run / ahead / linux-x86_64
     needs: build-ahead
@@ -373,8 +409,9 @@ jobs:
   native:
     name: native
     needs: [tiger-style, build-authoring, build-native, build-concurrency, build-ahead, build-downstream, build-direct,
-      build-laws, build-realization-direct, build-realization-lockstep, run-native, run-concurrency, run-ahead,
-      run-direct, run-laws, run-realization-direct, run-realization-lockstep, proof-build, proof-run]
+      build-owner-tasks, build-workspace-general, build-laws, build-realization-direct, build-realization-lockstep,
+      run-native, run-concurrency, run-ahead, run-owner-tasks, run-workspace-general, run-direct, run-laws,
+      run-realization-direct, run-realization-lockstep, proof-build, proof-run]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5

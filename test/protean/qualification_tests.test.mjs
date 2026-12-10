@@ -28,13 +28,17 @@ test "third" {
 `);
 let binaryReady = false;
 const groups = [['first'], ['second'], ['third']];
-function run(selection = groups, mode = '', selectedGroups) {
+function run(selection = groups, mode = '', selectedGroups, independent) {
   if (!binaryReady) {
     execFileSync(process.env.PROTEAN_ZIG_EXE ?? 'zig', ['test', source, '-Osafe', '--test-no-exec', `-femit-bin=${binary}`], {timeout: 300_000});
     binaryReady = true;
   }
   const args = ['tools/native/qualification_tests.mjs', binary, JSON.stringify(selection)];
   if (selectedGroups !== undefined) args.push(JSON.stringify(selectedGroups));
+  if (independent) {
+    if (selectedGroups === undefined) args.push('all');
+    args.push(JSON.stringify(independent));
+  }
   const result = spawnSync(process.execPath, args, {
     encoding: 'utf8', timeout: 10_000,
     env: {...process.env, PROTEAN_QUALIFICATION_TEST_MODE: mode},
@@ -49,6 +53,17 @@ test('qualification executes every real Zig test exactly once across independent
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /^3\/3 tests passed across 3 independent groups\./);
   for (const name of ['first', 'second', 'third']) assert.equal(result.stderr.split(`visited ${name}\n`).length - 1, 1);
+});
+
+test('isolated cases execute once beside their siblings and respect group selection', () => {
+  for (const selection of [undefined, [0]]) {
+    const result = run([['first', 'second'], ['third']], '', selection, ['second', 'third']);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, selection ? /^2\/2 tests passed across 2 independent groups/ :
+      /^3\/3 tests passed across 3 independent groups/);
+    for (const name of ['first', 'second', 'third'])
+      assert.equal(result.stderr.split(`visited ${name}\n`).length - 1, selection && name === 'third' ? 0 : 1);
+  }
 });
 
 test('qualification rejects omissions overlaps and empty groups before execution', () => {

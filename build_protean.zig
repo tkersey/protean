@@ -931,29 +931,20 @@ const BuildGraph = struct {
             "workspace-group",
             "Select independent workspace qualification cases (default: all)",
         );
-        const compilation_groups = [_][]const []const u8{
-            &.{
-                "BUILD-",
-                "WORK-C",
-                "WORK-06",
-                "WORK-08",
-                "exposure carries",
-                "workspace commands",
-                "CTX-01",
-                "deep recursive workspace",
-            },
-            &.{ "WORK-01", "AUT-07", "OWN-02" },
-            &.{ "collected history", "WORK-14", "delegated model interpretation" },
-        };
-        const workspace_general_tests = s.native_graph.compileTests(
-            workspace_programs,
-            if (workspace_group) |group| compilation_groups[@backingInt(group)] else &.{},
-        );
         const groups = if (workspace_group) |group| switch (group) {
             .execution => s.groups.workspace[0..3],
             .retention => s.groups.workspace[3..4],
             .history => s.groups.workspace[4..5],
         } else s.groups.workspace;
+        var filters: std.ArrayList([]const u8) = .empty;
+        if (workspace_group != null) {
+            for (groups) |group| filters.appendSlice(s.b.allocator, group) catch
+                @panic("out of memory");
+        }
+        const workspace_general_tests = s.native_graph.compileTests(
+            workspace_programs,
+            filters.items,
+        );
         s.native_graph.runGrouped(s.workspace_general, workspace_general_tests, groups);
         if (linuxX86(s.b.graph.host)) workspace_general_tests.use_llvm = false;
         s.b.step("build-workspace-general-check", "Build the retained workspace test executable")

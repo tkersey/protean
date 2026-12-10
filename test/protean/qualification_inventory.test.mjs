@@ -19,11 +19,12 @@ function fixture(name, files) {
   return join(root, 'root.zig');
 }
 
-test('every declared owner test belongs to exactly one owner group', () => {
-  const names = declaredTests('test/protean/native_owner_tests.zig');
-  const partitions = partition(names, groups.owner);
-  assert.equal(partitions.flat().length, names.length);
-});
+for (const [suite, filters] of [['native_owner_tests', groups.owner], ['workspace_programs', groups.workspace]]) {
+  test(`every declared ${suite} test belongs to exactly one qualification group`, () => {
+    const names = declaredTests(`test/protean/${suite}.zig`);
+    assert.equal(partition(names, filters).flat().length, names.length);
+  });
+}
 
 test('the declared inventory equals the compiled inventory', () => {
   const root = fixture('compiled', {

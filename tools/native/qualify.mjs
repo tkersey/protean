@@ -150,8 +150,9 @@ function inventory(work, prefix, host = measuredHost) {
   const smoke = (root, backend) => [process.execPath, 'test/protean/native_adaptive.mjs', join(root, 'bin/protean'),
     join(root, 'protean/adaptive/application.json'), join(root, 'protean/adaptive/program.bpi3'), 'smoke', backend];
   const retained = (tests, name) => join(home(tests), 'verification', name);
-  const grouped = (tests, name, filters) => [process.execPath, 'tools/native/qualification_tests.mjs',
-    retained(tests, name), JSON.stringify(filters)];
+  const matrices = [' L6 no refusal escapes the pump', ' L9 the fence matrix'];
+  const grouped = (tests, name, filters, independent) => [process.execPath, 'tools/native/qualification_tests.mjs',
+    retained(tests, name), JSON.stringify(filters), ...(independent ? ['all', JSON.stringify(independent)] : [])];
   const commands = new Map();
   const add = (name, command, needs = [], output = null) => commands.set(name, {name, command, needs, output});
   const built = (name, command) => add(name, command, ['setup'], home(name));
@@ -191,6 +192,14 @@ function inventory(work, prefix, host = measuredHost) {
   if (host === supportedHosts[0]) add('native-build-and-tests', buildIn(home('native-checks'), 'check-protean', 'check-native-hash',
     'check-native-https', 'check-native-laws'), ['setup']);
   if (host === supportedHosts[1]) {
+    for (const [name, executable, filters] of [
+      ['owner-tasks', 'native-owner-tasks', groups.owner],
+      ['workspace-general', 'workspace-general', groups.workspace],
+    ]) {
+      const tests = name + '-tests';
+      built(tests, buildIn(home(tests), 'build-' + executable + '-check'));
+      add(name, grouped(tests, executable, filters, matrices), [tests]);
+    }
     built('direct-product', buildIn(home('direct-product'), 'protean', 'check-native-direct-hash', ...direct));
     add('direct-smoke', smoke(home('direct-product'), 'stage2_x86_64'), ['direct-product']);
   }
@@ -205,7 +214,7 @@ function inventory(work, prefix, host = measuredHost) {
       '-Dtest-realization=' + realization));
     add(name + '-recovery', [process.execPath, 'test/protean/native_recovery_crash.mjs',
       retained(tests, 'native-recovery-crash')], [tests]);
-    add(name, grouped(tests, 'native-owner-realization', owner), [tests, name + '-recovery']);
+    add(name, grouped(tests, 'native-owner-realization', owner, matrices), [tests, name + '-recovery']);
   }
   const concurrency = [...groups.concurrency.map(index => groups.owner[index]), ['native_owner_tests.test_']];
   built('concurrency-tests', buildIn(home('concurrency-tests'), 'build-native-owner-concurrency-check'));
