@@ -623,7 +623,10 @@ int protean_replay_launch(uint64_t cpu_us, uint64_t watchdog, struct protean_rep
         if (fstat(executable, &current) != 0) _exit(126);
         if (current.st_dev != image.device || current.st_ino != image.inode)
             _exit(PROTEAN_REPLAY_FOREIGN_EXIT);
-        fexecve(executable, args, env);
+        if (strcmp(image.path, "/proc/self/exe") == 0)
+            execve("/proc/self/exe", args, env);
+        else
+            fexecve(executable, args, env);
 #endif
         _exit(126);
     }

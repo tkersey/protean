@@ -556,8 +556,10 @@ helper process inherits another launch's channel. The worker's standard output
 is `/dev/null`; it keeps the daemon's standard error.
 
 At startup the executable records the device and inode of its running image.
-Linux binds `/proc/self/exe`, checks the open file at launch, and executes that
-descriptor.
+Linux checks the bound file's device and inode before launch. For the running
+product it executes `/proc/self/exe`, which identifies the forked child's own
+image across package upgrades. An explicitly bound ordinary path executes through
+the verified file descriptor.
 On macOS the owner obtains the running Mach-O image's identity from its memory
 mapping. Each launch checks the resolved path, starts the new image suspended,
 and compares its kernel-reported executable mappings with the bound file before
