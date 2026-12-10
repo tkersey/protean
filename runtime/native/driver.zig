@@ -364,6 +364,7 @@ pub const EndEffect = enum { teardown, release, private };
 pub threadlocal var teardown_faults: if (watching) struct {
     err: anyerror = error.Busy,
     effect: EndEffect = .teardown,
+    requested_teardown: ?Teardown = null,
     times: u32 = 0,
     fired: u32 = 0,
 } else void = if (watching) .{} else {};
@@ -1822,6 +1823,7 @@ pub const Driver = opaque {
     }
     fn tearDown(self: *Driver, teardown: Teardown) !void {
         const owner = self.storage();
+        if (comptime watching) teardown_faults.requested_teardown = teardown;
         try endFault(.teardown);
         switch (teardown) {
             .close => {

@@ -1126,11 +1126,13 @@ fn busySelectionExit(comptime exit: AttemptExit) !void {
     const held = try owner.ledger(omitted_subject.task);
     try std.testing.expectEqual(held.outstanding, chosen.key);
     try std.testing.expect(held.reserved > 0);
+    const pending = namespace.refusals.count;
     switch (exit) {
         .retire => try driver.retire(),
         .discard => try driver.discard(),
         .lose => try driver.lose(),
     }
+    try std.testing.expectEqual(pending + 1, namespace.refusals.count);
     try namespace.barrier();
     try KeyEvents.expect(&.{ .arm, .surrender });
     try std.testing.expectEqual(null, try owner.selection(omitted_subject.task));
@@ -1270,10 +1272,13 @@ test "native_certification. a restarted driver whose surrender fails returns the
 }
 
 var start_fault: u32 = 0;
+var start_service: ?*OwnerService = null;
+var active_on_settle: ?bool = null;
 
 fn failStartRefusal(_: *Store, transition: []const u8) anyerror!void {
     if (evaluator.refusals.fired == 0 or start_fault != 0) return;
     if (!std.mem.eql(u8, transition, "certification.refusal")) return;
+    active_on_settle = start_service.?.active != null;
     start_fault += 1;
     return error.InjectedFault;
 }
@@ -1307,6 +1312,9 @@ test "native_certification. a start refusal whose settlement fails keeps its rec
     defer evaluator.refusals = .{};
     evaluator.refusals = .{ .cause = .producer, .times = 1 };
     start_fault = 0;
+    start_service = &service;
+    defer start_service = null;
+    active_on_settle = null;
     namespace.store.observe_transition = failStartRefusal;
     defer namespace.store.observe_transition = null;
     const id = program.receipt.workspace.?;
@@ -1316,6 +1324,7 @@ test "native_certification. a start refusal whose settlement fails keeps its rec
     );
     try std.testing.expectEqual(1, evaluator.refusals.fired);
     try std.testing.expectEqual(1, start_fault);
+    try std.testing.expectEqual(false, active_on_settle.?);
 }
 
 test "native_certification. an adaptive refusal whose key a writer clears keeps its job" {

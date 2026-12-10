@@ -14212,6 +14212,7 @@ test "root cut refusal: a transient one whose resident fails to tear down fences
         _ = fixture.service.pump(fixture.frame) catch break;
     } else return error.FaultNotReached;
     try std.testing.expectEqual(1, faults.fired);
+    try std.testing.expectEqual(.discard, faults.requested_teardown.?);
     try std.testing.expectEqual(1, injectedFired());
     try std.testing.expect(fixture.namespace.store.fenced);
     const reaper = fixture.service.roots.reaper();
