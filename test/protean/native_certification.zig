@@ -3662,6 +3662,9 @@ fn splitTurn(service: anytype, guest: *evaluator.Program, comptime probationary:
         try std.testing.expectEqual(1, pair.omitted_publications);
         try std.testing.expectEqual(0, pair.mandatory);
     } else {
+        try std.testing.expectEqual(null, used.dropped);
+        try std.testing.expectEqual(1, pair.unchecked);
+        try std.testing.expectEqual(0, pair.overflow);
         try std.testing.expectEqual(1, (try owner.ledger(omitted_subject.task)).opportunities);
         try std.testing.expect(try publishUnderPressure(service, guest, 34, true));
     }
@@ -9639,14 +9642,14 @@ test "native_certification. T-B7 an adaptive key's transient work refusal retrie
     var arena = std.heap.ArenaAllocator.init(parent);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const pair = try probedWorkPair(&owned);
     var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
     defer expectCleanup(namespace.close());
     var service = try owned.service(&namespace);
     defer expectCleanup(service.close(parent));
     const owner = service.certifier.?;
-    const parked = try parkAdaptiveTurn(&service, &owned, scratch, pair);
+    const parked = try parkAdaptiveTurn(&service, &owned, scratch);
     const held = try parkedWork(&service, scratch, parked);
+    const pair = attemptPair(parked.attempt);
     const key = attemptKey(parked.attempt);
     const before = try owner.pairState(pair);
     evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .site = .pump, .times = 2 };
@@ -9678,7 +9681,9 @@ test "native_certification. T-B7 an adaptive key's transient work refusal retrie
     try service.validateWorkspace(scratch, parked.task);
 }
 
-test "native_certification. T-M1 a warm work's dropped slot key has its selection taken" {
+const Tm1Work = enum { suspend_turn, publish_turn, hold, capacity };
+
+fn tm1WorkSlot(path: Tm1Work) !void {
     const parent = std.testing.allocator;
     var owned: Owned = undefined;
     try owned.init(parent);
@@ -9686,90 +9691,248 @@ test "native_certification. T-M1 a warm work's dropped slot key has its selectio
     var arena = std.heap.ArenaAllocator.init(parent);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const pair = try probedWorkPair(&owned);
     var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
     defer expectCleanup(namespace.close());
     var service = try owned.service(&namespace);
     defer expectCleanup(service.close(parent));
     const owner = service.certifier.?;
-    const parked = try parkAdaptiveTurn(&service, &owned, scratch, pair);
+    const parked = if (path == .hold) blk: {
+        const task = (try service.submit(scratch, "parent", .{ 25, 5 })).receipt.task;
+        const program = try workspaceQuestion(&service, scratch, task, true);
+        break :blk try tm1QuestionSlot(&service, scratch, task, program);
+    } else try parkAdaptiveTurn(&service, &owned, scratch);
     const held = try parkedWork(&service, scratch, parked);
     const key = attemptKey(parked.attempt);
     try std.testing.expect(namespace.custody.contains(.{ key.issuer, key.sequence }));
-    evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .site = .pump, .times = 1 };
-    defer evaluator.kosmos_refusals = .{};
-    try pumpWork(&service, scratch, held);
-    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
-    try std.testing.expect(!namespace.store.fenced);
-    const next = try parkedWork(&service, scratch, parked);
-    if (next.outer_operation) |turn| if (turn.attempt) |attempt|
-        try std.testing.expect(!contracts.eql(attemptKey(attempt), key));
+    if (path == .hold) {
+        owner.hold = true;
+        evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .site = .pump, .times = 1 };
+        defer evaluator.kosmos_refusals = .{};
+        try s6cPumpQuantum(&service, scratch, held, 1048576);
+        try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+        owner.hold = false;
+        const next = try parkedWork(&service, scratch, parked);
+        try std.testing.expectEqual(.certification_incomplete, next.blocker.?);
+        try std.testing.expectEqual(null, next.outer_operation);
+        var stage = try certification.request_stage.load(scratch, &namespace.store, .{
+            .task = parked.task,
+            .work = parked.work,
+        }) orelse return error.MissingStagedEvidence;
+        defer stage.deinit();
+        try std.testing.expectEqual(null, stage.value.key);
+        try std.testing.expect(!namespace.store.fenced);
+    } else try tm1Drop(&service, scratch, parked, held, path);
     try namespace.barrier();
     try std.testing.expect(!namespace.custody.contains(.{ key.issuer, key.sequence }));
     if (try owner.selection(parked.task)) |chosen|
         try std.testing.expect(!contracts.eql(chosen.key, key));
     try std.testing.expect(!contracts.eql((try owner.ledger(parked.task)).outstanding, key));
+    if (path == .hold) {
+        try tm1HoldAcquire(&service, parked);
+    } else {
+        const started: Started = if (path == .capacity)
+            try listWork(&service, scratch, parked.task, held.program, 2)
+        else
+            .{ .task = parked.task, .work = parked.work };
+        const following = try parkNextAdaptiveTurn(&service, scratch, started);
+        const fresh = attemptKey(following.attempt);
+        try std.testing.expect(!contracts.eql(fresh, key));
+        try std.testing.expect(contracts.eql((try owner.ledger(parked.task)).outstanding, fresh));
+    }
     try workspace_support.expectKeyLinearity(&service, scratch);
     try service.validateWorkspace(scratch, parked.task);
 }
 
-fn probedWorkPair(owned: *Owned) !certification.Pair {
-    var arena = std.heap.ArenaAllocator.init(owned.parent);
-    defer arena.deinit();
-    const path = try std.fmt.allocPrint(arena.allocator(), "{s}.probe", .{owned.path});
-    var namespace = try native.Namespace.open(owned.parent, std.testing.io, path);
-    defer expectCleanup(namespace.close());
-    var service = try owned.service(&namespace);
-    defer expectCleanup(service.close(owned.parent));
-    return attemptPair((try parkWorkspaceTurn(&service, owned)).attempt);
+fn tm1HoldAcquire(service: *OwnerService, parked: Parked) !void {
+    const owner = service.certifier.?;
+    try std.testing.expect(try owner.currentHold(parked.task));
+    const subject: certification.Subject = .{ .task = parked.task, .work = parked.work };
+    const pair = attemptPair(parked.attempt);
+    const estimate = (try owner.pairState(pair)).estimate;
+    owner.frozen = owner.now() + 1000 * slice_charge;
+    const fresh = try owner.adaptive(subject, pair, estimate, owner.now()) orelse
+        return error.NoAdaptiveSelection;
+    const id = certification.Id.of(fresh);
+    try std.testing.expect(!contracts.eql(id, attemptKey(parked.attempt)));
+    try std.testing.expect(contracts.eql((try owner.ledger(parked.task)).outstanding, id));
+    const chosen = try owner.selection(parked.task) orelse return error.SelectionLost;
+    try std.testing.expect(chosen.has_work != 0);
+    try std.testing.expectEqual(parked.work, chosen.work);
+    try std.testing.expect(contracts.eql(chosen.key, id));
+    const certifier = owner.certifier();
+    try certifier.surrender.?(certifier.context, subject, fresh);
+    try service.namespace.barrier();
 }
 
-fn parkAdaptiveTurn(
+fn tm1Drop(
+    service: *OwnerService,
+    scratch: std.mem.Allocator,
+    parked: Parked,
+    held: native.workspace.Work,
+    path: Tm1Work,
+) !void {
+    const key = attemptKey(parked.attempt);
+    const owner = service.certifier.?;
+    const pair = attemptPair(parked.attempt);
+    const before = try owner.pairState(pair);
+    evaluator.kosmos_refusals = .{
+        .err = if (path == .capacity) error.Capacity else error.OutOfMemory,
+        .site = .pump,
+        .times = if (path == .capacity) 2 else 1,
+    };
+    defer evaluator.kosmos_refusals = .{};
+    try std.testing.expectEqual(key, attemptKey(held.outer_operation.?.attempt.?));
+    {
+        KeyEvents.start();
+        defer KeyEvents.stop();
+        try s6cPumpQuantum(service, scratch, held, if (path == .suspend_turn) 1 else 1048576);
+        var drops: u32 = 0;
+        for (KeyEvents.entries.items) |entry|
+            drops += @intFromBool(entry.event == .drop and contracts.eql(entry.key, key.toKey()));
+        try std.testing.expectEqual(1, drops);
+    }
+    const fires: u32 = if (path == .capacity) 2 else 1;
+    try std.testing.expectEqual(fires, evaluator.kosmos_refusals.fired);
+    try std.testing.expect(!service.namespace.store.fenced);
+    const next = try parkedWork(service, scratch, parked);
+    if (path == .suspend_turn) {
+        const pending = next.outer_operation orelse return error.TurnNotParked;
+        try std.testing.expectEqual(null, pending.attempt);
+        const omission = pending.omission orelse return error.MissingOmission;
+        const dropped = omission.dropped orelse return error.MissingDroppedKey;
+        try std.testing.expect(contracts.eql(certification.Id.of(dropped.key), key));
+        try std.testing.expect(dropped.bytes != 0);
+    } else {
+        if (path == .capacity) {
+            try std.testing.expectEqual(.publication_refused, next.blocker.?);
+            try std.testing.expectEqual(.deterministic, next.cut.?.class.?);
+        } else try std.testing.expectEqual(null, next.outer_operation);
+        const after = try owner.pairState(pair);
+        try std.testing.expectEqual(before.ordinal + 1, after.ordinal);
+        try std.testing.expectEqual(before.overflow + 1, after.overflow);
+        try std.testing.expectEqual(before.omitted_publications, after.omitted_publications);
+        try std.testing.expectEqual(before.omitted_refusals, after.omitted_refusals);
+        const kind = @backingInt(certification.Kind.overflow);
+        var count: u32 = 0;
+        for (try service.namespace.store.certifications(scratch, kind)) |raw| {
+            const row = std.mem.bytesToValue(certification.Overflow, raw);
+            if (!contracts.eql(row.key, key)) continue;
+            const outcome: certification.Outcome = if (path == .capacity)
+                .refusal
+            else
+                .publication;
+            try std.testing.expectEqual(outcome, row.outcome);
+            try std.testing.expectEqual(.adaptive, row.obligation);
+            try std.testing.expectEqual(.evidence_unavailable, row.boundary);
+            try std.testing.expectEqual(after.pair, row.pair);
+            try std.testing.expectEqual(after.ordinal, row.ordinal);
+            try std.testing.expectEqual(held.execution_revision + 1, row.revision);
+            try std.testing.expectEqual(parked.work, row.work);
+            try std.testing.expect(row.bytes != 0);
+            count += 1;
+        }
+        try std.testing.expectEqual(1, count);
+    }
+}
+
+fn tm1QuestionSlot(
+    service: *OwnerService,
+    scratch: std.mem.Allocator,
+    task: [16]u8,
+    program: [32]u8,
+) !Parked {
+    const owner = service.certifier.?;
+    for (0..certification.probation + 2) |i| {
+        owner.frozen = owner.now() + 1000 * slice_charge;
+        const name = try label(scratch, "question-slot", i);
+        const opened = try service.workspaceStart(scratch, name, task, program, &.{}, .{});
+        const id = opened.receipt.workspace.?;
+        const started: Started = .{ .task = task, .work = id };
+        const yielded = try s6cWork(service, scratch, started);
+        try std.testing.expectEqual(.yielded, yielded.outcome_kind);
+        _ = try drain(service);
+        owner.frozen = owner.now() + 1000 * slice_charge;
+        try s6cPumpQuantum(service, scratch, yielded, 1);
+        const held = try s6cWork(service, scratch, started);
+        const pending = held.outer_operation orelse return error.TurnNotParked;
+        if (try owner.selection(task)) |chosen| {
+            const attempt = pending.attempt orelse return error.AttemptNotRetained;
+            try std.testing.expect(chosen.has_work != 0);
+            try std.testing.expectEqual(id, chosen.work);
+            try std.testing.expect(contracts.eql(chosen.key, attemptKey(attempt)));
+            return .{ .task = task, .work = id, .attempt = attempt };
+        }
+        try s6cPumpQuantum(service, scratch, held, 1048576);
+        _ = try drain(service);
+    }
+    return error.NoAdaptiveSelection;
+}
+
+test "native_certification. T-M1 a warm work's dropped slot key has its selection taken" {
+    try tm1WorkSlot(.suspend_turn);
+    try tm1WorkSlot(.publish_turn);
+}
+
+test "native_certification. T-M1 a held work releases its adaptive selection" {
+    try tm1WorkSlot(.hold);
+}
+
+test "native_certification. T-M1 a repeated Capacity records an adaptive work's dropped key" {
+    try tm1WorkSlot(.capacity);
+}
+
+fn warmAdaptiveWork(
     service: *OwnerService,
     owned: *Owned,
     scratch: std.mem.Allocator,
-    pair: certification.Pair,
+) !Started {
+    const owner = service.certifier.?;
+    const parked = try parkWorkspaceTurn(service, owned);
+    const pair = attemptPair(parked.attempt);
+    const warming: Started = .{ .task = parked.task, .work = parked.work };
+    const program = (try parkedWork(service, scratch, parked)).program;
+    for (0..certification.probation + 1) |turn| {
+        _ = try drain(service);
+        const state = try owner.pairState(pair);
+        if (state.compared_publications >= certification.probation) {
+            try std.testing.expectEqual(0, state.pending_publications);
+            owner.frozen = owner.now();
+            return listWork(service, scratch, warming.task, program, 1);
+        }
+        const value = try s6cWork(service, scratch, warming);
+        try std.testing.expect(!value.terminal());
+        try advanceWork(service, scratch, warming, turn);
+    }
+    return error.WorkPairDidNotCompleteProbation;
+}
+
+fn parkAdaptiveTurn(service: *OwnerService, owned: *Owned, scratch: std.mem.Allocator) !Parked {
+    return parkNextAdaptiveTurn(service, scratch, try warmAdaptiveWork(service, owned, scratch));
+}
+
+fn parkNextAdaptiveTurn(
+    service: *OwnerService,
+    scratch: std.mem.Allocator,
+    started: Started,
 ) !Parked {
     const owner = service.certifier.?;
-    const code: certification.Code = .of(pair);
-    const passed: certification.PairState = .{
-        .pair = code,
-        .ordinal = certification.probation,
-        .publications = certification.probation,
-        .compared_publications = certification.probation,
-        .agreements = certification.probation,
-    };
-    try service.namespace.store.begin();
-    try service.namespace.store.putCertification(
-        @backingInt(certification.Kind.pair),
-        std.mem.asBytes(&code),
-        std.mem.asBytes(&passed),
-    );
-    try service.namespace.commit("certification.test-probation");
-    var instant = owner.now();
-    owner.frozen = instant;
-    const started = try startWorkspace(service, owned, scratch);
-    const estimate = (try owner.pairState(pair)).estimate;
-    const subject: certification.Subject = .{ .task = started.task };
-    try std.testing.expectEqual(null, try owner.adaptive(subject, pair, estimate, instant));
-    instant += 100 * slice_charge;
-    owner.frozen = instant;
-    try advanceListWork(service, scratch, started);
-    const parked = parkStartedWorkspaceTurn(service, scratch, started) catch |err| {
-        const work = (try service.workspaceWork(scratch, started.task, started.work)).value;
-        const omission = if (work.outer_operation) |turn| turn.omission else null;
-        const work_subject: certification.Subject = .{ .task = started.task, .work = started.work };
-        const late = try owner.adaptive(work_subject, pair, estimate, instant);
-        std.debug.print("adaptive park: {any} {any} {any}\n", .{
-            omission,
-            try owner.ledger(started.task),
-            late,
-        });
-        return err;
-    };
-    const chosen = try owner.selection(parked.task) orelse return error.NoAdaptiveSelection;
-    try std.testing.expect(contracts.eql(chosen.key, attemptKey(parked.attempt)));
-    return parked;
+    for (0..32) |_| {
+        owner.frozen = owner.now() + 1000 * slice_charge;
+        try s6cPumpQuantum(service, scratch, try s6cWork(service, scratch, started), 1);
+        const held = try s6cWork(service, scratch, started);
+        if (try owner.selection(started.task)) |chosen| {
+            try std.testing.expect(chosen.has_work != 0);
+            try std.testing.expectEqual(started.work, chosen.work);
+            const pending = held.outer_operation orelse return error.TurnNotParked;
+            const attempt = pending.attempt orelse return error.AttemptNotRetained;
+            try std.testing.expect(contracts.eql(chosen.key, attemptKey(attempt)));
+            return .{ .task = started.task, .work = started.work, .attempt = attempt };
+        }
+        try std.testing.expect(!held.terminal());
+        if (held.outer_operation != null) try s6cPumpQuantum(service, scratch, held, 1048576);
+        _ = try drain(service);
+    }
+    return error.NoAdaptiveSelection;
 }
 
 var suspend_fault: struct { armed: bool = false, fired: u32 = 0 } = .{};
@@ -10158,8 +10321,11 @@ fn s6cPumpQuantum(
     work: native.workspace.Work,
     quantum: u64,
 ) !void {
-    const revisions = .{ work.execution_revision, work.control_revision };
-    const operation = try std.fmt.allocPrint(scratch, "s6c-pump-{d}-{d}", revisions);
+    const operation = try std.fmt.allocPrint(scratch, "s6c-pump-{s}-{d}-{d}", .{
+        std.fmt.bytesToHex(work.id, .lower),
+        work.execution_revision,
+        work.control_revision,
+    });
     _ = service.workspacePump(scratch, operation, work.task, .{
         .expected = .{
             .work = try workspace_support.workspaceRef(scratch, .work, work.id),
@@ -10317,10 +10483,69 @@ test "native_certification. L6 no refusal escapes the pump: work and work-start 
     try std.testing.expectEqual(0, failed);
 }
 
+fn s6cGuardRefusal(cell: fair.S6cCell) !void {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var roots: [1][32]u8 = .{@splat(0)};
+    const started = try guardedQuestion(&service, a, &roots);
+    for (0..16) |round| {
+        const pending = try s6cWork(&service, a, started);
+        if (pending.guard.?.candidate_segment != null) break;
+        _ = try pumpGuarded(&service, a, started, try label(a, "candidate", round), 1048576);
+    } else return error.CandidateSegmentMissing;
+    const quantum: u64 = switch (cell.site) {
+        .copy, .retain, .runtime => 1,
+        else => 1048576,
+    };
+    evaluator.kosmos_refusals = cell.injection();
+    defer evaluator.kosmos_refusals = .{};
+    const result = pumpGuarded(&service, a, started, "guard-refusal", quantum);
+    if (result) |_| {} else |err| if (err != error.PublicationRefused) return err;
+    try std.testing.expectEqual(cell.fires(), evaluator.kosmos_refusals.fired);
+    try std.testing.expect(!namespace.store.fenced);
+    const refused = try s6cWork(&service, a, started);
+    try fair.s6cExpectRecord(refused.cut, cell);
+    evaluator.kosmos_refusals = .{};
+    if (cell.expect() == .deterministic) {
+        try std.testing.expectEqual(.publication_refused, refused.blocker.?);
+    } else {
+        const next = try pumpGuarded(&service, a, started, "guard-retry", 1048576);
+        try std.testing.expect(next.execution_revision > refused.execution_revision);
+        try std.testing.expectEqual(null, next.cut);
+        try std.testing.expectEqual(.agreed, next.guard.?.disposition);
+    }
+    try service.validateWorkspace(a, started.task);
+}
+
+test "native_certification. L6 no refusal escapes the pump: guarded reference calls" {
+    const sites = [_]evaluator.RefusalSite{
+        .advance, .pump, .retain, .copy, .publish, .observe, .runtime,
+    };
+    var failed: u32 = 0;
+    for (fair.s6c_faults) |fault| for (sites) |site| {
+        const cell: fair.S6cCell = .{ .site = site, .fault = fault };
+        s6cGuardRefusal(cell) catch |err| {
+            cell.report("guard", err);
+            failed += 1;
+        };
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
 var s6c_adaptive: struct {
     cell: ?fair.S6cFenceCell = null,
     owner: ?*certification.Owner = null,
     task: [16]u8 = @splat(0),
+    work: ?[32]u8 = null,
     selected: u32 = 0,
 } = .{};
 
@@ -10329,6 +10554,8 @@ fn s6cAdaptiveTransition(store: *Store, transition: []const u8) anyerror!void {
     const cell = held.cell orelse return;
     if (held.selected == 0 and std.mem.eql(u8, transition, "certification.selection")) {
         const chosen = try held.owner.?.selection(held.task) orelse return error.MissingSelection;
+        try std.testing.expectEqual(@intFromBool(held.work != null), chosen.has_work);
+        if (held.work) |id| try std.testing.expectEqual(id, chosen.work);
         held.selected += 1;
         fair.s6c_step_b.key = .{ chosen.key.issuer, chosen.key.sequence };
         cell.inject();
@@ -10392,6 +10619,16 @@ fn s6cL9Adaptive(cell: fair.S6cFenceCell) !void {
         if (fair.S6cFenceCell.faulted() != 0) return error.FaultSwallowed;
         if (finished) return error.NoAdaptiveSelection;
     } else return error.FaultNotReached;
+    try s6cCheckAdaptive(&service, scratch, cell, stopped);
+}
+
+fn s6cCheckAdaptive(
+    service: anytype,
+    scratch: std.mem.Allocator,
+    cell: fair.S6cFenceCell,
+    stopped: anyerror,
+) !void {
+    const namespace = service.namespace;
     try std.testing.expectEqual(s6cAdaptiveStopped(cell), stopped);
     const step = fair.s6c_step_b;
     try std.testing.expectEqual(1, s6c_adaptive.selected);
@@ -10407,10 +10644,66 @@ fn s6cL9Adaptive(cell: fair.S6cFenceCell) !void {
     try namespace.barrier();
     try std.testing.expect(!namespace.custody.contains(step.key.?));
     try std.testing.expectEqual(0, namespace.refusals.count);
-    try workspace_support.expectKeyLinearity(&service, scratch);
+    try workspace_support.expectKeyLinearity(service, scratch);
+}
+
+fn s6cL9AdaptiveWork(cell: fair.S6cFenceCell) !void {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const started = try warmAdaptiveWork(&service, &owned, scratch);
+    _ = try drain(&service);
+    const owner = service.certifier.?;
+    s6c_adaptive = .{ .cell = cell, .owner = owner, .task = started.task, .work = started.work };
+    defer s6c_adaptive = .{};
+    defer fair.s6cClearFence();
+    fair.s6c_step_b.namespace = &namespace;
+    namespace.store.observe_transition = s6cAdaptiveTransition;
+    defer namespace.store.observe_transition = null;
+    const stopped = for (0..32) |turn| {
+        owner.frozen = owner.now() + 1000 * slice_charge;
+        const work = try s6cWork(&service, scratch, started);
+        if (work.terminal()) return error.NoAdaptiveSelection;
+        const command: native.workspace.Command = if (cell.cancelling)
+            .{ .cancel = .{ .bytes = "stop" } }
+        else
+            .advance;
+        _ = service.workspaceControl(
+            scratch,
+            try label(scratch, "adaptive-work-control", turn),
+            started.task,
+            started.work,
+            work.execution_revision,
+            work.control_revision,
+            command,
+        ) catch |err| {
+            if (err == error.PublicationRefused and fair.s6c_step_b.seen == 1)
+                break error.Unfaulted;
+            break err;
+        };
+        if (cell.failure == .none and fair.s6c_step_b.seen != 0) break error.Unfaulted;
+        if (fair.S6cFenceCell.faulted() != 0) return error.FaultSwallowed;
+    } else return error.FaultNotReached;
+    try s6cCheckAdaptive(&service, scratch, cell, stopped);
 }
 
 test "native_certification. L9 the fence matrix: adaptive root cells and T-N1" {
+    try s6cAdaptiveMatrix(s6cL9Adaptive, "root");
+}
+
+test "native_certification. L9 the fence matrix: adaptive work cells" {
+    try s6cAdaptiveMatrix(s6cL9AdaptiveWork, "work");
+}
+
+fn s6cAdaptiveMatrix(comptime check: anytype, subject: []const u8) !void {
     var failed: u32 = 0;
     const classes = [_]fair.S6cClass{ .kosmos_transient, .kosmos_deterministic, .owner_certified };
     for (classes) |class| for ([_]fair.S6cFailure{ .record, .teardown, .none }) |failure| {
@@ -10421,8 +10714,8 @@ test "native_certification. L9 the fence matrix: adaptive root cells and T-N1" {
                 .cancelling = cancelling,
                 .key = .adaptive,
             };
-            s6cL9Adaptive(cell) catch |err| {
-                cell.report("root", err);
+            check(cell) catch |err| {
+                cell.report(subject, err);
                 failed += 1;
             };
         }

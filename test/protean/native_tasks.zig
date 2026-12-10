@@ -16145,7 +16145,7 @@ fn s6cRootReach(fixture: *ControllerMicroprogressFixture, id: [16]u8, cell: S6cC
                 _ = try fixture.service.pump(frame);
             } else return error.FaultNotReached;
         },
-        .snapshot, .observe, .capsule, .take => return error.FaultNotReached,
+        .snapshot, .observe, .capsule, .take, .executing_pair => return error.FaultNotReached,
     }
 }
 
@@ -16597,12 +16597,24 @@ test "root cut refusal: L9 the fence matrix: root and admission cells" {
     try std.testing.expectEqual(0, failed);
 }
 
-const S6cDrop = enum { continuing, slot_key, slot_report, fresh, capacity, restart, pair_change };
+const S6cDrop = enum {
+    continuing,
+    slot_key,
+    slot_report,
+    fresh,
+    capacity,
+    restart,
+    pair_change,
+    pair_change_refusal,
+    unpaired_refusal,
+};
 
 const S6cOmitted = struct {
     rows: usize = 0,
+    bytes: u64 = 0,
     outcome: ?native.certification.Outcome = null,
     key: ?native.certification.Key = null,
+    pair: ?native.certification.Pair = null,
 };
 
 fn s6cOmitted(fixture: *ControllerMicroprogressFixture, id: [16]u8) !S6cOmitted {
@@ -16613,13 +16625,20 @@ fn s6cOmitted(fixture: *ControllerMicroprogressFixture, id: [16]u8) !S6cOmitted 
         if (!contracts.eql(row.task, id)) continue;
         try std.testing.expect(row.bytes > 0);
         found.rows += 1;
+        found.bytes = row.bytes;
         found.outcome = row.outcome;
         found.key = row.key.toKey();
+        found.pair = row.pair.toPair();
     }
     return found;
 }
 
-const S6cDropped = struct { id: [16]u8, key: ?native.certification.Key = null };
+const S6cDropped = struct {
+    id: [16]u8,
+    bytes: ?u64 = null,
+    key: ?native.certification.Key = null,
+    pair: ?native.certification.Pair = null,
+};
 
 fn s6cCarried(fixture: *ControllerMicroprogressFixture, case: S6cDrop) !S6cDropped {
     try legacyOwner(fixture);
@@ -16633,7 +16652,8 @@ fn s6cCarried(fixture: *ControllerMicroprogressFixture, case: S6cDrop) !S6cDropp
     clearInjections();
     var row = try rootRow(&fixture.namespace, fixture.frame, id);
     const carried = row.pending.?.omission.?;
-    if (case == .pair_change) {
+    const changed = case == .pair_change or case == .pair_change_refusal;
+    if (changed) {
         row.pending.?.omission.?.pair.code = @splat(0x5c);
         const store = &fixture.namespace.store;
         try store.begin();
@@ -16642,9 +16662,25 @@ fn s6cCarried(fixture: *ControllerMicroprogressFixture, case: S6cDrop) !S6cDropp
         try fixture.namespace.commit("test.s6c-pair-change");
     }
     if (case == .restart) try restartOwner(fixture);
-    if (case != .restart) evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 1 };
+    if (case == .unpaired_refusal) {
+        const support = @import("workspace_test_support.zig");
+        const prepared = fixture.service.roots.source().prepared;
+        try support.requireUnpairedReference(&fixture.service, prepared);
+    }
+    if (case != .restart) evaluator.kosmos_refusals = .{
+        .err = if (case == .pair_change_refusal or case == .unpaired_refusal)
+            error.Capacity
+        else
+            error.Busy,
+        .times = 1,
+    };
     try resumeParked(&fixture.service, fixture.frame, id);
-    return .{ .id = id, .key = carried.dropped.?.key };
+    return .{
+        .id = id,
+        .key = carried.dropped.?.key,
+        .bytes = carried.dropped.?.bytes,
+        .pair = if (changed) carried.pair else null,
+    };
 }
 
 fn s6cDropCase(case: S6cDrop) !void {
@@ -16661,7 +16697,12 @@ fn s6cDropCase(case: S6cDrop) !void {
             evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .times = 2 };
             break :fresh .{ .id = fixture.submitted.receipt.task };
         },
-        .slot_report, .restart, .pair_change => try s6cCarried(&fixture, case),
+        .slot_report,
+        .restart,
+        .pair_change,
+        .pair_change_refusal,
+        .unpaired_refusal,
+        => try s6cCarried(&fixture, case),
     };
     const id = dropped.id;
     const held: ?HeldAttempt = switch (case) {
@@ -16673,11 +16714,22 @@ fn s6cDropCase(case: S6cDrop) !void {
     const omitted = try s6cOmitted(&fixture, id);
     switch (case) {
         .slot_key, .fresh => try std.testing.expectEqual(0, omitted.rows),
-        .capacity => {
+        .unpaired_refusal => {
+            try std.testing.expectEqual(.publication_refused, settled.blocker.?);
+            const row = try rootRow(&fixture.namespace, fixture.frame, id);
+            try std.testing.expectEqual(null, row.cut.?.pair);
+            try std.testing.expectEqual(0, omitted.rows);
+            const saved = row.pending.?.omission orelse return error.MissingOmission;
+            try std.testing.expect(contracts.eql(dropped.key.?, saved.dropped.?.key));
+            try std.testing.expectEqual(dropped.bytes.?, saved.dropped.?.bytes);
+            try fixture.service.validateWorkspace(fixture.frame, id);
+        },
+        .capacity, .pair_change_refusal => {
             try std.testing.expectEqual(.publication_refused, settled.blocker.?);
             try std.testing.expectEqual(1, omitted.rows);
             try std.testing.expectEqual(.refusal, omitted.outcome.?);
-            try std.testing.expect(contracts.eql(held.?.key.toKey(), omitted.key.?));
+            const key = dropped.key orelse held.?.key.toKey();
+            try std.testing.expect(contracts.eql(key, omitted.key.?));
         },
         .continuing, .slot_report, .restart, .pair_change => {
             try std.testing.expectEqual(1, settled.execution_revision);
@@ -16687,6 +16739,9 @@ fn s6cDropCase(case: S6cDrop) !void {
             try std.testing.expect(contracts.eql(key, omitted.key.?));
         },
     }
+    if (dropped.pair) |pair| try std.testing.expect(contracts.eql(pair, omitted.pair.?));
+    if (dropped.bytes) |bytes| if (omitted.rows != 0)
+        try std.testing.expectEqual(bytes, omitted.bytes);
 }
 
 test "root cut refusal: L3 a dropped capture is reported exactly once" {

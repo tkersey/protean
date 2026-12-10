@@ -133,7 +133,9 @@ pub fn refused(record: state.CutRecord, value: Refused, cancel: bool) state.CutR
             next.reason = .{};
         },
     }
-    if (value.pair) |pair| next.pair = pairOf(pair);
+    if (value.pair) |pair| {
+        next.pair = pairOf(pair);
+    } else if (value.settles()) next.pair = null;
     return next;
 }
 
@@ -304,6 +306,9 @@ pub fn cleanupRecorded(
 pub fn settledTurn(record: state.CutRecord, turn: ?state.OuterOperation) ?state.OuterOperation {
     var kept = turn orelse return null;
     if (record.class == .transient) return kept;
+    if (kept.omission) |report| {
+        if (report.dropped != null and record.pair == null) return kept;
+    }
     kept.attempt = null;
     kept.omission = null;
     return kept;

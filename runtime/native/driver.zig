@@ -156,6 +156,7 @@ pub const RefusalSite = enum {
     observe,
     capsule,
     take,
+    executing_pair,
 };
 pub threadlocal var kosmos_refusals: if (watching) struct {
     err: kosmos.Error = error.Busy,
@@ -365,11 +366,13 @@ pub threadlocal var teardown_faults: if (watching) struct {
     err: anyerror = error.Busy,
     effect: EndEffect = .teardown,
     requested_teardown: ?Teardown = null,
+    after: ?*const u32 = null,
     times: u32 = 0,
     fired: u32 = 0,
 } else void = if (watching) .{} else {};
 fn endFault(effect: EndEffect) !void {
     if (comptime watching) if (teardown_faults.times != 0 and teardown_faults.effect == effect) {
+        if (teardown_faults.after) |counter| if (counter.* == 0) return;
         teardown_faults.times -= 1;
         teardown_faults.fired += 1;
         return teardown_faults.err;
@@ -1401,20 +1404,36 @@ pub const Driver = opaque {
     }
     fn refusal(self: *Driver, resolved: kosmos.Resolved) !Refused {
         const owner = self.storage();
-        const pair = owner.attempt.pair() orelse try self.executingPair();
         var origin = resolved;
-        const settles = Failure.of(resolved.failure).settles();
-        const settlement = if (settles) try self.settle(pair, &origin) else null;
+        const carried = owner.attempt.pair();
+        const measured = owner.attempt == .dropped and owner.attempt.dropped.started;
+        const pair = if (carried == null or (measured and Failure.of(origin.failure).settles()))
+            try self.executingPair(&origin)
+        else
+            carried;
+        const settlement = if (Failure.of(origin.failure).settles())
+            try self.settle(pair, &origin)
+        else
+            null;
         return .{
             .origin = .{ .kosmos = .{ .err = origin.failure, .reason = origin.reason } },
             .pair = pair,
             .settlement = settlement,
         };
     }
-    fn executingPair(self: *Driver) !?Certification.Pair {
+    fn executingPair(self: *Driver, origin: *kosmos.Resolved) !?Certification.Pair {
         const owner = self.storage();
         if (owner.owned == null) return null;
-        if (try formOf(owner.host(), owner.resident) != .core) return null;
+        return self.readExecutingPair() catch |err| {
+            const lookup = kosmos.resolve(err);
+            try hostFault(lookup.failure);
+            if (Failure.of(lookup.failure).transient()) origin.* = lookup;
+            return null;
+        };
+    }
+    fn readExecutingPair(self: *Driver) kosmos.Failure!?Certification.Pair {
+        try injected(.executing_pair);
+        const owner = self.storage();
         return Certification.executing(owner.host(), owner.resident);
     }
     fn settle(self: *Driver, pair: ?Certification.Pair, origin: *kosmos.Resolved) !?Settlement {
@@ -1427,7 +1446,8 @@ pub const Driver = opaque {
             },
             .handed => return null,
             .unselected, .dropped => {
-                const omitted = owner.attempt.omission().?;
+                var omitted = owner.attempt.omission().?;
+                omitted.pair = pair orelse return null;
                 owner.attempt = .none;
                 return .{ .missing = omitted };
             },
@@ -3315,6 +3335,23 @@ test "T-B13 a finish whose program release fails returns the error and resumes" 
     try std.testing.expect(!driver.live() and !driver.ending());
 }
 
+fn expectBusyPairRead(driver: *Driver, omission: Omission) !void {
+    const prior = kosmos_refusals;
+    defer kosmos_refusals = prior;
+    kosmos_refusals = .{ .err = error.Busy, .site = .executing_pair, .times = 1 };
+    var runs: u32 = 0;
+    const site: FailingSite = .{ .err = error.Capacity, .runs = &runs };
+    const outcome = try driver.call(FailingSite.run, .{site});
+    try std.testing.expect(outcome == .refused);
+    const refused = outcome.refused;
+    try std.testing.expectEqual(1, runs);
+    try std.testing.expectEqual(1, kosmos_refusals.fired);
+    try std.testing.expectEqual(error.Busy, refused.cause());
+    try std.testing.expect(!refused.settles());
+    try std.testing.expectEqual(null, refused.settlement);
+    try std.testing.expectEqual(omission, driver.omission().?);
+}
+
 test "a take that runs out of memory drops the capture and its omission settles once on the retry" {
     const a = std.testing.allocator;
     const image = try yieldingImage();
@@ -3369,6 +3406,7 @@ test "a take that runs out of memory drops the capture and its omission settles 
     try std.testing.expect(dropped.bytes != 0);
     try driver.arm();
     try std.testing.expectEqual(omission, driver.omission().?);
+    try expectBusyPairRead(driver, omission);
     const retried = try driver.call(FailingSite.run, .{semantic});
     try std.testing.expectEqual(2, runs);
     try std.testing.expectEqual(1, kosmos_refusals.fired);

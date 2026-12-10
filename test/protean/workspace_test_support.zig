@@ -285,6 +285,22 @@ pub fn fixtureManifest(
     }, .{});
 }
 
+pub fn requireUnpairedReference(service: anytype, prepared: native.kosmos.Prepared) !void {
+    const owner = service.certifier.?;
+    const Cert = native.kosmos.Diagnostics.Certification;
+    var pair = try Cert.planned(owner.host, prepared) orelse return error.PairNotPlanned;
+    for (0..2) |_| {
+        try service.namespace.store.begin();
+        errdefer service.namespace.store.rollback();
+        try owner.importFence(pair, .{});
+        try service.namespace.commit("certification.test-unpaired-reference");
+        try std.testing.expect(try owner.fenced(pair));
+        pair = try Cert.planned(owner.host, prepared) orelse return;
+        try std.testing.expect(!try owner.fenced(pair));
+    }
+    return error.ReferenceNotSelected;
+}
+
 pub fn expectKeyLinearity(service: anytype, a: std.mem.Allocator) !void {
     const slots = try committedSlotKeys(service, a);
     defer a.free(slots);

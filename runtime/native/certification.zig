@@ -2790,7 +2790,7 @@ pub const Owner = struct {
             false;
         const selected = try self.takeSelection(
             subject,
-            if (capture) |attempt| attempt.key else null,
+            arrival.key(),
             if (outcome == .publication) .publication else .attempt,
             if (adaptive_capture) .queue else .surrender,
         );
@@ -2813,8 +2813,9 @@ pub const Owner = struct {
                 probationary,
                 if (adaptive_capture) selected else null,
             );
-        } else if (probationary) {
-            try self.omitMissing(&value, subject, revision, outcome, pair, arrival.missing);
+        } else if (probationary or arrival.missing.dropped != null) {
+            const obligation: Obligation = if (probationary) .probation else .adaptive;
+            try self.omitMissing(&value, subject, revision, outcome, obligation, arrival.missing);
         } else value.unchecked += 1;
         try self.put(.pair, std.mem.asBytes(&value.pair), value);
         if (outcome == .publication)
@@ -2832,7 +2833,7 @@ pub const Owner = struct {
         subject: Subject,
         revision: u64,
         outcome: Outcome,
-        pair: Pair,
+        obligation: Obligation,
         missing: Missing,
     ) !void {
         const reason: @FieldType(Overflow, "boundary") = switch (missing.reason) {
@@ -2842,12 +2843,12 @@ pub const Owner = struct {
         };
         const dropped: ?Capture = if (missing.dropped) |lost| .{
             .key = lost.key,
-            .pair = pair,
+            .pair = value.pair.toPair(),
             .bytes = lost.bytes,
             .record = .omitted,
         } else null;
         const estimate = value.estimate;
-        try self.omit(value, subject, revision, outcome, .probation, dropped, estimate, reason);
+        try self.omit(value, subject, revision, outcome, obligation, dropped, estimate, reason);
     }
 
     fn oblige(
