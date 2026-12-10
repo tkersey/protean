@@ -4395,7 +4395,7 @@ fn refuseFirstTurnCauses(
     evaluator.outcomes = .{ .kind = .undecodable, .times = 1 };
     const undecodable = service.submit(a, "undecodable-first-turn", .{ .bytes = "first" });
     try std.testing.expectError(error.PublicationRefused, undecodable);
-    try expectCutRefusal(&service.scheduling, "InvalidEncoding");
+    try expectCutRefusal(&service.scheduling, "Truncated");
     try std.testing.expectEqual(1, evaluator.outcomes.fired);
     try std.testing.expect(!service.namespace.store.fenced);
     try std.testing.expect(service.active == null);
@@ -12322,11 +12322,13 @@ fn publicationFaultSettledDrive(fixture: *FairSchedulingFixture, id: [16]u8) !vo
     try std.testing.expect(!fixture.namespace.store.fenced);
     var after = try fixture.service.task(fixture.frame, id);
     defer after.deinit();
-    try std.testing.expectEqual(before.value.revision, after.value.revision);
+    try std.testing.expectEqual(before.value.revision + 1, after.value.revision);
+    try std.testing.expectEqual(before.value.execution_revision, after.value.execution_revision);
     try std.testing.expectEqualDeep(pending, try fairOccurrence(fixture, id));
     const refusal = (try rootRow(&fixture.namespace, fixture.frame, id)).cut.?;
     try std.testing.expectEqual(1, refusal.refusals);
     try std.testing.expectEqual(.transient, refusal.class.?);
+    try std.testing.expectEqualStrings("Busy", refusal.@"error".text());
     try fixture.service.park(fixture.frame);
 }
 
