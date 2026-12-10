@@ -5411,7 +5411,7 @@ fn progressKeepsRefusal(fixture: anytype) !void {
     try std.testing.expectEqual(record.refusals, kept.refusals);
     try std.testing.expectEqual(record.class, kept.class);
     try std.testing.expectEqual(record.premises, kept.premises);
-    try std.testing.expectEqualStrings("Busy", kept.@"error".text());
+    try std.testing.expectEqualStrings("Busy", try kept.@"error".text());
     try std.testing.expectEqual(0, kept.reopens);
     try service.validateWorkspace(a, sliced.task);
 }
@@ -5938,7 +5938,7 @@ fn refusedGuardCut(fixture: anytype) !void {
     defer refusals.* = .{};
     const blocked = try pumpGuardRefused(service, a, task, id, refusals);
     try std.testing.expectEqual(.deterministic, blocked.cut.?.class.?);
-    try std.testing.expectEqualStrings("InvalidInput", blocked.cut.?.@"error".text());
+    try std.testing.expectEqualStrings("InvalidInput", try blocked.cut.?.@"error".text());
     try std.testing.expect(blocked.guard.?.candidate_segment != null);
     try std.testing.expectEqual(1, refusals.fired);
     try service.validateWorkspace(a, task);
@@ -6087,7 +6087,7 @@ fn capacityWork(fixture: anytype) !void {
     outcomes.* = .{ .kind = .needs_capacity, .times = 1 };
     const work = try pumpRefused(service, a, task, id);
     try std.testing.expectEqual(.deterministic, work.cut.?.class.?);
-    try std.testing.expectEqualStrings("Capacity", work.cut.?.@"error".text());
+    try std.testing.expectEqualStrings("Capacity", try work.cut.?.@"error".text());
     try std.testing.expect(!service.namespace.store.fenced);
     try std.testing.expectEqual(1, outcomes.fired);
     try service.validateWorkspace(a, task);
@@ -6116,7 +6116,7 @@ fn scopedTransientWork(fixture: anytype) !void {
     const work = (try service.workspaceWork(a, sliced.task, sliced.work)).value;
     try std.testing.expectEqual(null, work.blocker);
     try std.testing.expectEqual(.transient, work.cut.?.class.?);
-    try std.testing.expectEqualStrings("Busy", work.cut.?.@"error".text());
+    try std.testing.expectEqualStrings("Busy", try work.cut.?.@"error".text());
     _ = try pumpFinished(service, a, sliced.task, sliced.work, 256);
     try service.validateWorkspace(a, sliced.task);
 }
@@ -20267,7 +20267,7 @@ fn reconstructionBootRefused(fixture: anytype, frame: std.mem.Allocator, current
         const row = try reconstructionRecord(Succession, fixture, frame, kind, id);
         try std.testing.expectEqual(attempt, row.cut.?.refusals);
         try std.testing.expectEqual(.transient, row.cut.?.class.?);
-        try std.testing.expectEqualStrings("Busy", row.cut.?.@"error".text());
+        try std.testing.expectEqualStrings("Busy", try row.cut.?.@"error".text());
         var task = try fixture.service.task(frame, fixture.task);
         defer task.deinit();
         try std.testing.expectEqual(null, task.value.blocker);
@@ -24923,7 +24923,7 @@ fn reconstructionRetainedResidual(fixture: anytype, frame: std.mem.Allocator) !v
     const residual = try reconstructionRecord(Residual, fixture, frame, "controller_residual", id);
     const record = residual.cut.?;
     try std.testing.expectEqual(.transient, record.class.?);
-    try std.testing.expectEqualStrings("OutOfMemory", record.@"error".text());
+    try std.testing.expectEqualStrings("OutOfMemory", try record.@"error".text());
     try std.testing.expect(record.cancel);
     try std.testing.expect(!residual.cancellation_applied);
     try std.testing.expectEqual(null, residual.blocker);
@@ -25626,7 +25626,8 @@ fn s6cExpectRecord(record: anytype, cell: S6cCell) !void {
         .transient, .deterministic => |class| {
             const held = record orelse return error.MissingRefusalRecord;
             try std.testing.expectEqualStrings(@tagName(class), @tagName(held.class.?));
-            try std.testing.expectEqualStrings(@errorName(cell.fault.err), held.@"error".text());
+            const name = try held.@"error".text();
+            try std.testing.expectEqualStrings(@errorName(cell.fault.err), name);
         },
     }
 }

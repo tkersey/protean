@@ -4379,7 +4379,7 @@ fn refuseOversizeResult(
     try std.testing.expect(!service.namespace.store.fenced);
     const refusal = (try rootRow(service.namespace, a, accepted.receipt.task)).cut.?;
     try std.testing.expectEqual(.deterministic, refusal.class.?);
-    try std.testing.expectEqualStrings("Capacity", refusal.@"error".text());
+    try std.testing.expectEqualStrings("Capacity", try refusal.@"error".text());
 }
 
 test "T-B12 an admission's first turn is refused through the cut decision's closed set" {
@@ -4418,9 +4418,9 @@ fn refuseFirstTurnCauses(
 
 fn expectCutRefusal(scheduling: anytype, cause: []const u8) !void {
     const record = scheduling.cut_refusal;
-    try std.testing.expectEqualStrings(cause, record.@"error".text());
+    try std.testing.expectEqualStrings(cause, try record.@"error".text());
     try std.testing.expectEqual(.deterministic, record.class.?);
-    try std.testing.expectEqualStrings("", record.reason.text());
+    try std.testing.expectEqualStrings("", try record.reason.text());
     try std.testing.expect(scheduling.cut_cancel_refused);
 }
 
@@ -11006,7 +11006,7 @@ const ControllerMicroprogressFixture = struct {
         const id = self.retry.receipt.task;
         const refusal = (try rootRow(&self.destination, self.frame, id)).cut.?;
         try std.testing.expectEqual(.transient, refusal.class.?);
-        try std.testing.expectEqualStrings("OutOfMemory", refusal.@"error".text());
+        try std.testing.expectEqualStrings("OutOfMemory", try refusal.@"error".text());
         self.failing.fail_index = std.math.maxInt(usize);
         self.failing.resize_fail_index = std.math.maxInt(usize);
         for (0..64) |_| {
@@ -12285,7 +12285,7 @@ fn faultSettledDrive(
 fn retryRefusedDrive(fixture: *FairSchedulingFixture, id: [16]u8) !void {
     const refusal = (try rootRow(&fixture.namespace, fixture.frame, id)).cut.?;
     try std.testing.expectEqual(.transient, refusal.class.?);
-    try std.testing.expectEqualStrings("OutOfMemory", refusal.@"error".text());
+    try std.testing.expectEqualStrings("OutOfMemory", try refusal.@"error".text());
     for (0..64) |_| {
         RootDriveProbe.fired = false;
         for (fixture.service.runnable.items(.until)) |*until| until.* = 0;
@@ -12328,7 +12328,7 @@ fn publicationFaultSettledDrive(fixture: *FairSchedulingFixture, id: [16]u8) !vo
     const refusal = (try rootRow(&fixture.namespace, fixture.frame, id)).cut.?;
     try std.testing.expectEqual(1, refusal.refusals);
     try std.testing.expectEqual(.transient, refusal.class.?);
-    try std.testing.expectEqualStrings("Busy", refusal.@"error".text());
+    try std.testing.expectEqualStrings("Busy", try refusal.@"error".text());
     try fixture.service.park(fixture.frame);
 }
 
@@ -13299,6 +13299,25 @@ fn expectRefusalJson(
     try std.testing.expectEqualStrings("", get(value, "reason").?.string);
 }
 
+test "root cut refusal: both stored names must fit their fixed fields" {
+    const Cut = native.testing.state.CutRecord;
+    const Name = native.testing.state.CutName;
+    const limit = @typeInfo(@FieldType(Name, "bytes")).array.len;
+    const text: [limit]u8 = @splat('x');
+    var cut: Cut = .{ .premises = @splat(0) };
+    try cut.validateNames();
+    cut.@"error" = .of(&text);
+    cut.reason = .of(&text);
+    try cut.validateNames();
+    try std.testing.expectEqualSlices(u8, &text, try cut.@"error".text());
+    try std.testing.expectEqualSlices(u8, &text, try cut.reason.text());
+    inline for (.{ "error", "reason" }) |field| {
+        var candidate = cut;
+        @field(candidate, field).len = limit + 1;
+        try std.testing.expectError(error.InvalidArchive, candidate.validateNames());
+    }
+}
+
 test "root cut refusal: the reason Kosmos recorded survives the failure arm" {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
@@ -13311,7 +13330,7 @@ test "root cut refusal: the reason Kosmos recorded survives the failure arm" {
     const blocked = try settleRefusal(&fixture, id);
     try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
     const refusal = (try rootRow(&fixture.namespace, frame, id)).cut.?;
-    try std.testing.expectEqualStrings(recorded, refusal.reason.text());
+    try std.testing.expectEqualStrings(recorded, try refusal.reason.text());
     var client: native.client.Client(FairTypes) = .{ .service = &fixture.service };
     var params = native.json.object();
     const hex = try frame.dupe(u8, &std.fmt.bytesToHex(id, .lower));
@@ -13623,7 +13642,7 @@ test "root cut refusal: a transient refusal at the restore's adopt retries under
     try std.testing.expectEqual(1, injectedFired());
     try std.testing.expectEqual(1, cut.refusals);
     try std.testing.expectEqual(.transient, cut.class.?);
-    try std.testing.expectEqualStrings("Busy", cut.@"error".text());
+    try std.testing.expectEqualStrings("Busy", try cut.@"error".text());
     const parked = (try rootRow(&fixture.namespace, fixture.frame, id)).pending.?.attempt.?;
     try std.testing.expectEqual(held.key.issuer, parked.issuer);
     try std.testing.expectEqual(held.key.sequence, parked.sequence);
@@ -13645,7 +13664,7 @@ test "root cut refusal: a deterministic refusal at the restore's adopt blocks an
     try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
     const row = try rootRow(&fixture.namespace, fixture.frame, id);
     try std.testing.expectEqual(.deterministic, row.cut.?.class.?);
-    try std.testing.expectEqualStrings("InvalidInput", row.cut.?.@"error".text());
+    try std.testing.expectEqualStrings("InvalidInput", try row.cut.?.@"error".text());
     try std.testing.expectEqual(null, row.pending.?.attempt);
     const owner = fixture.service.certifier.?;
     const after = try owner.pairState(held.pair);
@@ -15494,7 +15513,7 @@ fn s6bParkedRefusal(site: evaluator.RefusalSite, err: kosmos.Error, times: u32) 
     const row = try rootRow(&fixture.namespace, fixture.frame, id);
     const record = row.cut.?;
     try std.testing.expectEqual(.transient, record.class.?);
-    try std.testing.expectEqualStrings(@errorName(err), record.@"error".text());
+    try std.testing.expectEqualStrings(@errorName(err), try record.@"error".text());
     try std.testing.expect(contracts.eql(parked.pending, row.pending));
     clearInjections();
     var refused = try fixture.service.task(fixture.frame, id);
@@ -16120,7 +16139,8 @@ pub fn s6cExpectRecord(record: anytype, cell: S6cCell) !void {
         .transient, .deterministic => |class| {
             const held = record orelse return error.MissingRefusalRecord;
             try std.testing.expectEqualStrings(@tagName(class), @tagName(held.class.?));
-            try std.testing.expectEqualStrings(@errorName(cell.fault.err), held.@"error".text());
+            const name = try held.@"error".text();
+            try std.testing.expectEqualStrings(@errorName(cell.fault.err), name);
         },
     }
 }
@@ -16185,9 +16205,9 @@ fn s6cL6Root(cell: S6cCell) !void {
 
 pub fn expectFirstRefusal(scheduling: anytype, cell: S6cCell) !void {
     const record = scheduling.cut_refusal;
-    try std.testing.expectEqualStrings(@errorName(cell.fault.err), record.@"error".text());
+    try std.testing.expectEqualStrings(@errorName(cell.fault.err), try record.@"error".text());
     try std.testing.expectEqualStrings(@tagName(cell.expect()), @tagName(record.class.?));
-    try std.testing.expect(record.reason.text().len != 0);
+    try std.testing.expect((try record.reason.text()).len != 0);
     try std.testing.expectEqual(1, record.refusals);
     try std.testing.expect(scheduling.cut_cancel_refused);
 }

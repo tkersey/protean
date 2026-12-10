@@ -406,6 +406,7 @@ fn failureKind(err: anyerror) protocol.Kind {
         => .StateConflict,
         error.Unauthorized,
         error.DisclosureDenied,
+        error.ArchiveLimitExceeded,
         error.KeyOwnerMismatch,
         error.SignatureVerificationFailed,
         error.SemanticPolicyDenied,

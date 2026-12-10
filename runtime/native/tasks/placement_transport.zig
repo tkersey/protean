@@ -270,8 +270,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try retirePlacementFiles(self, a, prior.value);
                 return values.toJson(u64, a, v.offer.value.archive_bytes);
             }
-            if (peer.archive_limit) |limit| if (v.offer.value.archive_bytes > limit)
-                return error.Capacity;
+            try peer.admitArchive(v.offer.value.archive_bytes);
             return values.toJson(
                 u64,
                 a,

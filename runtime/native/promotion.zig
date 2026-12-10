@@ -300,7 +300,7 @@ fn publish(
     };
     if (existing) |generation| {
         defer generation.close(io);
-        try verify(io, generation, manifest, entries);
+        try verifyAndPersist(owner, generation, manifest, entries);
     } else {
         var buffer: [80]u8 = undefined;
         const partial = try std.fmt.bufPrint(&buffer, ".{s}.partial", .{id});
@@ -351,7 +351,13 @@ fn writeGeneration(
     try owner.namespace.persist(generation.handle);
 }
 
-fn verify(io: std.Io, generation: Dir, manifest: []const u8, names: []const []const u8) !void {
+fn verifyAndPersist(
+    owner: *cert.Owner,
+    generation: Dir,
+    manifest: []const u8,
+    names: []const []const u8,
+) !void {
+    const io = owner.io;
     var children = generation.iterate();
     var count: usize = 0;
     while (try children.next(io)) |entry| {
@@ -384,16 +390,20 @@ fn verify(io: std.Io, generation: Dir, manifest: []const u8, names: []const []co
         for (names) |expected| {
             if (std.mem.eql(u8, name, expected)) break;
         } else return error.GenerationMismatch;
-        if (!contracts.eql(try artifactName(name), try fileDigest(io, roots, entry.name)))
+        const artifact = try roots.openFile(io, entry.name, .{ .follow_symlinks = false });
+        defer artifact.close(io);
+        if (!contracts.eql(try artifactName(name), try fileDigest(io, artifact)))
             return error.GenerationMismatch;
+        try owner.namespace.persist(artifact.handle);
         seen += 1;
     }
     if (seen != names.len) return error.GenerationMismatch;
+    try owner.namespace.persist(roots.handle);
+    try owner.namespace.persist(file.handle);
+    try owner.namespace.persist(generation.handle);
 }
 
-fn fileDigest(io: std.Io, dir: Dir, path: []const u8) !Digest {
-    const file = try dir.openFile(io, path, .{ .follow_symlinks = false });
-    defer file.close(io);
+fn fileDigest(io: std.Io, file: std.Io.File) !Digest {
     var hash: Sha256 = .init(.{});
     var buffer: [64 * 1024]u8 = undefined;
     var offset: u64 = 0;

@@ -57,10 +57,21 @@ try {
     disclosure: {allow_private: true}, command: [app.executable, 'serve', '--transport', 'stdio', '--offline', '--state-dir', remote.state, '--placement-config', remote.config],
     remote_name: local.name, timeout_ms: 120_000});
   config(source, [peer(source, destination)]);
-  config(destination, [peer(destination, source)]);
+  config(destination, [{...peer(destination, source), archive_limit: 1}]);
   active = await launch(source);
   const transfer = Array(32).fill(31);
   const move = {subject, peer: 'destination', expected: cut, transfer};
+  await request(active, 'freeze', move);
+  const outgoing = join(source.spool, `outgoing-${hex(transfer)}.par`);
+  const offer = await request(active, 'offer', {subject, peer: 'destination', path: outgoing});
+  await active.close(); active = null;
+  active = await launch(destination);
+  await assert.rejects(request(active, 'stage', {peer: 'source', offer, offset: '0', bytes: ''}),
+    error => error.data?.kind === 'Denied');
+  assert.deepEqual(readdirSync(destination.spool), []);
+  await active.close(); active = null;
+  config(destination, [peer(destination, source)]);
+  active = await launch(source);
   const decision = await request(active, 'move', move, 300_000);
   assert.equal(decision.value.verdict.tag, 'accepted');
   assert.deepEqual(readdirSync(source.spool), []);

@@ -646,8 +646,9 @@ Disclosures default to denied. Optional `denied_objects`,
 `maximum_object_bytes` and peer `archive_limit` constrain the actual retained
 closure, including code, constants, runtime metadata and observations.
 Optional `staging_limits` bounds aggregate incoming archive bytes and file count
-under the spool lock. Omission imposes no application quota; filesystem capacity
-remains the limit. Durable acceptance or refusal retires the staged archive and
+under the spool lock. Staging returns `Denied` when an offer exceeds a fixed
+limit. It returns `Overloaded` when other staged files occupy the space the
+offer needs. With quotas omitted, filesystem capacity sets the limit. Durable acceptance or refusal retires the staged archive and
 the source transport copy. Restart completes interrupted retirement from retained
 decisions, while undecided transfers preserve resumable bytes.
 

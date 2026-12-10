@@ -5,6 +5,7 @@ const base = @import("native_certification.zig");
 const expectCleanup = @import("workspace_test_support.zig").expectCleanup;
 const cert = native.certification;
 const promotion = native.testing.promotion;
+const durability = native.testing.durability;
 const Certification = native.kosmos.Diagnostics.Certification;
 const Digest = [32]u8;
 const io = std.testing.io;
@@ -596,6 +597,38 @@ test "native_promotion. two namespaces sharing a destination serialize the same 
     try std.testing.expectEqual(1, try directoryCount(first.directory));
 }
 
+fn checkRestoredGeneration(site: *Site, dir: std.Io.Dir, root: []const u8) !promotion.Result {
+    const file = try dir.openFile(io, root, .{});
+    defer file.close(io);
+    const roots = try dir.openDir(io, "roots", .{});
+    defer roots.close(io);
+    const manifest = try dir.openFile(io, "manifest.json", .{});
+    defer manifest.close(io);
+    const parent = try cwd().openDir(io, site.directory, .{});
+    defer parent.close(io);
+    const expected = [_]durability.Node{
+        try durability.identify(file.handle),
+        try durability.identify(roots.handle),
+        try durability.identify(manifest.handle),
+        try durability.identify(dir.handle),
+        try durability.identify(parent.handle),
+    };
+    var trace: durability.Testing = .{};
+    durability.Testing.active = &trace;
+    defer durability.Testing.active = null;
+    const result = try site.run(.none);
+    var reached: usize = 0;
+    for (trace.events[0..trace.count]) |event| {
+        if (event.point == .seal and event.action == .write) {
+            try std.testing.expectEqual(expected.len, reached);
+            return result;
+        }
+        if (reached < expected.len and event.point == .external and event.action == .stable and
+            contracts.eql(event.node, expected[reached])) reached += 1;
+    }
+    return error.MissingWatermarkCommit;
+}
+
 test "native_promotion. replay requires the pending manifest and precisely its intact roots" {
     var fixture: base.IdentityFixture = undefined;
     try fixture.init(std.testing.allocator, &.{});
@@ -622,7 +655,7 @@ test "native_promotion. replay requires the pending manifest and precisely its i
     try dir.deleteFile(io, root);
     try expectPendingMismatch(&site, manifest);
     try dir.writeFile(io, .{ .sub_path = root, .data = "recoverable" });
-    const repaired = try site.run(.none);
+    const repaired = try checkRestoredGeneration(&site, dir, root);
     try std.testing.expectEqualStrings(&id, repaired.generation.?);
     try checkWatermark(&site, 1, &id);
 }

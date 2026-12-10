@@ -220,7 +220,7 @@ pub fn runUntil(
     const killed = conclude(port, child.pid);
     _ = c.close(child.channel);
     var cost: u64 = 0;
-    const status = c.protean_replay_wait(child.pid, &cost);
+    const status = c.protean_replay_wait(child, &cost);
     if (killed or status != 0) exchanged.release(a);
     if (killed) return error.Stopped;
     if (status == c.PROTEAN_REPLAY_FOREIGN) {

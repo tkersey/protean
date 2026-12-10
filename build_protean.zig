@@ -946,7 +946,8 @@ const BuildGraph = struct {
             filters.items,
         );
         s.native_graph.runGrouped(s.workspace_general, workspace_general_tests, groups);
-        if (linuxX86(s.b.graph.host)) workspace_general_tests.use_llvm = false;
+        if (workspace_group != null and linuxX86(s.b.graph.host))
+            workspace_general_tests.use_llvm = false;
         s.b.step("build-workspace-general-check", "Build the retained workspace test executable")
             .dependOn(&s.b.addInstallArtifact(workspace_general_tests, .{
             .dest_dir = .{ .override = .{ .custom = "verification" } },

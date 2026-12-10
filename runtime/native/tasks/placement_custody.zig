@@ -526,7 +526,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer reader.deinit();
             if (!std.meta.eql(reader.identity, exported.sha256) or reader.bytes != exported.bytes)
                 return error.InvalidTransfer;
-            if (peer.archive_limit) |limit| if (reader.bytes > limit) return error.Capacity;
+            try peer.admitArchive(reader.bytes);
             try reader.disclose(a, peer, subject);
             const signed = try p.sign(p.Offer, a, self.profile.placement.?.signing_key, .{
                 .intent = custody.intent.?,
@@ -552,7 +552,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer retained.deinit();
             if (!std.meta.eql(retained.identity, prior.value.archive_digest) or
                 retained.bytes != prior.value.archive_bytes) return error.InvalidTransfer;
-            if (peer.archive_limit) |limit| if (retained.bytes > limit) return error.Capacity;
+            try peer.admitArchive(retained.bytes);
             try retained.disclose(a, peer, subject);
             return prior;
         }

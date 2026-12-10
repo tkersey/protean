@@ -141,8 +141,10 @@ each entry's name, carried lineage and approved root before compilation.
 The laws that drive core, direct and lockstep side by side, and the core-only
 and direct-only controls, fix their realizations themselves, so their transcripts
 do not depend on `-Dtest-realization`: they run once, in `laws`. On Linux x86-64
-the recovery probe and other test binaries use Zig's self-hosted backend. The
-native promotion proof and the products of `native` and `downstream` use LLVM.
+the recovery probe, owner, laws, realization and explicit workspace group
+checks use Zig's self-hosted backend. The unfiltered ReleaseSafe workspace
+suite uses LLVM, as do the native promotion proof and the products of
+`native` and `downstream`.
 
 The `realization_owner` and `concurrency` lists in
 `tools/native/qualification_groups.json` select groups from `owner`. Those

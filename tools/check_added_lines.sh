@@ -6,7 +6,7 @@ if [[ $# != 2 ]]; then
     printf 'Usage: bash tools/check_added_lines.sh BASE HEAD\n' >&2
     exit 64
 fi
-base=$(git rev-parse --verify "$1^{commit}")
+base=$(git rev-parse --verify "$1^{tree}")
 head=$(git rev-parse --verify "$2^{commit}")
 
 git diff -U0 --no-color --no-ext-diff --no-renames "$base" "$head" -- '*.zig' | awk '

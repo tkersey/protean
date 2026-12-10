@@ -237,7 +237,8 @@ pub const CutName = struct {
         @memcpy(name.bytes[0..name.len], bytes[0..name.len]);
         return name;
     }
-    pub fn text(self: *const CutName) []const u8 {
+    pub fn text(self: *const CutName) error{InvalidArchive}![]const u8 {
+        if (self.len > self.bytes.len) return error.InvalidArchive;
         return self.bytes[0..self.len];
     }
 };
@@ -253,6 +254,11 @@ pub const CutRecord = struct {
     @"error": CutName = .{},
     reason: CutName = .{},
     at: ?CutAt = null,
+
+    pub fn validateNames(self: *const CutRecord) error{InvalidArchive}!void {
+        _ = try self.@"error".text();
+        _ = try self.reason.text();
+    }
 };
 pub const CutAt = struct { capsule: ?Reference = null, revision: u64 = 0 };
 pub const RootOperation = struct {

@@ -40,11 +40,15 @@ void protean_native_spawn_begin(void);
 void protean_native_spawn_end(void);
 int protean_native_pipe(int *fds);
 FILE *protean_native_spool(void);
-struct protean_replay_child { int pid; int channel; };
+struct protean_replay_child { int pid; int channel; int admission; };
 #define PROTEAN_REPLAY_FOREIGN_EXIT 125
+#define PROTEAN_REPLAY_OPERATIONAL 2
 #define PROTEAN_REPLAY_FOREIGN 4
+#ifdef __APPLE__
+int protean_replay_initial_image(int pid, uint64_t device, uint64_t inode);
+#endif
 int protean_replay_bind(const char *path);
 int protean_replay_bind_running(void);
 int protean_replay_launch(uint64_t cpu_us, uint64_t watchdog, struct protean_replay_child *child);
 ssize_t protean_replay_send(int fd, const void *bytes, size_t size);
-int protean_replay_wait(int pid, uint64_t *nanoseconds);
+int protean_replay_wait(struct protean_replay_child child, uint64_t *nanoseconds);

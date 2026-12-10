@@ -438,8 +438,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (!std.meta.eql(reader.identity, transfer.offer.value.archive_digest) or
                     reader.bytes != transfer.offer.value.archive_bytes)
                     return error.InvalidTransfer;
-                if (transfer.peer.archive_limit) |limit| if (reader.bytes > limit)
-                    return error.Capacity;
+                try transfer.peer.admitArchive(reader.bytes);
                 try reader.disclose(a, transfer.peer, transfer.offer.value.intent.subject);
                 const Request = struct {
                     method: state.Method,

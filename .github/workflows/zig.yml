@@ -42,10 +42,19 @@ jobs:
       - name: Reject added comments, std.meta.eql and stray PublicationRefused raisers
         env:
           TIGER_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-          TIGER_BASE: origin/${{ github.base_ref || 'main' }}
+          TIGER_BASE: ${{ github.event.pull_request.base.sha || 'origin/main' }}
+          PUSH_BEFORE: ${{ github.event.before }}
         run: |
           bash tools/test-check-added-lines.sh
-          bash tools/check_added_lines.sh "$(git merge-base "$TIGER_BASE" "$TIGER_HEAD")" "$TIGER_HEAD"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            base=$PUSH_BEFORE
+            if [[ $base == 0000000000000000000000000000000000000000 ]]; then
+              base=$(git hash-object -w -t tree /dev/null)
+            fi
+          else
+            base=$(git merge-base "$TIGER_BASE" "$TIGER_HEAD")
+          fi
+          bash tools/check_added_lines.sh "$base" "$TIGER_HEAD"
       - name: Install uv for the Python type check
         run: command -v uv >/dev/null || pipx install uv==0.13.11
       - name: Type-check every Python file with ty
@@ -466,8 +475,9 @@ jobs:
                 if startswith("build-") then "Build / \(ltrimstr("build-")) / linux-x86_64"
                 elif startswith("run-") then run_names(ltrimstr("run-"))
                 elif startswith("proof-") then "Proof \(ltrimstr("proof-")) / promotion / linux-x86_64"
-                else empty end] | sort;
-              (stage("Build /") + stage("Run /") + stage("Proof ")) as $jobs
+                elif . == "tiger-style" then "TigerStyle"
+                else error("unrecognized qualification job " + .) end] | sort;
+              map(select(.name != "native")) as $jobs
               | [(($jobs | map(.name) | sort) == expected and
                   all($jobs[]; .conclusion == "success" and .started_at != null and .completed_at != null
                     and (.started_at | fromdate) >= $started)),
@@ -487,7 +497,7 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
           jq -e 'all(.[]; .result == "success")' <<<"$NEEDS" > /dev/null
           if [ "$inside" != true ]; then
-            echo "Attempt $RUN_ATTEMPT did not run every build and run job itself; re-run all jobs, not only the failed ones." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "Attempt $RUN_ATTEMPT did not complete every qualification job itself; re-run all jobs, not only the failed ones." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
           product=$(jq -S . "$IDENTITIES/identity-native/identity.json")

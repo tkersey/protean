@@ -555,11 +555,15 @@ placement and helper launches share. No replay worker, placement peer or
 helper process inherits another launch's channel. The worker's standard output
 is `/dev/null`; it keeps the daemon's standard error.
 
-At startup the executable binds the file it runs from: its resolved path on
-macOS and `/proc/self/exe` on Linux, with that file's device and inode. Each
-replay launch stats the bound path in the child before `execve`; when the path
-no longer names that file, the child exits with status 125 without executing it,
-and the replay settles as incomplete with reason `origin`.
+At startup the executable records the device and inode of its running image.
+Linux binds `/proc/self/exe`, checks the open file at launch, and executes that
+descriptor.
+On macOS the owner obtains the running Mach-O image's identity from its memory
+mapping. Each launch checks the resolved path, starts the new image suspended,
+and compares its kernel-reported executable mappings with the bound file before
+resuming the worker or sending replay inputs. When the bound path already names
+another file, the child exits with status 125. A replaced image settles as
+incomplete with reason `origin`.
 
 Freezing controller placement escrows the task ledger and selected replay
 in the source transaction. Its signed offer binds the budget, evidence and

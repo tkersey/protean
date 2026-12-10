@@ -782,7 +782,7 @@ const Probe = struct {
     completed_cursor: bool = false,
     slice_cost: u64 = 0,
     child_cpu: ?u64 = null,
-    read_allocator: ?std.mem.Allocator = null,
+    suspect_read_failure: ?error{OutOfMemory} = null,
     response_allocator: ?std.mem.Allocator = null,
     tamper: ?*const fn ([]u8) void = null,
     verdict: ?*const fn (Verdict) Verdict = null,
@@ -2981,13 +2981,13 @@ pub const Owner = struct {
         return instantOf(std.Io.Clock.real.now(self.io).nanoseconds);
     }
 
+    fn exposurePrefix(subject: Subject) [16 + 32]u8 {
+        return subject.task ++ (subject.work orelse @as(state.Digest, @splat(0)));
+    }
+
     fn exposureId(subject: Subject, pair: Pair) [16 + 32 + @sizeOf(Code)]u8 {
-        var id: [16 + 32 + @sizeOf(Code)]u8 = undefined;
-        @memcpy(id[0..16], &subject.task);
-        @memcpy(id[16..48], &(subject.work orelse @as(state.Digest, @splat(0))));
         const code: Code = .of(pair);
-        @memcpy(id[48..], std.mem.asBytes(&code));
-        return id;
+        return exposurePrefix(subject) ++ std.mem.asBytes(&code).*;
     }
 
     pub fn exposure(self: *Owner, subject: Subject, pair: Pair) !?Exposure {
@@ -3803,11 +3803,21 @@ pub const Owner = struct {
     }
 
     pub fn suspected(self: *Owner, subject: Subject) !bool {
-        const injected = if (builtin.is_test) self.probe.read_allocator else null;
-        const a = injected orelse self.allocator;
-        const exposed = try self.suspects(a);
-        defer a.free(exposed);
-        for (exposed) |value| {
+        if (builtin.is_test) if (self.probe.suspect_read_failure) |err| return err;
+        const prefix = exposurePrefix(subject);
+        const first = prefix ++ @as([@sizeOf(Code)]u8, @splat(0));
+        const last = prefix ++ @as([@sizeOf(Code)]u8, @splat(0xff));
+        var query = try self.namespace.store.database.prepare(
+            "SELECT body FROM certification WHERE kind=? AND id BETWEEN ? AND ?",
+            &.{
+                .{ .integer = @backingInt(Kind.suspect) },
+                .{ .blob = &first },
+                .{ .blob = &last },
+            },
+        );
+        defer query.deinit();
+        while (try query.step() == .row) {
+            const value = try decode(Exposure, try query.bytes(0));
             if (!contracts.eql(value.task, subject.task)) continue;
             const work_id = if (value.has_work != 0) @as(?state.Digest, value.work) else null;
             if (contracts.eql(work_id, subject.work)) return true;

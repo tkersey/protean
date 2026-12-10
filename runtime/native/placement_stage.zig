@@ -45,6 +45,7 @@ fn admitGrowth(
     added_file: bool,
     growth: u64,
 ) !void {
+    if (added_file and limits.files == 0) return error.ArchiveLimitExceeded;
     var occupied: p.StagingLimits = .{ .bytes = 0, .files = 0 };
     const directory: std.Io.Dir = .{ .handle = dir };
     var iterator = directory.iterate();
@@ -109,7 +110,7 @@ pub fn write(
     {
         return error.InvalidTransfer;
     }
-    if (limits) |bound| if (offer.archive_bytes > bound.bytes) return error.Capacity;
+    if (limits) |bound| if (offer.archive_bytes > bound.bytes) return error.ArchiveLimitExceeded;
     const dir = try namespace.openDirectory(a, directory, false, true);
     defer _ = c.close(dir);
     if (c.flock(dir, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
@@ -236,6 +237,13 @@ test "placement staging bounds aggregate bytes and files and retires exact archi
     const limits: p.StagingLimits = .{ .bytes = 6, .files = 2 };
     var first = std.mem.zeroes(p.Offer);
     first.archive_bytes = 4;
+    var oversized = first;
+    oversized.archive_bytes = limits.bytes + 1;
+    const too_large = put(&space, directory, limits, oversized, 0, "");
+    try std.testing.expectError(error.ArchiveLimitExceeded, too_large);
+    const no_files: p.StagingLimits = .{ .bytes = 6, .files = 0 };
+    const no_slots = put(&space, directory, no_files, first, 0, "");
+    try std.testing.expectError(error.ArchiveLimitExceeded, no_slots);
     var second = first;
     second.intent.transfer = @splat(1);
     var third = first;

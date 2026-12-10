@@ -62,6 +62,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn validateSuccessionCut(cut: ?state.CutRecord) !void {
             const stored = cut orelse return;
+            try stored.validateNames();
             const class = stored.class orelse {
                 if (stored.refusals != 0 or stored.reopens != 0) return error.InvalidArchive;
                 return;
@@ -71,7 +72,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             switch (class) {
                 .transient => if (limited) return error.InvalidArchive,
                 .unclassified => if (!limited or
-                    !same(stored.@"error".text(), "ReopenLimit")) return error.InvalidArchive,
+                    !same(try stored.@"error".text(), "ReopenLimit")) return error.InvalidArchive,
                 .deterministic => {},
             }
         }

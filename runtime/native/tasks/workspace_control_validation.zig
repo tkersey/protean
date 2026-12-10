@@ -766,7 +766,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const bytes =
                         try store(ctx.self).acquiredObject(ctx.a, publication.observation, null);
                     defer ctx.a.free(bytes);
-                    return contracts.decodeOwned(workspace.WorkObservation, ctx.a, bytes);
+                    var saved = try contracts.decodeOwned(workspace.WorkObservation, ctx.a, bytes);
+                    errdefer saved.deinit();
+                    if (saved.value.work.cut) |*cut| try cut.validateNames();
+                    return saved;
                 }
 
                 fn equalObservation(ctx: *@This()) !void {

@@ -3248,6 +3248,48 @@ test "native_certification. a root comparison retries after replay allocation fa
     try std.testing.expectEqual(@as(u64, 0), after.incomplete);
 }
 
+test "native_certification. suspect lookup reads only the requested task and optional work" {
+    const a = std.testing.allocator;
+    var fixture: FairFixture = undefined;
+    try fixture.init(a, &fairDeclarations());
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, true);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    const root: certification.Subject = .{ .task = @splat(0) };
+    const zero: certification.Subject = .{ .task = @splat(1), .work = @splat(0) };
+    const last: certification.Subject = .{ .task = @splat(255), .work = @splat(255) };
+    const maximum: certification.Pair = .{
+        .artifact = @splat(255),
+        .compiler = @splat(255),
+        .code = @splat(255),
+    };
+    try namespace.store.begin();
+    defer namespace.store.rollback();
+    for ([_]certification.Subject{ root, zero, last }) |subject| {
+        const pair = if (subject.work == null) any_pair else maximum;
+        try owner.putExposure(subject, pair, .{
+            .task = subject.task,
+            .work = subject.work orelse @splat(0),
+            .has_work = @intFromBool(subject.work != null),
+            .pair = .of(pair),
+            .suspect = 1,
+        });
+    }
+    try namespace.commit("certification.test-suspect-lookup");
+    const allocator = owner.allocator;
+    owner.allocator = std.testing.failing_allocator;
+    defer owner.allocator = allocator;
+    for ([_]certification.Subject{ root, zero, last }) |subject|
+        try std.testing.expect(try owner.suspected(subject));
+    try std.testing.expect(!try owner.suspected(.{ .task = root.task, .work = @splat(0) }));
+    try std.testing.expect(!try owner.suspected(.{ .task = zero.task }));
+    try std.testing.expect(!try owner.suspected(.{ .task = last.task, .work = @splat(254) }));
+    try std.testing.expect(!try owner.suspected(.{ .task = @splat(2) }));
+}
+
 test "native_certification. a root defers when reading its suspects runs out of memory" {
     const parent = std.testing.allocator;
     var fixture: FairFixture = undefined;
@@ -3267,10 +3309,10 @@ test "native_certification. a root defers when reading its suspects runs out of 
         .suspect = 1,
     });
     try namespace.commit("certification.test-other-suspect");
-    service.certifier.?.probe.read_allocator = std.testing.failing_allocator;
+    service.certifier.?.probe.suspect_read_failure = error.OutOfMemory;
     try pendingHold(&service, parent, task);
     try std.testing.expect(!namespace.store.fenced);
-    service.certifier.?.probe.read_allocator = null;
+    service.certifier.?.probe.suspect_read_failure = null;
     try finish(&service, parent, task);
     try std.testing.expectEqual(.completed, (try service.task(a, task)).value.outcome_kind);
     const after = try service.certifier.?.statistics(a);
@@ -8363,6 +8405,43 @@ test "native_jobs. the deadline stops an in-flight adaptive and an in-flight pro
     try stopProbationAtDeadline();
 }
 
+fn expectDarwinReplayMapping() !void {
+    const c = native.testing.native_c;
+    const io = std.testing.io;
+    const path = try std.process.executablePathAlloc(io, std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const executable = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer executable.close(io);
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const ordinary = try temporary.dir.createFile(io, "ordinary", .{});
+    defer ordinary.close(io);
+    var image: c.struct_protean_native_stat = undefined;
+    try std.testing.expectEqual(0, c.protean_native_fstat(executable.handle, &image));
+    try std.testing.expectEqual(0, c.protean_replay_initial_image(
+        c.getpid(),
+        image.st_dev,
+        image.st_ino,
+    ));
+    try std.testing.expectEqual(0, c.protean_native_fstat(ordinary.handle, &image));
+    try std.testing.expectEqual(c.PROTEAN_REPLAY_FOREIGN, c.protean_replay_initial_image(
+        c.getpid(),
+        image.st_dev,
+        image.st_ino,
+    ));
+}
+
+test "native_certification. capture spool storage is anonymous before its first write" {
+    const c = native.testing.native_c;
+    const stream = c.protean_native_spool() orelse return error.StorageUnavailable;
+    defer _ = c.fclose(stream);
+    const fd = c.fileno(stream);
+    var file: c.struct_protean_native_stat = undefined;
+    try std.testing.expectEqual(0, c.protean_native_fstat(fd, &file));
+    try std.testing.expectEqual(0, file.st_nlink);
+    try std.testing.expect(c.fcntl(fd, c.F_GETFD) & c.FD_CLOEXEC != 0);
+}
+
 test "native_certification. interrupt, hang-up and termination signals stop a replay worker" {
     const c = native.testing.native_c;
     for ([_]std.c.SIG{ .INT, .HUP, .TERM }) |signal| {
@@ -8425,7 +8504,7 @@ test "native_certification. a spawn holds back every launch descriptor until it 
     defer if (launched.load(.acquire)) {
         _ = c.close(child.channel);
         var cost: u64 = 0;
-        _ = c.protean_replay_wait(child.pid, &cost);
+        _ = c.protean_replay_wait(child, &cost);
     };
     try std.testing.expect(launched.load(.acquire) and opened.load(.acquire));
     for (fds) |fd| try expectCloseOnExec(fd);
@@ -8456,7 +8535,7 @@ test "native_certification. a replay worker never holds the launcher's standard 
     defer {
         _ = c.close(child.channel);
         var cost: u64 = 0;
-        _ = c.protean_replay_wait(child.pid, &cost);
+        _ = c.protean_replay_wait(child, &cost);
     }
     var ready: c.struct_pollfd = .{ .fd = fds[0], .events = c.POLLIN, .revents = 0 };
     try std.testing.expectEqual(1, c.poll(&ready, 1, 2000));
@@ -8465,6 +8544,7 @@ test "native_certification. a replay worker never holds the launcher's standard 
 }
 
 test "native_certification. a replay of a replaced bound executable settles incomplete for origin" {
+    if (@import("builtin").os.tag == .macos) try expectDarwinReplayMapping();
     const c = native.testing.native_c;
     const io = std.testing.io;
     var temporary = std.testing.tmpDir(.{});
@@ -8484,7 +8564,7 @@ test "native_certification. a replay of a replaced bound executable settles inco
     try std.testing.expectEqual(0, c.protean_replay_launch(std.time.us_per_s, 4, &child));
     _ = c.close(child.channel);
     var cost: u64 = 0;
-    try std.testing.expectEqual(c.PROTEAN_REPLAY_FOREIGN, c.protean_replay_wait(child.pid, &cost));
+    try std.testing.expectEqual(c.PROTEAN_REPLAY_FOREIGN, c.protean_replay_wait(child, &cost));
     var stop: std.atomic.Value(bool) = .init(false);
     const finished = try native.testing.certification_runner.runUntil(std.testing.allocator, .{
         .key = .{ .issuer = 1, .sequence = 1 },
@@ -10150,7 +10230,7 @@ fn suspendRefusal(site: evaluator.RefusalSite, fault: native.kosmos.Error, times
     try std.testing.expect(!namespace.store.fenced);
     const refused = try parkedWork(&service, scratch, parked);
     try std.testing.expectEqual(.transient, refused.cut.?.class.?);
-    try std.testing.expectEqualStrings(@errorName(fault), refused.cut.?.@"error".text());
+    try std.testing.expectEqualStrings(@errorName(fault), try refused.cut.?.@"error".text());
     try std.testing.expect(contracts.eql(held.outer_operation, refused.outer_operation));
     try std.testing.expectEqual(held.execution_revision, refused.execution_revision);
     try service.validateWorkspace(scratch, parked.task);

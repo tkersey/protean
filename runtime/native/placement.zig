@@ -37,6 +37,10 @@ pub const Peer = struct {
     /// owns classification and policy; generated values cannot supply this
     /// function or bypass it with claimed labels.
     disclose: *const fn (*anyopaque, Subject, []const state.Reference) anyerror!void,
+
+    pub fn admitArchive(self: *const Peer, bytes: u64) !void {
+        if (self.archive_limit) |limit| if (bytes > limit) return error.ArchiveLimitExceeded;
+    }
 };
 pub const Compatibility = struct {
     base: Digest,

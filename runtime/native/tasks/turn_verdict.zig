@@ -144,12 +144,14 @@ pub fn recordedRefusal(scheduling: *const task_types.Scheduling, err: anyerror) 
 }
 
 pub fn refusalJson(a: std.mem.Allocator, record: state.CutRecord) !json.Value {
+    const name = try record.@"error".text();
+    const reason = try record.reason.text();
     var result = json.object();
-    try json.put(a, &result, "error", json.string(try a.dupe(u8, record.@"error".text())));
+    try json.put(a, &result, "error", json.string(try a.dupe(u8, name)));
     try json.put(a, &result, "class", json.string(@tagName(record.class orelse .unclassified)));
     const counted = try std.fmt.allocPrint(a, "{d}", .{count(record)});
     try json.put(a, &result, "count", json.string(counted));
-    try json.put(a, &result, "reason", json.string(try a.dupe(u8, record.reason.text())));
+    try json.put(a, &result, "reason", json.string(try a.dupe(u8, reason)));
     return result;
 }
 
@@ -870,6 +872,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             last: ?state.CutRecord,
             kept: ?state.CutRecord,
         ) !void {
+            if (kept) |*cut| try cut.validateNames();
             if (contracts.eql(last, kept)) return;
             const prior = last orelse return error.InvalidArchive;
             const held = kept orelse {
@@ -934,6 +937,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             after: state.CutRecord,
             lift: bool,
         ) !?Moment {
+            try after.validateNames();
             if (lift) {
                 try liftAdmitted(self, parent, turn, before, after);
                 return null;
@@ -1563,7 +1567,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 "{{\"error\":\"{s}\",\"class\":\"{s}\",\"count\":\"{d}\"," ++
                     "\"residual\":\"{s}\",\"control\":\"{d}\",\"premises\":\"{s}\"}}",
                 .{
-                    record.@"error".text(),
+                    try record.@"error".text(),
                     if (record.class) |class| @tagName(class) else "deterministic",
                     count(record),
                     std.fmt.bytesToHex(residual.id, .lower),
@@ -1584,7 +1588,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try Records.event(self, value, .blocked, try std.fmt.allocPrint(
                 a,
                 "{{\"error\":\"{s}\",\"class\":\"{s}\",\"count\":\"{d}\"}}",
-                .{ blocked.@"error".text(), @tagName(blocked.class), blocked.count },
+                .{ try blocked.@"error".text(), @tagName(blocked.class), blocked.count },
             ));
         }
     };
