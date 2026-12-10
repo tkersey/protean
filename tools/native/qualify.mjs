@@ -44,6 +44,10 @@ assert(!(selection && laneName) && !(flags.has('--build-only') && flags.has('--p
 const source = realpathSync(resolve(import.meta.dirname, '../..'));
 const supportedHosts = ['macOS arm64', 'Linux x86-64'];
 const measuredHost = mac ? supportedHosts[0] : supportedHosts[1];
+const shard = process.env.PROTEAN_QUALIFICATION_SHARD;
+if (shard !== undefined) assert(measuredHost === supportedHosts[1] && mode === 'run' &&
+  selection?.length === 1 && ['owner-tasks', 'workspace-general'].includes(selection[0]),
+  'a qualification shard requires one prebuilt Linux owner or workspace suite');
 const recorded = JSON.parse(readFileSync(join(source, 'tools/native/qualification_groups.json')));
 const measured = new Map(recorded.measured.filter(entry => entry.host === measuredHost)
   .map(entry => [entry.group, entry]));
@@ -157,7 +161,8 @@ function inventory(work, prefix, host = measuredHost) {
   const matrices = [' L6 no refusal escapes the pump', ' L9 the fence matrix'];
   const grouped = (tests, name, filters, independent, ownerLane) => [process.execPath, 'tools/native/qualification_tests.mjs',
     retained(tests, name), JSON.stringify(filters), ...(independent ? ['all', JSON.stringify(independent)] : []),
-    ...(host === supportedHosts[1] && ownerLane ? [ownerLane] : [])];
+    ...(host === supportedHosts[1] && ownerLane ? [ownerLane,
+      ...(shard !== undefined && selection[0] === ownerLane ? [shard] : [])] : [])];
   const commands = new Map();
   const add = (name, command, needs = [], output = null) => commands.set(name, {name, command, needs, output});
   const built = (name, command) => add(name, command, ['setup'], home(name));
@@ -203,7 +208,7 @@ function inventory(work, prefix, host = measuredHost) {
     ]) {
       const tests = name + '-tests';
       built(tests, buildIn(home(tests), 'build-' + executable + '-check'));
-      add(name, grouped(tests, executable, filters, matrices, name === 'owner-tasks' ? name : undefined), [tests]);
+      add(name, grouped(tests, executable, filters, matrices, name), [tests]);
     }
     built('direct-product', buildIn(home('direct-product'), 'protean', 'check-native-direct-hash', ...direct));
     add('direct-smoke', smoke(home('direct-product'), 'stage2_x86_64'), ['direct-product']);
@@ -219,7 +224,8 @@ function inventory(work, prefix, host = measuredHost) {
       '-Dtest-realization=' + realization));
     add(name + '-recovery', [process.execPath, 'test/protean/native_recovery_crash.mjs',
       retained(tests, 'native-recovery-crash')], [tests]);
-    add(name, grouped(tests, 'native-owner-realization', owner, matrices), [tests, name + '-recovery']);
+    const assignment = mode === 'run' || (!selection && !laneName) ? name : undefined;
+    add(name, grouped(tests, 'native-owner-realization', owner, matrices, assignment), [tests, name + '-recovery']);
   }
   const ownerCheck = batchNative ? 'native-owner-laws-concurrency' : 'native-owner-concurrency';
   const concurrency = batchNative ? [...groups.laws, ...groups.concurrency.map(index => groups.owner[index])] :

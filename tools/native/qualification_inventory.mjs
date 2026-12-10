@@ -20,14 +20,37 @@ export function ownerConcurrencyGroups(groups) {
   return [...groups.concurrency.map(index => groups.owner[index]), ['native_owner_tests.test_']];
 }
 
+const fixedCoreFamilies = [
+  'native_certification.test.native_certification. ',
+  'native_certification_transfer.test.native_certification. ',
+  'native_promotion.test.native_promotion. ',
+  'native_outside_outputs.test.outside outputs. ',
+];
+const fixedCoreFence = 'native_certification.test.a fence committed by import, then the fenced pair is armed or reopened';
+
 export function linuxOwnerSelection(names, declared, groups, lane) {
-  assert(['owner-tasks', 'laws', 'concurrency'].includes(lane), 'unknown Linux owner lane');
   const match = filters => name => filters.some(filter => name.includes(filter));
   const law = match(groups.laws.flat());
   const concurrency = match(ownerConcurrencyGroups(groups).flat());
+  const defaultOwner = name => !law(name) && !concurrency(name);
+  if (lane === 'realization-direct' || lane === 'realization-lockstep') {
+    const realized = groups.realization_owner.map(index => groups.owner[index]);
+    const expected = declared.filter(match(realized.flat()));
+    assert.deepEqual(names.toSorted(), expected.toSorted(), lane + ' compiled owner inventory');
+    partition(declared, groups.owner);
+    partition(names, realized);
+    const selected = names.filter(name => {
+      if (name !== fixedCoreFence && !fixedCoreFamilies.some(prefix => name.startsWith(prefix))) return true;
+      assert(defaultOwner(name), 'fixed-core test must run in the default owner lane: ' + name);
+      return false;
+    });
+    assert(selected.length > 0, lane + ' has no independent owner tests');
+    return new Set(selected);
+  }
+  assert(['owner-tasks', 'laws', 'concurrency'].includes(lane), 'unknown Linux owner lane');
   const expected = lane === 'owner-tasks' ? declared : declared.filter(lane === 'laws' ? law : concurrency);
   assert.deepEqual(names.toSorted(), expected.toSorted(), lane + ' compiled owner inventory');
-  return new Set(lane === 'owner-tasks' ? names.filter(name => !law(name) && !concurrency(name)) : names);
+  return new Set(lane === 'owner-tasks' ? names.filter(defaultOwner) : names);
 }
 
 function decode(literal) {

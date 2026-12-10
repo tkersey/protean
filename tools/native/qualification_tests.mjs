@@ -3,7 +3,7 @@ import {spawn} from 'node:child_process';
 import {appendFileSync, readFileSync} from 'node:fs';
 import {declaredTests, linuxOwnerSelection, partition} from './qualification_inventory.mjs';
 
-const [executable, encodedGroups, encodedSelection, encodedIndependent, ownerLane] = process.argv.slice(2);
+const [executable, encodedGroups, encodedSelection, encodedIndependent, lane, shard] = process.argv.slice(2);
 const progress = process.env.PROTEAN_QUALIFICATION_PROGRESS;
 function report(line) {
   process.stderr.write(line);
@@ -14,7 +14,9 @@ assert(groups.length > 0 && groups.every(group => group.length > 0 && group.ever
 const independent = JSON.parse(encodedIndependent ?? '[]');
 assert(Array.isArray(independent) && independent.every(filter => typeof filter === 'string' && filter.length > 0));
 const selectAll = encodedSelection === undefined || encodedSelection === 'all';
-if (ownerLane) assert(selectAll, 'Linux owner lane requires its full assignment');
+if (lane) assert(selectAll, 'Linux qualification lane requires its full assignment');
+if (shard !== undefined) assert(['owner-tasks', 'workspace-general'].includes(lane),
+  'only the Linux owner and workspace suites accept a shard');
 const selectedGroups = selectAll ? groups.map((_, index) => index) : JSON.parse(encodedSelection);
 assert(Array.isArray(selectedGroups) && selectedGroups.length > 0);
 assert(selectedGroups.every(index => Number.isInteger(index) && index >= 0 && index < groups.length));
@@ -107,15 +109,30 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
 try {
   const names = await clients[0].metadata();
   const partitions = partition(names, groups);
-  const assigned = ownerLane && linuxOwnerSelection(names, declaredTests('test/protean/native_owner_tests.zig'),
-    JSON.parse(readFileSync('tools/native/qualification_groups.json', 'utf8')), ownerLane);
-  const selectedCount = assigned ? assigned.size : selectedGroups.reduce((sum, group) => sum + partitions[group].length, 0);
+  if (lane === 'workspace-general') assert.deepEqual(names.toSorted(),
+    declaredTests('test/protean/workspace_programs.zig').toSorted(), 'compiled workspace inventory');
+  const assigned = lane && lane !== 'workspace-general' && linuxOwnerSelection(names,
+    declaredTests('test/protean/native_owner_tests.zig'),
+    JSON.parse(readFileSync('tools/native/qualification_groups.json', 'utf8')), lane);
+  const planned = selectedGroups.flatMap(group => partitions[group]).filter(index => !assigned || assigned.has(names[index]));
+  const isolated = index => independent.some(filter => names[index].includes(filter));
+  let selected = new Set(planned);
+  if (shard !== undefined) {
+    const match = /^([1-9]\d*)\/([1-9]\d*)$/.exec(shard);
+    assert(match, 'invalid qualification shard');
+    const part = Number(match[1]), count = Number(match[2]);
+    assert(part <= count && count <= planned.length, 'qualification shard outside the suite');
+    if (lane === 'workspace-general') planned.sort((a, b) => Number(isolated(b)) - Number(isolated(a)));
+    selected = new Set(planned.filter((_, ordinal) => ordinal % count === part - 1));
+    console.log(`Qualification shard ${shard}: ${selected.size} of ${planned.length} assigned tests`);
+  }
+  const selectedCount = selected.size;
   const batches = [];
   for (const group of selectedGroups) {
     const regular = [];
     for (const test of partitions[group]) {
-      if (assigned && !assigned.has(names[test])) continue;
-      if (independent.some(filter => names[test].includes(filter))) batches.push({group, indices: [test]});
+      if (!selected.has(test)) continue;
+      if (isolated(test)) batches.push({group, indices: [test]});
       else regular.push(test);
     }
     if (regular.length) batches.push({group, indices: regular});

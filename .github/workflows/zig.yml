@@ -183,6 +183,8 @@ jobs:
     name: Build / owner-tasks / linux-x86_64
     runs-on: ubuntu-22.04
     timeout-minutes: 15
+    outputs:
+      shards: '["1/3","2/3","3/3"]'
     env:
       LANE: owner-tasks
       LANE_GROUPS: owner-tasks
@@ -192,6 +194,8 @@ jobs:
     name: Build / workspace-general / linux-x86_64
     runs-on: ubuntu-22.04
     timeout-minutes: 15
+    outputs:
+      shards: '["1/4","2/4","3/4","4/4"]'
     env:
       LANE: workspace-general
       LANE_GROUPS: workspace-general
@@ -324,22 +328,32 @@ jobs:
       LANE_GROUPS: concurrency
     steps: *run-steps
   run-owner-tasks:
-    name: Run / owner-tasks / linux-x86_64
+    name: Run / owner-tasks / linux-x86_64 / ${{ matrix.shard }}
     needs: build-owner-tasks
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.build-owner-tasks.outputs.shards) }}
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     env:
       LANE: owner-tasks
       LANE_GROUPS: owner-tasks
+      PROTEAN_QUALIFICATION_SHARD: ${{ matrix.shard }}
     steps: *run-steps
   run-workspace-general:
-    name: Run / workspace-general / linux-x86_64
+    name: Run / workspace-general / linux-x86_64 / ${{ matrix.shard }}
     needs: build-workspace-general
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.build-workspace-general.outputs.shards) }}
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     env:
       LANE: workspace-general
       LANE_GROUPS: workspace-general
+      PROTEAN_QUALIFICATION_SHARD: ${{ matrix.shard }}
     steps: *run-steps
   run-ahead:
     name: Run / ahead / linux-x86_64
@@ -439,10 +453,24 @@ jobs:
               def stage(prefix): [.[] | select(.name | startswith(prefix))];
               def finished(jobs): [jobs[] | .completed_at // empty | fromdate] | max;
               def done(prefix): finished(stage(prefix));
-              def expected(key): [$needs | keys[] | select(startswith(key))] | length;
+              def run_names($lane):
+                "Run / \($lane) / linux-x86_64" as $name
+                | ($needs["build-" + $lane].outputs.shards // null) as $matrix
+                | if $matrix == null then $name else
+                    ($matrix | fromjson | length) as $count
+                    | if $count == 0 then error("empty run matrix for " + $lane) else
+                        range(1; $count + 1) | "\($name) / \(.)/\($count)"
+                      end
+                  end;
+              def expected: [$needs | keys[] |
+                if startswith("build-") then "Build / \(ltrimstr("build-")) / linux-x86_64"
+                elif startswith("run-") then run_names(ltrimstr("run-"))
+                elif startswith("proof-") then "Proof \(ltrimstr("proof-")) / promotion / linux-x86_64"
+                else empty end] | sort;
               (stage("Build /") + stage("Run /") + stage("Proof ")) as $jobs
-              | [($jobs | length == expected("build-") + expected("run-") + expected("proof-") and
-                  all(.[]; .started_at != null and .completed_at != null and (.started_at | fromdate) >= $started)),
+              | [(($jobs | map(.name) | sort) == expected and
+                  all($jobs[]; .conclusion == "success" and .started_at != null and .completed_at != null
+                    and (.started_at | fromdate) >= $started)),
                 finished(stage("Build /") - stage("Build / native /")) - $started,
                 done("Build / native /") - $started, done("Proof build /") - $started,
                 ([done("Run /") - done("Build /"), 0] | max), ([done("Proof run /") - done("Proof build /"), 0] | max)]

@@ -112,8 +112,9 @@ test('the qualification loop preserves selected groups, Linux owner assignments 
     mkdirSync(join(repo, 'test/protean'), {recursive: true});
     for (const file of ['native_placement', 'native_adaptive'])
       writeFileSync(join(repo, 'test/protean', file + '.mjs'), "console.log('product probe', process.argv.slice(1));\n");
+    writeFileSync(join(repo, 'test/protean/native_recovery_crash.mjs'), "console.log('recovery probe', process.argv[2]);\n");
     writeFileSync(join(repo, 'tools/native/qualification_tests.mjs'),
-      "console.log('owner assignment', process.argv.at(-1)); console.log('suite binary', process.argv[2], process.argv[3]);\n");
+      "console.log('owner assignment', process.argv[6]); console.log('partition', process.argv[6], process.argv[7]); console.log('suite binary', process.argv[2], process.argv[3]);\n");
     const git = (...args) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false',
       '-c', 'user.name=qualification', '-c', 'user.email=qualification@example.invalid', '-C', repo, ...args], {env});
     git('init', '--quiet');
@@ -127,7 +128,7 @@ test('the qualification loop preserves selected groups, Linux owner assignments 
     assert.match(result.stdout, /^Passed lane selected \d+\.\d{3}s$/m);
     assert.match(result.stdout, /^Selected groups passed: tigerstyle$/m);
     const artifacts = join(scratch, 'artifacts');
-    const assignments = ['owner-tasks', 'laws', 'concurrency'];
+    const assignments = ['owner-tasks', 'workspace-general', 'laws', 'concurrency'];
     for (const lane of assignments) mkdirSync(join(artifacts, lane + '-tests'), {recursive: true});
     writeFileSync(join(artifacts, 'candidate'), git('rev-parse', 'HEAD').toString().trimEnd());
     const linux = "Object.defineProperty(process,'platform',{value:'linux'});Object.defineProperty(process,'arch',{value:'x64'});";
@@ -137,6 +138,27 @@ test('the qualification loop preserves selected groups, Linux owner assignments 
         ...(prebuilt ? ['--prebuilt', artifacts] : []), '--group', assignments.join(',')],
       {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: '/usr/bin/true', GITHUB_ACTIONS: actions}});
       assert.deepEqual([...output.matchAll(/^owner assignment (.+)$/gm)].map(row => row[1]), assignments);
+    }
+    const qualifyShard = (lane, prebuilt) => execFileSync(process.execPath, ['--import',
+      'data:text/javascript,' + encodeURIComponent(linux), 'tools/native/qualify.mjs',
+      join(scratch, 'local'), join(scratch, 'global'), '', ...(prebuilt ? ['--prebuilt', artifacts] : []),
+      '--group', lane], {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: '/usr/bin/true',
+        PROTEAN_QUALIFICATION_SHARD: '2/3'}});
+    for (const lane of ['owner-tasks', 'workspace-general']) {
+      assert(qualifyShard(lane, true).includes('partition ' + lane + ' 2/3'));
+      assert.throws(() => qualifyShard(lane, false), /requires one prebuilt Linux/);
+    }
+    assert.throws(() => qualifyShard('laws', true), /requires one prebuilt Linux/);
+    for (const lane of ['realization-direct', 'realization-lockstep']) {
+      mkdirSync(join(artifacts, lane + '-tests'), {recursive: true});
+      for (const prebuilt of [false, true]) {
+        const output = execFileSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(linux),
+          'tools/native/qualify.mjs', join(scratch, 'local'), join(scratch, 'global'), '',
+          ...(prebuilt ? ['--prebuilt', artifacts] : []), '--group', lane],
+        {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: '/usr/bin/true'}});
+        assert.match(output, /recovery probe .*native-recovery-crash/);
+        assert(output.includes('owner assignment ' + (prebuilt ? lane : 'undefined')));
+      }
     }
     const fakeZig = join(scratch, 'zig.mjs');
     writeFileSync(fakeZig, `#!${process.execPath}

@@ -118,7 +118,7 @@ same commit.
 | `promotion` | `promotion-tests` | `promotion` | The proof jobs `Proof build / promotion` and `Proof run / promotion`, described below, with their own budget. Only this lane compiles a promoted entry. |
 | `direct` | `direct-product` | `direct-smoke` | The build job compiles the product with direct Zig x86-64 code generation and Zig’s bundled Clang for SQLite and the POSIX shim and checks direct SHA-256 dispatch against the software oracle. That product is stripped: with the self-hosted backend's debug information it is 343 MB, over the 256 MiB the product reads to identify itself, while the LLVM release product keeps its debug information at 219 MB. The run job runs the same deployment smoke on the downloaded product. |
 | `laws` | `laws-tests` | `laws` | The build job compiles the root-execution law tests of the owner task suite and runs `check-realization-blind`, whose controls are compile-time rejections; the run job runs the laws, described below, from the downloaded test executable. |
-| `realization-direct` | `realization-direct-tests` | `realization-direct-recovery`, `realization-direct` | The build job compiles, with `-Dtest-realization=direct`, the test executable of the native task owner groups listed under `realization_owner` in `tools/native/qualification_groups.json` (the executor transcript law, the generated root workloads and the certification tests, which run on core roots under every test realization) and the recovery probe. The run job runs the kill/reopen recovery fixture, then those groups. |
+| `realization-direct` | `realization-direct-tests` | `realization-direct-recovery`, `realization-direct` | The build job compiles, with `-Dtest-realization=direct`, the test executable of the native task owner groups listed under `realization_owner` in `tools/native/qualification_groups.json` (the executor transcript law, the generated root workloads and the certification tests, which run on core roots under every test realization) and the recovery probe. The run job executes the kill/reopen recovery fixture and the tests that exercise the selected realization. The default-core owner suite runs the fixed-core fixtures. |
 | `realization-lockstep` | `realization-lockstep-tests` | `realization-lockstep-recovery`, `realization-lockstep` | The same with `-Dtest-realization=lockstep`, so every unpinned root turn is a core-versus-direct differential. |
 | `downstream` | `downstream` | | Independently acquire, authenticate, package, build, install and execute the public `addNativeSystem` consumer on the compiled tier; its identity does not depend on `-Dahead`, so it still equals the release product's; reject altered Horos and Kosmos inputs. It builds and runs in one job: the consumer build is the check. The harness allows the consumer build the lane's budget less two minutes and itself the budget less one, 780 and 840 seconds in the build stage. |
 
@@ -156,9 +156,23 @@ executes the remaining default-core tests on the self-hosted backend.
 `zig build qualify -- --group owner-tasks,laws,concurrency` covers the full
 default-core inventory, with laws on the self-hosted backend and concurrency on
 LLVM. `zig build check-native-owner-tasks` runs the entire owner executable.
-The runner executes each L6 and L9 matrix test in a separate process so it can start
-alongside its group's other tests. The same scheduling applies to the matrices
-in the direct and lockstep realization lanes.
+The hosted owner and workspace jobs each distribute one compiled executable
+across parallel run jobs. Each job validates the entire test inventory, then
+takes its share by rotating through the workers in group and executable order.
+The workspace suite assigns isolated matrix tests first so its work, residual
+and boot fence cases can run on separate workers.
+`PROTEAN_QUALIFICATION_SHARD` identifies the part and total for one prebuilt
+Linux suite. Each selected L6 and L9 matrix still gets its own process.
+The terminal gate checks every expected partition name and its conclusion on
+the current attempt.
+
+The certification and transfer fixtures explicitly launch core roots. The
+promotion and outside-output tests use those fixtures or host facilities.
+The Linux runner verifies that the default-core owner suite owns every such
+test it removes from the two realization runs. Each realization still runs
+the executor transcripts, generated root workloads, guest primitives and
+kill/reopen probes. An explicit local run of either realization retains its
+whole group selection.
 
 `zig build check` derives both inventories from `native_owner_tests.zig` and
 `workspace_programs.zig` under `test/protean` and the Zig files they import.
@@ -211,10 +225,9 @@ and the Linux lanes of local full qualification.
 | `realization-direct` | `realization-direct` | The hosted lane's build and run in one job: the owner-realization test executable and the recovery probe built with `-Dtest-realization=direct`, then the kill/reopen recovery fixture and the owner groups. |
 | `realization-lockstep` | `realization-lockstep` | The same with `-Dtest-realization=lockstep`. |
 
-So the fallback runs the owner laws, certification, recovery-crash and placement
-groups on direct and lockstep, the same groups as the hosted `native`, `laws`,
-`realization-direct` and `realization-lockstep` lanes. Full local qualification
-on macOS runs the same five lanes in this order with their fallback deadlines.
+The macOS fallback runs the full realization group selections, including the
+certification fixtures, as well as the owner laws, crash recovery and placement
+checks. Full local qualification on macOS runs the same five lanes in this order with their fallback deadlines.
 The first lane's deadline counts from `zig build` start. The native lane runs two
 Zig build commands with up to four jobs each. After setup and ahead-root
 preparation, one branch starts the packaged-core product and ahead tests. The
