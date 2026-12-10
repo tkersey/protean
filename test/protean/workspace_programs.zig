@@ -25188,10 +25188,7 @@ fn s6eResidualFence(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !voi
     try std.testing.expectEqual(before.refusals, unsettled.refusals);
     try std.testing.expectEqual(before.ordinal, unsettled.ordinal);
     fixture.stage.* = "T-B1 residual refusal after restart";
-    s6eRefuseResidual(fixture, frame, id, "s6e-restart-resume", null) catch |err| {
-        std.debug.print("T-B1 restart cut: {any}\n", .{kept.cut});
-        return err;
-    };
+    try s6eRefuseResidual(fixture, frame, id, "s6e-restart-resume", null);
     try std.testing.expect(!fixture.namespace.store.fenced);
     const settled = try reconstructionRecord(Residual, fixture, frame, kind, id);
     try std.testing.expectEqual(.publication_refused, settled.blocker.?);
@@ -25211,8 +25208,7 @@ fn s6eRefuseResidual(
 ) !void {
     const service = fixture.service;
     const current = (try service.task(frame, fixture.task)).value;
-    if (current.schedule == .parked)
-        _ = try service.resumeTask(frame, operation, fixture.task, current.revision);
+    _ = try service.resumeTask(frame, operation, fixture.task, current.revision);
     const refusals = native.evaluator.kosmosRefusals();
     defer refusals.* = .{};
     refusals.* = .{ .err = error.InvalidInput, .site = .publish, .times = 1 };
