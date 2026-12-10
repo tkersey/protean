@@ -16754,3 +16754,35 @@ test "root cut refusal: L3 a dropped capture is reported exactly once" {
     };
     try std.testing.expectEqual(0, failed);
 }
+
+test "root cut refusal: L3 a dropped capture survives a one-call publication retry" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    try legacyOwner(&fixture);
+    fixture.submitted = try fixture.service.submit(fixture.frame, "legacy-operation", 10);
+    const root = try s6bOpenedRoot(&fixture, fixture.submitted.receipt.task);
+    const driver = root.driverOf();
+    const quantum = native.testing.root_turns.guest_quantum;
+    var exhausted = std.testing.FailingAllocator.init(fixture.frame, .{ .fail_index = 0 });
+    const first = try driver.publish(exhausted.allocator(), .none, quantum);
+    try std.testing.expect(first == .refused);
+    try std.testing.expect(exhausted.has_induced_failure);
+    try std.testing.expectEqual(error.OutOfMemory, first.refused.cause());
+    try std.testing.expect(!first.refused.settles());
+    try std.testing.expectEqual(null, first.refused.settlement);
+    const omission = driver.omission() orelse return error.OmissionNotRecorded;
+    const dropped = omission.dropped orelse return error.CaptureDidNotStart;
+    try std.testing.expect(dropped.bytes > 0);
+    const published = switch (try driver.publish(fixture.frame, .none, quantum)) {
+        .refused => |value| return driver.failed(value),
+        .published => |value| value,
+    };
+    defer fixture.frame.free(published.outcome);
+    const certified = published.certified orelse return error.MissingCertification;
+    if (certified.attempt != null) return error.DropReplacedByNewCapture;
+    const carried = certified.dropped orelse return error.DropNotCarried;
+    try std.testing.expectEqual(omission.pair, certified.pair);
+    try std.testing.expectEqual(dropped.key, carried.key);
+    try std.testing.expectEqual(dropped.bytes, carried.bytes);
+    try std.testing.expectEqual(null, driver.omission());
+}
