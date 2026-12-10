@@ -16,6 +16,20 @@ export function partition(names, groups) {
   return partitions;
 }
 
+export function ownerConcurrencyGroups(groups) {
+  return [...groups.concurrency.map(index => groups.owner[index]), ['native_owner_tests.test_']];
+}
+
+export function linuxOwnerSelection(names, declared, groups, lane) {
+  assert(['owner-tasks', 'laws', 'concurrency'].includes(lane), 'unknown Linux owner lane');
+  const match = filters => name => filters.some(filter => name.includes(filter));
+  const law = match(groups.laws.flat());
+  const concurrency = match(ownerConcurrencyGroups(groups).flat());
+  const expected = lane === 'owner-tasks' ? declared : declared.filter(lane === 'laws' ? law : concurrency);
+  assert.deepEqual(names.toSorted(), expected.toSorted(), lane + ' compiled owner inventory');
+  return new Set(lane === 'owner-tasks' ? names.filter(name => !law(name) && !concurrency(name)) : names);
+}
+
 function decode(literal) {
   const escapes = {n: '\n', r: '\r', t: '\t', '\\': '\\', '\'': '\'', '"': '"'};
   return literal.slice(1, -1).replace(/\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)/g, (_, escape) =>

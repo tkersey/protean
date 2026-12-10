@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test, {after} from 'node:test';
 
 const directory = mkdtempSync(join(tmpdir(), 'protean-qualification-tests-'));
 after(() => rmSync(directory, {recursive: true, force: true}));
-const source = join(directory, 'fixture.zig'), binary = join(directory, 'fixture');
+mkdirSync(join(directory, 'test/protean'), {recursive: true});
+const source = join(directory, 'test/protean/native_owner_tests.zig'), binary = join(directory, 'fixture');
+const runner = join(import.meta.dirname, '../../tools/native/qualification_tests.mjs');
 writeFileSync(source, `
 const std = @import("std");
 test "first" {
@@ -28,19 +30,20 @@ test "third" {
 `);
 let binaryReady = false;
 const groups = [['first'], ['second'], ['third']];
-function run(selection = groups, mode = '', selectedGroups, independent) {
+function run(selection = groups, mode = '', selectedGroups, independent, ownerLane) {
   if (!binaryReady) {
     execFileSync(process.env.PROTEAN_ZIG_EXE ?? 'zig', ['test', source, '-Osafe', '--test-no-exec', `-femit-bin=${binary}`], {timeout: 300_000});
     binaryReady = true;
   }
-  const args = ['tools/native/qualification_tests.mjs', binary, JSON.stringify(selection)];
+  const args = [runner, binary, JSON.stringify(selection)];
   if (selectedGroups !== undefined) args.push(JSON.stringify(selectedGroups));
-  if (independent) {
+  if (independent || ownerLane) {
     if (selectedGroups === undefined) args.push('all');
-    args.push(JSON.stringify(independent));
+    args.push(JSON.stringify(independent ?? []));
+    if (ownerLane) args.push(ownerLane);
   }
   const result = spawnSync(process.execPath, args, {
-    encoding: 'utf8', timeout: 10_000,
+    cwd: directory, encoding: 'utf8', timeout: 10_000,
     env: {...process.env, PROTEAN_QUALIFICATION_TEST_MODE: mode},
   });
   assert.ifError(result.error);
@@ -63,6 +66,26 @@ test('isolated cases execute once beside their siblings and respect group select
       /^3\/3 tests passed across 3 independent groups/);
     for (const name of ['first', 'second', 'third'])
       assert.equal(result.stderr.split(`visited ${name}\n`).length - 1, selection && name === 'third' ? 0 : 1);
+  }
+});
+
+test('Linux owner qualification executes precisely its uncovered names', () => {
+  mkdirSync(join(directory, 'tools/native'), {recursive: true});
+  writeFileSync(join(directory, 'tools/native/qualification_groups.json'), JSON.stringify({
+    owner: groups, laws: [['third']], concurrency: [0],
+  }));
+  const owner = run(groups, '', undefined, ['second'], 'owner-tasks');
+  assert.equal(owner.status, 0, owner.stderr);
+  assert.match(owner.stdout, /1\/1 tests passed across 1 independent groups \(3 tests in complete inventory\)/);
+  assert.deepEqual(owner.stderr.match(/visited \w+/g), ['visited second']);
+  const partial = run(groups, '', [1], [], 'owner-tasks');
+  assert.notEqual(partial.status, 0);
+  assert.match(partial.stderr, /requires its full assignment/);
+  for (const lane of ['concurrency', 'laws']) {
+    const unexpected = run(groups, '', undefined, [], lane);
+    assert.notEqual(unexpected.status, 0);
+    assert.match(unexpected.stderr, /compiled owner inventory/);
+    assert(!unexpected.stderr.includes('visited '));
   }
 });
 

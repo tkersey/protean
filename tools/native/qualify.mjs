@@ -4,6 +4,7 @@ import {createHash} from 'node:crypto';
 import {copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {availableParallelism, totalmem} from 'node:os';
 import {basename, dirname, isAbsolute, join, resolve} from 'node:path';
+import {ownerConcurrencyGroups} from './qualification_inventory.mjs';
 import {runQualificationCommand} from './qualification_process.mjs';
 import {acquireWorkspace, gitEnvironment} from './qualification_workspace.mjs';
 import {groupBudget, laneBudget, laneSeconds, promotionBuildSeconds} from './qualification_budget.mjs';
@@ -151,8 +152,9 @@ function inventory(work, prefix, host = measuredHost) {
     join(root, 'protean/adaptive/application.json'), join(root, 'protean/adaptive/program.bpi3'), 'smoke', backend];
   const retained = (tests, name) => join(home(tests), 'verification', name);
   const matrices = [' L6 no refusal escapes the pump', ' L9 the fence matrix'];
-  const grouped = (tests, name, filters, independent) => [process.execPath, 'tools/native/qualification_tests.mjs',
-    retained(tests, name), JSON.stringify(filters), ...(independent ? ['all', JSON.stringify(independent)] : [])];
+  const grouped = (tests, name, filters, independent, ownerLane) => [process.execPath, 'tools/native/qualification_tests.mjs',
+    retained(tests, name), JSON.stringify(filters), ...(independent ? ['all', JSON.stringify(independent)] : []),
+    ...(host === supportedHosts[1] && ownerLane ? [ownerLane] : [])];
   const commands = new Map();
   const add = (name, command, needs = [], output = null) => commands.set(name, {name, command, needs, output});
   const built = (name, command) => add(name, command, ['setup'], home(name));
@@ -188,7 +190,7 @@ function inventory(work, prefix, host = measuredHost) {
   }, ['promotion-export'], home('promotion-tests'));
   add('promotion', grouped('promotion-tests', 'native-promotion-proof', [['native_promotion.']]), ['promotion-tests']);
   built('laws-tests', buildIn(home('laws-tests'), 'build-native-laws-check', 'check-realization-blind'));
-  add('laws', grouped('laws-tests', 'native-laws', groups.laws), ['laws-tests']);
+  add('laws', grouped('laws-tests', 'native-laws', groups.laws, [], 'laws'), ['laws-tests']);
   if (host === supportedHosts[0]) add('native-build-and-tests', buildIn(home('native-checks'), 'check-protean', 'check-native-hash',
     'check-native-https', 'check-native-laws'), ['setup']);
   if (host === supportedHosts[1]) {
@@ -198,7 +200,7 @@ function inventory(work, prefix, host = measuredHost) {
     ]) {
       const tests = name + '-tests';
       built(tests, buildIn(home(tests), 'build-' + executable + '-check'));
-      add(name, grouped(tests, executable, filters, matrices), [tests]);
+      add(name, grouped(tests, executable, filters, matrices, name === 'owner-tasks' ? name : undefined), [tests]);
     }
     built('direct-product', buildIn(home('direct-product'), 'protean', 'check-native-direct-hash', ...direct));
     add('direct-smoke', smoke(home('direct-product'), 'stage2_x86_64'), ['direct-product']);
@@ -216,9 +218,9 @@ function inventory(work, prefix, host = measuredHost) {
       retained(tests, 'native-recovery-crash')], [tests]);
     add(name, grouped(tests, 'native-owner-realization', owner, matrices), [tests, name + '-recovery']);
   }
-  const concurrency = [...groups.concurrency.map(index => groups.owner[index]), ['native_owner_tests.test_']];
+  const concurrency = ownerConcurrencyGroups(groups);
   built('concurrency-tests', buildIn(home('concurrency-tests'), 'build-native-owner-concurrency-check'));
-  add('concurrency', grouped('concurrency-tests', 'native-owner-concurrency', concurrency), ['concurrency-tests']);
+  add('concurrency', grouped('concurrency-tests', 'native-owner-concurrency', concurrency, [], 'concurrency'), ['concurrency-tests']);
   add('downstream-identity', [process.execPath, 'test/protean/installations.mjs', inputs, join(product, 'bin/protean')],
     ['product']);
   add('downstream', [process.execPath, 'test/protean/installations.mjs', inputs], ['setup']);

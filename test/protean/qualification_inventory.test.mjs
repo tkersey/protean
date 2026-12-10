@@ -4,7 +4,7 @@ import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test, {after} from 'node:test';
-import {declaredTests, partition} from '../../tools/native/qualification_inventory.mjs';
+import {declaredTests, linuxOwnerSelection, partition} from '../../tools/native/qualification_inventory.mjs';
 
 const groups = JSON.parse(readFileSync('tools/native/qualification_groups.json', 'utf8'));
 const directory = mkdtempSync(join(tmpdir(), 'protean-qualification-inventory-'));
@@ -25,6 +25,22 @@ for (const [suite, filters] of [['native_owner_tests', groups.owner], ['workspac
     assert.equal(partition(names, filters).flat().length, names.length);
   });
 }
+
+test('Linux owner lanes cover every declaration with their compiled tests', () => {
+  const declared = ['native_owner_tests.test_0', 'owner.test.law', 'owner.test.job', 'owner.test.new'];
+  const groups = {owner: [['job'], ['law', 'new'], ['native_owner_tests.']], laws: [['law', 'native_owner_tests.']], concurrency: [0]};
+  const laws = [declared[1], declared[0]];
+  const concurrency = [declared[0], declared[2]];
+  const remaining = linuxOwnerSelection(declared, declared, groups, 'owner-tasks');
+  assert.deepEqual([...remaining], [declared[3]]);
+  assert.deepEqual(linuxOwnerSelection(laws, declared, groups, 'laws'), new Set(laws));
+  assert.deepEqual(linuxOwnerSelection(concurrency, declared, groups, 'concurrency'), new Set(concurrency));
+  assert.deepEqual(new Set([...remaining, ...laws, ...concurrency]), new Set(declared));
+  for (const [lane, names] of [['laws', laws], ['concurrency', concurrency], ['owner-tasks', declared]]) {
+    assert.throws(() => linuxOwnerSelection(names.slice(1), declared, groups, lane), /compiled owner inventory/);
+    assert.throws(() => linuxOwnerSelection([...names, 'unexpected'], declared, groups, lane), /compiled owner inventory/);
+  }
+});
 
 test('the declared inventory equals the compiled inventory', () => {
   const root = fixture('compiled', {

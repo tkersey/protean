@@ -94,7 +94,7 @@ test('a hosted build job may extend its lane only to the budget of the build it 
     assert.throws(() => list(linux, '--budget-seconds', '901', '--group', groups), groups);
 });
 
-test('a selected group passes through the real qualification loop', () => {
+test('the qualification loop preserves selected groups and Linux owner assignments across modes', () => {
   const scratch = mkdtempSync(join(tmpdir(), 'protean-loop-'));
   const repo = join(scratch, 'repo');
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
@@ -104,6 +104,10 @@ test('a selected group passes through the real qualification loop', () => {
     for (const file of readdirSync(join(root, 'tools/native')).filter(name => /\.(mjs|json)$/.test(name)))
       copyFileSync(join(root, 'tools/native', file), join(repo, 'tools/native', file));
     writeFileSync(join(repo, 'tools/tiger-style.sh'), 'test "$1 $2" = "--all HEAD"\n');
+    mkdirSync(join(repo, 'conformance/protean'), {recursive: true});
+    for (const file of ['dependencies.lock.json', 'native-dependencies.lock.json'])
+      copyFileSync(join(root, 'conformance/protean', file), join(repo, 'conformance/protean', file));
+    writeFileSync(join(repo, 'tools/native/qualification_tests.mjs'), "console.log('owner assignment', process.argv.at(-1));\n");
     const git = (...args) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false',
       '-c', 'user.name=qualification', '-c', 'user.email=qualification@example.invalid', '-C', repo, ...args], {env});
     git('init', '--quiet');
@@ -116,6 +120,18 @@ test('a selected group passes through the real qualification loop', () => {
     assert.match(result.stdout, /^Passed tigerstyle \d+\.\d{3}s$/m);
     assert.match(result.stdout, /^Passed lane selected \d+\.\d{3}s$/m);
     assert.match(result.stdout, /^Selected groups passed: tigerstyle$/m);
+    const artifacts = join(scratch, 'artifacts');
+    const assignments = ['owner-tasks', 'laws', 'concurrency'];
+    for (const lane of assignments) mkdirSync(join(artifacts, lane + '-tests'), {recursive: true});
+    writeFileSync(join(artifacts, 'candidate'), git('rev-parse', 'HEAD').toString().trimEnd());
+    const linux = "Object.defineProperty(process,'platform',{value:'linux'});Object.defineProperty(process,'arch',{value:'x64'});";
+    for (const [prebuilt, actions] of [[false, ''], [true, ''], [true, 'true']]) {
+      const output = execFileSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(linux),
+        'tools/native/qualify.mjs', join(scratch, 'local'), join(scratch, 'global'), '',
+        ...(prebuilt ? ['--prebuilt', artifacts] : []), '--group', assignments.join(',')],
+      {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: '/usr/bin/true', GITHUB_ACTIONS: actions}});
+      assert.deepEqual([...output.matchAll(/^owner assignment (.+)$/gm)].map(row => row[1]), assignments);
+    }
   } finally {
     rmSync(scratch, {recursive: true, force: true});
   }

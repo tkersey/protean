@@ -112,7 +112,7 @@ same commit.
 | `authoring` | `authoring-https` | | Source inventory, `check-protean`, `check-native-hash` and `check-native-https`: authoring, model/value contracts, construction, compile-time rejection, helper integrity, adaptive asset emission, formatting, the single SHA-256 entry point, the bundled-Clang header and failure witness, runtime SHA-256 dispatch for the baseline x86-64 CPU against the software oracle, wire checks and the independent HTTPS endpoint. It builds and runs in one job, as before the split. |
 | `native` | `product` | `native-smoke`, `native-placement`, `realization-placement` | The build job compiles the adaptive product with LLVM and Kosmos's packaged core compiled ahead of time (`-Dahead`), records its identity and packs its release archive. The run job verifies the downloaded product's manifest and protocol/state rejection through the isolated native deployment and executes it through authenticated transfer, reopen, refusal and duplicate-acceptance checks, once on its default realization and once launched with `--kosmos-realization direct`. |
 | `concurrency` | `concurrency-tests` | `concurrency` | The build job compiles the plan and runtime-switch tests and the job-provider tests (owner groups listed under `concurrency`) with LLVM: compiled by the self-hosted backend each takes one to five minutes on a hosted runner, which put the realization runs past their limit. The job-provider tests check that every preparation, realization and verification job starts through the job provider and runs on a thread of its own; that does not depend on the test realization, so they run once, here. The run job runs these tests in four parallel groups. |
-| `owner-tasks` | `owner-tasks-tests` | `owner-tasks` | The run job executes the complete native task-owner suite on the default core realization, including the root, admission and adaptive L6/L9 cells. |
+| `owner-tasks` | `owner-tasks-tests` | `owner-tasks` | The run job executes every default-core owner test outside the required laws and concurrency lanes, including the root, admission and adaptive L6/L9 cells. |
 | `workspace-general` | `workspace-general-tests` | `workspace-general` | The run job executes every general workspace test, including the work, residual, boot, controller-root and guard cells. |
 | `ahead` | `ahead-tests` | `ahead` | The build job compiles the certification checks for roots compiled ahead of time with `-Dahead`, as the product is; the run job runs them. |
 | `promotion` | `promotion-tests` | `promotion` | The proof jobs `Proof build / promotion` and `Proof run / promotion`, described below, with their own budget. Only this lane compiles a promoted entry. |
@@ -149,7 +149,14 @@ The `realization_owner` and `concurrency` lists in
 lanes compile only their selected tests. The hosted `owner-tasks` and
 `workspace-general` builds compile their entire suites. Before running a
 suite, the runner requires every compiled test to belong to exactly one group.
-It runs each L6 and L9 matrix test in a separate process so it can start
+On Linux x86-64 it checks the full owner inventory against the declarations and
+checks the laws and concurrency binaries against the names selected by their
+lane filters. Locally and on hosted runners, `zig build qualify -- --group owner-tasks`
+executes the remaining default-core tests on the self-hosted backend.
+`zig build qualify -- --group owner-tasks,laws,concurrency` covers the full
+default-core inventory, with laws on the self-hosted backend and concurrency on
+LLVM. `zig build check-native-owner-tasks` runs the entire owner executable.
+The runner executes each L6 and L9 matrix test in a separate process so it can start
 alongside its group's other tests. The same scheduling applies to the matrices
 in the direct and lockstep realization lanes.
 
