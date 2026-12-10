@@ -20,6 +20,19 @@ const operation = task_types.operation;
 const same = task_types.same;
 const Published = struct { cut: state.CutRecord, execution: u64 = 0 };
 
+fn eventSubjectId(
+    a: std.mem.Allocator,
+    event_value: state.Event,
+    kind: @FieldType(wc.Ref, "kind"),
+) !state.Digest {
+    const bytes = event_value.data.bytes;
+    var parsed = try json.parseAsset(a, bytes, bytes.len);
+    defer parsed.deinit();
+    const text = try json.text(parsed.value.object.get("workspace_id") orelse
+        return error.InvalidArchive);
+    return wp.identity(.{ .kind = kind, .id = .{ .bytes = text } }, kind);
+}
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const authorizeWorkspaceOccurrence = Access.authorizeWorkspaceOccurrence;
@@ -307,27 +320,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             if (admission) |entry| entry.value else null,
                         );
                         if (event_value.kind != .controller) {
-                            var parsed = try json.parseAsset(
-                                validation.a,
-                                event_value.data.bytes,
-                                event_value.data.bytes.len,
-                            );
-                            defer parsed.deinit();
-                            const text = try json.text(
-                                parsed.value.object.get("workspace_id") orelse
-                                    return error.InvalidArchive,
-                            );
-                            if (!std.meta.eql(
-                                try wp.identity(
-                                    .{
-                                        .kind = .residual,
-                                        .id = .{ .bytes = text },
-                                    },
-                                    .residual,
-                                ),
-
-                                item.value.id,
-                            )) return error.InvalidArchive;
+                            const id = try eventSubjectId(validation.a, event_value, .residual);
+                            if (!contracts.eql(id, item.value.id)) return error.InvalidArchive;
                         }
                         try validation.residuals.put(item.value.id, item);
                     }
@@ -471,16 +465,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         event_value.kind != .workspace and event_value.kind != .workspace_progress)
                         return error.InvalidArchive;
                     if (event_value.workspace_publications.items.len != 0 and !reopened) {
-                        var parsed = try json.parseAsset(
-                            validation.a,
-                            event_value.data.bytes,
-                            event_value.data.bytes.len,
-                        );
-                        defer parsed.deinit();
-                        const text = try json.text(parsed.value.object.get("workspace_id") orelse
-                            return error.InvalidArchive);
-                        const id =
-                            try wp.identity(.{ .kind = .work, .id = .{ .bytes = text } }, .work);
+                        const id = try eventSubjectId(validation.a, event_value, .work);
                         if (!std.meta.eql(id, event_value.workspace_publications.items[0].work))
                             return error.InvalidArchive;
                     }
@@ -512,6 +497,33 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try validation.subjectEvents(event_value, command, admission);
                     try validation.readEvent(event_value);
                     try validation.workEvents(event_value, command, admission);
+                }
+                fn finalResidual(validation: *@This(), id: state.Digest) !void {
+                    var residual = try record(
+                        validation.service,
+                        state.ControllerResidual,
+                        validation.a,
+                        "controller_residual",
+                        id,
+                        validation.parent.id,
+                    );
+                    defer residual.deinit();
+                    const last =
+                        validation.residuals.get(id) orelse return error.InvalidArchive;
+                    const kept = try residualPublication(
+                        validation.service,
+                        validation.a,
+                        residual.value,
+                    );
+                    const turn: turn_verdict.Turn = .{ .residual = &residual.value };
+                    try Refusals.residualCarried(
+                        validation.service,
+                        validation.a,
+                        validation.parent,
+                        turn,
+                        last,
+                        kept,
+                    );
                 }
                 fn finalRecords(validation: *@This()) !void {
                     if (validation.admissions.count() != 0 or
@@ -554,33 +566,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         }
                         if (row.kind == .workspace_port_reply and
                             !validation.replies.contains(row.id)) return error.InvalidArchive;
-                        if (row.kind == .controller_residual) {
-                            var residual = try record(
-                                validation.service,
-                                state.ControllerResidual,
-                                validation.a,
-                                "controller_residual",
-                                row.id,
-                                validation.parent.id,
-                            );
-                            defer residual.deinit();
-                            const last =
-                                validation.residuals.get(row.id) orelse return error.InvalidArchive;
-                            const kept = try residualPublication(
-                                validation.service,
-                                validation.a,
-                                residual.value,
-                            );
-                            const turn: turn_verdict.Turn = .{ .residual = &residual.value };
-                            try Refusals.residualCarried(
-                                validation.service,
-                                validation.a,
-                                validation.parent,
-                                turn,
-                                last,
-                                kept,
-                            );
-                        }
+                        if (row.kind == .controller_residual)
+                            try validation.finalResidual(row.id);
                         if (row.kind != .workspace_work) continue;
                         const current = try freezeWorkspaceWork(
                             validation.service,

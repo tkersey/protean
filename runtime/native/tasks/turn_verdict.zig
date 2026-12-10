@@ -425,23 +425,56 @@ pub const Reopened = struct {
     }
 };
 
+const CutCommand = struct {
+    operation_id: ?[]const u8 = null,
+    request: state.Digest = @splat(0),
+    command: ?workspace.PublicationCommand = null,
+    work: ?workspace.Work = null,
+};
+
+const CutPosition = struct {
+    at: state.CutAt,
+    decoded: ?contracts.Decoded(kosmos.Capsule.Envelope) = null,
+
+    fn fromCapsule(a: std.mem.Allocator, ref: state.Reference, bytes: []const u8) !CutPosition {
+        const decoded = try task_types.readCapsule(a, bytes);
+        const outer = decoded.value.record.outer_revision;
+        return .{ .at = .{ .capsule = ref, .revision = outer }, .decoded = decoded };
+    }
+    pub fn record(self: *const @This()) ?kosmos.Capsule.Record {
+        const held = self.decoded orelse return null;
+        return held.value.record;
+    }
+    pub fn deinit(self: *@This()) void {
+        if (self.decoded) |*held| held.deinit();
+    }
+};
+
+const Staged = struct {
+    settlement: ?evaluator.Settlement,
+    settling: ?evaluator.Settling,
+
+    const none: Staged = .{ .settlement = null, .settling = null };
+
+    fn stage(staged: Staged, owner: ?*certification.Owner) !void {
+        const settlement = staged.settlement orelse return;
+        const held = staged.settling orelse return;
+        const certifier = owner orelse return;
+        try certifier.settleIn(held.subject, held.revision, settlement, held.image);
+    }
+};
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
-        const Access = @import("workspace_access.zig").Operations(Types, Self);
         const Controller = @import("controller_state.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Residuals = @import("controller_residuals.zig").Operations(Types, Self);
-        const Guards = @import("workspace_guards.zig").Operations(Types, Self);
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Publication = @import("workspace_publication.zig").Operations(Types, Self);
         const store = Lifecycle.store;
-        pub const Command = struct {
-            operation_id: ?[]const u8 = null,
-            request: state.Digest = @splat(0),
-            command: ?workspace.PublicationCommand = null,
-            work: ?workspace.Work = null,
-        };
+        pub const Command = CutCommand;
+        pub const Position = CutPosition;
         pub const Outcome = struct { step: task_types.Step, admitted: ?task_types.Admission };
 
         pub fn current(self: *Self, parent: state.Task, turn: Turn, input: Input) !Scoped {
@@ -645,19 +678,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
         }
 
-        pub const Position = struct {
-            at: state.CutAt,
-            decoded: ?contracts.Decoded(kosmos.Capsule.Envelope) = null,
-
-            pub fn record(self: *const Position) ?kosmos.Capsule.Record {
-                const held = self.decoded orelse return null;
-                return held.value.record;
-            }
-            pub fn deinit(self: *Position) void {
-                if (self.decoded) |*held| held.deinit();
-            }
-        };
-
         pub fn position(
             self: *Self,
             a: std.mem.Allocator,
@@ -667,13 +687,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const ref = capsule orelse return .{ .at = .{ .revision = revision_now } };
             const bytes = try store(self).object(a, ref, null);
             defer a.free(bytes);
-            return positionOf(a, ref, bytes);
-        }
-
-        fn positionOf(a: std.mem.Allocator, ref: state.Reference, bytes: []const u8) !Position {
-            const decoded = try task_types.readCapsule(a, bytes);
-            const outer = decoded.value.record.outer_revision;
-            return .{ .at = .{ .capsule = ref, .revision = outer }, .decoded = decoded };
+            return Position.fromCapsule(a, ref, bytes);
         }
 
         pub fn later(
@@ -703,7 +717,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (contracts.eql(held, now) or try later(self, a, now, record, at)) return now;
             return at;
         }
-
         pub fn stampTurn(
             self: *Self,
             a: std.mem.Allocator,
@@ -726,7 +739,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !?state.CutRecord {
             const held = stored orelse return null;
             var now = if (bytes) |content|
-                try positionOf(a, capsule, content)
+                try Position.fromCapsule(a, capsule, content)
             else
                 try position(self, a, capsule, 0);
             defer now.deinit();
@@ -749,6 +762,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
 
         fn provenanceOf(parent: state.Task, turn: Turn) ?kosmos.Capsule.Provenance {
+            const Guards = @import("workspace_guards.zig").Operations(Types, Self);
             return switch (turn) {
                 .root => Controller.rootProvenance(parent),
                 .residual => |row| Residuals.residualProvenance(row.*),
@@ -986,20 +1000,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn fenceOf(self: *Self) void {
             if (!self.scheduling.fence_decided) self.namespace.fence();
         }
-
-        const Staged = struct {
-            settlement: ?evaluator.Settlement,
-            settling: ?evaluator.Settling,
-
-            const none: Staged = .{ .settlement = null, .settling = null };
-
-            fn stage(staged: Staged, owner: ?*certification.Owner) !void {
-                const settlement = staged.settlement orelse return;
-                const held = staged.settling orelse return;
-                const certifier = owner orelse return;
-                try certifier.settleIn(held.subject, held.revision, settlement, held.image);
-            }
-        };
 
         pub fn refuseFirst(self: *Self, value: Refused) anyerror {
             self.scheduling.fence_decided = true;
@@ -1274,7 +1274,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer if (root) |*held| held.deinit();
             return .{ .root = root, .boot = try reopenBoot(self, a, value) };
         }
-
         fn reopenBoot(
             self: *Self,
             a: std.mem.Allocator,
@@ -1427,6 +1426,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             rows: *Reopened,
             eligible: *std.ArrayList(workspace.Subject),
         ) !void {
+            const Access = @import("workspace_access.zig").Operations(Types, Self);
             if (rows.root) |*row| try putRow(self, a, value, .{ .root = &row.value });
             if (rows.boot) |*row| try putRow(self, a, value, .{ .succession = &row.value });
             var works: std.ArrayList(contracts.Decoded(workspace.Work)) = .empty;

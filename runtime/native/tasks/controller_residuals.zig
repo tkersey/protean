@@ -735,19 +735,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     pending.omission,
                     self.execution(.{ .task = parent.id, .work = value.id }, revision),
                 );
-            } else blk: {
-                const checkpoint = try store(self).object(a, value.checkpoint, null);
-                defer a.free(checkpoint);
-                break :blk try evaluator.Driver.openFloored(
-                    self.allocator,
-                    self.recordingHost().package(),
-                    image,
-                    .{ .state = checkpoint },
-                    runtime,
-                    self.execution(.{ .task = parent.id, .work = value.id }, revision),
-                    value.floor orelse 0,
-                );
-            };
+            } else try restartResidual(self, a, parent, value, image, runtime);
             Lifecycle.install(self, .{
                 .task = parent.id,
                 .subject = .{ .residual = value.id },
