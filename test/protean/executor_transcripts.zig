@@ -1354,6 +1354,47 @@ fn now() u64 {
     return @intCast(std.Io.Clock.awake.now(std.testing.io).nanoseconds);
 }
 
+test "executor transcripts agree on the restart floor before the first advance" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    for (forms) |form| {
+        const launched = try evaluator.launch(a, .of(&yielding_image), form);
+        defer launched.close() catch |err| std.debug.panic("floor roots close: {s}", .{
+            @errorName(err),
+        });
+        const args: protocol.Instance = .{ .initial_args = start_args };
+        const start = try launched.roots.start(a, @splat(1), args, .reference);
+        defer discardFlooredRoot(start);
+        const first = try start.complete(scratch, req(.none, 1).value());
+        const floor: u64 = 97;
+        const root = try launched.roots.startFloored(
+            a,
+            @splat(1),
+            .{ .state = first.checkpoint },
+            .reference,
+            floor,
+        );
+        defer discardFlooredRoot(root);
+        const parked = try root.parkCapsule(scratch, provenance);
+        const checkpoint = try kosmos.Capsule.read(scratch, parked);
+        try std.testing.expect(checkpoint.record.outer_revision >= floor);
+        evaluator.kosmos_refusals = .{ .err = error.Busy, .site = .publish, .times = 1 };
+        defer evaluator.kosmos_refusals = .{};
+        try std.testing.expectError(error.Busy, root.complete(scratch, req(.none, 0).value()));
+        try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+        const pending = try retainedTurn(root, provenance);
+        const advanced = try kosmos.Capsule.read(scratch, pending.capsule);
+        try std.testing.expect(advanced.record.outer_revision > checkpoint.record.outer_revision);
+    }
+}
+
+fn discardFlooredRoot(root: *evaluator.Root) void {
+    root.end(.discard) catch |err| std.debug.panic("floor root discard: {s}", .{@errorName(err)});
+    root.destroy() catch |err| std.debug.panic("floor root destroy: {s}", .{@errorName(err)});
+}
+
 test "executor transcripts agree across core direct and lockstep" {
     agree() catch |err| {
         std.debug.print("law failed with error.{s}\n", .{@errorName(err)});

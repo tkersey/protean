@@ -488,7 +488,7 @@ const Storage = struct {
     capsule: ?kosmos.CapsuleReceipt,
     capsule_provenance: ?kosmos.Capsule.Provenance,
     segment_origin: ?SegmentOrigin,
-    advancing: bool = false,
+    advance: union(enum) { ready: u64, advancing } = .{ .ready = 0 },
     producer: kosmos.ProducingRoot,
     owned: ?Owned = null,
     attempt: Carried = .none,
@@ -782,7 +782,7 @@ pub const Driver = opaque {
         if (attempt != null and omitted != null) return error.InvalidArchive;
         const driver = try restoreCapsule(a, host, image, runtime, bytes, verifier, execution);
         const owner = driver.storage();
-        owner.advancing = true;
+        owner.advance = .advancing;
         if (omitted) |saved| owner.attempt = .of(saved);
         if (attempt) |held| driver.adoptSlot(held);
         return driver;
@@ -851,6 +851,12 @@ pub const Driver = opaque {
         const owner = self.storage();
         if (owner.life != .live) return error.InvalidState;
         return owner.host().residentRevision(owner.resident);
+    }
+    fn checkpointFloor(self: *Driver) !u64 {
+        return switch (self.storage().advance) {
+            .ready => |floor| floor,
+            .advancing => self.outerRevision(),
+        };
     }
     fn snapshot(self: *Driver, a: std.mem.Allocator) !Outcome([]u8) {
         const owner = self.storage();
@@ -1029,7 +1035,7 @@ pub const Driver = opaque {
             .refused => |refused| return .{ .refused = refused },
         }
         try self.clearReceipt();
-        owner.advancing = true;
+        owner.advance = .advancing;
         if (owner.segment_origin) |*origin| origin.begun = .{
             .control = recordDigest(data.invocation.Control, control),
             .quantum = guest_quantum,
@@ -1197,6 +1203,7 @@ pub const Driver = opaque {
                 .initial_args => |args| try host.start(prepared, a, args),
                 .state => |state| try host.restoreFloored(prepared, a, state, producer, floor),
             },
+            .advance = .{ .ready = if (instance == .state) floor else 0 },
             .checkpoint = null,
             .capsule = null,
             .capsule_provenance = null,
@@ -1328,8 +1335,8 @@ pub const Driver = opaque {
             origin.initial = false;
             origin.begun = null;
         }
-        const closes = owner.advancing;
-        owner.advancing = false;
+        const closes = self.advancing();
+        owner.advance = .{ .ready = 0 };
         self.handoff(.{ .publish = .{
             .handed = .{ .control = control, .quantum = quantum },
             .closes = closes,
@@ -1509,7 +1516,7 @@ pub const Driver = opaque {
         return self.storage().life == .ending;
     }
     pub fn advancing(self: *Driver) bool {
-        return self.storage().advancing;
+        return self.storage().advance == .advancing;
     }
     pub fn sliced(self: *Driver) bool {
         return slicedRoot(self.storage().producer);
@@ -1580,7 +1587,7 @@ pub const Driver = opaque {
     }
     fn arm(self: *Driver) !void {
         const owner = self.storage();
-        if (owner.advancing) return;
+        if (self.advancing()) return;
         switch (owner.attempt) {
             .armed, .dropped => return,
             .handed => try self.releaseHanded(),
@@ -2407,7 +2414,7 @@ pub const Root = opaque {
             owner.roots.program,
             .{ .state = state },
             self.execution(),
-            try owner.driver.outerRevision(),
+            try owner.driver.checkpointFloor(),
         );
         return self.swap(next);
     }
@@ -2449,7 +2456,7 @@ pub const Root = opaque {
             owner.roots.program,
             .{ .state = state },
             self.execution(),
-            try owner.driver.outerRevision(),
+            try owner.driver.checkpointFloor(),
         );
         if (try self.swap(next)) |refused| return refused;
         owner.core_episode = false;
