@@ -1607,6 +1607,15 @@ test "native_certification. the first rewrite samples before two seconds of cred
     try withGuestProgram(firstRewriteBurst);
 }
 
+fn drainFundedStreamWork(owner: *certification.Owner) !certification.Ledger {
+    const task = adaptive_subject.task;
+    var balance = try owner.freezeBalance(task);
+    while (!balance.outstanding.empty() and try owner.work(.due)) {
+        balance = try owner.freezeBalance(task);
+    }
+    return balance;
+}
+
 fn paidOpportunity(service: *IdentityFixture.Service, pair: certification.Pair, work: bool) !u64 {
     const owner = service.certifier.?;
     const subject: certification.Subject = .{
@@ -1614,16 +1623,15 @@ fn paidOpportunity(service: *IdentityFixture.Service, pair: certification.Pair, 
         .work = if (work) @splat(1) else null,
     };
     const estimate = @as(u64, if (work) 20 else 10) * std.time.ns_per_ms;
-    const before = try owner.ledger(subject.task);
+    const before = try drainFundedStreamWork(owner);
     const key = try owner.adaptive(subject, pair, estimate, owner.now());
     try expectBudget(owner, subject);
     if (key) |chosen| {
         try settleSelected(owner.namespace, owner, service.roots.source(), subject, chosen, pair);
         try expectBudget(owner, subject);
         try std.testing.expectEqual(estimate, (try owner.ledger(subject.task)).reserved);
-        var funded: Funded = .{};
-        try std.testing.expect(try fundedWork(owner, .due, &funded));
-        try std.testing.expect((try owner.ledger(subject.task)).spent > before.spent);
+        try std.testing.expect(try owner.work(.due));
+        try std.testing.expect((try drainFundedStreamWork(owner)).spent > before.spent);
     } else try surrenderBySettlement(owner.namespace, owner, service.roots.source(), subject, pair);
     try expectBudget(owner, subject);
     return if (key != null) estimate else 0;
@@ -1689,8 +1697,21 @@ fn checkStreamShares(spacing: u64, duration: u64) !void {
         try std.testing.expectEqual(wall, row.eligible);
     }
     try std.testing.expect(steady > 0 and rewritten > 0);
-    const resumed = start + duration + 4 * @max(spacing, std.time.ns_per_s);
-    service.certifier.?.frozen = resumed;
+    const owner = service.certifier.?;
+    owner.frozen = start + duration + 4 * @max(spacing, std.time.ns_per_s);
+    const accrual = 1000 / certification.sampling_permille;
+    var balance = try drainFundedStreamWork(owner);
+    while (!balance.outstanding.empty()) {
+        const right = try owner.slice(try onlyJob(owner));
+        const needed = right.nanoseconds -| balance.unspent();
+        try std.testing.expect(needed > 0);
+        const spent = balance.spent;
+        owner.frozen = owner.now() + needed * accrual;
+        balance = try drainFundedStreamWork(owner);
+        try std.testing.expect(balance.spent > spent);
+    }
+    const resumed = owner.now() + (slice_charge -| balance.unspent()) * accrual;
+    owner.frozen = resumed;
     try std.testing.expect(try paidOpportunity(&service, pairs[0], false) > 0);
     other.certifier.?.frozen = resumed;
     _ = try paidOpportunity(&other, pairs[1], true);
