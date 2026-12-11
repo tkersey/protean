@@ -130,7 +130,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.controller_epoch = epoch;
             value.controller_interaction = null;
             value.controller_succession = null;
-            value.controller_runtime = null;
             value.realization_revision = 0;
             value.checkpoint = boot.checkpoint;
             value.outcome = boot.outcome;
@@ -216,6 +215,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.id,
                 records.binding,
             );
+            if (self.certifier) |owner| try owner.forkResidual(value.id, records.residual.id);
             try store(self).createRecord(
                 state.ControllerResidual,
                 "controller_residual",
@@ -309,9 +309,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = value.execution_revision,
                 .pending = null,
             });
-            try subjectPublicationEvent(self, value, .controller, event_data, &.{}, &.{
-                try residualPublication(self, a, records.residual),
-            }, null, null, .{ .before = .from(parent), .after = .from(value.*) });
+            try subjectPublicationEvent(self, value, .controller, event_data, &.{}, &.{.{
+                .residual = try residualPublication(self, a, records.residual),
+            }}, null, null, .{ .before = .from(parent), .after = .from(value.*) });
             try persistScheduled(
                 self,
                 a,
@@ -357,6 +357,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 occurrence_id,
                 epoch,
             );
+            value.controller_runtime = try Controller.successionRuntime(self, a, initial);
             var operation_value = initial;
             operation_value.phase = .activated;
             operation_value.activated_epoch = epoch;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const RefusalScope = @import("kosmos").Scope;
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
@@ -97,7 +98,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 entry,
                 payload,
             ) catch |err| {
-                return rejectWorkspace(self, a, initial, pending, .authorization, err);
+                return rejectWorkspace(
+                    self,
+                    a,
+                    initial,
+                    pending,
+                    .authorization,
+                    RefusalScope.report(err),
+                );
             };
             defer a.free(authorized);
             var command = try contracts.decodeOwned(workspace.Authorized, a, authorized);
@@ -123,10 +131,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             entry: registry.Entry,
             command: workspace.Authorized,
         ) !Step {
-            if (self.work != null) return .idle;
-            const prepared = workspacePrepareBuild(self, a, initial, command) catch |err| {
-                return rejectWorkspace(self, a, initial, pending, .preparation, err);
-            };
+            if (!self.attempts.admits(.{
+                .task = pending.task,
+                .work = pending.work,
+                .residual = pending.residual,
+            })) return .idle;
+            var refusal: RefusalScope = .{};
+            const prepared = refusal.run(workspacePrepareBuild, .{
+                self, a, initial, command, .admit,
+            }) catch |err| return rejectWorkspace(
+                self,
+                a,
+                initial,
+                pending,
+                .preparation,
+                refusal.caught(err),
+            );
             defer a.free(prepared);
             const request_bytes = try store(self).object(a, pending.request_object, null);
             defer a.free(request_bytes);
@@ -152,8 +172,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
             selection: @FieldType(wc.Work, "wait"),
         ) !?Step {
-            const ready = workspaceWaitReady(self, a, initial, selection) catch |err|
-                return try rejectWorkspace(self, a, initial, pending, .operation, err);
+            var refusal: RefusalScope = .{};
+            const ready = refusal.run(workspaceWaitReady, .{
+                self, a, initial, selection,
+            }) catch |err|
+                return try rejectWorkspace(
+                    self,
+                    a,
+                    initial,
+                    pending,
+                    .operation,
+                    refusal.caught(err),
+                );
             if (!ready) {
                 var parked = false;
                 if (pending.residual) |id| {
@@ -230,17 +260,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var basis: ?contracts.Decoded(workspace.ReadObservation) = null;
             defer if (basis) |*frozen| frozen.deinit();
             if (workspaceIsRead(command.command)) {
-                const bytes = workspaceReadBasis(
+                var refusal: RefusalScope = .{};
+                const bytes = refusal.run(workspaceReadBasis, .{
                     self,
                     a,
                     initial,
                     command.command,
                     command,
-                ) catch |err|
-                    return rejectWorkspace(self, a, initial, pending, .operation, err);
+                }) catch |err| return rejectWorkspace(
+                    self,
+                    a,
+                    initial,
+                    pending,
+                    .operation,
+                    refusal.caught(err),
+                );
                 defer a.free(bytes);
                 basis = try contracts.decodeOwned(workspace.ReadObservation, a, bytes);
             }
+            if (self.session_attached) self.preparations.current = .{
+                .task = initial.id,
+                .work = pending.work,
+                .residual = pending.residual,
+            };
+            defer self.preparations.current = null;
             const observation = try workspaceCommandFrom(
                 self,
                 a,
@@ -260,11 +303,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const evidence: workspace.ReplyEvidence = if (placement_evidence) |reference| .{
                 .placement = reference,
             } else if (observation.disposition == .rejected)
-                .{ .rejected = .{
-                    .stage = .operation,
-                    .code = try name(try json.text(parsed.value.object.get("error") orelse
-                        return error.CorruptState)),
-                } }
+                .reject(.operation, try name(try json.text(parsed.value.object.get("error") orelse
+                    return error.CorruptState)), if (parsed.value.object.get("reason")) |r|
+                    try json.text(r)
+                else
+                    null)
             else if (basis) |frozen| .{ .read = frozen.value } else .{ .admitted = .{
                 .replayed = (parsed.value.object.get("replayed") orelse
                     return error.CorruptState).bool,
@@ -299,6 +342,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             parent: state.Task,
             authorized: workspace.Authorized,
+            comptime use: task_types.Decision,
         ) ![]u8 {
             if (authorized.command.program != .build) {
                 return workspacePrepareSemanticBuild(
@@ -307,6 +351,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     parent,
                     authorized.command.program,
                     null,
+                    use,
                 );
             }
             const build = authorized.command.program.build;
@@ -352,6 +397,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             command: wc.Program,
             frozen: ?workspace.ReadObservation,
+            comptime use: task_types.Decision,
         ) ![]u8 {
             switch (command) {
                 .derive => |selected| return workspacePrepareDerivation(
@@ -360,6 +406,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     parent,
                     selected,
                     frozen,
+                    use,
                 ),
                 .validate => |selected| {
                     var candidate = try self.workspaceCandidate(
@@ -369,14 +416,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     );
                     defer candidate.deinit();
                     const d = candidate.value.description;
-                    try requireSemanticPolicy(self, d.root, d.checker.bytes);
+                    if (use == .admit) try requireSemanticPolicy(self, d.root, d.checker.bytes);
                     const ancestor = try store(self).object(a, d.ancestor, null);
                     defer a.free(ancestor);
                     const code = try store(self).object(a, d.code, null);
                     defer a.free(code);
+                    var program = try self.workspaceProgram(a, parent.id, candidate.value.program);
+                    defer program.deinit();
+                    const image = try store(self).object(a, program.value.description.image, null);
+                    defer a.free(image);
                     return contracts.encodeOwned(build_job.Input, a, .{ .validate = .{
                         .ancestor = .{ .bytes = ancestor },
                         .candidate = .{ .bytes = code },
+                        .image = .{ .bytes = image },
                         .candidate_ref = candidate.value.artifact,
                         .program = candidate.value.program,
                         .guest = d.guest,
@@ -393,6 +445,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             selected: @FieldType(wc.Program, "derive"),
             frozen: ?workspace.ReadObservation,
+            comptime use: task_types.Decision,
         ) ![]u8 {
             const inspect: wc.Command = .{ .program = .{ .inspect = .{
                 .target = .{ .semantic_source = .{
@@ -410,15 +463,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer basis.deinit();
             var ancestor = try semanticRuntime(self, a, parent.id, selected.ancestor, basis.value);
             defer ancestor.deinit();
-            const root = kosmos.RuntimeCompiler.approvedRootIdentity(&ancestor.admitted);
-            const checker = kosmos.RuntimeCompiler.checker_identity;
-            try requireSemanticPolicy(self, root, checker);
+            const root = try ancestor.host.approvedRootIdentity(ancestor.admitted);
+            const checker = kosmos.Compiler.checker_identity;
+            if (use == .admit) try requireSemanticPolicy(self, root, checker);
             return freezeSemanticDerive(
                 self,
                 a,
                 parent.id,
                 selected,
-                ancestor.admitted,
+                ancestor,
                 root,
                 checker,
                 basis.value,
@@ -429,7 +482,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             task_id: state.TaskId,
             selected: @FieldType(wc.Program, "derive"),
-            ancestor: kosmos.RuntimeArtifact,
+            ancestor: task_types.SemanticRuntime,
             root: state.Digest,
             checker: []const u8,
             basis: workspace.ReadObservation,
@@ -439,7 +492,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer program.deinit();
             const image = try store(self).object(a, program.value.description.image, null);
             defer a.free(image);
-            const root_bytes = try ancestor.encode(a);
+            const root_bytes = try ancestor.host.encodeRuntime(ancestor.admitted, a);
             defer a.free(root_bytes);
             const proposal = try workspaceProposal(self, a, task_id, selected.proposal);
             defer a.free(proposal);
@@ -584,6 +637,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 parent,
                 selected.command,
                 if (input.value == .derive) input.value.derive.basis else null,
+                .preserve,
             );
             defer a.free(frozen);
             if (!same(frozen, input_bytes)) return error.InvalidArchive;
@@ -592,19 +646,42 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             phase = "compiler output";
             try validateCompilerOutput(self, parent.id, input_bytes, output_bytes);
             phase = "retained observation";
-            var output = try contracts.decodeOwned(build_job.Output, a, output_bytes);
+            var output = try build_job.decodeOutput(a, output_bytes);
             defer output.deinit();
-            const observed = try retainedSemanticObservation(
+            try validateRetainedObservation(
                 self,
                 a,
                 parent.id,
                 input.value,
                 output.value,
                 selected.output,
+                admission,
+            );
+        }
+        fn validateRetainedObservation(
+            self: *Self,
+            a: std.mem.Allocator,
+            task: state.TaskId,
+            input: build_job.Input,
+            output: build_job.Output,
+            response: state.Reference,
+            admission: WorkspaceAdmission,
+        ) !void {
+            const reference = admission.observation orelse return error.InvalidArchive;
+            const bytes = try store(self).object(a, reference, null);
+            var receipt = try contracts.decodeOwned(workspace.SemanticObservation, a, bytes);
+            defer receipt.deinit();
+            const observed = try retainedSemanticObservation(
+                self,
+                a,
+                task,
+                input,
+                output,
+                response,
+                if (receipt.value.runtime) |ref| ref.digest else null,
             );
             const expected = try contracts.encodeOwned(workspace.SemanticObservation, a, observed);
             defer a.free(expected);
-            const reference = admission.observation orelse return error.InvalidArchive;
             if (!std.meta.eql(reference, state.Reference{
                 .digest = storage.digest(expected),
                 .bytes = expected.len,
@@ -629,7 +706,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const a = self.allocator;
             var frozen = try contracts.decodeOwned(build_job.Input, a, input);
             defer frozen.deinit();
-            var actual = try contracts.decodeOwned(build_job.Output, a, output);
+            var actual = try build_job.decodeOutput(a, output);
             defer actual.deinit();
             if (actual.value == .validation) switch (actual.value.validation.outcome) {
                 .resource_exhausted, .interrupted, .unavailable_dependency => {
@@ -648,9 +725,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .task_id = &task_name,
                 .profile = self.profile.bytes,
                 .environment = null,
+                .checks = self.workChecks(),
             }, input);
             defer a.free(expected_bytes);
-            var expected = try contracts.decodeOwned(build_job.Output, a, expected_bytes);
+            var expected = try build_job.decodeOutput(a, expected_bytes);
             defer expected.deinit();
             switch (expected.value) {
                 inline else => |*value| value.compiler_nanoseconds = 0,
@@ -716,7 +794,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer parent.deinit();
             if (workspaceParentStopped(self, parent.value)) return error.InvalidState;
             const input_bytes =
-                try workspacePrepareSemanticBuild(self, a, parent.value, command, null);
+                try workspacePrepareSemanticBuild(self, a, parent.value, command, null, .admit);
             defer a.free(input_bytes);
             const task_name = std.fmt.bytesToHex(task_id, .lower);
             if (store(self).transaction) return error.CompilerPreparationRequired;
@@ -727,11 +805,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .task_id = &task_name,
                 .profile = self.profile.bytes,
                 .environment = null,
+                .checks = self.workChecks(),
             }, input_bytes);
             defer a.free(output_bytes);
             var input = try contracts.decodeOwned(build_job.Input, a, input_bytes);
             defer input.deinit();
-            var output = try contracts.decodeOwned(build_job.Output, a, output_bytes);
+            var output = try build_job.decodeOutput(a, output_bytes);
             defer output.deinit();
             try store(self).begin();
             defer store(self).rollback();
@@ -747,7 +826,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try contracts.encodeOwned(workspace.SemanticObservation, a, observed);
             defer a.free(observed_bytes);
             const observation = try store(self).putObject(observed_bytes);
-            return workspaceCommit(
+            const admission = try workspaceCommit(
                 self,
                 a,
                 parent.value,
@@ -762,6 +841,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .output = observed.output,
                 } },
             );
+            Programs.rememberWorkerValidation(self, a, input_bytes, output_bytes);
+            return admission;
         }
         fn workspaceStoreSemantic(
             self: *Self,
@@ -810,9 +891,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             input: build_job.DeriveInput,
             code: []const u8,
         ) !state.Reference {
-            var admitted = try kosmos.RuntimeArtifact.init(a, code, storage.digest(code));
-            defer admitted.deinit();
-            const lineage = admitted.content.value.lineage orelse return error.InvalidCandidate;
+            const description = semanticCandidateDescription(input, code);
+            const code_ref = try store(self).putObject(code);
+            if (!contracts.eql(code_ref, description.code)) return error.InvalidCandidate;
+            const host = self.recordingHost();
+            const admitted = try Programs.admitExecutionRuntime(self, code, code_ref);
+            defer task_types.releaseRuntime(host, admitted);
+            const manifest = try host.runtimeManifest(admitted, a);
+            defer a.free(manifest.text);
+            const lineage = manifest.lineage orelse return error.InvalidCandidate;
             if (!std.meta.eql(lineage.parent, storage.digest(input.ancestor.bytes)) or
                 !std.meta.eql(lineage.root, input.root) or
                 !same(lineage.checker, input.checker.bytes))
@@ -820,8 +907,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             _ = try store(self).putObject(input.ancestor.bytes);
             _ = try store(self).putObject(input.guest.bytes);
             _ = try store(self).putObject(input.proposal.bytes);
-            _ = try store(self).putObject(code);
-            const description = semanticCandidateDescription(input, code);
             const bytes = try contracts.encodeOwned(workspace.CandidateArtifact, a, description);
             defer a.free(bytes);
             const artifact = try store(self).putObject(bytes);
@@ -849,6 +934,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 task_id,
                 value,
             );
+            _ = try Programs.retainExecutionRuntime(self, admitted, manifest);
             return artifact;
         }
         fn semanticCandidateDescription(
@@ -881,6 +967,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             input: build_job.Input,
             output: build_job.Output,
             output_ref: state.Reference,
+            selector: ?state.Digest,
         ) !workspace.SemanticObservation {
             var result: workspace.SemanticObservation = .{
                 .candidate = null,
@@ -912,15 +999,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return error.InvalidArchive;
                     result.candidate = candidate.value.artifact;
                     if (validation.outcome == .validated) {
-                        var runtime = try workspaceRuntime(
+                        var runtime = try Programs.workspaceRuntimeMetadata(
                             self,
                             a,
                             task_id,
-                            candidate.value.description.code.digest,
+                            selector orelse return error.InvalidArchive,
                             candidate.value.program,
                         );
                         defer runtime.deinit();
-                        result.runtime = runtime.record.value.artifact;
+                        if (!contracts.eql(
+                            runtime.record.value.artifact,
+                            candidate.value.description.code,
+                        )) return error.InvalidArchive;
+                        result.runtime = try workspace.runtimeSelection(a, runtime.record.value);
                     }
                 },
                 .compiled, .rejected_contract => return error.InvalidArchive,
@@ -933,47 +1024,36 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             input: build_job.ValidateInput,
         ) !state.Reference {
-            var candidate =
-                try self.workspaceCandidate(a, task_id, input.candidate_ref.digest);
+            var candidate = try Observations.retainedCandidate(
+                self,
+                a,
+                task_id,
+                input.candidate_ref.digest,
+            );
             defer candidate.deinit();
             const d = candidate.value.description;
             if (!std.meta.eql(d.root, input.root) or !std.meta.eql(d.guest, input.guest) or
                 !std.meta.eql(d.code.digest, storage.digest(input.candidate.bytes)) or
                 !std.meta.eql(d.ancestor.digest, storage.digest(input.ancestor.bytes)) or
                 !same(d.checker.bytes, input.checker.bytes)) return error.InvalidCandidate;
-            const id = try workspaceContentCustody(a, task_id, d.code.digest);
-            const value: workspace.Runtime = .{
-                .id = id,
-                .task = task_id,
-                .program = candidate.value.program,
-                .artifact = d.code,
-                .validation = .{
+            const guest = try Programs.admittedGuestIdentity(self, a, d.guest);
+            const row = try Programs.storeBoundRuntime(
+                self,
+                a,
+                task_id,
+                candidate.value.program,
+                d.code,
+                guest,
+                .{
                     .candidate = candidate.value.artifact,
                     .ancestor = d.ancestor,
                     .guest = d.guest,
                     .root = d.root,
                     .checker = d.checker,
                 },
-            };
-            if (try store(self).recordBytes(a, "workspace_runtime", id, task_id)) |prior| {
-                defer a.free(prior);
-                var saved = try contracts.decodeOwned(workspace.Runtime, a, prior);
-                defer saved.deinit();
-                var canonical = value;
-                const validation = saved.value.validation orelse return error.InvalidRuntime;
-                canonical.program = saved.value.program;
-                canonical.validation.?.candidate = validation.candidate;
-                const expected = try contracts.encodeOwned(workspace.Runtime, a, canonical);
-                defer a.free(expected);
-                if (!same(prior, expected)) return error.InvalidRuntime;
-            } else try store(self).createRecord(
-                workspace.Runtime,
-                "workspace_runtime",
-                id,
-                task_id,
-                value,
             );
-            return d.code;
+            try Programs.warmExecutionRuntime(self, a, input.candidate.bytes, d.code);
+            return workspace.runtimeSelection(a, row);
         }
         pub fn workspaceSemanticObservation(
             self: *Self,
@@ -983,12 +1063,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !json.Value {
             const output_bytes = try store(self).object(a, observed.output, null);
             defer a.free(output_bytes);
-            var decoded = try contracts.decodeOwned(build_job.Output, a, output_bytes);
+            var decoded = try build_job.decodeOutput(a, output_bytes);
             defer decoded.deinit();
             const output = decoded.value;
             var result = json.object();
             if (observed.candidate) |ref| {
-                var candidate = try self.workspaceCandidate(a, task_id, ref.digest);
+                var candidate = try Observations.retainedCandidate(self, a, task_id, ref.digest);
                 defer candidate.deinit();
                 result = try workspaceCandidateObservation(self, a, candidate.value);
             }
@@ -1024,6 +1104,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ));
                 try json.put(a, &result, "runtime_authority", .{ .bool = true });
             }
+            if (decoded.reason) |reason| {
+                try json.put(a, &result, "reason", json.string(try a.dupe(u8, reason.bytes)));
+            }
             const compiler_nanoseconds = switch (output) {
                 inline else => |value| value.compiler_nanoseconds,
             };
@@ -1040,9 +1123,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             program: ?state.Reference,
             output: build_job.Output,
+            reason: ?contracts.Utf8,
         ) !wc.Reply {
             var result = json.object();
             if (output.rejection()) |failure| {
+                if (reason) |text| {
+                    try json.put(a, &result, "reason", json.string(try a.dupe(u8, text.bytes)));
+                }
                 try json.put(
                     a,
                     &result,
@@ -1098,15 +1185,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
             attempt: state.Attempt,
             raw: state.Capture,
+            response: []const u8,
+            output: build_job.DecodedOutput,
         ) !Step {
             const rendered = try store(self).object(a, raw.request, null);
             defer a.free(rendered);
             var input = try contracts.decodeOwned(build_job.Input, a, rendered);
             defer input.deinit();
-            const response = try store(self).object(a, raw.response.?, null);
-            defer a.free(response);
-            var output = try contracts.decodeOwned(build_job.Output, a, response);
-            defer output.deinit();
             if (input.value != .program) return interpretWorkspaceSemantic(
                 self,
                 a,
@@ -1127,6 +1212,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 raw,
                 input.value,
                 output.value,
+                output.reason,
             );
         }
         fn interpretWorkspaceProgram(
@@ -1138,11 +1224,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             raw: state.Capture,
             input: build_job.Input,
             output: build_job.Output,
+            reason: ?contracts.Utf8,
         ) !Step {
             var parent = initial;
             parent.revision = try std.math.add(u64, parent.revision, 1);
-            try store(self).begin();
-            defer store(self).rollback();
+            const db = store(self);
+            try db.begin();
+            defer db.rollback();
             const program: ?state.Reference =
                 if (output == .compiled) try workspaceStoreProgram(
                     self,
@@ -1157,8 +1245,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     input.program.exposures.items,
                     .of(output.compiled),
                 ) else null;
-            const reply = try workspaceBuildReply(self, a, program, output);
-            const payload = try contracts.encodeOwned(wc.Reply, a, reply);
+            const reply = try workspaceBuildReply(self, a, program, output, reason);
+            const payload = try reply.encodeOwned(a);
             defer a.free(payload);
             const bound = try data.invocation.encodeOwned(data.invocation.Result, a, .{
                 .request_identity = pending.request,
@@ -1177,25 +1265,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             var projected = raw;
             projected.projection = .{
-                .reply = try store(self).putObject(bound),
+                .reply = try db.putObject(bound),
                 .objects = .{ .items = &.{} },
                 .output_tokens = null,
             };
-            try store(self).putRecord(state.Capture, "capture", attempt.id, initial.id, projected);
-            try store(self).putRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                pending.id,
-                initial.id,
-                next,
-            );
+            try db.putRecord(state.Capture, "capture", attempt.id, initial.id, projected);
+            try db.putRecord(occurrence.Occurrence, "occurrence", pending.id, initial.id, next);
             // The retained capture/reply owns the program observation. A
             // second journal projection has no independent publication fact.
             try persist(self, a, parent, initial.revision, "workspace.build", .preserve);
-            if (program) |saved| try self.checked_workspace_programs.put(
+            if (program) |saved| try db.rememberValidation(
                 self.allocator,
+                &self.checked_workspace_programs,
                 saved.digest,
-                store(self).integrity_epoch,
             );
             return .progressed;
         }
@@ -1219,7 +1301,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
                 .validation => {
                     if (input != .validate) return error.InvalidCandidate;
-                    var candidate = try self.workspaceCandidate(
+                    var candidate = try Observations.retainedCandidate(
+                        self,
                         a,
                         initial.id,
                         input.validate.candidate_ref.digest,
@@ -1236,7 +1319,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const observed =
                 try workspaceStoreSemantic(self, a, initial.id, input, output, response);
             const reply = try workspaceSemanticReply(self, a, initial.id, observed);
-            const payload = try contracts.encodeOwned(wc.Reply, a, reply);
+            const payload = try reply.encodeOwned(a);
             defer a.free(payload);
             const bound = try data.invocation.encodeOwned(data.invocation.Result, a, .{
                 .request_identity = pending.request,

@@ -107,6 +107,7 @@ pub const Kind = enum {
     StateConflict,
     ArtifactUnavailable,
     StorageUnavailable,
+    PublicationRefused,
 
     pub fn code(kind: Kind) i32 {
         return switch (kind) {
@@ -127,6 +128,7 @@ pub const Kind = enum {
             .StateConflict => -32009,
             .ArtifactUnavailable => -32010,
             .StorageUnavailable => -32011,
+            .PublicationRefused => -32012,
         };
     }
 };
@@ -150,6 +152,7 @@ pub const Method = enum {
     shutdown,
     @"task.reconcile",
     placement,
+    @"task.dispose",
 };
 
 pub const Fields = struct { required: []const []const u8, optional: []const []const u8 = &.{} };
@@ -182,7 +185,19 @@ pub fn fields(method: Method) Fields {
         .@"task.cancel" => .{ .required = &.{
             "client_operation_id",
             "task_id",
-        }, .optional = &.{"reason"} },
+        }, .optional = &.{ "reason", "unknown_child" } },
+        .@"task.dispose" => .{
+            .required = &.{
+                "client_operation_id",
+                "task_id",
+                "residual_id",
+                "execution_revision",
+                "control_revision",
+                "occurrence_id",
+                "attempt_id",
+                "reply",
+            },
+        },
         .@"task.resume" => .{ .required = &.{
             "client_operation_id",
             "task_id",

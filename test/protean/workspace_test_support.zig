@@ -17,6 +17,20 @@ pub fn expectCleanupValue(result: anytype) @typeInfo(@TypeOf(result)).error_unio
         std.debug.panic("test fixture restoration failed: {s}", .{@errorName(err)});
 }
 
+pub fn packagedRoot(roots: *native.evaluator.Roots) ![32]u8 {
+    const host = roots.host();
+    const runtime = try roots.retainRuntime();
+    defer expectCleanup(host.releaseRuntime(runtime));
+    return host.approvedRootIdentity(runtime);
+}
+
+pub fn packagedRuntime(roots: *native.evaluator.Roots, a: std.mem.Allocator) ![]u8 {
+    const host = roots.host();
+    const runtime = try roots.retainRuntime();
+    defer expectCleanup(host.releaseRuntime(runtime));
+    return host.encodeRuntime(runtime, a);
+}
+
 pub fn workspaceRef(
     a: std.mem.Allocator,
     kind: @FieldType(contracts.workspace.Ref, "kind"),
@@ -261,7 +275,7 @@ pub fn fixtureManifest(
         .native_host_contract = "unit-native-contract",
         .protocol = "agent-host/2.2",
         .client_mapping = "agent-client-values/1.1",
-        .state_format = "agent-native-state/22",
+        .state_format = "agent-native-state/35",
         .optimize = "debug",
         .program_sha256 = @as([]const u8, &image_hex),
         .program_identity = @as([]const u8, &identity_hex),
@@ -269,4 +283,113 @@ pub fn fixtureManifest(
         .dependencies = .{ .world = "unit-kosmos", .boundary = "unit-horos" },
         .compiler = .{ .version = "0.17.1" },
     }, .{});
+}
+
+pub fn requireUnpairedReference(service: anytype, prepared: native.kosmos.Prepared) !void {
+    const owner = service.certifier.?;
+    const Cert = native.kosmos.Diagnostics.Certification;
+    var pair = try Cert.planned(owner.host, prepared) orelse return error.PairNotPlanned;
+    for (0..2) |_| {
+        try service.namespace.store.begin();
+        errdefer service.namespace.store.rollback();
+        try owner.importFence(pair, .{});
+        try service.namespace.commit("certification.test-unpaired-reference");
+        try std.testing.expect(try owner.fenced(pair));
+        pair = try Cert.planned(owner.host, prepared) orelse return;
+        try std.testing.expect(!try owner.fenced(pair));
+    }
+    return error.ReferenceNotSelected;
+}
+
+pub fn expectKeyLinearity(service: anytype, a: std.mem.Allocator) !void {
+    const slots = try committedSlotKeys(service, a);
+    defer a.free(slots);
+    var keys = service.namespace.custody.keyIterator();
+    while (keys.next()) |held| {
+        const key: native.certification.Key = .{ .issuer = held[0], .sequence = held[1] };
+        const count = keyHolders(service, slots, key);
+        if (!count.mapped) return error.UnheldCustody;
+        if (count.holders != 1) return error.CustodyHolders;
+    }
+    for (slots) |key|
+        if (keyHolders(service, slots, key).holders != 1) return error.CustodyHolders;
+    for (service.namespace.refusals.entries.items) |pending|
+        if (keyHolders(service, slots, pending.key).holders != 1) return error.CustodyHolders;
+}
+
+fn keyHolders(
+    service: anytype,
+    slots: []const native.certification.Key,
+    key: native.certification.Key,
+) KeyHolders {
+    var count: KeyHolders = .{};
+    if (service.active) |active| count.live(active.driver.driverOf(), key);
+    const residents = &service.residents;
+    for (residents.entries[0..residents.count]) |parked|
+        count.live(parked.active.driver.driverOf(), key);
+    if (service.roots.reaper().holdsKey(key)) count.add(true);
+    for (service.namespace.refusals.entries.items) |pending|
+        count.add(contracts.eql(pending.key, key));
+    for (slots) |slot| count.holders += @intFromBool(contracts.eql(slot, key));
+    return count;
+}
+
+const KeyHolders = struct {
+    holders: usize = 0,
+    mapped: bool = false,
+
+    fn add(self: *KeyHolders, held: bool) void {
+        self.holders += @intFromBool(held);
+        self.mapped = self.mapped or held;
+    }
+
+    fn live(
+        self: *KeyHolders,
+        driver: *native.evaluator.Driver,
+        key: native.certification.Key,
+    ) void {
+        const custody = driver.custodyKey();
+        self.add(custody != null and contracts.eql(custody.?, key));
+        const slot = driver.slotKey();
+        self.mapped = self.mapped or (slot != null and contracts.eql(slot.?, key));
+    }
+};
+
+pub fn committedSlotKeys(service: anytype, a: std.mem.Allocator) ![]native.certification.Key {
+    var keys: std.ArrayList(native.certification.Key) = .empty;
+    errdefer keys.deinit(a);
+    const state = native.testing.state;
+    try slotKeysOf(service, a, &keys, state.RootOperation, "root_operation");
+    try slotKeysOf(service, a, &keys, native.workspace.Work, "workspace_work");
+    try slotKeysOf(service, a, &keys, state.ControllerResidual, "controller_residual");
+    return keys.toOwnedSlice(a);
+}
+
+fn slotKeysOf(
+    service: anytype,
+    a: std.mem.Allocator,
+    keys: *std.ArrayList(native.certification.Key),
+    comptime Row: type,
+    comptime kind: []const u8,
+) !void {
+    const store = &service.namespace.store;
+    var query = try store.database.prepare(
+        "SELECT id, task FROM records WHERE kind=?",
+        &.{.{ .text = kind }},
+    );
+    defer query.deinit();
+    while (try query.step() == .row) {
+        const id = std.mem.bytesToValue([32]u8, try query.bytes(0));
+        const task = std.mem.bytesToValue([16]u8, try query.bytes(1));
+        const bytes = try store.recordBytes(a, kind, id, task) orelse return error.CorruptState;
+        defer a.free(bytes);
+        var row = try contracts.decodeOwned(Row, a, bytes);
+        defer row.deinit();
+        const outer = if (Row == native.testing.state.RootOperation)
+            row.value.pending
+        else
+            row.value.outer_operation;
+        const attempt = (outer orelse continue).attempt orelse continue;
+        try keys.append(a, .{ .issuer = attempt.issuer, .sequence = attempt.sequence });
+    }
 }

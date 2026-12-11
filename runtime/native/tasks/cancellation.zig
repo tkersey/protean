@@ -20,6 +20,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Recovery = @import("work_recovery.zig").Operations(Types, Self);
         const Execution = @import("workspace_execution.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const ArrayList = std.ArrayList;
         const appendControllerResiduals = Recovery.appendControllerResiduals;
         const associatedWorkDisposed = Tasks.associatedWorkDisposed;
@@ -58,19 +59,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var decoded = try task(self, a, task_id);
             defer decoded.deinit();
             var value = decoded.value;
-            const previous = value.revision;
             const needs_cancellation =
                 !value.terminal() or !try associatedWorkDisposed(self, a, task_id);
-            const queue_root = self.work == null or
-                self.work.?.subject_work != null or
-                self.work.?.subject_residual != null or
-                !same(&self.work.?.task, &task_id);
+            const queue_root = self.attempts.find(.{ .task = task_id }) == null;
             const executable = compatible: {
                 compatible(self, value) catch |err| switch (err) {
                     error.IncompatibleProfile => break :compatible false,
                 };
                 break :compatible true;
             };
+            if (needs_cancellation and executable and !value.terminal())
+                try Refusals.gateCancel(self, a, &value);
+            const previous = value.revision;
             var cleanup: ArrayList(workspace.Subject) = .empty;
             defer cleanup.deinit(a);
             if (needs_cancellation) {
@@ -86,6 +86,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try applyCancellation(&value, reason, needs_cancellation, executable, queue_root);
             try store(self).begin();
             defer store(self).rollback();
+            if (needs_cancellation and executable and !value.terminal())
+                try Refusals.cancelRoot(self, a, &value);
             try event(self, &value, .cancellation_requested, "{}");
             const admitted = try receipt(
                 self,
@@ -118,14 +120,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Admission {
             // The receipt now survives retries. If applying its cancellation
             // fails, only restart recovery may resume this owner's work.
-            errdefer store(self).fence();
+            errdefer self.namespace.fence();
+            self.preparations.cancelWait(.{ .task = task_id });
             // Cancellation intent survives a different launch configuration,
             // but it grants no authority to run the root or retained cleanup.
             if (needs_cancellation and !executable) {
                 claim(self, task_id);
                 return admitted;
             }
-            if (self.work) |*work| if (same(&work.task, &task_id)) {
+            for (self.attempts.items.items) |*work| if (same(&work.task, &task_id)) {
                 work.cancel_requested = true;
             };
             // A new cancellation can also interrupt admitted recovery before
@@ -182,6 +185,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (!value.*.terminal() and queue_root) value.*.schedule = .queued;
             }
         }
+        fn recoveryInFlight(self: *const Self, task_id: state.TaskId, id: state.Digest) bool {
+            for (self.attempts.items.items) |work| if (same(&work.task, &task_id)) {
+                if (work.recovery) |recovery| if (same(&recovery.id, &id)) return true;
+            };
+            return false;
+        }
         fn interruptQueuedRecoveries(
             self: *Self,
             a: std.mem.Allocator,
@@ -199,13 +208,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var item = try decodeOwned(state.Reconciliation, a, try query.bytes(0));
                 defer item.deinit();
                 if (item.value.outcome != .pending) continue;
-                if (self.work) |work| if (std.meta.eql(
-                    work.task,
-                    task_id,
-                )) if (work.recovery) |recovery| if (std.meta.eql(
-                    recovery.id,
-                    item.value.id,
-                )) continue;
+                if (recoveryInFlight(self, task_id, item.value.id)) continue;
                 try pending_ids.append(a, item.value.id);
             }
             for (pending_ids.items) |id| {
@@ -254,6 +257,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try compatible(self, value);
             if (value.revision != expected) return error.StaleRevision;
             if (value.terminal()) return error.TerminalTask;
+            try Refusals.gateResume(self, a, &value);
+            var reopened = try Refusals.reopenTask(self, a, value);
+            defer reopened.deinit();
             try ensureOwnershipCapacity(self, task_id);
             const rearmed = try resumedOccurrence(self, a, value);
             const children = try workspaceIds(self, a, task_id);
@@ -264,14 +270,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             for (children) |child_id| {
                 var child = try workspaceWork(self, a, task_id, child_id);
                 defer child.deinit();
-                if (try workspaceRunnable(
-                    self,
-                    a,
-                    value,
-                    child.value,
-                )) try eligible.append(a, .{ .task = task_id, .work = child_id });
+                if (try workspaceRunnable(self, a, value, child.value))
+                    try eligible.append(a, .{ .task = task_id, .work = child_id });
             }
             try appendControllerResiduals(self, a, task_id, &eligible);
+            for (eligible.items[1..]) |child| try Refusals.liftSubject(self, a, &value, child);
+            const previous = value.revision;
             value.revision = try std.math.add(u64, value.revision, 1);
             value.schedule = .queued;
             value.blocker = null;
@@ -284,14 +288,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 task_id,
                 pending,
             );
-            try event(self, &value, .resumed, "{}");
+            try Refusals.reopenTurns(self, a, &value, &reopened, &eligible);
             const admitted =
                 try receipt(self, a, .@"resume", id, request, value, .resumed, null, null);
             try persistScheduled(
                 self,
                 a,
                 value,
-                expected,
+                previous,
                 "task.resume",
                 .preserve,
                 eligible.items,

@@ -67,16 +67,16 @@ const Sender = struct {
         payload: []const u8,
         prepared: []const u8,
         captured: []const u8,
-    ) !native.registry.Projection {
+    ) !native.registry.CaptureVerdict {
         try std.testing.expectEqualSlices(u8, payload, prepared);
         try std.testing.expectEqualStrings("delivered:42", captured);
         var request = try contracts.decodeOwned(Request, ctx.allocator, payload);
         defer request.deinit();
         try expectRequest(request.value);
-        return .{ .reply = try contracts.encodeOwned(Reply, ctx.allocator, .{
+        return .{ .accepted = .{ .reply = try contracts.encodeOwned(Reply, ctx.allocator, .{
             .key = request.value.key,
             .receipt = 42,
-        }) };
+        }) } };
     }
 
     fn lookup(
@@ -159,9 +159,9 @@ fn notificationTrace(cancel_after_reply: bool) !void {
         .application = Application,
     }));
     defer compiled.deinit();
-    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.program));
+    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.image()));
     defer a.free(image);
-    _ = try compiled.encode(a, image);
+    _ = try horos.data.program_image.encode(a, compiled.image(), image);
     const admitted = try horos.data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
     try captureRecovery(a, image, admitted.identity(), cancel_after_reply);
@@ -650,6 +650,7 @@ fn destinationNotification(
         .task_id = "notification-test",
         .profile = env.profile.bytes,
         .environment = env.profile.environment,
+        .checks = service.workChecks(),
     }, work.prepared.?);
     try service.acquire(env.frame, work, acquired.captured);
     _ = try expectCapturedHistory(env, service, task, false);
@@ -935,6 +936,7 @@ fn captureBeforeOutcome(env: Environment) ![16]u8 {
             .task_id = "notification-test",
             .profile = env.profile.bytes,
             .environment = env.profile.environment,
+            .checks = service.workChecks(),
         }, work.prepared.?);
         try service.acquire(env.frame, work, acquisition.captured);
         const history = try expectCapturedHistory(env, &service, admitted.receipt.task, false);

@@ -4,13 +4,14 @@ const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
 const kosmos = @import("kosmos");
 const registry = @import("../registry.zig");
 const json = @import("../json.zig");
 const workspace = @import("../workspace_state.zig");
-const Sha256 = @import("../hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 const wc = contracts.workspace;
+const PlacementSubject = @import("../placement.zig").Subject;
 
 /// Terminal execution and settled cleanup are distinct Kosmos observations.
 pub fn cleanupComplete(outcome: data.invocation.Outcome) bool {
@@ -21,6 +22,32 @@ pub fn cleanupComplete(outcome: data.invocation.Outcome) bool {
         else => false,
     };
 }
+
+pub const ProfileObjects = struct {
+    policy: storage.Content,
+    resources: []storage.Content,
+
+    pub fn init(a: std.mem.Allocator, profile: Profile) !ProfileObjects {
+        const resources = try a.alloc(storage.Content, profile.resources.len);
+        for (resources, profile.resources) |*content, bytes| content.* = .of(bytes);
+        return .{ .policy = .of(profile.bytes), .resources = resources };
+    }
+
+    fn current(content: storage.Content, bytes: []const u8) storage.Content {
+        if (bytes.ptr == content.bytes.ptr and bytes.len == content.bytes.len) return content;
+        return .of(bytes);
+    }
+
+    pub fn policyFor(self: ProfileObjects, profile: Profile) storage.Content {
+        return current(self.policy, profile.bytes);
+    }
+
+    pub fn resourceFor(self: ProfileObjects, profile: Profile, index: usize) storage.Content {
+        const bytes = profile.resources[index];
+        if (index >= self.resources.len) return .of(bytes);
+        return current(self.resources[index], bytes);
+    }
+};
 
 pub const Profile = struct {
     id: []const u8,
@@ -36,6 +63,8 @@ pub const Profile = struct {
     resources: []const []const u8 = &.{},
     placement: ?*const @import("../placement.zig").Configuration = null,
     semantic_construction: ?SemanticPolicy = null,
+    roots: ?*evaluator.Roots = null,
+    certification_hold: bool = false,
 
     pub fn validate(self: Profile) !void {
         _ = try name(self.id);
@@ -48,13 +77,25 @@ pub const Profile = struct {
         a: std.mem.Allocator,
         image: state.Digest,
     ) !state.Digest {
+        return self.boundResources(a, image, null);
+    }
+
+    pub fn boundResources(
+        self: Profile,
+        a: std.mem.Allocator,
+        image: state.Digest,
+        objects: ?ProfileObjects,
+    ) !state.Digest {
         const refs = try a.alloc(state.Reference, self.resources.len);
         defer a.free(refs);
-        for (self.resources, refs) |bytes, *ref| ref.* = .{
-            .digest = storage.digest(bytes),
-            .bytes = bytes.len,
-        };
-        return registry.resourceIdentity(image, storage.digest(self.bytes), refs);
+        for (self.resources, refs, 0..) |bytes, *ref, i| {
+            ref.* = if (objects) |held|
+                held.resourceFor(self, i).reference
+            else
+                storage.Content.of(bytes).reference;
+        }
+        const policy = if (objects) |held| held.policyFor(self) else storage.Content.of(self.bytes);
+        return registry.resourceIdentity(image, policy.reference.digest, refs);
     }
 };
 pub const SemanticPolicy = @import("../configuration.zig").SemanticPolicy;
@@ -83,6 +124,7 @@ pub fn readFrozenInputs(a: std.mem.Allocator, value: state.Task, source: anytype
     };
 }
 pub const Admission = struct { receipt: state.Receipt, replayed: bool };
+pub const Stepped = ?Admission;
 pub const RecoveryAvailability = struct {
     occurrence: state.Digest,
     attempt: state.Digest,
@@ -91,6 +133,10 @@ pub const RecoveryAvailability = struct {
 pub const Status = state.Status;
 pub const Work = struct {
     owner_epoch: state.Digest,
+    content_stamp: ?u64 = null,
+    dispatch_index: usize = 0,
+    sealed_at: u64 = 0,
+    started: bool = false,
     task: state.TaskId,
     subject_work: ?state.Digest = null,
     subject_residual: ?state.Digest = null,
@@ -106,6 +152,131 @@ pub const Work = struct {
     /// A new cancellation request for this physical work, not prior task intent.
     cancel_requested: bool = false,
     recovery: ?struct { id: state.Digest, body: []const u8 } = null,
+
+    pub fn subject(self: Work) workspace.Subject {
+        return .{ .task = self.task, .work = self.subject_work, .residual = self.subject_residual };
+    }
+
+    pub fn retainedBytes(self: Work) u64 {
+        const prepared: u64 = if (self.prepared) |body| body.len else 0;
+        const recovery: u64 = if (self.recovery) |item| item.body.len else 0;
+        return self.request.len + prepared + self.profile.len + recovery;
+    }
+
+    pub fn sameAttempt(self: Work, other: Work) bool {
+        if (!same(&self.owner_epoch, &other.owner_epoch) or
+            !contracts.eql(self.subject(), other.subject()) or
+            self.operation != other.operation or
+            !same(&self.occurrence, &other.occurrence) or
+            !same(&self.attempt, &other.attempt)) return false;
+        if ((self.recovery != null) != (other.recovery != null)) return false;
+        if (self.recovery) |item| return same(&item.id, &other.recovery.?.id);
+        return true;
+    }
+};
+pub const Runnable = struct { subject: workspace.Subject, until: i96 = 0 };
+pub const Scheduling = struct {
+    resident_releases: u64 = 0,
+    resident_opens: u64 = 0,
+    owner_step_ns_max: u64 = 0,
+    cut_refusal: state.CutRecord = .{ .premises = @splat(0) },
+    cut_cancel_refused: bool = false,
+    fence_decided: bool = false,
+};
+pub const attempts_count_default: u32 = 32;
+pub const attempts_bytes_default: u64 = 512 * 1024 * 1024;
+pub const Attempts = struct {
+    items: std.ArrayList(Work) = .empty,
+    bytes: u64 = 0,
+    count_max: u32 = attempts_count_default,
+    bytes_max: u64 = attempts_bytes_default,
+
+    pub fn reserve(self: *Attempts, a: std.mem.Allocator) !void {
+        if (self.count_max == 0) return error.InvalidState;
+        try self.items.ensureTotalCapacityPrecise(a, self.count_max);
+    }
+
+    pub fn deinit(self: *Attempts, a: std.mem.Allocator) void {
+        std.debug.assert(self.items.items.len == 0);
+        self.items.deinit(a);
+        self.* = undefined;
+    }
+
+    pub fn admits(self: *const Attempts, subject: workspace.Subject) bool {
+        if (self.items.items.len >= self.count_max) return false;
+        if (self.bytes >= self.bytes_max) return false;
+        for (self.items.items) |item| if (contracts.eql(item.subject(), subject)) return false;
+        return true;
+    }
+
+    pub fn idle(self: *const Attempts) bool {
+        return self.items.items.len == 0;
+    }
+
+    pub fn first(self: *const Attempts) ?Work {
+        if (self.items.items.len == 0) return null;
+        return self.items.items[0];
+    }
+
+    pub fn find(self: *Attempts, subject: workspace.Subject) ?*Work {
+        for (self.items.items) |*item| if (contracts.eql(item.subject(), subject)) return item;
+        return null;
+    }
+
+    pub fn retained(self: *Attempts, work: Work) !*Work {
+        const entries = self.items.items;
+        if (work.dispatch_index < entries.len) {
+            const item = &entries[work.dispatch_index];
+            if (item.sameAttempt(work)) return item;
+        }
+        const item = self.find(work.subject()) orelse return error.StaleOccurrence;
+        if (!item.sameAttempt(work)) return error.StaleOccurrence;
+        return item;
+    }
+
+    pub fn holds(self: *const Attempts, work: Work) bool {
+        for (self.items.items) |item| if (item.sameAttempt(work)) return true;
+        return false;
+    }
+
+    pub fn holdsPlacement(self: *const Attempts, subject: PlacementSubject) bool {
+        for (self.items.items) |work| {
+            if (contracts.eql(work.task, subject.task) and
+                contracts.eql(work.subject_work, subject.work)) return true;
+        }
+        return false;
+    }
+
+    pub fn holdsTask(self: *const Attempts, task: state.TaskId) bool {
+        for (self.items.items) |item| if (same(&item.task, &task)) return true;
+        return false;
+    }
+
+    pub fn insert(self: *Attempts, work: Work) !*Work {
+        if (!self.admits(work.subject())) return error.Busy;
+        if (self.items.items.len >= self.items.capacity) return error.InvalidState;
+        const index = self.items.items.len;
+        self.items.appendAssumeCapacity(work);
+        const issued = &self.items.items[index];
+        issued.dispatch_index = index;
+        issued.sealed_at = 0;
+        issued.started = false;
+        self.bytes += work.retainedBytes();
+        return issued;
+    }
+
+    pub fn take(self: *Attempts, work: Work) ?Work {
+        for (self.items.items, 0..) |item, index| if (item.sameAttempt(work)) {
+            const removed = self.items.swapRemove(index);
+            self.bytes -= removed.retainedBytes();
+            return removed;
+        };
+        return null;
+    }
+
+    pub fn discard(self: *Attempts, work: Work) void {
+        _ = self.take(work);
+    }
 };
 pub const WorkResult = union(enum) {
     acquired: []const u8,
@@ -239,6 +410,7 @@ pub const DispatchGate = union(enum) {
 };
 pub const ActiveSubject =
     union(enum) { root, work: state.Digest, preparation: state.Digest, residual: state.Digest };
+pub const Release = enum { retire, close };
 pub const Active = struct {
     task: state.TaskId,
     subject: ActiveSubject = .root,
@@ -248,7 +420,141 @@ pub const Active = struct {
     root_control: ?[]u8 = null,
     root_quantum: u64 = 0,
     root_cut_ready: bool = false,
-    driver: *evaluator.Driver,
+    advanced: bool = false,
+    turn: ?Turn = null,
+    driver: Resident,
+};
+
+pub const Turn = struct { control: []u8, quantum: u64, elapsed: u64 };
+
+pub const resident_capacity = 32;
+
+comptime {
+    const host = evaluator.host_capacities;
+    std.debug.assert(resident_capacity * 3 + runtime_cache_capacity * 2 < host.prepared);
+    std.debug.assert(resident_capacity + runtime_cache_capacity * 2 < host.runtime);
+    std.debug.assert(resident_capacity < host.resident);
+}
+
+pub const Residents = struct {
+    entries: [resident_capacity]Parked = undefined,
+    count: usize = 0,
+    clock: u64 = 0,
+    limit: usize = resident_capacity,
+
+    pub const Parked = struct { active: Active, stopped: u64 };
+
+    pub fn push(self: *Residents, active: Active) void {
+        std.debug.assert(self.count < resident_capacity);
+        self.clock += 1;
+        self.entries[self.count] = .{ .active = active, .stopped = self.clock };
+        self.count += 1;
+    }
+
+    pub fn take(self: *Residents, index: usize) Active {
+        std.debug.assert(index < self.count);
+        const taken = self.entries[index].active;
+        self.count -= 1;
+        self.entries[index] = self.entries[self.count];
+        return taken;
+    }
+
+    pub fn owner(self: *const Residents, subject: workspace.Subject) ?usize {
+        for (self.entries[0..self.count], 0..) |entry, index| {
+            if (owns(entry.active, subject)) return index;
+        }
+        return null;
+    }
+
+    pub fn victim(self: *const Residents) usize {
+        std.debug.assert(self.count > 0);
+        var chosen: ?usize = null;
+        var oldest: ?usize = null;
+        for (self.entries[0..self.count], 0..) |entry, index| {
+            if (entry.active.turn != null) continue;
+            if (oldest == null or entry.stopped < self.entries[oldest.?].stopped) oldest = index;
+            if (entry.active.driver.attemptOpen()) continue;
+            if (chosen == null or entry.stopped < self.entries[chosen.?].stopped) chosen = index;
+        }
+        return chosen orelse oldest.?;
+    }
+
+    pub fn holds(self: *const Residents) bool {
+        var held: usize = 0;
+        for (self.entries[0..self.count]) |entry| held += @intFromBool(entry.active.turn != null);
+        return held + 3 <= self.limit;
+    }
+};
+
+pub fn owns(active: Active, subject: workspace.Subject) bool {
+    if (!same(&active.task, &subject.task)) return false;
+    return switch (active.subject) {
+        .root, .preparation => subject.work == null and subject.residual == null,
+        .work => |id| subject.work != null and contracts.eql(id, subject.work.?),
+        .residual => |id| subject.residual != null and contracts.eql(id, subject.residual.?),
+    };
+}
+
+pub const Resident = union(enum) {
+    root: *evaluator.Root,
+    work: *evaluator.Driver,
+
+    pub fn revise(self: Resident, revision: u64) void {
+        switch (self) {
+            .root => |root| root.revise(revision),
+            .work => |driver| driver.revise(revision),
+        }
+    }
+
+    pub fn attemptOpen(self: Resident) bool {
+        return switch (self) {
+            .root => |root| root.attemptOpen(),
+            .work => |driver| driver.attemptOpen(),
+        };
+    }
+
+    pub fn live(self: Resident) bool {
+        return switch (self) {
+            .root => |root| root.live(),
+            .work => |driver| driver.live(),
+        };
+    }
+    pub fn retire(self: Resident) !void {
+        switch (self) {
+            .root => |root| try root.retire(),
+            .work => |driver| try driver.retire(),
+        }
+    }
+    pub fn close(self: Resident) !void {
+        switch (self) {
+            .root => |root| try root.close(),
+            .work => |driver| try driver.close(),
+        }
+    }
+    pub fn destroy(self: Resident) !void {
+        switch (self) {
+            .root => |root| try root.destroy(),
+            .work => |driver| try driver.destroy(),
+        }
+    }
+    pub fn end(self: Resident, teardown: evaluator.Teardown) !void {
+        switch (self) {
+            .root => |root| try root.end(teardown),
+            .work => |driver| try driver.end(teardown),
+        }
+    }
+    pub fn driverOf(self: Resident) *evaluator.Driver {
+        return switch (self) {
+            .root => |root| root.driverOf(),
+            .work => |driver| driver,
+        };
+    }
+    pub fn reap(self: Resident, reaper: *evaluator.Reaper) void {
+        switch (self) {
+            .root => |root| root.reap(),
+            .work => |driver| if (driver.ending()) reaper.push(driver),
+        }
+    }
 };
 
 pub fn same(a: []const u8, b: []const u8) bool {
@@ -344,23 +650,30 @@ pub const CompilerFact = struct {
     input: state.Reference,
     output: state.Reference,
     context: state.Digest = @splat(0),
+
+    pub fn derivedRuntime(
+        code: state.Reference,
+        ancestor: state.Reference,
+        checker: []const u8,
+    ) CompilerFact {
+        return .{
+            .kind = .runtime,
+            .input = code,
+            .output = ancestor,
+            .context = storage.digest(checker),
+        };
+    }
 };
 
 pub const SemanticRendering = union(enum) {
-    source: struct { guest: state.Reference, section: wc.SemanticSection, page: wc.Page },
+    source: struct { guest: ?state.Reference, section: wc.SemanticSection },
+    page: struct { guest: state.Reference, section: wc.SemanticSection, page: wc.Page },
     value: struct { module: wc.SemanticModule, references: bool },
 };
 
 pub const SemanticReadSubject = struct { runtime: ?state.Reference, guest: state.Reference };
 
-pub const RemoteWorkState = struct {
-    latest: ?contracts.Decoded(@import("../placement.zig").ControlRecord) = null,
-    pending: bool = false,
-    retry_pending: ?state.Digest = null,
-    pub fn deinit(self: *@This()) void {
-        if (self.latest) |*saved| saved.deinit();
-    }
-};
+pub const RemoteWorkState = @import("../placement_journal.zig").RemoteWorkState;
 
 pub const Ownership = enum { preserve, acquire };
 
@@ -398,14 +711,49 @@ pub const PlacementImport = struct {
 pub const WorkspaceExecution = union(enum) { observation: json.Value, admitted: Admission };
 
 pub const SemanticRuntime = struct {
+    host: *kosmos.Host,
     admitted: kosmos.RuntimeArtifact,
     guest: state.Reference,
-    reference: ?state.Digest = null,
+    reference: ?state.Reference = null,
+    owns_host: bool = false,
 
     pub fn deinit(value: *SemanticRuntime) void {
-        value.admitted.deinit();
+        releaseRuntime(value.host, value.admitted);
+        if (value.owns_host) @import("../workspace_build.zig").destroyHost(value.host);
     }
 };
+
+pub fn releaseRuntime(host: *kosmos.Host, runtime: kosmos.RuntimeArtifact) void {
+    host.releaseRuntime(runtime) catch |err| {
+        std.debug.panic("runtime release failed: {s}", .{@errorName(err)});
+    };
+}
+
+pub fn releasePrepared(host: *kosmos.Host, prepared: kosmos.Prepared) void {
+    host.releasePrepared(prepared) catch |err| {
+        std.debug.panic("preparation release failed: {s}", .{@errorName(err)});
+    };
+}
+
+pub fn readCapsule(
+    a: std.mem.Allocator,
+    bytes: []const u8,
+) !contracts.Decoded(kosmos.Capsule.Envelope) {
+    var arena = std.heap.ArenaAllocator.init(a);
+    errdefer arena.deinit();
+    const value = try kosmos.Capsule.read(arena.allocator(), bytes);
+    return .{ .arena = arena, .value = value };
+}
+
+pub fn readCapsuleCommand(
+    a: std.mem.Allocator,
+    bytes: []const u8,
+) !contracts.Decoded(kosmos.Capsule.Command) {
+    var arena = std.heap.ArenaAllocator.init(a);
+    errdefer arena.deinit();
+    const value = try kosmos.Capsule.readCommand(arena.allocator(), bytes);
+    return .{ .arena = arena, .value = value };
+}
 
 pub const InteractionInput = struct { bytes: []u8, origin: ?state.Reference = null };
 
@@ -471,13 +819,48 @@ pub const CompilerReadPosition = struct {
     root: state.RootCut,
 };
 
+pub const Executable = struct {
+    prepared: kosmos.Prepared,
+    producer: kosmos.ProducingRoot,
+
+    pub fn sliced(self: Executable) bool {
+        return evaluator.slicedRoot(self.producer);
+    }
+};
+
 pub const SelectedRuntime = struct {
     record: contracts.Decoded(workspace.Runtime),
+    host: *kosmos.Host,
     admitted: kosmos.RuntimeArtifact,
+    hooks: kosmos.Instrumentation.Hooks,
+    guest: state.Digest,
+    owns_host: bool = false,
     pub fn deinit(self: *SelectedRuntime) void {
-        self.admitted.deinit();
+        releaseRuntime(self.host, self.admitted);
+        if (self.owns_host) @import("../workspace_build.zig").destroyHost(self.host);
         self.record.deinit();
     }
+};
+
+pub const Decision = enum { admit, preserve };
+
+pub const RuntimeUse = enum {
+    execution,
+    inspection,
+
+    pub fn isolated(use: RuntimeUse) bool {
+        return use == .inspection;
+    }
+};
+
+pub const RootFamily = union(enum) {
+    packaged,
+    authored: state.Digest,
+};
+
+pub const CheckedFamily = struct {
+    family: RootFamily,
+    stamp: u64,
 };
 
 pub const ControllerRuntimeCut = struct {
@@ -499,15 +882,27 @@ pub const GuardOperation = struct {
     command: ?workspace.PublicationCommand,
 };
 
+pub fn elapsedSince(io: std.Io, started: std.Io.Timestamp) u64 {
+    const nanoseconds = std.Io.Clock.awake.now(io).nanoseconds - started.nanoseconds;
+    return std.math.cast(u64, @max(0, nanoseconds)) orelse std.math.maxInt(u64);
+}
+
+pub fn validReason(reason: state.Reason) !void {
+    if (reason.bytes.len > 256 or !std.unicode.utf8ValidateSlice(reason.bytes))
+        return error.InvalidParams;
+}
+
 pub const GuardRetention = struct {
     candidate: ?[]const u8 = null,
-    segment: ?kosmos.RuntimeExperiment.Segment = null,
+    segment: ?kosmos.ExperimentSegment = null,
     reference: ?[]const u8 = null,
     code: ?[]const u8 = null,
+    attempt: ?evaluator.Attempt = null,
+    omission: ?evaluator.Omission = null,
 };
 
 pub const PlacementPending = struct {
-    task: state.TaskId,
+    subject: PlacementSubject,
     id: state.Digest,
     kind: PlacementKind,
 };
@@ -520,7 +915,95 @@ pub const PlacementJob = struct {
 };
 
 pub const RuntimeCache = struct {
+    selection: ?struct {
+        task: state.TaskId,
+        reference: state.Reference,
+        root: state.Digest,
+    } = null,
     epoch: u64,
     artifact: kosmos.RuntimeArtifact,
+    identity: kosmos.Digest,
+    guest: ?kosmos.Digest,
+    hooks: kosmos.Instrumentation.Hooks,
     compiled: bool = false,
+    used: u64 = 0,
 };
+
+pub const runtime_cache_capacity = 16;
+
+pub const RuntimeCaches = struct {
+    entries: [runtime_cache_capacity]RuntimeCache = undefined,
+    count: usize = 0,
+    clock: u64 = 0,
+    families: std.AutoHashMapUnmanaged(state.Digest, CheckedFamily) = .empty,
+
+    pub fn find(self: *RuntimeCaches, identity: kosmos.Digest) ?*RuntimeCache {
+        for (self.entries[0..self.count]) |*entry| {
+            if (!contracts.eql(entry.identity, identity)) continue;
+            self.clock += 1;
+            entry.used = self.clock;
+            return entry;
+        }
+        return null;
+    }
+
+    pub fn put(self: *RuntimeCaches, host: *kosmos.Host, entry: RuntimeCache) *RuntimeCache {
+        std.debug.assert(self.count <= runtime_cache_capacity);
+        const slot = if (self.find(entry.identity)) |stale| replaced: {
+            releaseRuntime(host, stale.artifact);
+            break :replaced stale;
+        } else if (self.count < runtime_cache_capacity) fresh: {
+            self.count += 1;
+            break :fresh &self.entries[self.count - 1];
+        } else oldest: {
+            var victim = &self.entries[0];
+            for (self.entries[1..]) |*candidate| {
+                if (candidate.used < victim.used) victim = candidate;
+            }
+            releaseRuntime(host, victim.artifact);
+            break :oldest victim;
+        };
+        self.clock += 1;
+        slot.* = entry;
+        slot.used = self.clock;
+        return slot;
+    }
+
+    pub fn latest(self: *RuntimeCaches) ?*RuntimeCache {
+        if (self.count == 0) return null;
+        var newest = &self.entries[0];
+        for (self.entries[1..self.count]) |*entry| {
+            if (entry.used > newest.used) newest = entry;
+        }
+        return newest;
+    }
+
+    pub fn release(self: *RuntimeCaches, host: *kosmos.Host) void {
+        for (self.entries[0..self.count]) |entry| releaseRuntime(host, entry.artifact);
+        self.count = 0;
+    }
+
+    pub fn rememberFamily(
+        self: *RuntimeCaches,
+        allocator: std.mem.Allocator,
+        root: state.Digest,
+        checked: CheckedFamily,
+    ) error{OutOfMemory}!void {
+        if (self.families.count() >= evaluator.host_capacities.runtime and
+            !self.families.contains(root)) self.families.clearRetainingCapacity();
+        try self.families.put(allocator, root, checked);
+    }
+};
+
+pub fn packagedIdentity(roots: *evaluator.Roots) !kosmos.Digest {
+    const host = kosmos.recordingHost(roots.host());
+    const runtime = try roots.retainRuntime();
+    defer releaseRuntime(host, runtime);
+    return host.artifactIdentity(runtime);
+}
+
+pub fn preparedIdentity(host: *kosmos.Host, prepared: kosmos.Prepared) !kosmos.Digest {
+    const runtime = try host.retainRuntime(prepared);
+    defer releaseRuntime(host, runtime);
+    return host.artifactIdentity(runtime);
+}

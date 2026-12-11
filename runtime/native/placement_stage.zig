@@ -45,6 +45,7 @@ fn admitGrowth(
     added_file: bool,
     growth: u64,
 ) !void {
+    if (added_file and limits.files == 0) return error.ArchiveLimitExceeded;
     var occupied: p.StagingLimits = .{ .bytes = 0, .files = 0 };
     const directory: std.Io.Dir = .{ .handle = dir };
     var iterator = directory.iterate();
@@ -69,6 +70,7 @@ fn admitGrowth(
 
 pub fn retire(
     a: std.mem.Allocator,
+    space: *namespace.Namespace,
     directory: []const u8,
     comptime kind: enum { placement, outgoing },
     identity: p.Digest,
@@ -88,12 +90,14 @@ pub fn retire(
     defer _ = c.close(fd);
     if (c.flock(fd, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
     _ = try size(fd);
-    if (c.unlinkat(dir, name.ptr, 0) != 0 or c.fsync(dir) != 0) return error.StorageUnavailable;
+    if (c.unlinkat(dir, name.ptr, 0) != 0) return error.StorageUnavailable;
+    try space.persist(dir);
 }
 
 pub fn write(
     a: std.mem.Allocator,
     io: std.Io,
+    space: *namespace.Namespace,
     directory: []const u8,
     limits: ?p.StagingLimits,
     offer: p.Offer,
@@ -106,7 +110,7 @@ pub fn write(
     {
         return error.InvalidTransfer;
     }
-    if (limits) |bound| if (offer.archive_bytes > bound.bytes) return error.Capacity;
+    if (limits) |bound| if (offer.archive_bytes > bound.bytes) return error.ArchiveLimitExceeded;
     const dir = try namespace.openDirectory(a, directory, false, true);
     defer _ = c.close(dir);
     if (c.flock(dir, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
@@ -138,7 +142,8 @@ pub fn write(
     }
     if (c.flock(fd, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
     try writeRange(fd, offset, bytes, current_size);
-    if (c.fsync(fd) != 0 or c.fsync(dir) != 0) return error.StorageUnavailable;
+    try space.persist(fd);
+    try space.persist(dir);
     return next_size;
 }
 
@@ -167,6 +172,18 @@ fn writeRange(fd: c_int, offset: u64, bytes: []const u8, current_size: u64) !voi
     }
 }
 
+fn put(
+    space: *namespace.Namespace,
+    directory: []const u8,
+    limits: ?p.StagingLimits,
+    offer: p.Offer,
+    offset: u64,
+    bytes: []const u8,
+) !u64 {
+    const a = std.testing.allocator;
+    return write(a, std.testing.io, space, directory, limits, offer, offset, bytes);
+}
+
 test "placement staging resumes exact prefixes and rejects conflicting bytes" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -177,21 +194,25 @@ test "placement staging resumes exact prefixes and rejects conflicting bytes" {
     const length = try temporary.dir.realPath(io, &root);
     const directory = try std.fmt.allocPrint(a, "{s}/spool", .{root[0..length]});
     defer a.free(directory);
+    const state = try std.fmt.allocPrint(a, "{s}/state", .{root[0..length]});
+    defer a.free(state);
+    var space = try namespace.Namespace.open(a, io, state);
+    defer space.close() catch |err| std.debug.panic("close: {s}", .{@errorName(err)});
     var offer = std.mem.zeroes(p.Offer);
     offer.archive_bytes = 6;
-    try std.testing.expectEqual(@as(u64, 3), try write(a, io, directory, null, offer, 0, "abc"));
-    try std.testing.expectEqual(@as(u64, 3), try write(a, io, directory, null, offer, 0, "abc"));
+    try std.testing.expectEqual(@as(u64, 3), try put(&space, directory, null, offer, 0, "abc"));
+    try std.testing.expectEqual(@as(u64, 3), try put(&space, directory, null, offer, 0, "abc"));
     try std.testing.expectError(
         error.OperationConflict,
-        write(a, io, directory, null, offer, 0, "abd"),
+        put(&space, directory, null, offer, 0, "abd"),
     );
     try std.testing.expectError(
         error.InvalidTransfer,
-        write(a, io, directory, null, offer, 4, "e"),
+        put(&space, directory, null, offer, 4, "e"),
     );
-    try std.testing.expectEqual(@as(u64, 4), try write(a, io, directory, null, offer, 2, "cd"));
-    try std.testing.expectEqual(@as(u64, 6), try write(a, io, directory, null, offer, 4, "ef"));
-    try std.testing.expectEqual(@as(u64, 6), try write(a, io, directory, null, offer, 0, ""));
+    try std.testing.expectEqual(@as(u64, 4), try put(&space, directory, null, offer, 2, "cd"));
+    try std.testing.expectEqual(@as(u64, 6), try put(&space, directory, null, offer, 4, "ef"));
+    try std.testing.expectEqual(@as(u64, 6), try put(&space, directory, null, offer, 0, ""));
     const filename = try path(a, directory, offer);
     defer a.free(filename);
     const bytes = try @import("configuration.zig").readFile(a, io, filename, null, true);
@@ -209,23 +230,34 @@ test "placement staging bounds aggregate bytes and files and retires exact archi
     const length = try temporary.dir.realPath(io, &root);
     const directory = try std.fmt.allocPrint(a, "{s}/spool", .{root[0..length]});
     defer a.free(directory);
+    const state = try std.fmt.allocPrint(a, "{s}/state", .{root[0..length]});
+    defer a.free(state);
+    var space = try namespace.Namespace.open(a, io, state);
+    defer space.close() catch |err| std.debug.panic("close: {s}", .{@errorName(err)});
     const limits: p.StagingLimits = .{ .bytes = 6, .files = 2 };
     var first = std.mem.zeroes(p.Offer);
     first.archive_bytes = 4;
+    var oversized = first;
+    oversized.archive_bytes = limits.bytes + 1;
+    const too_large = put(&space, directory, limits, oversized, 0, "");
+    try std.testing.expectError(error.ArchiveLimitExceeded, too_large);
+    const no_files: p.StagingLimits = .{ .bytes = 6, .files = 0 };
+    const no_slots = put(&space, directory, no_files, first, 0, "");
+    try std.testing.expectError(error.ArchiveLimitExceeded, no_slots);
     var second = first;
     second.intent.transfer = @splat(1);
     var third = first;
     third.intent.transfer = @splat(2);
-    try std.testing.expectEqual(@as(u64, 2), try write(a, io, directory, limits, first, 0, "ab"));
-    try std.testing.expectEqual(@as(u64, 2), try write(a, io, directory, limits, second, 0, "cd"));
-    try std.testing.expectError(error.Capacity, write(a, io, directory, limits, third, 0, ""));
-    try std.testing.expectEqual(@as(u64, 4), try write(a, io, directory, limits, first, 2, "ef"));
-    try std.testing.expectError(error.Capacity, write(a, io, directory, limits, second, 2, "gh"));
-    try std.testing.expectEqual(@as(u64, 2), try write(a, io, directory, limits, second, 0, ""));
-    try retire(a, directory, .placement, try p.digest(p.Offer, a, first));
-    try retire(a, directory, .placement, try p.digest(p.Offer, a, first));
-    try std.testing.expectEqual(@as(u64, 4), try write(a, io, directory, limits, second, 2, "gh"));
-    try std.testing.expectEqual(@as(u64, 0), try write(a, io, directory, limits, third, 0, ""));
+    try std.testing.expectEqual(@as(u64, 2), try put(&space, directory, limits, first, 0, "ab"));
+    try std.testing.expectEqual(@as(u64, 2), try put(&space, directory, limits, second, 0, "cd"));
+    try std.testing.expectError(error.Capacity, put(&space, directory, limits, third, 0, ""));
+    try std.testing.expectEqual(@as(u64, 4), try put(&space, directory, limits, first, 2, "ef"));
+    try std.testing.expectError(error.Capacity, put(&space, directory, limits, second, 2, "gh"));
+    try std.testing.expectEqual(@as(u64, 2), try put(&space, directory, limits, second, 0, ""));
+    try retire(a, &space, directory, .placement, try p.digest(p.Offer, a, first));
+    try retire(a, &space, directory, .placement, try p.digest(p.Offer, a, first));
+    try std.testing.expectEqual(@as(u64, 4), try put(&space, directory, limits, second, 2, "gh"));
+    try std.testing.expectEqual(@as(u64, 0), try put(&space, directory, limits, third, 0, ""));
     const filename = try path(a, directory, second);
     defer a.free(filename);
     const bytes = try @import("configuration.zig").readFile(a, io, filename, null, true);
@@ -234,10 +266,10 @@ test "placement staging bounds aggregate bytes and files and retires exact archi
     const dir = try namespace.openDirectory(a, directory, false, true);
     defer _ = c.close(dir);
     try std.testing.expectEqual(@as(c_int, 0), c.flock(dir, c.LOCK_EX | c.LOCK_NB));
-    try std.testing.expectError(error.Busy, write(a, io, directory, limits, third, 0, ""));
+    try std.testing.expectError(error.Busy, put(&space, directory, limits, third, 0, ""));
     try std.testing.expectEqual(@as(c_int, 0), c.flock(dir, c.LOCK_UN));
-    try retire(a, directory, .placement, try p.digest(p.Offer, a, second));
-    try retire(a, directory, .placement, try p.digest(p.Offer, a, third));
+    try retire(a, &space, directory, .placement, try p.digest(p.Offer, a, second));
+    try retire(a, &space, directory, .placement, try p.digest(p.Offer, a, third));
     const spool: std.Io.Dir = .{ .handle = dir };
     var iterator = spool.iterate();
     try std.testing.expectEqual(null, try iterator.next(io));

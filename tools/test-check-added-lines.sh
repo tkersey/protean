@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+
+check=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/check_added_lines.sh
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+cd -- "$scratch"
+git init --quiet --initial-branch=main
+git config user.email check@example.invalid
+git config user.name check
+mkdir -p runtime/native/tasks test
+printf '// kept when moved\nconst a = 1;\nconst a2 = 1;\n' > runtime/native/old.zig
+git add -A
+git commit --quiet -m base
+printf 'const a = 1;\nconst a2 = 1;\n// kept when moved\n' > runtime/native/old.zig
+cat > runtime/native/new.zig <<'ZIG'
+// zig fmt: off
+const b = 2;
+// explains b
+fn f(x: u8) void {
+    while (true) { // tiger: event-loop
+        if (std.meta.eql(x, 1)) return error.PublicationRefused;
+    }
+}
+ZIG
+printf 'fn g() !void {\n    return error.PublicationRefused;\n}\n' > runtime/native/tasks/turn_verdict.zig
+printf 'test { try expectError(error.PublicationRefused, g()); }\n' > test/t.zig
+git add -A
+git commit --quiet -m head
+
+status=0
+bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
+expected='runtime/native/new.zig:3: added comment: // explains b
+runtime/native/new.zig:6: added std.meta.eql: if (std.meta.eql(x, 1)) return error.PublicationRefused;
+2 added lines break the added-lines rules.'
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh missed or misreported a break (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
+
+sed -i.bak 's/if (std.meta.eql(x, 1)) //' runtime/native/new.zig
+sed -i.bak '/explains b/d' runtime/native/new.zig
+rm runtime/native/new.zig.bak
+git commit --quiet -am raiser
+status=0
+bash "$check" HEAD~2 HEAD > report 2>&1 || status=$?
+expected='runtime/native/new.zig:5: added PublicationRefused raiser: return error.PublicationRefused;
+1 added lines break the added-lines rules.'
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh missed a stray PublicationRefused raiser (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
+
+sed -i.bak '/PublicationRefused/d' runtime/native/new.zig
+rm runtime/native/new.zig.bak
+git commit --quiet -am clean
+bash "$check" HEAD~3 HEAD
+
+call='const h = std.meta.eql(\n'
+printf "$call    x, y);\n" > runtime/native/gone.zig
+printf "$call    x, y);\nconst m = std.meta.eql(1, 1);\nconst c1 = 1;\nconst c2 = 2;\n" > runtime/native/calls.zig
+git add -A
+git commit --quiet -m calls
+git rm --quiet runtime/native/gone.zig
+printf "const c1 = 1;\nconst c2 = 2;\nconst m = std.meta.eql(1, 1);\n$call    y, x);\n" > runtime/native/calls.zig
+printf "$call    x, y);\n" > runtime/native/other.zig
+git add -A
+git commit --quiet -m moved
+status=0
+bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
+expected='runtime/native/calls.zig:4: added std.meta.eql: const h = std.meta.eql(
+runtime/native/other.zig:1: added std.meta.eql: const h = std.meta.eql(
+2 added lines break the added-lines rules.'
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh let a line removed elsewhere cancel an added call (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
+printf '// zig fmt: off\nconst s = "a"\n++ "b";\nfn g() !void {\n    return error.PublicationRefused;\n}\n' > runtime/native/joined.zig
+git add -A
+git commit --quiet -m joined
+status=0
+bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
+expected='runtime/native/joined.zig:5: added PublicationRefused raiser: return error.PublicationRefused;
+1 added lines break the added-lines rules.'
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh read an added line as a file header (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
+cat > runtime/native/tasks/writes.zig <<'ZIG'
+fn w(row: anytype, task: anytype) void {
+    const cut = row.cut;
+    _ = .{ .cut = cut };
+    row.cut = null;
+    task.blocker = .publication_refused;
+}
+ZIG
+printf 'fn w(row: anytype) void {\n    row.cut = null;\n}\n' > runtime/native/tasks/turn_verdict.zig
+printf 'fn v(row: anytype) void {\n    row.cut = null;\n}\n' > runtime/native/tasks/a_validation.zig
+git add -A
+git commit --quiet -m writers
+status=0
+bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
+expected='runtime/native/tasks/writes.zig:4: added refusal writer: row.cut = null;
+runtime/native/tasks/writes.zig:5: added refusal writer: task.blocker = .publication_refused;
+2 added lines break the added-lines rules.'
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh missed a refusal writer outside turn_verdict (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
+printf 'check_added_lines.sh rejects added comments, std.meta.eql calls, stray raisers and refusal writers per file.\n'

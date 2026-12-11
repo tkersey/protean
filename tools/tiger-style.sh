@@ -107,25 +107,32 @@ fetch_auditor "$scratch/auditor"
 printf 'TigerStyle: base=%s head=%s auditor=%s\n' "$base" "$head" "$auditor_revision"
 "$zig" test "$scratch/auditor/tools/tiger_style/main.zig"
 if [[ "$1" == --all ]]; then
-    paths=()
     git ls-files --stage -z -- '*.zig' > "$scratch/sources"
-    while IFS= read -r -d '' entry; do
-        metadata=${entry%%$'\t'*}
-        path=${entry#*$'\t'}
-        mode=${metadata%% *}
-        if [[ "$mode" != 100644 && "$mode" != 100755 ]] ||
-            [[ ! -f "$path" || -L "$path" ]]; then
-            printf 'TigerStyle requires regular tracked Zig files: %s\n' "$path" >&2
-            exit 1
-        fi
-        paths+=("$path")
-    done < "$scratch/sources"
-    if [[ ${#paths[@]} -eq 0 ]]; then
-        printf 'TigerStyle requires at least one tracked Zig file.\n' >&2
+else
+    changed=()
+    while IFS= read -r -d '' change; do
+        changed+=(":(literal)${change#*$'\t'*$'\t'}")
+    done < "$scratch/changes"
+    if [[ ${#changed[@]} -eq 0 ]]; then
+        printf 'TigerStyle passed: files=0 lines=0 diagnostics=0\n'
+        exit
+    fi
+    git ls-files --stage -z -- "${changed[@]}" > "$scratch/sources"
+fi
+paths=()
+while IFS= read -r -d '' entry; do
+    metadata=${entry%%$'\t'*}
+    path=${entry#*$'\t'}
+    mode=${metadata%% *}
+    if [[ "$mode" != 100644 && "$mode" != 100755 ]] ||
+        [[ ! -f "$path" || -L "$path" ]]; then
+        printf 'TigerStyle requires regular tracked Zig files: %s\n' "$path" >&2
         exit 1
     fi
-    "$zig" run "$scratch/auditor/tools/tiger_style/main.zig" -- audit-files "${paths[@]}"
-    exit
+    paths+=("$path")
+done < "$scratch/sources"
+if [[ ${#paths[@]} -eq 0 ]]; then
+    printf 'TigerStyle requires at least one tracked Zig file.\n' >&2
+    exit 1
 fi
-"$zig" run "$scratch/auditor/tools/tiger_style/main.zig" -- \
-    audit-diff --base "$base" --head "$head"
+"$zig" run "$scratch/auditor/tools/tiger_style/main.zig" -- audit-files "${paths[@]}"

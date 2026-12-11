@@ -6,7 +6,7 @@ const storage = @import("store.zig");
 const values = @import("values.zig");
 const workspace = @import("workspace_state.zig");
 const json = @import("json.zig");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 
 const Instruction = struct {
     role: enum { system, developer },

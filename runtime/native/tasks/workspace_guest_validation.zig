@@ -2,15 +2,17 @@ const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
+const turn_verdict = @import("turn_verdict.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
 const kosmos = @import("kosmos");
 const workspace = @import("../workspace_state.zig");
 const task_types = @import("types.zig");
 const CompilerFact = task_types.CompilerFact;
 const Work = task_types.Work;
 const same = task_types.same;
+const Rechecks = @import("../guest_rechecks.zig");
 
 var guest_segment_proofs: @import("../guest_segment_proofs.zig") = .{};
 
@@ -19,8 +21,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn retainGuestSegmentProof(key: state.Digest) void {
             guest_segment_proofs.retain(key);
         }
+        pub fn forgetGuestSegmentProofs() void {
+            if (!@import("builtin").is_test) @compileError("test only");
+            guest_segment_proofs = .{};
+        }
 
-        const inspectionRuntime = Inspection.inspectionRuntime;
+        const executionRuntime = Inspection.executionRuntime;
+        const workspaceRuntime = Programs.workspaceRuntime;
         const samePublication = Access.samePublication;
         const store = Lifecycle.store;
         const validateHistoricalOccurrence = Replay.validateHistoricalOccurrence;
@@ -101,7 +108,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try ctx.identity();
                     defer if (ctx.frozen_control) |*decoded| decoded.deinit();
 
-                    if (ctx.prior) |before| try ctx.initialControl(before);
+                    if (ctx.prior) |before| {
+                        try ctx.initialControl(before, advanced or
+                            !contracts.eql(ctx.item.outer_operation, before.outer_operation));
+                    } else if (state.Blocker.certification(ctx.item.control.blocker) or
+                        try slicedWork(ctx.self, ctx.a, ctx.task_id, ctx.item.runtime))
+                    {
+                        ctx.quantum = 0;
+                    }
                     if (ctx.quantum > 256) return error.InvalidArchive;
                     const encoded_control =
                         try contracts.encodeOwned(data.invocation.Control, ctx.a, ctx.control);
@@ -137,7 +151,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             return error.InvalidArchive;
                 }
 
-                fn initialControl(ctx: *@This(), before: state.WorkPublication) !void {
+                fn authorizeUnknownCancellation(
+                    ctx: *@This(),
+                    prior: workspace.WorkObservation,
+                ) !void {
+                    const command = ctx.command orelse return error.InvalidArchive;
+                    if (command != .control or command.control.command != .cancel_unknown)
+                        return error.InvalidArchive;
+                    const selected = command.control.command.cancel_unknown;
+                    const pending = prior.occurrence orelse return error.InvalidArchive;
+                    if (pending.state != .unknown or
+                        !contracts.eql(selected.occurrence, pending.id) or
+                        !contracts.eql(selected.attempt, pending.state.unknown.id))
+                        return error.InvalidArchive;
+                }
+
+                fn initialControl(ctx: *@This(), before: state.WorkPublication, slice: bool) !void {
                     ctx.initial_checkpoint = try store(ctx.self).object(
                         ctx.a,
                         before.checkpoint orelse return error.InvalidArchive,
@@ -156,9 +185,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         try workPublication(ctx.a, initial.value),
                     ))
                         return error.InvalidArchive;
+                    const pending = initial.value.work.outer_operation;
+                    if (before.control.delivery == .unknown and pending == null)
+                        try ctx.authorizeUnknownCancellation(initial.value);
                     const cancellation = ctx.item.control.cancellation;
                     const cancel_requested = if (ctx.command) |selected|
-                        selected == .control and selected.control.command == .cancel
+                        selected == .control and (selected.control.command == .cancel or
+                            selected.control.command == .cancel_unknown)
                     else
                         false;
                     if (before.control.delivery == .settled_reply) {
@@ -182,14 +215,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     {
                         ctx.control = .{ .cancel = .{ .text = cancellation.?.bytes } };
                     } else if (before.control.outcome == .yielded) ctx.control = .resume_yield;
-                    if (initial.value.work.outer_operation) |operation_value| {
-                        ctx.quantum = operation_value.guest_quantum;
+                    if (pending) |operation_value| {
                         ctx.frozen_control = try contracts.decodeOwned(
                             data.invocation.Control,
                             ctx.a,
                             try store(ctx.self).object(ctx.a, operation_value.control, null),
                         );
-                        ctx.control = ctx.frozen_control.?.value;
+                        const quantum = operation_value.guest_quantum;
+                        try ctx.continuePending(before, quantum, slice);
                     } else if (cancellation == null)
                         if (before.guard) |guard|
                             if (guard.pending_control) |ref| {
@@ -203,50 +236,120 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             };
                 }
 
-                fn replay(ctx: *@This(), prepared: *kosmos.Prepared, fact_key: state.Digest) !void {
-                    var execution = if (ctx.initial_checkpoint) |checkpoint|
-                        try kosmos.Session.restore(ctx.self.allocator, prepared, checkpoint)
-                    else
-                        try kosmos.Session.start(
+                fn continuePending(
+                    ctx: *@This(),
+                    before: state.WorkPublication,
+                    quantum: u64,
+                    slice: bool,
+                ) !void {
+                    const frozen = ctx.frozen_control.?.value;
+                    if (slice and try abandons(
+                        ctx.self,
+                        ctx.a,
+                        ctx.task_id,
+                        ctx.item,
+                        before,
+                        frozen,
+                        quantum,
+                    )) return;
+                    ctx.quantum = quantum;
+                    ctx.control = frozen;
+                }
+
+                fn replay(
+                    ctx: *@This(),
+                    executable: task_types.Executable,
+                    fact_key: state.Digest,
+                ) !void {
+                    if (comptime @import("builtin").is_test) ctx.self.guest_segment_replays += 1;
+                    const host = ctx.self.recordingHost();
+                    const execution = if (ctx.initial_checkpoint) |checkpoint|
+                        try host.restore(
+                            executable.prepared,
                             ctx.self.allocator,
-                            prepared,
+                            checkpoint,
+                            executable.producer,
+                        )
+                    else
+                        try host.start(
+                            executable.prepared,
+                            ctx.self.allocator,
                             try store(ctx.self).object(ctx.a, ctx.work.input, null),
                         );
-                    defer execution.deinit();
-                    _ = try kosmos.invocation.advance(&execution, ctx.control, ctx.quantum);
-                    if (execution.transitions != ctx.item.guest_work) return error.InvalidArchive;
-                    var finished =
-                        try kosmos.invocation.finishPublication(ctx.a, &execution, .receipt, null);
-                    defer finished.outcome.deinit();
-                    defer ctx.self.allocator.free(finished.checkpoint.?);
-                    const outcome = try data.invocation.encodeOwned(
-                        data.invocation.Outcome,
-                        ctx.a,
-                        finished.outcome.record,
+                    defer host.discardResident(execution) catch
+                        @panic("invalid validation candidate");
+                    const finished = if (executable.sliced() and ctx.quantum != 0) sliced: {
+                        try host.beginAdvance(execution, ctx.control, ctx.quantum);
+                        while (true) { // tiger: event-loop
+                            if (try sliceTurn(host, execution, ctx.a)) |done| break :sliced done;
+                        }
+                    } else try host.publish(
+                        execution,
+                        .{ .encoded = ctx.a },
+                        ctx.control,
+                        .{ .quantum = ctx.quantum, .checkpoint = .receipt },
                     );
+                    defer ctx.self.allocator.free(finished.checkpoint.?.state);
                     const expected_checkpoint = ctx.item.checkpoint orelse
                         return error.InvalidArchive;
-                    if (!std.meta.eql(
-                        storage.digest(finished.checkpoint.?),
-                        expected_checkpoint.digest,
-                    ) or
-                        finished.checkpoint.?.len != expected_checkpoint.bytes or
-                        !std.meta.eql(storage.digest(outcome), ctx.work.outcome.digest) or
-                        outcome.len != ctx.work.outcome.bytes)
-                        return error.InvalidArchive;
+                    if (!sameSegment(
+                        finished,
+                        ctx.item.guest_work,
+                        expected_checkpoint,
+                        ctx.work.outcome,
+                    )) return error.InvalidArchive;
                     retainGuestSegmentProof(fact_key);
+                }
+
+                fn recheck(
+                    ctx: *@This(),
+                    executable: task_types.Executable,
+                    key: state.Digest,
+                    owned: *?kosmos.Prepared,
+                ) !void {
+                    const rechecks = &ctx.self.rechecks;
+                    if (rechecks.refusal(key)) |err| return err;
+                    rechecks.deferred += 1;
+                    if (rechecks.queued(key) or rechecks.jobs.items.len == Rechecks.capacity)
+                        return;
+                    const checkpoint = ctx.item.checkpoint orelse return error.InvalidArchive;
+                    const a = ctx.self.allocator;
+                    try rechecks.jobs.ensureUnusedCapacity(a, 1);
+                    const initial = try a.dupe(u8, ctx.initial_checkpoint orelse
+                        try store(ctx.self).object(ctx.a, ctx.work.input, null));
+                    errdefer a.free(initial);
+                    rechecks.jobs.appendAssumeCapacity(.{
+                        .key = key,
+                        .prepared = executable.prepared,
+                        .producer = executable.producer,
+                        .restore = ctx.initial_checkpoint != null,
+                        .initial = initial,
+                        .control = try contracts.encodeOwned(
+                            data.invocation.Control,
+                            a,
+                            ctx.control,
+                        ),
+                        .quantum = ctx.quantum,
+                        .guest_work = ctx.item.guest_work,
+                        .checkpoint = checkpoint,
+                        .outcome = ctx.work.outcome,
+                    });
+                    owned.* = null;
                 }
 
                 fn validateExecution(ctx: *@This(), encoded_control: []const u8) !void {
                     var program =
                         try workspaceProgram(ctx.self, ctx.a, ctx.task_id, ctx.work.program);
                     defer program.deinit();
-                    var packaged = try ctx.self.program.retainRuntime();
-                    defer packaged.deinit();
                     const input_reference = if (ctx.prior) |before|
                         before.checkpoint.?
                     else
                         ctx.work.input;
+                    const host = ctx.self.recordingHost();
+                    const executable =
+                        try executionRuntime(ctx.self, ctx.self.allocator, ctx.work);
+                    var owned: ?kosmos.Prepared = executable.prepared;
+                    defer if (owned) |prepared| task_types.releasePrepared(host, prepared);
                     const segment_fact = guestSegmentFact(.{
                         .input = .{
                             .digest = input_reference.digest,
@@ -256,17 +359,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             .digest = program.value.description.image.digest,
                             .bytes = program.value.description.image.bytes,
                         },
-                        .runtime = if (ctx.work.runtime) |runtime|
-                            runtime.digest
-                        else
-                            packaged.identity,
+                        .runtime = try task_types.preparedIdentity(host, executable.prepared),
                         .initial = ctx.prior == null,
                         .control = storage.digest(encoded_control),
                         .quantum = ctx.quantum,
                     }, ctx.work);
-                    var prepared =
-                        try inspectionRuntime(ctx.self, ctx.self.allocator, ctx.work);
-                    defer prepared.deinit();
                     const fact_key = guestSegmentKey(segment_fact);
                     if (try validatedGuestSegment(
                         ctx.self,
@@ -274,9 +371,161 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         segment_fact,
                         ctx.work.outcome,
                     )) return;
-                    try ctx.replay(&prepared, fact_key);
+                    if (executable.sliced() and ctx.quantum != 0 and ctx.self.rechecks.collecting)
+                        return ctx.recheck(executable, fact_key, &owned);
+                    try ctx.replay(executable, fact_key);
                 }
             };
+        }
+        pub fn slicedWork(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            runtime: ?state.Reference,
+        ) !bool {
+            const ref = runtime orelse return false;
+            var selected = try workspaceRuntime(self, a, task_id, ref.digest, null);
+            defer selected.deinit();
+            const approval = try selected.host.approval(selected.admitted, a);
+            return evaluator.slicedRoot(approval.producer);
+        }
+        pub fn abandonedTurn(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            item: state.WorkPublication,
+            before: state.WorkPublication,
+        ) !bool {
+            if (before.outer_operation == null or item.control.cancellation == null or
+                before.control.cancellation_applied) return false;
+            var initial = try contracts.decodeOwned(
+                workspace.WorkObservation,
+                a,
+                try store(self).acquiredObject(a, before.observation, null),
+            );
+            defer initial.deinit();
+            const pending = initial.value.work.outer_operation orelse return error.InvalidArchive;
+            var frozen = try contracts.decodeOwned(
+                data.invocation.Control,
+                a,
+                try store(self).object(a, pending.control, null),
+            );
+            defer frozen.deinit();
+            const quantum = pending.guest_quantum;
+            return abandons(self, a, task_id, item, before, frozen.value, quantum);
+        }
+        pub fn refusedUnderCancel(
+            self: *Self,
+            a: std.mem.Allocator,
+            item: state.WorkPublication,
+        ) !void {
+            if (item.outer_operation == null or item.control.cancellation == null or
+                item.control.cancellation_applied) return;
+            var observed = try contracts.decodeOwned(
+                workspace.WorkObservation,
+                a,
+                try store(self).acquiredObject(a, item.observation, null),
+            );
+            defer observed.deinit();
+            const record = observed.value.work.cut orelse return;
+            if (record.class == null) return;
+            const pending = observed.value.work.outer_operation orelse return error.InvalidArchive;
+            var frozen = try contracts.decodeOwned(
+                data.invocation.Control,
+                a,
+                try store(self).object(a, pending.control, null),
+            );
+            defer frozen.deinit();
+            if (frozen.value != .cancel) return error.InvalidArchive;
+        }
+        fn abandons(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            item: state.WorkPublication,
+            before: state.WorkPublication,
+            frozen: data.invocation.Control,
+            guest_quantum: u64,
+        ) !bool {
+            var facts: turn_verdict.Facts = .{
+                .cancelling = item.control.cancellation != null and
+                    !before.control.cancellation_applied,
+                .cancel = frozen == .cancel,
+                .in_flight = guest_quantum != 0,
+            };
+            if (turn_verdict.Verdict.validate(null, facts, .reopen) != .abandons) return false;
+            facts.in_flight = facts.in_flight and try slicedWork(self, a, task_id, item.runtime);
+            return turn_verdict.Verdict.validate(null, facts, .reopen) == .abandons;
+        }
+        fn sameSegment(
+            finished: kosmos.Publication,
+            guest_work: u64,
+            checkpoint: state.Reference,
+            outcome: state.Reference,
+        ) bool {
+            const receipt = finished.checkpoint.?.state;
+            const encoded = finished.outcome.encoded;
+            return finished.guest_work == guest_work and
+                contracts.eql(storage.digest(receipt), checkpoint.digest) and
+                receipt.len == checkpoint.bytes and
+                contracts.eql(storage.digest(encoded), outcome.digest) and
+                encoded.len == outcome.bytes;
+        }
+        pub fn pumpRecheck(self: *Self, a: std.mem.Allocator) !bool {
+            const rechecks = &self.rechecks;
+            const job = rechecks.next() orelse return false;
+            const host = self.recordingHost();
+            const matched = recheckSlice(self, host, a, job) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                rechecks.finish(self.allocator, host, err);
+                return true;
+            } orelse {
+                rechecks.pass();
+                return true;
+            };
+            if (matched) retainGuestSegmentProof(job.key);
+            rechecks.finish(self.allocator, host, if (matched) null else error.InvalidArchive);
+            return true;
+        }
+        fn recheckSlice(
+            self: *Self,
+            host: *kosmos.Host,
+            a: std.mem.Allocator,
+            job: *Rechecks.Recheck,
+        ) !?bool {
+            const resident = job.resident orelse {
+                job.resident = if (job.restore)
+                    try host.restore(job.prepared, self.allocator, job.initial, job.producer)
+                else
+                    try host.start(job.prepared, self.allocator, job.initial);
+                var control = try contracts.decodeOwned(data.invocation.Control, a, job.control);
+                defer control.deinit();
+                try host.beginAdvance(job.resident.?, control.value, job.quantum);
+                return null;
+            };
+            const finished = try sliceTurn(host, resident, a) orelse return null;
+            defer self.allocator.free(finished.checkpoint.?.state);
+            return sameSegment(finished, job.guest_work, job.checkpoint, job.outcome);
+        }
+        fn sliceTurn(
+            host: *kosmos.Host,
+            resident: kosmos.Resident,
+            a: std.mem.Allocator,
+        ) !?kosmos.Publication {
+            const progress = try host.pump(resident, evaluator.turn_slice);
+            const cut = switch (progress) {
+                .suspended => return null,
+                .cut => |value| value,
+                .observation, .projection, .closed => return error.InvalidRuntimeProgress,
+            };
+            var published = try host.publish(
+                resident,
+                .{ .encoded = a },
+                .none,
+                .{ .quantum = 0, .checkpoint = .receipt },
+            );
+            published.guest_work = cut.guest_work;
+            return published;
         }
         pub fn guestSegmentFact(
             segment: evaluator.Driver.Segment,

@@ -17,7 +17,13 @@ pub const Attempt = struct { id: Digest };
 pub const Waiting = struct { attempt: Digest, question: Digest, pending_digest: Digest };
 pub const Answer = struct { question: Digest, pending_digest: Digest, digest: Digest };
 pub const Acquired = struct { attempt: Digest, reply: Digest, answer: ?Answer = null };
-pub const Admitted = union(enum) { reply: Acquired, cancelled: ?Waiting };
+pub const UnknownCancellation = struct { id: Digest, publication: u64 };
+pub const Admitted = union(enum) {
+    reply: Acquired,
+    cancelled: ?Waiting,
+    disposed: Attempt,
+    cancelled_unknown: UnknownCancellation,
+};
 pub const State = union(enum) {
     ready,
     dispatching: Attempt,
@@ -27,6 +33,7 @@ pub const State = union(enum) {
     admitted: Admitted,
     not_sent: Attempt,
     captured: Attempt,
+    refused: Attempt,
 };
 pub const Occurrence = struct {
     id: Digest,
@@ -123,7 +130,10 @@ pub fn rearm(value: Occurrence, binding: Binding) Error!Occurrence {
 pub fn nonTransmissionConsistent(value: State, attempt: Digest) bool {
     return switch (value) {
         .ready, .not_sent => true,
-        .dispatching, .unknown, .captured => |current_attempt| !equal(current_attempt.id, attempt),
+        .dispatching, .unknown, .captured, .refused => |current_attempt| !equal(
+            current_attempt.id,
+            attempt,
+        ),
         .awaiting => |waiting| !equal(waiting.attempt, attempt),
         .settled_reply => |reply| !equal(reply.attempt, attempt),
         .admitted => |admitted| switch (admitted) {
@@ -132,6 +142,8 @@ pub fn nonTransmissionConsistent(value: State, attempt: Digest) bool {
                 !equal(pending.attempt, attempt)
             else
                 true,
+            .disposed => |disposed| !equal(disposed.id, attempt),
+            .cancelled_unknown => |cancel| !equal(cancel.id, attempt),
         },
     };
 }
@@ -153,6 +165,7 @@ test "non-transmission evidence survives a successor but cannot contradict the s
         .{ .settled_reply = reply },
         .{ .admitted = .{ .reply = reply } },
         .{ .admitted = .{ .cancelled = waiting } },
+        .{ .admitted = .{ .disposed = .{ .id = later } } },
     }) |value| {
         try std.testing.expect(nonTransmissionConsistent(value, earlier));
         try std.testing.expect(!nonTransmissionConsistent(value, later));
@@ -165,6 +178,42 @@ test "non-transmission evidence survives a successor but cannot contradict the s
         try std.testing.expect(nonTransmissionConsistent(value, earlier));
         try std.testing.expect(nonTransmissionConsistent(value, later));
     }
+}
+
+pub fn settled(value: State) ?Acquired {
+    return switch (value) {
+        .settled_reply => |reply| reply,
+        .admitted => |admitted| if (admitted == .reply) admitted.reply else null,
+        else => null,
+    };
+}
+
+pub fn unknownAttempt(value: State) ?Digest {
+    return switch (value) {
+        .unknown => |attempt| attempt.id,
+        .admitted => |admitted| if (admitted == .cancelled_unknown)
+            admitted.cancelled_unknown.id
+        else
+            null,
+        else => null,
+    };
+}
+
+pub fn uninterpretedCapture(value: State) ?Digest {
+    return switch (value) {
+        .captured, .refused => |attempt| attempt.id,
+        .admitted => |admitted| if (admitted == .disposed) admitted.disposed.id else null,
+        else => null,
+    };
+}
+
+pub fn refused(value: Occurrence, binding: Binding, attempt: Digest) Error!Occurrence {
+    try current(value, binding);
+    if (value.state != .captured) return error.UnsettledOccurrence;
+    if (!equal(value.state.captured.id, attempt)) return error.StaleOccurrence;
+    var next = value;
+    next.state = .{ .refused = value.state.captured };
+    return next;
 }
 
 pub fn acquired(
@@ -192,7 +241,6 @@ pub fn acquired(
 }
 
 /// Exact external bytes are durable, but no interpretation is admitted yet.
-/// This state cannot dispatch again or be replaced by cancellation.
 pub fn captured(value: Occurrence, binding: Binding, attempt: Digest) Error!Occurrence {
     try current(value, binding);
     if (value.state != .dispatching or !equal(
@@ -257,7 +305,7 @@ pub fn answered(
     return next;
 }
 
-pub const Control = union(enum) { reply: Digest, cancel };
+pub const Control = union(enum) { reply: Digest, cancel, cancel_unknown: UnknownCancellation };
 
 /// A received client message is not a Control. Only a durably acquired bound
 /// reply or an admitted cancellation can retire an external occurrence.
@@ -277,16 +325,20 @@ pub fn consumed(
             )) return error.UnsettledOccurrence;
             next.state = .{ .admitted = .{ .reply = value.state.settled_reply } };
         },
+        .cancel_unknown => |selected| {
+            if (!cancellation_pending or value.work == null) return error.InvalidControl;
+            if (value.state != .unknown) return error.UnsettledOccurrence;
+            if (selected.publication == 0 or !equal(value.state.unknown.id, selected.id))
+                return error.StaleOccurrence;
+            next.state = .{ .admitted = .{ .cancelled_unknown = selected } };
+        },
         .cancel => {
             if (!cancellation_pending) return error.InvalidControl;
-            if (value.state != .ready and
-                value.state != .awaiting and
-                value.state != .not_sent)
-            {
-                return error.UnsettledOccurrence;
-            }
-            next.state = .{ .admitted = .{
-                .cancelled = if (value.state == .awaiting) value.state.awaiting else null,
+            next.state = .{ .admitted = switch (value.state) {
+                .ready, .not_sent => .{ .cancelled = null },
+                .awaiting => |pending| .{ .cancelled = pending },
+                .refused => |attempt| .{ .disposed = attempt },
+                else => return error.UnsettledOccurrence,
             } };
         },
     }
@@ -388,7 +440,7 @@ test "positive no-invocation evidence permits cancellation or explicit rearm" {
     );
 }
 
-test "durable raw capture advances through interpretation, never redispatch or cancellation" {
+test "durable raw capture advances through interpretation or cancellation, never redispatch" {
     const binding: Binding = .{ .id = @splat(1), .task = @splat(2), .request = @splat(3) };
     const initial: Occurrence = .{
         .id = binding.id,
@@ -406,7 +458,12 @@ test "durable raw capture advances through interpretation, never redispatch or c
         error.UnsettledOccurrence,
         dispatch(raw, binding, @splat(5), false, false),
     );
+    try std.testing.expectError(error.InvalidControl, consumed(raw, binding, .cancel, false));
     try std.testing.expectError(error.UnsettledOccurrence, consumed(raw, binding, .cancel, true));
+    try std.testing.expectEqualDeep(
+        Admitted{ .disposed = .{ .id = @splat(4) } },
+        (try consumed(try refused(raw, binding, @splat(4)), binding, .cancel, true)).state.admitted,
+    );
     try std.testing.expectError(error.UnsettledOccurrence, unknown(raw, binding, @splat(4)));
     try std.testing.expectError(error.UnsettledOccurrence, notSent(raw, binding, @splat(4)));
     try std.testing.expectError(
@@ -444,9 +501,14 @@ test "recovery capture admission binds the original unknown attempt" {
         error.UnsettledOccurrence,
         recoveredCapture(recovered, binding, @splat(4)),
     );
-    try std.testing.expectError(
-        error.UnsettledOccurrence,
-        consumed(recovered, binding, .cancel, true),
+    try std.testing.expectEqualDeep(
+        Admitted{ .disposed = .{ .id = @splat(4) } },
+        (try consumed(
+            try refused(recovered, binding, @splat(4)),
+            binding,
+            .cancel,
+            true,
+        )).state.admitted,
     );
     try std.testing.expectError(error.UnsettledOccurrence, rearm(recovered, binding));
     try std.testing.expect(

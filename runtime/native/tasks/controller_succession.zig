@@ -1,10 +1,13 @@
+const kosmos = @import("kosmos");
 const std = @import("std");
+const certification = @import("../certification.zig");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
+const cuts = @import("certified_publication.zig");
 const json = @import("../json.zig");
 const values = @import("../values.zig");
 const workspace = @import("../workspace_state.zig");
@@ -50,6 +53,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceStartAdmitted = Start.workspaceStartAdmitted;
         const Activation = @import("controller_activation.zig").Operations(Types, Self);
         const Context = @import("controller_context.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const ControllerProtocol = @import("controller_protocol.zig").Operations(Types, Self);
         const ControllerState = @import("controller_state.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
@@ -58,6 +62,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
         const Control = @import("workspace_control.zig").Operations(Types, Self);
+        const Observations = @import("workspace_observations.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
         const Start = @import("workspace_start.zig").Operations(Types, Self);
         fn saveControllerSuccession(
@@ -69,12 +74,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var value = parent;
             value.revision = try std.math.add(u64, value.revision, 1);
             if (operation_value.diagnostic != null) value.controller_succession = null;
+            if (operation_value.diagnostic != null and value.blocker == .publication_refused)
+                value.blocker = null;
             const parked = operation_value.diagnostic != null and
                 operation_value.operator_admission != null and
                 parent.cancellation == null;
             if (parked) value.schedule = .parked;
             try store(self).begin();
             defer store(self).rollback();
+            if (operation_value.diagnostic != null and self.certifier != null and
+                self.certifier.?.holds(value.id))
+                try @import("request_stage.zig").consume(store(self), .{
+                    .task = value.id,
+                    .work = operation_value.id,
+                });
             try store(self).putRecord(
                 state.ControllerSuccession,
                 "controller_succession",
@@ -91,8 +104,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             parent: state.Task,
             operation_value: state.ControllerSuccession,
-            err: anyerror,
+            report: kosmos.Report,
         ) !Step {
+            const err = report.failure;
             if (err == error.OutOfMemory or err == error.StorageUnavailable or
                 err == error.CorruptState or err == error.CorruptObject)
                 return err;
@@ -100,8 +114,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             next.phase = if (err == error.Canceled or err == error.StaleInstructions or
                 err == error.StaleController) .aborted else .failed;
             next.diagnostic = .{ .operation = next.id, .code = .{
-                .bytes = @errorName(err),
-            }, .observation = .{ .bytes = @errorName(err) } };
+                .bytes = report.name(),
+            }, .observation = .{ .bytes = report.reason orelse report.name() } };
             if (next.conversion_work) |id| {
                 var work = try self.workspaceWork(a, parent.id, id);
                 defer work.deinit();
@@ -169,6 +183,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             id: state.Digest,
         ) !Step {
+            return @import("kosmos").Scope.recording(pumpSuccession, .{ self, a, parent, id });
+        }
+        fn pumpSuccession(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            id: state.Digest,
+        ) !Step {
             var saved = try record(
                 self,
                 state.ControllerSuccession,
@@ -182,7 +204,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (operation_value.phase != .preparing and operation_value.phase != .ready)
                 return error.CorruptState;
             controllerCutCurrent(self, a, parent, operation_value) catch |err|
-                return controllerPreparationFailure(self, a, parent, operation_value, err);
+                return controllerPreparationFailure(
+                    self,
+                    a,
+                    parent,
+                    operation_value,
+                    kosmos.Scope.report(err),
+                );
             if (operation_value.phase == .ready)
                 return activateController(self, a, parent, operation_value);
             if (operation_value.conversion_work == null) {
@@ -224,7 +252,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_value,
                 null,
             ) catch |err|
-                return controllerPreparationFailure(self, a, parent, operation_value, err);
+                return controllerPreparationFailure(
+                    self,
+                    a,
+                    parent,
+                    operation_value,
+                    kosmos.Scope.report(err),
+                );
             return .progressed;
         }
         fn pumpControllerConversion(
@@ -243,7 +277,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         a,
                         parent,
                         operation_value,
-                        error.ControllerConversionBlocked,
+                        .{ .failure = error.ControllerConversionBlocked },
                     );
                 return .idle;
             }
@@ -253,10 +287,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     a,
                     parent,
                     operation_value,
-                    if (conversion.value.outcome_kind == .cancelled)
+                    .{ .failure = if (conversion.value.outcome_kind == .cancelled)
                         error.ControllerConversionCanceled
                     else
-                        error.ControllerConversionFailed,
+                        error.ControllerConversionFailed },
                 );
             return prepareControllerBoot(self, a, parent, operation_value, conversion.value);
         }
@@ -298,7 +332,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             initial: state.ControllerSuccession,
             private_ref: state.Reference,
-            publication: anytype,
+            publication: evaluator.Driver.Publication,
+            source: evaluator.Source,
         ) !Step {
             var operation_value = initial;
             const id = operation_value.id;
@@ -306,8 +341,39 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_value.phase = .ready;
             var value = parent;
             value.revision = try std.math.add(u64, value.revision, 1);
-            try store(self).begin();
+            const held = if (self.certifier) |owner| owner.holds(parent.id) else false;
+            var decided = try cuts.decide(self, a, publication);
+            defer decided.deinit();
+            var decision = try cuts.beginCut(
+                Types,
+                self,
+                a,
+                .{ .task = parent.id, .work = id },
+                null,
+                publication,
+                false,
+                if (held) .{
+                    .revision = parent.execution_revision,
+                    .control = id,
+                    .control_revision = parent.revision,
+                } else null,
+                source,
+                &decided,
+            );
+            defer decision.deinit();
             defer store(self).rollback();
+            const released = switch (decision) {
+                .release => |cut| cut,
+                .restart, .retry => {
+                    try retire(self, a);
+                    return .progressed;
+                },
+                .hold => |blocker| return parkControllerBoot(self, a, parent, blocker),
+                .refused => |*refused| {
+                    refused.settlement = self.active.?.driver.work.rejected(publication.certified);
+                    return refusedBoot(self, a, parent, operation_value, refused.*);
+                },
+            };
             operation_value.boot = .{
                 .checkpoint = try store(self).putObject(publication.checkpoint),
                 .outcome = try store(self).putObject(publication.outcome),
@@ -319,9 +385,55 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 parent.id,
                 operation_value,
             );
+            if (self.certifier) |owner| try owner.settle(
+                .{ .task = parent.id, .work = id },
+                value.revision,
+                released.publication.certified,
+                source,
+                released.comparison,
+            );
             try persist(self, a, value, parent.revision, "controller.boot-ready", .preserve);
             try retire(self, a);
             return .progressed;
+        }
+        fn refusedBoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            operation_value: state.ControllerSuccession,
+            refused: evaluator.Driver.Refused,
+        ) !Step {
+            const transient = switch (refused.origin) {
+                .kosmos => |failure| certification.cutClass(failure.err) == .transient,
+                .cut => false,
+            };
+            if (transient and refused.settlement == null)
+                return Refusals.refuseBoot(self, a, parent, operation_value, refused);
+            const failure = Refusals.refuseFirst(self, refused);
+            if (store(self).fenced) return failure;
+            const report: kosmos.Report = switch (refused.origin) {
+                .kosmos => kosmos.Scope.report(failure),
+                .cut => .{ .failure = failure },
+            };
+            return controllerPreparationFailure(self, a, parent, operation_value, report);
+        }
+        fn parkControllerBoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            blocker: state.Blocker,
+        ) !Step {
+            try retire(self, a);
+            var value = parent;
+            value.revision = try std.math.add(u64, parent.revision, 1);
+            value.schedule = .parked;
+            value.blocker = blocker;
+            try store(self).begin();
+            defer store(self).rollback();
+            try requireCustody(self, a, value.id, null);
+            try persist(self, a, value, parent.revision, "controller.boot-held", .preserve);
+            runnableRemove(self, value.id);
+            return .waiting;
         }
         fn driveControllerBoot(
             self: *Self,
@@ -332,46 +444,72 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             input: []const u8,
             image: storage.Content,
         ) !Step {
-            const id = operation_value.id;
-            try retire(self, a);
-            var runtime = try self.program.retainRuntime();
-            defer runtime.deinit();
+            try Lifecycle.shelve(self, a);
+            const host = self.recordingHost();
+            const reference = try ControllerState.successionRuntime(self, a, operation_value);
+            try Observations.requireRuntimePolicy(self, a, parent.id, reference);
+            const runtime = try ControllerState.controllerRuntime(
+                self,
+                a,
+                parent.id,
+                image.reference,
+                reference,
+            );
+            defer @import("types.zig").releaseRuntime(host, runtime);
+            const revision = try std.math.add(u64, parent.revision, 1);
             const driver = evaluator.Driver.openSelected(
                 self.allocator,
+                host.package(),
                 image,
                 .{ .initial_args = input },
-                &runtime,
+                runtime,
+                self.execution(.{ .task = parent.id, .work = operation_value.id }, revision),
             ) catch |err| return controllerPreparationFailure(
                 self,
                 a,
                 parent,
                 operation_value,
-                err,
+                kosmos.Scope.report(err),
             );
-            self.active = .{
+            Lifecycle.install(self, .{
                 .task = parent.id,
-                .subject = .{ .preparation = id },
+                .subject = .{ .preparation = operation_value.id },
                 .execution_revision = 0,
-                .driver = driver,
-            };
-            const publication = driver.drive(a, .none, 256) catch |err| {
+                .driver = .{ .work = driver },
+            });
+            const published = driver.publish(a, .none, 256) catch |err| {
+                const report = kosmos.Scope.report(err);
                 try retire(self, a);
-                return controllerPreparationFailure(self, a, parent, operation_value, err);
+                return controllerPreparationFailure(self, a, parent, operation_value, report);
+            };
+            const publication = switch (published) {
+                .published => |value| value,
+                .refused => |refused| return refusedBoot(self, a, parent, operation_value, refused),
             };
             defer a.free(publication.outcome);
-            var outcome =
-                try data.invocation.decode(data.invocation.Outcome, a, publication.outcome);
-            defer outcome.deinit();
-            if (outcome.value != .requested) {
+            if (!try controllerBootRequested(a, publication.outcome, input)) {
                 try retire(self, a);
-                return controllerPreparationFailure(
-                    self,
-                    a,
-                    parent,
-                    operation_value,
-                    error.InvalidControllerBoot,
-                );
+                const report: kosmos.Report = .{ .failure = error.InvalidControllerBoot };
+                return controllerPreparationFailure(self, a, parent, operation_value, report);
             }
+            return commitControllerBoot(
+                self,
+                a,
+                parent,
+                operation_value,
+                private_ref,
+                publication,
+                driver.source(),
+            );
+        }
+        fn controllerBootRequested(
+            a: std.mem.Allocator,
+            outcome_bytes: []const u8,
+            input: []const u8,
+        ) !bool {
+            var outcome = try data.invocation.decode(data.invocation.Outcome, a, outcome_bytes);
+            defer outcome.deinit();
+            if (outcome.value != .requested) return false;
             var request = try data.invocation.decode(
                 data.invocation.Request,
                 a,
@@ -382,7 +520,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 request.value.binding.semantic_identity,
                 contracts.controller.boot_identity,
             ) or !same(request.value.binding.payload, input)) return error.InvalidControllerBoot;
-            return commitControllerBoot(self, a, parent, operation_value, private_ref, publication);
+            return true;
         }
         fn admitControllerSuccession(
             self: *Self,
@@ -400,7 +538,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 command,
                 operator,
             );
-            const successor_id = try wp.identity(command.successor, .program);
+            const binding = try ControllerState.successorBinding(
+                self,
+                a,
+                parent.id,
+                command.successor,
+            );
+            try Observations.requireRuntimePolicy(self, a, parent.id, binding.runtime);
+            const successor_id = binding.program;
             const converter_id = try wp.identity(command.converter, .program);
             var successor = try self.workspaceProgram(a, parent.id, successor_id);
             defer successor.deinit();
@@ -521,6 +666,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
             response: []const u8,
         ) !ControllerHandoff {
+            return kosmos.Scope.recording(selectHandoff, .{ self, a, initial, pending, response });
+        }
+        fn selectHandoff(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            pending: occurrence.Occurrence,
+            response: []const u8,
+        ) !ControllerHandoff {
             const command = (try controllerSelection(self, a, initial, response)) orelse
                 return .ordinary;
             const canonical = try contracts.encodeOwned(wc.Adoption, a, command);
@@ -570,10 +724,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (err == error.OutOfMemory or err == error.StorageUnavailable or
                     err == error.CorruptState or err == error.CorruptObject)
                     return err;
+                const report = kosmos.Scope.report(err);
                 operation_value.phase = .rejected;
                 operation_value.diagnostic = .{ .operation = id, .code = .{
-                    .bytes = @errorName(err),
-                }, .observation = .{ .bytes = @errorName(err) } };
+                    .bytes = report.name(),
+                }, .observation = .{ .bytes = report.reason orelse report.name() } };
             }
             return saveControllerHandoff(self, a, initial, &operation_value, canonical, input);
         }

@@ -185,10 +185,10 @@ const Collector = struct {
         if (fd < 0) return error.SnapshotIo;
         const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
         defer file.close(self.io);
-        if (try self.protected(fd)) return;
         const before = try file.stat(self.io);
         if (before.kind != .file) return error.UnsupportedSnapshotEntry;
         if (before.nlink != 1) return error.HardLinkedModelInput;
+        if (try self.protected(fd)) return;
         var buffer: [4096]u8 = undefined;
         var reader = file.reader(self.io, &buffer);
         const bytes = try self.payload_allocator.alloc(

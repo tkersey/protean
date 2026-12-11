@@ -13,6 +13,7 @@ pub const Connection = struct {
     io: std.Io,
     child: std.process.Child,
     channel: p.Channel,
+    site: p.Site,
     sequence: u64 = 0,
     input: [8192]u8 = undefined,
     start: usize = 0,
@@ -31,7 +32,7 @@ pub const Connection = struct {
     ) !Connection {
         const channel = peer.channel orelse return error.UnsupportedCapability;
         if (channel.argv.len == 0 or channel.timeout_ms == 0) return error.InvalidConfiguration;
-        var child = try std.process.spawn(io, .{
+        var child = try @import("spawn.zig").child(io, .{
             .argv = channel.argv,
             .stdin = .pipe,
             .stdout = .pipe,
@@ -53,6 +54,7 @@ pub const Connection = struct {
             .io = io,
             .child = child,
             .channel = channel,
+            .site = peer.site,
             .frame = frame,
             .cancelled = cancelled,
         };
@@ -171,7 +173,11 @@ pub const Connection = struct {
             try json.text(json.get(response.value, "id") orelse return error.InvalidPeer),
             id,
         )) return error.InvalidPeer;
-        if (json.get(response.value, "error") != null) return error.PeerRejected;
+        if (json.get(response.value, "error")) |fault| {
+            const kind = json.get(fault, "message") orelse return error.PeerRejected;
+            const busy = kind == .string and std.mem.eql(u8, kind.string, "Overloaded");
+            return if (busy) error.PeerBusy else error.PeerRejected;
+        }
         return json.copy(a, json.get(response.value, "result") orelse return error.InvalidPeer);
     }
 
@@ -179,6 +185,20 @@ pub const Connection = struct {
         var params = json.object();
         try json.put(a, &params, "request", try values.toJson(p.Request, a, value));
         return self.rpc(a, "placement", params);
+    }
+
+    pub fn reconcile(
+        self: *Connection,
+        a: std.mem.Allocator,
+        sent: p.Signed(p.Notice),
+    ) !p.Signed(p.Notice) {
+        const received = try values.fromJson(
+            p.Signed(p.Notice),
+            a,
+            try self.request(a, .{ .notice = sent }),
+        );
+        try p.verify(p.Notice, a, received, self.site);
+        return received;
     }
 
     fn stageArchive(

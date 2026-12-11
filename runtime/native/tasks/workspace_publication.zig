@@ -4,6 +4,7 @@ const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
 const workspace = @import("../workspace_state.zig");
+const certification = @import("../certification.zig");
 const instrument = @import("../workspace_instrument.zig");
 const wp = @import("../workspace_projection.zig");
 const task_types = @import("types.zig");
@@ -205,10 +206,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 request,
             );
         }
-        pub fn writeWorkspaceWork(self: *Self, work: *workspace.Work, mode: enum {
-            create,
-            replace,
-        }) !void {
+        pub fn writeWorkspaceWork(
+            self: *Self,
+            work: *workspace.Work,
+            mode: enum { create, replace },
+        ) !void {
+            try Lifecycle.dropTurn(self, .{ .task = work.task, .work = work.id });
             work.outer_cursor = try workspaceOuterCursor(work.*);
             switch (mode) {
                 .create => try store(self).createRecord(
@@ -218,14 +221,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     work.task,
                     work.*,
                 ),
-                .replace => try store(self).putRecord(
-                    workspace.Work,
-                    "workspace_work",
-                    work.id,
-                    work.task,
-                    work.*,
-                ),
+                .replace => try putWorkspaceWork(self, work.*),
             }
+        }
+        pub fn putWorkspaceWork(self: *Self, work: workspace.Work) !void {
+            const Row = workspace.Work;
+            const a = self.allocator;
+            var prior: ?contracts.Decoded(Row) = if (self.certifier != null)
+                try Programs.retainedWorkspaceWork(self, a, work.task, work.id)
+            else
+                null;
+            defer if (prior) |*held| held.deinit();
+            try store(self).putTurnRecord(Row, "workspace_work", work.id, work.task, work);
+            const stored = prior orelse return;
+            const keys = certification.workAttempts;
+            const subject: certification.Subject = .{ .task = work.task, .work = work.id };
+            try self.certifier.?.retireDisplaced(subject, &keys(stored.value), &keys(work));
         }
         fn prepareWorkspaceCommitPublication(
             self: *Self,
@@ -268,7 +279,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 );
                 defer saved_residual.deinit();
                 publication.residuals[0] =
-                    try residualPublication(self, a, saved_residual.value);
+                    .{ .residual = try residualPublication(self, a, saved_residual.value) };
                 publication.residual_count = 1;
             }
             if (related) |id| {
@@ -287,7 +298,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return struct {
                 publications: [2]state.WorkPublication = undefined,
                 publication_count: usize = 0,
-                residuals: [1]state.ResidualPublication = undefined,
+                residuals: [1]state.SubjectPublication = undefined,
                 residual_count: usize = 0,
                 frozen: state.Reference,
                 decoded_work: ?contracts.Decoded(workspace.Work) = null,
@@ -551,10 +562,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 program,
                 null,
             );
-            try self.checked_workspace_programs.put(
+            try store(self).rememberValidation(
                 self.allocator,
+                &self.checked_workspace_programs,
                 program.digest,
-                store(self).integrity_epoch,
             );
             return program;
         }

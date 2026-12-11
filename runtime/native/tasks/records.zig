@@ -11,6 +11,23 @@ const Ownership = task_types.Ownership;
 const name = task_types.name;
 const operation = task_types.operation;
 
+pub const Transition = union(enum) {
+    durable: []const u8,
+    root_cut,
+    capture,
+    interpretation,
+
+    fn finish(self: Transition, namespace: *@import("../namespace.zig").Namespace) !void {
+        const label = switch (self) {
+            .durable => |label| return namespace.commit(label),
+            .root_cut => "world.advance",
+            .capture => "effect.capture",
+            .interpretation => "effect.interpret",
+        };
+        try namespace.stage(label);
+    }
+};
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const allowed = Lifecycle.allowed;
@@ -171,7 +188,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             kind: state.EventType,
             bytes: []const u8,
             publications: []const state.WorkPublication,
-            residuals: []const state.ResidualPublication,
+            subjects: []const state.SubjectPublication,
             command: ?state.Reference,
             controller_read: ?state.ControllerReadCut,
             root_publication: ?state.RootPublication,
@@ -185,7 +202,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .data = .{ .bytes = bytes },
                 .workspace_publications = .{ .items = publications },
                 .workspace_command = command,
-                .residual_publications = .{ .items = residuals },
+                .subject_publications = .{ .items = subjects },
                 .controller_read = controller_read,
                 .root_publication = root_publication,
             });
@@ -221,6 +238,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             ownership: Ownership,
             scheduled: []const workspace.Subject,
         ) !void {
+            return persistTransition(
+                self,
+                a,
+                value,
+                previous,
+                .{ .durable = transition },
+                ownership,
+                scheduled,
+            );
+        }
+        pub fn persistTransition(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: state.Task,
+            previous: u64,
+            transition: Transition,
+            ownership: Ownership,
+            scheduled: []const workspace.Subject,
+        ) !void {
             var successor = value;
             // Eligibility is derived from the transaction's complete successor.
             // Reserve before commit: an acknowledged event cannot lose its
@@ -232,7 +268,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (ownership == .acquire) try ensureOwnershipCapacity(self, value.id);
             try self.runnable.ensureUnusedCapacity(self.allocator, wake.items.len);
             try store(self).putTask(successor, previous);
-            try self.namespace.commit(transition);
+            try transition.finish(self.namespace);
             if (ownership == .acquire) claim(self, value.id);
             for (wake.items) |subject| subjectAddAssumeCapacity(self, subject);
         }

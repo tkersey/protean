@@ -3,6 +3,7 @@ const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("state.zig");
+const turn_verdict = @import("tasks/turn_verdict.zig");
 const tasks = @import("tasks.zig");
 const json = @import("json.zig");
 const values = @import("values.zig");
@@ -19,6 +20,8 @@ pub fn identifier(comptime length: usize, value: json.Value) ![length]u8 {
 fn hexadecimal(a: std.mem.Allocator, bytes: anytype) !json.Value {
     return json.string(try a.dupe(u8, &std.fmt.bytesToHex(bytes, .lower)));
 }
+pub const refusalJson = turn_verdict.refusalJson;
+
 fn counter(a: std.mem.Allocator, value: u64) !json.Value {
     return json.string(try std.fmt.allocPrint(a, "{d}", .{value}));
 }
@@ -73,6 +76,21 @@ fn repairHint(blocker: ?state.Blocker) ?[]const u8 {
     };
 }
 
+pub fn acknowledgesAdmission(method: protocol.Method) bool {
+    return switch (method) {
+        .@"task.submit",
+        .@"task.cancel",
+        .@"task.message",
+        .@"task.respond",
+        .@"task.resume",
+        .@"task.adopt",
+        .@"task.dispose",
+        .@"task.reconcile",
+        => true,
+        else => false,
+    };
+}
+
 pub fn Client(comptime Types: type) type {
     return struct {
         const Self = @This();
@@ -107,6 +125,9 @@ pub fn Client(comptime Types: type) type {
             task: state.Task,
         ) !json.Value {
             var result = json.object();
+            try json.put(a, &result, "degraded_durability", .{
+                .bool = self.service.namespace.degraded_durability,
+            });
             try json.put(a, &result, "task_id", try hexadecimal(a, id));
             try json.put(
                 a,
@@ -150,6 +171,8 @@ pub fn Client(comptime Types: type) type {
             );
             if (repairHint(task.blocker)) |hint|
                 try json.put(a, &result, "repair_hint", json.string(hint));
+            if (task.blocker == .publication_refused) if (try self.cutRefusal(a, task)) |held|
+                try json.put(a, &result, "refusal", held);
             try json.put(
                 a,
                 &result,
@@ -307,6 +330,7 @@ pub fn Client(comptime Types: type) type {
         }
 
         pub fn admission(self: *Self, a: std.mem.Allocator, admitted: tasks.Admission) !json.Value {
+            try self.service.namespace.barrier();
             var result = try self.snapshot(a, admitted.receipt.task);
             try json.put(a, &result, "receipt_id", try hexadecimal(a, admitted.receipt.id));
             try json.put(a, &result, "receipt_revision", try counter(a, admitted.receipt.revision));
@@ -371,6 +395,7 @@ pub fn Client(comptime Types: type) type {
             after: u64,
             limit: u32,
         ) !json.Value {
+            try self.service.namespace.barrier();
             var decoded = try self.service.task(a, id);
             defer decoded.deinit();
             const task = decoded.value;
@@ -537,6 +562,35 @@ pub fn Client(comptime Types: type) type {
             );
         }
 
+        pub fn refusal(self: *Self) state.CutRecord {
+            return self.service.scheduling.cut_refusal;
+        }
+        pub fn refusalHint(self: *Self) []const u8 {
+            if (self.service.scheduling.cut_cancel_refused) return "change_premises";
+            return "cancel_or_change_premises";
+        }
+        fn cutRefusal(self: *Self, a: std.mem.Allocator, task: state.Task) !?json.Value {
+            const store = &self.service.namespace.store;
+            if (task.controller_succession) |boot| {
+                const kind = "controller_succession";
+                const bytes = try store.recordBytes(a, kind, boot, task.id) orelse return null;
+                defer a.free(bytes);
+                var saved = try contracts.decodeOwned(state.ControllerSuccession, a, bytes);
+                defer saved.deinit();
+                const record = saved.value.cut orelse return null;
+                if (record.class != null) return try refusalJson(a, record);
+            }
+            const id = task.id;
+            const identity = state.controllerExecutionIdentity(id);
+            const bytes = try store.recordBytes(a, "root_operation", identity, id) orelse
+                return null;
+            defer a.free(bytes);
+            var saved = try contracts.decodeOwned(state.RootOperation, a, bytes);
+            defer saved.deinit();
+            const record = saved.value.cut orelse return null;
+            if (record.class == null) return null;
+            return try refusalJson(a, record);
+        }
         pub fn cursorRange(
             self: *Self,
             a: std.mem.Allocator,
@@ -545,6 +599,7 @@ pub fn Client(comptime Types: type) type {
             first: u64,
             last: u64,
         } {
+            try self.service.namespace.barrier();
             var task = try self.service.task(a, try identifier(16, try field(params, "task_id")));
             defer task.deinit();
             return .{ .first = task.value.event_floor, .last = task.value.event_high };
@@ -705,12 +760,17 @@ pub fn Client(comptime Types: type) type {
             method: protocol.Method,
             params: json.Value,
         ) !json.Value {
+            if (!acknowledgesAdmission(method)) try self.service.namespace.barrier();
             // A batch retains responses, not full object/decoder scratch from
             // earlier members. The service owns the reclaimable host budget;
             // backing this arena with the response arena would retain it again.
             var scratch = std.heap.ArenaAllocator.init(self.service.allocator);
             defer scratch.deinit();
-            return json.copy(a, try self.dispatch(scratch.allocator(), method, params));
+            const result = self.dispatch(scratch.allocator(), method, params) catch |err| {
+                if (!self.service.namespace.store.fenced) try self.service.namespace.barrier();
+                return err;
+            };
+            return json.copy(a, result);
         }
 
         fn dispatchPlacement(self: *Self, a: std.mem.Allocator, params: json.Value) !json.Value {
@@ -786,19 +846,55 @@ pub fn Client(comptime Types: type) type {
         }
 
         fn dispatchTaskCancel(self: *Self, a: std.mem.Allocator, params: json.Value) !json.Value {
-            return self.admission(
-                a,
-                try self.service.requestCancel(
+            const operation = try operationId(params);
+            const task = try identifier(16, try field(params, "task_id"));
+            const reason = if (json.get(params, "reason")) |value|
+                try json.text(value)
+            else
+                "client requested cancellation";
+            if (json.get(params, "unknown_child")) |selected| {
+                try protocol.closed(selected, .{ .required = &.{
+                    "work_id",            "occurrence_id",    "attempt_id",
+                    "execution_revision", "control_revision",
+                } });
+                return self.admission(a, try self.service.workspaceControl(
                     a,
-                    try operationId(params),
-                    try identifier(16, try field(params, "task_id")),
-                    if (json.get(params, "reason")) |reason| try json.text(
-                        reason,
-                    ) else "client requested cancellation",
-                ),
-            );
+                    operation,
+                    task,
+                    try identifier(32, try field(selected, "work_id")),
+                    try json.decimal(u64, try field(selected, "execution_revision")),
+                    try json.decimal(u64, try field(selected, "control_revision")),
+                    .{ .cancel_unknown = .{
+                        .occurrence = try identifier(32, try field(selected, "occurrence_id")),
+                        .attempt = try identifier(32, try field(selected, "attempt_id")),
+                        .reason = .{ .bytes = reason },
+                    } },
+                ));
+            }
+            return self.admission(a, try self.service.requestCancel(a, operation, task, reason));
         }
 
+        fn dispatchTaskDisposition(
+            self: *Self,
+            a: std.mem.Allocator,
+            params: json.Value,
+        ) !json.Value {
+            const encoded = try field(params, "reply");
+            try inlineValue(a, encoded);
+            return self.admission(a, try self.service.disposeCapture(
+                a,
+                try operationId(params),
+                try identifier(16, try field(params, "task_id")),
+                try identifier(32, try field(params, "residual_id")),
+                try json.decimal(u64, try field(params, "execution_revision")),
+                try json.decimal(u64, try field(params, "control_revision")),
+                .{
+                    .occurrence = try identifier(32, try field(params, "occurrence_id")),
+                    .attempt = try identifier(32, try field(params, "attempt_id")),
+                    .value = try values.fromJson(contracts.Bytes(null), a, encoded),
+                },
+            ));
+        }
         fn dispatchTaskResume(self: *Self, a: std.mem.Allocator, params: json.Value) !json.Value {
             return self.admission(
                 a,
@@ -948,6 +1044,7 @@ pub fn Client(comptime Types: type) type {
                 .@"task.message" => return self.dispatchTaskMessage(a, params),
                 .@"task.respond" => return self.dispatchTaskRespond(a, params),
                 .@"task.cancel" => return self.dispatchTaskCancel(a, params),
+                .@"task.dispose" => return self.dispatchTaskDisposition(a, params),
                 .@"task.resume" => return self.dispatchTaskResume(a, params),
                 .@"task.adopt" => return self.dispatchTaskAdopt(a, params),
                 .@"task.reconcile" => return self.dispatchTaskReconcile(a, params),

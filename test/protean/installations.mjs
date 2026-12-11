@@ -5,6 +5,7 @@ import {execFileSync, spawnSync} from 'node:child_process';
 import {copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync} from 'node:fs';
 import {basename, dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {admittedBudget} from '../../tools/native/qualification_budget.mjs';
 import {acquireWorkspace, gitEnvironment} from '../../tools/native/qualification_workspace.mjs';
 import {ProteanClient} from '../support/stdio-client.mts';
 
@@ -15,7 +16,8 @@ if (process.argv.length > 4 || process.argv.slice(2).some(arg => arg.startsWith(
 const root = resolve(import.meta.dirname, '../..');
 // Linux CI reserves its final minute for identity publication and cleanup.
 // macOS runs the same correctness checks without a wall-time performance gate.
-const deadline = process.platform === 'linux' ? performance.now() + 540_000 : null;
+const budget = admittedBudget(process.env.PROTEAN_QUALIFICATION_BUDGET_SECONDS, 120_000);
+const deadline = process.platform === 'linux' ? performance.now() + budget - 60_000 : null;
 const zig = realpathSync(process.env.PROTEAN_ZIG_EXE ?? execFileSync('which', ['zig'], {encoding: 'utf8'}).trim());
 const description = execFileSync(zig, ['env'], {encoding: 'utf8'});
 const zigPath = key => JSON.parse(description.match(new RegExp(`^\\s*\\.${key} = (".*"),$`, 'm'))[1]);
@@ -55,7 +57,7 @@ if (process.platform === 'darwin') {
 
 function run(executable, args, cwd = scratch, {failure = false, diagnostic, timeout = 300000} = {}) {
   timeout = deadline === null ? undefined : Math.min(timeout, Math.floor(deadline - performance.now()));
-  assert(timeout === undefined || timeout > 0, 'independent installation exceeded its nine-minute budget');
+  assert(timeout === undefined || timeout > 0, 'independent installation exceeded its budget');
   const command = [...prefix, ...(process.platform === 'linux' ? ['--chdir', sandboxPath(cwd)] : []), sandboxPath(executable), ...args.map(sandboxPath)];
   const operation = `${basename(executable)} ${args[0] ?? ''}${failure ? ' negative' : ''}`;
   const started = performance.now();
@@ -132,17 +134,33 @@ async function verify() {
     if (existsSync(join(seed, name))) copyFileSync(join(seed, name), join(inputs, name));
   run(zig, ['run', join(source, 'tools/native/dependencies.zig'), '--', 'setup', sourceLock, nativeLock, inputs, zig]);
   const prefixDir = join(scratch, 'installed');
-  const buildArgs = ['build', '--fork', packageAlias, '-Doptimize=safe', `-Dkosmos-source=${join(inputs, 'kosmos')}`, `-Dsqlite-source=${join(inputs, 'sqlite')}`, '--prefix', prefixDir, '--prefix-exe-dir', 'executables', '--summary', 'all'];
-  run(zig, buildArgs, consumer, {timeout: 480_000});
-  // The actual exported module graph must stop on either a changed package or
-  // a changed native source override, before compiling/claiming new assets.
-  for (const path of [join(consumer, 'zig-pkg', lock.boundary.package.zigHash, 'src/root.zig'), join(inputs, 'kosmos/src/root.zig')]) {
+  const jobs = process.platform === 'darwin' && process.env.PROTEAN_QUALIFICATION_COMMIT ? ['-j4'] : [];
+  const buildArgs = ['build', '--fork', packageAlias, ...jobs, '-Doptimize=safe', `-Dsqlite-source=${join(inputs, 'sqlite')}`, '--prefix', prefixDir, '--prefix-exe-dir', 'executables', '--summary', 'all'];
+  run(zig, buildArgs, consumer, {timeout: budget - 120_000});
+  for (const path of [join(consumer, 'zig-pkg', lock.boundary.package.zigHash, 'src/root.zig'),
+    join(consumer, 'zig-pkg', lock.world.package.zigHash, 'build.zig')]) {
     const original = readFileSync(path);
     try {
-      writeFileSync(path, Buffer.concat([original, Buffer.from('\n// changed after admission\n')]));
+      writeFileSync(path, Buffer.concat([original, Buffer.from('\n')]));
       run(zig, buildArgs, consumer, {failure: true, diagnostic: 'IdentityMismatch'});
     } finally { writeFileSync(path, original); }
   }
+  const originalLock = readFileSync(sourceLock);
+  try {
+    const changed = structuredClone(lock);
+    changed.boundary.package.zigHash = lock.boundary.package.zigHash.replace(/.$/, c => c === 'A' ? 'E' : 'A');
+    writeFileSync(sourceLock, JSON.stringify(changed));
+    run(zig, buildArgs, consumer, {failure: true, diagnostic: 'IdentityMismatch'});
+  } finally { writeFileSync(sourceLock, originalLock); }
+  const sourceManifest = join(source, 'build.zig.zon');
+  const originalManifest = readFileSync(sourceManifest);
+  try {
+    const pinned = lock.boundary.package.zigHash;
+    const repinned = originalManifest.toString('utf8').replace(JSON.stringify(pinned), JSON.stringify(pinned.replace(/.$/, c => c === 'A' ? 'E' : 'A')));
+    assert.notEqual(repinned, originalManifest.toString('utf8'), 'expected the published Horos pin');
+    writeFileSync(sourceManifest, repinned);
+    run(zig, buildArgs, consumer, {failure: true, diagnostic: 'KosmosHorosPinMismatch'});
+  } finally { writeFileSync(sourceManifest, originalManifest); }
   const executable = join(prefixDir, 'executables/protean');
   const manifest = JSON.parse(run(executable, ['describe-build']));
   assert.equal(manifest.application_id, 'adaptive-agent');

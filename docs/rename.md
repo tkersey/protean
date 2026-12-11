@@ -4,8 +4,8 @@ Protean is the native adaptive application and reusable Zig library. Use
 `protean`, `protean_native`, `protean_contracts`, `build_protean.zig`,
 `src/protean.zig`, `check-protean`, and `examples/adaptive`. The corresponding
 projects and modules are Horos (`horos`, `horos_data`) and Kosmos (`kosmos`).
-Native overrides are `-Dhoros-source` and `-Dkosmos-source`; new setup inputs
-live in `.protean-native/inputs`. No legacy aliases or duplicate binaries exist.
+Native builds consume Kosmos as a Zig package. Setup inputs live in
+`.protean-native/inputs`. No legacy aliases or duplicate binaries exist.
 `addNativeSystem`, `tool_build`, `tool_run`, `inference_set` and `skill_set`
 keep their names, permissions and behavior.
 

@@ -478,10 +478,10 @@ function renderedValue(value) {
 function execution(archive, programs, values, specimen, sourceRefs, programRef, inputRef, resultRef, work, consumerId) {
   const program = programs.get(digest(programRef)), result = values.get(digest(resultRef)),
     input = values.get(digest(inputRef));
-  if (!program || !result || !input || work[19] !== 3 || hex(work[2]) !== hex(archive.task.id) ||
-      hex(work[8]) !== digest(programRef) || !equal(some(work[16]), inputRef) ||
-      !equal(some(work[29]), resultRef) || !equal(some(work[28]), result.raw[3][2]) ||
-      !equal(work[15], input.raw[3][2]) || !equal(program.raw[3][6], input.raw[3][1]) ||
+  if (!program || !result || !input || work[20] !== 3 || hex(work[2]) !== hex(archive.task.id) ||
+      hex(work[8]) !== digest(programRef) || !equal(some(work[17]), inputRef) ||
+      !equal(some(work[30]), resultRef) || !equal(some(work[29]), result.raw[3][2]) ||
+      !equal(work[16], input.raw[3][2]) || !equal(program.raw[3][6], input.raw[3][1]) ||
       !equal(program.raw[3][7], result.raw[3][1]) || some(work[5]) ||
       digest(input.raw[3][1]) !== inputSchemaId) return null;
   const actual = scanInput(archive, input);
@@ -1067,16 +1067,16 @@ export function adjudicateRepairTrace({archive, application, observations = [], 
   const work = inventory(archive, 9, 'workspace_work').flatMap(({raw}) => {
     const program = hex(raw[8]);
     if (hex(raw[2]) !== task || !builtPrograms.has(program)) return [];
-    const inputRef = some(raw[16]), input = values.get(digest(inputRef)), result = some(raw[29]);
+    const inputRef = some(raw[17]), input = values.get(digest(inputRef)), result = some(raw[30]);
     const supplied = input && scanInput(archive, input);
     const suppliedConsumer = observationId(supplied?.[0]);
     const consumerId = consumers.has(suppliedConsumer) ? suppliedConsumer : null;
     const canonical = supplied && consumerId &&
-      equal(raw[15], input.raw[3][2]) && equal(programs.get(program)?.raw[3][6], input.raw[3][1]) &&
+      equal(raw[16], input.raw[3][2]) && equal(programs.get(program)?.raw[3][6], input.raw[3][1]) &&
       canonicalProjectionInput(values, inputRef, specimen, sourceRefs, supplied, consumerId);
-    return [{work: ref('work', hex(raw[1])), program: ref('program', program), input_sha256: digest(raw[15]),
+    return [{work: ref('work', hex(raw[1])), program: ref('program', program), input_sha256: digest(raw[16]),
       input: inputRef ? ref('value', digest(inputRef)) : null, canonical_input: Boolean(canonical),
-      outcome: ['progressed', 'yielded', 'requested', 'completed', 'failed', 'cancelled'][raw[19]],
+      outcome: ['progressed', 'yielded', 'requested', 'completed', 'failed', 'cancelled'][raw[20]],
       result: result ? ref('value', digest(result)) : null}];
   });
   const projector = actual && {program: actual.program, result: projected.result, source: ref('source', actual.source_sha256),

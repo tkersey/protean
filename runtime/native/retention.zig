@@ -161,7 +161,7 @@ const Audit = struct {
                 try state.visitObserverSource(this.audit.a, this.audit.store, ref, this.audit);
             }
         }{ .audit = self, .parent = parent };
-        try state.visitReferences(T, input, &sink);
+        try state.visitReferences(self.a, T, input, &sink);
     }
     fn taskRoots(self: *Audit) !void {
         var rows = try self.store.database.prepare(
@@ -386,7 +386,7 @@ const Audit = struct {
             if (entry.declaration.kind != .workspace or
                 attempt.value.inference or
                 saved.value.work != null or
-                (capture.disposition == .complete) != (capture.response != null))
+                capture.disposition.hasResponse() != (capture.response != null))
             {
                 return error.CorruptState;
             }
@@ -395,7 +395,7 @@ const Audit = struct {
             return;
         }
         const adapter = entry.declaration.capture orelse return error.CorruptState;
-        if ((capture.disposition == .complete) != (capture.response != null)) {
+        if (capture.disposition.hasResponse() != (capture.response != null)) {
             return error.CorruptState;
         }
         // Raw capture is durable before interpretation, including a response
@@ -585,13 +585,13 @@ const Audit = struct {
         saved: occurrence.Occurrence,
         ref: Ref,
     ) !void {
-        const pending = saved.state;
-        if (pending != .captured or !std.meta.eql(
-            pending.captured.id,
-            item.attempt,
-        )) return error.CorruptState;
         var capture = try self.record(.capture, key.task, item.attempt);
         defer capture.deinit();
+        const attempt = if (capture.value.disposition == .operator_disposed)
+            (occurrence.settled(saved.state) orelse return error.CorruptState).attempt
+        else
+            occurrence.uninterpretedCapture(saved.state) orelse return error.CorruptState;
+        if (!contracts.eql(attempt, item.attempt)) return error.CorruptState;
         if (capture.value.reconciliation == null or !std.meta.eql(
             capture.value.reconciliation.?,
             key.id,
@@ -778,7 +778,9 @@ const Audit = struct {
 /// Caller holds the Store transaction for a stable database view. No projection
 /// interpretation, provider acquisition, grants, or artifact disclosure occurs.
 pub fn verify(store: *storage.Store, handlers: registry.Registry) !Statistics {
-    if (!store.transaction) return error.InvalidState;
+    if (!store.transaction or store.auditing_objects) return error.InvalidState;
+    store.auditing_objects = true;
+    defer store.auditing_objects = false;
     var arena = std.heap.ArenaAllocator.init(store.allocator);
     defer arena.deinit();
     var audit: Audit = .{ .a = arena.allocator(), .store = store, .handlers = handlers };

@@ -283,6 +283,17 @@ fn verifySource(c: Context, path: []const u8, expected: Value, package: bool) !v
     } else try inventory.verify(c, try field(expected, "source"));
 }
 
+fn horosPins(protean: []const u8, kosmos: []const u8, packaged: ?[]const u8) !void {
+    if (!std.mem.eql(u8, protean, kosmos)) return error.KosmosHorosPinMismatch;
+    const source = packaged orelse return;
+    const prefix = "pub const horos_package = \"";
+    const named = std.mem.indexOf(u8, source, prefix) orelse return error.PackagedHorosMissing;
+    const start = named + prefix.len;
+    const end = std.mem.indexOfScalarPos(u8, source, start, '"') orelse
+        return error.PackagedHorosMissing;
+    if (!std.mem.eql(u8, protean, source[start..end])) return error.PackagedHorosPinMismatch;
+}
+
 fn sqliteLicense(c: Context, header: []const u8) ![]const u8 {
     if (!std.mem.startsWith(u8, header, "/*\n")) return error.InvalidLicense;
     const end = std.mem.indexOf(
@@ -669,18 +680,23 @@ fn setup(c: Context, args: []const []const u8) !void {
     const lock = try lockAt(c, args[0]);
     try equal(std.mem.trim(u8, try command(c, &.{ args[3], "version" }, 1024), "\r\n "), "0.17.1");
     try Dir.cwd().createDirPath(c.io, args[2]);
-    const horos = try sourceAt(c, args[2], "horos", try field(lock, "boundary"), offline);
+    try seedPackage(c, args, "horos", try field(lock, "boundary"), offline);
     if (!authoring_only) {
-        _ = try sourceAt(c, args[2], "kosmos", try field(lock, "world"), offline);
+        try seedPackage(c, args, "kosmos", try field(lock, "world"), offline);
         try sqliteAt(c, args[2], args[1], offline);
     }
-    // Seed Zig's normal package cache from an already authenticated source.
-    // The public downstream module graph can then use its ordinary pinned package.
-    const package_hash = try command(c, &.{ args[3], "fetch", horos }, 65536);
-    try equal(
-        std.mem.trim(u8, package_hash, "\r\n "),
-        try text(try field(try field(lock, "boundary"), "package"), "zigHash"),
-    );
+}
+
+fn seedPackage(
+    c: Context,
+    args: []const []const u8,
+    name: []const u8,
+    item: Value,
+    offline: bool,
+) !void {
+    const root = try sourceAt(c, args[2], name, item, offline);
+    const package = try command(c, &.{ args[3], "fetch", root }, 65536);
+    try equal(std.mem.trim(u8, package, "\r\n "), try text(try field(item, "package"), "zigHash"));
 }
 
 fn checkCEnvironment(environ: *const std.process.Environ.Map) !void {
@@ -746,16 +762,20 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, operation, "setup")) return setup(c, args.items);
     if (std.mem.eql(u8, operation, "manifest")) return manifest(c, args.items);
     if (std.mem.eql(u8, operation, "verify-horos")) {
-        if (args.items.len != 3) return error.ExpectedVerificationArguments;
+        if (args.items.len != 5 and args.items.len != 6) return error.ExpectedVerificationArguments;
         const lock = try lockAt(c, args.items[0]);
+        const boundary = try field(lock, "boundary");
+        try equal(args.items[3], try text(try field(boundary, "package"), "zigHash"));
+        const packaged = if (args.items.len == 6) try c.read(args.items[5], 64 * 1024) else null;
+        try horosPins(args.items[4], args.items[3], packaged);
         const package = std.mem.eql(u8, args.items[2], "package");
         if (!package) try equal(args.items[2], "source");
-        return verifySource(c, args.items[1], try field(lock, "boundary"), package);
+        return verifySource(c, args.items[1], boundary, package);
     }
     if (std.mem.eql(u8, operation, "verify-native")) {
         if (args.items.len != 4) return error.ExpectedVerificationArguments;
         const lock = try lockAt(c, args.items[0]);
-        try verifySource(c, args.items[1], try field(lock, "world"), false);
+        try verifySource(c, args.items[1], try field(lock, "world"), true);
         _ = try verifySqlite(c, args.items[2], args.items[3]);
         return;
     }
@@ -952,4 +972,19 @@ fn validateSourceArchive(c: Context, archive: []const u8, name: []const u8, item
         if (line[0] != 'd' and line[0] != '-') return error.InvalidArchive;
     }
     if (count != detail_count) return error.InvalidArchive;
+}
+
+test "Horos pin admission names the fetched manifest or packaged core that differs" {
+    const pinned = "horos-9.0.0-flclaKj_XwDb_3WCXnbI0xGjeKz9bLLktbKPbyreQR4F";
+    const former = "horos-9.0.0-flclaNrFXQAE47dyNC6wM0d3q2u5vUvZ5ISK3Mw5zStb";
+    const packaged = "pub const bytes = @embedFile(\"semantic-core.kar\");\n" ++
+        "pub const horos_package = \"" ++ pinned ++ "\";\n";
+    const stale = "pub const horos_package = \"" ++ former ++ "\";\n";
+    try horosPins(pinned, pinned, packaged);
+    try horosPins(pinned, pinned, null);
+    try std.testing.expectError(error.KosmosHorosPinMismatch, horosPins(former, pinned, packaged));
+    try std.testing.expectError(error.KosmosHorosPinMismatch, horosPins(former, pinned, null));
+    try std.testing.expectError(error.PackagedHorosPinMismatch, horosPins(pinned, pinned, stale));
+    const unnamed = "const a = 1;\n";
+    try std.testing.expectError(error.PackagedHorosMissing, horosPins(pinned, pinned, unnamed));
 }

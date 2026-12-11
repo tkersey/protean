@@ -140,6 +140,7 @@ expect_failure() {
 
 printf 'fn legacy() void { while (true) {} }\n' > legacy.zig
 printf 'const value = true;\n' > existing.zig
+printf 'fn grown() void {\n    var total: u32 = 0;\n    total += 1;\n}\n' > grown.zig
 printf 'fn hidden() void { while (true) {} }\n' > source.txt
 printf '/.zig-cache/\n' > .gitignore
 commit_fixture baseline
@@ -186,6 +187,15 @@ commit_fixture new-file
 expect_failure 'tiger-style/recursion' "$base" HEAD
 git reset --quiet --hard "$valid"
 
+{
+    printf 'fn grown() void {\n    var total: u32 = 0;\n'
+    for ((line = 0; line < 80; line += 1)); do printf '    total += 1;\n'; done
+    printf '}\n'
+} > grown.zig
+commit_fixture grown-function
+expect_failure 'tiger-style/function-length' "$base" HEAD
+git reset --quiet --hard "$valid"
+
 printf 'existing.zig -diff\n' > .gitattributes
 printf 'const value = 1;\n' > existing.zig
 commit_fixture binary-zig
@@ -198,7 +208,7 @@ commit_fixture source-type
 expect_failure 'cannot audit changed Zig file types' "$base" HEAD
 expect_failure 'requires regular tracked Zig files' --all HEAD
 
-printf 'TigerStyle integration passed: full-source and diff audits, revisions, index/worktree, binary/type changes.\n'
+printf 'TigerStyle integration passed: full-source and changed-file audits, grown functions, revisions, index/worktree, binary/type changes.\n'
 )
 if [[ -n "$receipt" && "$(clean_candidate)" == "$candidate" ]] &&
     current_environment=$(launcher_environment | git hash-object --stdin) && [[ $environment == "$current_environment" ]]; then

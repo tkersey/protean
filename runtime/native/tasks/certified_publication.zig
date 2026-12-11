@@ -1,0 +1,387 @@
+const std = @import("std");
+const data = @import("horos_data");
+const evaluator = @import("protean_evaluator");
+const certification = @import("../certification.zig");
+const state = @import("../state.zig");
+
+const stage = @import("request_stage.zig");
+const contracts = @import("protean_contracts");
+
+const Driver = evaluator.Driver;
+const Outcome = data.invocation.Outcome;
+const Request = data.invocation.Request;
+
+pub const Decided = struct {
+    outcome: ?data.invocation.Owned(Outcome) = null,
+    request: ?data.invocation.Owned(Request) = null,
+    cause: ?evaluator.Cut = null,
+    name: []const u8 = "",
+
+    pub fn deinit(self: *Decided) void {
+        if (self.outcome) |*held| held.deinit();
+        if (self.request) |*held| held.deinit();
+        self.* = .{};
+    }
+
+    pub fn refuse(self: *Decided, cause: evaluator.Cut, err: anyerror) void {
+        self.cause = cause;
+        self.name = @errorName(err);
+    }
+};
+
+pub fn decide(service: anytype, a: std.mem.Allocator, publication: Driver.Publication) !Decided {
+    var decided: Decided = .{};
+    errdefer decided.deinit();
+    if (Driver.cutOf(publication.owned)) |cause| {
+        decided.refuse(cause, Driver.failure(cause));
+        return decided;
+    }
+    decided.outcome = data.invocation.decode(Outcome, a, publication.outcome) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        decided.refuse(.undecodable, err);
+        return decided;
+    };
+    switch (decided.outcome.?.value) {
+        .needs_capacity => decided.refuse(.capacity, error.Capacity),
+        .requested => |pending| decided.request =
+            data.invocation.decode(Request, a, pending.request) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                decided.refuse(.undecodable, err);
+                return decided;
+            },
+        else => {},
+    }
+    if (decided.cause != null) return decided;
+    const limit = try service.namespace.store.database.blobLimit();
+    if (publication.outcome.len > limit or publication.checkpoint.len > limit)
+        decided.refuse(.oversize, error.Capacity);
+    return decided;
+}
+
+pub fn refusal(decided: *const Decided, publication: Driver.Publication) ?Driver.Refused {
+    const cause = decided.cause orelse return null;
+    return .{
+        .origin = .{ .cut = .{
+            .cause = cause,
+            .name = decided.name,
+            .settles = Driver.rejectionSettles(publication.certified),
+        } },
+        .pair = if (publication.certified) |certified| certified.pair else null,
+    };
+}
+
+pub fn Result(comptime Types: type) type {
+    return struct {
+        output: ?contracts.Decoded(Types.Output) = null,
+        failure: ?contracts.Decoded(Types.Failure) = null,
+
+        pub fn deinit(self: *@This()) void {
+            if (self.output) |*held| held.deinit();
+            if (self.failure) |*held| held.deinit();
+        }
+    };
+}
+
+pub fn decideRoot(
+    comptime Types: type,
+    service: anytype,
+    a: std.mem.Allocator,
+    publication: Driver.Publication,
+    result: *Result(Types),
+) !Decided {
+    var decided = try decide(service, a, publication);
+    errdefer decided.deinit();
+    if (decided.cause != null) return decided;
+    const limit = try service.namespace.store.database.blobLimit();
+    const length = switch (decided.outcome.?.value) {
+        .completed => |bytes| try measured(Types.Output, a, bytes, &result.output, &decided),
+        .failed => |failed| try measured(Types.Failure, a, failed.value, &result.failure, &decided),
+        else => return decided,
+    };
+    if (length) |held| if (held > limit) decided.refuse(.oversize, error.Capacity);
+    return decided;
+}
+
+fn measured(
+    comptime T: type,
+    a: std.mem.Allocator,
+    bytes: []const u8,
+    decoded: *?contracts.Decoded(T),
+    decided: *Decided,
+) !?usize {
+    decoded.* = contracts.decodeOwned(T, a, bytes) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        decided.refuse(.undecodable, err);
+        return null;
+    };
+    return @import("../values.zig").jsonLength(T, decoded.*.?.value) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        decided.refuse(.undecodable, err);
+        return null;
+    };
+}
+
+pub const Released = struct {
+    recovered: ?contracts.Decoded(stage.Stage) = null,
+    outer: ?stage.Outer = null,
+    publication: Driver.Publication,
+    comparison: ?certification.Held = null,
+    decided: Decided = .{},
+
+    fn deinit(self: *Released) void {
+        if (self.recovered) |*saved| saved.deinit();
+        if (self.outer) |outer| outer.deinit();
+    }
+
+    pub fn outcome(self: Released) Outcome {
+        return self.decided.outcome.?.value;
+    }
+
+    fn take(self: *Released, comparison: ?certification.Held, decided: *Decided) Decision {
+        self.comparison = comparison;
+        self.decided = decided.*;
+        decided.* = .{};
+        const result = self.*;
+        self.recovered = null;
+        self.outer = null;
+        return .{ .release = result };
+    }
+};
+
+pub const Decision = union(enum) {
+    release: Released,
+    hold: state.Blocker,
+    restart,
+    retry,
+    refused: Driver.Refused,
+
+    pub fn deinit(self: *Decision) void {
+        if (self.* == .release) {
+            self.release.deinit();
+            self.release.decided.deinit();
+        }
+    }
+};
+
+pub fn begin(
+    comptime Types: type,
+    service: anytype,
+    a: std.mem.Allocator,
+    subject: certification.Subject,
+    custody: ?state.Digest,
+    publication: evaluator.Driver.Publication,
+    guarded: bool,
+    basis: stage.Basis,
+) !Decision {
+    var decided = try decide(service, a, publication);
+    defer decided.deinit();
+    return beginCut(
+        Types,
+        service,
+        a,
+        subject,
+        custody,
+        publication,
+        guarded,
+        basis,
+        service.active.?.driver.work.source(),
+        &decided,
+    );
+}
+
+pub fn beginCut(
+    comptime Types: type,
+    service: anytype,
+    a: std.mem.Allocator,
+    subject: certification.Subject,
+    custody: ?state.Digest,
+    publication: evaluator.Driver.Publication,
+    guarded: bool,
+    basis: ?stage.Basis,
+    source: evaluator.Source,
+    decided: *Decided,
+) !Decision {
+    const store = &service.namespace.store;
+    const storable = decided.cause == null;
+    const requested = if (decided.outcome) |held| held.value == .requested else false;
+    var cut: Released = .{ .publication = publication };
+    defer cut.deinit();
+    const prepared = if (basis) |b|
+        prepare(service, a, subject, &cut, b, source, requested, storable) catch |err| {
+            if (certification.deferrable(err)) return .retry;
+            return err;
+        }
+    else
+        Staging.absent;
+    if (prepared == .hold) return .{ .hold = prepared.hold };
+    const staged = prepared == .staged;
+    const gate = try beginGate(
+        Types,
+        service,
+        a,
+        subject,
+        custody,
+        cut.publication.certified,
+        source,
+        requested,
+        guarded,
+        if (basis) |b| .{
+            .revision = b.revision,
+            .control = b.control,
+            .control_revision = b.control_revision,
+        } else null,
+        storable,
+    );
+    if (gate != .release) {
+        if (staged and gate == .fenced) return .{ .hold = .certification_mismatch };
+        return denied(gate);
+    }
+    if (refusal(decided, publication)) |refused| return .{ .refused = refused };
+    errdefer store.rollback();
+    if (staged) try stage.consume(store, subject);
+    return cut.take(gate.release, decided);
+}
+
+const Staging = union(enum) { absent, staged, hold: state.Blocker };
+
+fn prepare(
+    service: anytype,
+    a: std.mem.Allocator,
+    subject: certification.Subject,
+    cut: *Released,
+    basis: stage.Basis,
+    source: evaluator.Source,
+    requested: bool,
+    storable: bool,
+) !Staging {
+    const store = &service.namespace.store;
+    var missing = false;
+    cut.recovered = if (basis.foundation) null else stage.load(a, store, subject) catch |err| blk: {
+        if (err != error.PrivateStageUnavailable) return err;
+        missing = true;
+        break :blk null;
+    };
+    const stale = if (cut.recovered) |saved| saved.value.stale(basis.control_revision) or
+        state.Blocker.certification(basis.blocker) else false;
+    if (stale) {
+        cut.recovered.?.deinit();
+        cut.recovered = null;
+    }
+    if (basis.cancel and !requested) {
+        const existing = cut.recovered != null or missing or stale;
+        if (cut.recovered) |*saved| saved.deinit();
+        cut.recovered = null;
+        if (existing) try stage.discard(service.namespace, service.certifier, subject);
+        return .absent;
+    }
+    if (missing) return .{ .hold = basis.blocker orelse .certification_incomplete };
+    var staged = cut.recovered != null or stale;
+    if (service.certifier) |owner| if (!basis.foundation) {
+        if (cut.recovered) |saved| {
+            if (try owner.suspected(subject)) return .{ .hold = .certification_suspect };
+            if (store.batch != null) try owner.namespace.barrier();
+            if (requested and cut.publication.trace != null)
+                cut.outer = try stage.Outer.capture(
+                    a,
+                    service.active.?.driver.work,
+                    subject,
+                    cut.publication,
+                );
+            const image = source.image.digest;
+            if (!requested or !saved.value.matches(basis, image, cut.publication, cut.outer))
+                return .{ .hold = .certification_incomplete };
+            cut.publication.certified = saved.value.certified(cut.publication.certified);
+        } else if (!stale and state.Blocker.certificationDecided(basis.blocker)) {
+            return .{ .hold = basis.blocker.? };
+        } else if (storable and requested and cut.publication.certified != null and
+            try owner.currentHold(subject.task))
+        {
+            if (cut.publication.trace != null)
+                cut.outer = try stage.Outer.capture(
+                    a,
+                    service.active.?.driver.work,
+                    subject,
+                    cut.publication,
+                );
+            try stage.save(owner, subject, basis, source, cut.publication, cut.outer);
+            if (@import("builtin").is_test) if (owner.probe.staged) |interrupt| try interrupt();
+            staged = true;
+        } else if (stale) {
+            try stage.discard(owner.namespace, owner, subject);
+            staged = false;
+        }
+    };
+    return if (staged) .staged else .absent;
+}
+
+pub fn beginGate(
+    comptime Types: type,
+    service: anytype,
+    a: std.mem.Allocator,
+    subject: certification.Subject,
+    custody: ?state.Digest,
+    certified: ?evaluator.Certified,
+    source: evaluator.Source,
+    requested: bool,
+    guarded: bool,
+    head: ?stage.Head,
+    open: bool,
+) !certification.Gate {
+    const owner = service.certifier;
+    const gate: certification.Gate = if (owner) |o| try o.gate(
+        subject,
+        certified,
+        source,
+        requested,
+        head,
+    ) else .{ .release = null };
+    const checked = if (gate == .fenced and guarded and !requested)
+        certification.Gate{ .release = null }
+    else
+        gate;
+    switch (checked) {
+        .release => |comparison| {
+            if (!open) return checked;
+            if (@import("builtin").is_test) if (comparison) |agreement| {
+                if (owner.?.probe.agreed) |interleave| try interleave(owner.?, agreement);
+            };
+            const store = &service.namespace.store;
+            try store.begin();
+            errdefer store.rollback();
+            const Lifecycle = @import("lifecycle.zig").Operations(Types, @TypeOf(service.*));
+            try Lifecycle.requireCustody(service, a, subject.task, custody);
+            if (owner) |o| {
+                const rechecked = o.checkRelease(
+                    subject,
+                    certified,
+                    requested,
+                    comparison,
+                    source.image.digest,
+                    head,
+                );
+                const fresh = rechecked catch |err| {
+                    if (!certification.deferrable(err)) return err;
+                    store.rollback();
+                    return .deferred;
+                };
+                if (fresh != .release and !(guarded and !requested and fresh == .fenced)) {
+                    store.rollback();
+                    return fresh;
+                }
+            }
+            return .{ .release = comparison };
+        },
+        else => return checked,
+    }
+}
+
+fn denied(gate: certification.Gate) Decision {
+    return switch (gate) {
+        .mismatch => .{ .hold = .certification_mismatch },
+        .suspect => .{ .hold = .certification_suspect },
+        .incomplete => .{ .hold = .certification_incomplete },
+        .fenced => .restart,
+        .deferred => .retry,
+        .release => unreachable,
+    };
+}

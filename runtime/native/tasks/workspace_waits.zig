@@ -91,13 +91,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (!try workspaceWaitReadyAt(self, a, parent.*, current)) continue;
                 residual.value.schedule = .queued;
                 residual.value.blocker = null;
-                try store(self).putRecord(
-                    state.ControllerResidual,
-                    "controller_residual",
-                    id,
-                    parent.id,
-                    residual.value,
-                );
+                try Controller.putResidual(self, residual.value);
                 try residualProgressEvent(self, a, parent, residual.value);
                 try wake.append(a, .{ .task = parent.id, .residual = id });
             }
@@ -131,7 +125,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             observation: wc.Reply,
             evidence: workspace.ReplyEvidence,
         ) !Step {
-            const reply = try contracts.encodeOwned(wc.Reply, a, observation);
+            const reply = try observation.encodeOwned(a);
             defer a.free(reply);
             const bound = try data.invocation.encodeOwned(data.invocation.Result, a, .{
                 .request_identity = pending.request,
@@ -169,7 +163,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 parent,
                 fresh.value.revision,
-                "workspace.reply",
+                .{ .durable = "workspace.reply" },
                 pending,
                 true,
             );

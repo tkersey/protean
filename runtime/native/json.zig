@@ -132,7 +132,10 @@ fn scan(allocator: std.mem.Allocator, bytes: []const u8, limits: Limits) Error!v
     while (scanning) {
         const token = scanner.next() catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
-            else => error.InvalidJson,
+            error.SyntaxError,
+            error.UnexpectedEndOfInput,
+            error.BufferUnderrun,
+            => error.InvalidJson,
         };
         switch (token) {
             .end_of_document => scanning = false,
@@ -168,11 +171,23 @@ fn parseOptions(limits: Limits) std.json.ParseOptions {
     };
 }
 
-fn parseError(err: anyerror) Error {
+fn parseError(err: std.json.ParseError(std.json.Scanner)) Error {
     return switch (err) {
         error.DuplicateField => error.DuplicateKey,
         error.OutOfMemory => error.OutOfMemory,
-        else => error.InvalidJson,
+        error.BufferUnderrun,
+        error.InvalidCharacter,
+        error.InvalidEnumTag,
+        error.InvalidNumber,
+        error.LengthMismatch,
+        error.MissingField,
+        error.Overflow,
+        error.SyntaxError,
+        error.UnexpectedEndOfInput,
+        error.UnexpectedToken,
+        error.UnknownField,
+        error.ValueTooLong,
+        => error.InvalidJson,
     };
 }
 
@@ -466,6 +481,22 @@ pub fn canonicalBounded(allocator: std.mem.Allocator, value: Value, maximum: usi
     std.debug.assert(writer.end == bytes.len);
     return bytes;
 }
+pub fn canonicalDigest(
+    allocator: std.mem.Allocator,
+    value: Value,
+    maximum: usize,
+    hasher: anytype,
+) !usize {
+    var buffer: [4096]u8 = undefined;
+    var counter = std.Io.Writer.Discarding.init(&buffer);
+    try writeCanonical(allocator, value, &counter.writer);
+    if (counter.fullCount() > maximum) return error.Capacity;
+    var hashing = std.Io.Writer.Hashing(@TypeOf(hasher.*)).initHasher(hasher.*, &buffer);
+    try writeCanonical(allocator, value, &hashing.writer);
+    try hashing.writer.flush();
+    hasher.* = hashing.hasher;
+    return @intCast(counter.fullCount());
+}
 fn writeCanonical(allocator: std.mem.Allocator, value: Value, writer: *std.Io.Writer) !void {
     const Frame = struct { value: Value, index: usize = 0, keys: ?[][]const u8 = null };
     var stack: std.ArrayList(Frame) = .empty;
@@ -584,6 +615,27 @@ test "canonical traversal releases every owned key list on allocation failure" {
         std.testing.allocator,
         canonicalAllocationProbe,
         .{},
+    );
+}
+
+test "canonical digests hash the bounded rendering without allocating it" {
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    const payload: [4096]u8 = @splat(0);
+    const value = string(&payload);
+    const rendered = try canonicalBounded(std.testing.allocator, value, payload.len * 6 + 2);
+    defer std.testing.allocator.free(rendered);
+    var expected: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(rendered, &expected, .{});
+    var storage: [1024]u8 = undefined;
+    var bounded = std.heap.FixedBufferAllocator.init(&storage);
+    var hasher = Sha256.init(.{});
+    const length = try canonicalDigest(bounded.allocator(), value, rendered.len, &hasher);
+    try std.testing.expectEqual(rendered.len, length);
+    try std.testing.expectEqualSlices(u8, &expected, &hasher.finalResult());
+    var refused = Sha256.init(.{});
+    try std.testing.expectError(
+        error.Capacity,
+        canonicalDigest(bounded.allocator(), value, rendered.len - 1, &refused),
     );
 }
 

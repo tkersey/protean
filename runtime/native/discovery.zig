@@ -6,7 +6,7 @@ const values = @import("values.zig");
 const protocol = @import("protocol.zig");
 const registry = @import("registry.zig");
 const contracts = @import("protean_contracts");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 const Content = @import("store.zig").Content;
 
 pub const Assets = struct { image: []const u8, application: []const u8, manifest: []const u8 };
@@ -505,7 +505,12 @@ pub const Application = struct {
             self.image.bytes.len == assets.image.len;
     }
 
-    pub fn describeBuild(self: *const Application, a: std.mem.Allocator, io: std.Io) ![]u8 {
+    pub fn describeBuild(
+        self: *const Application,
+        a: std.mem.Allocator,
+        io: std.Io,
+        realization: @import("protean_evaluator").Realization,
+    ) ![]u8 {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const scratch = arena.allocator();
@@ -520,6 +525,7 @@ pub const Application = struct {
             @tagName(@import("builtin").zig_backend),
         ));
         try json.put(scratch, &report, "embedded_manifest_sha256", json.string(self.manifest_id));
+        try json.put(scratch, &report, "kosmos_realization", json.string(@tagName(realization)));
         try json.put(scratch, &report, "protocol_schema_sha256", json.string(
             self.protocol_schema_sha256,
         ));

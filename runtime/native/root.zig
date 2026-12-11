@@ -30,6 +30,9 @@ pub const configuration = @import("configuration.zig");
 pub const workspace = @import("workspace_state.zig");
 pub const workspace_instrument = @import("workspace_instrument.zig");
 pub const tasks = @import("tasks.zig");
+pub const certification = @import("certification.zig");
+pub const kosmos = @import("kosmos");
+pub const evaluator = @import("protean_evaluator");
 pub const Session = @import("session.zig").Session;
 pub const placement = @import("placement.zig");
 pub const placement_configuration = @import("placement_configuration.zig");
@@ -41,6 +44,7 @@ pub const NamespaceApplicationValue = @import("namespace.zig").ApplicationAuditV
 
 test {
     _ = json;
+    _ = adaptive_responses;
     _ = values;
     _ = dynamic_values;
     _ = projection_proposal;
@@ -58,30 +62,58 @@ test {
     _ = siwc;
     _ = @import("protected_roots.zig");
     _ = @import("placement_stage.zig");
+    _ = @import("placement_job.zig");
     _ = @import("occurrence.zig");
     _ = @import("store.zig");
     _ = @import("namespace.zig");
     _ = @import("transport.zig");
     _ = @import("host.zig");
-    _ = @import("driver.zig");
     _ = @import("workspace_build.zig");
     _ = @import("guest_segment_proofs.zig");
+    _ = @import("preparation.zig");
+    _ = @import("realization.zig");
 }
 
 // Private history internals are exposed only to the repository's test graph.
 pub const testing = if (@import("builtin").is_test) struct {
+    pub const promotion = @import("host.zig").testing_promotion;
+    pub const promoteExport = @import("host.zig").promoteExport;
+    pub const humanCommand = @import("host.zig").humanCommand;
     pub const digest = @import("store.zig").digest;
-    pub const digest_observation = @import("hash_abi.zig").observation;
+    pub const durability = @import("durability.zig");
+    pub const digest_observation = @import("protean_content").observation;
     pub const archive = @import("archive.zig");
+    pub const evaluator = @import("protean_evaluator");
+    pub const root_execution = @import("tasks/root_execution.zig");
+    pub const turn_verdict = @import("tasks/turn_verdict.zig");
+    pub const root_turns = @import("root_turns.zig");
+    pub const HostLoop = @import("host.zig").HostLoop;
+    pub const Transport = @import("transport.zig").Transport;
+    pub const Connection = @import("host.zig").Connection;
     pub const workspace_publication = @import("tasks/workspace_publication.zig");
     pub const workspace_consumers = @import("tasks/workspace_consumers.zig");
     pub const workspace_replay = @import("tasks/workspace_replay.zig");
     pub const workspace_commands = @import("tasks/workspace_commands.zig");
+    pub const checkCapsuleDependencies = @import("tasks/workspace_realization.zig")
+        .checkCapsuleDependencies;
     pub const workspace_snapshots = @import("tasks/workspace_snapshots.zig");
+    pub const workspace_guest_validation = @import("tasks/workspace_guest_validation.zig");
+    pub const lifecycle = @import("tasks/lifecycle.zig");
+    pub const workspace_execution = @import("tasks/workspace_execution.zig");
     pub const adaptive_history = @import("adaptive_history.zig");
     pub const state = @import("state.zig");
     pub const occurrence = @import("occurrence.zig");
     pub const Worker = @import("worker.zig").Worker;
     pub const workspace_build = @import("workspace_build.zig");
+    pub const preparation = @import("preparation.zig");
+    pub const realization = @import("realization.zig");
+    pub const verification = @import("verification.zig");
+    pub const jobs = @import("protean_jobs");
+    pub const workspace_projection = @import("workspace_projection.zig");
     pub const workspace_observers = @import("workspace_observers.zig");
+    pub const replay_watchdog_factor = @import("certification_runner.zig").watchdog_factor;
+    pub const replay_failure = @import("certification_runner.zig").failure;
+    pub const certification_runner = @import("certification_runner.zig");
+    pub const replay_seam = @import("replay_seam.zig");
+    pub const native_c = @import("native_c");
 } else struct {};

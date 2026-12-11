@@ -18,6 +18,13 @@ const WorkResult = task_types.WorkResult;
 const name = task_types.name;
 const operation = task_types.operation;
 const same = task_types.same;
+const OwnerFailure = @import("../sqlite.zig").Error ||
+    error{ MissingArtifact, IncompatibleProfile, InvalidState };
+
+fn captureFault(err: anyerror) anyerror!void {
+    inline for (comptime @typeInfo(OwnerFailure).error_set.error_names.?) |owned|
+        if (err == @field(OwnerFailure, owned)) return err;
+}
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -68,6 +75,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const task = Tasks.task;
         const validateSemanticReadPosition = Builds.validateSemanticReadPosition;
         const workspaceWork = Programs.workspaceWork;
+        fn occurrenceAttemptSubject(pending: Occurrence) workspace.Subject {
+            return .{ .task = pending.task, .work = pending.work, .residual = pending.residual };
+        }
         pub fn dispatch(
             self: *Self,
             a: std.mem.Allocator,
@@ -109,7 +119,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return blockedOccurrence(self, a, initial, pending, .missing_capability);
             if (pending.residual != null and entry.declaration.inference)
                 return blockedOccurrence(self, a, initial, pending, .denied);
-            if (entry.declaration.kind == .leaf and self.work != null) return .idle;
+            if (entry.declaration.kind == .leaf and
+                !self.attempts.admits(occurrenceAttemptSubject(pending))) return .idle;
             return dispatchAdmitted(
                 self,
                 a,
@@ -141,6 +152,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .task_id = &task_name,
                 .profile = self.profile.bytes,
                 .environment = self.profile.environment,
+                .checks = self.workChecks(),
             };
             const prompt = try canonical(
                 a,
@@ -368,7 +380,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 entry,
                 request_bytes,
                 prepared,
-                .environment,
+                if (entry.declaration.capture) |adapter| adapter.operation() else .environment,
                 null,
             );
         }
@@ -472,7 +484,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 value,
                 initial.revision,
-                "effect.preparation-rejected",
+                .{ .durable = "effect.preparation-rejected" },
                 acquired,
                 true,
             );
@@ -574,8 +586,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             controller_read: ?state.ControllerReadCut,
         ) !Step {
             try requireCustody(self, a, initial.id, pending.work);
-            if (self.work != null) return .idle;
-            if (operation_kind == .environment and
+            if (!self.attempts.admits(occurrenceAttemptSubject(pending))) return .idle;
+            if (operation_kind != .workspace_build and
                 !try acquisitionPermitted(self, a, pending, entry)) return .idle;
             const subject = try occurrenceSubject(self, a, initial, pending);
             // Consume the already-authorized transition. Preparation and
@@ -677,6 +689,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             controller_context.* = try currentControllerContext(self, a, initial, pending);
             return .{
                 .owner_epoch = self.owner_epoch,
+                .content_stamp = store(self).contentStamp(),
                 .task = initial.id,
                 .subject_work = pending.work,
                 .subject_residual = pending.residual,
@@ -775,7 +788,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .controller_context = controller_context,
                 .controller_read = controller_read,
                 .dispatch_checkpoint = if (reads_mutable) initial.checkpoint else null,
-                .preparation_cut = if (operation_kind == .environment and prepared != null)
+                .preparation_cut = if (operation_kind != .workspace_build and prepared != null)
                     initial.event_high
                 else
                     null,
@@ -793,14 +806,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 compiler_input.?,
             );
             try effectSchedule(self, a, value, pending, .active, null);
+            const issued = try self.attempts.insert(work);
+            errdefer self.attempts.discard(work);
+            const journal = store(self);
+            std.debug.assert(journal.dispatching == null);
+            journal.dispatching = .{ .id = attempt, .sealed_at = &issued.sealed_at };
+            defer journal.dispatching = null;
             try persist(self, a, value.*, initial.revision, "effect.dispatch", .preserve);
-            self.work = work;
-            subjectRemove(self, .{
-                .task = value.id,
-                .work = pending.work,
-                .residual = pending.residual,
-            });
-            return .{ .work = work };
+            subjectRemove(self, work.subject());
+            return .{ .work = issued.* };
         }
         fn publishPreparation(
             self: *Self,
@@ -848,7 +862,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: Occurrence,
         ) !registry.ProjectionBinding {
             const attempt_id: ?state.Digest = switch (pending.state) {
-                .dispatching, .unknown, .not_sent, .captured => |item| item.id,
+                .dispatching, .unknown, .not_sent, .captured, .refused => |item| item.id,
                 .settled_reply => |item| item.attempt,
                 .admitted => |item| if (item == .reply) item.reply.attempt else null,
                 else => null,
@@ -1079,9 +1093,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             payload: []const u8,
             prepared: []const u8,
             response: []const u8,
-        ) !registry.Projection {
+        ) !registry.CaptureVerdict {
             return store(self).project(
-                registry.Projection,
+                registry.CaptureVerdict,
                 a,
                 self.handlers,
                 try occurrenceProjectionBinding(self, a, value, pending),
@@ -1093,7 +1107,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     pub fn run(
                         this: @This(),
                         context: registry.ProjectionContext,
-                    ) !registry.Projection {
+                    ) !registry.CaptureVerdict {
                         return this.adapter.interpret(
                             context,
                             this.payload,
@@ -1109,9 +1123,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
             );
         }
-        fn capture(self: *Self, a: std.mem.Allocator, work: Work, raw: []const u8) !void {
-            defer releaseWork(self);
-            errdefer store(self).fence();
+        fn capture(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: Work,
+            raw: []const u8,
+        ) !void {
+            defer releaseWork(self, work);
+            errdefer self.namespace.fence();
             // Publication failure fences this owner. The durable dispatched
             // occurrence then recovers as unknown, never as permission to retry.
             if (work.prepared == null) return error.InvalidPreparedRequest;
@@ -1153,8 +1172,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 next,
             );
             try effectSchedule(self, a, &value, saved.value, .queued, null);
-            try persistOccurrence(self, a, value, previous, "effect.capture", saved.value, true);
+            try persistOccurrence(self, a, value, previous, .capture, saved.value, true);
+            if (work.operation == .workspace_build and work.recovery == null and
+                work.content_stamp == store(self).contentStamp())
+                Programs.rememberWorkerValidation(self, a, work.prepared.?, raw);
         }
+        const Interpretation = union(enum) {
+            workspace_build: struct {
+                attempt: state.Attempt,
+                raw: state.Capture,
+                response: []const u8,
+                output: build_job.DecodedOutput,
+            },
+            accepted: struct {
+                raw: state.Capture,
+                entry: registry.Entry,
+                adapter: registry.CaptureAdapter,
+                projection: registry.Projection,
+            },
+            refused: OccurrenceSubject,
+            parked,
+        };
         pub fn interpretCapture(
             self: *Self,
             a: std.mem.Allocator,
@@ -1162,67 +1200,176 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: Occurrence,
         ) !Step {
             try requireCustody(self, a, initial.id, pending.work);
-            const attempt_id = pending.state.captured.id;
-            var attempt =
-                try record(self, state.Attempt, a, "attempt", attempt_id, initial.id);
-            defer attempt.deinit();
-            var raw = try record(self, state.Capture, a, "capture", attempt_id, initial.id);
-            defer raw.deinit();
-            try validateCapturedAttempt(initial, pending, attempt.value, raw.value);
-            const encoded = try store(self).object(a, attempt.value.request, null);
-            defer a.free(encoded);
-            var request = try data.invocation.decode(data.invocation.Request, a, encoded);
-            defer request.deinit();
-            if (!same(&request.value.request_identity, &pending.request)) return error.CorruptState;
-            // Resolve the original schemas without acquiring another I/O grant.
-            const entry = try self.handlers.resolve(
-                request.value,
-                (try occurrenceSubject(self, a, initial, pending)).image,
-            );
-            if (attempt.value.operation == .workspace_build) return interpretWorkspaceBuild(
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const decision = try interpretCapturedBytes(self, arena.allocator(), initial, pending);
+            return switch (decision) {
+                .workspace_build => |build| interpretWorkspaceBuild(
+                    self,
+                    a,
+                    initial,
+                    pending,
+                    build.attempt,
+                    build.raw,
+                    build.response,
+                    build.output,
+                ),
+                .accepted => |accepted| publishInterpretedCapture(
+                    self,
+                    a,
+                    initial,
+                    pending,
+                    pending.state.captured.id,
+                    accepted.raw,
+                    accepted.entry,
+                    accepted.adapter,
+                    accepted.projection,
+                ),
+                .refused => |subject| refusedCapture(self, a, initial, pending, subject),
+                .parked => parkedCapture(self, a, initial, pending),
+            };
+        }
+        fn interpretCapturedBytes(
+            self: *Self,
+            arena: std.mem.Allocator,
+            initial: state.Task,
+            pending: Occurrence,
+        ) !Interpretation {
+            const id = pending.state.captured.id;
+            const attempt = (try record(
                 self,
-                a,
-                initial,
-                pending,
-                attempt.value,
-                raw.value,
-            );
+                state.Attempt,
+                arena,
+                "attempt",
+                id,
+                initial.id,
+            )).value;
+            const raw = (try record(self, state.Capture, arena, "capture", id, initial.id)).value;
+            try validateCapturedAttempt(initial, pending, attempt, raw);
+            const encoded = try store(self).object(arena, attempt.request, null);
+            const request = (try data.invocation.decode(
+                data.invocation.Request,
+                arena,
+                encoded,
+            )).value;
+            if (!same(&request.request_identity, &pending.request)) return error.CorruptState;
+            const subject = try occurrenceSubject(self, arena, initial, pending);
+            const entry = try self.handlers.resolve(request, subject.image);
+            if (attempt.operation == .workspace_build) {
+                const response = try store(self).object(arena, raw.response.?, null);
+                const output = build_job.decodeOutput(arena, response) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    return .{ .refused = subject };
+                };
+                return .{ .workspace_build = .{
+                    .attempt = attempt,
+                    .raw = raw,
+                    .response = response,
+                    .output = output,
+                } };
+            }
             const adapter = entry.declaration.capture orelse return error.IncompatibleProfile;
-            const rendered = try store(self).object(a, raw.value.request, null);
-            defer a.free(rendered);
-            const response = try store(self).object(a, raw.value.response.?, null);
-            defer a.free(response);
-            var projection_arena = std.heap.ArenaAllocator.init(a);
-            defer projection_arena.deinit();
-            const result = interpretProjection(
+            const verdict = interpretProjection(
                 self,
-                projection_arena.allocator(),
+                arena,
                 initial,
                 pending,
                 adapter,
-                try entry.payload(projection_arena.allocator(), request.value.binding.payload),
-                rendered,
-                response,
-            ) catch
-                return blockedOccurrence(self, a, initial, pending, .unavailable_environment);
-            var schema = try data.schema.decode(a, entry.resume_schema);
-            defer schema.deinit();
-            data.schema.validateValue(
-                a,
-                schema.descriptor,
-                result.reply,
-            ) catch return blockedOccurrence(self, a, initial, pending, .unavailable_environment);
-            return publishInterpretedCapture(
+                try entry.payload(
+                    arena,
+                    request.binding.payload,
+                ),
+                try store(self).object(arena, raw.request, null),
+                try store(self).object(arena, raw.response.?, null),
+            ) catch |err| return parkedInterpretation(err);
+            const result = switch (verdict) {
+                .accepted => |projection| projection,
+                .refused => return .{ .refused = subject },
+            };
+            const schema = try data.schema.decode(arena, entry.resume_schema);
+            data.schema.validateValue(arena, schema.descriptor, result.reply) catch |err|
+                return parkedInterpretation(err);
+            return .{ .accepted = .{
+                .raw = raw,
+                .entry = entry,
+                .adapter = adapter,
+                .projection = result,
+            } };
+        }
+        fn parkedInterpretation(err: anyerror) anyerror!Interpretation {
+            try captureFault(err);
+            return .parked;
+        }
+        fn refusedCapture(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            pending: Occurrence,
+            subject: OccurrenceSubject,
+        ) !Step {
+            const next = try occurrence.refused(pending, .{
+                .id = pending.id,
+                .task = initial.id,
+                .work = pending.work,
+                .residual = pending.residual,
+                .request = pending.request,
+            }, pending.state.captured.id);
+            var value = initial;
+            value.revision = try std.math.add(u64, value.revision, 1);
+            const cancel = subject.cancelling and !subject.cleanup;
+            try store(self).begin();
+            defer store(self).rollback();
+            try store(self).putRecord(Occurrence, "occurrence", pending.id, value.id, next);
+            const root = pending.work == null and pending.residual == null;
+            if (!cancel and root) {
+                value.blocker = .unavailable_environment;
+                value.schedule = .parked;
+                try event(self, &value, .blocked, "{}");
+            }
+            try effectSchedule(
                 self,
                 a,
-                initial,
+                &value,
                 pending,
-                attempt_id,
-                raw.value,
-                entry,
-                adapter,
-                result,
+                if (cancel) .queued else .parked,
+                if (cancel) null else .unavailable_environment,
             );
+            try persistOccurrence(
+                self,
+                a,
+                value,
+                initial.revision,
+                .{ .durable = "effect.refused" },
+                pending,
+                cancel,
+            );
+            if (cancel) return .progressed;
+            subjectRemove(
+                self,
+                .{ .task = value.id, .work = pending.work, .residual = pending.residual },
+            );
+            if (root) try retire(self, a);
+            return .waiting;
+        }
+        fn parkedRetention(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            pending: Occurrence,
+            err: anyerror,
+        ) anyerror!Step {
+            try captureFault(err);
+            store(self).rollback();
+            if (store(self).fenced) return err;
+            return parkedCapture(self, a, initial, pending);
+        }
+        fn parkedCapture(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            pending: Occurrence,
+        ) !Step {
+            return blockedOccurrence(self, a, initial, pending, .unavailable_environment);
         }
         fn validateCapturedAttempt(
             initial: state.Task,
@@ -1331,7 +1478,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             try store(self).begin();
             defer store(self).rollback();
-            const reply = try retainCaptureProjection(
+            const reply = retainCaptureProjection(
                 self,
                 a,
                 initial,
@@ -1340,7 +1487,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 adapter,
                 result,
                 bound,
-            );
+            ) catch |err| return parkedRetention(self, a, initial, pending, err);
             try store(self).putRecord(
                 Occurrence,
                 "occurrence",
@@ -1364,7 +1511,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 value,
                 initial.revision,
-                "effect.interpret",
+                .interpretation,
                 pending,
                 true,
             );
@@ -1389,36 +1536,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 digest(bound),
             );
         }
-        fn currentWork(self: *Self, work: Work) !void {
-            const current = self.work orelse return error.StaleOccurrence;
-            if (!same(&self.owner_epoch, &work.owner_epoch) or
-                !same(&current.owner_epoch, &work.owner_epoch) or
-                !same(&current.task, &work.task) or !std.meta.eql(
-                current.subject_work,
-                work.subject_work,
-            ) or !std.meta.eql(
-                current.subject_residual,
-                work.subject_residual,
-            ) or current.operation != work.operation or !same(
-                &current.occurrence,
-                &work.occurrence,
-            ) or !same(&current.attempt, &work.attempt)) return error.StaleOccurrence;
-            if ((current.recovery != null) != (work.recovery != null)) return error.StaleOccurrence;
-            if (current.recovery) |item| if (!same(
-                &item.id,
-                &work.recovery.?.id,
-            )) return error.StaleOccurrence;
+        fn currentWork(self: *Self, work: Work) !*Work {
+            if (!same(&self.owner_epoch, &work.owner_epoch)) return error.StaleOccurrence;
+            return self.attempts.retained(work);
         }
-        fn releaseWork(self: *Self) void {
-            self.allocator.free(self.work.?.request);
-            if (self.work.?.prepared) |body| self.allocator.free(body);
-            self.allocator.free(self.work.?.profile);
-            if (self.work.?.recovery) |item| self.allocator.free(item.body);
-            self.work = null;
+        fn releaseWork(self: *Self, work: Work) void {
+            const released = self.attempts.take(work) orelse return;
+            self.allocator.free(released.request);
+            if (released.prepared) |body| self.allocator.free(body);
+            self.allocator.free(released.profile);
+            if (released.recovery) |item| self.allocator.free(item.body);
         }
         pub fn shouldCancelWork(self: *Self, work: Work) !bool {
-            try currentWork(self, work);
-            return (work.recovery != null or !work.cleanup) and self.work.?.cancel_requested;
+            const current = try currentWork(self, work);
+            return (work.recovery != null or !work.cleanup) and current.cancel_requested;
         }
         pub fn completeWork(
             self: *Self,
@@ -1427,7 +1558,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             result: WorkResult,
         ) !void {
             // All front ends publish a joined worker through this same owner.
-            try currentWork(self, work);
+            _ = try currentWork(self, work);
             try requireCustody(self, a, work.task, work.subject_work);
             switch (result) {
                 .acquired => |bytes| return acquire(self, a, work, bytes),
@@ -1440,14 +1571,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ),
                 .unknown => return unknown(self, a, work),
                 .rederived => |finding| {
-                    try currentWork(self, work);
+                    _ = try currentWork(self, work);
                     if (work.recovery == null) return error.InvalidRecovery;
                     return completeRecoveryWork(self, a, work, .{ .rederived = finding });
                 },
                 .failure => |err| {
-                    try currentWork(self, work);
-                    releaseWork(self);
-                    store(self).fence();
+                    _ = try currentWork(self, work);
+                    releaseWork(self, work);
+                    self.namespace.fence();
                     return err;
                 },
             }
@@ -1458,9 +1589,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             work: Work,
             completion: ?RecoveryCompletion,
         ) !void {
-            try currentWork(self, work);
-            defer releaseWork(self);
-            errdefer store(self).fence();
+            _ = try currentWork(self, work);
+            defer releaseWork(self, work);
+            errdefer self.namespace.fence();
             var value = try task(self, a, work.task);
             defer value.deinit();
             var pending = try record(
@@ -1501,15 +1632,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn acquire(self: *Self, a: std.mem.Allocator, work: Work, reply: []const u8) !void {
             // A worker has returned and will no longer access this work item.
             // Acquisition is published before any subsequent Kosmos consumption.
-            try currentWork(self, work);
+            _ = try currentWork(self, work);
             try requireCustody(self, a, work.task, work.subject_work);
             if (work.recovery != null) return completeRecoveryWork(self, a, work, .{
                 .evidence = reply,
             });
             if (work.operation == .workspace_build or work.entry.declaration.capture != null)
                 return capture(self, a, work, reply);
-            defer releaseWork(self);
-            errdefer store(self).fence();
+            defer releaseWork(self, work);
+            errdefer self.namespace.fence();
             var schema = try data.schema.decode(a, work.entry.resume_schema);
             defer schema.deinit();
             try data.schema.validateValue(a, schema.descriptor, reply);
@@ -1547,14 +1678,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 acquired,
             );
             try effectSchedule(self, a, &value, saved.value, .queued, null);
-            try persistOccurrence(self, a, value, previous, "effect.acquire", saved.value, true);
+            try persistOccurrence(
+                self,
+                a,
+                value,
+                previous,
+                .{ .durable = "effect.acquire" },
+                saved.value,
+                true,
+            );
         }
         pub fn unknown(self: *Self, a: std.mem.Allocator, work: Work) !void {
-            try currentWork(self, work);
+            _ = try currentWork(self, work);
             try requireCustody(self, a, work.task, work.subject_work);
             if (work.recovery != null) return completeRecoveryWork(self, a, work, null);
-            defer releaseWork(self);
-            errdefer store(self).fence();
+            defer releaseWork(self, work);
+            errdefer self.namespace.fence();
             var decoded = try task(self, a, work.task);
             defer decoded.deinit();
             var value = decoded.value;
@@ -1624,11 +1763,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             work: Work,
             blocker: state.Blocker,
         ) !void {
-            try currentWork(self, work);
+            _ = try currentWork(self, work);
             try requireCustody(self, a, work.task, work.subject_work);
             if (work.recovery != null) return completeRecoveryWork(self, a, work, null);
-            defer releaseWork(self);
-            errdefer store(self).fence();
+            defer releaseWork(self, work);
+            errdefer self.namespace.fence();
             var decoded = try task(self, a, work.task);
             defer decoded.deinit();
             var value = decoded.value;
@@ -1673,7 +1812,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 value,
                 previous,
-                "effect.not-sent",
+                .{ .durable = "effect.not-sent" },
                 saved.value,
                 cancelling,
             );
@@ -1681,14 +1820,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn retainNonTransmission(self: *Self, work: Work) !void {
             if (work.entry.declaration.capture == null) return;
             const prepared = work.prepared orelse return error.InvalidPreparedRequest;
-            try store(self).createRecord(state.Capture, "capture", work.attempt, work.task, .{
-                .task = work.task,
-                .occurrence = work.occurrence,
-                .attempt = work.attempt,
-                .request = try store(self).putObject(prepared),
-                .response = null,
-                .disposition = .definitely_not_sent,
-            });
+            try store(self).recordNotSent(
+                work.task,
+                work.occurrence,
+                work.attempt,
+                try store(self).putObject(prepared),
+            );
         }
     };
 }

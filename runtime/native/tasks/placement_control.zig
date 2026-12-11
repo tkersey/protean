@@ -398,6 +398,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value: @import("../placement.zig").Control,
         ) !@import("../placement.zig").WorkState {
             const p = @import("../placement.zig");
+            try self.namespace.barrier();
             var observed_work =
                 try self.workspaceWork(a, value.subject.task, value.subject.work.?);
             defer observed_work.deinit();
@@ -406,7 +407,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var outcome = try data.invocation.decode(data.invocation.Outcome, a, outcome_bytes);
             defer outcome.deinit();
             const observed: p.WorkState = .{
-                .observed_at = store(self).head.generation,
+                .observed_at = store(self).sealed_generation orelse return error.InvalidState,
                 .execution_revision = observed_work.value.execution_revision,
                 .control_revision = observed_work.value.control_revision,
                 .outcome = observed_work.value.outcome_kind,
@@ -466,6 +467,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var updated = saved.value;
             updated.route = .{ .items = route };
             updated.last_error = null;
+            updated.last_error_reason = null;
             try self.placement_pending.ensureUnusedCapacity(self.allocator, 1);
             try store(self).begin();
             defer store(self).rollback();
@@ -480,7 +482,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             try self.namespace.commit("placement.executor-succession");
             self.placement_pending.appendAssumeCapacity(.{
-                .task = task_id,
+                .subject = control.subject,
                 .id = control_id,
                 .kind = .control,
             });
@@ -512,6 +514,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             saved.value.report = report;
             saved.value.last_error = null;
+            saved.value.last_error_reason = null;
             const wake = (parent.value.cancellation != null or parent.value.terminal()) and
                 try hasLocalCustody(self, a, task_id, null);
             if (wake) {
@@ -521,6 +524,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             try journal.putControl(store(self), a, saved.value);
+            if (self.certifier) |owner| try owner.reconcileRemoteSelection(.{
+                .task = task_id,
+                .work = control.subject.work,
+            });
             try self.namespace.commit("placement.acknowledge-control");
             if (wake) {
                 claim(self, task_id);
@@ -652,10 +659,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !std.meta.eql(saved.value.owner, try placementSite(self)) or
                 !std.meta.eql(saved.value.intent.?.transfer, transfer))
                 return error.InvalidTransfer;
+            const aborted = saved.value.intent.?;
             saved.value.phase = .local;
             saved.value.intent = null;
             try store(self).begin();
             defer store(self).rollback();
+            if (self.certifier) |owner|
+                try @import("../adaptive_transfer.zig").closeEscrow(owner, aborted, .restore);
             try journal.putCustody(store(self), a, saved.value);
             try self.namespace.commit("placement.withdraw-unsent");
         }
@@ -704,6 +714,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const offered = same_transfer and custody.?.value.offer != null;
             saved.value.withdraw_requested = true;
             saved.value.last_error = null;
+            saved.value.last_error_reason = null;
             try store(self).begin();
             defer store(self).rollback();
             if (same_transfer and custody.?.value.decision != null) {
@@ -718,12 +729,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             try store(self).putRecord(p.Move, "placement_move", transfer, task_id, saved.value);
             try self.namespace.commit("placement.withdraw-requested");
-            if (offered and saved.value.decision == null) placementQueue(
-                self,
-                task_id,
-                transfer,
-                .move,
-            );
+            if (offered and saved.value.decision == null) placementQueue(self, .{
+                .subject = saved.value.subject,
+                .id = transfer,
+                .kind = .move,
+            });
         }
     };
 }

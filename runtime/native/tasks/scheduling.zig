@@ -6,6 +6,8 @@ const occurrence = @import("../occurrence.zig");
 const json = @import("../json.zig");
 const workspace = @import("../workspace_state.zig");
 const task_types = @import("types.zig");
+const root_turns = @import("../root_turns.zig");
+const turn_verdict = @import("turn_verdict.zig");
 const Step = task_types.Step;
 const same = task_types.same;
 
@@ -23,6 +25,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const pumpControllerResidual = Residuals.pumpControllerResidual;
         const pumpControllerSuccession = Succession.pumpControllerSuccession;
         const pumpPlacement = Transport.pumpPlacement;
+        const pumpRecheck = GuestValidation.pumpRecheck;
         const pumpRoot = Root.pumpRoot;
         const pumpWorkspace = Execution.pumpWorkspace;
         const record = Records.record;
@@ -32,9 +35,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const resident = Lifecycle.resident;
         const retire = Lifecycle.retire;
         const rootOperation = Controller.rootOperation;
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const settleWorkspaceOne = Recovery.settleWorkspaceOne;
         const store = Lifecycle.store;
         const Residuals = @import("controller_residuals.zig").Operations(Types, Self);
+        const GuestValidation = @import("workspace_guest_validation.zig").Operations(Types, Self);
         const Controller = @import("controller_state.zig").Operations(Types, Self);
         const Succession = @import("controller_succession.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
@@ -52,12 +57,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return subjectAdd(self, .{ .task = id });
         }
         pub fn subjectAdd(self: *Self, subject: workspace.Subject) !void {
-            for (self.runnable.items) |item| if (std.meta.eql(item, subject)) return;
+            for (self.runnable.items(.subject)) |item| if (contracts.eql(item, subject)) return;
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             subjectAppendAssumeCapacity(self, subject);
         }
         pub fn subjectAddAssumeCapacity(self: *Self, subject: workspace.Subject) void {
-            for (self.runnable.items) |item| if (std.meta.eql(item, subject)) return;
+            for (self.runnable.items(.subject)) |item| if (contracts.eql(item, subject)) return;
             subjectAppendAssumeCapacity(self, subject);
         }
         pub fn runnableAppendAssumeCapacity(self: *Self, id: state.TaskId) void {
@@ -65,11 +70,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn subjectAppendAssumeCapacity(self: *Self, subject: workspace.Subject) void {
             if (self.runnable_cursor == 0) {
-                self.runnable.appendAssumeCapacity(subject);
+                self.runnable.appendAssumeCapacity(.{ .subject = subject });
             } else {
                 // Insert immediately before the logical head, preserving that
                 // head's position after insertion. New work is always last.
-                self.runnable.insertAssumeCapacity(self.runnable_cursor, subject);
+                self.runnable.insertAssumeCapacity(self.runnable_cursor, .{ .subject = subject });
                 self.runnable_cursor += 1;
             }
         }
@@ -96,18 +101,55 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             subjectRemove(self, .{ .task = id });
         }
         pub fn subjectRemove(self: *Self, subject: workspace.Subject) void {
-            for (self.runnable.items, 0..) |item, i| if (std.meta.eql(item, subject)) {
+            for (self.runnable.items(.subject), 0..) |item, i| if (contracts.eql(item, subject)) {
                 _ = self.runnable.orderedRemove(i);
                 if (i < self.runnable_cursor) self.runnable_cursor -= 1;
-                if (self.runnable_cursor == self.runnable.items.len) self.runnable_cursor = 0;
+                if (self.runnable_cursor == self.runnable.len) self.runnable_cursor = 0;
                 return;
             };
+        }
+        pub fn waiting(self: *Self, subject: workspace.Subject) bool {
+            const index = runnableIndex(self, subject) orelse return false;
+            const until = &self.runnable.items(.until)[index];
+            if (until.* == 0) return false;
+            if (now(self) < until.*) return true;
+            until.* = 0;
+            return false;
+        }
+        pub fn pace(self: *Self, subject: workspace.Subject, refusals: u32) void {
+            const index = runnableIndex(self, subject) orelse return;
+            const step: u6 = @intCast((refusals -| 1) % @import("turn_verdict.zig").retries);
+            const base: i96 = 100 * std.time.ns_per_ms;
+            const wait = @min(5 * std.time.ns_per_s, base << step);
+            self.runnable.items(.until)[index] = now(self) + wait;
+        }
+        pub fn unpace(self: *Self, subject: workspace.Subject) void {
+            const index = runnableIndex(self, subject) orelse return;
+            self.runnable.items(.until)[index] = 0;
+        }
+        fn runnableIndex(self: *Self, subject: workspace.Subject) ?usize {
+            for (self.runnable.items(.subject), 0..) |item, index| {
+                if (contracts.eql(item, subject)) return index;
+            }
+            return null;
+        }
+        fn now(self: *Self) i96 {
+            return std.Io.Clock.awake.now(self.io).nanoseconds;
         }
         pub fn pump(self: *Self, a: std.mem.Allocator) !Step {
             // At most one bounded Kosmos quantum or one durable environmental
             // transition. The caller services its control channel between calls.
             try allowed(self);
+            self.scheduling.fence_decided = false;
+            const reaper = self.roots.reaper();
+            if (!reaper.empty()) _ = reaper.reapOne() catch false;
             if (try pumpPlacement(self, a)) return .progressed;
+            if (self.rechecks.due() and try pumpRecheck(self, a)) return .progressed;
+            const step = try pumpScheduled(self, a);
+            if (step != .idle) return step;
+            return if (try pumpRecheck(self, a)) .progressed else .idle;
+        }
+        fn pumpScheduled(self: *Self, a: std.mem.Allocator) !Step {
             const cleanup_count = self.owned.items.len;
             if (try pumpOwnedCleanup(self, a, @min(cleanup_count, 1))) return .progressed;
             const step = try pumpRunnable(self, a);
@@ -118,12 +160,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn pumpRunnable(self: *Self, a: std.mem.Allocator) !Step {
             // Scan one round, without charging or preparing blocked leaves.
             // Each actual transition yields back to the host control channel.
-            const count = self.runnable.items.len;
+            self.preparations.retain(self.runnable.items(.subject));
+            self.realizations.retain(self.runnable.items(.subject));
+            const count = self.runnable.len;
             for (0..count) |_| {
-                if (self.runnable.items.len == 0) break;
-                const id = self.runnable.items[self.runnable_cursor];
+                if (self.runnable.len == 0) break;
+                const id = self.runnable.items(.subject)[self.runnable_cursor];
                 self.runnable_cursor += 1;
-                if (self.runnable_cursor == self.runnable.items.len) self.runnable_cursor = 0;
+                if (self.runnable_cursor == self.runnable.len) self.runnable_cursor = 0;
+                if (self.preparations.blocks(id) or self.realizations.blocks(id)) continue;
+                if (self.verifying(id) or waiting(self, id)) continue;
                 const step = (if (id.residual) |residual_id|
                     pumpControllerResidual(self, a, id.task, residual_id)
                 else if (id.work) |work_id|
@@ -133,6 +179,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     error.ObservationBlocked,
                     error.SemanticPolicyDenied,
                     error.GuardPolicyDenied,
+                    error.PreparationPending,
                     => .idle,
                     else => return err,
                 };
@@ -148,12 +195,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             if (step != .progressed or subject.work != null or subject.residual != null or
                 active.subject != .root or !same(&active.task, &subject.task) or
-                active.root_control == null or active.root_cut_ready or self.resident_turns == 7)
+                active.root_control == null or active.driver.root.awaitingPublication() or
+                self.resident_turns == 7)
             {
                 self.resident_turns = 0;
                 return;
             }
-            for (self.runnable.items, 0..) |candidate, position| {
+            for (self.runnable.items(.subject), 0..) |candidate, position| {
                 if (!std.meta.eql(candidate, subject)) continue;
                 self.runnable_cursor = position;
                 self.resident_turns += 1;
@@ -200,15 +248,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     continue;
                 if (residual.schedule != .parked) {
                     try subjectAdd(self, .{ .task = parent.id, .residual = id });
-                } else if (parent.cancellation != null and
-                    try residualCancellationPending(self, a, parent.id, id))
+                } else if (!state.Blocker.certification(residual.blocker) and
+                    parent.cancellation != null and
+                    try residualCancellationPending(self, a, parent, residual))
                 {
                     const operation_id = try std.fmt.allocPrint(a, "residual-cancel-{s}-{d}", .{
                         std.fmt.bytesToHex(id, .lower),
                         residual.control_revision,
                     });
                     defer a.free(operation_id);
-                    _ = controllerResidualControl(
+                    const issued = controllerResidualControl(
                         self,
                         a,
                         operation_id,
@@ -217,11 +266,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         residual.execution_revision,
                         residual.control_revision,
                         .{ .cancel = parent.cancellation.? },
-                    ) catch |err| switch (err) {
+                    );
+                    const cleaned = Refusals.cleanup(self, a, parent, residual, issued);
+                    const progressed = cleaned catch |err| switch (err) {
                         error.UnsettledOccurrence => continue,
                         else => return err,
                     };
-                    return true;
+                    if (progressed) return true;
                 }
             }
             return false;
@@ -229,9 +280,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn residualCancellationPending(
             self: *Self,
             a: std.mem.Allocator,
-            task_id: state.TaskId,
-            id: state.Digest,
+            parent: state.Task,
+            residual: state.ControllerResidual,
         ) !bool {
+            const task_id = parent.id;
+            const id = residual.id;
+            var row = residual;
+            const scoped = try Refusals.current(self, parent, .{ .residual = &row }, .{});
             var query = try store(self).database.prepare(
                 "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
                     "ERE e.task=? ORDER BY e.seq DESC",
@@ -243,6 +298,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var saved = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
                 defer saved.deinit();
                 if (saved.value.kind == .cancellation_requested) return true;
+                if (saved.value.kind == .blocked and
+                    try turn_verdict.cleanupRecorded(saved.value, residual, scoped.record))
+                    return false;
                 if (saved.value.kind == .reconciled) {
                     var data_value = try json.parse(a, saved.value.data.bytes, .{});
                     defer data_value.deinit();
@@ -307,7 +365,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             var decoded = try self.task(a, id);
             defer decoded.deinit();
-            const value = decoded.value;
+            var value = decoded.value;
             if (value.terminal()) {
                 runnableRemove(self, id);
                 if (try self.taskCleanupComplete(a, value)) unclaim(self, id);
@@ -321,6 +379,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value,
                 succession,
             );
+            if (value.cancellation != null and !value.cancellation_applied) {
+                if (try rootOperation(self, a, value)) |held| {
+                    var saved = held;
+                    defer saved.deinit();
+                    const root: turn_verdict.Turn = .{ .root = &saved.value };
+                    const cut = try Refusals.scope(self, a, &value, root, .{});
+                    if (turn_verdict.Verdict.plan(cut, .reopen) == .abandons)
+                        return Refusals.abandonRoot(self, a, value, saved.value);
+                }
+            }
             if (self.active) |active| {
                 if (active.subject == .root and std.meta.eql(active.task, id) and
                     active.root_control != null) return pumpRoot(self, a, value);
@@ -376,9 +444,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .dispatching => |attempt| {
                     // This worker still owns the attempt even when another
                     // task now owns the sole physical Kosmos resident.
-                    if (self.work) |work| if (same(&work.task, &id) and
-                        same(&work.occurrence, &pending.id) and same(&work.attempt, &attempt.id))
-                        return .idle;
+                    if (self.attempts.find(.{ .task = id })) |work| {
+                        if (same(&work.occurrence, &pending.id) and
+                            same(&work.attempt, &attempt.id)) return .idle;
+                    }
                     return blocked(self, a, value, .unavailable_environment);
                 },
                 .settled_reply => |acquired| {
@@ -391,10 +460,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     );
                     control = .{ .reply = reply.? };
                 },
-                .ready, .awaiting, .not_sent => {
+                .ready, .awaiting, .not_sent, .refused => {
                     if (value.cancellation != null and !value.cancellation_applied) {
                         consumed = try occurrence.consumed(pending, binding, .cancel, true);
                         control = .{ .cancel = .{ .text = value.cancellation.?.bytes } };
+                    } else if (pending.state == .refused) {
+                        return blocked(self, a, value, .unavailable_environment);
                     } else if (pending.state == .awaiting or pending.state == .not_sent) {
                         runnableRemove(self, id);
                         try retire(self, a);
@@ -412,7 +483,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
             attempt: anytype,
         ) !Step {
-            if (self.work) |work| if (work.recovery != null and same(&work.task, &value.id) and
+            if (self.attempts.find(.{ .task = value.id })) |work| if (work.recovery != null and
                 same(&work.occurrence, &pending.id) and same(&work.attempt, &attempt.id))
                 return .idle;
             if (try pendingRecovery(
@@ -438,18 +509,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 initial.controller_runtime,
             );
             try requireCustody(self, a, initial.id, null);
-            const driver = try resident(self, a, initial);
-            const quantum: u64 = if (control == .reply and initial.cancellation != null and
-                !initial.cancellation_applied) 0 else 256;
+            const root = try resident(self, a, initial);
+            const cancelling = initial.cancellation != null and !initial.cancellation_applied;
+            const applied = root_turns.request(control, cancelling);
+            std.debug.assert(self.active.?.driver.root == root);
             _ = consumed;
             const encoded_control =
-                try contracts.encodeOwned(data.invocation.Control, self.allocator, control);
-            driver.beginAdvance(control, quantum) catch |err| {
+                try contracts.encodeOwned(data.invocation.Control, self.allocator, applied.control);
+            root.begin(applied) catch |err| {
                 self.allocator.free(encoded_control);
                 return err;
             };
             self.active.?.root_control = encoded_control;
-            self.active.?.root_quantum = quantum;
+            self.active.?.root_quantum = applied.quantum;
             return pumpRoot(self, a, initial);
         }
     };

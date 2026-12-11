@@ -51,7 +51,20 @@ instead of trusting a list of helper names. Native application authors choose po
 and are trusted not to mutate Builder internals or forge admission metadata. Raw
 Horos authoring without the same Protean gate carries no protected-system claim.
 
-The native host delegates to Kosmos and returns original canonical outcomes. Inspection
+The native host delegates to Kosmos and returns original canonical outcomes. The
+build default and a launch override choose the Kosmos realization of the packaged
+semantic core; it is not durable task identity. Only the launch module reads
+that choice and the build's defaults: a launch receives the roots the task
+service drives and a separate witness it keeps for status, and the native module
+sees only the executor, where a program root's requested turn reaches Kosmos as
+one publication on every realization, and a selected root's turn, or one already
+handed to Kosmos, as an advance pumped to its cut on the core. Everything the
+executor returns to scheduling, admission, lifecycle, workspace and recovery
+code, including whether a turn remains pending across steps, is the same on
+every realization.
+Programs on any other interpreter artifact, including a rewritten one, run on
+the semantic core. Import validation
+re-observes roots on that core as the reference engine. Inspection
 is a non-authoritative view. Missing input stays parked; cleanup can itself park.
 Killing an execution worker produces no authoritative successor or cleanup proof.
 Content identity, conversation identity and delivery occurrence are distinct; whole
@@ -91,7 +104,7 @@ evaluator or host-side program-control language interprets these records.
 Only the Service commits Programs, Work, ports, values, views, routes, and
 operation receipts. It freezes compiler inputs before dispatching the existing
 worker and publishes code only after capture and checked interpretation. The
-worker has no Store or Resident. Lost compiler work is definitely not sent;
+Service holds the Store and all task residents. Lost compiler work is definitely not sent;
 ambiguous environmental work remains unknown. Root completion parks unused
 automatic work, and pending cleanup or delivery remains discoverable.
 

@@ -45,15 +45,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             id: state.TaskId,
         ) !contracts.Decoded(state.Task) {
             try allowed(self);
-            const bytes = try store(self).taskBytes(a, id);
-            defer a.free(bytes);
-            var decoded = try contracts.decodeOwned(state.Task, a, bytes);
+            var decoded = try store(self).decodedTask(a, id);
             errdefer decoded.deinit();
             if (!same(decoded.value.principal.bytes, self.profile.authority.principal) or !same(
                 decoded.value.tenant.bytes,
                 self.profile.authority.tenant,
             )) return error.Denied;
-            if (!same(&decoded.value.id, &id)) return error.CorruptState;
             return decoded;
         }
         pub fn schemaArtifact(self: *Self, id: state.Digest) !discovery.Artifact {
@@ -225,7 +222,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     1,
                 ),
                 .unknown => try includeUncapturedNotification(self, a, history, attempt),
-                .complete => {
+                .complete, .operator_disposed => {
                     history.complete_captures = try std.math.add(u64, history.complete_captures, 1);
                     history.captured = if (history.complete_captures == 1) .{
                         .attempt = attempt.id,
@@ -370,6 +367,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             return try record(self, state.Question, a, "question", question_id, id);
         }
+        fn occurrenceInFlight(self: *const Self, task_id: state.TaskId, id: state.Digest) bool {
+            for (self.attempts.items.items) |work| if (same(&work.task, &task_id) and
+                same(&work.occurrence, &id)) return true;
+            return false;
+        }
         pub fn status(self: *Self, a: std.mem.Allocator, value: state.Task) !Status {
             switch (value.outcome_kind) {
                 .completed => return .completed,
@@ -382,7 +384,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try record(self, occurrence.Occurrence, a, "occurrence", id, value.id);
                 defer saved.deinit();
                 if (saved.value.state == .unknown or (saved.value.state == .dispatching and
-                    (self.work == null or !same(&self.work.?.occurrence, &id)))) return .unknown;
+                    !occurrenceInFlight(self, value.id, id))) return .unknown;
                 if (saved.value.state == .awaiting and
                     (value.cancellation == null or value.cancellation_applied))
                     return .waiting_input;
@@ -390,8 +392,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (value.blocker != null) return .blocked;
             if (value.cancellation != null) return .cancelling;
             // Worker-owned execution is active while ineligible for another turn.
-            if (self.work) |work| if (same(&work.task, &value.id)) return .running;
-            for (self.runnable.items) |subject| if (subject.work == null and same(
+            if (self.attempts.holdsTask(value.id)) return .running;
+            for (self.runnable.items(.subject)) |subject| if (subject.work == null and same(
                 &subject.task,
                 &value.id,
             )) return if (value.schedule == .queued) .queued else .running;
@@ -501,7 +503,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try record(self, occurrence.Occurrence, a, "occurrence", current, child.task);
                 defer pending.deinit();
                 switch (pending.value.state) {
-                    .dispatching, .unknown, .captured, .settled_reply => return false,
+                    .dispatching, .unknown, .captured, .refused, .settled_reply => return false,
                     else => {},
                 }
             }

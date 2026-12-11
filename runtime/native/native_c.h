@@ -26,3 +26,29 @@ int protean_native_fd_path(int fd, char *out, size_t capacity);
 typedef void (*protean_native_signal_handler)(int);
 int protean_native_signals_begin(protean_native_signal_handler handler);
 void protean_native_signals_end(void);
+int protean_native_sync(int fd, int refused);
+#define PROTEAN_CHECKED_VFS "protean-checked"
+typedef int (*protean_native_full_sync_fn)(int fd);
+#ifdef __APPLE__
+int protean_checked_vfs_register(protean_native_full_sync_fn full_sync);
+typedef int (*protean_fallback_sync_fn)(int fd, int witness, void *device);
+int protean_checked_vfs_fallback(sqlite3 *db, int directory, int witness,
+                                 protean_fallback_sync_fn, void *device);
+int protean_native_full_sync(int fd);
+#endif
+void protean_native_spawn_begin(void);
+void protean_native_spawn_end(void);
+int protean_native_pipe(int *fds);
+FILE *protean_native_spool(void);
+struct protean_replay_child { int pid; int channel; int admission; };
+#define PROTEAN_REPLAY_FOREIGN_EXIT 125
+#define PROTEAN_REPLAY_OPERATIONAL 2
+#define PROTEAN_REPLAY_FOREIGN 4
+#ifdef __APPLE__
+int protean_replay_initial_image(int pid, uint64_t device, uint64_t inode);
+#endif
+int protean_replay_bind(const char *path);
+int protean_replay_bind_running(void);
+int protean_replay_launch(uint64_t cpu_us, uint64_t watchdog, struct protean_replay_child *child);
+ssize_t protean_replay_send(int fd, const void *bytes, size_t size);
+int protean_replay_wait(struct protean_replay_child child, uint64_t *nanoseconds);

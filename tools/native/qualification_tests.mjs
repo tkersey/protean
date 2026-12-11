@@ -1,10 +1,23 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
+import {appendFileSync, readFileSync} from 'node:fs';
+import {declaredTests, linuxOwnerSelection, partition} from './qualification_inventory.mjs';
 
-const [executable, encodedGroups, encodedSelection] = process.argv.slice(2);
+const [executable, encodedGroups, encodedSelection, encodedIndependent, lane, shard] = process.argv.slice(2);
+const progress = process.env.PROTEAN_QUALIFICATION_PROGRESS;
+function report(line) {
+  process.stderr.write(line);
+  if (progress) appendFileSync(progress, line);
+}
 const groups = JSON.parse(encodedGroups);
 assert(groups.length > 0 && groups.every(group => group.length > 0 && group.every(filter => typeof filter === 'string' && filter.length > 0)));
-const selectedGroups = encodedSelection === undefined ? groups.map((_, index) => index) : JSON.parse(encodedSelection);
+const independent = JSON.parse(encodedIndependent ?? '[]');
+assert(Array.isArray(independent) && independent.every(filter => typeof filter === 'string' && filter.length > 0));
+const selectAll = encodedSelection === undefined || encodedSelection === 'all';
+if (lane) assert(selectAll, 'Linux qualification lane requires its full assignment');
+if (shard !== undefined) assert(['owner-tasks', 'workspace-general'].includes(lane),
+  'only the Linux owner and workspace suites accept a shard');
+const selectedGroups = selectAll ? groups.map((_, index) => index) : JSON.parse(encodedSelection);
 assert(Array.isArray(selectedGroups) && selectedGroups.length > 0);
 assert(selectedGroups.every(index => Number.isInteger(index) && index >= 0 && index < groups.length));
 assert.equal(new Set(selectedGroups).size, selectedGroups.length, 'duplicate selected group');
@@ -23,7 +36,7 @@ async function* frames(stream) {
   assert.equal(pending.length, 0, 'truncated Zig test message');
 }
 
-function client(group) {
+function client() {
   const child = spawn(executable, ['--listen=-'], {stdio: ['pipe', 'pipe', 'pipe']});
   const messages = frames(child.stdout)[Symbol.asyncIterator]();
   child.stderr.pipe(process.stderr, {end: false});
@@ -62,11 +75,11 @@ function client(group) {
       return strings.subarray(offset, end).toString();
     });
   }
-  async function run(indices, names) {
+  async function run(indices, names, group) {
     let passed = 0;
     for (const index of indices) {
       const started = performance.now();
-      process.stderr.write(`Running Zig test ${names[index]}\n`);
+      report(`Running Zig test ${names[index]}\n`);
       const request = Buffer.alloc(4);
       request.writeUInt32LE(index);
       await send(5, request);
@@ -75,9 +88,9 @@ function client(group) {
       assert.equal(result.length, 12);
       assert.equal(result.readUInt32LE(0), index);
       const flags = result.readBigUInt64LE(4);
-      process.stderr.write(`Finished Zig test ${names[index]}: ${Math.round(performance.now() - started)} ms, flags=${flags}\n`);
+      report(`Finished Zig test ${names[index]}: ${Math.round(performance.now() - started)} ms, flags=${flags}\n`);
       if ((flags & ~4n) === 0n) passed += 1;
-      else process.stderr.write(`Failed Zig test ${names[index]} (group ${group + 1}): flags=${flags}\n`);
+      else report(`Failed Zig test ${names[index]} (group ${group + 1}): flags=${flags}\n`);
     }
     await send(0);
     const exit = await closed;
@@ -87,39 +100,60 @@ function client(group) {
   return {child, closed, metadata, run};
 }
 
-const clients = selectedGroups.map(client);
+const clients = [client()];
 const stop = () => { for (const {child} of clients) if (child.exitCode === null) child.kill(); };
 for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
   stop();
   process.exit(signal === 'SIGINT' ? 130 : 143);
 });
 try {
-  const inventories = await Promise.all(clients.map(value => value.metadata()));
-  const names = inventories[0];
-  for (const inventory of inventories) assert.deepEqual(inventory, names);
-  const partitions = groups.map(() => []);
-  for (let index = 0; index < names.length; index += 1) {
-    const selected = groups.flatMap((filters, group) => filters.some(filter => names[index].includes(filter)) ? [group] : []);
-    assert.equal(selected.length, 1, `Zig test must belong to exactly one group: ${names[index]}`);
-    partitions[selected[0]].push(index);
+  const names = await clients[0].metadata();
+  const partitions = partition(names, groups);
+  if (lane === 'workspace-general') assert.deepEqual(names.toSorted(),
+    declaredTests('test/protean/workspace_programs.zig').toSorted(), 'compiled workspace inventory');
+  const assigned = lane && lane !== 'workspace-general' && linuxOwnerSelection(names,
+    declaredTests('test/protean/native_owner_tests.zig'),
+    JSON.parse(readFileSync('tools/native/qualification_groups.json', 'utf8')), lane);
+  const planned = selectedGroups.flatMap(group => partitions[group]).filter(index => !assigned || assigned.has(names[index]));
+  const isolated = index => independent.some(filter => names[index].includes(filter));
+  let selected = new Set(planned);
+  if (shard !== undefined) {
+    const match = /^([1-9]\d*)\/([1-9]\d*)$/.exec(shard);
+    assert(match, 'invalid qualification shard');
+    const part = Number(match[1]), count = Number(match[2]);
+    assert(part <= count && count <= planned.length, 'qualification shard outside the suite');
+    if (lane === 'workspace-general') planned.sort((a, b) => Number(isolated(b)) - Number(isolated(a)));
+    selected = new Set(planned.filter((_, ordinal) => ordinal % count === part - 1));
+    console.log(`Qualification shard ${shard}: ${selected.size} of ${planned.length} assigned tests`);
   }
-  assert(partitions.every(indices => indices.length > 0), 'empty Zig test group');
-  const selectedCount = selectedGroups.reduce((sum, group) => sum + partitions[group].length, 0);
-  const queue = clients.entries();
-  const results = new Array(clients.length);
+  const selectedCount = selected.size;
+  const batches = [];
+  for (const group of selectedGroups) {
+    const regular = [];
+    for (const test of partitions[group]) {
+      if (!selected.has(test)) continue;
+      if (isolated(test)) batches.push({group, indices: [test]});
+      else regular.push(test);
+    }
+    if (regular.length) batches.push({group, indices: regular});
+  }
+  for (let index = 1; index < batches.length; index++) clients.push(client());
+  await Promise.all(clients.slice(1).map(async runner => assert.deepEqual(await runner.metadata(), names)));
+  const queue = batches.entries();
+  const results = new Array(batches.length);
   const width = process.platform === 'darwin' && process.env.PROTEAN_QUALIFICATION_COMMIT ? 4 : clients.length;
   async function runGroups() {
-    for (const [index, value] of queue) {
-      const [result] = await Promise.allSettled([value.run(partitions[selectedGroups[index]], names)]);
+    for (const [index, {group, indices}] of queue) {
+      const [result] = await Promise.allSettled([clients[index].run(indices, names, group)]);
       results[index] = result;
     }
   }
   await Promise.all(Array.from({length: Math.min(width, clients.length)}, runGroups));
   for (const [i, result] of results.entries()) if (result.status === 'rejected')
-    process.stderr.write(`Zig test group ${selectedGroups[i] + 1}: ${result.reason}\n`);
+    process.stderr.write(`Zig test group ${batches[i].group + 1}: ${result.reason}\n`);
   const passed = results.reduce((sum, result) => sum + (result.status === 'fulfilled' ? result.value : 0), 0);
-  const inventory = encodedSelection === undefined ? '' : ` (${names.length} tests in complete inventory)`;
-  process.stdout.write(`${passed}/${selectedCount} tests passed across ${clients.length} independent groups${inventory}.\n`);
+  const inventory = selectAll && selectedCount === names.length ? '' : ` (${names.length} tests in complete inventory)`;
+  process.stdout.write(`${passed}/${selectedCount} tests passed across ${batches.length} independent groups${inventory}.\n`);
   assert(results.every(result => result.status === 'fulfilled') && passed === selectedCount, 'incomplete Zig test qualification');
 } finally {
   stop();

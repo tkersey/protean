@@ -5,24 +5,12 @@ const contracts = @import("protean_contracts");
 const sqlite = @import("sqlite.zig");
 const state = @import("state.zig");
 const occurrence = @import("occurrence.zig");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 const Digest = state.Digest;
 pub const format: u32 = @import("native_options").state_format;
 
-pub fn digest(bytes: []const u8) Digest {
-    var result: Digest = undefined;
-    Sha256.hash(bytes, &result, .{});
-    return result;
-}
-
-pub const Content = struct {
-    bytes: []const u8,
-    reference: state.Reference,
-
-    pub fn of(bytes: []const u8) Content {
-        return .{ .bytes = bytes, .reference = .{ .digest = digest(bytes), .bytes = bytes.len } };
-    }
-};
+pub const digest = @import("protean_content").digest;
+pub const Content = @import("protean_content").Content;
 
 test "object digests retain SHA-256 across padding and large input boundaries" {
     try std.testing.expectEqualStrings(
@@ -55,7 +43,7 @@ test "digest observation counts every entry-point digest of each subject by cont
 }
 
 fn expectObservedDigests(io: std.Io, concurrent_expected: usize) !void {
-    const observation = @import("hash_abi.zig").observation;
+    const observation = @import("protean_content").observation;
     const subject = try std.testing.allocator.dupe(u8, "observed subject bytes");
     observation.watch(&.{ subject, "other observed subject" });
     defer observation.watch(&.{});
@@ -96,7 +84,7 @@ fn expectObservedDigests(io: std.Io, concurrent_expected: usize) !void {
 }
 
 test "watching a repeated subject starts each of its counts at zero" {
-    const observation = @import("hash_abi.zig").observation;
+    const observation = @import("protean_content").observation;
     observation.watch(&.{ "repeated subject", "repeated subject" });
     defer observation.watch(&.{});
     try std.testing.expectEqual(0, observation.observed(0));
@@ -107,6 +95,36 @@ test "watching a repeated subject starts each of its counts at zero" {
 }
 
 pub const Head = struct { generation: u64, parent: Digest, digest: Digest };
+const ObjectCache = struct {
+    const item_limit = 1024 * 1024;
+    const byte_limit = 64 * item_limit;
+
+    allocator: ?std.mem.Allocator = null,
+    entries: std.AutoHashMapUnmanaged(Digest, []u8) = .empty,
+    occupied: usize = 0,
+
+    fn remember(self: *ObjectCache, a: std.mem.Allocator, id: Digest, bytes: []const u8) void {
+        if (bytes.len > item_limit) return;
+        const charge = bytes.len + 4 * (@sizeOf(Digest) + @sizeOf([]u8) + 1);
+        if (charge > byte_limit - self.occupied) self.clear();
+        const owner = self.allocator orelse a;
+        self.allocator = owner;
+        const saved = owner.dupe(u8, bytes) catch return;
+        self.entries.putNoClobber(owner, id, saved) catch {
+            owner.free(saved);
+            return;
+        };
+        self.occupied += charge;
+    }
+
+    pub fn clear(self: *ObjectCache) void {
+        const a = self.allocator orelse return;
+        var values = self.entries.valueIterator();
+        while (values.next()) |entry| a.free(entry.*);
+        self.entries.deinit(a);
+        self.* = .{};
+    }
+};
 /// Native retention includes every portable kind and source-local snapshots.
 /// Deriving the inclusion keeps new portable kinds in the native audit too.
 pub const RecordKind = blk: {
@@ -154,19 +172,64 @@ pub fn Record(comptime kind: []const u8) type {
         .placement_behavior => @import("placement.zig").BehaviorRecord,
     };
 }
+pub const HeldSends = struct {
+    pub const Witness = @import("namespace.zig").HeldWitness;
+    attempts: [Witness.capacity]Digest = undefined,
+    count: usize = 0,
+    seal: ?Witness = null,
+
+    fn hold(self: *HeldSends, attempt: Digest) void {
+        if (self.count == self.attempts.len) return;
+        self.attempts[self.count] = attempt;
+        self.count += 1;
+    }
+
+    fn release(self: *HeldSends, attempt: Digest) void {
+        if (self.count == 0) return;
+        if (!std.mem.eql(u8, &self.attempts[self.count - 1], &attempt)) return;
+        self.count -= 1;
+    }
+
+    fn witness(self: *HeldSends, device: *@import("durability.zig").Device) void {
+        if (self.count == 0) return;
+        const seal = self.seal orelse return;
+        seal.record(device, self.attempts[0..self.count]) catch |err| {
+            std.log.warn("fence could not witness its held sends: {s}", .{@errorName(err)});
+            return;
+        };
+        self.count = 0;
+    }
+};
+
 pub const Store = struct {
+    send_gate: @import("registry.zig").SendGate = .{},
+    held_sends: HeldSends = .{},
+
     allocator: std.mem.Allocator,
     database: *sqlite.Database,
     head: Head,
+    dispatching: ?struct { id: Digest, sealed_at: *u64 } = null,
     transaction: bool = false,
+    read_only: bool = false,
+    batch: ?Sha256 = null,
+    observe_transition: if (@import("builtin").is_test)
+        ?*const fn (*Store, []const u8) anyerror!void
+    else
+        void = if (@import("builtin").is_test) null else {},
     fenced: bool = false,
     /// Independent of append generations: unrelated owner commits preserve
     /// validation facts, while a loss of custody invalidates all of them.
     integrity_epoch: u64 = 1,
+    validation_epoch: u64 = 1,
+    transition_epoch: u64 = 2,
     data_version: u64 = 0,
     sealed_generation: ?u64 = null,
     projecting: bool = false,
+    root_stages: @import("tasks/request_stage.zig").Roots = .{},
+    object_cache: ObjectCache = .{},
+    auditing_objects: bool = false,
     context_cache: @import("adaptive_context.zig").Cache = .{},
+    projection_cache: @import("adaptive_responses.zig").ProjectionCache = .{},
     retention_epoch: ?u64 = null,
     retention_image: ?Digest = null,
 
@@ -180,11 +243,17 @@ pub const Store = struct {
     ) !Store {
         try database.exec(
             "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA sy" ++
-                "nchronous=FULL; PRAGMA journal_mode=DELETE;",
+                "nchronous=FULL;",
         );
         try database.exec("PRAGMA page_size=4096;");
         if (create) try createDatabase(database, namespace);
-        return initReadOnly(a, database, namespace);
+        var self = try initReadOnly(a, database, namespace);
+        errdefer self.deinit();
+        try self.installDispatchCustody();
+        if (create) {
+            self.root_stages.known = true;
+        } else try self.root_stages.load(&self);
+        return self;
     }
 
     pub fn initReadOnly(
@@ -212,6 +281,59 @@ pub const Store = struct {
         } };
         store.data_version = try store.scalar("PRAGMA data_version");
         return store;
+    }
+
+    fn installDispatchCustody(self: *Store) !void {
+        try self.database.exec(
+            "CREATE TABLE IF NOT EXISTS unsealed_dispatches(" ++
+                "attempt BLOB PRIMARY KEY CHECK(length(attempt)=32)) WITHOUT ROWID",
+        );
+    }
+
+    pub fn adoptHeldSends(self: *Store, attempts: []const Digest) !void {
+        std.debug.assert(!self.database.inTransaction());
+        if (attempts.len == 0) return;
+        try self.database.exec("BEGIN IMMEDIATE;");
+        errdefer self.database.exec("ROLLBACK;") catch self.fence();
+        for (attempts) |attempt| try self.database.run(
+            "INSERT OR IGNORE INTO unsealed_dispatches(attempt) VALUES(?)",
+            &.{.{ .blob = &attempt }},
+        );
+        try self.database.exec("COMMIT;");
+    }
+
+    pub fn consumeUnsealedDispatch(self: *Store, attempt: Digest) !void {
+        try self.writing();
+        try self.database.run("DELETE FROM unsealed_dispatches WHERE attempt=?", &.{.{
+            .blob = &attempt,
+        }});
+        if (try self.database.changes() != 1) return error.CorruptState;
+    }
+
+    pub fn recordNotSent(
+        self: *Store,
+        task: state.TaskId,
+        occurrence_id: Digest,
+        attempt: Digest,
+        prepared: state.Reference,
+    ) !void {
+        try self.createRecord(state.Capture, "capture", attempt, task, .{
+            .task = task,
+            .occurrence = occurrence_id,
+            .attempt = attempt,
+            .request = prepared,
+            .response = null,
+            .disposition = .definitely_not_sent,
+        });
+    }
+
+    pub fn dispatchWasUnsealed(self: *Store, attempt: Digest) !bool {
+        var row = try self.database.prepare(
+            "SELECT 1 FROM unsealed_dispatches WHERE attempt=?",
+            &.{.{ .blob = &attempt }},
+        );
+        defer row.deinit();
+        return try row.step() == .row;
     }
 
     fn createDatabase(database: *sqlite.Database, namespace: Digest) !void {
@@ -242,6 +364,7 @@ pub const Store = struct {
             \\CREATE TABLE events(task BLOB NOT NULL REFERENCES tasks(id), seq INTEGER NOT NULL, revision INTEGER NOT NULL, body BLOB NOT NULL REFERENCES objects(digest), PRIMARY KEY(task,seq)) WITHOUT ROWID;
             \\CREATE TABLE placement_decisions(transfer BLOB PRIMARY KEY CHECK(length(transfer)=32), body BLOB NOT NULL) WITHOUT ROWID;
             \\CREATE TABLE local_admissions(task BLOB PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE) WITHOUT ROWID;
+            \\CREATE TABLE certification(kind INTEGER NOT NULL, id BLOB NOT NULL, body BLOB NOT NULL, PRIMARY KEY(kind,id)) WITHOUT ROWID;
         );
         try database.run("INSERT INTO meta VALUES(1,?, ?,0,?,?)", &.{ .{
             .integer = format,
@@ -258,18 +381,74 @@ pub const Store = struct {
     /// Supported replacement/corruption hooks must call this before mutation.
     /// Invalidating custody never grants validation authority for the new epoch.
     pub fn invalidateIntegrity(self: *Store) void {
+        self.send_gate.hold();
+        self.sealed_generation = null;
+        self.invalidateArchiveIndex();
+    }
+
+    pub fn invalidateArchiveIndex(self: *Store) void {
+        self.invalidateTransition();
+        self.root_stages.known = false;
+        self.validation_epoch = self.nextValidationEpoch();
         self.context_cache.deinit(self.allocator);
+        self.projection_cache.deinit(self.allocator);
         self.retention_epoch = null;
         self.retention_image = null;
-        self.sealed_generation = null;
         self.integrity_epoch = std.math.add(u64, self.integrity_epoch, 1) catch {
-            self.fenced = true;
+            self.fenceConnection();
             return;
         };
     }
+    pub fn closeSends(self: *Store) void {
+        const held = &self.held_sends;
+        const count = self.send_gate.close(held.attempts[held.count..]);
+        held.count += count;
+    }
     pub fn fence(self: *Store) void {
+        self.closeSends();
         if (!self.fenced) self.invalidateIntegrity();
+        self.fenceConnection();
+        self.held_sends.witness(self.database.device());
+    }
+    fn fenceConnection(self: *Store) void {
+        self.closeSends();
+        self.database.fence();
         self.fenced = true;
+    }
+    fn invalidateTransition(self: *Store) void {
+        self.object_cache.clear();
+        self.transition_epoch = self.nextValidationEpoch();
+    }
+
+    fn nextValidationEpoch(self: *Store) u64 {
+        return std.math.add(u64, @max(self.transition_epoch, self.validation_epoch), 1) catch {
+            self.fenceConnection();
+            return 0;
+        };
+    }
+
+    pub fn validationStamp(self: *const Store) u64 {
+        if ((self.transaction and !self.read_only) or self.batch != null)
+            return self.transition_epoch;
+        return self.validation_epoch;
+    }
+
+    pub fn contentStamp(self: *const Store) u64 {
+        return self.validation_epoch;
+    }
+
+    pub fn acceptsValidation(self: *const Store, stamp: ?u64) bool {
+        return !self.fenced and (stamp == self.validation_epoch or stamp == self.transition_epoch);
+    }
+
+    pub fn rememberValidation(
+        self: *Store,
+        a: std.mem.Allocator,
+        map: anytype,
+        key: anytype,
+    ) !void {
+        if (map.get(key) == self.validation_epoch) return;
+        try map.put(a, key, self.validationStamp());
     }
     fn corrupt(self: *Store) error{CorruptState} {
         self.fence();
@@ -284,8 +463,11 @@ pub const Store = struct {
     /// SQL commit alone cannot make a new head available for validation reuse.
     pub fn confirmSealed(self: *Store, head: Head) !void {
         try self.checkIntegrity();
-        if (self.transaction or !std.meta.eql(head, self.head)) return error.InvalidState;
+        if (self.transaction or self.batch != null or !contracts.eql(head, self.head))
+            return error.InvalidState;
         self.sealed_generation = head.generation;
+        if (self.dispatching) |dispatch| self.held_sends.release(dispatch.id);
+        self.send_gate.seal(head.generation);
     }
     /// Publication custody only; callers must separately validate the complete
     /// dependency closure before retaining any semantic validation facts.
@@ -304,10 +486,11 @@ pub const Store = struct {
         image: Digest,
     ) !@import("retention.zig").Statistics {
         const opened = !self.transaction;
-        if (opened) try self.begin();
+        if (opened) try self.beginReadOnly();
         defer if (opened) self.rollback();
         const statistics = @import("retention.zig").verify(self, handlers) catch |err| {
-            if (err != error.OutOfMemory and err != error.Capacity) self.fence();
+            const failure = @import("kosmos").Scope.code(err);
+            if (failure != error.OutOfMemory and failure != error.Capacity) self.fence();
             return err;
         };
         if (opened and self.sealed_generation == self.head.generation) {
@@ -318,7 +501,10 @@ pub const Store = struct {
     }
 
     pub fn deinit(self: *Store) void {
+        self.root_stages.ids.deinit(self.allocator);
+        self.object_cache.clear();
         self.context_cache.deinit(self.allocator);
+        self.projection_cache.deinit(self.allocator);
     }
 
     /// Run a pure projection under one read snapshot, releasing it before the
@@ -341,7 +527,7 @@ pub const Store = struct {
                 !std.meta.eql(self.retention_image.?, binding.application)))
             _ = try self.auditRetention(handlers, binding.application);
         var scope = try ProjectionScope.open(self, binding);
-        const result = operation.run(@as(@import("registry.zig").ProjectionContext, .{
+        const ctx: @import("registry.zig").ProjectionContext = .{
             .allocator = a,
             .task = binding.task,
             .tenant = binding.tenant,
@@ -357,7 +543,10 @@ pub const Store = struct {
                 .read_object = ProjectionScope.read,
                 .native_scope = &scope,
             },
-        }));
+        };
+        const result = @import("kosmos").Scope.unrecorded(@TypeOf(operation).run, .{
+            operation, ctx,
+        });
         // Check and release even when the pure adapter failed. A malformed
         // proposed descendant does not invalidate intact committed ancestors.
         try scope.finish();
@@ -504,9 +693,7 @@ pub const Store = struct {
             !std.meta.eql(observed.policy.digest, digest(scope.binding.profile)))
             return error.InvalidConsumer;
         const cut = scope.binding.consumer_cut orelse return;
-        const task_bytes = try scope.store.taskBytes(a, saved.task);
-        defer a.free(task_bytes);
-        var parent = try contracts.decodeOwned(state.Task, a, task_bytes);
+        var parent = try scope.store.decodedTask(a, saved.task);
         defer parent.deinit();
         if (cut.event_watermark > parent.value.event_high) return error.StaleConsumer;
         parent.value.controller = cut.controller;
@@ -666,12 +853,13 @@ pub const Store = struct {
         store: *Store,
         epoch: u64,
         opened: bool,
+        borrowed: bool,
         binding: @import("registry.zig").ProjectionBinding,
 
         fn open(self: *Store, binding: @import("registry.zig").ProjectionBinding) !ProjectionScope {
             if (self.projecting) return error.Busy;
             try self.checkIntegrity();
-            const opened = !self.transaction;
+            const opened = !self.transaction and self.batch == null;
             if (opened) try self.database.exec("BEGIN;");
             errdefer if (opened) self.database.exec("ROLLBACK;") catch self.fence();
             // BEGIN alone is deferred. Reading the head establishes the actual
@@ -685,6 +873,7 @@ pub const Store = struct {
                 .store = self,
                 .epoch = self.integrity_epoch,
                 .opened = opened,
+                .borrowed = self.transaction,
                 .binding = binding,
             };
         }
@@ -704,6 +893,28 @@ pub const Store = struct {
             scope.store.context_cache.object_reads +|= 1;
             scope.store.context_cache.object_bytes +|= bytes.len;
             return bytes;
+        }
+
+        fn matches(
+            scope: *const ProjectionScope,
+            ctx: @import("registry.zig").ProjectionContext,
+        ) bool {
+            const source: *const anyopaque = scope;
+            return ctx.objects.source == source and ctx.objects.read_object == read and
+                contracts.eql(ctx.task, scope.binding.task) and
+                std.mem.eql(u8, ctx.tenant, scope.binding.tenant) and
+                std.mem.eql(u8, ctx.profile, scope.binding.profile) and
+                contracts.eql(ctx.application, @as(?Digest, scope.binding.application)) and
+                contracts.eql(ctx.execution, scope.binding.execution) and
+                contracts.eql(ctx.controller, scope.binding.controller) and
+                contracts.eql(ctx.trial, scope.binding.trial);
+        }
+
+        fn retained(scope: *const ProjectionScope) bool {
+            const store = scope.store;
+            return scope.opened and store.sealed_generation == store.head.generation and
+                store.retention_epoch == scope.epoch and store.retention_image != null and
+                contracts.eql(store.retention_image.?, scope.binding.application);
         }
 
         fn finish(self: *ProjectionScope) !void {
@@ -737,24 +948,9 @@ pub const Store = struct {
                 store.fenced or
                 scope.epoch != store.integrity_epoch)
                 return error.InvalidState;
-            if (ctx.objects.source != pointer or ctx.objects.read_object != ProjectionScope.read or
-                reader.ctx.objects.source != pointer or
-                reader.ctx.objects.read_object != ProjectionScope.read)
-                return error.InvalidContext;
-            if (!std.meta.eql(ctx.task, scope.binding.task) or
-                !std.mem.eql(u8, ctx.tenant, scope.binding.tenant) or
-                !std.mem.eql(u8, ctx.profile, scope.binding.profile) or ctx.application == null or
-                !std.meta.eql(
-                    ctx.application.?,
-                    scope.binding.application,
-                )) return error.InvalidContext;
-            if (!std.meta.eql(ctx.execution, scope.binding.execution) or
-                !std.meta.eql(ctx.controller, scope.binding.controller) or
-                !std.meta.eql(ctx.trial, scope.binding.trial))
-                return error.InvalidContext;
-            if (scope.opened and store.sealed_generation == store.head.generation and
-                store.retention_epoch == scope.epoch and store.retention_image != null and
-                std.meta.eql(store.retention_image.?, scope.binding.application)) owner = store;
+            if (!scope.matches(ctx) or reader.ctx.objects.source != pointer or
+                reader.ctx.objects.read_object != ProjectionScope.read) return error.InvalidContext;
+            if (scope.retained()) owner = store;
         }
         return @import("adaptive_context.zig").Projection(P).validate(
             ctx,
@@ -764,6 +960,34 @@ pub const Store = struct {
             reader,
             owner,
         );
+    }
+
+    pub const ProjectionMemo = struct {
+        cache: *@import("adaptive_responses.zig").ProjectionCache,
+        allocator: std.mem.Allocator,
+        stamp: u64,
+        validation_epoch: u64,
+        transition_epoch: u64,
+        retained: bool,
+
+        pub fn accepts(memo: ProjectionMemo, stamp: u64) bool {
+            return stamp == memo.validation_epoch or stamp == memo.transition_epoch;
+        }
+    };
+
+    pub fn projectionMemo(ctx: @import("registry.zig").ProjectionContext) !?ProjectionMemo {
+        const scope = try projectionScope(ctx.objects.native_scope) orelse return null;
+        if (scope.borrowed or !scope.matches(ctx)) return null;
+        const store = scope.store;
+        if (store.fenced) return null;
+        return .{
+            .cache = &store.projection_cache,
+            .allocator = store.allocator,
+            .stamp = store.validationStamp(),
+            .validation_epoch = store.validation_epoch,
+            .transition_epoch = store.transition_epoch,
+            .retained = scope.retained(),
+        };
     }
 
     pub fn recordHistoryRead(source: *anyopaque, bytes: usize) void {
@@ -818,12 +1042,29 @@ pub const Store = struct {
             return err;
         };
         self.transaction = false;
+        self.restoreSendGate();
+    }
+
+    fn restoreSendGate(self: *Store) void {
+        if (self.fenced or self.transaction or self.batch != null) return;
+        if (self.sealed_generation) |generation| self.send_gate.seal(generation);
     }
 
     pub fn begin(self: *Store) !void {
         if (self.fenced) return error.StorageUnavailable;
         if (self.transaction or self.projecting) return error.Busy;
-        try self.database.exec("BEGIN IMMEDIATE;");
+        self.send_gate.hold();
+        errdefer self.restoreSendGate();
+        if (self.batch != null) {
+            if (!self.database.inTransaction()) {
+                self.fence();
+                return error.StorageUnavailable;
+            }
+            self.database.exec("SAVEPOINT transition;") catch |err| {
+                if (!self.database.inTransaction()) self.fence();
+                return err;
+            };
+        } else try self.database.exec("BEGIN IMMEDIATE;");
         self.transaction = true;
         errdefer self.rollback();
         // Acquire the writer lock before checking. Another connection cannot
@@ -833,7 +1074,13 @@ pub const Store = struct {
     pub fn beginReadOnly(self: *Store) !void {
         if (self.fenced) return error.StorageUnavailable;
         if (self.transaction or self.projecting) return error.Busy;
+        if (self.batch != null) {
+            try self.begin();
+            self.read_only = true;
+            return;
+        }
         try self.database.exec("BEGIN;");
+        self.read_only = true;
         self.transaction = true;
         errdefer self.rollback();
         try self.checkIntegrity();
@@ -843,28 +1090,69 @@ pub const Store = struct {
         // A borrowed import snapshot must not silently disappear beneath a
         // projection. Ordinary rollback after project returns preserves custody.
         if (self.projecting) self.fence();
-        self.database.exec("ROLLBACK;") catch {
-            self.fence();
-        };
+        if (self.batch != null and !self.fenced) {
+            self.database.exec("ROLLBACK TO transition; RELEASE transition;") catch self.fence();
+        } else self.database.exec("ROLLBACK;") catch self.fence();
+        if (!self.read_only and !self.fenced) {
+            self.invalidateTransition();
+            if (self.root_stages.changed_at == self.head.generation) self.root_stages.known = false;
+        }
+        self.transaction = false;
+        self.read_only = false;
+        self.restoreSendGate();
+    }
+
+    pub fn discardBatch(self: *Store) void {
+        if (self.batch == null) return;
+        std.debug.assert(self.fenced);
+        if (self.database.inTransaction()) self.database.exec("ROLLBACK;") catch self.fence();
+        self.batch = null;
         self.transaction = false;
     }
-    fn writing(self: *Store) !void {
+    pub fn writing(self: *Store) !void {
         if (self.projecting) return error.Busy;
-        if (self.fenced or !self.transaction) return error.InvalidState;
+        if (self.fenced or self.read_only or !self.transaction) return error.InvalidState;
     }
 
     /// The namespace must publish this returned head to its independently
     /// checked seal before acknowledging anything or dispatching an effect.
     pub fn commit(self: *Store, transition: []const u8) !Head {
+        try self.stage(transition);
+        return self.flush();
+    }
+
+    pub fn stage(self: *Store, transition: []const u8) !void {
         try self.writing();
         if (self.head.generation == std.math.maxInt(i64)) return error.Capacity;
-        var hash: Sha256 = .init(.{});
-        hash.update("agent.native.store.v1\x00");
-        hash.update(&self.head.digest);
-        var generation: [8]u8 = undefined;
-        std.mem.writeInt(u64, &generation, self.head.generation + 1, .little);
-        hash.update(&generation);
+        var hash = self.batch orelse start: {
+            var initial: Sha256 = .init(.{});
+            initial.update("agent.native.store.batch.v1\x00");
+            initial.update(&self.head.digest);
+            var generation: [8]u8 = undefined;
+            std.mem.writeInt(u64, &generation, self.head.generation + 1, .little);
+            initial.update(&generation);
+            break :start initial;
+        };
+        var length: [8]u8 = undefined;
+        std.mem.writeInt(u64, &length, transition.len, .little);
+        hash.update(&length);
         hash.update(transition);
+        if (comptime @import("builtin").is_test) {
+            if (self.observe_transition) |observe| try observe(self, transition);
+        }
+        if (self.batch != null) try self.database.exec("RELEASE transition;");
+        self.batch = hash;
+        self.transaction = false;
+        self.sealed_generation = null;
+    }
+
+    pub fn flush(self: *Store) !Head {
+        if (self.fenced) return error.StorageUnavailable;
+        if (self.transaction or self.projecting) return error.Busy;
+        var hash = self.batch orelse return error.InvalidState;
+        errdefer self.fence();
+        if (!self.database.inTransaction()) return error.StorageUnavailable;
+        try self.checkIntegrity();
         var next: Head = .{
             .generation = self.head.generation + 1,
             .parent = self.head.digest,
@@ -882,17 +1170,12 @@ pub const Store = struct {
                 .{ .blob = &self.head.digest },
             },
         );
-        if (try self.database.changes() != 1) {
-            self.fence();
-            return error.CorruptState;
-        }
-        self.database.exec("COMMIT;") catch |err| {
-            self.fence();
-            return err;
-        };
-        self.transaction = false;
+        if (try self.database.changes() != 1) return error.CorruptState;
+        try self.database.exec("COMMIT;");
+        self.batch = null;
         self.head = next;
         self.sealed_generation = null;
+        if (self.dispatching) |dispatch| self.held_sends.hold(dispatch.id);
         return next;
     }
     fn scalar(self: *Store, comptime sql: [:0]const u8) !u64 {
@@ -905,10 +1188,14 @@ pub const Store = struct {
     }
 
     pub fn putObject(self: *Store, bytes: []const u8) !state.Reference {
-        return self.putContent(.of(bytes));
+        return self.putBytes(.of(bytes), .fresh_digest);
     }
 
     pub fn putContent(self: *Store, content: Content) !state.Reference {
+        return self.putBytes(content, .supplied_digest);
+    }
+
+    fn putBytes(self: *Store, content: Content, comptime proof: Proof) !state.Reference {
         try self.writing();
         errdefer self.rollback();
         if (content.bytes.len != content.reference.bytes) return error.InvalidObject;
@@ -919,8 +1206,8 @@ pub const Store = struct {
                 this.bytes = this.bytes[target.len..];
             }
         }{ .bytes = content.bytes };
-        self.storeObject(content.reference, &source, .compared) catch |err| {
-            if (err == error.CorruptState and
+        self.storeObject(content.reference, &source, proof) catch |err| {
+            if (proof == .supplied_digest and err == error.CorruptState and
                 !std.mem.eql(u8, &digest(content.bytes), &content.reference.digest))
                 return error.InvalidObject;
             return err;
@@ -934,16 +1221,16 @@ pub const Store = struct {
     /// reference fails with InvalidObject. A failed acquisition rolls back the
     /// entire transaction.
     pub fn acquireObject(self: *Store, ref: state.Reference, source: anytype) !void {
-        return self.storeObject(ref, source, .hashed);
+        return self.storeObject(ref, source, .unverified_stream);
     }
 
-    const Duplicate = enum { compared, hashed };
+    const Proof = enum { fresh_digest, supplied_digest, unverified_stream };
 
     fn storeObject(
         self: *Store,
         ref: state.Reference,
         source: anytype,
-        comptime duplicate: Duplicate,
+        comptime proof: Proof,
     ) !void {
         try self.writing();
         errdefer self.rollback();
@@ -961,7 +1248,7 @@ pub const Store = struct {
             std.log.err("object blob cleanup failed: {s}", .{@errorName(err)});
         };
         if (blob.length() != ref.bytes) return error.CorruptState;
-        const hashed = inserted or duplicate == .hashed;
+        const hashed = proof == .unverified_stream or (proof == .supplied_digest and inserted);
         var hash: Sha256 = .init(.{});
         var buffer: [64 * 1024]u8 = undefined;
         var prior: [64 * 1024]u8 = undefined;
@@ -1049,13 +1336,15 @@ pub const Store = struct {
     /// Private occurrence lookup. Public artifact reads require a separate
     /// task/audience-bound artifact record, never a bare content digest.
     pub fn acquiredObject(self: *Store, a: std.mem.Allocator, id: Digest, limit: ?usize) ![]u8 {
-        const location = try self.objectLocation(
-            id,
-            if (limit) |maximum| @min(
-                maximum,
-                try self.database.blobLimit(),
-            ) else try self.database.blobLimit(),
-        );
+        const cacheable = !self.auditing_objects and !self.fenced;
+        const maximum = @min(limit orelse std.math.maxInt(usize), try self.database.blobLimit());
+        if (cacheable) {
+            if (self.object_cache.entries.get(id)) |saved| {
+                if (saved.len > maximum) return error.Capacity;
+                return a.dupe(u8, saved);
+            }
+        }
+        const location = try self.objectLocation(id, maximum);
         const bytes = try a.alloc(u8, location.bytes);
         errdefer a.free(bytes);
         var blob = try self.database.openBlob("objects", "body", location.row, false);
@@ -1074,6 +1363,7 @@ pub const Store = struct {
         closed = true;
         try blob.close();
         if (!std.mem.eql(u8, &digest(bytes), &id)) return self.corrupt();
+        if (cacheable) self.object_cache.remember(self.allocator, id, bytes);
         return bytes;
     }
     fn objectLocation(self: *Store, id: Digest, limit: ?usize) !struct { row: i64, bytes: usize } {
@@ -1240,7 +1530,7 @@ pub const Store = struct {
                 try this.store.retainValueDirect(V, ref, item);
             }
         }{ .store = self, .parent = parent };
-        try state.visitReferences(T, value, &sink);
+        try state.visitReferences(self.allocator, T, value, &sink);
     }
     fn retainEncoded(self: *Store, comptime T: type, parent: state.Reference) !void {
         const bytes = try self.object(self.allocator, parent, null);
@@ -1299,6 +1589,18 @@ pub const Store = struct {
         return try query.step() == .row;
     }
     pub fn taskBytes(self: *Store, a: std.mem.Allocator, id: state.TaskId) ![]u8 {
+        return self.readTask([]u8, a, id);
+    }
+
+    pub fn decodedTask(
+        self: *Store,
+        a: std.mem.Allocator,
+        id: state.TaskId,
+    ) !contracts.Decoded(state.Task) {
+        return self.readTask(contracts.Decoded(state.Task), a, id);
+    }
+
+    fn readTask(self: *Store, comptime T: type, a: std.mem.Allocator, id: state.TaskId) !T {
         var query = try self.database.prepare(
             "SELECT body,revision,terminal FROM tasks WHERE id=?",
             &.{.{ .blob = &id }},
@@ -1308,7 +1610,7 @@ pub const Store = struct {
         const bytes = try self.recordObject(a, try query.bytes(0));
         errdefer a.free(bytes);
         var decoded = try contracts.decodeOwned(state.Task, a, bytes);
-        defer decoded.deinit();
+        errdefer decoded.deinit();
         if (!std.mem.eql(
             u8,
             &decoded.value.id,
@@ -1317,7 +1619,12 @@ pub const Store = struct {
             decoded.value.revision != try query.integer(1) or
             @intFromBool(decoded.value.terminal()) != try query.integer(2))
             return error.CorruptState;
-        return bytes;
+        if (T == []u8) {
+            decoded.deinit();
+            return bytes;
+        }
+        a.free(bytes);
+        return decoded;
     }
     pub fn putRecord(
         self: *Store,
@@ -1351,6 +1658,8 @@ pub const Store = struct {
         );
         if (comptime std.mem.eql(u8, kind, "workspace_candidate"))
             @compileError("immutable candidate records are created once");
+        if (comptime turnRecord(kind))
+            @compileError("turn rows are replaced only through their writer");
         if (comptime std.mem.eql(u8, kind, "artifact") or
             std.mem.eql(u8, kind, "attempt") or
             std.mem.eql(u8, kind, "origin") or
@@ -1369,6 +1678,33 @@ pub const Store = struct {
             )) @compileError(
             "immutable native records are created once",
         );
+        return self.replaceRecord(T, kind, id, task, value);
+    }
+    fn turnRecord(comptime kind: []const u8) bool {
+        return std.mem.eql(u8, kind, "root_operation") or
+            std.mem.eql(u8, kind, "controller_residual") or
+            std.mem.eql(u8, kind, "workspace_work");
+    }
+    pub fn putTurnRecord(
+        self: *Store,
+        comptime T: type,
+        comptime kind: []const u8,
+        id: Digest,
+        task: state.TaskId,
+        value: T,
+    ) !void {
+        if (T != Record(kind)) @compileError("native record type/kind mismatch");
+        if (comptime !turnRecord(kind)) @compileError("only turn rows have a writer");
+        return self.replaceRecord(T, kind, id, task, value);
+    }
+    fn replaceRecord(
+        self: *Store,
+        comptime T: type,
+        comptime kind: []const u8,
+        id: Digest,
+        task: state.TaskId,
+        value: T,
+    ) !void {
         try self.writing();
         errdefer self.rollback();
         const body = try contracts.encodeOwned(T, self.allocator, value);
@@ -1414,6 +1750,62 @@ pub const Store = struct {
         defer query.deinit();
         if (try query.step() != .row) return null;
         return try self.recordObject(a, try query.bytes(0));
+    }
+    pub fn certification(self: *Store, a: std.mem.Allocator, kind: u8, id: []const u8) !?[]u8 {
+        var query = try self.database.prepare(
+            "SELECT body FROM certification WHERE kind=? AND id=?",
+            &.{ .{ .integer = kind }, .{ .blob = id } },
+        );
+        defer query.deinit();
+        if (try query.step() != .row) return null;
+        return try a.dupe(u8, try query.bytes(0));
+    }
+    pub inline fn putCertification(
+        self: *Store,
+        kind: u8,
+        id: []const u8,
+        body: []const u8,
+    ) !void {
+        if (kind == @backingInt(@import("certification.zig").Kind.request_stage) and id.len == 16)
+            try self.root_stages.put(self, id[0..16].*);
+        return self.putCertificationRow(kind, id, body);
+    }
+    fn putCertificationRow(self: *Store, kind: u8, id: []const u8, body: []const u8) !void {
+        try self.writing();
+        try self.database.run(
+            "INSERT OR REPLACE INTO certification VALUES(?,?,?)",
+            &.{ .{ .integer = kind }, .{ .blob = id }, .{ .blob = body } },
+        );
+    }
+    pub inline fn deleteCertification(self: *Store, kind: u8, id: []const u8) !void {
+        try self.deleteCertificationRow(kind, id);
+        if (kind == @backingInt(@import("certification.zig").Kind.request_stage) and id.len == 16)
+            self.root_stages.remove(self, id[0..16].*);
+    }
+    fn deleteCertificationRow(self: *Store, kind: u8, id: []const u8) !void {
+        try self.writing();
+        try self.database.run(
+            "DELETE FROM certification WHERE kind=? AND id=?",
+            &.{ .{ .integer = kind }, .{ .blob = id } },
+        );
+    }
+    pub fn certifications(self: *Store, a: std.mem.Allocator, kind: u8) ![]const []u8 {
+        var query = try self.database.prepare(
+            "SELECT body FROM certification WHERE kind=? ORDER BY id",
+            &.{.{ .integer = kind }},
+        );
+        defer query.deinit();
+        var rows: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (rows.items) |row| a.free(row);
+            rows.deinit(a);
+        }
+        while (try query.step() == .row) {
+            const body = try a.dupe(u8, try query.bytes(0));
+            errdefer a.free(body);
+            try rows.append(a, body);
+        }
+        return rows.toOwnedSlice(a);
     }
     pub fn taskIds(self: *Store, a: std.mem.Allocator, nonterminal: bool) ![]state.TaskId {
         var query = try self.database.prepare(
@@ -1531,7 +1923,7 @@ pub const Store = struct {
         try self.collectArchiveEvents(a, task_id, &events);
         try self.collectArchiveOperations(a, task_id, &operations);
         return .{
-            .version = 2,
+            .version = 4,
             .classification = .private,
             .profile = .offline_copy,
             .task = .{ .digest = digest(task_bytes), .bytes = task_bytes.len },
@@ -1541,6 +1933,12 @@ pub const Store = struct {
             .events = .{ .items = try events.toOwnedSlice(a) },
             .operations = .{ .items = try operations.toOwnedSlice(a) },
             .objects = .{ .items = &.{} },
+            .certification = .{
+                .hold = false,
+                .stages = .{ .items = &.{} },
+                .fences = .{ .items = &.{} },
+                .exposures = .{ .items = &.{} },
+            },
         };
     }
 
@@ -1626,7 +2024,7 @@ pub const Store = struct {
     ) !void {
         try self.writing();
         errdefer self.rollback();
-        self.invalidateIntegrity();
+        self.invalidateArchiveIndex();
         if (task.revision == 0 or
             task.revision > std.math.maxInt(i64) or
             try self.scalar("SELECT count(*) FROM tasks") != 0)
@@ -1745,6 +2143,7 @@ test "objects and immutable admission receipts commit together or disappear toge
     defer closeTestDatabase(db);
     try std.testing.expectError(error.AlreadyOpen, sqlite.Database.open(a, ":memory:", true));
     var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
     const receipt_bytes = try contracts.encodeOwned(state.Receipt, a, .{
         .id = @splat(1),
         .client_operation_id = .{ .bytes = "request-1" },
@@ -1796,8 +2195,7 @@ test "objects and immutable admission receipts commit together or disappear toge
             .blob = "changed receipt",
         }, .{ .blob = &digest(receipt_bytes) } }),
     );
-    // Deliberate corruption bypasses SQL update triggers via the low-level
-    // blob API, after explicitly invalidating custody above.
+    store.invalidateIntegrity();
     const receipt_location = try store.objectLocation(digest(receipt_bytes), null);
     var corrupted = try db.openBlob("objects", "body", receipt_location.row, true);
     try corrupted.write(&.{receipt_bytes[0] ^ 1}, 0);
@@ -1831,6 +2229,7 @@ test "file-backed objects cross former allocation limits and retain chunk integr
     var references: [sizes.len]state.Reference = undefined;
     try writeLargeObjects(a, path, bytes, &sizes, &references);
     try readLargeObjects(a, path, bytes, &sizes, &references);
+    try reopenCorruptObject(a, path, bytes);
 }
 
 test "actual SQLite storage exhaustion rolls back unpublished objects" {
@@ -1838,6 +2237,7 @@ test "actual SQLite storage exhaustion rolls back unpublished objects" {
     const db = try sqlite.Database.open(a, ":memory:", true);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
     // Lower SQLite's actual page limit only for this fault-injection fixture.
     try db.exec("PRAGMA max_page_count=32;");
     const bytes = try a.alloc(u8, 256 * 1024);
@@ -1863,6 +2263,7 @@ test "putContent reports a misnamed reference as InvalidObject and a corrupt row
     const db = try sqlite.Database.open(a, ":memory:", true);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
     const bytes = "content named by its own digest";
     const resident = "resident object of equal length";
     try std.testing.expectEqual(bytes.len, resident.len);
@@ -1912,9 +2313,13 @@ test "integrity epochs survive owner appends but require each committed head to 
     const db = try sqlite.Database.open(a, ":memory:", true);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
     try std.testing.expectError(error.InvalidState, store.publicationEpoch());
     try store.confirmSealed(store.head);
     const epoch = try store.publicationEpoch();
+    var facts: std.AutoHashMapUnmanaged(u8, u64) = .empty;
+    defer facts.deinit(a);
+    try store.rememberValidation(a, &facts, 1);
     for (0..3) |_| {
         try store.begin();
         try std.testing.expectError(error.InvalidState, store.publicationEpoch());
@@ -1930,9 +2335,15 @@ test "integrity epochs survive owner appends but require each committed head to 
     }
     try store.begin();
     _ = try store.putObject("unpublished descendant");
+    try store.rememberValidation(a, &facts, 1);
+    try store.rememberValidation(a, &facts, 2);
+    try std.testing.expect(store.acceptsValidation(facts.get(2)));
     store.rollback();
+    try std.testing.expect(store.acceptsValidation(facts.get(1)));
+    try std.testing.expect(!store.acceptsValidation(facts.get(2)));
     try std.testing.expectEqual(epoch, try store.publicationEpoch());
     store.invalidateIntegrity();
+    try std.testing.expect(!store.acceptsValidation(facts.get(1)));
     try std.testing.expectEqual(epoch + 1, store.integrity_epoch);
     try std.testing.expectError(error.InvalidState, store.publicationEpoch());
     store.fence();
@@ -1958,6 +2369,7 @@ test "projection snapshots exclude writes and release on success rejection and a
     const db = try sqlite.Database.open(a, path, true);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
     try store.begin();
     const ref = try store.putObject("retained");
     _ = try store.commit("fixture");
@@ -1993,6 +2405,7 @@ test "projection invalidation prevents returning a usable result" {
     const db = try sqlite.Database.open(a, ":memory:", true);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
     const binding: @import("registry.zig").ProjectionBinding = .{
         .task = @splat(9),
         .tenant = "tenant",
@@ -2041,6 +2454,7 @@ test "external SQLite commits fence both validation reuse and the next write tra
         const db = try sqlite.Database.open(a, path, true);
         defer closeTestDatabase(db);
         var store = try Store.init(a, db, true, @splat(7));
+        defer store.deinit();
         try store.confirmSealed(store.head);
         const epoch = try store.publicationEpoch();
         // A second raw connection deliberately violates namespace ownership.
@@ -2087,6 +2501,30 @@ test "external SQLite commits fence both validation reuse and the next write tra
     }
 }
 
+test "a fenced store's connection reads and rolls back but makes nothing durable" {
+    const a = std.testing.allocator;
+    const db = try sqlite.Database.open(a, ":memory:", true);
+    defer closeTestDatabase(db);
+    var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
+    const staged: Digest = @splat(3);
+    const later: Digest = @splat(4);
+    const insert = "INSERT INTO unsealed_dispatches(attempt) VALUES(?)";
+    try db.exec("BEGIN IMMEDIATE;");
+    try db.run(insert, &.{.{ .blob = &staged }});
+    store.fence();
+    try std.testing.expectError(error.StorageUnavailable, db.exec("COMMIT;"));
+    try std.testing.expectError(error.StorageUnavailable, db.run(insert, &.{.{ .blob = &later }}));
+    try db.exec("ROLLBACK;");
+    try std.testing.expect(!db.inTransaction());
+    try std.testing.expectError(error.StorageUnavailable, db.run(insert, &.{.{ .blob = &later }}));
+    try std.testing.expectError(error.StorageUnavailable, db.exec(
+        "DELETE FROM unsealed_dispatches; DELETE FROM certification;",
+    ));
+    try std.testing.expect(!try store.dispatchWasUnsealed(staged));
+    try std.testing.expect(!try store.dispatchWasUnsealed(later));
+}
+
 fn retentionFixtureTask(reference: state.Reference) state.Task {
     var task = std.mem.zeroes(state.Task);
     task.id = @splat(2);
@@ -2104,6 +2542,7 @@ test "typed host roots retain exact dependencies including uninterpreted capture
     const db = try sqlite.Database.open(a, ":memory:", true);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
     try store.begin();
     const input = try store.putObject("opaque fixture input");
     const raw = try store.putObject("\xff\x00not an interpretable provider response");
@@ -2171,6 +2610,7 @@ test "occurrence codec retains its digest-only acquired reply" {
     const db = try sqlite.Database.open(a, ":memory:", true);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
     try store.begin();
     const input = try store.putObject("request");
     const reply = try store.putObject("reply");
@@ -2196,6 +2636,7 @@ test "registered projection codecs retain nominal references and roll back incom
     const db = try sqlite.Database.open(a, ":memory:", true);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
     try store.begin();
     const child = try store.putObject("retained context history");
     const nominal: Codec.Ref = .{ .digest = child.digest, .bytes = child.bytes };
@@ -2244,14 +2685,14 @@ test "old state formats require a fresh namespace without rewriting old records"
     );
     const namespace: Digest = @splat(7);
     try db.run(
-        "INSERT INTO meta VALUES(1,11,?,0,?,?)",
+        "INSERT INTO meta VALUES(1,34,?,0,?,?)",
         &.{ .{ .blob = &namespace }, .{ .blob = &namespace }, .{ .blob = &namespace } },
     );
     try std.testing.expectError(error.UnsupportedStateFormat, Store.init(a, db, false, namespace));
     var query = try db.prepare("SELECT format FROM meta WHERE singleton=1", &.{});
     defer query.deinit();
     try std.testing.expectEqual(.row, try query.step());
-    try std.testing.expectEqual(@as(i64, 11), try query.integer(0));
+    try std.testing.expectEqual(@as(i64, 34), try query.integer(0));
     var tables = try db.prepare("SELECT count(*) FROM sqlite_schema WHERE type='table'", &.{});
     defer tables.deinit();
     try std.testing.expectEqual(.row, try tables.step());
@@ -2267,6 +2708,7 @@ test "cold retention audit rejects missing dependencies and corrupt bodies" {
         const db = try sqlite.Database.open(a, ":memory:", true);
         defer closeTestDatabase(db);
         var store = try Store.init(a, db, true, @splat(9));
+        defer store.deinit();
         try store.begin();
         const input = try store.putObject("shared immutable input");
         const task = retentionFixtureTask(input);
@@ -2306,6 +2748,58 @@ test "cold retention audit rejects missing dependencies and corrupt bodies" {
     }
 }
 
+test "a warm retention audit reads the stored body even for a cached task" {
+    const a = std.testing.allocator;
+    var handlers = try @import("registry.zig").Registry.init(a, &.{});
+    defer handlers.deinit();
+    const db = try sqlite.Database.open(a, ":memory:", true);
+    defer closeTestDatabase(db);
+    var store = try Store.init(a, db, true, @splat(9));
+    defer store.deinit();
+    try store.begin();
+    const task = retentionFixtureTask(try store.putObject("shared immutable input"));
+    try store.putTask(task, null);
+    try store.confirmSealed(try store.commit("cache fixture"));
+    const first = try store.taskBytes(a, task.id);
+    defer a.free(first);
+    try db.exec("DROP TRIGGER retained_object_immutable");
+    try db.exec(
+        "UPDATE objects SET body=zeroblob(length(body)) WHERE digest IN (SELECT body FROM tasks)",
+    );
+    const cached = try store.taskBytes(a, task.id);
+    defer a.free(cached);
+    try std.testing.expectEqualSlices(u8, first, cached);
+    try std.testing.expectError(error.CorruptState, store.auditRetention(handlers, @splat(0)));
+    try std.testing.expect(store.fenced);
+    try std.testing.expectEqual(0, store.object_cache.entries.count());
+}
+
+test "fresh and duplicate byte slices each hash once and a rolled back read is evicted" {
+    const a = std.testing.allocator;
+    const db = try sqlite.Database.open(a, ":memory:", true);
+    defer closeTestDatabase(db);
+    var store = try Store.init(a, db, true, @splat(9));
+    defer store.deinit();
+    const body = "counted object bytes";
+    const observation = @import("protean_content").observation;
+    observation.watch(&.{body});
+    defer observation.watch(&.{});
+    try store.begin();
+    const reference = try store.putObject(body);
+    try std.testing.expectEqual(1, observation.observed(0));
+    try std.testing.expectEqual(reference, try store.putObject(body));
+    try std.testing.expectEqual(2, observation.observed(0));
+    for (0..2) |_| {
+        const bytes = try store.object(a, reference, null);
+        defer a.free(bytes);
+        try std.testing.expectEqualStrings(body, bytes);
+    }
+    try std.testing.expectEqual(3, observation.observed(0));
+    try std.testing.expectError(error.Capacity, store.acquiredObject(a, reference.digest, 1));
+    store.rollback();
+    try std.testing.expectError(error.MissingArtifact, store.object(a, reference, null));
+}
+
 fn closeTestDatabase(db: *sqlite.Database) void {
     db.close() catch |err| {
         std.log.err("test database close failed: {s}", .{@errorName(err)});
@@ -2326,6 +2820,7 @@ fn writeLargeObjects(
     const db = try sqlite.Database.open(a, path, true);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
     try std.testing.expect(try db.blobLimit() > fixture_bytes);
     try std.testing.expect(
         try store.scalar("PRAGMA max_page_count") > 256 * 1024 * 1024 / 4096,
@@ -2372,6 +2867,7 @@ fn readLargeObjects(
     const db = try sqlite.Database.open(a, path, false);
     defer closeTestDatabase(db);
     var store = try Store.init(a, db, false, @splat(7));
+    defer store.deinit();
     for (sizes, references) |size, reference| {
         const actual = try store.object(a, reference, fixture_bytes);
         defer a.free(actual);
@@ -2400,11 +2896,17 @@ fn readLargeObjects(
     try std.testing.expectError(error.CorruptState, store.object(a, largest, fixture_bytes));
     try std.testing.expect(store.fenced);
     try std.testing.expectError(error.StorageUnavailable, store.begin());
+}
+
+fn reopenCorruptObject(a: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
     // Reopening does not make corrupt bytes valid: duplicate admission
     // still checks the entire stored object before trusting it.
-    store = try Store.init(a, db, false, @splat(7));
+    const db = try sqlite.Database.open(a, path, false);
+    defer closeTestDatabase(db);
+    var store = try Store.init(a, db, false, @splat(7));
+    defer store.deinit();
     try store.begin();
-    try std.testing.expectError(error.CorruptState, store.putObject(bytes[0..fixture_bytes]));
+    try std.testing.expectError(error.CorruptState, store.putObject(bytes));
     store.rollback();
 }
 
@@ -2575,4 +3077,101 @@ fn checkProjectionFailures(
             }
         }
     }
+}
+
+test "record digests match the Horos record encoding hashed by std, including declared tag values" {
+    const data = @import("horos_data");
+    const evaluator = @import("protean_evaluator");
+    const Driver = evaluator.Driver;
+    const Oracle = struct {
+        fn expect(comptime T: type, value: T) !void {
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            var writer: data.wire.Writer = .{ .hasher = &hash };
+            try data.record.writeAlloc(T, std.testing.allocator, value, &writer);
+            try std.testing.expectEqual(hash.finalResult(), evaluator.recordDigest(T, value));
+        }
+    };
+    const Control = data.invocation.Control;
+    const repeated: [1031]u8 = @splat(0x5a);
+    for ([_][]const u8{ "", "reply bytes", repeated[0..200], &repeated }) |bytes| {
+        try Oracle.expect(Control, .{ .reply = bytes });
+        try Oracle.expect(Control, .{ .cancel = .{ .text = bytes } });
+        try Oracle.expect(Control, .{ .cancel = .{ .bytes = bytes } });
+    }
+    try Oracle.expect(Control, .none);
+    try Oracle.expect(Control, .resume_yield);
+    const Wide = enum(u64) { a = 127, b = 128, c = 16383, d = 16384, e = std.math.maxInt(u64) };
+    inline for (comptime std.enums.values(Wide)) |tag| try Oracle.expect(Wide, tag);
+    const Open = enum(u8) { first = 255, second = 1, _ };
+    for ([_]Open{ .first, .second, @fromBackingInt(128) }) |tag| try Oracle.expect(Open, tag);
+    const Tag = enum(u16) { later = 300, earlier = 2 };
+    const Tagged = union(Tag) { later: []const u8, earlier: u64 };
+    try Oracle.expect(Tagged, .{ .later = "payload" });
+    try Oracle.expect(Tagged, .{ .earlier = 1 << 40 });
+    const Fact = @import("tasks/types.zig").CompilerFact;
+    const Reference = state.Reference;
+    const Context = struct { execution: Driver.Segment, guest_work: u64, outcome: Reference };
+    const naturals = [_]u64{ 0, 1, 127, 128, 16383, 16384, 1 << 40, std.math.maxInt(u64) };
+    for (naturals, 0..) |count, index| {
+        const segment: Driver.Segment = .{
+            .input = .{ .digest = @splat(1), .bytes = count },
+            .image = .{ .digest = @splat(2), .bytes = naturals[naturals.len - 1 - index] },
+            .runtime = @splat(3),
+            .initial = index % 2 == 0,
+            .control = @splat(4),
+            .quantum = count,
+        };
+        try Oracle.expect(Driver.Segment, segment);
+        try Oracle.expect(Context, .{
+            .execution = segment,
+            .guest_work = count,
+            .outcome = .{ .digest = @splat(5), .bytes = count },
+        });
+        inline for (comptime std.enums.values(@FieldType(Fact, "kind"))) |kind| {
+            try Oracle.expect(Fact, .{
+                .kind = kind,
+                .input = .{ .digest = @splat(6), .bytes = count },
+                .output = .{ .digest = @splat(7), .bytes = count },
+                .context = @splat(@truncate(index)),
+            });
+        }
+    }
+    for ([_][]const u8{ "", "abc", &repeated }) |bytes| {
+        const named = evaluator.referenceOf(bytes);
+        var expected: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &expected, .{});
+        try std.testing.expectEqual(expected, named.digest);
+        try std.testing.expectEqual(bytes.len, named.bytes);
+    }
+}
+
+fn testBatchHead(labels: []const []const u8) !Head {
+    const a = std.testing.allocator;
+    const db = try sqlite.Database.open(a, ":memory:", true);
+    defer closeTestDatabase(db);
+    var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
+    try store.confirmSealed(store.head);
+    for (labels) |label| {
+        try store.begin();
+        try store.stage(label);
+        try std.testing.expectEqual(0, store.head.generation);
+        try std.testing.expectError(error.InvalidState, store.confirmSealed(store.head));
+        try std.testing.expectError(error.InvalidState, store.publicationEpoch());
+    }
+    const head = try store.flush();
+    try std.testing.expectEqual(1, head.generation);
+    try store.confirmSealed(head);
+    return head;
+}
+
+test "each durable generation binds the order and boundaries of its transitions" {
+    const head = try testBatchHead(&.{ "ab", "c" });
+    const regrouped = try testBatchHead(&.{ "a", "bc" });
+    const reordered = try testBatchHead(&.{ "c", "ab" });
+    try std.testing.expectEqual(head, try testBatchHead(&.{ "ab", "c" }));
+    try std.testing.expectEqual(head.parent, regrouped.parent);
+    try std.testing.expectEqual(head.parent, reordered.parent);
+    try std.testing.expect(!contracts.eql(head.digest, regrouped.digest));
+    try std.testing.expect(!contracts.eql(head.digest, reordered.digest));
 }
