@@ -414,6 +414,5 @@ try {
   process.exitCode = 1;
 } finally {
   lease?.release();
-  console.log('Passed', passed, 'groups, skipped', skipped, 'in', seconds(performance.now() - origin),
-    'since zig build started');
+  console.log('Passed', passed, 'groups, skipped', skipped, 'in', seconds(performance.now() - origin));
 }

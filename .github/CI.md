@@ -93,7 +93,7 @@ and finish is appended to the file `PROTEAN_QUALIFICATION_PROGRESS` names,
 which the job prints as it grows, so a job stopped by its time limit still shows
 which tests ran and for how long.
 
-Every job restores the dependency archives `setup` authenticates (the Kosmos
+Build jobs restore the dependency archives `setup` authenticates (the Kosmos
 and Horos packages and the source archives). Their cache key carries the host
 target, `linux-x86_64`, and the hash of `build.zig.zon` and both lock files; a
 job without an exact match restores the newest archives for the same host
@@ -106,6 +106,9 @@ fetches both packages, so the saved set is complete. No compiler cache or
 attempt the gate accepts every run job uses the builds of that attempt.
 `--prebuilt` also refuses outputs that `--build-only` did not finish for the
 same commit.
+Run jobs invoke the Node qualification runner directly on the downloaded builds.
+It checks their commit and enforces the same test selection and time budget.
+Starting the runner requires no Zig package downloads.
 
 | Lane | Build job | Run job | Checks |
 | --- | --- | --- | --- |
