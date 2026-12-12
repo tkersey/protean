@@ -548,7 +548,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (command == .cancel and turn_verdict.Verdict.plan(decided, .reopen) == .abandons) {
                 var task = parent;
                 try turn_verdict.abandon(&task, .{ .residual = &value });
-                Scheduling.unpace(self, subject);
+                try Lifecycle.dropTurn(self, subject);
             }
             try store(self).begin();
             defer store(self).rollback();
@@ -583,6 +583,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .command = command,
                 } },
             );
+            if (value.execution_revision != execution) Scheduling.unpace(self, subject);
             if (value.schedule == .parked) subjectRemove(self, subject) else {
                 Scheduling.claim(self, task_id);
             }

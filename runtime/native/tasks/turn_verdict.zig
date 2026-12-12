@@ -1369,7 +1369,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
 
         pub fn cancelAbandons(self: *Self, parent: state.Task, value: *workspace.Work) !bool {
-            if (value.outer_operation == null) return false;
+            if (value.cut == null) return false;
             const input: Input = .{ .cancel_command = true };
             const scoped = try current(self, parent, .{ .work = value }, input);
             return Verdict.plan(scoped, .reopen) == .abandons;

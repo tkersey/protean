@@ -316,7 +316,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn dropTurn(self: *Self, subject: workspace.Subject) !void {
             const held = if (self.active) |active|
-                active.turn != null and task_types.owns(active, subject)
+                (active.turn != null or active.root_control != null) and
+                    task_types.owns(active, subject)
             else
                 false;
             if (held) return endActive(self, .discard);

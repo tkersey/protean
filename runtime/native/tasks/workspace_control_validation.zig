@@ -207,10 +207,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const issued = ctx.command orelse return ctx.refusalAbandoned(before, 0);
                     if (issued == .pump) return ctx.refusalAbandoned(before, 1);
                     if (issued != .control or issued.control.command != .cancel) return false;
-                    if (before.outer_operation == null) return false;
                     const control = issued.control;
                     const record = try ctx.cutOf(before) orelse
-                        return try ctx.cancelAbandoned(before, control);
+                        return before.outer_operation != null and
+                            try ctx.cancelAbandoned(before, control);
                     const facts: turn_verdict.Facts =
                         .{ .cancelling = true, .cancel = record.cancel };
                     if (turn_verdict.Verdict.validate(record, facts, .reopen) != .abandons)

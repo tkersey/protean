@@ -5592,6 +5592,37 @@ fn refusedPackagedCancel(fixture: anytype) !void {
     try std.testing.expectEqual(.cancelled, ended.outcome_kind);
     try std.testing.expectEqual(1, refusals.fired);
     try service.validateWorkspace(a, task);
+    try cancelUnsuspendedWork(service, a, validated);
+}
+
+fn cancelUnsuspendedWork(service: anytype, a: std.mem.Allocator, validated: anytype) !void {
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "unsuspended-work")).id;
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+    try pumpQuantum(service, a, task, id, "unsuspended-pump", 65536);
+    const work = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(1, refusals.fired);
+    try std.testing.expectEqual(.transient, work.cut.?.class.?);
+    try std.testing.expect(work.outer_operation == null and !work.cut.?.cancel);
+    _ = try service.workspaceControl(
+        a,
+        "unsuspended-cancel",
+        task,
+        id,
+        work.execution_revision,
+        work.control_revision,
+        .{ .cancel = .{ .bytes = "stop" } },
+    );
+    const row = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(work.control_revision + 1, row.control_revision);
+    try std.testing.expectEqual(work.execution_revision + 1, row.execution_revision);
+    try std.testing.expect(contracts.eql(work.checkpoint, row.checkpoint));
+    try std.testing.expect(row.outer_operation == null and row.cut == null);
+    try std.testing.expect(row.cancellation != null and !row.cancellation_applied);
+    try std.testing.expectEqual(.queued, row.schedule);
+    try service.validateWorkspace(a, task);
 }
 
 fn expectAbandonedWork(refused: native.workspace.Work, abandoned: native.workspace.Work) !void {
@@ -17255,6 +17286,7 @@ pub const ReconstructionCase = enum {
     residual_outer,
     residual_refused,
     residual_refused_cancel,
+    residual_retry_cancel,
     residual_refused_cleanup,
     residual_refused_record,
     residual_refused_retire,
@@ -17282,6 +17314,10 @@ test "WORK-C07 a controller residual refused at its cut blocks with its refusal"
 
 test "WORK-C07 a cancel abandons a controller residual's refused turn" {
     try reconstructionContinuity(null, .residual_refused_cancel);
+}
+
+test "WORK-C07 a cancel discards a suspended retry of a residual reply" {
+    try reconstructionContinuity(null, .residual_retry_cancel);
 }
 
 test "WORK-C07 a task cancel cleans up a controller residual refused at its cut" {
@@ -20730,6 +20766,7 @@ fn refusedResidualTarget(fixture: anytype, frame: std.mem.Allocator) !?[32]u8 {
     switch (fixture.scenario) {
         .residual_refused,
         .residual_refused_cancel,
+        .residual_retry_cancel,
         .residual_refused_cleanup,
         .residual_refused_blocked_cleanup,
         => {},
@@ -20749,6 +20786,8 @@ fn refusedResidualTarget(fixture: anytype, frame: std.mem.Allocator) !?[32]u8 {
 
 fn reconstructionRefusedResidual(fixture: anytype, frame: std.mem.Allocator) !void {
     const id = try refusedResidualTarget(fixture, frame) orelse return;
+    if (fixture.scenario == .residual_retry_cancel)
+        return cancelResidualRetry(fixture, frame, id);
     const refusals = native.evaluator.refusals();
     defer refusals.* = .{};
     refusals.* = .{ .cause = .producer, .times = std.math.maxInt(u32) };
@@ -20971,6 +21010,7 @@ fn refusedResidualCase(scenario: ReconstructionCase) bool {
     return switch (scenario) {
         .residual_refused,
         .residual_refused_cancel,
+        .residual_retry_cancel,
         .residual_refused_cleanup,
         .residual_refused_record,
         .residual_refused_retire,
@@ -20980,6 +21020,49 @@ fn refusedResidualCase(scenario: ReconstructionCase) bool {
         => true,
         else => false,
     };
+}
+
+fn cancelResidualRetry(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
+    const service = fixture.service;
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+    try s6cPumpResidual(fixture, frame, id, 1);
+    const Residual = native.testing.state.ControllerResidual;
+    const kind = "controller_residual";
+    const before = try reconstructionRecord(Residual, fixture, frame, kind, id);
+    try std.testing.expectEqual(.transient, before.cut.?.class.?);
+    try std.testing.expect(!before.cut.?.cancel and before.current_occurrence != null);
+    service.roots.pace(1);
+    const subjects = service.runnable.items(.subject);
+    for (subjects, service.runnable.items(.until), 0..) |item, *until, index| {
+        if (item.residual == null or !contracts.eql(item.residual.?, id)) continue;
+        service.runnable_cursor = index;
+        until.* = 0;
+        break;
+    } else return error.MissingRetry;
+    try std.testing.expectEqual(.progressed, try service.pump(frame));
+    const retry = service.active orelse return error.MissingRetry;
+    try std.testing.expect(retry.subject == .residual and retry.advanced);
+    try std.testing.expect(retry.root_control != null);
+    try std.testing.expectEqual(id, retry.subject.residual);
+    const expected: contracts.workspace.Expected = .{
+        .work = try workspaceRef(frame, .residual, id),
+        .execution_revision = before.execution_revision,
+        .control_revision = before.control_revision,
+    };
+    const reply = try service.workspaceCommand(frame, "retry-stop", fixture.task, .{
+        .work = .{ .cancel = .{ .expected = expected, .reason = .{ .bytes = "stop" } } },
+    });
+    try std.testing.expect(reply.disposition != .rejected);
+    _ = try service.placementCut(frame, .{ .task = fixture.task });
+    const after = try reconstructionRecord(Residual, fixture, frame, kind, id);
+    try std.testing.expectEqual(before.execution_revision + 1, after.execution_revision);
+    try std.testing.expectEqual(before.control_revision + 1, after.control_revision);
+    try std.testing.expect(after.cut == null and after.outer_operation == null);
+    try std.testing.expectEqualDeep(before.current_occurrence, after.current_occurrence);
+    try service.validateWorkspace(frame, fixture.task);
+    fixture.progress.residual_refused = true;
 }
 
 fn reconstructionRefusedCancel(
