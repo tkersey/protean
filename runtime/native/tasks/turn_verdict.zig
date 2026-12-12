@@ -462,13 +462,26 @@ const CutPosition = struct {
 const Staged = struct {
     settlement: ?evaluator.Settlement,
     settling: ?evaluator.Settling,
+    origin: ?certification.ReservedOrigin = null,
 
     const none: Staged = .{ .settlement = null, .settling = null };
+
+    fn prepare(staged: *Staged, owner: ?*certification.Owner, driver: *evaluator.Driver) !void {
+        const settlement = staged.settlement orelse return;
+        const certifier = owner orelse return;
+        staged.origin = try certifier.registerSettlement(settlement, driver.source());
+    }
+
+    fn deinit(staged: Staged) void {
+        if (staged.origin) |held| held.deinit();
+        if (staged.settlement) |held| if (staged.settling) |owner| owner.free(held);
+    }
 
     fn stage(staged: Staged, owner: ?*certification.Owner) !void {
         const settlement = staged.settlement orelse return;
         const held = staged.settling orelse return;
         const certifier = owner orelse return;
+        if (staged.origin) |origin| try origin.bind(certifier);
         try certifier.settleIn(held.subject, held.revision, settlement, held.image);
     }
 };
@@ -1011,12 +1024,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.scheduling.fence_decided = true;
             store(self).rollback();
             const driver = self.active.?.driver.driverOf();
-            const staged: Staged = .{
+            var staged: Staged = .{
                 .settlement = value.settlement,
                 .settling = driver.settling(),
             };
-            defer if (staged.settlement) |held| if (staged.settling) |owner| owner.free(held);
-            settleFirst(self, driver, staged) catch |err| {
+            defer staged.deinit();
+            settleFirst(self, driver, &staged) catch |err| {
                 self.namespace.fence();
                 return err;
             };
@@ -1031,9 +1044,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return error.PublicationRefused;
         }
 
-        fn settleFirst(self: *Self, driver: *evaluator.Driver, staged: Staged) !void {
-            if (staged.settlement) |held| if (self.certifier) |owner|
-                try owner.registerSettlement(held, driver.source());
+        fn settleFirst(self: *Self, driver: *evaluator.Driver, staged: *Staged) !void {
+            try staged.prepare(self.certifier, driver);
             try Lifecycle.endActive(self, .discard);
             if (staged.settlement == null or self.certifier == null) return;
             try store(self).begin();
@@ -1067,11 +1079,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Outcome {
             const driver = self.active.?.driver.driverOf();
             const revision_now = try driver.outerRevision();
-            const staged: Staged = .{
+            var staged: Staged = .{
                 .settlement = value.settlement,
                 .settling = driver.settling(),
             };
-            defer if (staged.settlement) |held| if (staged.settling) |owner| owner.free(held);
+            defer staged.deinit();
             {
                 var lifted = try self.task(a, subject.task);
                 defer lifted.deinit();
@@ -1080,11 +1092,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return err;
                 };
             }
-            if (staged.settlement) |held| if (self.certifier) |owner|
-                owner.registerSettlement(held, driver.source()) catch |err| {
-                    self.namespace.fence();
-                    return err;
-                };
+            staged.prepare(self.certifier, driver) catch |err| {
+                self.namespace.fence();
+                return err;
+            };
             Lifecycle.endActive(self, .discard) catch |err| {
                 self.namespace.fence();
                 return err;

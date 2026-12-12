@@ -729,6 +729,32 @@ pub const Origin = extern struct {
     }
 };
 
+pub const ReservedOrigin = struct {
+    allocator: std.mem.Allocator,
+    artifact: state.Digest,
+    image: kosmos.Capsule.Reference,
+    runtime: union(enum) { stored: state.Reference, encoded: []u8 },
+
+    pub fn deinit(self: ReservedOrigin) void {
+        if (self.runtime == .encoded) self.allocator.free(self.runtime.encoded);
+    }
+
+    pub fn bind(self: ReservedOrigin, owner: *Owner) !void {
+        const runtime = switch (self.runtime) {
+            .stored => |ref| ref,
+            .encoded => |bytes| try owner.namespace.store.putObject(bytes),
+        };
+        const id = Origin.id(self.artifact, self.image.digest);
+        try owner.put(.origin, &id, Origin{
+            .artifact = self.artifact,
+            .image = self.image.digest,
+            .image_bytes = self.image.bytes,
+            .runtime = runtime.digest,
+            .runtime_bytes = runtime.bytes,
+        });
+    }
+};
+
 pub const Statistics = struct {
     pairs: u64 = 0,
     publications: u64 = 0,
@@ -1405,9 +1431,15 @@ pub const Owner = struct {
         try self.record(subject, revision, pair, .unobserved, arrival, image, .refusal, null);
     }
 
-    pub fn registerSettlement(self: *Owner, settlement: evaluator.Refusal, source: Source) !void {
-        if (settlement != .captured) return;
-        _ = try self.register(settlement.captured.pair.artifact, source);
+    pub fn registerSettlement(
+        self: *Owner,
+        settlement: evaluator.Refusal,
+        source: Source,
+    ) !?ReservedOrigin {
+        if (settlement != .captured) return null;
+        const artifact = settlement.captured.pair.artifact;
+        if (try self.register(artifact, source)) return null;
+        return self.reserveOrigin(artifact, source);
     }
 
     pub fn keyIssuer(self: *const Owner) u64 {
@@ -1593,31 +1625,37 @@ pub const Owner = struct {
     }
 
     pub fn bindOrigin(self: *Owner, artifact: state.Digest, source: Source) !void {
-        const id = Origin.id(artifact, source.image.digest);
-        const store = &self.namespace.store;
-        if (try store.certification(self.allocator, @backingInt(Kind.origin), &id)) |bytes|
-            return self.allocator.free(bytes);
-        const runtime = store.objectReference(artifact, null) catch |err| switch (err) {
-            error.MissingArtifact => try self.storeRuntime(source.prepared),
-            else => return err,
-        };
-        try self.put(.origin, &id, Origin{
-            .artifact = artifact,
-            .image = source.image.digest,
-            .image_bytes = source.image.bytes,
-            .runtime = runtime.digest,
-            .runtime_bytes = runtime.bytes,
-        });
+        const held = try self.reserveOrigin(artifact, source) orelse return;
+        defer held.deinit();
+        try held.bind(self);
     }
 
-    fn storeRuntime(self: *Owner, prepared: kosmos.Prepared) !state.Reference {
+    fn reserveOrigin(self: *Owner, artifact: state.Digest, source: Source) !?ReservedOrigin {
+        const id = Origin.id(artifact, source.image.digest);
+        const store = &self.namespace.store;
+        if (try store.certification(self.allocator, @backingInt(Kind.origin), &id)) |bytes| {
+            self.allocator.free(bytes);
+            return null;
+        }
+        return .{
+            .allocator = self.allocator,
+            .artifact = artifact,
+            .image = source.image,
+            .runtime = if (store.objectReference(artifact, null)) |ref|
+                .{ .stored = ref }
+            else |err| switch (err) {
+                error.MissingArtifact => .{ .encoded = try self.encodeRuntime(source.prepared) },
+                else => return err,
+            },
+        };
+    }
+
+    fn encodeRuntime(self: *Owner, prepared: kosmos.Prepared) ![]u8 {
         const runtime = try self.host.retainRuntime(prepared);
         defer self.host.releaseRuntime(runtime) catch |err| {
             std.log.err("certification runtime release failed: {s}", .{@errorName(err)});
         };
-        const code = try self.host.encodeRuntime(runtime, self.allocator);
-        defer self.allocator.free(code);
-        return self.namespace.store.putObject(code);
+        return self.host.encodeRuntime(runtime, self.allocator);
     }
 
     pub const Stored = struct { runtime: []u8, image: []u8 };
@@ -2872,7 +2910,8 @@ pub const Owner = struct {
             counters.base_publications +|= 1;
             return self.put(.report, Report.id, counters);
         };
-        if (certified.attempt != null) _ = try self.register(certified.pair.artifact, source);
+        if (certified.attempt != null and !try self.register(certified.pair.artifact, source))
+            try self.bindOrigin(certified.pair.artifact, source);
         try self.record(
             subject,
             revision,

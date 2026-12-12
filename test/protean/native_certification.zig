@@ -1388,9 +1388,11 @@ test "native_certification. an adaptive refusal whose key a writer clears keeps 
     const settlement = driver.rejected(publication.certified) orelse return error.ExpectedRefusal;
     defer settling.free(settlement);
     try std.testing.expect(settlement == .captured);
-    try owner.registerSettlement(settlement, driver.source());
+    const origin = try owner.registerSettlement(settlement, driver.source());
+    defer if (origin) |held| held.deinit();
     try driver.discard();
     try namespace.store.begin();
+    if (origin) |held| try held.bind(owner);
     try owner.settleIn(omitted_subject, 1, settlement, settling.image);
     try namespace.commit("certification.refusal");
     const key = (try owner.ledger(omitted_subject.task)).outstanding;
@@ -3636,6 +3638,70 @@ fn checkStageChanges(
 
 const omitted_subject: certification.Subject = .{ .task = @splat(47), .work = @splat(92) };
 
+fn pinnedOrigin(service: anytype, guest: *evaluator.Program, refusal: bool) !void {
+    const a = std.testing.allocator;
+    const owner = service.certifier.?;
+    owner.hold = true;
+    try pinProgramSlots(service);
+    const input = try contracts.encodeOwned(Types.Input, a, text("pinned"));
+    defer a.free(input);
+    const driver = try evaluator.Driver.start(
+        a,
+        guest,
+        .{ .initial_args = input },
+        service.execution(omitted_subject, 1),
+    );
+    defer expectCleanup(driver.destroy());
+    errdefer if (driver.live()) expectCleanup(driver.discard());
+    const publication = try driver.drive(a, .none, 256);
+    defer a.free(publication.outcome);
+    const used = publication.certified orelse return error.MissingPair;
+    const attempt = used.attempt orelse return error.MissingAttempt;
+    const source = driver.source();
+    const artifact = used.pair.artifact;
+    try std.testing.expect(!try owner.register(artifact, source));
+    const ns = service.namespace;
+    defer ns.store.rollback();
+    if (refusal) {
+        const settling = driver.settling().?;
+        const rejected = driver.rejected(used) orelse return error.ExpectedRefusal;
+        defer settling.free(rejected);
+        const origin = try owner.registerSettlement(rejected, source) orelse
+            return error.MissingOrigin;
+        defer origin.deinit();
+        try driver.discard();
+        try ns.store.begin();
+        try origin.bind(owner);
+        try owner.settleIn(omitted_subject, 1, rejected, settling.image);
+        try ns.commit("test.pinned-refusal");
+    } else {
+        try ns.store.begin();
+        try owner.settle(omitted_subject, 1, used, source, null);
+        try ns.commit("test.pinned-publication");
+        try driver.discard();
+    }
+    const job = try jobRow(owner, .of(attempt.key)) orelse return error.MissingJob;
+    try std.testing.expectEqual(refusal, job.outcome == .refusal);
+    const stored = try owner.storedOrigin(a, artifact, job.image) orelse return error.LostOrigin;
+    defer a.free(stored.image);
+    defer a.free(stored.runtime);
+    try std.testing.expectEqual(source.image.bytes, stored.image.len);
+    try std.testing.expectEqual(artifact, native.testing.digest(stored.runtime));
+}
+
+fn pinnedRefusal(service: anytype, guest: *evaluator.Program) !void {
+    try pinnedOrigin(service, guest, true);
+}
+
+fn pinnedPublication(service: anytype, guest: *evaluator.Program) !void {
+    try pinnedOrigin(service, guest, false);
+}
+
+test "native_certification. held captures retain their origin when program slots are full" {
+    try withGuestProgram(pinnedRefusal);
+    try withGuestProgram(pinnedPublication);
+}
+
 fn pinProgramSlots(service: anytype) !void {
     const owner = service.certifier.?;
     const source = service.roots.source();
@@ -5641,14 +5707,16 @@ fn settleRefusal(
     source: certification.Source,
 ) !void {
     defer if (settlement == .captured) std.testing.allocator.free(settlement.captured.record);
-    try owner.registerSettlement(settlement, source);
+    const origin = try owner.registerSettlement(settlement, source);
+    defer if (origin) |held| held.deinit();
     const store = &owner.namespace.store;
     const image = source.image.digest;
-    if (store.transaction) return owner.settleIn(subject, revision, settlement, image);
-    try store.begin();
-    errdefer store.rollback();
+    const borrowed = store.transaction;
+    if (!borrowed) try store.begin();
+    errdefer if (!borrowed) store.rollback();
+    if (origin) |held| try held.bind(owner);
     try owner.settleIn(subject, revision, settlement, image);
-    try owner.namespace.commit("certification.refusal");
+    if (!borrowed) try owner.namespace.commit("certification.refusal");
 }
 
 fn capturedRefusal(
@@ -10613,9 +10681,11 @@ test "native_certification. L1 a rebase moves a handed key with the root's drive
     try std.testing.expect(contracts.eql(key, settlement.captured.key));
     try std.testing.expectEqualSlices(u8, expected, settlement.captured.record);
     try std.testing.expectEqual(null, after.custodyKey());
-    try owner.registerSettlement(settlement, root.source());
+    const origin = try owner.registerSettlement(settlement, root.source());
+    defer if (origin) |held| held.deinit();
     try namespace.store.begin();
     defer namespace.store.rollback();
+    if (origin) |held| try held.bind(owner);
     try owner.settleIn(settling.subject, settling.revision, settlement, settling.image);
     try namespace.commit("certification.refusal");
     const job = try queuedJob(owner, .of(key)) orelse return error.MissingRefusalJob;
