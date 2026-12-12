@@ -8149,6 +8149,49 @@ test "native_certification. a held hold comparison lets another task finish and 
     try std.testing.expectEqual(null, remaining);
 }
 
+fn refuseFence(_: *Store, transition: []const u8) anyerror!void {
+    if (std.mem.eql(u8, transition, "certification.fence")) return error.OutOfMemory;
+}
+
+test "native_certification. a held mismatch survives a rolled back fence transaction" {
+    const a = std.testing.allocator;
+    var held: FairVerifier = undefined;
+    try held.init("held-rollback", true);
+    defer held.deinit();
+    const owner = held.service.certifier.?;
+    VerifyHold.arm();
+    defer VerifyHold.disarm();
+    const task = try submit(&held.service, a, "held-rollback", @as(u32, 1));
+    try pumpUntilVerifying(&held.service, a);
+    VerifyHold.release();
+    owner.verifier.join();
+    const index = owner.verifier.completed() orelse return error.MissingResult;
+    const job = owner.verifier.active()[index].?;
+    const pending = job.ticket.run.hold;
+    const output = &job.result.finished.output;
+    try std.testing.expect(output.* == .verdict and output.verdict == .agreement);
+    output.verdict = mismatched(output.verdict);
+    const store = &held.namespace.store;
+    {
+        store.observe_transition = refuseFence;
+        defer store.observe_transition = null;
+        for (0..2) |_| {
+            try std.testing.expectError(error.OutOfMemory, held.service.serveVerifications());
+            try held.namespace.barrier();
+            try std.testing.expect(held.service.verifying(.{ .task = task }));
+            try std.testing.expectEqual(job, owner.verifier.active()[index].?);
+            try std.testing.expectEqual(0, (try owner.pairState(pending.pair)).fenced);
+        }
+    }
+    try std.testing.expect(try held.service.serveVerifications());
+    try std.testing.expect(!try held.service.serveVerifications());
+    const value = try owner.pairState(pending.pair);
+    try std.testing.expectEqual(1, value.fenced);
+    try std.testing.expectEqual(pending.key.issuer, value.witness.issuer);
+    try std.testing.expectEqual(pending.key.sequence, value.witness.sequence);
+    try std.testing.expect(!held.service.verifying(.{ .task = task }));
+}
+
 test "native_certification. a message between hold issue and verdict settles nothing" {
     const parent = std.testing.allocator;
     var held: FairVerifier = undefined;

@@ -2528,8 +2528,13 @@ pub const Owner = struct {
     pub fn serveVerifications(self: *Owner) !bool {
         if (!self.quiescent()) return false;
         var served = false;
-        while (self.verifier.take()) |job| {
-            defer self.verifier.release(job);
+        while (self.verifier.completed()) |index| {
+            const job = self.verifier.active()[index].?;
+            if (job.ticket.run == .hold) {
+                const pending = job.ticket.run.hold;
+                try self.rejectMismatch(pending.key, pending.pair, job.result.finished.output);
+            }
+            defer self.verifier.release(index);
             served = true;
             self.waiting.clearRetainingCapacity();
             try self.settleRun(job.ticket, job.result);
@@ -2587,8 +2592,6 @@ pub const Owner = struct {
         const replays = &self.namespace.replays;
         const a = self.namespace.allocator;
         const next = try replays.settle(a, pending.key, pending.pair, finished.output);
-        if (next == .decided and ruling(next.decided) == .mismatch)
-            try self.reject(pending.key, pending.pair, next.decided);
         if (!try self.currentStage(pending)) {
             replays.forget(.of(pending.key));
             self.stale_holds += 1;
@@ -3517,13 +3520,14 @@ pub const Owner = struct {
     }
 
     fn staleSlice(self: *Owner, job: Job, finished: runner.Finished) !void {
-        const verdict = switch (finished.output) {
-            .verdict => |known| known,
-            .cursor, .retry => return,
-        };
-        const pair = job.pair.toPair();
-        if (ruling(verdict) != .mismatch or !matchesAttempt(verdict, job.key.toKey(), pair)) return;
-        try self.reject(job.key.toKey(), pair, verdict);
+        try self.rejectMismatch(job.key.toKey(), job.pair.toPair(), finished.output);
+    }
+
+    fn rejectMismatch(self: *Owner, key: Key, pair: Pair, output: runner.Output) !void {
+        if (output != .verdict) return;
+        const verdict = output.verdict;
+        if (ruling(verdict) != .mismatch or !matchesAttempt(verdict, key, pair)) return;
+        try self.reject(key, pair, verdict);
     }
 
     const SliceInput = union(enum) { finished: runner.Finished, ready: verification.Input };

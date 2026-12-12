@@ -170,17 +170,17 @@ pub fn Verifications(comptime Ticket: type) type {
             return null;
         }
 
-        pub fn take(self: *Self) ?*Job {
-            for (&self.jobs) |*slot| if (slot.*) |job| {
-                if (!job.finished()) continue;
-                slot.* = null;
-                return job;
+        pub fn completed(self: *const Self) ?usize {
+            for (self.jobs, 0..) |slot, index| if (slot) |job| {
+                if (job.finished()) return index;
             };
             return null;
         }
 
-        pub fn release(_: *Self, job: *Job) void {
+        pub fn release(self: *Self, index: usize) void {
+            const job = self.jobs[index].?;
             assert(job.finished());
+            self.jobs[index] = null;
             job.destroy();
         }
 
