@@ -487,6 +487,18 @@ const Staged = struct {
     }
 };
 
+fn PublicationGuard(comptime Service: type) type {
+    return struct {
+        service: *Service,
+        epoch: u64,
+
+        pub fn failed(guard: @This()) void {
+            if (guard.service.scheduling.refusal_epoch == guard.epoch)
+                guard.service.namespace.fence();
+        }
+    };
+}
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const Controller = @import("controller_state.zig").Operations(Types, Self);
@@ -1018,17 +1030,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (Verdict.plan(scoped, .reopen) == .blocks) return raise(self, scoped, scoped.record);
         }
 
-        const PublicationGuard = struct {
-            service: *Self,
-            epoch: u64,
-
-            pub fn failed(guard: PublicationGuard) void {
-                if (guard.service.scheduling.refusal_epoch == guard.epoch)
-                    guard.service.namespace.fence();
-            }
-        };
-
-        pub fn guardPublication(self: *Self) PublicationGuard {
+        pub fn guardPublication(self: *Self) PublicationGuard(Self) {
             return .{ .service = self, .epoch = self.scheduling.refusal_epoch };
         }
 

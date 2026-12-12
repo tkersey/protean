@@ -1289,12 +1289,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             if (progress != .suspended) return error.InvalidRuntimeProgress;
             if (issued.command == null and driver.sliced() and self.residents.holds()) {
+                const Control = data.invocation.Control;
                 self.active.?.turn = .{
-                    .control = try contracts.encodeOwned(
-                        data.invocation.Control,
-                        self.allocator,
-                        control,
-                    ),
+                    .control = try contracts.encodeOwned(Control, self.allocator, control),
                     .quantum = guest_quantum,
                     .elapsed = elapsed,
                 };
