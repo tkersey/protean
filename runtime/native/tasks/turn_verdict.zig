@@ -182,7 +182,11 @@ pub fn refusalOf(prior: ?state.CutRecord, after: state.CutRecord, recomputed: st
         after.refusals == base.refusals +| 1 and after.reopens == base.reopens;
 }
 
-fn pendingCancel(db: *storage.Store, a: std.mem.Allocator, pending: state.OuterOperation) !bool {
+pub fn pendingCancel(
+    db: *storage.Store,
+    a: std.mem.Allocator,
+    pending: state.OuterOperation,
+) !bool {
     const bytes = try db.object(a, pending.control, null);
     defer a.free(bytes);
     var control = try contracts.decodeOwned(data.invocation.Control, a, bytes);
@@ -1331,19 +1335,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
         }
 
-        pub fn reopenTask(self: *Self, a: std.mem.Allocator, value: state.Task) !Reopened {
-            var root = try reopenRoot(self, a, value);
+        pub fn reopenTask(self: *Self, a: std.mem.Allocator, value: *state.Task) !Reopened {
+            var root = try reopenRoot(self, a, value, false);
             errdefer if (root) |*held| held.deinit();
             return .{ .root = root, .boot = try reopenBoot(self, a, value) };
         }
         fn reopenBoot(
             self: *Self,
             a: std.mem.Allocator,
-            value: state.Task,
+            value: *state.Task,
         ) !?contracts.Decoded(state.ControllerSuccession) {
-            var saved = try pendingBoot(self, a, value) orelse return null;
+            var saved = try pendingBoot(self, a, value.*) orelse return null;
             errdefer saved.deinit();
-            if (try reopenTurn(self, a, value, .{ .succession = &saved.value })) return saved;
+            if (try reopenTurn(self, a, value, .{ .succession = &saved.value }, .{})) return saved;
             saved.deinit();
             return null;
         }
@@ -1406,27 +1410,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return (try commit(self, a, parent, &task, turn, .reopen, v, 0, .none, .{})).step;
         }
 
-        pub fn cancelRoot(self: *Self, a: std.mem.Allocator, value: *state.Task) !void {
-            var saved = try Controller.rootOperation(self, a, value.*) orelse return;
-            defer saved.deinit();
-            const row = &saved.value;
-            const turn: Turn = .{ .root = row };
-            const scoped = try current(self, value.*, turn, .{ .cancel_command = true });
-            if (value.blocker == .publication_refused) value.blocker = null;
-            const v = Verdict.plan(scoped, .reopen);
-            if (v == .abandons) {
-                try abandon(value, turn);
-                try putRoot(self, a, value, row, null);
-                try abandonedEvent(self, value);
-                Scheduling.unpace(self, .{ .task = value.id });
-                const active = self.active orelse return;
-                if (active.subject != .root or !contracts.eql(active.task, value.id)) return;
-                return Lifecycle.endActive(self, .discard);
-            }
-            if (row.pending == null or scoped.record.class != null) return;
-            const next = try reopenedTurn(self, a, scoped.record, row.pending);
-            try apply(value, turn, .reopen, v, next);
+        pub fn cancelRoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: *state.Task,
+            row: *state.RootOperation,
+        ) !void {
             try putRoot(self, a, value, row, null);
+            if (row.cut != null) return;
+            try abandonedEvent(self, value);
+            const active = self.active orelse return;
+            if (active.subject != .root or !contracts.eql(active.task, value.id)) return;
+            return Lifecycle.endActive(self, .discard);
         }
 
         pub fn reopenedTurn(
@@ -1445,12 +1440,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return next;
         }
 
-        pub fn gateCancel(self: *Self, a: std.mem.Allocator, value: *state.Task) !void {
-            var saved = try Controller.rootOperation(self, a, value.*) orelse return;
-            defer saved.deinit();
-            try admit(self, a, value, .{ .root = &saved.value }, .{ .cancel_command = true });
-        }
-
         pub fn gateResume(self: *Self, a: std.mem.Allocator, value: *state.Task) !void {
             if (try pendingBoot(self, a, value.*)) |saved_boot| {
                 var boot = saved_boot;
@@ -1462,28 +1451,49 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try admit(self, a, value, .{ .root = &saved.value }, .{});
         }
 
-        fn reopenRoot(
+        pub fn reopenRoot(
             self: *Self,
             a: std.mem.Allocator,
-            value: state.Task,
+            value: *state.Task,
+            cancel: bool,
         ) !?contracts.Decoded(state.RootOperation) {
-            var saved = try Controller.rootOperation(self, a, value) orelse return null;
+            var saved = try Controller.rootOperation(self, a, value.*) orelse return null;
             errdefer saved.deinit();
-            if (try reopenTurn(self, a, value, .{ .root = &saved.value })) return saved;
+            const turn: Turn = .{ .root = &saved.value };
+            const input: Input = .{ .cancel_command = cancel };
+            if (cancel) try admit(self, a, value, turn, input);
+            if (try reopenTurn(self, a, value, turn, input)) return saved;
             saved.deinit();
             return null;
         }
 
-        fn reopenTurn(self: *Self, a: std.mem.Allocator, value: state.Task, turn: Turn) !bool {
-            const scoped = try current(self, value, turn, .{});
+        fn reopenTurn(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: *state.Task,
+            turn: Turn,
+            input: Input,
+        ) !bool {
+            const scoped = try current(self, value.*, turn, input);
             const pending = turn.pending();
             if (pending == null and scoped.record.class == null) return false;
             const next = try reopenedTurn(self, a, scoped.record, pending);
             const v = Verdict.reopening(scoped, next);
-            var task = value;
-            try apply(&task, turn, .reopen, v, next);
+            if (v == .abandons and !input.cancel_command) {
+                _ = try abandonRoot(self, a, value.*, turn.root.*);
+                var saved = try self.task(a, value.id);
+                defer saved.deinit();
+                value.revision = saved.value.revision;
+                value.execution_revision = saved.value.execution_revision;
+                value.event_high = saved.value.event_high;
+                value.schedule = saved.value.schedule;
+                value.blocker = saved.value.blocker;
+                return false;
+            }
+            const parent = value.*;
+            try apply(value, turn, .reopen, v, next);
             if (v != .blocks) return true;
-            _ = try commit(self, a, value, &task, turn, .reopen, v, 0, .none, .{});
+            _ = try commit(self, a, parent, value, turn, .reopen, v, 0, .none, .{});
             return raise(self, scoped, next);
         }
 

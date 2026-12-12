@@ -68,14 +68,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 };
                 break :compatible true;
             };
-            if (needs_cancellation and executable and !value.terminal())
-                try Refusals.gateCancel(self, a, &value);
+            var root = if (executable and !value.terminal())
+                try Refusals.reopenRoot(self, a, &value, true)
+            else
+                null;
+            defer if (root) |*held| held.deinit();
             const previous = value.revision;
             var cleanup: ArrayList(workspace.Subject) = .empty;
             defer cleanup.deinit(a);
-            if (needs_cancellation) {
-                try ensureOwnershipCapacity(self, task_id);
-            }
+            if (needs_cancellation) try ensureOwnershipCapacity(self, task_id);
             if (needs_cancellation and executable) try cancellationCleanup(
                 self,
                 a,
@@ -86,8 +87,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try applyCancellation(&value, reason, needs_cancellation, executable, queue_root);
             try store(self).begin();
             defer store(self).rollback();
-            if (needs_cancellation and executable and !value.terminal())
-                try Refusals.cancelRoot(self, a, &value);
+            if (root) |*held| try Refusals.cancelRoot(self, a, &value, &held.value);
             try event(self, &value, .cancellation_requested, "{}");
             const admitted = try receipt(
                 self,
@@ -101,6 +101,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 null,
             );
             try persistScheduled(self, a, value, previous, "task.cancel", .preserve, cleanup.items);
+            if (root != null and root.?.value.cut == null)
+                Scheduling.unpace(self, .{ .task = task_id });
             return applyPublishedCancellation(
                 self,
                 a,
@@ -182,6 +184,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.*.schedule = .parked;
             } else if (executable) {
                 if (value.*.blocker == .incompatible_profile) value.*.blocker = null;
+                if (!value.terminal() and value.blocker == .publication_refused)
+                    value.blocker = null;
                 if (!value.*.terminal() and queue_root) value.*.schedule = .queued;
             }
         }
@@ -258,7 +262,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (value.revision != expected) return error.StaleRevision;
             if (value.terminal()) return error.TerminalTask;
             try Refusals.gateResume(self, a, &value);
-            var reopened = try Refusals.reopenTask(self, a, value);
+            var reopened = try Refusals.reopenTask(self, a, &value);
             defer reopened.deinit();
             try ensureOwnershipCapacity(self, task_id);
             const rearmed = try resumedOccurrence(self, a, value);

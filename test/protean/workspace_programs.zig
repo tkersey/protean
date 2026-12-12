@@ -25518,28 +25518,13 @@ fn reconstructionBootLift(fixture: anytype, frame: std.mem.Allocator, id: [32]u8
     var moved = fixture.service.profile;
     moved.runtime_identity = @splat(43);
     const moved_path = try reconstructionMoveBinary(fixture, frame, moved);
-    const resumed = try fixture.service.task(frame, fixture.task);
-    const revision = resumed.value.revision;
-    _ = try fixture.service.resumeTask(frame, "t-m6-resume", fixture.task, revision);
     const row = try reconstructionRecord(Succession, fixture, frame, kind, id);
     const lifted = row.cut.?;
     try std.testing.expectEqual(null, lifted.class);
     try std.testing.expectEqual(moved.runtime_identity, lifted.executable);
     try std.testing.expect(!contracts.eql(lifted.premises, refused.premises));
     try fixture.service.validateWorkspace(frame, fixture.task);
-    const unchanged: native.testing.state.CutRecord =
-        .{ .premises = refused.premises, .executable = refused.executable };
-    const forged: native.testing.state.CutRecord =
-        .{ .premises = @splat(9), .executable = lifted.executable };
-    for ([_]native.testing.state.CutRecord{ unchanged, forged }) |cut| {
-        try store.begin();
-        defer store.rollback();
-        try forgeSuccessionLift(store, frame, fixture.task, row, cut);
-        try std.testing.expectError(
-            error.InvalidArchive,
-            fixture.service.validateWorkspace(frame, fixture.task),
-        );
-    }
+    try expectInvalidSuccessionLifts(fixture, frame, row, refused);
     try fixture.service.validateWorkspace(frame, fixture.task);
     const root = fixture.path_buffer.*[0..fixture.length];
     const archive = try std.fmt.allocPrint(frame, "{s}/t-m6.par", .{root});
@@ -25590,6 +25575,15 @@ fn reconstructionMoveBinary(
     fixture.service_open.* = true;
     _ = try fixture.service.importCheckpoint(frame, "t-m6-move", archive);
     try fixture.service.validateWorkspace(frame, fixture.task);
+    var imported = try fixture.service.task(frame, fixture.task);
+    defer imported.deinit();
+    try std.testing.expectError(
+        error.CustodyNotLocal,
+        fixture.service.resumeTask(frame, "t-m6-resume", fixture.task, imported.value.revision),
+    );
+    const Service = native.tasks.Service(Reconstruction.Types);
+    const Refusals = native.testing.turn_verdict.Operations(Reconstruction.Types, Service);
+    try Refusals.gateResume(fixture.service, frame, &imported.value);
     return path;
 }
 
@@ -25617,6 +25611,49 @@ fn successionLiftImported(
     defer support.expectCleanup(imported.close(fixture.a));
     _ = try imported.importCheckpoint(frame, "t-m6-import", archive);
     try imported.validateWorkspace(frame, fixture.task);
+}
+
+fn expectInvalidSuccessionLifts(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    row: native.testing.state.ControllerSuccession,
+    refused: native.testing.state.CutRecord,
+) !void {
+    const service = fixture.service;
+    const store = &fixture.namespace.store;
+    var facts = try service.prepareWorkspaceValidation(fixture.task);
+    defer facts.deinit();
+    var task = try service.task(frame, fixture.task);
+    defer task.deinit();
+    const Cut = native.testing.state.CutRecord;
+    const unchanged: Cut = .{ .premises = refused.premises, .executable = refused.executable };
+    const forged: Cut = .{ .premises = @splat(9), .executable = row.cut.?.executable };
+    var copy = row;
+    var elsewhere = row.cut.?;
+    elsewhere.executable = @splat(45);
+    elsewhere.premises = native.testing.turn_verdict.premises(
+        task.value,
+        .{ .succession = &copy },
+        elsewhere.executable,
+    );
+    for ([_]Cut{ unchanged, forged, elsewhere }) |cut| {
+        try store.begin();
+        defer store.rollback();
+        try forgeSuccessionLift(store, frame, fixture.task, row, cut);
+        const index = try store.archiveIndex(frame, fixture.task, .{
+            .digest = native.testing.digest(service.assets.manifest),
+            .bytes = service.assets.manifest.len,
+        });
+        try std.testing.expectError(
+            error.InvalidArchive,
+            service.validateWorkspaceRecordsPrepared(
+                frame,
+                fixture.task,
+                index.records.items,
+                &facts,
+            ),
+        );
+    }
 }
 
 fn forgeSuccessionLift(

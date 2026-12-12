@@ -13860,6 +13860,76 @@ test "root cut refusal: the resume that reaches the reopen limit is refused" {
 
 const cut_refusals_limit = 8;
 
+test "root cut refusal: cancelling before or at reopen eight publishes the abandonment" {
+    for ([_]usize{ 0, cut_refusals_limit - 1 }) |cancel| {
+        var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+        defer fixture.deinit();
+        try legacyOwner(&fixture);
+        const id = try legacyPark(&fixture);
+        const frame = fixture.frame;
+        const service = &fixture.service;
+        for (0..cut_refusals_limit) |n| {
+            var saved = try service.task(frame, id);
+            defer saved.deinit();
+            try std.testing.expectEqual(0, saved.value.execution_revision);
+            const operation = try std.fmt.allocPrint(frame, "reopen-{d}", .{n});
+            if (n == cancel) {
+                _ = try service.requestCancel(frame, operation, id, "stop");
+            } else {
+                _ = try service.resumeTask(frame, operation, id, saved.value.revision);
+            }
+            if (n + 1 < cut_refusals_limit) try service.park(frame);
+        }
+        var final = try service.task(frame, id);
+        defer final.deinit();
+        const row = try rootRow(&fixture.namespace, frame, id);
+        try std.testing.expectEqual(1, final.value.execution_revision);
+        try std.testing.expectEqual(final.value.execution_revision, row.execution_revision);
+        try std.testing.expect(row.pending == null and row.cut == null);
+        try service.validateWorkspace(frame, id);
+    }
+}
+
+test "root cut refusal: a fresh refused cancel survives abandonment and counts each reopen" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    fixture.submitted = try service.submit(frame, "fresh-cancel", 10);
+    const id = fixture.submitted.receipt.task;
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 2 };
+    for (1..3) |attempt| {
+        if (attempt == 2) _ = try service.requestCancel(frame, "cancel-root", id, "stop");
+        for (0..4096) |_| {
+            _ = try service.pump(frame);
+            if (injectedFired() == attempt) break;
+        } else return error.TurnNotRefused;
+        const row = try rootRow(&fixture.namespace, frame, id);
+        try std.testing.expectEqual(attempt - 1, row.execution_revision);
+        try std.testing.expectEqual(attempt == 2, row.cut.?.cancel);
+        try std.testing.expectEqual(1, row.cut.?.refusals);
+        try std.testing.expect(row.pending == null);
+        try service.validateWorkspace(frame, id);
+    }
+    for (1..cut_refusals_limit) |n| {
+        const operation = try std.fmt.allocPrint(frame, "recancel-{d}", .{n});
+        _ = try service.requestCancel(frame, operation, id, "stop");
+        const row = try rootRow(&fixture.namespace, frame, id);
+        try std.testing.expectEqual(n, row.cut.?.reopens);
+    }
+    try std.testing.expectError(
+        error.PublicationRefused,
+        service.requestCancel(frame, "recancel-limit", id, "stop"),
+    );
+    const refusal = (try rootRow(&fixture.namespace, frame, id)).cut.?;
+    try std.testing.expectEqual(.unclassified, refusal.class.?);
+    try std.testing.expectEqual(cut_refusals_limit, refusal.reopens);
+    try std.testing.expect(refusal.cancel);
+    try service.validateWorkspace(frame, id);
+}
+
 test "root cut refusal: a record restarts under new premises" {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
