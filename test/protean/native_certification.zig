@@ -2639,6 +2639,45 @@ test "native_certification. the last probation slot follows settlement order und
     try withGuestProgram(overlapLastProbationTurn);
 }
 
+test "native_certification. full publication slots preserve independent refusal capture" {
+    try withGuestProgram(refuseAtCapacity);
+}
+
+fn refuseAtCapacity(service: anytype, guest: *evaluator.Program) !void {
+    const a = std.testing.allocator;
+    const owner = service.certifier.?;
+    for (1..certification.probation + 1) |revision|
+        try std.testing.expect(try publishUnderPressure(service, guest, revision, true));
+    const input = try protean.contracts.encodeOwned(Types.Input, a, text("pressure"));
+    defer a.free(input);
+    const driver = try evaluator.Driver.start(
+        a,
+        guest,
+        .{ .initial_args = input },
+        service.execution(omitted_subject, 33),
+    );
+    defer expectCleanup(driver.destroy());
+    defer expectCleanup(driver.discard());
+    const publication = try driver.drive(a, .none, 256);
+    defer a.free(publication.outcome);
+    const used = publication.certified orelse return error.MissingPair;
+    try std.testing.expectEqual(null, used.attempt);
+    const refused = driver.rejected(used) orelse return error.NoSettlement;
+    if (refused != .captured) return error.MissingAttempt;
+    const key = refused.captured.key;
+    try settleRefusal(owner, omitted_subject, 33, refused, driver.source());
+    try std.testing.expect(try hasEvidence(owner, .of(key)));
+    const state = try owner.pairState(used.pair);
+    try std.testing.expectEqual(32, state.pending_publications);
+    try std.testing.expectEqual(1, state.probation_refusals);
+    try std.testing.expectEqual(33, state.mandatory);
+    try std.testing.expectEqual(0, state.overflow);
+    try std.testing.expectEqual(33, try drain(service));
+    const settled = try owner.pairState(used.pair);
+    try std.testing.expectEqual(32, settled.compared_publications);
+    try std.testing.expectEqual(1, settled.compared_refusals);
+}
+
 fn drainIncompleteOverlap(service: anytype, guest: *evaluator.Program) !void {
     const pair = try overlapProbation(service, guest);
     const owner = service.certifier.?;
@@ -5839,7 +5878,7 @@ test "native_certification. sixty-five selections inside one transaction all rec
     for (&keys, 1..) |*key, sequence| {
         key.* = switch (try certifier.select(certifier.context, adaptive_subject, pair, source)) {
             .selected => |selected| selected,
-            .omitted, .skipped => return error.SelectionWithoutKey,
+            .contingent, .omitted, .skipped => return error.SelectionWithoutKey,
         };
         try std.testing.expectEqual(sequence, key.sequence);
     }

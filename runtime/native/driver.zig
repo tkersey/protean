@@ -207,6 +207,7 @@ pub const CaptureSelection = union(enum) {
     skipped,
     omitted: MissingCapture,
     selected: Certification.Key,
+    contingent: Certification.Key,
 };
 const Capture = union(enum) { captured: Attempt, missing: Omission };
 pub const Refusal = Capture;
@@ -227,9 +228,15 @@ pub const Certified = struct {
     executor: ?Certification.Executor = null,
     missing: MissingCapture = .evidence_unavailable,
     dropped: ?Dropped = null,
+    contingent: ?Attempt = null,
+
+    pub fn evidence(self: Certified) ?Attempt {
+        std.debug.assert(self.attempt == null or self.contingent == null);
+        return self.attempt orelse self.contingent;
+    }
 
     fn refusal(self: Certified) Refusal {
-        if (self.attempt) |attempt| return .{ .captured = attempt };
+        if (self.evidence()) |attempt| return .{ .captured = attempt };
         return .{ .missing = .{
             .pair = self.pair,
             .reason = self.missing,
@@ -305,7 +312,12 @@ pub const Execution = union(enum) {
         };
     }
 };
-const Armed = struct { key: Certification.Key, pair: Certification.Pair, slot: bool = false };
+const Armed = struct {
+    key: Certification.Key,
+    pair: Certification.Pair,
+    slot: bool = false,
+    contingent: bool = false,
+};
 pub const Unselected = struct { pair: Certification.Pair, reason: MissingCapture };
 pub const DropReport = struct {
     pair: Certification.Pair,
@@ -1663,12 +1675,9 @@ pub const Driver = opaque {
         const pair = (try self.pairOf()) orelse return;
         if (try Certification.fenced(host, pair)) return;
         const certifier = owned.certifier;
-        const key = switch (try certifier.select(
-            certifier.context,
-            owned.subject,
-            pair,
-            self.source(),
-        )) {
+        const choice = try certifier.select(certifier.context, owned.subject, pair, self.source());
+        const contingent = choice == .contingent;
+        const key = switch (choice) {
             .skipped => {
                 owner.attempt = .{
                     .unselected = .{ .pair = pair, .reason = .evidence_unavailable },
@@ -1679,13 +1688,17 @@ pub const Driver = opaque {
                 owner.attempt = .{ .unselected = .{ .pair = pair, .reason = reason } };
                 return;
             },
-            .selected => |key| key,
+            .selected, .contingent => |key| key,
         };
         Certification.arm(host, owner.resident, key) catch |err| {
             try self.surrenderHeld(pair, key);
             return err;
         };
-        owner.attempt = .{ .armed = .{ .key = key, .pair = pair } };
+        owner.attempt = .{ .armed = .{
+            .key = key,
+            .pair = pair,
+            .contingent = contingent,
+        } };
         observeKey(key, .arm);
     }
     fn giveBack(self: *Driver, key: Certification.Key) !void {
@@ -1779,6 +1792,7 @@ pub const Driver = opaque {
         }
         std.debug.assert(owner.evidence == null);
         const report = owner.attempt.omission();
+        const contingent = owner.attempt == .armed and owner.attempt.armed.contingent;
         const attempt = try self.handed(handover);
         if (attempt) |value| owner.evidence = value.record;
         if (report != null) owner.attempt = .none;
@@ -1799,7 +1813,8 @@ pub const Driver = opaque {
             null;
         return .{
             .pair = pair,
-            .attempt = attempt,
+            .attempt = if (contingent) null else attempt,
+            .contingent = if (contingent) attempt else null,
             .executor = executor,
             .missing = missing,
             .dropped = if (attempt == null) dropped else null,

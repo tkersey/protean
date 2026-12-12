@@ -155,9 +155,9 @@ pub const Stage = struct {
             .guest_work = value.guest_work,
             .segment = value.segment,
             .pair = .of(used.pair),
-            .key = if (used.attempt) |attempt| .of(attempt.key) else null,
+            .key = if (used.evidence()) |attempt| .of(attempt.key) else null,
             .missing = used.missing,
-            .record = .{ .bytes = if (used.attempt) |attempt| attempt.record else &.{} },
+            .record = .{ .bytes = if (used.evidence()) |attempt| attempt.record else &.{} },
         };
     }
 
@@ -237,7 +237,7 @@ pub fn save(
     try namespace.store.begin();
     defer namespace.store.rollback();
     try owner.adoptHold(subject.task);
-    if (value.certified.?.attempt) |attempt| try owner.bindOrigin(attempt.pair.artifact, source);
+    if (value.certified.?.evidence()) |attempt| try owner.bindOrigin(attempt.pair.artifact, source);
     const prior = try stagedKey(owner.allocator, &namespace.store, subject);
     try capture.put(owner.allocator, &namespace.store, subject);
     try retireStaged(owner, subject, prior, capture.key);

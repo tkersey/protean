@@ -887,7 +887,7 @@ pub const Held = struct {
     stage: StageBinding,
 
     fn authorizes(self: Held, subject: Subject, candidate: Certified) bool {
-        const attempt = candidate.attempt orelse return false;
+        const attempt = candidate.evidence() orelse return false;
         return contracts.eql(self.subject, subject) and contracts.eql(self.key, attempt.key) and
             contracts.eql(self.pair, candidate.pair) and contracts.eql(self.pair, attempt.pair) and
             contracts.eql(self.record, @import("protean_content").digest(attempt.record));
@@ -1873,10 +1873,10 @@ pub const Owner = struct {
         const held = try self.currentHold(subject.task);
         if (!registered and !held) return .{ .omitted = .no_program_slot };
         if (held) return self.selectMandatory();
-        return if (try self.adaptive(subject, pair, value.estimate, self.now())) |key|
-            .{ .selected = key }
-        else
-            .skipped;
+        if (try self.adaptive(subject, pair, value.estimate, self.now())) |key|
+            return .{ .selected = key };
+        if (value.probationary()) return .{ .contingent = try self.lease() };
+        return .skipped;
     }
 
     fn selectMandatory(self: *Owner) !evaluator.CaptureSelection {
@@ -2842,7 +2842,7 @@ pub const Owner = struct {
         expected: ?request_stage.Head,
     ) !?StagedAttempt {
         const head = expected orelse return null;
-        const attempt = candidate.attempt orelse return null;
+        const attempt = candidate.evidence() orelse return null;
         const a = self.allocator;
         var owned = try request_stage.bytes(a, &self.namespace.store, subject);
         defer if (owned) |bytes| a.free(bytes);
@@ -3007,14 +3007,14 @@ pub const Owner = struct {
             counters.base_publications +|= 1;
             return self.put(.report, Report.id, counters);
         };
-        if (certified.attempt != null and !try self.register(certified.pair.artifact, source))
+        if (certified.evidence() != null and !try self.register(certified.pair.artifact, source))
             try self.bindOrigin(certified.pair.artifact, source);
         try self.record(
             subject,
             revision,
             certified.pair,
             .of(certified.executor),
-            if (certified.attempt) |attempt|
+            if (certified.evidence()) |attempt|
                 .{ .capture = Capture.of(attempt) }
             else
                 .{ .missing = .{ .reason = certified.missing, .dropped = certified.dropped } },
