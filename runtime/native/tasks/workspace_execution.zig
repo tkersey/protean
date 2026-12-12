@@ -1354,9 +1354,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             return true;
         }
-        pub fn flushTurns(self: *Self, a: std.mem.Allocator) !void {
+        pub fn flushTurns(self: *Self, a: std.mem.Allocator, scope: ?*state.Task) !void {
+            const id = if (scope) |target| target.id else null;
             for (0..task_types.resident_capacity + 2) |_| {
-                const subject = heldTurn(self) orelse return;
+                const subject = heldTurn(self, id) orelse return;
                 if (store(self).fenced or
                     !try hasLocalCustody(self, a, subject.task, subject.work))
                 {
@@ -1365,13 +1366,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 try Lifecycle.focus(self, a, subject);
                 if (self.active == null) continue;
+                var parent = try self.task(a, subject.task);
+                defer parent.deinit();
+                if (scope) |target| {
+                    if (parent.value.revision != target.revision) return error.StaleRevision;
+                }
+                var saved = try self.workspaceWork(a, subject.task, subject.work.?);
+                defer saved.deinit();
                 const turn = self.active.?.turn.?;
                 self.active.?.turn = null;
                 defer self.allocator.free(turn.control);
-                var parent = try self.task(a, subject.task);
-                defer parent.deinit();
-                var saved = try self.workspaceWork(a, subject.task, subject.work.?);
-                defer saved.deinit();
                 const suspended = try workspaceSuspendPump(
                     self,
                     a,
@@ -1391,16 +1395,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const command: Refusals.Command = .{ .work = saved.value };
                     const refused = suspended.refused;
                     _ = try Refusals.refuseCut(self, a, subject, refused, cancel, command);
+                    if (scope != null) return error.StaleRevision;
                 }
+                if (scope) |target| try Refusals.refreshParent(self, a, target);
             }
             return error.CorruptState;
         }
-        fn heldTurn(self: *Self) ?workspace.Subject {
-            if (self.active) |active| if (active.turn != null)
+        fn heldTurn(self: *Self, id: ?state.TaskId) ?workspace.Subject {
+            if (self.active) |active| if (active.turn != null and
+                (id == null or same(&active.task, &id.?)))
                 return .{ .task = active.task, .work = active.subject.work };
             for (self.residents.entries[0..self.residents.count]) |entry| {
                 const held_active = entry.active;
-                if (held_active.turn != null)
+                if (held_active.turn != null and (id == null or same(&held_active.task, &id.?)))
                     return .{ .task = held_active.task, .work = held_active.subject.work };
             }
             return null;

@@ -43,10 +43,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceIds = Recovery.workspaceIds;
         const workspaceRunnable = Execution.workspaceRunnable;
         const workspaceWork = Programs.workspaceWork;
-        fn retainRootProgress(self: *Self, a: std.mem.Allocator, id: state.TaskId) !bool {
+        fn retainProgress(
+            self: *Self,
+            a: std.mem.Allocator,
+            id: state.TaskId,
+            method: state.Method,
+        ) !bool {
             const active = self.active orelse return false;
-            if (active.subject != .root or active.root_control == null or
-                !same(&active.task, &id)) return false;
+            if (active.root_control == null or !same(&active.task, &id)) return false;
+            if (active.subject != .root and
+                !(method == .@"resume" and active.subject == .residual)) return false;
             if (!active.advanced and active.outer_operation != null) return false;
             if (try Lifecycle.retainActive(self, a)) return true;
             self.active.?.advanced = false;
@@ -66,7 +72,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const request = try cancelDigest(a, task_id, .{ .bytes = reason });
             if (try replay(self, a, id, request)) |prior| return prior;
             try requireCustody(self, a, task_id, null);
-            _ = try retainRootProgress(self, a, task_id);
+            _ = try retainProgress(self, a, task_id, .cancel);
             var decoded = try task(self, a, task_id);
             defer decoded.deinit();
             var value = decoded.value;
@@ -272,7 +278,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try compatible(self, value);
             if (value.revision != expected) return error.StaleRevision;
             if (value.terminal()) return error.TerminalTask;
-            if (try retainRootProgress(self, a, task_id)) return error.StaleRevision;
+            try Execution.flushTurns(self, a, &value);
+            if (try retainProgress(self, a, task_id, .@"resume")) return error.StaleRevision;
             try Refusals.gateResume(self, a, &value);
             var reopened = try Refusals.reopenTask(self, a, &value);
             defer reopened.deinit();

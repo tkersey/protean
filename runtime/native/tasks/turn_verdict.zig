@@ -670,6 +670,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 snapshot,
                 command,
             );
+            try refreshParent(self, a, parent);
+        }
+
+        pub fn refreshParent(self: *Self, a: std.mem.Allocator, parent: *state.Task) !void {
             var saved = try self.task(a, parent.id);
             defer saved.deinit();
             parent.revision = saved.value.revision;

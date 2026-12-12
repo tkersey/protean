@@ -478,7 +478,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn close(self: *Self, a: std.mem.Allocator) !void {
             if (!self.attempts.idle() or self.session_attached) return error.Busy;
-            try Execution.flushTurns(self, a);
+            try Execution.flushTurns(self, a, null);
             self.realizations.stop();
             if (!store(self).fenced) try self.namespace.barrier();
             if (self.placement_job) |job| {
@@ -508,7 +508,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.* = undefined;
         }
         pub fn park(self: *Self, a: std.mem.Allocator) !void {
-            try Execution.flushTurns(self, a);
+            try Execution.flushTurns(self, a, null);
             try self.namespace.barrier();
             if (!self.attempts.idle()) return error.Busy;
             self.realizations.stop();

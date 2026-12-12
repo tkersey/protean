@@ -6005,6 +6005,65 @@ test "workspace resume counts queued guard references and refusals before suspen
     try withContextOwner(queuedWorkReopens);
 }
 
+test "workspace resume counts active and shelved work only for its own task" {
+    try withContextOwner(liveWorkReopens);
+}
+
+fn liveWorkReopens(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const Service = @TypeOf(service.*);
+    const Execution = native.testing.workspace_execution.Operations(
+        Service.ApplicationTypes,
+        Service,
+    );
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "live-input");
+    var start = try authoredStart(service, a, validated, input, authored);
+    start.work.start.policy = .{ .stop = .terminal, .continuation = .owner_scheduled };
+    const ids = [_][32]u8{
+        try startedWork(service, a, task, start, "shelved-work"),
+        try startedWork(service, a, task, start, "active-work"),
+    };
+    const other = try service.submit(a, "other", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } });
+    const parent = (try service.task(a, task)).value;
+    for (ids) |id| {
+        const work = (try service.workspaceWork(a, task, id)).value;
+        _ = try Execution.workspacePumpWork(service, a, parent, work, 1, null, @splat(0), null);
+        try std.testing.expect(service.active.?.turn != null);
+    }
+    const revision = parent.revision;
+    const stale = service.resumeTask(a, "live", task, revision - 1);
+    try std.testing.expectError(error.StaleRevision, stale);
+    const peer = (try service.task(a, other.receipt.task)).value;
+    _ = try service.resumeTask(a, "resume-peer", peer.id, peer.revision);
+    for (ids) |id| {
+        const work = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expect(work.outer_operation == null and work.cut == null);
+    }
+    const admitted = try service.resumeTask(a, "live", task, revision);
+    const repeated = try service.resumeTask(a, "live", task, revision);
+    try std.testing.expect(repeated.replayed and contracts.eql(admitted.receipt, repeated.receipt));
+    for (ids) |id| {
+        const work = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(1, work.cut.?.reopens);
+        try std.testing.expectEqual(work.outer_operation.?.capsule, work.cut.?.at.?.capsule.?);
+    }
+    try service.validateWorkspace(a, task);
+}
+
 fn queuedWorkReopens(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
