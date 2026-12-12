@@ -659,15 +659,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !std.meta.eql(saved.value.owner, try placementSite(self)) or
                 !std.meta.eql(saved.value.intent.?.transfer, transfer))
                 return error.InvalidTransfer;
-            const aborted = saved.value.intent.?;
-            saved.value.phase = .local;
-            saved.value.intent = null;
             try store(self).begin();
             defer store(self).rollback();
-            if (self.certifier) |owner|
-                try @import("../adaptive_transfer.zig").closeEscrow(owner, aborted, .restore);
-            try journal.putCustody(store(self), a, saved.value);
+            try restoreUnsent(self, a, saved.value);
             try self.namespace.commit("placement.withdraw-unsent");
+        }
+        fn restoreUnsent(
+            self: *Self,
+            a: std.mem.Allocator,
+            frozen: @import("../placement.zig").Custody,
+        ) !void {
+            std.debug.assert(frozen.phase == .frozen and frozen.offer == null);
+            const intent = frozen.intent.?;
+            if (self.certifier) |owner|
+                try @import("../adaptive_transfer.zig").closeEscrow(owner, intent, .restore);
+            var local = frozen;
+            local.phase = .local;
+            local.intent = null;
+            try @import("../placement_journal.zig").putCustody(store(self), a, local);
         }
         pub fn placementWithdraw(
             self: *Self,
@@ -720,11 +729,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (same_transfer and custody.?.value.decision != null) {
                 saved.value.decision = custody.?.value.decision;
             } else if (!offered) {
-                if (same_transfer and custody.?.value.phase == .frozen) {
-                    custody.?.value.phase = .local;
-                    custody.?.value.intent = null;
-                    try journal.putCustody(store(self), a, custody.?.value);
-                }
+                if (same_transfer and custody.?.value.phase == .frozen)
+                    try restoreUnsent(self, a, custody.?.value);
                 saved.value.cancelled = true;
             }
             try store(self).putRecord(p.Move, "placement_move", transfer, task_id, saved.value);

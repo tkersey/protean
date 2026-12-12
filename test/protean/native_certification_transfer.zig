@@ -1042,6 +1042,69 @@ fn abortBeforeOffer(source: *Site, before: InFlight, a: std.mem.Allocator) !void
     try std.testing.expectEqual(before.balance, try source.owner().ledger(before.task));
 }
 
+fn failFreeze(_: *@FieldType(native.Namespace, "store"), transition: []const u8) !void {
+    if (std.mem.eql(u8, transition, "placement.freeze")) return error.OutOfMemory;
+}
+
+test "native_certification. failed freeze and unsent withdrawal preserve the controller account" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const target = try identity(&fixture, "adaptive-destination");
+    var source: Site = undefined;
+    try source.open(&fixture, "adaptive-source", false);
+    defer source.close(&fixture);
+    const before = try queued(&source);
+    const task = before.task;
+    var placed: Placed = undefined;
+    try placed.configure(&source, target, task);
+    placed.destination_peers[0].channel = .{ .argv = &.{"peer"}, .remote_name = "source" };
+    const spool = try fixture.path("moves");
+    try std.Io.Dir.cwd().createDir(std.testing.io, spool, .fromMode(0o700));
+    placed.source_config.transport_directory = spool;
+    const service = &source.service;
+    const subject: p.Subject = .{ .task = task };
+    const request = "escrow-move";
+    const transfer = p.operationId(placed.source_peers[0].site, task, request, .move);
+    const parent = (try service.task(a, task)).value;
+    const reply = try service.workspaceCommand(a, "request", task, .{ .placement = .{
+        .move = .{
+            .operation = .{ .bytes = request },
+            .subject = .{ .controller = .{} },
+            .site = .{ .bytes = "destination" },
+            .custody_epoch = parent.controller_epoch,
+        },
+    } });
+    if (reply.disposition != .observed) std.debug.print("{s}\n", .{reply.observation_json.bytes});
+    try std.testing.expectEqual(.observed, reply.disposition);
+    const owner = source.owner();
+    owner.frozen = owner.now() + std.time.ns_per_s;
+    const balance = try owner.freezeBalance(task);
+    try std.testing.expect(balance.earned > before.balance.earned);
+    const cut = try service.placementCut(a, subject);
+    {
+        source.namespace.store.observe_transition = failFreeze;
+        defer source.namespace.store.observe_transition = null;
+        try std.testing.expectError(
+            error.OutOfMemory,
+            service.placementFreeze(a, subject, "destination", cut, transfer),
+        );
+    }
+    try std.testing.expectEqual(balance, try owner.ledger(task));
+    try std.testing.expectEqual(before.job, try base.onlyJob(owner));
+    _ = try service.placementFreeze(a, subject, "destination", cut, transfer);
+    try std.testing.expect(!(try owner.budgetAuthority(task)).local());
+    owner.frozen = owner.now() + 100 * std.time.ns_per_s;
+    for (0..2) |_| {
+        try service.placementWithdraw(a, task, transfer);
+        try std.testing.expect((try owner.budgetAuthority(task)).local());
+        try std.testing.expectEqual(balance, try owner.freezeBalance(task));
+        try std.testing.expectEqual(before.job, try base.onlyJob(owner));
+        try std.testing.expectEqual(before.slice, try owner.slice(before.job));
+    }
+}
+
 test "native_certification. a signed refusal restores the escrowed adaptive right once" {
     var fixture: Fixture = undefined;
     try fixture.init(std.testing.allocator, &.{});

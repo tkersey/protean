@@ -199,7 +199,7 @@ pub fn freeze(owner: *cert.Owner, intent: placement.Intent) !void {
     _ = try store.putObject(wire);
     try store.putCertification(@backingInt(cert.Kind.adaptive_transfer), &intent.transfer, wire);
     try store.deleteCertification(@backingInt(cert.Kind.ledger), &task);
-    try owner.setBudgetAuthority(task, intent.transfer, false);
+    try owner.stageBudgetAuthority(task, intent.transfer, false);
 }
 
 pub fn read(a: std.mem.Allocator, store: *storage.Store, transfer: state.Digest) !?Grant {

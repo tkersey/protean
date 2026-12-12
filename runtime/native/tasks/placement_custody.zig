@@ -360,6 +360,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try journal.putCustody(store(self), a, frozen);
             try retainPlacementSnapshot(self, a, parent, subject, frozen, intent);
             try self.namespace.commit("placement.freeze");
+            if (subject.work == null and self.certifier != null)
+                self.namespace.accounts.remove(self.namespace.allocator, subject.task);
         }
         fn retainPlacementDirectory(
             self: *Self,

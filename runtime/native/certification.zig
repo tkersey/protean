@@ -1858,7 +1858,16 @@ pub const Owner = struct {
         epoch: state.Digest,
         local: bool,
     ) !void {
+        try self.stageBudgetAuthority(task, epoch, local);
         self.namespace.accounts.remove(self.namespace.allocator, task);
+    }
+
+    pub fn stageBudgetAuthority(
+        self: *Owner,
+        task: state.TaskId,
+        epoch: state.Digest,
+        local: bool,
+    ) !void {
         try self.put(.adaptive_authority, &task, Authority{
             .epoch = epoch,
             .admitted = @intFromBool(local),

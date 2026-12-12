@@ -5376,6 +5376,15 @@ test "workspace commands validation refuses a cut record changed outside a resum
     try withContextOwner(forgedCutWork);
 }
 
+fn awaitWorkRetry(service: anytype, work: native.workspace.Work) !void {
+    const deadline = std.Io.Clock.awake.now(service.io).toMilliseconds() + 5_000;
+    while (service.runnableWaits(.{ .task = work.task, .work = work.id })) {
+        if (std.Io.Clock.awake.now(service.io).toMilliseconds() >= deadline)
+            return error.TestTimeout;
+        try service.io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
 fn progressKeepsRefusal(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
@@ -5399,6 +5408,7 @@ fn progressKeepsRefusal(fixture: anytype) !void {
     const refused = (try service.workspaceWork(a, sliced.task, sliced.work)).value;
     const record = refused.cut.?;
     try std.testing.expectEqual(.transient, record.class.?);
+    try awaitWorkRetry(service, refused);
     const progressed = for (0..1 << 14) |pumps| {
         const operation = try std.fmt.allocPrint(a, "kept-refusal-progress-{d}", .{pumps});
         try pumpQuantum(service, a, sliced.task, sliced.work, operation, 1);
@@ -6374,6 +6384,7 @@ fn scopedTransientWork(fixture: anytype) !void {
     try std.testing.expectEqual(null, work.blocker);
     try std.testing.expectEqual(.transient, work.cut.?.class.?);
     try std.testing.expectEqualStrings("Busy", try work.cut.?.@"error".text());
+    try awaitWorkRetry(service, work);
     _ = try pumpFinished(service, a, sliced.task, sliced.work, 256);
     try service.validateWorkspace(a, sliced.task);
 }
