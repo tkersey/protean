@@ -421,16 +421,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.assets.manifest,
             );
             try validateArchiveAdmissions(self, snapshot_a, parent, manifest);
-            const mark = self.rechecks.collect(true);
-            errdefer self.rechecks.collecting = mark.collecting;
-            try validateWorkspaceArchive(
-                self,
-                snapshot_a,
-                parent,
-                manifest.records.items,
-                .inspect,
-            );
-            try self.rechecks.settle(mark);
+            const mark = self.rechecks.collect(intent.transfer);
+            {
+                errdefer self.rechecks.abandon(self.allocator, mark);
+                try validateWorkspaceArchive(
+                    self,
+                    snapshot_a,
+                    parent,
+                    manifest.records.items,
+                    .inspect,
+                );
+            }
+            try self.rechecks.settle(self.allocator, mark);
             try archive_api.retainAssets(snapshot_a, store(self), self.assets.manifest);
             const snapshot: p.Snapshot = .{
                 .id = frozen.id,

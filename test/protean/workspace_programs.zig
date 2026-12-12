@@ -7016,6 +7016,7 @@ fn recheckRotation(
     try std.testing.expectEqualDeep(looping, rechecks.jobs.items[0].key);
     const host = service.recordingHost();
     rechecks.finish(service.allocator, host, error.Busy);
+    Validation.forgetGuestSegmentProofs();
     try std.testing.expectError(
         error.PreparationPending,
         service.placementFreeze(a, subject, "destination", cut, transfer),
@@ -7027,6 +7028,7 @@ fn recheckRotation(
         service.placementFreeze(a, subject, "destination", cut, transfer),
     );
     try std.testing.expectEqual(@as(usize, 0), rechecks.jobs.items.len);
+    try std.testing.expectEqual(0, rechecks.transfers.count());
     rechecks.refusals = @splat(null);
 }
 
@@ -7098,12 +7100,14 @@ fn recheckFreeze(
     try std.testing.expectEqualDeep(answered, service.namespace.store.head);
     try shutdownStep(service, application, .cancel);
     try std.testing.expectEqual(@as(usize, 0), service.rechecks.jobs.items.len);
+    try std.testing.expectEqual(0, service.rechecks.transfers.count());
     try std.testing.expectError(
         error.PreparationPending,
         service.placementFreeze(a, subject, "destination", cut, transfer),
     );
     try service.park(a);
     try std.testing.expectEqual(@as(usize, 0), service.rechecks.jobs.items.len);
+    try std.testing.expectEqual(0, service.rechecks.transfers.count());
     try std.testing.expectError(
         error.PreparationPending,
         service.placementFreeze(a, subject, "destination", cut, transfer),
@@ -7113,7 +7117,10 @@ fn recheckFreeze(
         _ = try service.pump(a);
     }
     try std.testing.expectEqual(@as(usize, 0), service.rechecks.jobs.items.len);
+    try std.testing.expectEqual(1, service.rechecks.transfers.count());
+    Validation.forgetGuestSegmentProofs();
     _ = try service.placementFreeze(a, subject, "destination", cut, transfer);
+    try std.testing.expectEqual(0, service.rechecks.transfers.count());
     try std.testing.expectEqual(.frozen, (try service.placementStatus(a, subject)).?.phase);
 }
 

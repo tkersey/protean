@@ -201,10 +201,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const original_runtime = value.runtime_identity;
             try validateImportedProfile(self, &value);
             try validateImportedBuild(self, a, reader.manifest.value.build);
-            const mark = self.rechecks.collect(placement != null);
-            errdefer self.rechecks.collecting = mark.collecting;
-            try validateImportedArchive(self, a, value, original_runtime, reader.manifest.value);
-            try self.rechecks.settle(mark);
+            const manifest = reader.manifest.value;
+            try checkIncoming(self, a, value, original_runtime, manifest, placement);
             try validateImportedState(self, a, value, inspected.current);
             if (placement) |transfer| if (transfer.offer.value.intent.subject.work == null)
                 try PlacementCustody.requireSettledPlacementOccurrences(self, a, .{
@@ -253,6 +251,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (placement) |p| p.offer.value.intent else null,
                 reader.grant,
             );
+        }
+        fn checkIncoming(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: state.Task,
+            original_runtime: state.Digest,
+            manifest: state.Archive,
+            placement: ?PlacementImport,
+        ) !void {
+            const scope = if (placement) |incoming| incoming.offer.value.intent.transfer else null;
+            const mark = self.rechecks.collect(scope);
+            {
+                errdefer self.rechecks.abandon(self.allocator, mark);
+                try validateImportedArchive(self, a, value, original_runtime, manifest);
+            }
+            try self.rechecks.settle(self.allocator, mark);
         }
         fn validateImportedArchive(
             self: *Self,

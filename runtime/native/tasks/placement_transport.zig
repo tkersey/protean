@@ -53,6 +53,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const stage = @import("../placement_stage.zig");
             try p.verify(p.Decision, a, decision, decision.value.destination);
             const site = try placementSite(self);
+            self.rechecks.retire(self.allocator, decision.value.transfer);
             const directory = try placementDirectory(self, a);
             if (contracts.eql(site, decision.value.destination)) {
                 const offer = decision.value.offer_digest;

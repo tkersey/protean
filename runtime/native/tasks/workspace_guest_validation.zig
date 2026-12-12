@@ -371,7 +371,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         segment_fact,
                         ctx.work.outcome,
                     )) return;
-                    if (executable.sliced() and ctx.quantum != 0 and ctx.self.rechecks.collecting)
+                    if (executable.sliced() and ctx.quantum != 0 and
+                        ctx.self.rechecks.collecting != null)
                         return ctx.recheck(executable, fact_key, &owned);
                     try ctx.replay(executable, fact_key);
                 }
@@ -565,7 +566,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             fact: CompilerFact,
             outcome: state.Reference,
         ) !bool {
-            if (!guest_segment_proofs.contains(key)) return false;
+            const cached = guest_segment_proofs.contains(key);
+            if (!try self.rechecks.proven(self.allocator, key, cached)) return false;
             try store(self).objectRange(fact.input, 0, &.{});
             try store(self).objectRange(fact.output, 0, &.{});
             try store(self).objectRange(outcome, 0, &.{});

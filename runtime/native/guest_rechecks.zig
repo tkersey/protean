@@ -21,6 +21,7 @@ pub const Recheck = struct {
 };
 
 const Refusal = struct { key: state.Digest, err: anyerror };
+const Progress = std.AutoHashMapUnmanaged(state.Digest, bool);
 const Self = @This();
 
 jobs: std.ArrayList(Recheck) = .empty,
@@ -28,20 +29,41 @@ cursor: usize = 0,
 refusals: [capacity]?Refusal = @splat(null),
 refusal_next: usize = 0,
 deferred: u64 = 0,
-collecting: bool = false,
+collecting: ?state.Digest = null,
+transfers: std.AutoHashMapUnmanaged(state.Digest, Progress) = .empty,
 alternate: bool = false,
 
-pub const Mark = struct { collecting: bool, deferred: u64 };
+pub const Mark = struct { collecting: ?state.Digest, deferred: u64 };
 
-pub fn collect(self: *Self, on: bool) Mark {
+pub fn collect(self: *Self, transfer: ?state.Digest) Mark {
     const mark: Mark = .{ .collecting = self.collecting, .deferred = self.deferred };
-    self.collecting = on;
+    self.collecting = transfer;
     return mark;
 }
 
-pub fn settle(self: *Self, mark: Mark) !void {
+pub fn proven(self: *Self, a: std.mem.Allocator, key: state.Digest, cached: bool) !bool {
+    const id = self.collecting orelse return cached;
+    const progress = try self.transfers.getOrPut(a, id);
+    if (!progress.found_existing) progress.value_ptr.* = .empty;
+    const proof = try progress.value_ptr.getOrPut(a, key);
+    if (!proof.found_existing or cached) proof.value_ptr.* = cached;
+    return proof.value_ptr.*;
+}
+
+pub fn retire(self: *Self, a: std.mem.Allocator, id: state.Digest) void {
+    var progress = self.transfers.fetchRemove(id) orelse return;
+    progress.value.deinit(a);
+}
+
+pub fn abandon(self: *Self, a: std.mem.Allocator, mark: Mark) void {
+    if (self.collecting) |id| self.retire(a, id);
     self.collecting = mark.collecting;
+}
+
+pub fn settle(self: *Self, a: std.mem.Allocator, mark: Mark) !void {
+    defer self.collecting = mark.collecting;
     if (self.deferred != mark.deferred) return error.PreparationPending;
+    if (self.collecting) |id| self.retire(a, id);
 }
 
 pub fn queued(self: *const Self, key: state.Digest) bool {
@@ -72,6 +94,12 @@ pub fn pass(self: *Self) void {
 pub fn finish(self: *Self, a: std.mem.Allocator, host: *kosmos.Host, failure: ?anyerror) void {
     const job = self.jobs.orderedRemove(self.cursor);
     if (self.cursor == self.jobs.items.len) self.cursor = 0;
+    if (failure == null) {
+        var pending = self.transfers.valueIterator();
+        while (pending.next()) |progress| {
+            if (progress.getPtr(job.key)) |proof| proof.* = true;
+        }
+    }
     if (failure) |err| if (certification.cutClass(err) == .deterministic) {
         self.refusals[self.refusal_next] = .{ .key = job.key, .err = err };
         self.refusal_next = (self.refusal_next + 1) % capacity;
@@ -82,6 +110,9 @@ pub fn finish(self: *Self, a: std.mem.Allocator, host: *kosmos.Host, failure: ?a
 pub fn clear(self: *Self, a: std.mem.Allocator, host: *kosmos.Host) void {
     for (self.jobs.items) |job| release(a, host, job);
     self.jobs.clearRetainingCapacity();
+    var pending = self.transfers.valueIterator();
+    while (pending.next()) |progress| progress.deinit(a);
+    self.transfers.clearAndFree(a);
     self.cursor = 0;
 }
 
