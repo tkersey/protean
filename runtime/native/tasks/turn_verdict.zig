@@ -46,9 +46,10 @@ pub const Turn = union(enum) {
     fn facts(self: Turn, task: state.Task, input: Input, record: state.CutRecord) Facts {
         return .{
             .cancelling = input.cancel_command or switch (self) {
-                .root, .succession => cancels(task),
+                .root => supersedes(task),
+                .succession => task.cancellation != null and !task.cancellation_applied,
                 .residual => |row| !row.cancellation_applied,
-                .work => |row| cancels(row.*),
+                .work => |row| supersedes(row.*),
             },
             .cancel = input.turn_cancel orelse record.cancel,
             .in_flight = input.in_flight,
@@ -340,8 +341,9 @@ fn refuses(record: state.CutRecord) bool {
     return class != .transient or record.refusals >= limit;
 }
 
-fn cancels(row: anytype) bool {
-    return row.cancellation != null and !row.cancellation_applied;
+fn supersedes(row: anytype) bool {
+    return row.cancellation != null and !row.cancellation_applied and
+        row.current_occurrence == null;
 }
 
 pub fn cleanupRecorded(

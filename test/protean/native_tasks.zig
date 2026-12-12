@@ -11989,6 +11989,43 @@ fn expectConsumedReply(
     );
 }
 
+test "root cut refusal: pending cancellation counts reply retries and delivers exactly once" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    defer clearInjections();
+    try fairRealizationOwner(&fixture, .direct);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    const id = try settledFairReply(&fixture, "settled-retry");
+    const pending = try fairOccurrence(&fixture, id);
+    _ = try service.requestCancel(frame, "cancel-settled", id, "stop");
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 3 };
+    for (1..4) |attempt| {
+        for (service.runnable.items(.until)) |*until| until.* = 0;
+        _ = try service.pump(frame);
+        try std.testing.expectEqual(attempt, injectedFired());
+        const row = try rootRow(&fixture.namespace, frame, id);
+        try std.testing.expectEqual(1, row.execution_revision);
+        try std.testing.expectEqual(attempt, row.cut.?.refusals);
+        try std.testing.expect(!row.cut.?.cancel);
+        try std.testing.expectEqualDeep(pending, try fairOccurrence(&fixture, id));
+        try service.validateWorkspace(frame, id);
+    }
+    var blocked = try service.task(frame, id);
+    defer blocked.deinit();
+    try std.testing.expectEqual(.publication_refused, blocked.value.blocker.?);
+    try std.testing.expectEqual(.idle, try service.pump(frame));
+    _ = try service.resumeTask(frame, "resume-reply", id, blocked.value.revision);
+    try std.testing.expectEqual(.progressed, try service.pump(frame));
+    try expectQuantumZeroReply(&fixture, id, pending);
+    try std.testing.expectEqual(.progressed, try service.pump(frame));
+    var cancelled = try service.task(frame, id);
+    defer cancelled.deinit();
+    try std.testing.expectEqual(.cancelled, cancelled.value.outcome_kind);
+    try std.testing.expectEqual(3, cancelled.value.execution_revision);
+    try service.validateWorkspace(frame, id);
+}
+
 fn settledCancelTranscript(
     a: std.mem.Allocator,
     selected: evaluator.Realization,

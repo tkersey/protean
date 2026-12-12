@@ -486,12 +486,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var saved = try rootOperation(self, a, value) orelse return error.InvalidArchive;
             defer saved.deinit();
             const row = saved.value;
+            const delivering = if (value.current_occurrence) |id| reply: {
+                var item = try record(self, occurrence.Occurrence, a, "occurrence", id, value.id);
+                defer item.deinit();
+                break :reply item.value.state == .settled_reply;
+            } else false;
             if (row.pending) |pending| {
-                if (!try turn_verdict.pendingCancel(store(self), a, pending))
+                if (try turn_verdict.pendingCancel(store(self), a, pending) == delivering)
                     return error.InvalidArchive;
             }
             if (row.cut) |held| {
-                if (held.class != null and !held.cancel) return error.InvalidArchive;
+                if (held.class != null and held.cancel == delivering) return error.InvalidArchive;
             }
         }
         pub fn validateControllerOperation(

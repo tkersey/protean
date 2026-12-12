@@ -254,7 +254,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             )) return false;
                     }
                     const cancelling = before.control.cancellation != null and
-                        !before.control.cancellation_applied;
+                        !before.control.cancellation_applied and before.control.delivery == null;
                     if (!cancelling or ctx.item.outer_operation != null or
                         ctx.item.control_revision != before.control_revision +| bump or
                         !try ctx.abandonKeeps(before)) return false;
@@ -782,7 +782,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ) bool {
                     const facts: turn_verdict.Facts = .{
                         .cancelling = ctx.actual.cancellation != null and
-                            !ctx.actual.cancellation_applied,
+                            !ctx.actual.cancellation_applied and ctx.actual.delivery == null,
                         .cancel = record.cancel,
                     };
                     return turn_verdict.Verdict.validate(record, facts, moment) == .blocks;

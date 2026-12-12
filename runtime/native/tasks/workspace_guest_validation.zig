@@ -436,7 +436,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try store(self).object(a, pending.control, null),
             );
             defer frozen.deinit();
-            if (frozen.value != .cancel) return error.InvalidArchive;
+            if (item.control.delivery == .settled_reply) {
+                const saved = observed.value.occurrence orelse return error.InvalidArchive;
+                if (saved.state != .settled_reply or frozen.value != .reply)
+                    return error.InvalidArchive;
+                const supplied = storage.digest(frozen.value.reply);
+                if (!contracts.eql(supplied, saved.state.settled_reply.reply))
+                    return error.InvalidArchive;
+            } else if (frozen.value != .cancel) return error.InvalidArchive;
         }
         fn abandons(
             self: *Self,
@@ -449,7 +456,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !bool {
             var facts: turn_verdict.Facts = .{
                 .cancelling = item.control.cancellation != null and
-                    !before.control.cancellation_applied,
+                    !before.control.cancellation_applied and before.control.delivery == null,
                 .cancel = frozen == .cancel,
                 .in_flight = guest_quantum != 0,
             };
