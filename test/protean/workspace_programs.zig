@@ -5913,6 +5913,85 @@ test "workspace commands block a guarded work whose guard cut is refused" {
     try withContextOwner(refusedGuardCut);
 }
 
+test "workspace resume counts queued guard references and refusals before suspension" {
+    try withContextOwner(queuedWorkReopens);
+}
+
+fn queuedWorkReopens(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    service.profile.semantic_construction.?.guard = true;
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "queued-input");
+    var start = try authoredStart(service, a, validated, input, authored);
+    start.work.start.policy = .{ .stop = .terminal, .continuation = .owner_scheduled };
+    const waiting = try startedWork(service, a, task, start, "queued-waiting");
+    const idle = (try service.workspaceWork(a, task, waiting)).value;
+    try std.testing.expectEqual(.queued, idle.schedule);
+    const id = try startedWork(service, a, task, start, "queued-guard");
+    try guardCandidate(service, a, task, id, start.work.start.runtime.selected, "guard-own");
+    for (0..8) |i| {
+        const work = (try service.workspaceWork(a, task, id)).value;
+        if (work.guard.?.candidate_segment != null) break;
+        const op = try std.fmt.allocPrint(a, "candidate-{d}", .{i});
+        try pumpQuantum(service, a, task, id, op, 1048576);
+    } else return error.UnfinishedWork;
+    try pumpQuantum(service, a, task, id, "stash-reference", 1);
+    const ready = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(ready.outer_operation == null and ready.cut == null);
+    try std.testing.expect(ready.guard.?.reference_operation != null);
+    const probe = native.evaluator.kosmosRefusals();
+    defer probe.* = .{};
+    probe.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+    try pumpQuantum(service, a, task, input.id, "early-refusal", 65536);
+    const busy = (try service.workspaceWork(a, task, input.id)).value;
+    try std.testing.expectEqual(1, probe.fired);
+    try std.testing.expect(busy.outer_operation == null and busy.cut.?.class == .transient);
+    try checkWorkReopens(service, a, ready, busy, idle);
+}
+
+fn checkWorkReopens(
+    service: anytype,
+    a: std.mem.Allocator,
+    ready: native.workspace.Work,
+    busy: native.workspace.Work,
+    idle: native.workspace.Work,
+) !void {
+    const task = ready.task;
+    for (1..10) |count| {
+        const parent = (try service.task(a, task)).value;
+        const op = try std.fmt.allocPrint(a, "queued-reopen-{d}", .{count});
+        _ = try service.resumeTask(a, op, task, parent.revision);
+        const refused = (try service.workspaceWork(a, task, busy.id)).value;
+        try std.testing.expectEqual(@min(count, 8), refused.cut.?.reopens);
+        try std.testing.expectEqual(1, refused.cut.?.refusals);
+        try std.testing.expectEqual(count >= 8, refused.blocker == .publication_refused);
+        const work = (try service.workspaceWork(a, task, ready.id)).value;
+        try std.testing.expectEqual(if (count == 1) count else count - 1, work.cut.?.reopens);
+        try std.testing.expectEqual(count == 9, work.blocker == .publication_refused);
+        const capsule = work.guard.?.reference_operation.?.capsule;
+        try std.testing.expect(contracts.eql(capsule, work.cut.?.at.?.capsule.?));
+        if (count == 1) {
+            try pumpQuantum(service, a, task, ready.id, "advance-reference", 1);
+            const next = (try service.workspaceWork(a, task, ready.id)).value;
+            try std.testing.expectEqual(0, next.cut.?.reopens);
+            try std.testing.expect(!contracts.eql(capsule, next.cut.?.at.?.capsule.?));
+        }
+    }
+    const untouched = (try service.workspaceWork(a, task, idle.id)).value;
+    try std.testing.expect(contracts.eql(idle, untouched));
+    try service.validateWorkspace(a, task);
+}
+
 test "workspace commands validate an abandoned work imported onto another binary" {
     try withContextOwner(importedAbandon);
 }

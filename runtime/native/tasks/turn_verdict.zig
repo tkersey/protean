@@ -33,7 +33,9 @@ pub const Turn = union(enum) {
         return switch (self) {
             .root => |row| row.pending,
             .succession => null,
-            inline else => |row| row.outer_operation,
+            .residual => |row| row.outer_operation,
+            .work => |row| row.outer_operation orelse
+                if (row.guard) |guard| guard.reference_operation else null,
         };
     }
     fn subject(self: Turn, task: state.TaskId) workspace.Subject {
@@ -1555,15 +1557,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var saved = try self.workspaceWork(a, parent.id, id);
             errdefer saved.deinit();
             const work = &saved.value;
-            const turn = work.outer_operation orelse {
+            const turn: Turn = .{ .work = work };
+            const pending = turn.pending();
+            const scoped = try current(self, parent, turn, .{});
+            if (pending == null and scoped.record.class == null) {
                 saved.deinit();
                 return null;
-            };
-            const scoped = try current(self, parent, .{ .work = work }, .{});
+            }
             try Lifecycle.requireCustody(self, a, parent.id, id);
-            const next = try reopenedTurn(self, a, scoped.record, turn);
+            const next = try reopenedTurn(self, a, scoped.record, pending);
             var task = parent;
-            try apply(&task, .{ .work = work }, .reopen, Verdict.reopening(scoped, next), next);
+            try apply(&task, turn, .reopen, Verdict.reopening(scoped, next), next);
             return saved;
         }
 

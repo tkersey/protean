@@ -740,16 +740,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 (ctx.actual.blocker == .publication_refused)) return,
                         .carried => {},
                     }
-                    const pending = ctx.item.outer_operation orelse return error.InvalidArchive;
-                    const turn = before.outer_operation;
-                    if (contracts.eql(ctx.item.outer_operation, turn)) return error.InvalidArchive;
+                    const current = pendingCapsule(ctx.item);
+                    const pending = current orelse return error.InvalidArchive;
+                    if (contracts.eql(current, pendingCapsule(before)))
+                        return error.InvalidArchive;
                     const next = try Refusals.progressedAt(ctx.self, ctx.a, prior, pending, null);
                     if (contracts.eql(after, next)) return;
                     return error.InvalidArchive;
                 }
 
+                fn pendingCapsule(item: state.WorkPublication) ?state.Reference {
+                    if (item.outer_operation) |primary| return primary;
+                    const guard = item.guard orelse return null;
+                    const reference = guard.reference_operation orelse return null;
+                    return reference.capsule;
+                }
+
                 fn reopened(ctx: *@This(), before: state.WorkPublication) !void {
-                    if (ctx.execution_changed or ctx.item.outer_operation == null or
+                    if (ctx.execution_changed or before.control.schedule == .parked or
+                        !contracts.eql(ctx.item.guard, before.guard) or
                         ctx.item.control_revision != before.control_revision or
                         ctx.actual.delivery != before.control.delivery or
                         !contracts.eql(ctx.item.outer_operation, before.outer_operation))

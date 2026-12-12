@@ -765,9 +765,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             if (retained.reference) |image| {
                 _ = try store(self).putObject(image.code);
+                const capsule = try store(self).putObject(image.capsule);
+                try Refusals.progressTurn(self, a, .{ .work = &work }, capsule, image.capsule);
                 const attempt = image.attempt();
                 guard.reference_operation = .{
-                    .capsule = try store(self).putObject(image.capsule),
+                    .capsule = capsule,
                     .dependencies = .{ .items = try capsuleDependencies(a, image.capsule) },
                     .control = guard.pending_control.?,
                     .guest_quantum = guard.guest_quantum,
