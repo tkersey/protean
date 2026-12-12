@@ -5367,6 +5367,68 @@ fn reported(report: native.json.Value, name: []const u8) ![]const u8 {
     return native.json.text(native.json.get(report, name) orelse return error.MissingField);
 }
 
+test "native_certification. ping counts the full history and samples in key order" {
+    var held: VerifierFixture = undefined;
+    try held.init("ping-history");
+    defer held.deinit();
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    for (0..97) |offset| {
+        const n: u8 = @intCast(97 - offset);
+        const pair: certification.Code = .{
+            .artifact = @splat(42),
+            .compiler = @splat(8),
+            .code = @splat(n),
+        };
+        const witness: certification.Witness = .{ .issuer = 1, .sequence = n };
+        const entry: certification.PairState = .{
+            .pair = pair,
+            .publications = n,
+            .fenced = @intFromBool(n > 1),
+            .witness = if (n > 1) witness else .{},
+        };
+        const id = std.mem.asBytes(&pair);
+        const pair_kind = @backingInt(certification.Kind.pair);
+        try store.putCertification(pair_kind, id, std.mem.asBytes(&entry));
+        if (n == 1) continue;
+        const item: certification.Exposure = .{
+            .pair = pair,
+            .task = @splat(n),
+            .first = 1,
+            .last = n,
+            .uses = n,
+            .unchecked = 1,
+            .suspect = 1,
+            .witness = witness,
+        };
+        const key = item.task ++ item.work ++ id.*;
+        const kind = @backingInt(certification.Kind.suspect);
+        try store.putCertification(kind, &key, std.mem.asBytes(&item));
+    }
+    try held.namespace.commit("test.ping-history");
+    var scratch: [8192]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    const totals = try owner.statistics(fixed.allocator());
+    try std.testing.expectEqual(97, totals.pairs);
+    try std.testing.expectEqual(97 * 49, totals.publications);
+    var frame = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer frame.deinit();
+    const report = try pingReport(&held.service, &held.fixture, frame.allocator());
+    try std.testing.expectEqualStrings("96", try reported(report, "fenced"));
+    try std.testing.expectEqualStrings("96", try reported(report, "suspects"));
+    const fences = native.json.get(report, "fences").?.array.items;
+    const suspects = native.json.get(report, "suspected").?.array.items;
+    try std.testing.expectEqual(certification.report_limit, fences.len);
+    try std.testing.expectEqual(fences.len, suspects.len);
+    for (fences, suspects, 2..) |fence, suspect, n| {
+        const uses = try reported(suspect, "uses");
+        try std.testing.expectEqual(n, try std.fmt.parseInt(usize, uses, 10));
+        try std.testing.expectEqualStrings(uses, try reported(fence, "publications"));
+    }
+}
+
 test "native_certification. ping reports fences and suspect subjects to the operator" {
     const parent = std.testing.allocator;
     var fixture: IdentityFixture = undefined;

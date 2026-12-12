@@ -1818,11 +1818,14 @@ pub const Store = struct {
         );
         if (totals) |updated| self.job_totals = updated;
     }
-    pub fn certifications(self: *Store, a: std.mem.Allocator, kind: u8) ![]const []u8 {
-        var query = try self.database.prepare(
+    pub fn certificationRows(self: *Store, kind: u8) !sqlite.Statement {
+        return self.database.prepare(
             "SELECT body FROM certification WHERE kind=? ORDER BY id",
             &.{.{ .integer = kind }},
         );
+    }
+    pub fn certifications(self: *Store, a: std.mem.Allocator, kind: u8) ![]const []u8 {
+        var query = try self.certificationRows(kind);
         defer query.deinit();
         var rows: std.ArrayList([]u8) = .empty;
         errdefer {

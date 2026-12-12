@@ -175,7 +175,7 @@ pub const PairState = extern struct {
     }
 
     pub fn fromRow(
-        a: std.mem.Allocator,
+        _: std.mem.Allocator,
         store: *@import("store.zig").Store,
         bytes: []const u8,
     ) !PairState {
@@ -189,10 +189,10 @@ pub const PairState = extern struct {
         if (bytes.len == unobserved_size) return value;
         value.pending_publications = 0;
         if (value.mandatory == 0) return value;
-        const jobs = try store.certifications(a, @backingInt(Kind.job));
-        defer free(a, jobs);
-        for (jobs) |raw| {
-            const job = try decode(Job, raw);
+        var jobs = try store.certificationRows(@backingInt(Kind.job));
+        defer jobs.deinit();
+        while (try jobs.step() == .row) {
+            const job = try decode(Job, try jobs.bytes(0));
             if (job.obligation == .probation and job.outcome == .publication and
                 contracts.eql(job.pair, value.pair)) value.pending_publications += 1;
         }
@@ -2013,9 +2013,13 @@ pub const Owner = struct {
     }
 
     fn count(self: *Owner, kind: Kind) !u64 {
-        const rows = try self.namespace.store.certifications(self.allocator, @backingInt(kind));
-        defer free(self.allocator, rows);
-        return rows.len;
+        var query = try self.namespace.store.database.prepare(
+            "SELECT count(*) FROM certification WHERE kind=?",
+            &.{.{ .integer = @backingInt(kind) }},
+        );
+        defer query.deinit();
+        if (try query.step() != .row) return error.CorruptState;
+        return @intCast(try query.integer(0));
     }
 
     fn share(elapsed: u64, permille: u64) u64 {
@@ -4162,23 +4166,42 @@ pub const Owner = struct {
         return false;
     }
 
+    pub const Samples = struct {
+        fences: std.ArrayList(PairState) = .empty,
+        suspects: std.ArrayList(Exposure) = .empty,
+    };
+
     pub fn statistics(self: *Owner, a: std.mem.Allocator) !Statistics {
+        return self.summary(a, null);
+    }
+
+    pub fn summary(self: *Owner, a: std.mem.Allocator, samples: ?*Samples) !Statistics {
         var result: Statistics = .{};
-        const all = try self.pairs(a);
-        defer a.free(all);
-        for (all) |value| {
+        if (samples) |out| {
+            out.fences.clearRetainingCapacity();
+            out.suspects.clearRetainingCapacity();
+        }
+        const store = &self.namespace.store;
+        var all = try store.certificationRows(@backingInt(Kind.pair));
+        defer all.deinit();
+        while (try all.step() == .row) {
+            const value = try PairState.fromRow(a, store, try all.bytes(0));
             result.pairs += 1;
             inline for (.{
                 "publications", "refusals",         "mandatory",          "selected",
                 "overflow",     "unchecked",        "agreements",         "incomplete",
                 "holds",        "hold_nanoseconds", "replay_nanoseconds", "fenced",
-            }) |name| @field(result, name) += @field(value, name);
+            }) |name| @field(result, name) +|= @field(value, name);
+            coverage(&result, value);
+            if (samples) |out| if (value.fenced != 0 and out.fences.items.len < report_limit)
+                try out.fences.append(a, value);
         }
-        const queued = try self.jobs(a);
-        defer a.free(queued);
+        var queued = try store.certificationRows(@backingInt(Kind.job));
+        defer queued.deinit();
         const instant = self.wall();
         var oldest: u64 = instant;
-        for (queued) |job| {
+        while (try queued.step() == .row) {
+            const job = try decode(Job, try queued.bytes(0));
             if (job.obligation == .probation and job.outcome == .refusal)
                 result.probation_refusals +|= 1;
             switch (job.phase) {
@@ -4196,17 +4219,21 @@ pub const Owner = struct {
             if (job.phase != .residual and job.queued_at != 0) oldest = @min(oldest, job.queued_at);
         }
         result.oldest_pending_age_nanoseconds = instant -| oldest;
-        for (all) |value| coverage(&result, value);
         const reported = try self.report();
         const retained = result.evidence_retained_bytes;
         result.evidence_high_water_bytes = @max(reported.evidence_high_water, retained);
         result.base_publications = reported.base_publications;
         const total = result.publications +| result.base_publications;
         result.t_share_permille = if (total == 0) 0 else result.publications *| 1000 / total;
-        try self.rights(&result, a);
-        const exposed = try self.suspects(a);
-        defer a.free(exposed);
-        result.suspects = exposed.len;
+        try self.rights(&result);
+        var exposed = try store.certificationRows(@backingInt(Kind.suspect));
+        defer exposed.deinit();
+        while (try exposed.step() == .row) {
+            const value = try decode(Exposure, try exposed.bytes(0));
+            result.suspects += 1;
+            if (samples) |out| if (out.suspects.items.len < report_limit)
+                try out.suspects.append(a, value);
+        }
         return result;
     }
 
@@ -4225,11 +4252,11 @@ pub const Owner = struct {
         result.hold_wall_nanoseconds +|= value.hold_wall_nanoseconds;
     }
 
-    fn rights(self: *Owner, result: *Statistics, a: std.mem.Allocator) !void {
-        const ledgers = try self.namespace.store.certifications(a, @backingInt(Kind.ledger));
-        defer free(a, ledgers);
-        for (ledgers) |row| {
-            const value = try decode(Ledger, row);
+    fn rights(self: *Owner, result: *Statistics) !void {
+        var ledgers = try self.namespace.store.certificationRows(@backingInt(Kind.ledger));
+        defer ledgers.deinit();
+        while (try ledgers.step() == .row) {
+            const value = try decode(Ledger, try ledgers.bytes(0));
             result.adaptive_earned_nanoseconds +|= value.earned;
             result.adaptive_spent_nanoseconds +|= value.spent +| value.overrun;
             result.adaptive_opportunities +|= value.opportunities;

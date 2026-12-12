@@ -2389,12 +2389,14 @@ fn certifiedPair(
 
 pub fn certificationReport(a: std.mem.Allocator, owner: *certification.Owner) !json.Value {
     var result = json.object();
-    const statistics = try owner.statistics(a);
+    var samples: certification.Owner.Samples = .{};
+    defer samples.fences.deinit(a);
+    defer samples.suspects.deinit(a);
+    const statistics = try owner.summary(a, &samples);
     inline for (@typeInfo(certification.Statistics).@"struct".field_names) |name|
         try json.put(a, &result, name, try decimal(a, @field(statistics, name)));
     var fences: std.array_list.Managed(json.Value) = .init(a);
-    const fenced = try owner.fences(a);
-    for (fenced[0..@min(fenced.len, certification.report_limit)]) |value| {
+    for (samples.fences.items) |value| {
         var fence = json.object();
         try certifiedPair(a, &fence, value.pair, value.witness);
         try json.put(a, &fence, "publications", try decimal(a, value.publications));
@@ -2402,8 +2404,7 @@ pub fn certificationReport(a: std.mem.Allocator, owner: *certification.Owner) !j
     }
     try json.put(a, &result, "fences", .{ .array = fences });
     var suspects: std.array_list.Managed(json.Value) = .init(a);
-    const exposed = try owner.suspects(a);
-    for (exposed[0..@min(exposed.len, certification.report_limit)]) |value| {
+    for (samples.suspects.items) |value| {
         var subject = json.object();
         try json.put(a, &subject, "task_id", try hexadecimal(a, value.task));
         try json.put(a, &subject, "work_id", if (value.has_work != 0)
