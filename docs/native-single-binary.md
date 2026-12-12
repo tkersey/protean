@@ -948,7 +948,10 @@ refuses it; an unknown attempt still needs explicit reconciliation.
 Export refuses an occurrence with an active environmental dispatch.
 The archive lists every subject of the task that holds a request stage. Export
 refuses a stage whose subject is not parked under a certification hold; a
-root's newest blocked event decides whether it is. Import marks exactly the
+root's newest blocked event decides whether it is. A refusal published with
+blocked work or a blocked residual in the same revision belongs to that child.
+An owner cleanup refusal names its residual directly. Neither changes the
+root's hold, and both can occur after root completion. Import marks exactly the
 listed stages unavailable, so those subjects stay held, and refuses a listed
 stage whose subject is not held.
 

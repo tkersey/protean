@@ -679,6 +679,38 @@ pub const Event = struct {
     root_publication: ?RootPublication = null,
     preparation_attempt: ?Reference = null,
     preparation_rejection: ?PreparationRejection = null,
+
+    pub fn childBlockRevision(self: *const Event) ?u64 {
+        if (self.kind != .workspace and self.kind != .workspace_progress) return null;
+        for (self.workspace_publications.items) |*work| {
+            if (work.control.blocker == .publication_refused) return self.revision;
+        }
+        for (self.subject_publications.items) |*subject| {
+            if (subject.* == .residual and subject.residual.value.blocker == .publication_refused)
+                return self.revision;
+        }
+        return null;
+    }
+
+    pub const Block = union(enum) { root, refusal, cleanup: Digest };
+
+    pub fn block(self: *const Event, a: std.mem.Allocator) !Block {
+        std.debug.assert(self.kind == .blocked);
+        var parsed = try json.parse(a, self.data.bytes, .{});
+        defer parsed.deinit();
+        const data = parsed.value;
+        if (json.get(data, "error") == null or json.get(data, "class") == null or
+            json.get(data, "count") == null) return .root;
+        if (data.object.count() == 3) return .refusal;
+        const residual = json.get(data, "residual") orelse return .root;
+        if (data.object.count() != 6 or json.get(data, "control") == null or
+            json.get(data, "premises") == null) return .root;
+        const text = try json.text(residual);
+        var id: Digest = undefined;
+        if (text.len != 2 * id.len) return error.InvalidArchive;
+        _ = std.fmt.hexToBytes(&id, text) catch return error.InvalidArchive;
+        return .{ .cleanup = id };
+    }
 };
 
 pub const PreparationRejection = struct {

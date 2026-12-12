@@ -5777,6 +5777,67 @@ test "L10 a work refused at its cancel turn hints change_premises" {
     try withContextOwner(refusedCancelTurnHint);
 }
 
+test "workspace commands a refused child cancel preserves a completed or held root" {
+    try withContextOwner(childBlockAfterCompletion);
+    try withContextOwner(childBlockAfterHold);
+}
+
+fn childBlockAfterCompletion(fixture: anytype) !void {
+    try childBlockAfterRoot(fixture, false);
+}
+
+fn childBlockAfterHold(fixture: anytype) !void {
+    try childBlockAfterRoot(fixture, true);
+}
+
+fn childBlockAfterRoot(fixture: anytype, held: bool) !void {
+    const service = fixture.service;
+    const a = fixture.scratch;
+    const subject = try s6cFenceWorkSubject(fixture, .one_call, "");
+    const task = subject.task;
+    const store = &fixture.namespace.store;
+    const stages = native.certification.request_stage;
+    if (held) {
+        const prior = (try service.task(a, task)).value;
+        try stages.save(service.certifier.?, .{ .task = task }, .{
+            .revision = prior.execution_revision,
+            .control = @splat(23),
+            .control_revision = prior.revision,
+        }, service.roots.source(), .{
+            .checkpoint = "held checkpoint",
+            .outcome = try a.dupe(u8, "held request"),
+            .certified = .{ .pair = std.mem.zeroes(native.certification.Pair), .attempt = null },
+        }, null);
+        const active = stages.requireParked(a, store, task);
+        try std.testing.expectError(error.UnsettledOccurrence, active);
+    }
+    try pumpIdle(service, a);
+    const root = (try service.task(a, task)).value;
+    try std.testing.expect(if (held) root.blocker == .denied else root.terminal());
+    try stages.requireParked(a, store, task);
+    const work = (try service.workspaceWork(a, task, subject.work)).value;
+    const probe = native.evaluator.kosmosRefusals();
+    defer probe.* = .{};
+    probe.* = .{ .err = error.InvalidInput, .site = .publish, .times = 1 };
+    _ = try service.workspaceControl(
+        a,
+        "cancel-child",
+        task,
+        work.id,
+        work.execution_revision,
+        work.control_revision,
+        .{ .cancel = .{ .bytes = "stop" } },
+    );
+    const after = (try service.workspaceWork(a, task, work.id)).value;
+    try std.testing.expectEqual(1, probe.fired);
+    try std.testing.expectEqual(.publication_refused, after.blocker.?);
+    try stages.requireParked(a, store, task);
+    try service.validateWorkspace(a, task);
+    const dir = fixture.path_buffer.*[0..fixture.length];
+    const archive = try std.fmt.allocPrint(a, "{s}/child-block", .{dir});
+    _ = try service.exportCheckpoint(a, task, archive);
+}
+
 test "workspace commands abandon a refused work's turn at resume while its cancel is pending" {
     try withContextOwner(refusedCancelResumed);
 }

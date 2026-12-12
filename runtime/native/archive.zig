@@ -905,6 +905,7 @@ const Inspection = struct {
     last_nonterminal_revision: u64 = 0,
     terminal: ?EventPosition = null,
     nonterminal_event: bool = false,
+    pending_refusal: bool = false,
     questions: RecordEvents,
     settlements: RecordEvents,
     event_next: u64,
@@ -1263,6 +1264,7 @@ const Inspection = struct {
     fn inspectEvents(self: *Inspection) !void {
         var root_history: state.RootHistory = .init(self.value);
         for (self.archive.events.items) |row| try self.inspectEvent(row, &root_history);
+        if (self.pending_refusal) try self.rootEvent();
         if (self.event_next - 1 != self.value.event_high) return error.CorruptState;
         try root_history.finish(self.value);
     }
@@ -1323,7 +1325,15 @@ const Inspection = struct {
         self.event_next += 1;
         self.event_revision = row.revision;
     }
+    fn rootEvent(self: *Inspection) !void {
+        if (self.terminal != null) return error.InvalidArchive;
+        self.nonterminal_event = true;
+    }
     fn eventPosition(self: *Inspection, event: state.Event, position: EventPosition) !void {
+        if (self.pending_refusal) {
+            if (event.childBlockRevision() != self.event_revision) try self.rootEvent();
+            self.pending_refusal = false;
+        }
         switch (event.kind) {
             .completed, .failed, .cancelled => {
                 if (self.terminal != null or
@@ -1338,6 +1348,14 @@ const Inspection = struct {
             .workspace,
             .workspace_progress,
             => {},
+            .blocked => switch (try event.block(self.store.allocator)) {
+                .root => try self.rootEvent(),
+                .refusal => self.pending_refusal = true,
+                .cleanup => |id| {
+                    if (record(self.archive, .controller_residual, id) == null)
+                        return error.InvalidArchive;
+                },
+            },
             .reconciled, .workspace_read, .preparation, .preparation_rejected => {
                 const occurrence_id = try self.eventOccurrence(event);
                 const occurrence_ref = record(
@@ -1351,15 +1369,10 @@ const Inspection = struct {
                     try self.store.object(self.a, occurrence_ref, null),
                 );
                 defer pending.deinit();
-                if (pending.value.work == null and pending.value.residual == null) {
-                    if (self.terminal != null) return error.InvalidArchive;
-                    self.nonterminal_event = true;
-                }
+                if (pending.value.work == null and pending.value.residual == null)
+                    try self.rootEvent();
             },
-            else => {
-                if (self.terminal != null) return error.InvalidArchive;
-                self.nonterminal_event = true;
-            },
+            else => try self.rootEvent(),
         }
     }
     fn eventOccurrence(self: *Inspection, event: state.Event) !state.Digest {

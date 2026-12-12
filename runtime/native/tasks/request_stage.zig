@@ -313,11 +313,22 @@ fn parkedRoot(a: std.mem.Allocator, store: *storage.Store, task: state.TaskId) !
         &.{.{ .blob = &task }},
     );
     defer query.deinit();
+    var child_revision: ?u64 = null;
     while (try query.step() == .row) {
         var row = try contracts.decodeBorrowed(state.Event, a, try query.bytes(0));
         defer row.deinit();
-        if (row.value.root_publication != null or row.value.kind == .resumed) return false;
-        if (row.value.kind == .blocked) return rootHeld(row.value.data.bytes);
+        const event = &row.value;
+        if (event.root_publication != null or event.kind == .resumed) return false;
+        if (event.kind == .blocked) switch (try event.block(a)) {
+            .root => return rootHeld(event.data.bytes),
+            .refusal => if (child_revision != event.revision) return false,
+            .cleanup => |id| {
+                const body = try store.recordBytes(a, "controller_residual", id, task) orelse
+                    return false;
+                a.free(body);
+            },
+        };
+        child_revision = event.childBlockRevision();
     }
     return false;
 }
