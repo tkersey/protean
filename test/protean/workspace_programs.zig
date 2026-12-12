@@ -20280,7 +20280,6 @@ fn reconstructionBootRefused(fixture: anytype, frame: std.mem.Allocator, current
         const wait = (@as(i96, 100) << @intCast(attempt - 1)) * std.time.ns_per_ms;
         const until = runnableUntil(fixture.service, fixture.task).?;
         try std.testing.expect(until.* >= before + wait and until.* <= after + wait);
-        until.* = 0;
         if (attempt == 1 and fixture.scenario == .boot_refused) {
             try reconstructionBootRestart(fixture, frame);
             var reopened = try fixture.service.task(frame, fixture.task);
@@ -20293,7 +20292,7 @@ fn reconstructionBootRefused(fixture: anytype, frame: std.mem.Allocator, current
             const kept = try reconstructionRecord(Succession, fixture, frame, kind, id);
             try std.testing.expectEqual(1, kept.cut.?.refusals);
             try std.testing.expectEqual(1, kept.cut.?.reopens);
-        }
+        } else until.* = 0;
     }
     _ = try bootRefusal(fixture, frame, 3);
     try expectBlockedBoot(fixture, frame, "Busy", "transient", "3");
@@ -24676,6 +24675,20 @@ fn forgedFirstRefusal(fixture: anytype) !void {
         error.InvalidArchive,
         forgedCutValidation(service, a, refused, forged),
     );
+    var row = refused;
+    var parent = try service.task(a, task);
+    defer parent.deinit();
+    forged = record;
+    forged.executable[0] ^= 1;
+    forged.premises = native.testing.turn_verdict.premises(
+        parent.value,
+        .{ .work = &row },
+        forged.executable,
+    );
+    try std.testing.expectError(
+        error.InvalidArchive,
+        forgedCutValidation(service, a, refused, forged),
+    );
 }
 
 test "B-6 a first refusal under a premise digest the validator does not recompute is rejected" {
@@ -25504,7 +25517,7 @@ fn reconstructionBootLift(fixture: anytype, frame: std.mem.Allocator, id: [32]u8
     try fixture.service.validateWorkspace(frame, fixture.task);
     var moved = fixture.service.profile;
     moved.runtime_identity = @splat(43);
-    try reconstructionMoveBinary(fixture, frame, moved);
+    const moved_path = try reconstructionMoveBinary(fixture, frame, moved);
     const resumed = try fixture.service.task(frame, fixture.task);
     const revision = resumed.value.revision;
     _ = try fixture.service.resumeTask(frame, "t-m6-resume", fixture.task, revision);
@@ -25536,7 +25549,7 @@ fn reconstructionBootLift(fixture: anytype, frame: std.mem.Allocator, id: [32]u8
     try fixture.namespace.close();
     fixture.namespace_open.* = false;
     try successionLiftImported(fixture, frame, moved, archive);
-    fixture.namespace.* = try native.Namespace.open(fixture.a, fixture.io, fixture.path);
+    fixture.namespace.* = try native.Namespace.open(fixture.a, fixture.io, moved_path);
     fixture.namespace_open.* = true;
     fixture.service.* = try native.tasks.Service(Reconstruction.Types).init(
         fixture.a,
@@ -25554,19 +25567,17 @@ fn reconstructionMoveBinary(
     fixture: anytype,
     frame: std.mem.Allocator,
     moved: native.tasks.Profile,
-) !void {
+) ![]const u8 {
+    const root = fixture.path_buffer.*[0..fixture.length];
+    const archive = try std.fmt.allocPrint(frame, "{s}/t-m6-source.par", .{root});
+    _ = try fixture.service.exportCheckpoint(frame, fixture.task, archive);
     try fixture.service.close(fixture.a);
     fixture.service_open.* = false;
-    const store = &fixture.namespace.store;
-    const Task = native.testing.state.Task;
-    const bytes = try store.taskBytes(frame, fixture.task);
-    var task = (try contracts.decodeOwned(Task, frame, bytes)).value;
-    const previous = task.revision;
-    task.runtime_identity = moved.runtime_identity;
-    task.revision += 1;
-    try store.begin();
-    try store.putTask(task, previous);
-    try fixture.namespace.commit("t-m6.moved-binary");
+    try fixture.namespace.close();
+    fixture.namespace_open.* = false;
+    const path = try std.fmt.allocPrint(fixture.scratch, "{s}/t-m6-moved", .{root});
+    fixture.namespace.* = try native.Namespace.open(fixture.a, fixture.io, path);
+    fixture.namespace_open.* = true;
     fixture.service.* = try native.tasks.Service(Reconstruction.Types).init(
         fixture.a,
         fixture.io,
@@ -25577,6 +25588,9 @@ fn reconstructionMoveBinary(
         moved,
     );
     fixture.service_open.* = true;
+    _ = try fixture.service.importCheckpoint(frame, "t-m6-move", archive);
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    return path;
 }
 
 fn successionLiftImported(

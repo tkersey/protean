@@ -156,6 +156,42 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 replies: *std.AutoHashMap(state.Digest, void),
                 residuals: *std.AutoHashMap(state.Digest, state.ResidualPublication),
                 cuts: *std.AutoHashMap(state.Digest, Published),
+                executable: ?state.Digest = null,
+
+                fn recorded(validation: *@This(), executable: state.Digest) !void {
+                    if (validation.executable) |prior| {
+                        if (!same(&prior, &executable)) return error.InvalidArchive;
+                    }
+                    validation.executable = executable;
+                }
+
+                fn imported(validation: *@This(), item: state.Event) !void {
+                    if (validation.executable == null) return;
+                    const bytes = item.data.bytes;
+                    var parsed = try json.parseAsset(validation.a, bytes, bytes.len);
+                    defer parsed.deinit();
+                    if (parsed.value != .object) return error.InvalidArchive;
+                    const key = parsed.value.object.get("archive_sha256") orelse
+                        return error.InvalidArchive;
+                    const hex = try json.text(key);
+                    var id: state.Digest = undefined;
+                    if (hex.len != 2 * id.len) return error.InvalidArchive;
+                    _ = std.fmt.hexToBytes(&id, hex) catch return error.InvalidArchive;
+                    try requireArchiveRecord(validation.records, .origin, id);
+                    var origin = try record(
+                        validation.service,
+                        state.Origin,
+                        validation.a,
+                        "origin",
+                        id,
+                        validation.parent.id,
+                    );
+                    defer origin.deinit();
+                    if (item.revision == 0 or origin.value.source_revision != item.revision - 1)
+                        return error.InvalidArchive;
+                    try validation.recorded(origin.value.native_identity);
+                    validation.executable = null;
+                }
                 fn admitReceipts(validation: *@This()) !void {
                     var operations = try store(validation.service).database.prepare(
                         "SELECT o.body FROM operations p JOIN objects o ON o.digest=p.rec" ++
@@ -198,6 +234,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         defer saved.deinit();
                         try validation.event(saved.value);
                     }
+                    try validation.recorded(validation.parent.runtime_identity);
                 }
                 fn validateCommand(
                     validation: *@This(),
@@ -323,6 +360,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             const id = try eventSubjectId(validation.a, event_value, .residual);
                             if (!contracts.eql(id, item.value.id)) return error.InvalidArchive;
                         }
+                        const prior = validation.residuals.get(item.value.id);
+                        const last = if (prior) |row| row.cut else null;
+                        if (item.cut) |cut| {
+                            if (!contracts.eql(last, item.cut))
+                                try validation.recorded(cut.executable);
+                        }
                         try validation.residuals.put(item.value.id, item);
                     }
                 }
@@ -342,6 +385,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (!contracts.eql(row.id, item.id) or
                         !contracts.eql(row.task, validation.parent.id)) return error.InvalidArchive;
                     const after = row.cut orelse return error.InvalidArchive;
+                    try validation.recorded(after.executable);
                     const last = if (validation.cuts.get(item.id)) |held| held.cut else null;
                     _ = try Refusals.cutPublished(
                         validation.service,
@@ -370,6 +414,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (!contracts.eql(row.id, item.id) or
                         !contracts.eql(row.task, validation.parent.id)) return error.InvalidArchive;
                     const after = row.cut orelse return error.InvalidArchive;
+                    try validation.recorded(after.executable);
                     const lift = try lifts(command);
                     const service = validation.service;
                     const parent = validation.parent;
@@ -483,6 +528,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         validation.captured_read += 1;
                     }
                     try validation.root_history.observe(event_value);
+                    if (event_value.kind == .imported) try validation.imported(event_value);
                     errdefer std.debug.print("workspace publication: {s} at {d}\n", .{
                         @tagName(event_value.kind),
                         event_value.seq,
@@ -654,7 +700,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             entry.value_ptr.* = item.work;
                         };
                     }
-                    try ControlValidation.validateWorkspaceControl(
+                    const executable = try ControlValidation.validateWorkspaceControl(
                         validation.service,
                         validation.a,
                         validation.parent,
@@ -670,6 +716,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         validation.prefix,
                         &validation.checked.observer_successors.histories,
                     );
+                    if (executable) |identity| try validation.recorded(identity);
                     var retained = item;
                     if (item.observer) |observer| retained.observer =
                         try @import(

@@ -53,7 +53,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             outer_observed: bool,
             prefix: *@import("../workspace_observers.zig").PublicationPrefix,
             histories: *Observers.ObserverHistories,
-        ) !void {
+        ) !?state.Digest {
             var validation = WorkspaceControlValidation{
                 .self = self,
                 .a = a,
@@ -75,7 +75,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .cut_rule = .carried,
                 .abandoned_pending = false,
             };
-            return validation.run();
+            try validation.run();
+            return validation.executable;
         }
         const WorkspaceControlValidation = workspaceControlValidationType();
         fn workspaceControlValidationType() type {
@@ -98,6 +99,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 observer_progress: bool,
                 sliced_work: ?bool,
                 cut_rule: enum { carried, refused, reopened },
+                executable: ?state.Digest = null,
                 abandoned_pending: bool,
                 fn sliced(ctx: *@This()) !bool {
                     if (ctx.sliced_work == null) ctx.sliced_work =
@@ -196,6 +198,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const turn: turn_verdict.Turn = .{ .work = &after.value.work };
                     const prior_cut = prior.value.work.cut;
                     try Refusals.liftAdmitted(ctx.self, ctx.parent, turn, prior_cut, record);
+                    ctx.executable = record.executable;
                     return true;
                 }
 
@@ -726,6 +729,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     }
                     const prior = try ctx.cutOf(before);
                     if (contracts.eql(after, prior)) return;
+                    if (ctx.cut_rule != .carried) {
+                        const cut = after orelse return error.InvalidArchive;
+                        ctx.executable = cut.executable;
+                    }
                     switch (ctx.cut_rule) {
                         .reopened => return,
                         .refused => if (after) |record| if (try ctx.refusal(prior, record) and

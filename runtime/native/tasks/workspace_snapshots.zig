@@ -235,12 +235,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (mode == .inspect) .inspect else .retain,
                     &checked,
                 );
-            try validateWorkspaceRecordBodies(self, a, parent.id, records, &checked);
+            try validateWorkspaceRecordBodies(self, a, parent, records, &checked);
         }
         fn validateWorkspaceRecordBodies(
             self: *Self,
             allocator: std.mem.Allocator,
-            task_id: state.TaskId,
+            recording: state.Task,
             records: []const state.ArchiveRecord,
             checked: *SnapshotValidation,
         ) !void {
@@ -249,7 +249,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var arena = std.heap.ArenaAllocator.init(allocator);
             defer arena.deinit();
             const a = arena.allocator();
-            var parent = try self.task(a, task_id);
+            var parent = try self.task(a, recording.id);
             defer parent.deinit();
             try compatibleApplication(self, parent.value);
             const runtime_cut =
@@ -258,7 +258,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 runtime_cut.realization_revision != parent.value.realization_revision)
                 return error.InvalidArchive;
             phase = "publications";
-            try validateWorkspacePublications(self, a, parent.value, records, checked);
+            var recorded = parent.value;
+            recorded.runtime_identity = recording.runtime_identity;
+            try validateWorkspacePublications(self, a, recorded, records, checked);
             phase = "receipts";
             try validateWorkspaceReceipts(self, a, parent.value, records, checked);
             phase = "controller bindings";

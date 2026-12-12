@@ -203,7 +203,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try validateImportedBuild(self, a, reader.manifest.value.build);
             const mark = self.rechecks.collect(placement != null);
             errdefer self.rechecks.collecting = mark.collecting;
-            try validateImportedArchive(self, a, value, reader.manifest.value);
+            try validateImportedArchive(self, a, value, original_runtime, reader.manifest.value);
             try self.rechecks.settle(mark);
             try validateImportedState(self, a, value, inspected.current);
             if (placement) |transfer| if (transfer.offer.value.intent.subject.work == null)
@@ -257,6 +257,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             value: state.Task,
+            original_runtime: state.Digest,
             manifest: state.Archive,
         ) !void {
             // Restore only inside the unpublished transaction, then admit the
@@ -271,7 +272,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer view.deinit();
             self.carried_fences = view;
             defer self.carried_fences = null;
-            try validateWorkspaceArchive(self, a, value, manifest.records.items, .retain);
+            var recording = value;
+            recording.runtime_identity = original_runtime;
+            try validateWorkspaceArchive(self, a, recording, manifest.records.items, .retain);
             // This transaction contains untrusted, unpublished archive data.
             // Reuse the closure validator without treating semantic rejection
             // as corruption of the committed namespace. Store integrity and
