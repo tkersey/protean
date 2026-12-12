@@ -248,7 +248,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn focus(self: *Self, a: std.mem.Allocator, subject: workspace.Subject) !void {
             try selectResident(self, a, subject);
             const active = self.active orelse return;
-            if (!try active.driver.driverOf().fencedProgress()) return;
+            const pair = active.driver.driverOf().progressPair() orelse return;
+            const owner = self.certifier orelse return;
+            if (!try owner.fenced(pair)) return;
             if (active.subject == .root) return retire(self, a);
             try endActive(self, .discard);
         }
