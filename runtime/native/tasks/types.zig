@@ -181,7 +181,7 @@ pub const Scheduling = struct {
     owner_step_ns_max: u64 = 0,
     cut_refusal: state.CutRecord = .{ .premises = @splat(0) },
     cut_cancel_refused: bool = false,
-    fence_decided: bool = false,
+    refusal_epoch: u64 = 0,
 };
 pub const attempts_count_default: u32 = 32;
 pub const attempts_bytes_default: u64 = 512 * 1024 * 1024;

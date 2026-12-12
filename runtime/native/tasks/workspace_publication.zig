@@ -74,7 +74,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return workspaceCommitRelated(
                 self,
                 a,
-                initial,
+                try Revision.next(initial),
                 operation_id,
                 request,
                 identity,
@@ -84,10 +84,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 command,
             );
         }
+        pub const Revision = struct {
+            initial: state.Task,
+            current: state.Task,
+
+            pub fn next(initial: state.Task) !Revision {
+                var current = initial;
+                current.revision = try std.math.add(u64, initial.revision, 1);
+                return .{ .initial = initial, .current = current };
+            }
+        };
+
         pub fn workspaceCommitRelated(
             self: *Self,
             a: std.mem.Allocator,
-            initial: state.Task,
+            revision: Revision,
             operation_id: ?[]const u8,
             request: state.Digest,
             identity: state.Digest,
@@ -96,8 +107,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             related: ?state.Digest,
             command: ?workspace.PublicationCommand,
         ) !Admission {
-            var parent = initial;
-            parent.revision = try std.math.add(u64, parent.revision, 1);
+            const initial = revision.initial;
+            var parent = revision.current;
             const event_data = try std.fmt.allocPrint(a, "{{\"workspace_id\":\"{s}\"}}", .{
                 std.fmt.bytesToHex(identity, .lower),
             });

@@ -1018,12 +1018,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (Verdict.plan(scoped, .reopen) == .blocks) return raise(self, scoped, scoped.record);
         }
 
-        pub fn fenceOf(self: *Self) void {
-            if (!self.scheduling.fence_decided) self.namespace.fence();
+        const PublicationGuard = struct {
+            service: *Self,
+            epoch: u64,
+
+            pub fn failed(guard: PublicationGuard) void {
+                if (guard.service.scheduling.refusal_epoch == guard.epoch)
+                    guard.service.namespace.fence();
+            }
+        };
+
+        pub fn guardPublication(self: *Self) PublicationGuard {
+            return .{ .service = self, .epoch = self.scheduling.refusal_epoch };
         }
 
         pub fn refuseFirst(self: *Self, value: Refused) anyerror {
-            self.scheduling.fence_decided = true;
             store(self).rollback();
             const driver = self.active.?.driver.driverOf();
             var staged: Staged = .{
@@ -1035,6 +1044,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.namespace.fence();
                 return err;
             };
+            self.scheduling.refusal_epoch +%= 1;
             return value.cause();
         }
 
@@ -1064,45 +1074,28 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             cancel: bool,
             command: Command,
         ) !Outcome {
-            self.scheduling.fence_decided = false;
-            return applyRefusal(self, a, subject, value, cancel, command) catch |err| {
-                self.scheduling.fence_decided = true;
-                return err;
-            };
-        }
-
-        fn applyRefusal(
-            self: *Self,
-            a: std.mem.Allocator,
-            subject: workspace.Subject,
-            value: Refused,
-            cancel: bool,
-            command: Command,
-        ) !Outcome {
             const driver = self.active.?.driver.driverOf();
-            const revision_now = try driver.outerRevision();
             var staged: Staged = .{
                 .settlement = value.settlement,
                 .settling = driver.settling(),
             };
             defer staged.deinit();
+            var discarded = false;
+            errdefer {
+                if (!discarded or staged.settlement != null)
+                    self.namespace.fence()
+                else
+                    self.scheduling.refusal_epoch +%= 1;
+            }
+            const revision_now = try driver.outerRevision();
             {
                 var lifted = try self.task(a, subject.task);
                 defer lifted.deinit();
-                liftSubject(self, a, &lifted.value, subject) catch |err| {
-                    self.namespace.fence();
-                    return err;
-                };
+                try liftSubject(self, a, &lifted.value, subject);
             }
-            staged.prepare(self.certifier, driver) catch |err| {
-                self.namespace.fence();
-                return err;
-            };
-            Lifecycle.endActive(self, .discard) catch |err| {
-                self.namespace.fence();
-                return err;
-            };
-            errdefer if (staged.settlement != null) self.namespace.fence();
+            try staged.prepare(self.certifier, driver);
+            try Lifecycle.endActive(self, .discard);
+            discarded = true;
             var parent = try self.task(a, subject.task);
             defer parent.deinit();
             const task = parent.value;
@@ -1197,11 +1190,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Outcome {
             const subject = turn.subject(parent.id);
             const persists = turn != .work;
-            if (persists) task.revision = try std.math.add(u64, parent.revision, 1);
+            task.revision = try std.math.add(u64, parent.revision, 1);
             try store(self).begin();
             defer store(self).rollback();
             if (v.blocked()) |held| try blockedEvent(self, a, task, held);
-            const admitted = try put(self, a, task, turn, v, staged, command);
+            const admitted = try put(self, a, parent, task, turn, v, staged, command);
             if (persists) {
                 const transition = switch (v) {
                     .blocks => if (moment == .reopen)
@@ -1230,6 +1223,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn put(
             self: *Self,
             a: std.mem.Allocator,
+            parent: state.Task,
             task: *state.Task,
             turn: Turn,
             v: Verdict,
@@ -1246,15 +1240,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const kind = "workspace_work";
                     const snapshot =
                         try Records.snapshotRecord(self, workspace.Work, a, kind, row.id, task.id);
-                    return try Publication.workspaceCommit(
+                    return try Publication.workspaceCommitRelated(
                         self,
                         a,
-                        task.*,
+                        .{ .initial = parent, .current = task.* },
                         command.operation_id,
                         command.request,
                         row.id,
                         .work,
                         snapshot,
+                        null,
                         command.command,
                     );
                 },

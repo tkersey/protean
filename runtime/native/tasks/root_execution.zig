@@ -144,7 +144,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(encoded);
             // Kosmos may now be ahead of storage. Any failure below fences all
             // further effects; restart uses the old checkpoint and saved reply.
-            errdefer Refusals.fenceOf(self);
+            const fallback = Refusals.guardPublication(self);
+            errdefer fallback.failed();
             try probeRootDrive(self);
             var checked: cuts.Result(Types) = .{};
             defer checked.deinit();

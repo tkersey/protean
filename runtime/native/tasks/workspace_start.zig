@@ -382,7 +382,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const admitted = try workspaceCommitRelated(
                 self,
                 a,
-                parent,
+                try publication_ops.Revision.next(parent),
                 start.operation_id,
                 request,
                 id,
@@ -596,8 +596,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const subject: evaluator.Subject = .{ .task = start.task_id, .work = id };
             const execution = self.execution(subject, start_revision);
             const driver = try workspaceStartDriver(self, a, start, id, image, execution);
-            self.scheduling.fence_decided = false;
-            errdefer Refusals.fenceOf(self);
+            const fallback = Refusals.guardPublication(self);
+            errdefer fallback.failed();
             const native_started = std.Io.Clock.awake.now(self.io);
             const sliced = driver.sliced();
             var publication = switch (try driver.publish(a, .none, startQuantum(driver, null))) {

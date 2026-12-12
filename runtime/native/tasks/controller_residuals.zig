@@ -1086,7 +1086,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .refused => |refused| return refuseResidual(self, a, subject, refused, control),
             };
             defer a.free(publication.outcome);
-            errdefer Refusals.fenceOf(self);
+            const fallback = Refusals.guardPublication(self);
+            errdefer fallback.failed();
             self.allocator.free(self.active.?.root_control.?);
             self.active.?.root_control = null;
             self.active.?.root_cut_ready = false;

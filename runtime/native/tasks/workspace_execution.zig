@@ -1258,7 +1258,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             native_started: anytype,
             issued: GuardOperation,
         ) !Stepped {
-            errdefer Refusals.fenceOf(self);
+            const fallback = Refusals.guardPublication(self);
+            errdefer fallback.failed();
             const progress = switch (try driver.pump(base_quantum)) {
                 .ok => |value| value,
                 .refused => |why| return refuseWork(self, a, initial, why, control, issued),
@@ -1685,7 +1686,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
             };
             defer a.free(publication.outcome);
-            errdefer Refusals.fenceOf(self);
+            const fallback = Refusals.guardPublication(self);
+            errdefer fallback.failed();
             const elapsed = task_types.elapsedSince(self.io, native_started);
             return workspaceFinish(
                 self,

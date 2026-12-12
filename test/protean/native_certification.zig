@@ -4133,6 +4133,24 @@ fn pumpWorkNow(
     }) catch |err| if (err != error.PublicationRefused) return err;
 }
 
+fn expectBlockedRevision(service: *OwnerService, a: std.mem.Allocator, task: [16]u8) !void {
+    const current = try service.task(a, task);
+    var query = try service.namespace.store.database.prepare(
+        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body " ++
+            "WHERE e.task=? ORDER BY e.seq DESC LIMIT 2",
+        &.{.{ .blob = &task }},
+    );
+    defer query.deinit();
+    for (0..2) |index| {
+        try std.testing.expectEqual(.row, try query.step());
+        var event = try contracts.decodeOwned(native.testing.state.Event, a, try query.bytes(0));
+        defer event.deinit();
+        try std.testing.expectEqual(current.value.revision, event.value.revision);
+        try std.testing.expectEqual(current.value.event_high - index, event.value.seq);
+        if (index == 1) try std.testing.expectEqual(.blocked, event.value.kind);
+    }
+}
+
 test "native_certification. a refused parked work turn's settled key leaves the work row" {
     const parent = std.testing.allocator;
     var owned: Owned = undefined;
@@ -4157,6 +4175,7 @@ test "native_certification. a refused parked work turn's settled key leaves the 
     } else return error.TurnNotRefused;
     var refused = (try service.workspaceWork(scratch, parked.task, parked.work)).value;
     try std.testing.expectEqual(.publication_refused, refused.blocker.?);
+    try expectBlockedRevision(&service, scratch, parked.task);
     if (refused.outer_operation) |turn| if (turn.attempt) |kept|
         try std.testing.expect(!contracts.eql(attemptKey(kept), key));
     refused.cut.?.premises = @splat(0);
@@ -10558,6 +10577,93 @@ fn failSuspendCommit(_: *@FieldType(native.Namespace, "store"), transition: []co
 }
 
 const Suspended = struct { Parked, native.workspace.Work };
+
+fn failedRefusalRead(owned: *Owned, a: std.mem.Allocator) !Suspended {
+    const parent = owned.parent;
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    const parked = try parkWorkspaceTurn(&service, owned);
+    const held = try parkedWork(&service, a, parked);
+    const driver = service.active.?.driver.work;
+    evaluator.kosmos_refusals = .{ .site = .pump, .err = error.InvalidInput, .times = 1 };
+    defer evaluator.kosmos_refusals = .{};
+    const refusal = switch (try driver.pump(1)) {
+        .ok => return error.MissingRefusal,
+        .refused => |value| value,
+    };
+    const Turns = native.testing.turn_verdict.Operations(OwnerTypes, OwnerService);
+    var failed = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, Turns.refuseCut(
+        &service,
+        failed.allocator(),
+        .{ .task = parked.task, .work = parked.work },
+        refusal,
+        false,
+        .{},
+    ));
+    try std.testing.expect(failed.has_induced_failure);
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    try std.testing.expect(refusal.settlement != null);
+    try std.testing.expect(namespace.store.fenced);
+    return .{ parked, held };
+}
+
+test "native_certification. failed first refusal read restarts with the committed attempt" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parked, const original = try failedRefusalRead(&owned, a);
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    const restored = try parkedWork(&service, a, parked);
+    try std.testing.expect(contracts.eql(original.outer_operation, restored.outer_operation));
+    try std.testing.expectEqual(original.execution_revision, restored.execution_revision);
+    try std.testing.expectEqual(null, restored.cut);
+    const key = attemptKey(parked.attempt);
+    try std.testing.expectEqual(null, try jobRow(service.certifier.?, key));
+    try pumpWork(&service, a, restored);
+    try namespace.barrier();
+    try workspace_support.expectKeyLinearity(&service, a);
+    try service.validateWorkspace(a, parked.task);
+}
+
+test "native_certification. a prior admission refusal cannot excuse failed work publication" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parked = try parkWorkspaceTurn(&service, &owned);
+    evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .site = .publish, .times = 1 };
+    defer evaluator.kosmos_refusals = .{};
+    try std.testing.expectError(
+        error.PublicationRefused,
+        service.submit(a, "rejected-after-park", .{ 25, 5 }),
+    );
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    try std.testing.expect(!namespace.store.fenced);
+    suspend_fault = .{ .armed = true };
+    defer suspend_fault = .{};
+    namespace.store.observe_transition = failSuspendCommit;
+    defer namespace.store.observe_transition = null;
+    try std.testing.expectError(error.InjectedFault, readvance(&service, a, parked));
+    try std.testing.expectEqual(1, suspend_fault.fired);
+    try std.testing.expect(namespace.store.fenced);
+}
 
 fn failedSuspend(owned: *Owned, scratch: std.mem.Allocator) !Suspended {
     const parent = owned.parent;

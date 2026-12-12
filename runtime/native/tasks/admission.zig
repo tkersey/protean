@@ -93,8 +93,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = 0,
                 .driver = .{ .root = root },
             });
-            self.scheduling.fence_decided = false;
-            errdefer Refusals.fenceOf(self);
+            const fallback = Refusals.guardPublication(self);
+            errdefer fallback.failed();
             const publication = switch (try root.completed(a, root_turns.admission)) {
                 .turned => |value| value,
                 .refused => |refused| return refuseSubmission(self, task_id, refused),

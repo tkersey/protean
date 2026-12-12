@@ -904,7 +904,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     operation_value,
                 );
             }
-            errdefer Refusals.fenceOf(self);
+            const fallback = Refusals.guardPublication(self);
+            errdefer fallback.failed();
             return workspaceFinish(
                 self,
                 a,
