@@ -611,9 +611,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             });
             defer a.free(path);
             const offer = try placementOffer(self, a, subject, peer_name, path);
-            var connection =
-                try @import("../placement_transport.zig").Connection.open(a, self.io, peer);
-            defer connection.deinit();
+            const slot = try self.placement_peers.claim(self.allocator, peer.site);
+            defer slot.release();
+            const connection = try slot.open(self.allocator, self.io, peer, null);
+            defer slot.finish();
             const noticed = try connection.reconcile(a, try Transport.placementNotice(self, a));
             try Transport.placementNoticed(self, a, noticed);
             const decision = try connection.transfer(a, offer, path);

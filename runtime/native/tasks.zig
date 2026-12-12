@@ -90,6 +90,7 @@ pub fn Service(comptime Types: type) type {
         dispatch_gate: DispatchGate = .unrestricted,
         placement_pending: std.ArrayList(PlacementPending) = .empty,
         placement_job: ?PlacementJob = null,
+        placement_peers: @import("placement_transport.zig").Peers = .{},
         rechecks: @import("guest_rechecks.zig") = .{},
         carried_fences: ?certification.FenceView = null,
         checked_workspace_programs: std.AutoHashMapUnmanaged(state.Digest, u64) = .empty,

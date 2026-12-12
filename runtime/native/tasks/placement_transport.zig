@@ -385,7 +385,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !*@import("../placement_job.zig").Job {
             const jobs = @import("../placement_job.zig");
             const notice = try placementNotice(self, a);
-            return jobs.Job.start(self.allocator, self.io, peer, input, notice);
+            const peers = &self.placement_peers;
+            return jobs.Job.start(self.allocator, self.io, peer, input, notice, peers);
         }
         pub fn placementPeerAt(
             self: *Self,
@@ -629,7 +630,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn advancePlacement(self: *Self, a: std.mem.Allocator) !bool {
             if (self.placement_job) |running| {
-                if (!running.job.finished.load(.acquire)) return false;
+                if (!running.job.finished.load(.acquire)) {
+                    if (self.placement_pending.items.len != 0)
+                        running.job.yield_requested.store(true, .release);
+                    return false;
+                }
+                if (running.job.result) |result| {
+                    if (result == .deferred)
+                        try self.placement_pending.ensureUnusedCapacity(self.allocator, 1);
+                } else |_| {}
                 defer {
                     running.job.deinit();
                     self.placement_job = null;
@@ -693,6 +702,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             const p = @import("../placement.zig");
             switch (result) {
+                .deferred => |subject| self.placement_pending.appendAssumeCapacity(.{
+                    .id = running.id,
+                    .subject = subject,
+                    .kind = .move,
+                }),
                 .decision => |decision| {
                     var saved =
                         try record(self, p.Move, a, "placement_move", running.id, running.task);

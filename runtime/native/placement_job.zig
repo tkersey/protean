@@ -12,16 +12,22 @@ pub const Input = union(enum) { move: struct {
     route: contracts.Vector(p.Succession, null),
     lineage: contracts.Vector(p.ControllerTransition, null),
 } };
-pub const Result = union(enum) { decision: p.Signed(p.Decision), report: []u8 };
+pub const Result = union(enum) {
+    decision: p.Signed(p.Decision),
+    report: []u8,
+    deferred: p.Subject,
+};
 pub const Job = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     peer: p.Peer,
+    slot: *transport.Slot,
     owned_input: []u8,
     owned_notice: []u8,
     received: ?[]u8 = null,
     future: std.Io.Future(void) = undefined,
     finished: std.atomic.Value(bool) = .init(false),
+    yield_requested: std.atomic.Value(bool) = .init(false),
     cancelled: std.atomic.Value(bool) = .init(false),
     result: anyerror!Result = error.NotReady,
 
@@ -31,6 +37,7 @@ pub const Job = struct {
         peer: p.Peer,
         input: Input,
         notice: p.Signed(p.Notice),
+        peers: *transport.Peers,
     ) !*Job {
         const self = try a.create(Job);
         errdefer a.destroy(self);
@@ -38,12 +45,15 @@ pub const Job = struct {
         errdefer a.free(owned);
         const owned_notice = try contracts.encodeOwned(p.Signed(p.Notice), a, notice);
         errdefer a.free(owned_notice);
+        const slot = try peers.claim(a, peer.site);
+        errdefer slot.release();
         // Decode inside the worker's arena; no borrowed command payload crosses
         // the caller's scratch lifetime.
         self.* = .{
             .allocator = a,
             .io = io,
             .peer = peer,
+            .slot = slot,
             .owned_input = owned,
             .owned_notice = owned_notice,
         };
@@ -53,18 +63,21 @@ pub const Job = struct {
     fn exchange(self: *Job) !Result {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        var connection = try transport.Connection.openCancelable(
-            arena.allocator(),
+        const connection = try self.slot.open(
+            self.allocator,
             self.io,
             self.peer,
             &self.cancelled,
         );
-        defer connection.deinit();
-        try self.reconcile(arena.allocator(), &connection);
+        defer self.slot.finish();
+        try self.reconcile(arena.allocator(), connection);
         var input = try contracts.decodeOwned(Input, arena.allocator(), self.owned_input);
         defer input.deinit();
         return switch (input.value) {
-            .move => |move| .{ .decision = try self.transfer(&connection, move) },
+            .move => |move| .{ .decision = self.transfer(connection, move) catch |err| {
+                if (err == error.PeerBusy) return .{ .deferred = move.offer.value.intent.subject };
+                return err;
+            } },
             .withdraw => |offer| withdrawn: {
                 const json = try connection.request(arena.allocator(), .{ .refuse = .{
                     .peer = .{ .bytes = connection.channel.remote_name },
@@ -81,7 +94,7 @@ pub const Job = struct {
             },
             .control => |selected| try self.exchangeControl(
                 arena.allocator(),
-                &connection,
+                connection,
                 selected,
             ),
         };
@@ -98,6 +111,7 @@ pub const Job = struct {
             return connection.transfer(a, move.offer, move.path.bytes) catch |err| {
                 if (err != error.PeerBusy) return err;
                 try self.io.sleep(.fromMilliseconds(100), .awake);
+                if (self.yield_requested.load(.acquire)) return error.PeerBusy;
                 continue;
             };
         }
@@ -168,9 +182,10 @@ pub const Job = struct {
     pub fn deinit(self: *Job) void {
         self.cancelled.store(true, .release);
         self.future.await(self.io);
+        self.slot.release();
         if (self.result) |result| switch (result) {
             .report => |bytes| self.allocator.free(bytes),
-            .decision => {},
+            .decision, .deferred => {},
         } else |_| {}
         self.allocator.free(self.owned_input);
         self.allocator.free(self.owned_notice);
@@ -197,6 +212,8 @@ test "placement transport cancellation joins without claiming a decision" {
         }.check,
         .channel = .{ .argv = &.{"/usr/bin/false"}, .remote_name = "source", .timeout_ms = 1000 },
     };
+    var peers: transport.Peers = .{};
+    defer peers.deinit(std.testing.allocator);
     const job = try Job.start(
         std.testing.allocator,
         std.testing.io,
@@ -205,6 +222,7 @@ test "placement transport cancellation joins without claiming a decision" {
             p.Signed(p.Offer),
         ), .path = .{ .bytes = "unused" } } },
         std.mem.zeroes(p.Signed(p.Notice)),
+        &peers,
     );
     job.deinit();
 }
@@ -226,6 +244,7 @@ test "placement transport asks a busy destination again after a pause" {
         .allocator = std.testing.allocator,
         .io = std.testing.io,
         .peer = undefined,
+        .slot = undefined,
         .owned_input = undefined,
         .owned_notice = undefined,
     };
@@ -238,4 +257,45 @@ test "placement transport asks a busy destination again after a pause" {
     const waited = std.Io.Clock.awake.now(std.testing.io).nanoseconds - started.nanoseconds;
     try std.testing.expectEqual(@as(usize, 3), busy.calls);
     try std.testing.expect(waited >= 200 * std.time.ns_per_ms);
+    job.yield_requested.store(true, .release);
+    busy.calls = 0;
+    try std.testing.expectError(error.PeerBusy, job.transfer(&busy, .{
+        .offer = std.mem.zeroes(p.Signed(p.Offer)),
+        .path = .{ .bytes = "unused" },
+    }));
+    try std.testing.expectEqual(1, busy.calls);
+}
+
+test "staged placement keeps one peer across turns and releases it after the last decision" {
+    const a = std.testing.allocator;
+    var peers: transport.Peers = .{};
+    defer peers.deinit(a);
+    const site = std.mem.zeroes(p.Site);
+    const first = try peers.claim(a, site);
+    try std.testing.expectError(error.PeerBusy, peers.claim(a, site));
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    first.connection = .{
+        .allocator = a,
+        .io = std.testing.io,
+        .child = std.mem.zeroes(std.process.Child),
+        .channel = .{ .argv = &.{}, .remote_name = "peer" },
+        .site = site,
+        .frame = try a.alloc(u8, 1),
+        .cancelled = &cancelled,
+    };
+    const one: p.Digest = @splat(1);
+    const two: p.Digest = @splat(2);
+    try first.connection.?.staged.put(a, one, @splat(3));
+    try first.connection.?.staged.put(a, two, @splat(4));
+    first.finish();
+    first.release();
+    const next = try peers.claim(a, site);
+    try std.testing.expectEqual(first, next);
+    try std.testing.expect(next.connection.?.cancelled == null);
+    try std.testing.expect(next.connection.?.staged.remove(one));
+    next.finish();
+    try std.testing.expect(next.connection.?.staged.remove(two));
+    next.finish();
+    try std.testing.expect(next.connection == null);
+    next.release();
 }

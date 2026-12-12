@@ -8,6 +8,67 @@ const protocol = @import("protocol.zig");
 const contracts = @import("protean_contracts");
 const p = @import("placement.zig");
 
+pub const Peers = struct {
+    slots: std.AutoHashMapUnmanaged(p.Site, *Slot) = .empty,
+
+    pub fn claim(self: *Peers, a: std.mem.Allocator, site: p.Site) !*Slot {
+        const entry = try self.slots.getOrPut(a, site);
+        if (!entry.found_existing) {
+            errdefer _ = self.slots.remove(site);
+            const slot = try a.create(Slot);
+            slot.* = .{};
+            entry.value_ptr.* = slot;
+        }
+        const slot = entry.value_ptr.*;
+        if (slot.claimed) return error.PeerBusy;
+        slot.claimed = true;
+        return slot;
+    }
+
+    pub fn deinit(self: *Peers, a: std.mem.Allocator) void {
+        var slots = self.slots.valueIterator();
+        while (slots.next()) |entry| {
+            const slot = entry.*;
+            std.debug.assert(!slot.claimed);
+            if (slot.connection) |*wire| wire.deinit();
+            a.destroy(slot);
+        }
+        self.slots.clearAndFree(a);
+    }
+};
+
+pub const Slot = struct {
+    claimed: bool = false,
+    connection: ?Connection = null,
+
+    pub fn open(
+        self: *Slot,
+        a: std.mem.Allocator,
+        io: std.Io,
+        peer: p.Peer,
+        cancelled: ?*const std.atomic.Value(bool),
+    ) !*Connection {
+        std.debug.assert(self.claimed);
+        if (self.connection == null)
+            self.connection = try Connection.openCancelable(a, io, peer, cancelled);
+        self.connection.?.cancelled = cancelled;
+        return &self.connection.?;
+    }
+
+    pub fn finish(self: *Slot) void {
+        const wire = if (self.connection) |*held| held else return;
+        wire.cancelled = null;
+        if (wire.usable and wire.staged.count() != 0) return;
+        wire.deinit();
+        self.connection = null;
+    }
+
+    pub fn release(self: *Slot) void {
+        std.debug.assert(self.claimed);
+        self.claimed = false;
+    }
+};
+
 pub const Connection = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -20,6 +81,8 @@ pub const Connection = struct {
     end: usize = 0,
     frame: []u8,
     cancelled: ?*const std.atomic.Value(bool) = null,
+    staged: std.AutoHashMapUnmanaged(p.Digest, p.Digest) = .empty,
+    usable: bool = true,
 
     pub fn open(a: std.mem.Allocator, io: std.Io, peer: p.Peer) !Connection {
         return openCancelable(a, io, peer, null);
@@ -89,6 +152,7 @@ pub const Connection = struct {
     }
 
     pub fn deinit(self: *Connection) void {
+        self.staged.deinit(self.allocator);
         // Transport closure is never a custody decision. The peer's native
         // seal owns recovery if the process stops after committing a reply.
         _ = stopChild(&self.child, self.io);
@@ -163,6 +227,7 @@ pub const Connection = struct {
             std.Io.Clock.awake.now(self.io).toMilliseconds(),
             self.channel.timeout_ms,
         );
+        self.usable = false;
         try self.write(bytes, deadline);
         try self.write("\n", deadline);
         const frame = try self.read(deadline);
@@ -173,6 +238,7 @@ pub const Connection = struct {
             try json.text(json.get(response.value, "id") orelse return error.InvalidPeer),
             id,
         )) return error.InvalidPeer;
+        self.usable = true;
         if (json.get(response.value, "error")) |fault| {
             const kind = json.get(fault, "message") orelse return error.PeerRejected;
             const busy = kind == .string and std.mem.eql(u8, kind.string, "Overloaded");
@@ -184,7 +250,9 @@ pub const Connection = struct {
     pub fn request(self: *Connection, a: std.mem.Allocator, value: p.Request) !json.Value {
         var params = json.object();
         try json.put(a, &params, "request", try values.toJson(p.Request, a, value));
-        return self.rpc(a, "placement", params);
+        const result = try self.rpc(a, "placement", params);
+        if (value == .refuse) _ = self.staged.remove(value.refuse.offer.value.intent.transfer);
+        return result;
     }
 
     pub fn reconcile(
@@ -251,6 +319,30 @@ pub const Connection = struct {
         offer: p.Signed(p.Offer),
         path: []const u8,
     ) !p.Signed(p.Decision) {
+        const id = offer.value.intent.transfer;
+        const digest = try p.digest(p.Offer, a, offer.value);
+        if (self.staged.get(id)) |previous| {
+            if (!contracts.eql(previous, digest)) return error.OperationConflict;
+        } else {
+            try self.sendArchive(a, offer, path);
+            try self.staged.put(self.allocator, id, digest);
+        }
+        var keep = false;
+        defer if (!keep) {
+            _ = self.staged.remove(id);
+        };
+        return self.accept(a, offer) catch |err| {
+            keep = err == error.PeerBusy;
+            return err;
+        };
+    }
+
+    fn sendArchive(
+        self: *Connection,
+        a: std.mem.Allocator,
+        offer: p.Signed(p.Offer),
+        path: []const u8,
+    ) !void {
         const archive = @import("archive.zig");
         var reader = try archive.Reader.open(a, path);
         defer reader.deinit();
@@ -261,7 +353,15 @@ pub const Connection = struct {
         var scratch = std.heap.ArenaAllocator.init(a);
         defer scratch.deinit();
         try self.stageArchive(&scratch, offer, &reader);
-        _ = scratch.reset(.retain_capacity);
+    }
+
+    fn accept(
+        self: *Connection,
+        a: std.mem.Allocator,
+        offer: p.Signed(p.Offer),
+    ) !p.Signed(p.Decision) {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
         const operation_name = std.fmt.bytesToHex(offer.value.intent.transfer, .lower);
         const response = self.request(scratch.allocator(), .{ .accept_staged = .{
             .operation = .{ .bytes = &operation_name },
