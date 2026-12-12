@@ -29,6 +29,7 @@ cursor: usize = 0,
 refusals: [capacity]?Refusal = @splat(null),
 refusal_next: usize = 0,
 deferred: u64 = 0,
+completed: u64 = 0,
 collecting: ?state.Digest = null,
 transfers: std.AutoHashMapUnmanaged(state.Digest, Progress) = .empty,
 alternate: bool = false,
@@ -93,6 +94,7 @@ pub fn pass(self: *Self) void {
 
 pub fn finish(self: *Self, a: std.mem.Allocator, host: *kosmos.Host, failure: ?anyerror) void {
     const job = self.jobs.orderedRemove(self.cursor);
+    self.completed +%= 1;
     if (self.cursor == self.jobs.items.len) self.cursor = 0;
     if (failure == null) {
         var pending = self.transfers.valueIterator();
@@ -108,6 +110,7 @@ pub fn finish(self: *Self, a: std.mem.Allocator, host: *kosmos.Host, failure: ?a
 }
 
 pub fn clear(self: *Self, a: std.mem.Allocator, host: *kosmos.Host) void {
+    self.completed +%= self.jobs.items.len;
     for (self.jobs.items) |job| release(a, host, job);
     self.jobs.clearRetainingCapacity();
     var pending = self.transfers.valueIterator();

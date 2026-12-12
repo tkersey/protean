@@ -902,6 +902,7 @@ pub const PlacementPending = struct {
     subject: PlacementSubject,
     id: state.Digest,
     kind: PlacementKind,
+    waiting_at: ?u64 = null,
 };
 
 pub const PlacementJob = struct {

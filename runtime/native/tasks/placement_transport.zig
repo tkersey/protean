@@ -643,9 +643,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try placementJoinNotice(self, a, running.job);
                 return true;
             }
-            if (self.placement_pending.items.len == 0 or self.rechecks.jobs.items.len != 0)
-                return false;
             for (self.placement_pending.items, 0..) |pending, index| {
+                if (pending.waiting_at == self.rechecks.completed and
+                    self.rechecks.jobs.items.len != 0) continue;
                 if (self.attempts.holdsPlacement(pending.subject)) continue;
                 const task = pending.subject.task;
                 const result = placementStartJob(
@@ -658,7 +658,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (store(self).fenced or err == error.OutOfMemory or
                         err == error.StorageUnavailable)
                         return err;
-                    if (err == error.PreparationPending) return true;
+                    if (err == error.PreparationPending) {
+                        var waiting = self.placement_pending.orderedRemove(index);
+                        if (self.rechecks.transfers.contains(pending.id))
+                            waiting.waiting_at = self.rechecks.completed;
+                        self.placement_pending.appendAssumeCapacity(waiting);
+                        return false;
+                    }
                     _ = self.placement_pending.orderedRemove(index);
                     try placementFailure(self, a, task, pending.id, pending.kind, err);
                     return true;

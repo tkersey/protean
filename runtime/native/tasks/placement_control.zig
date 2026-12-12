@@ -735,6 +735,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             try store(self).putRecord(p.Move, "placement_move", transfer, task_id, saved.value);
             try self.namespace.commit("placement.withdraw-requested");
+            self.rechecks.retire(self.allocator, transfer);
             if (offered and saved.value.decision == null) placementQueue(self, .{
                 .subject = saved.value.subject,
                 .id = transfer,

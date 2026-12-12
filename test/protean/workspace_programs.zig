@@ -6974,6 +6974,54 @@ fn threeTurns(work: native.workspace.Work) bool {
     return work.execution_revision > 3 and work.outer_operation == null;
 }
 
+fn readyPlacementDuringRecheck(
+    service: anytype,
+    a: std.mem.Allocator,
+    subject: native.placement.Subject,
+    transfer: [32]u8,
+) !void {
+    const queue = &service.placement_pending;
+    try std.testing.expectEqual(0, queue.items.len);
+    defer queue.clearRetainingCapacity();
+    try queue.append(service.allocator, .{
+        .id = transfer,
+        .subject = subject,
+        .kind = .move,
+        .waiting_at = service.rechecks.completed,
+    });
+    const site: native.placement.Site = .{
+        .key = service.profile.placement.?.signing_key.public_key.toBytes(),
+        .namespace = service.namespace.identity,
+    };
+    const label = "withdrawn-sibling";
+    const task = subject.task;
+    const id = native.placement.operationId(site, task, label, .move);
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try store.createRecord(native.placement.Move, "placement_move", id, task, .{
+        .id = id,
+        .task = task,
+        .owner = site,
+        .subject = .{ .task = task },
+        .action = try store.putObject("withdrawn move"),
+        .expected = null,
+        .cancelled = true,
+        .request = .{
+            .operation = .{ .bytes = label },
+            .subject = .{ .controller = .{} },
+            .site = .{ .bytes = "destination" },
+            .custody_epoch = 1,
+        },
+    });
+    const sibling: native.placement.Subject = .{ .task = task };
+    try queue.append(service.allocator, .{ .id = id, .subject = sibling, .kind = .move });
+    try std.testing.expectEqual(.progressed, try service.pump(a));
+    try std.testing.expectEqual(1, queue.items.len);
+    try std.testing.expectEqual(transfer, queue.items[0].id);
+    try std.testing.expectEqual(1, service.rechecks.jobs.items.len);
+}
+
 fn recheckRotation(
     service: anytype,
     a: std.mem.Allocator,
@@ -7014,6 +7062,7 @@ fn recheckRotation(
     for (0..4 * queued) |_| try std.testing.expect(try Validation.pumpRecheck(service, a));
     try std.testing.expectEqual(@as(usize, 1), rechecks.jobs.items.len);
     try std.testing.expectEqualDeep(looping, rechecks.jobs.items[0].key);
+    try readyPlacementDuringRecheck(service, a, subject, transfer);
     const host = service.recordingHost();
     rechecks.finish(service.allocator, host, error.Busy);
     Validation.forgetGuestSegmentProofs();
