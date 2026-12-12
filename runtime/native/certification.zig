@@ -983,7 +983,7 @@ pub const Accounts = struct {
         self.tasks.deinit(a);
     }
 
-    fn remove(self: *Accounts, a: std.mem.Allocator, task: state.TaskId) void {
+    pub fn remove(self: *Accounts, a: std.mem.Allocator, task: state.TaskId) void {
         const removed = self.tasks.fetchRemove(task) orelse return;
         var streams = removed.value.streams;
         streams.deinit(a);
@@ -2120,7 +2120,8 @@ pub const Owner = struct {
             if (opens(residual.value.outer_operation, key)) return true;
         }
         const Work = @import("workspace_state.zig").Work;
-        var held = try parkRecord(Work, "workspace_work", store, a, item, task) orelse return false;
+        var held = try parkRecord(Work, "workspace_work", store, a, item, task) orelse
+            return self.stagedSelection(subject, key);
         defer held.deinit();
         const guard = held.value.guard;
         if (!opens(held.value.outer_operation, key) and

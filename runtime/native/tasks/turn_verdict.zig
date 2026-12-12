@@ -1221,8 +1221,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             staged: Staged,
             command: Command,
         ) !?task_types.Admission {
-            try putRow(self, a, task, turn);
             try staged.stage(self.certifier);
+            try putRow(self, a, task, turn);
             switch (turn) {
                 .root => if (v == .abandons) try abandonedEvent(self, task),
                 .succession => {},

@@ -97,12 +97,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer Refusals.fenceOf(self);
             const publication = switch (try root.completed(a, root_turns.admission)) {
                 .turned => |value| value,
-                .refused => |refused| return Refusals.refuseRequest(self, refused),
+                .refused => |refused| return refuseSubmission(self, task_id, refused),
             };
             const outcome = publication.outcome;
             defer a.free(outcome);
             if (try firstCut(self, a, root, publication)) |refused|
-                return Refusals.refuseRequest(self, refused);
+                return refuseSubmission(self, task_id, refused);
             const checkpoint = publication.checkpoint;
             const resources = try a.alloc(state.Reference, self.profile.resources.len);
             defer a.free(resources);
@@ -127,6 +127,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 outcome,
             );
         }
+        fn refuseSubmission(
+            self: *Self,
+            task: state.TaskId,
+            refused: evaluator.Driver.Refused,
+        ) anyerror {
+            self.namespace.accounts.remove(self.namespace.allocator, task);
+            return Refusals.refuseRequest(self, refused);
+        }
+
         fn firstCut(
             self: *Self,
             a: std.mem.Allocator,

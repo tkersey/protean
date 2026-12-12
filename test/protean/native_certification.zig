@@ -1327,6 +1327,33 @@ test "native_certification. a start refusal whose settlement fails keeps its rec
     try std.testing.expectEqual(false, active_on_settle.?);
 }
 
+test "native_certification. a refused submission retains no adaptive account" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var ns = try native.Namespace.open(a, std.testing.io, try fixture.path("refused-account"));
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, false);
+    defer expectCleanup(service.close(a));
+    try warm(&service, a, certification.probation);
+    _ = try drain(&service);
+    const before = ns.accounts.tasks.count();
+    const kind = @backingInt(certification.Kind.ledger);
+    const frame = fixture.arena.allocator();
+    const saved = (try ns.store.certifications(frame, kind)).len;
+    defer evaluator.kosmos_refusals = .{};
+    for ([_][]const u8{ "reject-a", "reject-b" }) |id| {
+        evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .site = .publish, .times = 1 };
+        try std.testing.expectError(error.PublicationRefused, submit(&service, a, id, text(id)));
+        try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+        try ns.barrier();
+        try std.testing.expectEqual(before, ns.accounts.tasks.count());
+        try std.testing.expectEqual(saved, (try ns.store.certifications(frame, kind)).len);
+    }
+    _ = try complete(&service, a, "reject-a", text("reject-a"));
+}
+
 test "native_certification. an adaptive refusal whose key a writer clears keeps its job" {
     const a = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
@@ -6218,6 +6245,51 @@ fn keepComparedKey(verdict: certification.Verdict) certification.Verdict {
     return verdict;
 }
 
+test "native_certification. a staged selection survives without a workspace work row" {
+    const a = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(a);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const saved = try stageQuestion(&owned, scratch);
+    var ns = try native.Namespace.open(a, std.testing.io, owned.path);
+    defer expectCleanup(ns.close());
+    var service = try owned.service(&ns);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const store = &ns.store;
+    const rows = try store.certifications(scratch, @backingInt(certification.Kind.request_stage));
+    const stage = try contracts.decodeOwned(certification.RequestStage, scratch, rows[0]);
+    const work = stage.value.work;
+    const subject: certification.Subject = .{ .task = saved.task, .work = work };
+    const found = try store.recordBytes(scratch, "workspace_work", work, saved.task);
+    try std.testing.expectEqual(null, found);
+    const chosen: certification.Selection = .{ .has_work = 1, .work = work, .key = saved.key };
+    const ledger: certification.Ledger = .{
+        .task = saved.task,
+        .earned = 100,
+        .reserved = 1,
+        .outstanding = saved.key,
+    };
+    try store.begin();
+    defer store.rollback();
+    try store.putCertification(
+        @backingInt(certification.Kind.adaptive_selection),
+        &saved.task,
+        std.mem.asBytes(&chosen),
+    );
+    const kind = @backingInt(certification.Kind.ledger);
+    try store.putCertification(kind, &saved.task, std.mem.asBytes(&ledger));
+    try owner.retireAttempt(subject, saved.key.toKey());
+    try ns.commit("test.keep-stage");
+    try std.testing.expectEqual(chosen, (try owner.selection(saved.task)).?);
+    try certification.request_stage.discard(&ns, owner, subject);
+    try std.testing.expectEqual(null, try owner.selection(saved.task));
+    try std.testing.expect((try owner.ledger(saved.task)).outstanding.empty());
+}
+
 test "native_certification. a private staged workspace request resumes its exact comparison" {
     var owned: Owned = undefined;
     try owned.init(std.testing.allocator);
@@ -10022,6 +10094,45 @@ test "native_certification. L12 a refusal under a guard reference key is recorde
     try namespace.barrier();
     try std.testing.expect(!namespace.custody.contains(.{ key.issuer, key.sequence }));
     try service.validateWorkspace(a, started.task);
+}
+
+test "native_certification. a restored adaptive refusal transfers its reservation to one job" {
+    const a = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(a);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const parked = blk: {
+        var ns = try native.Namespace.open(a, std.testing.io, owned.path);
+        defer expectCleanup(ns.close());
+        var service = try owned.service(&ns);
+        defer expectCleanup(service.close(a));
+        break :blk try parkAdaptiveTurn(&service, &owned, scratch);
+    };
+    var ns = try native.Namespace.open(a, std.testing.io, owned.path);
+    defer expectCleanup(ns.close());
+    var service = try owned.service(&ns);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const key = attemptKey(parked.attempt);
+    const before = try owner.ledger(parked.task);
+    try std.testing.expectEqual(key, before.outstanding);
+    try std.testing.expect(!ns.custody.contains(.{ key.issuer, key.sequence }));
+    defer evaluator.kosmos_refusals = .{};
+    evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .site = .pump, .times = 1 };
+    try pumpWork(&service, scratch, try parkedWork(&service, scratch, parked));
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    try ns.barrier();
+    try std.testing.expectEqual(null, try owner.selection(parked.task));
+    const job = try keyedJob(owner, scratch, key) orelse return error.SettlementLost;
+    try std.testing.expectEqual(.adaptive, job.obligation);
+    try std.testing.expectEqual(.refusal, job.outcome);
+    const after = try owner.ledger(parked.task);
+    try std.testing.expectEqual(key, after.outstanding);
+    try std.testing.expectEqual(before.reserved, after.reserved);
+    try service.validateWorkspace(scratch, parked.task);
 }
 
 test "native_certification. T-B7 an adaptive key's transient work refusal retries from its park" {
