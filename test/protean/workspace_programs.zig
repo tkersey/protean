@@ -6001,11 +6001,11 @@ test "workspace commands block a guarded work whose guard cut is refused" {
     try withContextOwner(refusedGuardCut);
 }
 
-test "workspace resume counts queued guard references and refusals before suspension" {
+test "workspace commands count queued guard references and refusals on resume" {
     try withContextOwner(queuedWorkReopens);
 }
 
-test "workspace resume counts active and shelved work only for its own task" {
+test "workspace commands resume active and shelved work only for the selected task" {
     try withContextOwner(liveWorkReopens);
 }
 
