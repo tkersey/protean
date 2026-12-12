@@ -7,6 +7,237 @@ const values = @import("values.zig");
 const protocol = @import("protocol.zig");
 const contracts = @import("protean_contracts");
 const p = @import("placement.zig");
+const state = @import("state.zig");
+
+pub const NoticeBuffers = struct {
+    pub const Incoming = struct {
+        digest: p.Digest,
+        total: usize,
+        bytes: std.ArrayList(u8) = .empty,
+    };
+    pub const Outbound = struct {
+        digest: p.Digest,
+        bytes: []u8,
+    };
+
+    incoming: std.AutoHashMapUnmanaged(p.Site, Incoming) = .empty,
+    outbound: std.AutoHashMapUnmanaged(p.Site, Outbound) = .empty,
+
+    pub fn deinit(self: *NoticeBuffers, a: std.mem.Allocator) void {
+        var incoming = self.incoming.valueIterator();
+        while (incoming.next()) |entry| entry.bytes.deinit(a);
+        self.incoming.deinit(a);
+        var outbound = self.outbound.valueIterator();
+        while (outbound.next()) |entry| a.free(entry.bytes);
+        self.outbound.deinit(a);
+        self.* = .{};
+    }
+
+    pub fn stage(
+        self: *NoticeBuffers,
+        a: std.mem.Allocator,
+        site: p.Site,
+        digest: p.Digest,
+        total_u64: u64,
+        offset_u64: u64,
+        chunk: []const u8,
+    ) !?[]u8 {
+        const total = std.math.cast(usize, total_u64) orelse return error.InvalidTransfer;
+        const offset = std.math.cast(usize, offset_u64) orelse return error.InvalidTransfer;
+        if (total == 0 or chunk.len == 0 or offset > total or chunk.len > total - offset)
+            return error.InvalidTransfer;
+        const entry = try self.incoming.getOrPut(a, site);
+        if (!entry.found_existing) {
+            if (offset != 0) {
+                _ = self.incoming.remove(site);
+                return error.InvalidTransfer;
+            }
+            entry.value_ptr.* = .{ .digest = digest, .total = total };
+        } else if (!contracts.eql(entry.value_ptr.digest, digest) or
+            entry.value_ptr.total != total)
+        {
+            if (offset != 0) return error.InvalidTransfer;
+            entry.value_ptr.bytes.clearRetainingCapacity();
+            entry.value_ptr.digest = digest;
+            entry.value_ptr.total = total;
+        }
+        const held = entry.value_ptr;
+        const have = held.bytes.items.len;
+        if (offset == have) {
+            try held.bytes.appendSlice(a, chunk);
+        } else if (offset < have and chunk.len <= have - offset) {
+            if (!std.mem.eql(u8, held.bytes.items[offset..][0..chunk.len], chunk))
+                return error.InvalidTransfer;
+        } else return error.InvalidTransfer;
+        if (held.bytes.items.len < total) return null;
+        var completed = self.incoming.fetchRemove(site).?.value;
+        errdefer completed.bytes.deinit(a);
+        return try completed.bytes.toOwnedSlice(a);
+    }
+
+    pub fn stagedLength(self: *const NoticeBuffers, site: p.Site) usize {
+        const held = self.incoming.get(site) orelse return 0;
+        return held.bytes.items.len;
+    }
+
+    pub fn putOutbound(
+        self: *NoticeBuffers,
+        a: std.mem.Allocator,
+        site: p.Site,
+        digest: p.Digest,
+        owned_bytes: []u8,
+    ) !void {
+        const entry = try self.outbound.getOrPut(a, site);
+        if (entry.found_existing) a.free(entry.value_ptr.bytes);
+        entry.value_ptr.* = .{ .digest = digest, .bytes = owned_bytes };
+    }
+
+    pub fn outboundChunk(
+        self: *const NoticeBuffers,
+        site: p.Site,
+        digest: p.Digest,
+        offset_u64: u64,
+    ) ![]const u8 {
+        const held = self.outbound.get(site) orelse return error.InvalidTransfer;
+        if (!contracts.eql(held.digest, digest)) return error.InvalidTransfer;
+        const offset = std.math.cast(usize, offset_u64) orelse return error.InvalidTransfer;
+        if (offset >= held.bytes.len) return error.InvalidTransfer;
+        const length = @min(p.notice_chunk_bytes, held.bytes.len - offset);
+        return held.bytes[offset..][0..length];
+    }
+};
+
+pub fn copyNotice(a: std.mem.Allocator, received: p.Signed(p.Notice)) !p.Signed(p.Notice) {
+    return .{
+        .value = .{
+            .site = received.value.site,
+            .fences = .{ .items = try a.dupe(state.ArchiveFence, received.value.fences.items) },
+        },
+        .signature = received.signature,
+    };
+}
+
+pub fn reconcileThrough(
+    channel: anytype,
+    a: std.mem.Allocator,
+    peer_site: p.Site,
+    sent: p.Signed(p.Notice),
+    transfer: ?p.Signed(p.NoticeTransfer),
+    encoded_sent: ?[]const u8,
+) !p.Signed(p.Notice) {
+    if (p.noticeFitsInline(sent.value)) {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const answer = try channel.request(scratch.allocator(), .{ .notice = sent });
+        const body = json.get(answer, "value") orelse return error.InvalidPeer;
+        if (json.get(body, "fences") != null) {
+            const received = try values.fromJson(p.Signed(p.Notice), scratch.allocator(), answer);
+            try p.verify(p.Notice, scratch.allocator(), received, peer_site);
+            return copyNotice(a, received);
+        }
+        const remote = try values.fromJson(
+            p.Signed(p.NoticeTransfer),
+            scratch.allocator(),
+            answer,
+        );
+        try p.verify(p.NoticeTransfer, scratch.allocator(), remote, peer_site);
+        return pullNotice(channel, a, peer_site, sent.value.site, remote);
+    }
+    const manifest = transfer orelse return error.FrameTooLarge;
+    return reconcileChunked(channel, a, peer_site, sent, manifest, encoded_sent);
+}
+
+fn reconcileChunked(
+    channel: anytype,
+    a: std.mem.Allocator,
+    peer_site: p.Site,
+    sent: p.Signed(p.Notice),
+    manifest: p.Signed(p.NoticeTransfer),
+    encoded_sent: ?[]const u8,
+) !p.Signed(p.Notice) {
+    const owned = if (encoded_sent == null)
+        try contracts.encodeOwned(p.Signed(p.Notice), a, sent)
+    else
+        null;
+    defer if (owned) |buf| a.free(buf);
+    const payload = encoded_sent orelse owned.?;
+    if (payload.len == 0 or payload.len != manifest.value.bytes or
+        !contracts.eql(p.noticePayloadDigest(payload), manifest.value.digest))
+        return error.InvalidTransfer;
+    var offset: usize = 0;
+    while (offset < payload.len) {
+        var step = std.heap.ArenaAllocator.init(a);
+        defer step.deinit();
+        const length = @min(p.notice_chunk_bytes, payload.len - offset);
+        const end = offset + length;
+        const raw = try channel.request(step.allocator(), .{ .notice_stage = .{
+            .transfer = manifest,
+            .offset = offset,
+            .bytes = .{ .bytes = payload[offset..][0..length] },
+        } });
+        const reply = try values.fromJson(p.NoticeStageReply, step.allocator(), raw);
+        switch (reply) {
+            .staged => |staged| {
+                if (end == payload.len or staged < end or staged > payload.len)
+                    return error.InvalidPeer;
+                offset = @intCast(staged);
+            },
+            .notice => |received| {
+                if (end != payload.len) return error.InvalidPeer;
+                try p.verify(p.Notice, step.allocator(), received, peer_site);
+                return copyNotice(a, received);
+            },
+            .transfer => |remote| {
+                if (end != payload.len) return error.InvalidPeer;
+                try p.verify(p.NoticeTransfer, step.allocator(), remote, peer_site);
+                return pullNotice(channel, a, peer_site, sent.value.site, remote);
+            },
+        }
+    }
+    return error.InvalidPeer;
+}
+
+fn pullNotice(
+    channel: anytype,
+    a: std.mem.Allocator,
+    peer_site: p.Site,
+    requester_site: p.Site,
+    remote: p.Signed(p.NoticeTransfer),
+) !p.Signed(p.Notice) {
+    const total = std.math.cast(usize, remote.value.bytes) orelse return error.InvalidPeer;
+    if (total == 0) return error.InvalidPeer;
+    var assembled: std.ArrayList(u8) = .empty;
+    defer assembled.deinit(a);
+    while (assembled.items.len < total) {
+        var step = std.heap.ArenaAllocator.init(a);
+        defer step.deinit();
+        const raw = try channel.request(step.allocator(), .{ .notice_chunk = .{
+            .site = requester_site,
+            .digest = remote.value.digest,
+            .offset = assembled.items.len,
+        } });
+        const chunk = try values.fromJson(
+            contracts.Bytes(p.notice_chunk_bytes),
+            step.allocator(),
+            raw,
+        );
+        if (chunk.bytes.len == 0 or chunk.bytes.len > total - assembled.items.len)
+            return error.InvalidPeer;
+        try assembled.appendSlice(a, chunk.bytes);
+    }
+    if (!contracts.eql(p.noticePayloadDigest(assembled.items), remote.value.digest))
+        return error.InvalidPeer;
+    var decode_arena = std.heap.ArenaAllocator.init(a);
+    defer decode_arena.deinit();
+    var decoded = contracts.decodeOwned(
+        p.Signed(p.Notice),
+        decode_arena.allocator(),
+        assembled.items,
+    ) catch |err| return if (err == error.OutOfMemory) err else error.InvalidPeer;
+    defer decoded.deinit();
+    try p.verify(p.Notice, decode_arena.allocator(), decoded.value, peer_site);
+    return copyNotice(a, decoded.value);
+}
 
 pub const Peers = struct {
     slots: std.AutoHashMapUnmanaged(p.Site, *Slot) = .empty,
@@ -260,13 +491,17 @@ pub const Connection = struct {
         a: std.mem.Allocator,
         sent: p.Signed(p.Notice),
     ) !p.Signed(p.Notice) {
-        const received = try values.fromJson(
-            p.Signed(p.Notice),
-            a,
-            try self.request(a, .{ .notice = sent }),
-        );
-        try p.verify(p.Notice, a, received, self.site);
-        return received;
+        return self.reconcilePrepared(a, sent, null, null);
+    }
+
+    pub fn reconcilePrepared(
+        self: *Connection,
+        a: std.mem.Allocator,
+        sent: p.Signed(p.Notice),
+        manifest: ?p.Signed(p.NoticeTransfer),
+        encoded_sent: ?[]const u8,
+    ) !p.Signed(p.Notice) {
+        return reconcileThrough(self, a, self.site, sent, manifest, encoded_sent);
     }
 
     fn stageArchive(
@@ -440,4 +675,60 @@ test "peer transport close is physical termination rather than semantic cancella
     try std.testing.expect(termination == .signal);
     try std.testing.expectEqual(std.posix.SIG.KILL, termination.signal);
     try std.testing.expect(child.id == null);
+}
+
+test "notice staging buffers preserve snapshot binding across retries and reject mixing" {
+    const a = std.testing.allocator;
+    var buffers: NoticeBuffers = .{};
+    defer buffers.deinit(a);
+    const site: p.Site = .{ .key = @splat(1), .namespace = @splat(2) };
+    const other: p.Site = .{ .key = @splat(3), .namespace = @splat(4) };
+    const first: p.Digest = @splat(5);
+    const second: p.Digest = @splat(6);
+
+    try std.testing.expectError(
+        error.InvalidTransfer,
+        buffers.stage(a, site, first, 10, 4, "abcd"),
+    );
+    try std.testing.expectError(
+        error.InvalidTransfer,
+        buffers.stage(a, site, first, 10, 0, ""),
+    );
+    try std.testing.expectEqual(
+        @as(?[]u8, null),
+        try buffers.stage(a, site, first, 10, 0, "hello"),
+    );
+    try std.testing.expectEqual(@as(usize, 5), buffers.stagedLength(site));
+    try std.testing.expectEqual(
+        @as(?[]u8, null),
+        try buffers.stage(a, site, first, 10, 0, "hello"),
+    );
+    try std.testing.expectError(
+        error.InvalidTransfer,
+        buffers.stage(a, site, first, 10, 0, "hxllo"),
+    );
+    try std.testing.expectError(
+        error.InvalidTransfer,
+        buffers.stage(a, site, second, 10, 5, "world"),
+    );
+    try std.testing.expectEqual(@as(usize, 5), buffers.stagedLength(site));
+    try std.testing.expectEqual(
+        @as(?[]u8, null),
+        try buffers.stage(a, site, second, 8, 0, "1234"),
+    );
+    const done = (try buffers.stage(a, site, second, 8, 4, "5678")).?;
+    defer a.free(done);
+    try std.testing.expectEqualStrings("12345678", done);
+    try std.testing.expectEqual(@as(usize, 0), buffers.stagedLength(site));
+
+    const payload = try a.dupe(u8, "outbound-snapshot");
+    try buffers.putOutbound(a, site, first, payload);
+    try std.testing.expectEqualStrings(
+        "outbound-snapshot",
+        try buffers.outboundChunk(site, first, 0),
+    );
+    try std.testing.expectEqualStrings("snapshot", try buffers.outboundChunk(site, first, 9));
+    try std.testing.expectError(error.InvalidTransfer, buffers.outboundChunk(site, second, 0));
+    try std.testing.expectError(error.InvalidTransfer, buffers.outboundChunk(other, first, 0));
+    try std.testing.expectError(error.InvalidTransfer, buffers.outboundChunk(site, first, 17));
 }

@@ -91,6 +91,7 @@ pub fn Service(comptime Types: type) type {
         placement_pending: std.ArrayList(PlacementPending) = .empty,
         placement_job: ?PlacementJob = null,
         placement_peers: @import("placement_transport.zig").Peers = .{},
+        placement_notices: @import("placement_transport.zig").NoticeBuffers = .{},
         rechecks: @import("guest_rechecks.zig") = .{},
         carried_fences: ?certification.FenceView = null,
         checked_workspace_programs: std.AutoHashMapUnmanaged(state.Digest, u64) = .empty,
@@ -688,6 +689,21 @@ pub fn Service(comptime Types: type) type {
         ) !@import("placement.zig").Signed(@import("placement.zig").Notice) {
             const domain = @import("tasks/placement_transport.zig").Operations(Types, Self);
             return domain.placementNotice(self, a);
+        }
+        pub fn placementPreparedNotice(
+            self: *Self,
+            a: std.mem.Allocator,
+        ) !@import("placement.zig").PreparedNotice {
+            const domain = @import("tasks/placement_transport.zig").Operations(Types, Self);
+            return domain.placementPreparedNotice(self, a);
+        }
+        pub fn placementNoticed(
+            self: *Self,
+            a: std.mem.Allocator,
+            signed: @import("placement.zig").Signed(@import("placement.zig").Notice),
+        ) !void {
+            const domain = @import("tasks/placement_transport.zig").Operations(Types, Self);
+            return domain.placementNoticed(self, a, signed);
         }
         pub fn placementRefuse(
             self: *Self,

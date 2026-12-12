@@ -615,7 +615,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer slot.release();
             const connection = try slot.open(self.allocator, self.io, peer, null);
             defer slot.finish();
-            const noticed = try connection.reconcile(a, try Transport.placementNotice(self, a));
+            const prepared = try Transport.placementPreparedNotice(self, a);
+            const noticed = try connection.reconcilePrepared(
+                a,
+                prepared.notice,
+                prepared.transfer,
+                null,
+            );
             try Transport.placementNoticed(self, a, noticed);
             const decision = try connection.transfer(a, offer, path);
             try placementApplyDecision(self, a, subject, decision);

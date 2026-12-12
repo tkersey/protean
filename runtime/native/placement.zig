@@ -154,7 +154,19 @@ pub const ControlRecord = struct {
     last_error_reason: ?contracts.Utf8 = null,
 };
 pub const Hello = struct { site: Site, native_build: Digest, challenge: Digest };
+pub const notice_chunk_bytes: usize = 32768;
+pub const inline_notice_fences_max: usize = 256;
 pub const Notice = struct { site: Site, fences: contracts.Vector(state.ArchiveFence, null) };
+pub const NoticeTransfer = struct { site: Site, digest: Digest, bytes: u64 };
+pub const NoticeStageReply = union(enum) {
+    staged: u64,
+    notice: Signed(Notice),
+    transfer: Signed(NoticeTransfer),
+};
+pub const PreparedNotice = struct {
+    notice: Signed(Notice),
+    transfer: ?Signed(NoticeTransfer) = null,
+};
 pub const Action = struct {
     id: Digest,
     task: state.TaskId,
@@ -313,6 +325,16 @@ pub const Request = union(enum) {
     follow_controller_proof: struct { offer: Signed(Offer), decision: Signed(Decision) },
     follow_controller_behavior: Signed(Behavior),
     notice: Signed(Notice),
+    notice_stage: struct {
+        transfer: Signed(NoticeTransfer),
+        offset: u64,
+        bytes: contracts.Bytes(notice_chunk_bytes),
+    },
+    notice_chunk: struct {
+        site: Site,
+        digest: Digest,
+        offset: u64,
+    },
 };
 pub fn Signed(comptime T: type) type {
     return struct { value: T, signature: [64]u8 };
@@ -324,6 +346,7 @@ fn domain(comptime T: type) []const u8 {
     if (T == Report) return "protean-placement/1/report\x00";
     if (T == Hello) return "protean-placement/1/hello\x00";
     if (T == Notice) return "protean-placement/1/notice\x00";
+    if (T == NoticeTransfer) return "protean-placement/1/notice-transfer\x00";
     if (T == Action) return "protean-placement/1/action\x00";
     if (T == Behavior) return "protean-placement/1/behavior\x00";
     @compileError("not a signed placement message");
@@ -332,9 +355,37 @@ fn signerOf(comptime T: type, value: T) Site {
     if (T == Offer) return value.intent.source;
     if (T == Decision) return value.destination;
     if (T == Control) return value.controller;
-    if (T == Hello or T == Notice) return value.site;
+    if (T == Hello or T == Notice or T == NoticeTransfer) return value.site;
     if (T == Action or T == Behavior) return value.owner;
     return value.executor;
+}
+pub fn noticeFitsInline(notice: Notice) bool {
+    return notice.fences.items.len <= inline_notice_fences_max;
+}
+pub fn noticePayloadDigest(bytes: []const u8) Digest {
+    var hash = Sha256.init(.{});
+    hash.update("protean-placement/1/notice-payload\x00");
+    hash.update(bytes);
+    return hash.finalResult();
+}
+pub fn prepareNotice(
+    a: std.mem.Allocator,
+    key: Ed25519.KeyPair,
+    site: Site,
+    fences: []const state.ArchiveFence,
+) !PreparedNotice {
+    const signed = try sign(Notice, a, key, .{ .site = site, .fences = .{ .items = fences } });
+    if (noticeFitsInline(signed.value)) return .{ .notice = signed };
+    const encoded = try contracts.encodeOwned(Signed(Notice), a, signed);
+    defer a.free(encoded);
+    return .{
+        .notice = signed,
+        .transfer = try sign(NoticeTransfer, a, key, .{
+            .site = site,
+            .digest = noticePayloadDigest(encoded),
+            .bytes = encoded.len,
+        }),
+    };
 }
 pub fn operationId(site: Site, task: state.TaskId, operation_name: []const u8, kind: enum {
     action,

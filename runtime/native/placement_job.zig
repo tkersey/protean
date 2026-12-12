@@ -24,6 +24,7 @@ pub const Job = struct {
     slot: *transport.Slot,
     owned_input: []u8,
     owned_notice: []u8,
+    notice_transfer: ?p.Signed(p.NoticeTransfer) = null,
     received: ?[]u8 = null,
     future: std.Io.Future(void) = undefined,
     finished: std.atomic.Value(bool) = .init(false),
@@ -36,14 +37,14 @@ pub const Job = struct {
         io: std.Io,
         peer: p.Peer,
         input: Input,
-        notice: p.Signed(p.Notice),
+        prepared: p.PreparedNotice,
         peers: *transport.Peers,
     ) !*Job {
         const self = try a.create(Job);
         errdefer a.destroy(self);
         const owned = try contracts.encodeOwned(Input, a, input);
         errdefer a.free(owned);
-        const owned_notice = try contracts.encodeOwned(p.Signed(p.Notice), a, notice);
+        const owned_notice = try contracts.encodeOwned(p.Signed(p.Notice), a, prepared.notice);
         errdefer a.free(owned_notice);
         const slot = try peers.claim(a, peer.site);
         errdefer slot.release();
@@ -56,6 +57,7 @@ pub const Job = struct {
             .slot = slot,
             .owned_input = owned,
             .owned_notice = owned_notice,
+            .notice_transfer = prepared.transfer,
         };
         self.future = try io.concurrent(run, .{self});
         return self;
@@ -119,7 +121,12 @@ pub const Job = struct {
     fn reconcile(self: *Job, a: std.mem.Allocator, connection: *transport.Connection) !void {
         var notice = try contracts.decodeOwned(p.Signed(p.Notice), a, self.owned_notice);
         defer notice.deinit();
-        const received = try connection.reconcile(a, notice.value);
+        const received = try connection.reconcilePrepared(
+            a,
+            notice.value,
+            self.notice_transfer,
+            self.owned_notice,
+        );
         self.received = try contracts.encodeOwned(p.Signed(p.Notice), self.allocator, received);
     }
     fn exchangeControl(
@@ -221,7 +228,7 @@ test "placement transport cancellation joins without claiming a decision" {
         .{ .move = .{ .offer = std.mem.zeroes(
             p.Signed(p.Offer),
         ), .path = .{ .bytes = "unused" } } },
-        std.mem.zeroes(p.Signed(p.Notice)),
+        .{ .notice = std.mem.zeroes(p.Signed(p.Notice)) },
         &peers,
     );
     job.deinit();

@@ -1905,3 +1905,280 @@ fn refusedPrivateStage(sliced: bool) !void {
         } else return error.MissingRefusalEvidence;
     }
 }
+
+const FramedNoticeLink = struct {
+    destination: *Site,
+    fail_on_stage: ?usize = null,
+    fail_on_chunk: ?usize = null,
+    calls: usize = 0,
+    notice_calls: usize = 0,
+    stage_calls: usize = 0,
+    chunk_calls: usize = 0,
+
+    pub fn request(self: *@This(), a: std.mem.Allocator, value: p.Request) !native.json.Value {
+        self.calls += 1;
+        switch (value) {
+            .notice => self.notice_calls += 1,
+            .notice_stage => {
+                self.stage_calls += 1;
+                if (self.fail_on_stage) |stop| if (self.stage_calls == stop)
+                    return error.PeerDisconnected;
+            },
+            .notice_chunk => {
+                self.chunk_calls += 1;
+                if (self.fail_on_chunk) |stop| if (self.chunk_calls == stop)
+                    return error.PeerDisconnected;
+            },
+            else => {},
+        }
+        const json = native.json;
+        var args = json.object();
+        try json.put(a, &args, "request", try native.values.toJson(p.Request, a, value));
+        var call = json.object();
+        try json.put(a, &call, "jsonrpc", json.string("2.0"));
+        try json.put(a, &call, "id", json.string("18446744073709551615"));
+        try json.put(a, &call, "method", json.string("placement"));
+        try json.put(a, &call, "params", args);
+        const encoded = try json.canonical(a, call);
+        if (encoded.len + 1 > (native.protocol.Limits{}).frame_bytes) return error.FrameTooLarge;
+        var parsed = try json.parse(a, encoded, .{});
+        defer parsed.deinit();
+        const params = json.get(parsed.value, "params") orelse return error.InvalidPeer;
+        const raw_req = json.get(params, "request") orelse return error.InvalidPeer;
+        const decoded = try native.values.fromJson(p.Request, a, raw_req);
+        const result = try self.destination.service.placementRequest(a, decoded);
+        var envelope = json.object();
+        try json.put(a, &envelope, "jsonrpc", json.string("2.0"));
+        try json.put(a, &envelope, "id", json.string("18446744073709551615"));
+        try json.put(a, &envelope, "result", result);
+        const reply_bytes = try json.frame(a, envelope);
+        const limit = (native.protocol.Limits{}).frame_bytes;
+        if (reply_bytes.len + 1 > limit) return error.FrameTooLarge;
+        var parsed_reply = try json.parseAsset(a, reply_bytes, reply_bytes.len);
+        defer parsed_reply.deinit();
+        return json.copy(a, json.get(parsed_reply.value, "result") orelse return error.InvalidPeer);
+    }
+};
+
+fn seedSiteFences(site: *Site, a: std.mem.Allocator, count: usize, tag: u8) !void {
+    const owner = site.owner();
+    const rows = try a.alloc(certification.Owner.Notice, count);
+    defer a.free(rows);
+    for (rows, 1..) |*entry, i| {
+        var artifact: [32]u8 = @splat(tag);
+        std.mem.writeInt(u64, artifact[0..8], i, .big);
+        entry.* = .{
+            .pair = .{ .artifact = artifact, .compiler = @splat(66), .code = @splat(27) },
+            .witness = .{ .issuer = 11, .sequence = i, .step = 2, .field = 1 },
+        };
+    }
+    try site.namespace.store.begin();
+    defer site.namespace.store.rollback();
+    try owner.admitFences(rows);
+    try site.namespace.commit("test.seed-fences");
+}
+
+fn prepareNoticePair(
+    fixture: *Fixture,
+    placed: *Placed,
+    src_name: []const u8,
+    dst_name: []const u8,
+    source_count: usize,
+    tag: u8,
+) !p.PreparedNotice {
+    const target = try identity(fixture, dst_name);
+    var source: Site = undefined;
+    try source.open(fixture, src_name, false);
+    defer source.close(fixture);
+    const task = try base.complete(
+        &source.service,
+        fixture.parent,
+        "pair",
+        base.text(base.marker),
+    );
+    try placed.configure(&source, target, task);
+    try seedSiteFences(&source, fixture.parent, source_count, tag);
+    return source.service.placementPreparedNotice(fixture.arena.allocator());
+}
+
+fn reconcileFramed(
+    link: *FramedNoticeLink,
+    a: std.mem.Allocator,
+    peer: p.Site,
+    prepared: p.PreparedNotice,
+) !p.Signed(p.Notice) {
+    return native.testing.placement_transport.reconcileThrough(
+        link,
+        a,
+        peer,
+        prepared.notice,
+        prepared.transfer,
+        null,
+    );
+}
+
+fn expectFenceCount(site: *Site, parent: std.mem.Allocator, expected: usize) !void {
+    const rows = try site.owner().fences(parent);
+    defer parent.free(rows);
+    try std.testing.expectEqual(expected, rows.len);
+}
+
+fn checkNoticeQuadrant(
+    source_count: usize,
+    destination_count: usize,
+    expect_inline: bool,
+    expect_chunks: bool,
+) !void {
+    const parent = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var placed: Placed = undefined;
+    const prepared = try prepareNoticePair(
+        &fixture,
+        &placed,
+        "notice-q-src",
+        "notice-q-dst",
+        source_count,
+        71,
+    );
+    const received = received: {
+        var destination: Site = undefined;
+        try reopen(&fixture, &destination, "notice-q-dst", &placed.destination_config);
+        defer destination.close(&fixture);
+        try seedSiteFences(&destination, parent, destination_count, 72);
+        var link: FramedNoticeLink = .{ .destination = &destination };
+        const reply = try reconcileFramed(&link, a, placed.destination_peers[0].site, prepared);
+        try std.testing.expectEqual(expect_inline, link.notice_calls != 0);
+        try std.testing.expectEqual(expect_chunks, link.chunk_calls != 0);
+        try expectFenceCount(&destination, parent, source_count + destination_count);
+        break :received reply;
+    };
+    var source: Site = undefined;
+    try reopen(&fixture, &source, "notice-q-src", &placed.source_config);
+    defer source.close(&fixture);
+    try source.service.placementNoticed(a, received);
+    try expectFenceCount(&source, parent, source_count + destination_count);
+}
+
+test "native_certification_transfer. bounded placement notices reconcile all size combinations" {
+    try checkNoticeQuadrant(1, 1, true, false);
+    try checkNoticeQuadrant(1, 600, true, true);
+    try checkNoticeQuadrant(3000, 1, false, true);
+    try checkNoticeQuadrant(600, 600, false, true);
+}
+
+test "native_certification_transfer. interrupted chunked notices retry without partial installs" {
+    const parent = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var placed: Placed = undefined;
+    const first = try prepareNoticePair(
+        &fixture,
+        &placed,
+        "notice-retry-src",
+        "notice-retry-dst",
+        600,
+        81,
+    );
+    const grown = grown: {
+        var source: Site = undefined;
+        try reopen(&fixture, &source, "notice-retry-src", &placed.source_config);
+        defer source.close(&fixture);
+        try seedSiteFences(&source, parent, 5, 83);
+        break :grown try source.service.placementPreparedNotice(a);
+    };
+    const peer = placed.destination_peers[0].site;
+    const received = received: {
+        var destination: Site = undefined;
+        try reopen(&fixture, &destination, "notice-retry-dst", &placed.destination_config);
+        defer destination.close(&fixture);
+        try seedSiteFences(&destination, parent, 600, 82);
+        var fail_upload: FramedNoticeLink = .{ .destination = &destination, .fail_on_stage = 2 };
+        try std.testing.expectError(
+            error.PeerDisconnected,
+            reconcileFramed(&fail_upload, a, peer, first),
+        );
+        try std.testing.expectEqual(@as(usize, 2), fail_upload.stage_calls);
+        try expectFenceCount(&destination, parent, 600);
+
+        var fail_pull: FramedNoticeLink = .{ .destination = &destination, .fail_on_chunk = 2 };
+        try std.testing.expectError(
+            error.PeerDisconnected,
+            reconcileFramed(&fail_pull, a, peer, grown),
+        );
+        try std.testing.expectEqual(@as(usize, 2), fail_pull.chunk_calls);
+        var clean: FramedNoticeLink = .{ .destination = &destination };
+        const reply = try reconcileFramed(&clean, a, peer, grown);
+        try expectFenceCount(&destination, parent, 1205);
+        break :received reply;
+    };
+    var source: Site = undefined;
+    try reopen(&fixture, &source, "notice-retry-src", &placed.source_config);
+    defer source.close(&fixture);
+    try expectFenceCount(&source, parent, 605);
+    try source.service.placementNoticed(a, received);
+    try expectFenceCount(&source, parent, 1205);
+}
+
+test "native_certification_transfer. chunked notice admission rejects forgery and snapshot mixing" {
+    const parent = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var placed: Placed = undefined;
+    const prepared = try prepareNoticePair(
+        &fixture,
+        &placed,
+        "notice-forged-src",
+        "notice-forged-dst",
+        600,
+        91,
+    );
+    const transfer = prepared.transfer.?;
+    const raw = try Wire.encodeOwned(p.Signed(p.Notice), a, prepared.notice);
+
+    var destination: Site = undefined;
+    try reopen(&fixture, &destination, "notice-forged-dst", &placed.destination_config);
+    defer destination.close(&fixture);
+    var forged = transfer;
+    forged.value.digest[0] ^= 1;
+    try std.testing.expectError(
+        error.SignatureVerificationFailed,
+        destination.service.placementRequest(a, .{ .notice_stage = .{
+            .transfer = forged,
+            .offset = 0,
+            .bytes = .{ .bytes = raw[0..p.notice_chunk_bytes] },
+        } }),
+    );
+    const bad = try a.dupe(u8, raw);
+    bad[bad.len - 1] ^= 1;
+    var off: usize = 0;
+    while (off < bad.len) {
+        const len = @min(p.notice_chunk_bytes, bad.len - off);
+        const call = destination.service.placementRequest(a, .{ .notice_stage = .{
+            .transfer = transfer,
+            .offset = off,
+            .bytes = .{ .bytes = bad[off..][0..len] },
+        } });
+        if (off + len == bad.len) {
+            try std.testing.expectError(error.InvalidTransfer, call);
+        } else _ = try call;
+        off += len;
+    }
+    try std.testing.expectError(
+        error.InvalidTransfer,
+        destination.service.placementRequest(a, .{ .notice_chunk = .{
+            .site = placed.source_peers[0].site,
+            .digest = @splat(9),
+            .offset = 0,
+        } }),
+    );
+    const dst_fences = try destination.owner().fences(parent);
+    defer parent.free(dst_fences);
+    try std.testing.expectEqual(@as(usize, 0), dst_fences.len);
+}

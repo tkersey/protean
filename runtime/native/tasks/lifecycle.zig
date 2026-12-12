@@ -489,6 +489,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.placement_job = null;
             }
             self.placement_peers.deinit(self.allocator);
+            self.placement_notices.deinit(self.allocator);
             try retireAll(self, a);
             try self.roots.reaper().drain();
             self.rechecks.deinit(self.allocator, self.recordingHost());
@@ -522,6 +523,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.placement_job = null;
             }
             self.placement_peers.deinit(self.allocator);
+            self.placement_notices.deinit(self.allocator);
             self.placement_pending.clearRetainingCapacity();
             self.rechecks.clear(self.allocator, self.recordingHost());
             for (self.owned.items) |id| {

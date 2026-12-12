@@ -102,9 +102,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ),
                 .notice => |signed| {
                     try placementNoticed(self, a, signed);
-                    const p = @import("../placement.zig");
-                    return values.toJson(p.Signed(p.Notice), a, try placementNotice(self, a));
+                    return placementNoticeReplyJson(self, a, signed.value.site);
                 },
+                .notice_stage => |v| return placementNoticeStageRequest(self, a, v),
+                .notice_chunk => |v| return placementNoticeChunkRequest(self, a, v),
                 else => placementControlRequest(self, a, request),
             };
         }
@@ -356,6 +357,97 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .fences = .{ .items = fences },
             });
         }
+        pub fn placementPreparedNotice(
+            self: *Self,
+            a: std.mem.Allocator,
+        ) !@import("../placement.zig").PreparedNotice {
+            const p = @import("../placement.zig");
+            const config = self.profile.placement orelse return error.UnsupportedCapability;
+            const owner = self.certifier orelse return error.InvalidState;
+            const fences = try @import("../certification_archive.zig").fences(a, owner);
+            return p.prepareNotice(a, config.signing_key, try placementSite(self), fences);
+        }
+        fn placementNoticeReply(
+            self: *Self,
+            a: std.mem.Allocator,
+            requester_site: @import("../placement.zig").Site,
+        ) !@import("../placement.zig").NoticeStageReply {
+            const p = @import("../placement.zig");
+            const config = self.profile.placement orelse return error.UnsupportedCapability;
+            const reply = try placementNotice(self, a);
+            if (p.noticeFitsInline(reply.value)) return .{ .notice = reply };
+            const encoded = try contracts.encodeOwned(p.Signed(p.Notice), self.allocator, reply);
+            errdefer self.allocator.free(encoded);
+            const transfer = try p.sign(p.NoticeTransfer, a, config.signing_key, .{
+                .site = try placementSite(self),
+                .digest = p.noticePayloadDigest(encoded),
+                .bytes = encoded.len,
+            });
+            try self.placement_notices.putOutbound(
+                self.allocator,
+                requester_site,
+                transfer.value.digest,
+                encoded,
+            );
+            return .{ .transfer = transfer };
+        }
+        fn placementNoticeReplyJson(
+            self: *Self,
+            a: std.mem.Allocator,
+            requester_site: @import("../placement.zig").Site,
+        ) !json.Value {
+            const p = @import("../placement.zig");
+            return switch (try placementNoticeReply(self, a, requester_site)) {
+                .notice => |signed| values.toJson(p.Signed(p.Notice), a, signed),
+                .transfer => |transfer| values.toJson(p.Signed(p.NoticeTransfer), a, transfer),
+                .staged => unreachable,
+            };
+        }
+        fn placementNoticeStageRequest(
+            self: *Self,
+            a: std.mem.Allocator,
+            v: @FieldType(@import("../placement.zig").Request, "notice_stage"),
+        ) !json.Value {
+            const p = @import("../placement.zig");
+            const peer = try placementPeerAt(self, v.transfer.value.site);
+            try p.verify(p.NoticeTransfer, a, v.transfer, peer.site);
+            const completed = try self.placement_notices.stage(
+                self.allocator,
+                peer.site,
+                v.transfer.value.digest,
+                v.transfer.value.bytes,
+                v.offset,
+                v.bytes.bytes,
+            ) orelse return values.toJson(p.NoticeStageReply, a, .{
+                .staged = self.placement_notices.stagedLength(peer.site),
+            });
+            defer self.allocator.free(completed);
+            if (!contracts.eql(p.noticePayloadDigest(completed), v.transfer.value.digest))
+                return error.InvalidTransfer;
+            var decoded = contracts.decodeOwned(
+                p.Signed(p.Notice),
+                a,
+                completed,
+            ) catch |err| return if (err == error.OutOfMemory) err else error.InvalidTransfer;
+            defer decoded.deinit();
+            if (!contracts.eql(decoded.value.value.site, peer.site)) return error.KeyOwnerMismatch;
+            try placementNoticed(self, a, decoded.value);
+            return values.toJson(
+                p.NoticeStageReply,
+                a,
+                try placementNoticeReply(self, a, peer.site),
+            );
+        }
+        fn placementNoticeChunkRequest(
+            self: *Self,
+            a: std.mem.Allocator,
+            v: @FieldType(@import("../placement.zig").Request, "notice_chunk"),
+        ) !json.Value {
+            const p = @import("../placement.zig");
+            const peer = try placementPeerAt(self, v.site);
+            const slice = try self.placement_notices.outboundChunk(peer.site, v.digest, v.offset);
+            return values.toJson(contracts.Bytes(p.notice_chunk_bytes), a, .{ .bytes = slice });
+        }
         pub fn placementNoticed(
             self: *Self,
             a: std.mem.Allocator,
@@ -384,9 +476,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             input: @import("../placement_job.zig").Input,
         ) !*@import("../placement_job.zig").Job {
             const jobs = @import("../placement_job.zig");
-            const notice = try placementNotice(self, a);
+            const prepared = try placementPreparedNotice(self, a);
             const peers = &self.placement_peers;
-            return jobs.Job.start(self.allocator, self.io, peer, input, notice, peers);
+            return jobs.Job.start(self.allocator, self.io, peer, input, prepared, peers);
         }
         pub fn placementPeerAt(
             self: *Self,
