@@ -246,6 +246,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.active = null;
         }
         pub fn focus(self: *Self, a: std.mem.Allocator, subject: workspace.Subject) !void {
+            try selectResident(self, a, subject);
+            const active = self.active orelse return;
+            if (!try active.driver.driverOf().fencedProgress()) return;
+            if (active.subject == .root) return retire(self, a);
+            try endActive(self, .discard);
+        }
+        fn selectResident(self: *Self, a: std.mem.Allocator, subject: workspace.Subject) !void {
             if (self.active) |active| if (task_types.owns(active, subject)) return;
             const index = self.residents.owner(subject) orelse return shelve(self, a);
             const recalled = self.residents.take(index);
@@ -328,7 +335,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var saved = try rootOperation(self, a, value) orelse return null;
             defer saved.deinit();
             const operation = saved.value.pending orelse return null;
-            if (!try fencedAttempt(self, operation.attempt)) return null;
+            if (!try Refusals.fencedOperation(self, operation)) return null;
             return try restartRetained(self, a, value, saved.value);
         }
         fn reusableRoot(active: task_types.Active, value: state.Task) bool {
@@ -425,11 +432,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const open = saved orelse return null;
             const owner = self.certifier orelse return null;
             return try owner.reopen(a, open);
-        }
-        pub fn fencedAttempt(self: *Self, saved: ?state.OpenAttempt) !bool {
-            const open = saved orelse return false;
-            const owner = self.certifier orelse return false;
-            return owner.fencedAttempt(open);
         }
         pub fn restartRetained(
             self: *Self,

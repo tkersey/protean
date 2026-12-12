@@ -289,7 +289,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 pending,
             );
             const revision = try std.math.add(u64, value.execution_revision, 1);
-            if (try Lifecycle.fencedAttempt(self, pending.attempt)) {
+            if (try Refusals.fencedOperation(self, pending)) {
                 const checkpoint = try store(self).object(a, value.checkpoint, null);
                 defer a.free(checkpoint);
                 const floor = try Refusals.floorOf(self, a, value.floor, pending);
@@ -1333,6 +1333,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try requireRuntimePolicy(self, a, initial.task, initial.runtime);
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             try Lifecycle.focus(self, a, subject);
+            if (self.active == null) return false;
             const turn = self.active.?.turn.?;
             self.active.?.turn = null;
             defer self.allocator.free(turn.control);
@@ -1365,6 +1366,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     continue;
                 }
                 try Lifecycle.focus(self, a, subject);
+                if (self.active == null) continue;
                 const turn = self.active.?.turn.?;
                 self.active.?.turn = null;
                 defer self.allocator.free(turn.control);

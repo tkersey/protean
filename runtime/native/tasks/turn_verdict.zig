@@ -412,7 +412,7 @@ pub fn pairOf(pair: certification.Pair) state.CutPair {
     return .{ .artifact = pair.artifact, .compiler = pair.compiler, .code = pair.code };
 }
 
-fn pendingPair(turn: ?state.OuterOperation) ?state.CutPair {
+pub fn pendingPair(turn: ?state.OuterOperation) ?state.CutPair {
     const held = turn orelse return null;
     if (held.attempt) |attempt|
         return .{
@@ -914,18 +914,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
         }
 
-        fn voided(self: *Self, stored: ?state.CutRecord, turn: ?state.OuterOperation) !bool {
+        fn fenced(self: *Self, pair: ?state.CutPair) !bool {
+            const subject = pair orelse return false;
             const owner = self.certifier orelse return false;
+            return owner.fenced(.{
+                .artifact = subject.artifact,
+                .compiler = subject.compiler,
+                .code = subject.code,
+            });
+        }
+        pub fn fencedOperation(self: *Self, turn: state.OuterOperation) !bool {
+            return fenced(self, pendingPair(turn));
+        }
+        fn voided(self: *Self, stored: ?state.CutRecord, turn: ?state.OuterOperation) !bool {
             const record = stored orelse return false;
-            for ([_]?state.CutPair{ record.pair, pendingPair(turn) }) |candidate| {
-                const pair = candidate orelse continue;
-                if (try owner.fenced(.{
-                    .artifact = pair.artifact,
-                    .compiler = pair.compiler,
-                    .code = pair.code,
-                })) return true;
-            }
-            return false;
+            return try fenced(self, record.pair) or try fenced(self, pendingPair(turn));
         }
 
         pub fn cutPublished(
@@ -969,20 +972,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!contracts.eql(after, fresh)) return error.InvalidArchive;
             if (contracts.eql(prior.premises, recomputed) and
                 !try voided(self, prior, turn.pending()) and
-                !carried(self, prior, turn.pending())) return error.InvalidArchive;
+                !carried(self, prior.pair) and !carried(self, pendingPair(turn.pending())))
+                return error.InvalidArchive;
         }
-
-        fn carried(self: *Self, stored: state.CutRecord, turn: ?state.OuterOperation) bool {
-            for ([_]?state.CutPair{ stored.pair, pendingPair(turn) }) |candidate| {
-                const pair = candidate orelse continue;
-                for (self.carried_fences) |fence| {
-                    const sent: state.CutPair = .{
-                        .artifact = fence.pair.artifact,
-                        .compiler = fence.pair.compiler,
-                        .code = fence.pair.code,
-                    };
-                    if (contracts.eql(sent, pair)) return true;
-                }
+        pub fn fencedAtReplay(self: *Self, turn: state.OuterOperation) !bool {
+            const pair = pendingPair(turn);
+            return try fenced(self, pair) or carried(self, pair);
+        }
+        fn carried(self: *Self, pair: ?state.CutPair) bool {
+            const subject = pair orelse return false;
+            for (self.carried_fences) |fence| {
+                const sent: state.CutPair = .{
+                    .artifact = fence.pair.artifact,
+                    .compiler = fence.pair.compiler,
+                    .code = fence.pair.code,
+                };
+                if (contracts.eql(sent, subject)) return true;
             }
             return false;
         }

@@ -692,7 +692,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var ready = false;
             const driver = if (value.outer_operation) |pending| blk: {
                 root_control = try store(self).object(self.allocator, pending.control, null);
-                if (try Lifecycle.fencedAttempt(self, pending.attempt))
+                if (try Refusals.fencedOperation(self, pending))
                     break :blk try restartResidual(self, a, parent, value, image, runtime);
                 const capsule = try store(self).object(a, pending.capsule, null);
                 defer a.free(capsule);

@@ -328,22 +328,49 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                     var current =
                                         try task_types.readCapsule(ctx.a, after_bytes);
                                     defer current.deinit();
-                                    if (current.value.record.outer_revision <=
-                                        previous.value.record.outer_revision or
-                                        current.value.record.guest_revision !=
-                                            previous.value.record.guest_revision or
-                                        !std.meta.eql(
-                                            current.value.record.artifact,
-                                            previous.value.record.artifact,
-                                        ) or
+                                    const prior = previous.value.record;
+                                    const next = current.value.record;
+                                    if (next.outer_revision <= prior.outer_revision or
+                                        !contracts.eql(next.artifact, prior.artifact) or
+                                        !contracts.eql(next.provenance, prior.provenance) or
                                         !same(current.value.command, previous.value.command))
                                         return error.InvalidArchive;
+                                    if (next.guest_revision != prior.guest_revision)
+                                        try ctx.fencedRestart(before, prior, next);
                                 }
                             } else if (!try ctx.begins()) return error.InvalidArchive;
                         } else return error.InvalidArchive;
                     } else if (!ctx.execution_changed and
                         !state.Blocker.certification(ctx.actual.blocker) and ctx.prior != null and
                         ctx.prior.?.outer_operation != null)
+                        return error.InvalidArchive;
+                }
+
+                fn fencedRestart(
+                    ctx: *@This(),
+                    before: state.WorkPublication,
+                    prior: kosmos.Capsule.Record,
+                    next: kosmos.Capsule.Record,
+                ) !void {
+                    if (next.guest_revision != 0 or
+                        next.outer_revision - prior.outer_revision <= 1)
+                        return error.InvalidArchive;
+                    var original = try ctx.observation(before);
+                    defer original.deinit();
+                    const previous = original.value.work.outer_operation orelse
+                        return error.InvalidArchive;
+                    if (!contracts.eql(previous.capsule, before.outer_operation.?) or
+                        !try Refusals.fencedAtReplay(ctx.self, previous))
+                        return error.InvalidArchive;
+                    var resumed = try ctx.observation(ctx.item);
+                    defer resumed.deinit();
+                    const current = resumed.value.work.outer_operation orelse
+                        return error.InvalidArchive;
+                    const blocked = turn_verdict.pendingPair(previous);
+                    if (!contracts.eql(current.capsule, ctx.item.outer_operation.?) or
+                        !contracts.eql(current.control, previous.control) or
+                        contracts.eql(blocked, turn_verdict.pendingPair(current)) or
+                        current.guest_quantum != previous.guest_quantum)
                         return error.InvalidArchive;
                 }
 

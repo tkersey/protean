@@ -1579,6 +1579,12 @@ pub const Driver = opaque {
     pub fn advancing(self: *Driver) bool {
         return self.storage().advance == .advancing;
     }
+    pub fn fencedProgress(self: *Driver) !bool {
+        if (!self.advancing()) return false;
+        const owner = self.storage();
+        const pair = owner.attempt.pair() orelse return false;
+        return Certification.fenced(owner.host(), pair);
+    }
     pub fn sliced(self: *Driver) bool {
         return slicedRoot(self.storage().producer);
     }

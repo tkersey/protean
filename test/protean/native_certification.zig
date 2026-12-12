@@ -10416,6 +10416,29 @@ test "native_certification. L1 a parked work's slot key has one holder at each b
 }
 
 test "native_certification. T-m6 a fenced work's restart floors its first new capsule" {
+    try fencedWorkRestart(false, true);
+    try fencedWorkRestart(false, false);
+    try fencedWorkRestart(true, true);
+    try fencedWorkRestart(true, false);
+}
+
+fn pumpOneSlice(
+    service: *OwnerService,
+    scratch: std.mem.Allocator,
+    work: native.workspace.Work,
+    operation: []const u8,
+) !void {
+    _ = try service.workspacePump(scratch, operation, work.task, .{
+        .expected = .{
+            .work = try workspace_support.workspaceRef(scratch, .work, work.id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        },
+        .base_quantum = 1,
+    });
+}
+
+fn fencedWorkRestart(drop: bool, cold: bool) !void {
     const parent = std.testing.allocator;
     var owned: Owned = undefined;
     try owned.init(parent);
@@ -10430,8 +10453,17 @@ test "native_certification. T-m6 a fenced work's restart floors its first new ca
     defer arena.deinit();
     const scratch = arena.allocator();
     const Refusals = native.testing.turn_verdict.Operations(OwnerTypes, OwnerService);
+    if (drop) {
+        evaluator.kosmos_refusals = .{ .site = .copy, .err = error.OutOfMemory, .times = 1 };
+        defer evaluator.kosmos_refusals = .{};
+        const work = try parkedWork(&service, scratch, parked);
+        try pumpOneSlice(&service, scratch, work, "suspend-omitted");
+        try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    }
     const before = try service.workspaceWork(scratch, parked.task, parked.work);
     const dropped = before.value.outer_operation.?;
+    try std.testing.expectEqual(drop, dropped.omission != null);
+    try std.testing.expectEqual(!drop, dropped.attempt != null);
     const floor = (try Refusals.position(&service, scratch, dropped.capsule, 0)).at.revision + 1;
     const pair: certification.Pair = .{
         .artifact = parked.attempt.artifact,
@@ -10442,7 +10474,9 @@ test "native_certification. T-m6 a fenced work's restart floors its first new ca
     try owner.importFence(pair, .{});
     try namespace.commit("certification.test-fence");
     const Lifecycle = native.testing.lifecycle.Operations(OwnerTypes, OwnerService);
-    if (service.active != null) try Lifecycle.endActive(&service, .discard);
+    if (cold and service.active != null) try Lifecycle.endActive(&service, .discard);
+    if (!cold) try std.testing.expect(service.active != null);
+    evaluator.kosmos_calls = .{};
     var newer: usize = 0;
     for (0..64) |round| {
         const current = try service.workspaceWork(scratch, parked.task, parked.work);
@@ -10450,20 +10484,18 @@ test "native_certification. T-m6 a fenced work's restart floors its first new ca
         if (!contracts.eql(pending.capsule, dropped.capsule)) {
             const now = try Refusals.position(&service, scratch, pending.capsule, 0);
             try std.testing.expect(now.at.revision >= floor);
+            try std.testing.expect(!try Refusals.fencedOperation(&service, pending));
+            try std.testing.expectEqual(dropped.control, pending.control);
+            try std.testing.expectEqual(dropped.guest_quantum, pending.guest_quantum);
             newer += 1;
             break;
         }
         const operation = try std.fmt.allocPrint(scratch, "floored-{d}", .{round});
-        _ = try service.workspacePump(scratch, operation, parked.task, .{
-            .expected = .{
-                .work = try workspace_support.workspaceRef(scratch, .work, parked.work),
-                .execution_revision = current.value.execution_revision,
-                .control_revision = current.value.control_revision,
-            },
-            .base_quantum = 1,
-        });
+        try pumpOneSlice(&service, scratch, current.value, operation);
     } else return error.TurnNotSettled;
     try std.testing.expect(newer > 0);
+    try std.testing.expectEqual(1, evaluator.kosmos_calls.begin_advance);
+    try service.validateWorkspace(scratch, parked.task);
 }
 
 test "native_certification. T-N2 a sliced work's transient plan makes no Kosmos call" {
