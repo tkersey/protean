@@ -324,7 +324,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             reason: state.Reason,
             issued: Refusals.Command,
         ) !?Admission {
-            if (try Refusals.cancelAbandons(self, parent, value))
+            if (try Refusals.cancelVerdict(self, parent, value) == .abandons)
                 return try Refusals.abandonWork(self, a, parent, value.*, reason, issued);
             const cancelled =
                 try workspaceObservationCancellation(self, a, parent, value.*, reason, issued);

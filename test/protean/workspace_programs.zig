@@ -5744,6 +5744,33 @@ fn refusedCancelTurnHint(fixture: anytype) !void {
     var client: native.client.Client(ContextTypes) = .{ .service = service };
     try std.testing.expectEqualStrings("change_premises", client.refusalHint());
     try service.validateWorkspace(a, task);
+    try checkRefusedChildCleanup(service, a, refused);
+}
+
+fn checkRefusedChildCleanup(
+    service: anytype,
+    a: std.mem.Allocator,
+    refused: native.workspace.Work,
+) !void {
+    const task = refused.task;
+    _ = try service.requestCancel(a, "parent-after-refusal", task, "stop");
+    for (0..64) |_| {
+        const step = try service.pump(a);
+        if (step == .idle) break;
+        try std.testing.expect(step != .work);
+    } else return error.UnfinishedWork;
+    const held = (try service.workspaceWork(a, task, refused.id)).value;
+    try std.testing.expect(contracts.eql(refused, held));
+    try std.testing.expectError(error.PublicationRefused, service.workspaceControl(
+        a,
+        "direct-after-refusal",
+        task,
+        refused.id,
+        refused.execution_revision,
+        refused.control_revision,
+        .{ .cancel = .{ .bytes = "explicit" } },
+    ));
+    try service.validateWorkspace(a, task);
 }
 
 test "L10 a work refused at its cancel turn hints change_premises" {

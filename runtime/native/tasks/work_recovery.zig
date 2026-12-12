@@ -31,6 +31,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const reconciliation_ops = @import("reconciliation.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const RemoteWork = @import("remote_work.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const Root = @import("root_execution.zig").Operations(Types, Self);
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
@@ -498,6 +499,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return false;
             }
             if (child.value.cancellation != null and (child.value.schedule != .parked or
+                try Refusals.cancelVerdict(self, parent, &child.value) == .blocks or
                 !try workspaceCancellationPending(self, a, parent.id, id)))
             {
                 if (child.value.schedule != .parked) try subjectAdd(self, .{
