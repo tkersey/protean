@@ -3,6 +3,7 @@ const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const evaluator = @import("protean_evaluator");
 const state = @import("../state.zig");
+const storage = @import("../store.zig");
 const workspace = @import("../workspace_state.zig");
 const certification = @import("../certification.zig");
 const Sha256 = @import("protean_content").Sha256;
@@ -179,6 +180,51 @@ pub fn refusalOf(prior: ?state.CutRecord, after: state.CutRecord, recomputed: st
     return contracts.eql(base.premises, after.premises) and
         contracts.eql(base.executable, after.executable) and
         after.refusals == base.refusals +| 1 and after.reopens == base.reopens;
+}
+
+fn pendingCancel(db: *storage.Store, a: std.mem.Allocator, pending: state.OuterOperation) !bool {
+    const bytes = try db.object(a, pending.control, null);
+    defer a.free(bytes);
+    var control = try contracts.decodeOwned(data.invocation.Control, a, bytes);
+    defer control.deinit();
+    return control.value == .cancel;
+}
+
+fn refusalAdmitted(
+    db: *storage.Store,
+    a: std.mem.Allocator,
+    turn: Turn,
+    after: state.CutRecord,
+) !bool {
+    if (turn == .succession)
+        return after.class == .transient and !after.cancel and after.at == null;
+    if (turn.pending()) |pending| return after.cancel == try pendingCancel(db, a, pending);
+    if (turn == .residual) return after.cancel == !turn.residual.cancellation_applied;
+    return true;
+}
+
+fn reopenAdmitted(
+    turn: Turn,
+    base: state.CutRecord,
+    replay: state.CutRecord,
+    after: state.CutRecord,
+) bool {
+    const pending = turn.pending();
+    var expected = replay;
+    if (turn == .residual and pending == null) {
+        if (expected.class == .unclassified and base.class == null)
+            expected.cancel = !turn.residual.cancellation_applied;
+        if (after.at != null and after.at.?.capsule != null) {
+            if (base.pair == null) expected.pair = after.pair;
+            expected.at = after.at;
+        } else if (base.class == null) return false;
+        return contracts.eql(expected, after);
+    }
+    if (pending == null and base.class == null) return false;
+    if (contracts.eql(expected, after)) return true;
+    if (expected.pair != null) return false;
+    expected.pair = pendingPair(pending);
+    return contracts.eql(expected, after);
 }
 
 pub fn baseOf(after: state.CutRecord, recomputed: state.Digest) state.CutRecord {
@@ -956,51 +1002,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return if (try fenced(self, pair)) null else pair;
         }
 
-        fn pendingCancel(self: *Self, a: std.mem.Allocator, pending: state.OuterOperation) !bool {
-            const bytes = try store(self).object(a, pending.control, null);
-            defer a.free(bytes);
-            var control = try contracts.decodeOwned(data.invocation.Control, a, bytes);
-            defer control.deinit();
-            return control.value == .cancel;
-        }
-
-        fn refusalAdmitted(
-            self: *Self,
-            a: std.mem.Allocator,
-            turn: Turn,
-            after: state.CutRecord,
-        ) !bool {
-            if (turn == .succession)
-                return after.class == .transient and !after.cancel and after.at == null;
-            if (turn.pending()) |pending|
-                return after.cancel == try pendingCancel(self, a, pending);
-            if (turn == .residual) return after.cancel == !turn.residual.cancellation_applied;
-            return true;
-        }
-
-        fn reopenAdmitted(
-            self: *Self,
-            a: std.mem.Allocator,
-            turn: Turn,
-            base: state.CutRecord,
-            after: state.CutRecord,
-        ) !bool {
-            const pending = turn.pending();
-            if (turn == .residual and pending == null) {
-                var expected = reopened(base, after.pair);
-                if (expected.class == .unclassified and base.class == null)
-                    expected.cancel = !turn.residual.cancellation_applied;
-                if (after.at != null and after.at.?.capsule != null) expected.at = after.at;
-                return contracts.eql(expected, after);
-            }
-            if (pending == null and base.class == null) return false;
-            var expected = try reopenedTurn(self, a, base, pending);
-            if (contracts.eql(expected, after)) return true;
-            if (expected.pair != null) return false;
-            expected.pair = pendingPair(pending);
-            return contracts.eql(expected, after);
-        }
-
         pub fn cutPublished(
             self: *Self,
             a: std.mem.Allocator,
@@ -1018,12 +1019,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const recomputed = premises(parent, turn, after.executable);
             const base = before orelse baseOf(after, recomputed);
             if (refusalOf(before, after, recomputed)) {
-                if (!try refusalAdmitted(self, a, turn, after)) return error.InvalidArchive;
+                if (!try refusalAdmitted(store(self), a, turn, after)) return error.InvalidArchive;
                 try stampAdmitted(self, a, parent, turn, base.at, after.at);
                 return .refusal;
             }
-            if (!reopenOf(before, after, recomputed) or
-                !try reopenAdmitted(self, a, turn, base, after)) return error.InvalidArchive;
+            if (!reopenOf(before, after, recomputed)) return error.InvalidArchive;
+            const replay = try reopenedTurn(self, a, base, turn.pending());
+            if (!reopenAdmitted(turn, base, replay, after)) return error.InvalidArchive;
             try stampAdmitted(self, a, parent, turn, base.at, after.at);
             return .reopen;
         }
@@ -1438,7 +1440,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (turn) |held| next.at = try stampTurn(self, a, record.at, held, 0);
             if (next.class == .unclassified and record.class == null) {
                 const pending = turn orelse return next;
-                next.cancel = try pendingCancel(self, a, pending);
+                next.cancel = try pendingCancel(store(self), a, pending);
             }
             return next;
         }
