@@ -91,7 +91,7 @@ pub fn Service(comptime Types: type) type {
         placement_pending: std.ArrayList(PlacementPending) = .empty,
         placement_job: ?PlacementJob = null,
         rechecks: @import("guest_rechecks.zig") = .{},
-        carried_fences: []const state.ArchiveFence = &.{},
+        carried_fences: ?certification.FenceView = null,
         checked_workspace_programs: std.AutoHashMapUnmanaged(state.Digest, u64) = .empty,
         checked_workspace_runtimes: std.AutoHashMapUnmanaged(CompilerFact, u64) = .empty,
         runtime_cache: RuntimeCaches = .{},

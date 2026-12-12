@@ -24792,6 +24792,14 @@ test "T-B19 a bare lift is admitted only when its pair is fenced or its premises
 }
 
 fn liftedImport(fixture: anytype) !void {
+    return importLift(fixture, false);
+}
+
+fn saturatedLiftImport(fixture: anytype) !void {
+    return importLift(fixture, true);
+}
+
+fn importLift(fixture: anytype, saturate: bool) !void {
     const a = fixture.scratch;
     const service = fixture.service;
     const profile = service.profile;
@@ -24811,12 +24819,23 @@ fn liftedImport(fixture: anytype) !void {
     const refused = try pumpRefused(service, a, task, id);
     const held = refused.cut.?.pair.?;
     try service.namespace.store.begin();
-    try service.certifier.?.importFence(.{
+    const pair: native.certification.Pair = .{
         .artifact = held.artifact,
         .compiler = held.compiler,
         .code = held.code,
-    }, .{});
+    };
+    const owner = service.certifier.?;
+    if (saturate) {
+        var unrelated: [65]native.certification.Owner.Notice = undefined;
+        for (&unrelated, 1..) |*notice, index| {
+            var other = pair;
+            other.artifact[0] ^= @intCast(index);
+            notice.* = .{ .pair = other, .witness = .{} };
+        }
+        try owner.admitFences(&unrelated);
+    } else try owner.importFence(pair, .{});
     try service.namespace.commit("workspace.test-fence");
+    try std.testing.expect(try owner.fenced(pair));
     const finished = try pumpFinished(service, a, task, id, 1048576);
     try std.testing.expectEqual(.completed, finished.work.outcome_kind);
     try std.testing.expect(try liftedAt(service, a, task, id) > refused.event_watermark);
@@ -24846,6 +24865,7 @@ fn liftedImport(fixture: anytype) !void {
 
 test "L14 a lift written before an import validates on the importing binary" {
     try withContextOwner(liftedImport);
+    try withContextOwner(saturatedLiftImport);
 }
 
 fn blockedAbandonForged(fixture: anytype) !void {

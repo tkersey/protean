@@ -916,12 +916,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
         fn fenced(self: *Self, pair: ?state.CutPair) !bool {
             const subject = pair orelse return false;
-            const owner = self.certifier orelse return false;
-            return owner.fenced(.{
+            const executor: certification.Pair = .{
                 .artifact = subject.artifact,
                 .compiler = subject.compiler,
                 .code = subject.code,
-            });
+            };
+            if (self.carried_fences) |view| return view.fenced(executor);
+            const owner = self.certifier orelse return false;
+            return owner.fenced(executor);
         }
         pub fn fencedOperation(self: *Self, turn: state.OuterOperation) !bool {
             return fenced(self, pendingPair(turn));
@@ -971,25 +973,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .premises = recomputed, .executable = executable, .at = prior.at };
             if (!contracts.eql(after, fresh)) return error.InvalidArchive;
             if (contracts.eql(prior.premises, recomputed) and
-                !try voided(self, prior, turn.pending()) and
-                !carried(self, prior.pair) and !carried(self, pendingPair(turn.pending())))
+                !try voided(self, prior, turn.pending()))
                 return error.InvalidArchive;
-        }
-        pub fn fencedAtReplay(self: *Self, turn: state.OuterOperation) !bool {
-            const pair = pendingPair(turn);
-            return try fenced(self, pair) or carried(self, pair);
-        }
-        fn carried(self: *Self, pair: ?state.CutPair) bool {
-            const subject = pair orelse return false;
-            for (self.carried_fences) |fence| {
-                const sent: state.CutPair = .{
-                    .artifact = fence.pair.artifact,
-                    .compiler = fence.pair.compiler,
-                    .code = fence.pair.code,
-                };
-                if (contracts.eql(sent, subject)) return true;
-            }
-            return false;
         }
 
         fn raise(self: *Self, scoped: Scoped, record: state.CutRecord) error{PublicationRefused} {

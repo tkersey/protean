@@ -360,7 +360,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const previous = original.value.work.outer_operation orelse
                         return error.InvalidArchive;
                     if (!contracts.eql(previous.capsule, before.outer_operation.?) or
-                        !try Refusals.fencedAtReplay(ctx.self, previous))
+                        !try Refusals.fencedOperation(ctx.self, previous))
                         return error.InvalidArchive;
                     var resumed = try ctx.observation(ctx.item);
                     defer resumed.deinit();

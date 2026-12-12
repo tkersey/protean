@@ -59,6 +59,17 @@ pub fn admit(
     if (facts.hold) try owner.adoptHold(task);
 }
 
+pub fn fenceView(
+    owner: *const certification.Owner,
+    carried: []const state.ArchiveFence,
+) !certification.FenceView {
+    if (carried.len == 0) return .{};
+    const view = try certification.FenceView.init(owner);
+    errdefer view.deinit();
+    for (carried) |sent| try view.add(codeOf(sent.pair).toPair());
+    return view;
+}
+
 pub fn fence(owner: *certification.Owner, carried: []const state.ArchiveFence) !void {
     const notice = try owner.allocator.alloc(certification.Owner.Notice, carried.len);
     defer owner.allocator.free(notice);

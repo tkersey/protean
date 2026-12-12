@@ -422,6 +422,37 @@ pub const AttemptKeys = struct {
 
 pub const Policy = extern struct { task: state.TaskId };
 
+pub const FenceView = struct {
+    host: ?*kosmos.Host = null,
+
+    pub fn init(owner: *const Owner) !FenceView {
+        const host = try kosmos.Host.create(owner.allocator, .{
+            .prepared = 0,
+            .resident = 0,
+            .runtime = 0,
+        });
+        const view: FenceView = .{ .host = host };
+        errdefer view.deinit();
+        try Certification.attach(host, owner.keyIssuer());
+        return view;
+    }
+
+    pub fn deinit(self: FenceView) void {
+        const host = self.host orelse return;
+        host.destroy() catch |err| {
+            std.debug.panic("certification fence host destruction failed: {s}", .{@errorName(err)});
+        };
+    }
+
+    pub fn add(self: FenceView, pair: Pair) !void {
+        try Certification.importFence(self.host.?, pair);
+    }
+
+    pub fn fenced(self: FenceView, pair: Pair) !bool {
+        return Certification.fenced(self.host orelse return false, pair);
+    }
+};
+
 pub const FenceLog = struct {
     committed: ?*Certification.Fences = null,
     written: std.AutoArrayHashMapUnmanaged(Code, void) = .empty,
@@ -3074,7 +3105,7 @@ pub const Owner = struct {
         try self.put(.pair, std.mem.asBytes(&value.pair), value.*);
     }
 
-    const Coverage = union(enum) { live, staged: *kosmos.Host };
+    const Coverage = union(enum) { live, staged: FenceView };
 
     fn uncovered(self: *Owner, a: std.mem.Allocator) !std.ArrayList(Exposure) {
         const rows = try self.namespace.store.certifications(a, @backingInt(Kind.exposure));
@@ -3100,7 +3131,7 @@ pub const Owner = struct {
             const pair = exposed.pair.toPair();
             const covered = switch (decision) {
                 .live => try self.fenced(pair),
-                .staged => |decider| try Certification.fenced(decider, pair),
+                .staged => |decider| try decider.fenced(pair),
             };
             if (!covered) {
                 index += 1;
@@ -3132,19 +3163,12 @@ pub const Owner = struct {
         var candidates = try self.uncovered(self.allocator);
         defer candidates.deinit(self.allocator);
         if (candidates.items.len == 0) return;
-        const staged = try kosmos.Host.create(self.allocator, .{
-            .prepared = 0,
-            .resident = 0,
-            .runtime = 0,
-        });
-        defer staged.destroy() catch |err| {
-            std.debug.panic("certification fence host destruction failed: {s}", .{@errorName(err)});
-        };
-        try Certification.attach(staged, self.keyIssuer());
+        const staged = try FenceView.init(self);
+        defer staged.deinit();
         const fenced_pairs = try self.fences(self.allocator);
         defer self.allocator.free(fenced_pairs);
         for (fenced_pairs) |value| {
-            try Certification.importFence(staged, value.pair.toPair());
+            try staged.add(value.pair.toPair());
             try self.markCovered(&candidates, .{ .staged = staged }, value.witness);
         }
     }

@@ -263,8 +263,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // original operation identities and all related input history.
             try store(self).restoreArchiveIndex(a, manifest, value);
             try validateArchiveAdmissions(self, a, value, manifest);
-            self.carried_fences = manifest.certification.fences.items;
-            defer self.carried_fences = &.{};
+            const owner = self.certifier orelse return error.InvalidState;
+            const view = try @import("../certification_archive.zig").fenceView(
+                owner,
+                manifest.certification.fences.items,
+            );
+            defer view.deinit();
+            self.carried_fences = view;
+            defer self.carried_fences = null;
             try validateWorkspaceArchive(self, a, value, manifest.records.items, .retain);
             // This transaction contains untrusted, unpublished archive data.
             // Reuse the closure validator without treating semantic rejection
