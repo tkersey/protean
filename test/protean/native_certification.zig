@@ -10906,6 +10906,43 @@ fn fencedWorkRestart(drop: bool, cold: bool) !void {
     try service.validateWorkspace(scratch, parked.task);
 }
 
+test "native_certification. a fenced capsule cannot renew the restarted turn's retry budget" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parked = try parkWorkspaceTurn(&service, &owned);
+    const held = try parkedWork(&service, a, parked);
+    try namespace.store.begin();
+    try service.certifier.?.importFence(parkedPair(parked), .{});
+    try namespace.commit("certification.test-fence");
+    const Lifecycle = native.testing.lifecycle.Operations(OwnerTypes, OwnerService);
+    if (service.active != null) try Lifecycle.endActive(&service, .discard);
+    defer evaluator.kosmos_refusals = .{};
+    for (1..4) |attempt| {
+        const before = try parkedWork(&service, a, parked);
+        try waitForWork(&service, before);
+        const operation = try std.fmt.allocPrint(a, "restart-refusal-{d}", .{attempt});
+        evaluator.kosmos_refusals = .{ .site = .pump, .err = error.Busy, .times = 1 };
+        try pumpOneSlice(&service, a, before, operation);
+        try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+        const after = try parkedWork(&service, a, parked);
+        try std.testing.expect(contracts.eql(held.outer_operation, after.outer_operation));
+        const cut = after.cut orelse return error.MissingRefusal;
+        try std.testing.expectEqual(.transient, cut.class.?);
+        try std.testing.expectEqual(attempt, cut.refusals);
+        try std.testing.expectEqual(attempt == 3, after.blocker == .publication_refused);
+        try service.validateWorkspace(a, parked.task);
+    }
+}
+
 test "native_certification. T-N2 a sliced work's transient plan makes no Kosmos call" {
     const parent = std.testing.allocator;
     var owned: Owned = undefined;

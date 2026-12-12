@@ -501,7 +501,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
         pub fn current(self: *Self, parent: state.Task, turn: Turn, input: Input) !Scoped {
             const stored = turn.stored();
-            const voids = try voided(self, stored, turn.pending());
+            const voids = if (stored) |held| try fenced(self, held.pair) else false;
             var record = under(stored, premises(parent, turn, parent.runtime_identity), voids);
             record.executable = parent.runtime_identity;
             return .{
@@ -941,9 +941,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn fencedOperation(self: *Self, turn: state.OuterOperation) !bool {
             return fenced(self, pendingPair(turn));
         }
-        fn voided(self: *Self, stored: ?state.CutRecord, turn: ?state.OuterOperation) !bool {
-            const record = stored orelse return false;
-            return try fenced(self, record.pair) or try fenced(self, pendingPair(turn));
+
+        fn livePair(self: *Self, turn: ?state.OuterOperation) !?state.CutPair {
+            const pair = pendingPair(turn);
+            return if (try fenced(self, pair)) null else pair;
         }
 
         pub fn cutPublished(
@@ -986,7 +987,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .premises = recomputed, .executable = executable, .at = prior.at };
             if (!contracts.eql(after, fresh)) return error.InvalidArchive;
             if (contracts.eql(prior.premises, recomputed) and
-                !try voided(self, prior, turn.pending()))
+                !try fenced(self, prior.pair))
                 return error.InvalidArchive;
         }
 
@@ -1170,6 +1171,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Outcome {
             const prior = try current(self, parent, turn, .{});
             const v, var record = Verdict.refusal(prior, value, cancel);
+            if (record.class == .transient and record.pair == null)
+                record.pair = try livePair(self, turn.pending());
             if (turn != .succession)
                 record.at = try stampTurn(self, a, record.at, turn.pending(), revision_now);
             settle(turn, record, value.settlement);
@@ -1379,7 +1382,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             record: state.CutRecord,
             turn: ?state.OuterOperation,
         ) !state.CutRecord {
-            var next = reopened(record, pendingPair(turn));
+            const pair = if (record.pair == null) try livePair(self, turn) else record.pair;
+            var next = reopened(record, pair);
             if (turn) |held| next.at = try stampTurn(self, a, record.at, held, 0);
             if (next.class == .unclassified and record.class == null) {
                 const pending = turn orelse return next;
