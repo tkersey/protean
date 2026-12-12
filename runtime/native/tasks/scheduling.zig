@@ -121,22 +121,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn pace(self: *Self, subject: workspace.Subject, refusals: u32) void {
             const index = runnableIndex(self, subject) orelse return;
-            const paced = &self.runnable.items(.paced)[index];
-            const step: u6 = if (paced.*) @intCast((refusals -| 1) % turn_verdict.retries) else 0;
+            const step: u6 = @intCast((refusals -| 1) % turn_verdict.retries);
             const base: i96 = 100 * std.time.ns_per_ms;
             const wait = @min(5 * std.time.ns_per_s, base << step);
             self.runnable.items(.until)[index] = now(self) + wait;
-            paced.* = true;
-        }
-        pub fn resumePacing(self: *Self, task: state.TaskId) void {
-            for (self.runnable.items(.subject), self.runnable.items(.paced)) |subject, *paced| {
-                if (same(&subject.task, &task)) paced.* = false;
-            }
         }
         pub fn unpace(self: *Self, subject: workspace.Subject) void {
             const index = runnableIndex(self, subject) orelse return;
             self.runnable.items(.until)[index] = 0;
-            self.runnable.items(.paced)[index] = false;
         }
         fn runnableIndex(self: *Self, subject: workspace.Subject) ?usize {
             for (self.runnable.items(.subject), 0..) |item, index| {

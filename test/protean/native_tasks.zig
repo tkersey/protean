@@ -15410,7 +15410,7 @@ fn s6bExpectWait(waited: i96, milliseconds: i96) !void {
     try std.testing.expect(waited <= wanted and waited > @divTrunc(wanted, 2));
 }
 
-test "root cut refusal: transient waits are 100 then 200 ms, block at the third, reset on reopen" {
+test "root cut refusal: transient waits follow the refusal count across resumes" {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     defer clearInjections();
@@ -15425,7 +15425,7 @@ test "root cut refusal: transient waits are 100 then 200 ms, block at the third,
     try fixture.service.park(fixture.frame);
     const parked = (try fixture.service.task(fixture.frame, id)).value;
     _ = try fixture.service.resumeTask(fixture.frame, "mid-reopen", id, parked.revision);
-    try s6bExpectWait(try s6bTransientWait(&fixture, id, 5), 100);
+    try s6bExpectWait(try s6bTransientWait(&fixture, id, 5), 200);
     try std.testing.expectEqual(0, try s6bTransientWait(&fixture, id, 6));
     const again = (try fixture.service.task(fixture.frame, id)).value;
     try std.testing.expectEqual(.publication_refused, again.blocker.?);

@@ -174,7 +174,7 @@ pub const Work = struct {
         return true;
     }
 };
-pub const Runnable = struct { subject: workspace.Subject, until: i96 = 0, paced: bool = false };
+pub const Runnable = struct { subject: workspace.Subject, until: i96 = 0 };
 pub const Scheduling = struct {
     resident_releases: u64 = 0,
     resident_opens: u64 = 0,

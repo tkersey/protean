@@ -766,10 +766,13 @@ from the owner at its cut. The owner counts it on the subject's own turn row
 work record, or the controller succession for a controller boot), per premise
 digest: the executable (with the Kosmos it links), profile, and the runtime of
 the subject's own turn (for the root, the controller runtime and realization
-revision). A transient refusal (`OutOfMemory`, `Busy`, `RegistryFull`) is
-retried in process for at most three tries, after 100 ms doubled per try up to
-5 s, starting again at 100 ms after each reopen. A transient refusal takes no
-pair ordinal. After a transient refusal, every turn, the controller boot
+revision). For transient refusals (`OutOfMemory`, `Busy`, `RegistryFull`),
+the owner waits 100 ms after the first refusal and 200 ms after the second.
+The third refusal blocks the subject. This pattern repeats every three
+refusals until the eight-refusal limit. A process restart drops the pending
+deadline. The refusal count survives both restart and resume, so a second
+refusal after a resume still incurs a 200 ms wait. A transient refusal takes
+no pair ordinal. After a transient refusal, every turn, the controller boot
 included, retries from its last committed state, under that state's key when it
 holds one; a turn that has begun advancing re-runs at most the slice since its
 last suspend. `OutOfMemory` or `Capacity` while an attempt is open drops its
