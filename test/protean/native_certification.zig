@@ -2620,6 +2620,8 @@ fn drainIncompleteOverlap(service: anytype, guest: *evaluator.Program) !void {
     const state = try owner.pairState(pair);
     try std.testing.expectEqual(31, state.compared_publications);
     try std.testing.expectEqual(1, state.omitted_publications);
+    const reported_once = try owner.statistics(std.testing.allocator);
+    try std.testing.expectEqual(32, reported_once.probation_publications);
 }
 
 fn replaceIncompletePublication(service: anytype, guest: *evaluator.Program) !void {
@@ -2631,6 +2633,8 @@ fn replaceIncompletePublication(service: anytype, guest: *evaluator.Program) !vo
     try std.testing.expectEqual(1, try drain(service));
     try std.testing.expectEqual(32, (try owner.pairState(job.pair.toPair())).compared_publications);
     try std.testing.expect(!try publishUnderPressure(service, guest, 35, true));
+    const after_replacement = try owner.statistics(std.testing.allocator);
+    try std.testing.expectEqual(33, after_replacement.probation_publications);
 }
 
 test "native_certification. an incomplete comparison reopens a mandatory publication slot" {
@@ -5886,7 +5890,7 @@ test "native_certification. retrying a selected refusal settlement preserves one
     try std.testing.expectEqual(1, ledger.selections);
     try std.testing.expectEqual(estimate, ledger.reserved);
     try std.testing.expectEqual(jobs[0].key, ledger.outstanding);
-    try std.testing.expectEqual(1, owner.queued);
+    try std.testing.expectEqual(1, try owner.runnableJobs());
 }
 
 pub fn workspaceQuestion(
@@ -9146,6 +9150,42 @@ test "native_certification. a peer's durable fences decide another service's rel
     try std.testing.expect(gated == .fenced);
 }
 
+test "native_certification. peers see queued work and restore job totals after rollback" {
+    const a = std.testing.allocator;
+    var held: VerifierFixture = undefined;
+    try held.init("queue-visibility");
+    defer held.deinit();
+    const frame = held.fixture.arena.allocator();
+    var service = try held.fixture.open(&held.namespace, false);
+    defer expectCleanup(service.close(frame));
+    const peer = service.certifier.?;
+    const owner = held.service.certifier.?;
+    peer.frozen = std.time.ns_per_s;
+    try std.testing.expectEqual(.none, peer.due());
+    _ = try complete(&held.service, a, "visible", text("visible"));
+    const job = try firstProbation(owner);
+    const expected = (try owner.statistics(frame)).pending;
+    try std.testing.expect(expected > 0);
+    peer.frozen = peer.now() + 10 * std.time.ns_per_s;
+    try std.testing.expect(peer.due() != .none);
+    try std.testing.expectEqual(expected, try peer.runnableJobs());
+    const store = &held.namespace.store;
+    const kind = @backingInt(certification.Kind.job);
+    const id = std.mem.asBytes(&job.key);
+    const before = try certification.JobTotals.current(store);
+    try store.begin();
+    defer store.rollback();
+    try store.deleteCertification(kind, id);
+    try std.testing.expectEqual(expected - 1, try peer.runnableJobs());
+    const removed = try certification.JobTotals.current(store);
+    try std.testing.expectEqual(before.retained - job.bytes, removed.retained);
+    store.rollback();
+    try std.testing.expectEqual(before, try certification.JobTotals.current(store));
+    try std.testing.expectEqual(expected, try drain(&held.service));
+    try std.testing.expectEqual(0, try peer.runnableJobs());
+    try std.testing.expectEqual(.none, peer.due());
+}
+
 test "native_certification. a peer service leaves an in-flight probation replay alone" {
     const parent = std.testing.allocator;
     var held: VerifierFixture = undefined;
@@ -9165,6 +9205,9 @@ test "native_certification. a peer service leaves an in-flight probation replay 
     try VerifyHold.reached();
     const issued = (try jobRow(owner, target.key)).?;
     try std.testing.expectEqual(.running, issued.phase);
+    const live = try peer.certifier.?.statistics(held.fixture.arena.allocator());
+    try std.testing.expectEqual(0, live.interrupted);
+    try std.testing.expect(live.pending > 0);
     for (0..4) |_| _ = try peer.certify();
     try std.testing.expectEqual(@as(?certification.Job, issued), try jobRow(owner, target.key));
     VerifyHold.release();

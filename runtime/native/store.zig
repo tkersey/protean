@@ -226,6 +226,8 @@ pub const Store = struct {
     sealed_generation: ?u64 = null,
     projecting: bool = false,
     root_stages: @import("tasks/request_stage.zig").Roots = .{},
+    job_totals: ?@import("certification.zig").JobTotals = null,
+    prior_job_totals: ?@import("certification.zig").JobTotals = null,
     object_cache: ObjectCache = .{},
     auditing_objects: bool = false,
     context_cache: @import("adaptive_context.zig").Cache = .{},
@@ -389,6 +391,8 @@ pub const Store = struct {
     pub fn invalidateArchiveIndex(self: *Store) void {
         self.invalidateTransition();
         self.root_stages.known = false;
+        self.job_totals = null;
+        self.prior_job_totals = null;
         self.validation_epoch = self.nextValidationEpoch();
         self.context_cache.deinit(self.allocator);
         self.projection_cache.deinit(self.allocator);
@@ -1065,6 +1069,7 @@ pub const Store = struct {
                 return err;
             };
         } else try self.database.exec("BEGIN IMMEDIATE;");
+        self.prior_job_totals = self.job_totals;
         self.transaction = true;
         errdefer self.rollback();
         // Acquire the writer lock before checking. Another connection cannot
@@ -1095,6 +1100,7 @@ pub const Store = struct {
         } else self.database.exec("ROLLBACK;") catch self.fence();
         if (!self.read_only and !self.fenced) {
             self.invalidateTransition();
+            self.job_totals = self.prior_job_totals;
             if (self.root_stages.changed_at == self.head.generation) self.root_stages.known = false;
         }
         self.transaction = false;
@@ -1106,6 +1112,7 @@ pub const Store = struct {
         if (self.batch == null) return;
         std.debug.assert(self.fenced);
         if (self.database.inTransaction()) self.database.exec("ROLLBACK;") catch self.fence();
+        self.job_totals = null;
         self.batch = null;
         self.transaction = false;
     }
@@ -1772,10 +1779,16 @@ pub const Store = struct {
     }
     fn putCertificationRow(self: *Store, kind: u8, id: []const u8, body: []const u8) !void {
         try self.writing();
+        const cert = @import("certification.zig");
+        const totals = if (kind == @backingInt(cert.Kind.job))
+            try cert.JobTotals.replacing(self, id, body)
+        else
+            null;
         try self.database.run(
             "INSERT OR REPLACE INTO certification VALUES(?,?,?)",
             &.{ .{ .integer = kind }, .{ .blob = id }, .{ .blob = body } },
         );
+        if (totals) |updated| self.job_totals = updated;
     }
     pub inline fn deleteCertification(self: *Store, kind: u8, id: []const u8) !void {
         try self.deleteCertificationRow(kind, id);
@@ -1784,10 +1797,16 @@ pub const Store = struct {
     }
     fn deleteCertificationRow(self: *Store, kind: u8, id: []const u8) !void {
         try self.writing();
+        const cert = @import("certification.zig");
+        const totals = if (kind == @backingInt(cert.Kind.job))
+            try cert.JobTotals.replacing(self, id, null)
+        else
+            null;
         try self.database.run(
             "DELETE FROM certification WHERE kind=? AND id=?",
             &.{ .{ .integer = kind }, .{ .blob = id } },
         );
+        if (totals) |updated| self.job_totals = updated;
     }
     pub fn certifications(self: *Store, a: std.mem.Allocator, kind: u8) ![]const []u8 {
         var query = try self.database.prepare(

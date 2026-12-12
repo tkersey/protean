@@ -242,7 +242,6 @@ fn restore(owner: *cert.Owner, grant: Grant) !void {
         );
         try restoreBytes(a, store, .evidence, id, selected.evidence);
         try restoreBytes(a, store, .adaptive_cursor, id, selected.cursor);
-        owner.queued +|= 1;
     }
     try store.putCertification(
         @backingInt(cert.Kind.ledger),

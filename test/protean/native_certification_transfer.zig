@@ -1001,6 +1001,10 @@ fn resumeTransferred(fixture: *Fixture, placed: *Placed, frozen: FrozenAdaptive)
     const settled = try owner.pairState(before.job.pair.toPair());
     try std.testing.expectEqual(1, settled.agreements);
     try std.testing.expectEqual(1, settled.selected);
+    const stats = try owner.statistics(fixture.arena.allocator());
+    try std.testing.expectEqual(0, stats.evidence_retained_bytes);
+    try std.testing.expect(before.job.bytes > 0);
+    try std.testing.expectEqual(before.job.bytes, stats.evidence_high_water_bytes);
 }
 
 test "native_certification. controller placement transfers one adaptive right and cursor" {

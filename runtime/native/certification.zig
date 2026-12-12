@@ -277,6 +277,48 @@ pub const Job = extern struct {
     }
 };
 
+pub const JobTotals = struct {
+    const Store = @import("store.zig").Store;
+
+    runnable: u64 = 0,
+    retained: u128 = 0,
+
+    fn add(self: *JobTotals, bytes: []const u8) !void {
+        const job = try decode(Job, bytes);
+        self.runnable += @intFromBool(job.phase != .residual);
+        self.retained += job.bytes;
+    }
+
+    pub fn current(store: *Store) !JobTotals {
+        if (store.job_totals) |known| return known;
+        var rows = try store.database.prepare(
+            "SELECT body FROM certification WHERE kind=?",
+            &.{.{ .integer = @backingInt(Kind.job) }},
+        );
+        defer rows.deinit();
+        var totals: JobTotals = .{};
+        while (try rows.step() == .row) try totals.add(try rows.bytes(0));
+        store.job_totals = totals;
+        return totals;
+    }
+
+    pub fn replacing(store: *Store, id: []const u8, next: ?[]const u8) !JobTotals {
+        var totals = try current(store);
+        var prior = try store.database.prepare(
+            "SELECT body FROM certification WHERE kind=? AND id=?",
+            &.{ .{ .integer = @backingInt(Kind.job) }, .{ .blob = id } },
+        );
+        defer prior.deinit();
+        if (try prior.step() == .row) {
+            const job = try decode(Job, try prior.bytes(0));
+            totals.runnable -= @intFromBool(job.phase != .residual);
+            totals.retained -= job.bytes;
+        }
+        if (next) |body| try totals.add(body);
+        return totals;
+    }
+};
+
 pub const Slice = extern struct {
     task: state.TaskId,
     key: Id,
@@ -1209,7 +1251,6 @@ pub const Owner = struct {
     hold: bool,
     session: [16]u8,
     frozen: ?u64 = null,
-    queued: u64 = 0,
     arrivals: ArrivalOwners = .{},
     floor: Floor = .{},
     closing: std.AutoArrayHashMapUnmanaged(state.TaskId, void) = .empty,
@@ -1244,7 +1285,7 @@ pub const Owner = struct {
         try self.importPolicies();
         try self.importClosing();
         _ = try AttemptKeys.highWater(namespace);
-        self.queued = try self.count(.job);
+        _ = try self.runnableJobs();
         try namespace.fences.acquire(namespace, host);
         return self;
     }
@@ -1305,8 +1346,7 @@ pub const Owner = struct {
             } },
             .captured => |attempt| .{ .capture = Capture.of(attempt) },
         };
-        if (try self.record(subject, revision, pair, .unobserved, arrival, image, .refusal, null))
-            self.queued +|= 1;
+        try self.record(subject, revision, pair, .unobserved, arrival, image, .refusal, null);
     }
 
     pub fn registerSettlement(self: *Owner, settlement: evaluator.Refusal, source: Source) !void {
@@ -1807,11 +1847,16 @@ pub const Owner = struct {
 
     pub const Due = enum { none, boundary, starved };
 
+    pub fn runnableJobs(self: *Owner) !u64 {
+        return (try JobTotals.current(&self.namespace.store)).runnable;
+    }
+
     pub fn due(self: *Owner) Due {
         const instant = self.now();
         const last = self.floor.at;
         self.floor.at = instant;
-        if (self.queued == 0) {
+        const totals = self.namespace.store.job_totals;
+        if (totals != null and totals.?.runnable == 0) {
             self.floor = .{ .at = instant };
             return .none;
         }
@@ -1974,7 +2019,6 @@ pub const Owner = struct {
                 former.row = surrendered;
                 former.persisted = store.validationStamp();
             }
-            self.queued -|= 1;
         }
         window.row = chosen;
         window.persisted = store.validationStamp();
@@ -2115,6 +2159,11 @@ pub const Owner = struct {
     fn enqueue(self: *Owner, value: *PairState, job: Job) !void {
         value.admit(job);
         try self.put(.job, std.mem.asBytes(&job.key), job);
+        const totals = try JobTotals.current(&self.namespace.store);
+        var counters = try self.report();
+        if (totals.retained <= counters.evidence_high_water) return;
+        counters.evidence_high_water = std.math.lossyCast(u64, totals.retained);
+        try self.put(.report, Report.id, counters);
     }
 
     pub fn adopt(self: *Owner, job: Job) !void {
@@ -2794,7 +2843,7 @@ pub const Owner = struct {
             return self.put(.report, Report.id, counters);
         };
         if (certified.attempt != null) _ = try self.register(certified.pair.artifact, source);
-        if (try self.record(
+        try self.record(
             subject,
             revision,
             certified.pair,
@@ -2806,7 +2855,7 @@ pub const Owner = struct {
             source.image.digest,
             .publication,
             held,
-        )) self.queued +|= 1;
+        );
     }
 
     fn persistObservation(self: *Owner, task: state.TaskId, pair: Pair) !void {
@@ -2829,11 +2878,10 @@ pub const Owner = struct {
         image: state.Digest,
         outcome: Outcome,
         held: ?Held,
-    ) !bool {
+    ) !void {
         try self.persistObservation(subject.task, pair);
         var value = try self.pairState(pair);
         try value.observe(executor);
-        var queued = false;
         const probationary = switch (outcome) {
             .publication => value.needsPublication(),
             .refusal => value.probationary(),
@@ -2859,7 +2907,7 @@ pub const Owner = struct {
             value.agreements += 1;
             if (probationary) value.compared(outcome, @intFromBool(first32));
         } else if (capture) |attempt| {
-            queued = try self.oblige(
+            try self.oblige(
                 &value,
                 subject,
                 revision,
@@ -2876,7 +2924,6 @@ pub const Owner = struct {
         try self.put(.pair, std.mem.asBytes(&value.pair), value);
         if (outcome == .publication)
             try self.expose(subject, revision, pair, held != null, try self.fenced(pair));
-        return queued;
     }
 
     fn markSettled(self: *Owner, key: Key) !void {
@@ -2917,7 +2964,7 @@ pub const Owner = struct {
         outcome: Outcome,
         probationary: bool,
         selected: ?u64,
-    ) !bool {
+    ) !void {
         const obligation: Obligation = if (probationary) .probation else .adaptive;
         const estimate = selected orelse value.estimate;
         const full = probationary and outcome == .refusal and try self.refusalFull(value.*);
@@ -2933,7 +2980,7 @@ pub const Owner = struct {
                 estimate,
                 boundary,
             );
-            return false;
+            return;
         }
         const job: Job = .{
             .key = .of(attempt.key),
@@ -2952,13 +2999,12 @@ pub const Owner = struct {
         };
         if (!probationary and selected == null) {
             value.unchecked += 1;
-            return false;
+            return;
         }
         switch (attempt.record) {
             .retained => |bytes| try self.queue(value, job, bytes),
             .omitted => return error.CorruptState,
         }
-        return true;
     }
 
     fn refusalFull(self: *Owner, value: PairState) !bool {
@@ -3017,14 +3063,6 @@ pub const Owner = struct {
         const id = std.mem.asBytes(&job.key);
         try self.enqueue(value, job);
         try self.namespace.store.putCertification(@backingInt(Kind.evidence), id, captured);
-        const queued = try self.jobs(self.allocator);
-        defer self.allocator.free(queued);
-        var retained: u64 = 0;
-        for (queued) |held| retained +|= held.bytes;
-        var counters = try self.report();
-        if (retained <= counters.evidence_high_water) return;
-        counters.evidence_high_water = retained;
-        try self.put(.report, Report.id, counters);
     }
 
     fn report(self: *Owner) !Report {
@@ -3203,15 +3241,13 @@ pub const Owner = struct {
     pub fn work(self: *Owner, turn: Turn) !bool {
         if (!self.quiescent()) return false;
         try self.reclaimClosed();
-        const queued = try self.jobs(self.allocator);
-        defer self.allocator.free(queued);
-        self.queued = queued.len;
-        std.mem.sort(Job, queued, {}, earlier);
-        for (queued) |job| {
-            if (job.phase == .residual) {
-                self.queued -|= 1;
-                continue;
-            }
+        if (self.verifier.asynchronous() and !self.backgroundVacant()) return false;
+        if (try self.runnableJobs() == 0) return false;
+        const pending = try self.jobs(self.allocator);
+        defer self.allocator.free(pending);
+        std.mem.sort(Job, pending, {}, earlier);
+        for (pending) |job| {
+            if (job.phase == .residual) continue;
             if (job.obligation == .adaptive) {
                 if (try self.advanceAdaptive(job)) return true;
                 continue;
@@ -3247,7 +3283,6 @@ pub const Owner = struct {
             .unavailable => unreachable,
         };
         try self.finish(selected, compared);
-        self.queued -|= 1;
         self.serve(@max(self.now() -| started, compared.cost));
     }
 
@@ -3287,7 +3322,6 @@ pub const Owner = struct {
         var selected = job;
         try self.start(&selected);
         try self.finish(selected, compared);
-        self.queued -|= 1;
         return true;
     }
 
@@ -3301,7 +3335,6 @@ pub const Owner = struct {
             .retry => return self.restoreProbation(job, cost),
         };
         try self.finish(job, .{ .verdict = verdict, .cost = cost });
-        self.queued -|= 1;
         self.serve(cost);
         try self.forwardSlice(finished.measured);
     }
@@ -3896,7 +3929,13 @@ pub const Owner = struct {
                 result.probation_refusals +|= 1;
             switch (job.phase) {
                 .pending => result.pending += 1,
-                .running => result.interrupted += 1,
+                .running => {
+                    const active_run = switch (job.obligation) {
+                        .probation => self.namespace.replays.live(job.key),
+                        .adaptive => self.namespace.replay_active.holds(job.key),
+                    };
+                    if (active_run) result.pending += 1 else result.interrupted += 1;
+                },
                 .residual => result.residual += 1,
             }
             result.evidence_retained_bytes +|= job.bytes;
@@ -3922,8 +3961,8 @@ pub const Owner = struct {
         result.first32_publications_compared +|= value.first32_publications_compared;
         result.first32_refusals +|= value.first32_refusals;
         result.first32_refusals_compared +|= value.first32_refusals_compared;
-        const window = probation +| value.omitted_publications;
-        result.probation_publications +|= @min(value.publications, window);
+        result.probation_publications +|= value.compared_publications +|
+            value.omitted_publications +| value.pending_publications;
         result.probation_publications_omitted +|= value.omitted_publications;
         result.probation_publications_compared +|= value.compared_publications;
         result.probation_refusals +|= value.compared_refusals +| value.omitted_refusals;
