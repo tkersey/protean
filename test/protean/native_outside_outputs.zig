@@ -192,7 +192,7 @@ fn refusedExport(witnessed: bool) !void {
     const destination = try fixture.path("exports/refused");
     const exported = promoted(&opened, &fixture, destination);
     trace.always = false;
-    try std.testing.expectEqual(falls_back, opened.namespace.degraded_durability);
+    try std.testing.expectEqual(falls_back, opened.namespace.degradedDurability());
     if (witnessed) return std.testing.expectError(error.StorageUnavailable, exported);
     try std.testing.expectEqual(0, try exported);
     const result = try printed(&fixture, "promoted.json");
@@ -218,12 +218,12 @@ fn refusedCheckpoint() !void {
     defer opened.close(&fixture);
     const service = &opened.service;
     const task = try base.complete(service, fixture.parent, "refused", base.text("refused"));
-    try std.testing.expect(!opened.namespace.degraded_durability);
+    try std.testing.expect(!opened.namespace.degradedDurability());
     var trace: Testing = .{ .refuse = .initOne(.external) };
     Testing.active = &trace;
     defer Testing.active = null;
     const exited = checkpointed(&opened, &fixture, task);
-    try std.testing.expectEqual(falls_back, opened.namespace.degraded_durability);
+    try std.testing.expectEqual(falls_back, opened.namespace.degradedDurability());
     if (!falls_back) return std.testing.expectError(error.StorageUnavailable, exited);
     try std.testing.expectEqual(0, try exited);
     try std.testing.expect(declares(try printed(&fixture, "checkpointed.json")));
@@ -308,4 +308,34 @@ test "outside outputs. product code syncs only through the durability module" {
         scanned += 1;
     }
     try std.testing.expect(scanned > 0);
+}
+
+test "outside outputs. promotion persists nested symbolic link targets and keeps the spelling" {
+    var fixture: base.IdentityFixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    var opened: Opened = undefined;
+    try opened.open(&fixture);
+    defer opened.close(&fixture);
+    try eligible(&opened);
+    const dir = fixture.temporary.dir;
+    try dir.createDirPath(io, "first/hop");
+    try dir.createDirPath(io, "second/target");
+    try dir.createDirPath(io, "second/skipped");
+    try dir.symLink(io, "../../second/skipped/../target", "first/hop/link", .{
+        .is_directory = true,
+    });
+    try dir.symLink(io, try fixture.path("first/hop/link"), "via", .{ .is_directory = true });
+    const destination = try fixture.path("via/exports");
+    var trace: Testing = .{};
+    Testing.active = &trace;
+    defer Testing.active = null;
+    const result = try exportTo(&opened, fixture.arena.allocator(), destination, .none);
+    try std.testing.expectEqual(1, result.entries.len);
+    try std.testing.expect(std.mem.startsWith(u8, result.roots.?, destination));
+    try cwd().access(io, result.roots.?, .{});
+    _ = try expectPathSynced(&trace, destination);
+    _ = try expectPathSynced(&trace, try fixture.path("first/hop"));
+    _ = try expectPathSynced(&trace, try fixture.path("second/skipped"));
+    _ = try expectPathSynced(&trace, try fixture.path("second/target"));
 }

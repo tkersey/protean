@@ -28,13 +28,12 @@ int protean_native_signals_begin(protean_native_signal_handler handler);
 void protean_native_signals_end(void);
 int protean_native_sync(int fd, int refused);
 #define PROTEAN_CHECKED_VFS "protean-checked"
-typedef int (*protean_native_full_sync_fn)(int fd);
 #ifdef __APPLE__
-int protean_checked_vfs_register(protean_native_full_sync_fn full_sync);
-typedef int (*protean_fallback_sync_fn)(int fd, int witness, void *device);
-int protean_checked_vfs_fallback(sqlite3 *db, int directory, int witness,
-                                 protean_fallback_sync_fn, void *device);
-int protean_native_full_sync(int fd);
+int protean_checked_vfs_register(void);
+typedef int (*protean_sync_fn)(int fd, int witness, void *device);
+int protean_checked_vfs_bind(sqlite3 *db, int directory, int witness,
+                             protean_sync_fn, void *device);
+int protean_native_full_sync(int fd, int refused);
 #endif
 void protean_native_spawn_begin(void);
 void protean_native_spawn_end(void);

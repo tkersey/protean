@@ -181,14 +181,7 @@ pub fn contains(directory: c_int, candidate: c_int) !bool {
     return error.UnsafeStatePath;
 }
 
-const Opening = struct {
-    device: durability.Device = .{},
-    degraded: bool = false,
-
-    fn stabilize(self: *Opening, fd: c_int, witness: c_int, point: durability.Point) !void {
-        try self.device.stabilize(fd, witness, &self.degraded, point);
-    }
-};
+const Opening = durability.Device;
 
 /// Descriptor-based path admission shared by state namespaces and archives.
 /// The caller owns the returned descriptor. Only namespaces create a final dir.
@@ -256,7 +249,7 @@ fn walkDirectory(
     }
     var stat: c.struct_protean_native_stat = undefined;
     if (c.protean_native_fstat(dir, &stat) != 0) return error.StorageUnavailable;
-    if (flushed_device != stat.st_dev) opening.device = .{};
+    if (flushed_device != stat.st_dev) opening.witnessed = false;
     if (private_final) {
         if (stat.st_mode & 0o077 != 0 or stat.st_uid != c.geteuid()) return error.UnsafeStatePath;
     } else _ = try trustedParent(dir);
@@ -307,8 +300,7 @@ pub const HeldWitness = struct {
         Sha256.hash(bytes[0 .. bytes.len - 32], bytes[bytes.len - 32 ..][0..32], .{});
         durability.observe(.held, .write);
         try writeAt(fd, &bytes, start);
-        var degraded = false;
-        try device.stabilize(fd, self.lock, &degraded, .held);
+        try device.stabilize(fd, self.lock, .held);
     }
 
     fn held(fd: c_int, bytes: *const Bytes) !usize {
@@ -400,7 +392,6 @@ pub const Namespace = struct {
     accounts: @import("certification.zig").Accounts = .{},
     held_tasks: std.AutoHashMapUnmanaged([16]u8, void) = .empty,
     attempt_keys: @import("certification.zig").AttemptKeys = .{},
-    degraded_durability: bool = false,
     refusals: @import("certification.zig").Refusals = .{},
     custody: std.AutoHashMapUnmanaged([2]u64, void) = .empty,
     settled: std.ArrayList([2]u64) = .empty,
@@ -517,7 +508,7 @@ pub const Namespace = struct {
             .{ .directory = dir, .witness = lock }
         else
             null;
-        const database = try sqlite.Database.openChecked(a, name, fallback, opening.device);
+        const database = try sqlite.Database.openChecked(a, name, fallback, opening);
         errdefer {
             database.close() catch |err| {
                 std.log.err("namespace database cleanup failed: {s}", .{@errorName(err)});
@@ -532,7 +523,6 @@ pub const Namespace = struct {
             .directory = dir,
             .lock = lock,
             .database = database,
-            .degraded_durability = opening.degraded,
             .store = try openStore(a, database, dir, fresh, identity),
             .identity = identity,
         };
@@ -655,16 +645,22 @@ pub const Namespace = struct {
     const seal_size = 2 * slot_stride;
     const Slot = [112]u8;
 
+    pub fn degradedDurability(self: *const Namespace) bool {
+        return self.database.device().degraded;
+    }
+
     fn stabilize(self: *Namespace, fd: c_int, witness: c_int, point: durability.Point) !void {
-        try self.database.device().stabilize(fd, witness, &self.degraded_durability, point);
+        try self.database.device().stabilize(fd, witness, point);
     }
 
     pub fn persist(self: *Namespace, fd: c_int) !void {
         const device = (try durability.identify(fd)).device;
         if (device == (try durability.identify(self.lock)).device)
-            return self.stabilize(fd, fd, .external);
+            return self.stabilize(fd, self.lock, .external);
         const entry = try self.outside.getOrPutValue(self.allocator, device, .{});
-        try entry.value_ptr.stabilize(fd, fd, &self.degraded_durability, .external);
+        const primary = self.database.device();
+        defer primary.degraded = primary.degraded or entry.value_ptr.degraded;
+        try entry.value_ptr.stabilize(fd, fd, .external);
     }
 
     fn recover(self: *Namespace, fresh: bool) !void {
@@ -1323,7 +1319,7 @@ fn checkCreationOrder(path: []const u8, everywhere: bool) !void {
     defer durability.Testing.active = null;
     var owner = try Namespace.open(std.testing.allocator, std.testing.io, path);
     defer owner.close() catch |err| std.debug.panic("close: {s}", .{@errorName(err)});
-    try std.testing.expect(owner.degraded_durability);
+    try std.testing.expect(owner.degradedDurability());
     if (everywhere) try requireOrdering(&trace, .sqlite, .seal);
     try requireOrdering(&trace, .seal_entry, .ready);
     try requireOrdering(&trace, .ready, .removal);
@@ -1383,7 +1379,7 @@ test "a degraded namespace drains a refused SQLite sync before writing the seal"
     defer durability.Testing.active = null;
     var owner = try Namespace.open(a, std.testing.io, path);
     defer owner.close() catch |err| std.debug.panic("close: {s}", .{@errorName(err)});
-    try std.testing.expect(owner.degraded_durability);
+    try std.testing.expect(owner.degradedDurability());
     try owner.store.begin();
     _ = try owner.store.putObject("degraded WAL");
     trace.count = 0;
@@ -1407,7 +1403,7 @@ test "a refused full sync fails the WAL commit before its seal can lead its head
     defer if (live) owner.close() catch |err| {
         std.debug.panic("test namespace cleanup failed: {s}", .{@errorName(err)});
     };
-    try std.testing.expect(!owner.degraded_durability);
+    try std.testing.expect(!owner.degradedDurability());
     try owner.store.begin();
     _ = try owner.store.putObject("sealed before the refusal");
     try owner.commit("before-refusal");
@@ -1418,6 +1414,7 @@ test "a refused full sync fails the WAL commit before its seal can lead its head
     defer sqlite.Database.testing.refused_full_syncs = 0;
     try std.testing.expectError(error.StorageUnavailable, owner.commit("refused"));
     try std.testing.expectEqual(@as(u32, 0), sqlite.Database.testing.refused_full_syncs);
+    try std.testing.expect(owner.degradedDurability());
     try std.testing.expect(owner.store.fenced);
     const seal = try openFile(owner.directory, "seal", c.O_RDONLY);
     defer _ = c.close(seal);
@@ -1617,4 +1614,27 @@ test "close seals pending transitions and a failed commit cannot publish them" {
     const actual = try owner.store.object(a, kept, null);
     defer a.free(actual);
     try std.testing.expectEqualStrings("close barrier", actual);
+}
+
+test "directory refusal drains on the same device through the namespace lock" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{ .iterate = true });
+    defer temporary.cleanup();
+    var buffer: [4096]u8 = undefined;
+    const length = try temporary.dir.realPath(io, &buffer);
+    const path = try std.fmt.allocPrint(a, "{s}/same-device", .{buffer[0..length]});
+    defer a.free(path);
+    var owner = try Namespace.open(a, io, path);
+    defer owner.close() catch @panic("test namespace close");
+    const directory = temporary.dir.handle;
+    var trace: durability.Testing = .{ .unsupported = try durability.identify(directory) };
+    durability.Testing.active = &trace;
+    defer durability.Testing.active = null;
+    try owner.persist(directory);
+    try std.testing.expect(owner.degradedDurability());
+    try std.testing.expectEqual(3, trace.count);
+    try std.testing.expectEqual(.witness, trace.events[2].point);
+    try std.testing.expectEqual(.stable, trace.events[2].action);
 }

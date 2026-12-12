@@ -4893,7 +4893,7 @@ test "public session seals outward reads before notification cursors and keeps v
     ));
     const status = try client.call(a, .@"task.status", params);
     try std.testing.expectEqual(
-        namespace.degraded_durability,
+        namespace.degradedDurability(),
         status.object.get("degraded_durability").?.bool,
     );
     try std.testing.expectEqual(first, namespace.store.sealed_generation.?);

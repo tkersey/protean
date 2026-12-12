@@ -159,7 +159,7 @@ pub fn Connection(comptime Types: type) type {
             var result = json.object();
             try json.put(a, &result, "server_instance_id", json.string(self.instance));
             if (self.client) |client| try json.put(a, &result, "degraded_durability", .{
-                .bool = client.service.namespace.degraded_durability,
+                .bool = client.service.namespace.degradedDurability(),
             });
             if (self.client) |client| if (client.service.certifier) |owner|
                 try json.put(a, &result, "certification", try certificationReport(a, owner));
@@ -564,7 +564,7 @@ pub fn promoteExport(
         directory,
         .none,
     );
-    if (service.namespace.degraded_durability) result.degraded_durability = true;
+    if (service.namespace.degradedDurability()) result.degraded_durability = true;
     const line = try std.json.Stringify.valueAlloc(arena, result, .{
         .emit_null_optional_fields = false,
     });
@@ -1019,7 +1019,7 @@ fn HumanOperation(comptime Types: type) type {
                 self.options.checkpoint_output.?,
             );
             var result = json.object();
-            if (self.service.namespace.degraded_durability)
+            if (self.service.namespace.degradedDurability())
                 try json.put(self.frame, &result, "degraded_durability", .{ .bool = true });
             try json.put(self.frame, &result, "format", json.string("agent-native-checkpoint/1"));
             try json.put(self.frame, &result, "task_id", self.params.object.get("task_id").?);

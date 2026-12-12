@@ -27,6 +27,7 @@ pub const Testing = if (builtin.is_test) struct {
     pub var active: ?*Testing = null;
     refuse: std.EnumSet(Point) = .empty,
     always: bool = false,
+    unsupported: ?Node = null,
     events: [512]Event = undefined,
     count: usize = 0,
 
@@ -56,6 +57,10 @@ fn attempt(fd: c_int, point: Point) c_int {
     var refused = false;
     if (builtin.is_test) if (Testing.active) |trace| {
         refused = trace.always or trace.refuse.contains(point);
+        if (trace.unsupported) |node| {
+            const file = identify(fd) catch return -1;
+            if (file.device == node.device and file.inode == node.inode) refused = true;
+        }
         trace.refuse.remove(point);
     };
     return c.protean_native_sync(fd, @intFromBool(refused));
@@ -69,12 +74,12 @@ pub fn identify(fd: c_int) !Node {
 
 pub const Device = struct {
     witnessed: bool = false,
+    degraded: bool = false,
 
     pub fn stabilize(
         self: *Device,
         fd: c_int,
         witness: c_int,
-        degraded: *bool,
         point: Point,
     ) !void {
         const result = attempt(fd, point);
@@ -84,7 +89,7 @@ pub const Device = struct {
             return;
         }
         if (result == 1 or result == -2) {
-            degraded.* = true;
+            self.degraded = true;
             note(fd, point, .declared);
         }
         if (result != 1) return error.StorageUnavailable;

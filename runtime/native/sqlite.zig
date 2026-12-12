@@ -16,6 +16,7 @@ pub const Error = error{
 } || std.mem.Allocator.Error;
 
 fn result(code: c_int) Error!void {
+    if (code == c.SQLITE_CONSTRAINT_COMMITHOOK) return error.StorageUnavailable;
     return switch (code & 0xff) {
         c.SQLITE_OK => {},
         c.SQLITE_NOMEM, c.SQLITE_TOOBIG, c.SQLITE_FULL => error.Capacity,
@@ -32,6 +33,8 @@ fn result(code: c_int) Error!void {
 
 pub const Param = union(enum) { text: []const u8, blob: []const u8, integer: i64, null };
 
+const Step = enum { row, done };
+
 const Storage = struct {
     allocator: std.mem.Allocator,
     handle: ?*c.sqlite3,
@@ -39,7 +42,29 @@ const Storage = struct {
     statements: std.StringHashMapUnmanaged(?*c.sqlite3_stmt) = .empty,
     leases: usize = 0,
     device: durability.Device = .{},
-    fenced: std.atomic.Value(bool) = .init(false),
+    fenced: bool = false,
+
+    fn lock(self: *Storage) ?*c.sqlite3_mutex {
+        const mutex = c.sqlite3_db_mutex(self.handle.?);
+        c.sqlite3_mutex_enter(mutex);
+        return mutex;
+    }
+
+    fn step(self: *Storage, statement: *c.sqlite3_stmt) Error!Step {
+        const mutex = self.lock();
+        defer c.sqlite3_mutex_leave(mutex);
+        if (self.fenced and c.sqlite3_stmt_readonly(statement) == 0)
+            return error.StorageUnavailable;
+        const code = c.sqlite3_step(statement);
+        switch (code) {
+            c.SQLITE_ROW => return .row,
+            c.SQLITE_DONE => return .done,
+            else => {
+                try result(code);
+                return error.StorageUnavailable;
+            },
+        }
+    }
 
     fn clearStatements(self: *Storage) void {
         var values = self.statements.valueIterator();
@@ -86,12 +111,16 @@ pub const Database = opaque {
         pub var refused_full_syncs: u32 = 0;
     } else struct {};
 
-    fn fullSync(fd: c_int) callconv(.c) c_int {
+    fn fullSync(fd: c_int, _: c_int, context: ?*anyopaque) callconv(.c) c_int {
+        var refused = false;
         if (@import("builtin").is_test and testing.refused_full_syncs > 0) {
             testing.refused_full_syncs -= 1;
-            return -1;
+            refused = true;
         }
-        return c.protean_native_full_sync(fd);
+        const status = c.protean_native_full_sync(fd, @intFromBool(refused));
+        const ordered: *durability.Device = @ptrCast(@alignCast(context.?));
+        if (status == 1) ordered.degraded = true;
+        return status;
     }
 
     const Checked = struct { fallback: ?Fallback, device: durability.Device };
@@ -101,17 +130,40 @@ pub const Database = opaque {
     }
 
     pub fn fence(self: *Database) void {
-        self.owner().fenced.store(true, .release);
+        const storage = self.owner();
+        const db = storage.handle orelse return;
+        const mutex = storage.lock();
+        defer c.sqlite3_mutex_leave(mutex);
+        if (storage.fenced) return;
+        _ = c.sqlite3_commit_hook(db, vetoCommit, null);
+        const status = c.sqlite3_set_authorizer(db, authorize, null);
+        std.debug.assert(status == c.SQLITE_OK);
+        storage.fenced = true;
     }
 
-    fn fenced(self: *Database) bool {
-        return self.owner().fenced.load(.acquire);
+    fn vetoCommit(_: ?*anyopaque) callconv(.c) c_int {
+        return 1;
+    }
+
+    fn authorize(
+        _: ?*anyopaque,
+        action: c_int,
+        operation: [*c]const u8,
+        _: [*c]const u8,
+        _: [*c]const u8,
+        _: [*c]const u8,
+    ) callconv(.c) c_int {
+        if (action == c.SQLITE_TRANSACTION or action == c.SQLITE_SAVEPOINT) {
+            const op = std.mem.span(operation);
+            if (std.mem.eql(u8, op, "COMMIT") or std.mem.eql(u8, op, "RELEASE"))
+                return c.SQLITE_DENY;
+        }
+        return c.SQLITE_OK;
     }
 
     fn degradedSync(fd: c_int, witness: c_int, context: ?*anyopaque) callconv(.c) c_int {
-        var degraded = true;
         const ordered: *durability.Device = @ptrCast(@alignCast(context.?));
-        ordered.stabilize(fd, witness, &degraded, .sqlite) catch return -1;
+        ordered.stabilize(fd, witness, .sqlite) catch return -1;
         return 0;
     }
 
@@ -148,10 +200,14 @@ pub const Database = opaque {
     }
 
     pub fn checkpoint(self: *Database) Error!void {
+        const db = try self.handle();
+        const mutex = self.owner().lock();
+        defer c.sqlite3_mutex_leave(mutex);
+        if (self.owner().fenced) return error.StorageUnavailable;
         var frames: c_int = -1;
         var copied: c_int = -1;
         try result(c.sqlite3_wal_checkpoint_v2(
-            try self.handle(),
+            db,
             "main",
             c.SQLITE_CHECKPOINT_TRUNCATE,
             &frames,
@@ -192,7 +248,7 @@ pub const Database = opaque {
         try result(c.sqlite3_initialize());
         if (c.sqlite3_libversion_number() != 3053004) return error.StorageUnavailable;
         if (@import("builtin").os.tag == .macos and checked != null)
-            try result(c.protean_checked_vfs_register(fullSync));
+            try result(c.protean_checked_vfs_register());
         const vfs: ?[*:0]const u8 = if (checked != null) c.PROTEAN_CHECKED_VFS else null;
         const name = try a.dupeSentinel(u8, path, 0);
         defer a.free(name);
@@ -207,11 +263,12 @@ pub const Database = opaque {
         storage.* = .{ .allocator = a, .handle = ptr };
         if (@import("builtin").os.tag == .macos) if (checked) |selection| {
             storage.device = selection.device;
-            if (selection.fallback) |bound| try result(c.protean_checked_vfs_fallback(
+            const bound = selection.fallback orelse Fallback{ .directory = -1, .witness = -1 };
+            try result(c.protean_checked_vfs_bind(
                 ptr,
                 bound.directory,
                 bound.witness,
-                degradedSync,
+                if (selection.fallback != null) degradedSync else fullSync,
                 &storage.device,
             ));
         };
@@ -226,8 +283,7 @@ pub const Database = opaque {
         const storage = self.owner();
         const db = try self.handle();
         {
-            const mutex = c.sqlite3_db_mutex(db);
-            c.sqlite3_mutex_enter(mutex);
+            const mutex = storage.lock();
             defer c.sqlite3_mutex_leave(mutex);
             if (storage.leases != 0) return error.Busy;
             storage.clearStatements();
@@ -267,11 +323,14 @@ pub const Database = opaque {
         row: i64,
         writable: bool,
     ) Error!Blob {
-        if (writable and self.fenced()) return error.StorageUnavailable;
+        const db = try self.handle();
+        const mutex = self.owner().lock();
+        defer c.sqlite3_mutex_leave(mutex);
+        if (writable and self.owner().fenced) return error.StorageUnavailable;
         var blob: ?*c.sqlite3_blob = null;
         try result(
             c.sqlite3_blob_open(
-                try self.handle(),
+                db,
                 "main",
                 table.ptr,
                 column.ptr,
@@ -280,7 +339,10 @@ pub const Database = opaque {
                 &blob,
             ),
         );
-        return .{ .handle = blob orelse return error.StorageUnavailable };
+        return .{
+            .handle = blob orelse return error.StorageUnavailable,
+            .owner = self.owner(),
+        };
     }
 
     /// Only static owner SQL enters sqlite3_exec. Values use bound parameters.
@@ -292,8 +354,19 @@ pub const Database = opaque {
             while (try statement.step() == .row) {}
             return;
         }
-        if (self.fenced()) return error.StorageUnavailable;
-        try result(c.sqlite3_exec(try self.handle(), sql.ptr, null, null, null));
+        const db = try self.handle();
+        const storage = self.owner();
+        const mutex = storage.lock();
+        defer c.sqlite3_mutex_leave(mutex);
+        if (!storage.fenced) return result(c.sqlite3_exec(db, sql.ptr, null, null, null));
+        var tail: [*c]const u8 = sql.ptr;
+        while (tail[0] != 0) {
+            var statement: ?*c.sqlite3_stmt = null;
+            try result(c.sqlite3_prepare_v3(db, tail, -1, 0, &statement, &tail));
+            const stmt = statement orelse continue;
+            defer _ = c.sqlite3_finalize(stmt);
+            while (try storage.step(stmt) == .row) {}
+        }
     }
     pub fn prepare(
         self: *Database,
@@ -308,8 +381,7 @@ pub const Database = opaque {
 
     fn lease(self: *Database, comptime sql: [:0]const u8) Error!Statement {
         const db = try self.handle();
-        const mutex = c.sqlite3_db_mutex(db);
-        c.sqlite3_mutex_enter(mutex);
+        const mutex = self.owner().lock();
         defer c.sqlite3_mutex_leave(mutex);
         const owner_storage = self.owner();
         const slot = try owner_storage.statements.getOrPut(owner_storage.allocator, sql);
@@ -321,7 +393,6 @@ pub const Database = opaque {
             .handle = stmt,
             .owner = owner_storage,
             .sql = sql,
-            .commits = comptime commits(sql),
         };
     }
 
@@ -346,14 +417,6 @@ pub const Database = opaque {
         if (try statement.step() != .done) return error.StorageUnavailable;
     }
 };
-
-fn commits(comptime sql: []const u8) bool {
-    const statement = std.mem.trimStart(u8, sql, " \t\r\n");
-    for ([_][]const u8{ "COMMIT", "END", "RELEASE" }) |keyword| {
-        if (std.ascii.startsWithIgnoreCase(statement, keyword)) return true;
-    }
-    return false;
-}
 
 fn bindParams(stmt: *c.sqlite3_stmt, params: []const Param) Error!void {
     if (c.sqlite3_bind_parameter_count(stmt) != @as(c_int, @intCast(params.len)))
@@ -389,6 +452,7 @@ fn bindParams(stmt: *c.sqlite3_stmt, params: []const Param) Error!void {
 /// Incremental I/O avoids materializing a second complete payload in SQLite.
 pub const Blob = struct {
     handle: *c.sqlite3_blob,
+    owner: *Storage,
 
     pub fn close(self: *Blob) Error!void {
         const code = c.sqlite3_blob_close(self.handle);
@@ -405,6 +469,9 @@ pub const Blob = struct {
         );
     }
     pub fn write(self: Blob, bytes: []const u8, offset: usize) Error!void {
+        const mutex = self.owner.lock();
+        defer c.sqlite3_mutex_leave(mutex);
+        if (self.owner.fenced) return error.StorageUnavailable;
         if (offset > self.length() or bytes.len > self.length() - offset) return error.CorruptState;
         if (bytes.len != 0) try result(
             c.sqlite3_blob_write(self.handle, bytes.ptr, @intCast(bytes.len), @intCast(offset)),
@@ -418,11 +485,9 @@ pub const Statement = struct {
     handle: *c.sqlite3_stmt,
     owner: *Storage,
     sql: []const u8,
-    commits: bool,
 
     pub fn deinit(self: *Statement) void {
-        const mutex = c.sqlite3_db_mutex(c.sqlite3_db_handle(self.handle));
-        c.sqlite3_mutex_enter(mutex);
+        const mutex = self.owner.lock();
         defer c.sqlite3_mutex_leave(mutex);
         const slot = self.owner.statements.getPtr(self.sql).?;
         if (slot.* == null) {
@@ -435,19 +500,8 @@ pub const Statement = struct {
         self.owner.leases -= 1;
         self.* = undefined;
     }
-    pub fn step(self: *Statement) Error!enum { row, done } {
-        if (self.owner.fenced.load(.acquire) and
-            (self.commits or c.sqlite3_stmt_readonly(self.handle) == 0))
-            return error.StorageUnavailable;
-        const code = c.sqlite3_step(self.handle);
-        switch (code) {
-            c.SQLITE_ROW => return .row,
-            c.SQLITE_DONE => return .done,
-            else => {
-                try result(code);
-                return error.StorageUnavailable;
-            },
-        }
+    pub fn step(self: *Statement) Error!Step {
+        return self.owner.step(self.handle);
     }
     pub fn integer(self: Statement, index: c_int) Error!i64 {
         if (c.sqlite3_column_type(
@@ -494,4 +548,133 @@ test "cached statements have independent leases and preserve busy close" {
     try std.testing.expectEqual(retained, reused.handle);
     try std.testing.expectEqual(.row, try reused.step());
     try std.testing.expect(reused.isNull(0));
+}
+
+const FenceFixture = struct {
+    const update = "UPDATE payload SET content=x'62' RETURNING content";
+    const select = "SELECT content FROM payload";
+
+    fn open() !*Database {
+        const db = try Database.open(std.testing.allocator, ":memory:", true);
+        errdefer close(db);
+        try db.exec("CREATE TABLE payload(content BLOB); INSERT INTO payload VALUES(x'61');");
+        return db;
+    }
+
+    fn close(db: *Database) void {
+        db.close() catch @panic("test database busy");
+        db.destroy() catch @panic("test database still open");
+    }
+
+    fn check(db: *Database, expected: []const u8) !void {
+        var query = try db.prepare(select, &.{});
+        defer query.deinit();
+        try std.testing.expectEqual(.row, try query.step());
+        try std.testing.expectEqualStrings(expected, try query.bytes(0));
+        try std.testing.expectEqual(.done, try query.step());
+    }
+};
+
+test "fence lifecycle rejects transaction control compiled before or after the fence" {
+    inline for (.{
+        "/* leading */ cOmMiT TRANSACTION;",
+        "-- leading\nEND;",
+        "\x0cRELEASE SAVEPOINT edits;",
+    }) |sql| {
+        const db = try FenceFixture.open();
+        defer FenceFixture.close(db);
+        var issued = try db.prepare(sql, &.{});
+        defer issued.deinit();
+        try db.exec("SAVEPOINT edits;");
+        try db.exec("UPDATE payload SET content=x'62';");
+        db.fence();
+        try std.testing.expectError(error.StorageUnavailable, issued.step());
+        try std.testing.expectError(error.StorageUnavailable, db.exec(sql));
+        try std.testing.expect(db.inTransaction());
+        try FenceFixture.check(db, "b");
+        try db.exec("/* undo */ ROLLBACK TO edits;");
+        try FenceFixture.check(db, "a");
+        try db.exec("ROLLBACK;");
+        try std.testing.expect(!db.inTransaction());
+    }
+}
+
+test "fence lifecycle vetoes implicit commits when a returning statement is released" {
+    for ([_]bool{ false, true }) |fence| {
+        for ([_]bool{ false, true }) |occupied| {
+            const db = try FenceFixture.open();
+            defer FenceFixture.close(db);
+            {
+                var issued = try db.prepare(FenceFixture.update, &.{});
+                defer issued.deinit();
+                if (occupied) {
+                    var other = try db.prepare(FenceFixture.update, &.{});
+                    other.deinit();
+                }
+                try std.testing.expectEqual(.row, try issued.step());
+                if (fence) db.fence();
+            }
+            try FenceFixture.check(db, if (fence) "a" else "b");
+        }
+    }
+}
+
+test "fence lifecycle keeps issued blob reads and stops further writes" {
+    const db = try FenceFixture.open();
+    defer FenceFixture.close(db);
+    try db.exec("BEGIN IMMEDIATE;");
+    {
+        var blob = try db.openBlob("payload", "content", 1, true);
+        defer blob.close() catch @panic("test blob close");
+        try blob.write("b", 0);
+        db.fence();
+        var bytes: [1]u8 = undefined;
+        try blob.read(&bytes, 0);
+        try std.testing.expectEqualStrings("b", &bytes);
+        try std.testing.expectError(error.StorageUnavailable, blob.write("c", 0));
+    }
+    try db.exec("ROLLBACK;");
+    try FenceFixture.check(db, "a");
+}
+
+test "fence lifecycle vetoes an implicit commit at blob close" {
+    for ([_]bool{ false, true }) |fence| {
+        const db = try FenceFixture.open();
+        defer FenceFixture.close(db);
+        var blob = try db.openBlob("payload", "content", 1, true);
+        try blob.write("b", 0);
+        if (fence) db.fence();
+        const closed = blob.close();
+        try FenceFixture.check(db, if (fence) "a" else "b");
+        if (fence) try std.testing.expectError(error.StorageUnavailable, closed) else try closed;
+    }
+}
+
+test "fence lifecycle allows read batches and rollback while denying fresh writes" {
+    const db = try FenceFixture.open();
+    defer FenceFixture.close(db);
+    try db.exec("BEGIN; UPDATE payload SET content=x'62';");
+    {
+        var read = try db.prepare("SELECT content FROM payload UNION ALL SELECT x'63'", &.{});
+        defer read.deinit();
+        try std.testing.expectEqual(.row, try read.step());
+        db.fence();
+        try std.testing.expectEqual(.row, try read.step());
+        try std.testing.expectEqualStrings("c", try read.bytes(0));
+        try std.testing.expectEqual(.done, try read.step());
+    }
+    try std.testing.expectError(error.StorageUnavailable, db.exec("SELECT 1; /* x */ END;"));
+    try std.testing.expect(db.inTransaction());
+    try db.exec("SELECT 1; /* x */ ROLLBACK; SELECT 2;");
+    try std.testing.expect(!db.inTransaction());
+    try std.testing.expectError(
+        error.StorageUnavailable,
+        db.exec("SELECT 1; DELETE FROM payload;"),
+    );
+    try std.testing.expectError(
+        error.StorageUnavailable,
+        db.openBlob("payload", "content", 1, true),
+    );
+    try std.testing.expectError(error.StorageUnavailable, db.checkpoint());
+    try FenceFixture.check(db, "a");
 }

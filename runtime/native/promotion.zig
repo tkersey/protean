@@ -256,6 +256,64 @@ fn descend(owner: *cert.Owner, found: *Dir, child: Dir) !void {
     found.* = child;
 }
 
+fn followLink(
+    arena: Allocator,
+    owner: *cert.Owner,
+    current: *Dir,
+    name: []const u8,
+    target: Dir,
+) !void {
+    defer target.close(owner.io);
+    const io = owner.io;
+    var pending: std.ArrayList([]const u8) = .empty;
+    try pending.append(arena, name);
+    var followed: usize = 0;
+    while (pending.pop()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        if (current.openDir(io, part, open_directory)) |child| {
+            try descend(owner, current, child);
+            continue;
+        } else |err| switch (err) {
+            error.SymLinkLoop, error.NotDir => {},
+            else => return err,
+        }
+        const links_per_lookup = if (builtin.os.tag == .macos) 32 else 40;
+        if (followed == links_per_lookup) return error.SymLinkLoop;
+        followed += 1;
+        var bytes: [Dir.max_path_bytes]u8 = undefined;
+        const length = try current.readLink(io, part, &bytes);
+        if (length == bytes.len) return error.NameTooLong;
+        const path = try arena.dupe(u8, bytes[0..length]);
+        if (std.fs.path.isAbsolute(path))
+            try descend(owner, current, try Dir.openDirAbsolute(io, "/", open_directory));
+        const start = pending.items.len;
+        var parts = std.mem.tokenizeScalar(u8, path, '/');
+        while (parts.next()) |component| try pending.append(arena, component);
+        std.mem.reverse([]const u8, pending.items[start..]);
+    }
+    const identify = @import("durability.zig").identify;
+    if (!contracts.eql(try identify(current.handle), try identify(target.handle)))
+        return error.InvalidArguments;
+}
+
+fn descendExisting(arena: Allocator, owner: *cert.Owner, found: *Dir, name: []const u8) !bool {
+    if (found.openDir(owner.io, name, open_directory)) |child| {
+        try descend(owner, found, child);
+    } else |err| switch (err) {
+        error.FileNotFound => return false,
+        error.NotDir, error.SymLinkLoop => {
+            const target = found.openDir(owner.io, name, .{ .iterate = true }) catch |failure|
+                switch (failure) {
+                    error.FileNotFound => return false,
+                    else => return failure,
+                };
+            try followLink(arena, owner, found, name, target);
+        },
+        else => return err,
+    }
+    return true;
+}
+
 fn locate(arena: Allocator, owner: *cert.Owner, path: []const u8) !Destination {
     const io = owner.io;
     var found = try Dir.openDirAbsolute(io, "/", .{ .iterate = true });
@@ -271,16 +329,8 @@ fn locate(arena: Allocator, owner: *cert.Owner, path: []const u8) !Destination {
             } else try names.append(arena, name);
             continue;
         }
-        const next = found.openDir(io, name, .{ .iterate = true }) catch |err| switch (err) {
-            error.FileNotFound => {
-                try names.append(arena, name);
-                continue;
-            },
-            else => return err,
-        };
-        try descend(owner, &found, next);
+        if (try descendExisting(arena, owner, &found, name)) existing += 1;
         try names.append(arena, name);
-        existing += 1;
     }
     return .{ .found = found, .names = names.items, .existing = existing };
 }

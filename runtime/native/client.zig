@@ -126,7 +126,7 @@ pub fn Client(comptime Types: type) type {
         ) !json.Value {
             var result = json.object();
             try json.put(a, &result, "degraded_durability", .{
-                .bool = self.service.namespace.degraded_durability,
+                .bool = self.service.namespace.degradedDurability(),
             });
             try json.put(a, &result, "task_id", try hexadecimal(a, id));
             try json.put(
