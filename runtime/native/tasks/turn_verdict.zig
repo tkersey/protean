@@ -168,7 +168,13 @@ pub fn reopened(record: state.CutRecord, pair: ?state.CutPair) state.CutRecord {
 }
 
 pub fn refusalOf(prior: ?state.CutRecord, after: state.CutRecord, recomputed: state.Digest) bool {
-    if (after.class == null) return false;
+    const name = after.@"error".text() catch return false;
+    if (name.len == 0) return false;
+    const transient = std.mem.eql(u8, name, "Busy") or
+        std.mem.eql(u8, name, "RegistryFull") or
+        std.mem.eql(u8, name, "OutOfMemory");
+    if (after.class != (if (transient) state.CutClass.transient else .deterministic))
+        return false;
     const base = prior orelse baseOf(after, recomputed);
     return contracts.eql(base.premises, after.premises) and
         contracts.eql(base.executable, after.executable) and
@@ -186,11 +192,12 @@ pub fn reopenOf(prior: ?state.CutRecord, after: state.CutRecord, recomputed: sta
         after.refusals == base.refusals and after.reopens == base.reopens +| 1;
 }
 
-pub fn progressed(stored: ?state.CutRecord) ?state.CutRecord {
-    var record = stored orelse return null;
-    if (record.class == null) return null;
-    record.reopens = 0;
-    return record;
+fn progressed(record: state.CutRecord, at: state.CutAt) state.CutRecord {
+    var next = record;
+    next.reopens = 0;
+    if (next.class == null) next.pair = null;
+    next.at = at;
+    return next;
 }
 
 pub const Moment = enum { refusal, reopen };
@@ -779,9 +786,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try position(self, a, capsule, 0);
             defer now.deinit();
             if (!try later(self, a, now.at, now.record(), held.at)) return stored;
-            var next = progressed(stored) orelse return null;
-            next.at = now.at;
-            return next;
+            return progressed(held, now.at);
         }
 
         pub fn floorOf(
@@ -867,27 +872,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             lift: bool,
         ) !?Moment {
             const exact = turn != .root;
-            var bases: [3]?state.CutRecord = .{ last, null, null };
-            var count_bases: usize = 1;
-            if (last) |held| {
-                if (held.class == null) {
-                    count_bases += 1;
-                } else if (try progressAdmitted(self, a, parent, turn, held.at, after.at, exact)) {
-                    var moved = progressed(held).?;
-                    moved.at = after.at;
-                    bases[count_bases] = moved;
-                    count_bases += 1;
-                }
-            }
-            for (bases[0..count_bases]) |base| {
-                const moment = cutPublished(self, a, parent, turn, base, after, lift) catch |err|
-                    switch (err) {
-                        error.InvalidArchive => continue,
-                        else => return err,
-                    };
-                return moment;
-            }
-            return error.InvalidArchive;
+            return cutPublished(self, a, parent, turn, last, after, lift) catch |err| {
+                if (err != error.InvalidArchive) return err;
+                const held = last orelse return err;
+                const at = after.at orelse return err;
+                if (at.capsule == null or
+                    !try progressAdmitted(self, a, parent, turn, held.at, at, exact)) return err;
+                const moved = progressed(held, at);
+                return cutPublished(self, a, parent, turn, moved, after, lift);
+            };
         }
 
         pub fn cutCarried(
@@ -902,13 +895,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (contracts.eql(last, kept)) return;
             const prior = last orelse return error.InvalidArchive;
             const held = kept orelse {
-                if (prior.class == null) return;
-                return error.InvalidArchive;
+                if (prior.class != null) return error.InvalidArchive;
+                const pending = turn.pending() orelse return error.InvalidArchive;
+                var now = try position(self, a, pending.capsule, 0);
+                defer now.deinit();
+                if (!try later(self, a, now.at, now.record(), prior.at))
+                    return error.InvalidArchive;
+                return;
             };
-            var moved = progressed(prior) orelse return error.InvalidArchive;
-            moved.at = held.at;
             const at = held.at orelse return error.InvalidArchive;
-            if (!contracts.eql(moved, held) or at.capsule == null or
+            if (!contracts.eql(progressed(prior, at), held) or at.capsule == null or
                 !try progressAdmitted(self, a, parent, turn, prior.at, held.at, true))
                 return error.InvalidArchive;
         }
@@ -960,6 +956,51 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return if (try fenced(self, pair)) null else pair;
         }
 
+        fn pendingCancel(self: *Self, a: std.mem.Allocator, pending: state.OuterOperation) !bool {
+            const bytes = try store(self).object(a, pending.control, null);
+            defer a.free(bytes);
+            var control = try contracts.decodeOwned(data.invocation.Control, a, bytes);
+            defer control.deinit();
+            return control.value == .cancel;
+        }
+
+        fn refusalAdmitted(
+            self: *Self,
+            a: std.mem.Allocator,
+            turn: Turn,
+            after: state.CutRecord,
+        ) !bool {
+            if (turn == .succession)
+                return after.class == .transient and !after.cancel and after.at == null;
+            if (turn.pending()) |pending|
+                return after.cancel == try pendingCancel(self, a, pending);
+            if (turn == .residual) return after.cancel == !turn.residual.cancellation_applied;
+            return true;
+        }
+
+        fn reopenAdmitted(
+            self: *Self,
+            a: std.mem.Allocator,
+            turn: Turn,
+            base: state.CutRecord,
+            after: state.CutRecord,
+        ) !bool {
+            const pending = turn.pending();
+            if (turn == .residual and pending == null) {
+                var expected = reopened(base, after.pair);
+                if (expected.class == .unclassified and base.class == null)
+                    expected.cancel = !turn.residual.cancellation_applied;
+                if (after.at != null and after.at.?.capsule != null) expected.at = after.at;
+                return contracts.eql(expected, after);
+            }
+            if (pending == null and base.class == null) return false;
+            var expected = try reopenedTurn(self, a, base, pending);
+            if (contracts.eql(expected, after)) return true;
+            if (expected.pair != null) return false;
+            expected.pair = pendingPair(pending);
+            return contracts.eql(expected, after);
+        }
+
         pub fn cutPublished(
             self: *Self,
             a: std.mem.Allocator,
@@ -975,15 +1016,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return null;
             }
             const recomputed = premises(parent, turn, after.executable);
-            const moment: Moment = if (refusalOf(before, after, recomputed))
-                .refusal
-            else if (reopenOf(before, after, recomputed))
-                .reopen
-            else
-                return error.InvalidArchive;
-            const base = if (before) |held| held.at else null;
-            try stampAdmitted(self, a, parent, turn, base, after.at);
-            return moment;
+            const base = before orelse baseOf(after, recomputed);
+            if (refusalOf(before, after, recomputed)) {
+                if (!try refusalAdmitted(self, a, turn, after)) return error.InvalidArchive;
+                try stampAdmitted(self, a, parent, turn, base.at, after.at);
+                return .refusal;
+            }
+            if (!reopenOf(before, after, recomputed) or
+                !try reopenAdmitted(self, a, turn, base, after)) return error.InvalidArchive;
+            try stampAdmitted(self, a, parent, turn, base.at, after.at);
+            return .reopen;
         }
 
         pub fn liftAdmitted(
@@ -1396,11 +1438,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (turn) |held| next.at = try stampTurn(self, a, record.at, held, 0);
             if (next.class == .unclassified and record.class == null) {
                 const pending = turn orelse return next;
-                const bytes = try store(self).object(a, pending.control, null);
-                defer a.free(bytes);
-                var control = try contracts.decodeOwned(data.invocation.Control, a, bytes);
-                defer control.deinit();
-                next.cancel = control.value == .cancel;
+                next.cancel = try pendingCancel(self, a, pending);
             }
             return next;
         }

@@ -24669,6 +24669,13 @@ fn forgedFirstRefusal(fixture: anytype) !void {
         error.InvalidArchive,
         forgedCutValidation(service, a, refused, forged),
     );
+    forged = record;
+    forged.class = .unclassified;
+    forged.@"error" = .of("ReopenLimit");
+    try std.testing.expectError(
+        error.InvalidArchive,
+        forgedCutValidation(service, a, refused, forged),
+    );
 }
 
 test "B-6 a first refusal under a premise digest the validator does not recompute is rejected" {
@@ -24690,6 +24697,12 @@ test "B-6 first refusal and reopen use the premises of their own turn" {
     try std.testing.expect(!turns.reopenOf(null, reopen, second));
     try std.testing.expect(!turns.refusalOf(null, reopen, first));
     try std.testing.expect(!turns.reopenOf(null, record, first));
+    var wrong = record;
+    wrong.class = .deterministic;
+    try std.testing.expect(!turns.refusalOf(null, wrong, first));
+    wrong = record;
+    wrong.@"error" = .of("Capacity");
+    try std.testing.expect(!turns.refusalOf(null, wrong, first));
 }
 
 test "T-N3 cancellation uses the current refused turn on execution and replay" {
@@ -25216,6 +25229,12 @@ fn s6eResidualPlan(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void
     const moment =
         try Replay.cutAdmitted(service, frame, parent.value, turn, row.cut, first, false);
     try std.testing.expectEqual(turns.Moment.reopen, moment orelse return error.ReopenMissing);
+    var changed = first;
+    changed.cancel = !first.cancel;
+    try std.testing.expectError(
+        error.InvalidArchive,
+        Replay.cutAdmitted(service, frame, parent.value, turn, row.cut, changed, false),
+    );
     const second = turns.reopened(first, null);
     try std.testing.expectError(
         error.InvalidArchive,

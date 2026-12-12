@@ -696,27 +696,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
 
                 fn refusal(ctx: *@This(), prior: ?state.CutRecord, after: state.CutRecord) !bool {
-                    const premise = try ctx.recomputed(after);
-                    if (!turn_verdict.refusalOf(prior, after, premise)) return false;
                     var decoded = try ctx.observation(ctx.item);
                     defer decoded.deinit();
                     const turn: turn_verdict.Turn = .{ .work = &decoded.value.work };
-                    const base = if (prior) |record| record.at else null;
-                    const parent = ctx.parent;
-                    const a = ctx.a;
-                    Refusals.stampAdmitted(ctx.self, a, parent, turn, base, after.at) catch |err|
-                        switch (err) {
-                            error.InvalidArchive => return false,
-                            else => return err,
-                        };
-                    return true;
-                }
-
-                fn recomputed(ctx: *@This(), after: state.CutRecord) !state.Digest {
-                    var decoded = try ctx.observation(ctx.item);
-                    defer decoded.deinit();
-                    const turn: turn_verdict.Turn = .{ .work = &decoded.value.work };
-                    return turn_verdict.premises(ctx.parent, turn, after.executable);
+                    const moment = Refusals.cutPublished(
+                        ctx.self,
+                        ctx.a,
+                        ctx.parent,
+                        turn,
+                        prior,
+                        after,
+                        false,
+                    ) catch |err| switch (err) {
+                        error.InvalidArchive => return false,
+                        else => return err,
+                    };
+                    return moment == .refusal;
                 }
 
                 fn cutTransition(ctx: *@This()) !void {
@@ -754,13 +749,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return error.InvalidArchive;
                     var decoded = try ctx.observation(ctx.item);
                     defer decoded.deinit();
-                    const work = decoded.value.work;
+                    const work = &decoded.value.work;
                     const after = work.cut orelse return error.InvalidArchive;
                     const prior = try ctx.cutOf(before);
-                    const base = prior orelse turn_verdict.baseOf(after, try ctx.recomputed(after));
-                    const next =
-                        try Refusals.reopenedTurn(ctx.self, ctx.a, base, work.outer_operation);
-                    if (!contracts.eql(next, after)) return error.InvalidArchive;
+                    const moment = try Refusals.cutPublished(
+                        ctx.self,
+                        ctx.a,
+                        ctx.parent,
+                        .{ .work = work },
+                        prior,
+                        after,
+                        false,
+                    );
+                    if (moment != .reopen) return error.InvalidArchive;
                     ctx.cut_rule = .reopened;
                     if (!ctx.blocks(after, .reopen)) return;
                     ctx.expected.blocker = .publication_refused;

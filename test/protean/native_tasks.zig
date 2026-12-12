@@ -15899,6 +15899,7 @@ const S6bWalk = struct {
             .refusals = 1,
             .reopens = reopens,
             .class = .transient,
+            .@"error" = .of("Busy"),
             .at = try walk.at(held),
         };
     }
@@ -15906,7 +15907,7 @@ const S6bWalk = struct {
         const turn: turns.Turn = .{ .root = &walk.row };
         return Refusals.cutAdmitted(walk.service, walk.frame, walk.parent, turn, last, after, lift);
     }
-    fn carried(walk: *S6bWalk, last: Cut, kept: Cut) !void {
+    fn carried(walk: *S6bWalk, last: Cut, kept: ?Cut) !void {
         const turn: turns.Turn = .{ .root = &walk.row };
         return Refusals.cutCarried(walk.service, walk.frame, walk.parent, turn, last, kept);
     }
@@ -15939,6 +15940,38 @@ test "T-m6 root a refusal after dropped progress keeps the progressed at and pas
     var stamped = after;
     stamped.at = try walk.at(lives.after.capsule);
     try std.testing.expectError(error.InvalidArchive, walk.admitted(last, stamped, false));
+}
+
+test "T-m6 root seven reopens survive until a later comparable suspension" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const lives = try s6bLives(&fixture);
+    var walk: S6bWalk = try .of(&fixture, lives.id);
+    const first = try walk.refused(lives.before[1], 0);
+    const debt: S6bWalk.Cut = .{
+        .premises = first.premises,
+        .executable = first.executable,
+        .reopens = 7,
+        .at = first.at,
+    };
+    try std.testing.expectError(error.InvalidArchive, walk.admitted(debt, first, false));
+    try std.testing.expectError(error.InvalidArchive, walk.carried(debt, null));
+    const later = lives.before[2];
+    const replay = S6bWalk.Refusals;
+    const moved = (try replay.progressedAt(walk.service, walk.frame, debt, later, null)).?;
+    try std.testing.expectEqual(0, moved.reopens);
+    try std.testing.expectEqual(null, moved.class);
+    try std.testing.expectEqualDeep(try walk.at(later), moved.at.?);
+    try walk.carried(debt, moved);
+    const accepted = try walk.refused(later, 0);
+    try std.testing.expectEqual(.refusal, (try walk.admitted(debt, accepted, false)).?);
+    const eighth = try replay.reopenedTurn(walk.service, walk.frame, debt, lives.after);
+    try std.testing.expectEqual(.unclassified, eighth.class.?);
+    try std.testing.expectEqual(.reopen, (try walk.admitted(debt, eighth, false)).?);
+    var changed = eighth;
+    changed.cancel = !eighth.cancel;
+    try std.testing.expectError(error.InvalidArchive, walk.admitted(debt, changed, false));
 }
 
 test "T-m6 root a forged reset that names an unpublished earlier capsule is rejected" {
