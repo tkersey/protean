@@ -113,4 +113,32 @@ if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
     cat report >&2
     exit 1
 fi
+cat > test/literals.zig <<'ZIG'
+const url = "https://example.invalid";
+const escaped = "\"//";
+const byte = '\'';
+const @"a//b" = 3;
+const data =
+    \\// data
+;
+const x = "//"; // unwanted
+const y = '\''; // unwanted
+const z = "\\"; // unwanted
+ZIG
+git add test/literals.zig
+git commit --quiet -m literals
+status=0
+bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
+expected=$(cat <<'REPORT'
+test/literals.zig:8: added comment: const x = "//"; // unwanted
+test/literals.zig:9: added comment: const y = '\''; // unwanted
+test/literals.zig:10: added comment: const z = "\\"; // unwanted
+3 added lines break the added-lines rules.
+REPORT
+)
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh misclassified a trailing comment or literal (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
 printf 'check_added_lines.sh rejects added comments, std.meta.eql calls, stray raisers and refusal writers per file.\n'

@@ -1112,6 +1112,7 @@ const BuildGraph = struct {
             .host_tool = s.host_tool,
             .clang_inputs = s.clang_inputs,
             .native_direct = s.native_direct,
+            .reference_product = true,
         };
         s.study_manifest = @import("build_native.zig").createManifest(
             s.b,

@@ -18,6 +18,20 @@ git diff -U0 --no-color --no-ext-diff --no-renames "$base" "$head" -- '*.zig' | 
     function product(path) {
         return path ~ /^(runtime|src)\//
     }
+    function comment(text,   i, c, quote) {
+        if (!index(text, "//")) return 0
+        for (i = 1; i <= length(text); i++) {
+            c = substr(text, i, 1)
+            if (quote != "") {
+                if (c == "\\") i++
+                else if (c == quote) quote = ""
+            } else if (c == "\"" || c == "\047") quote = c
+            else if (substr(text, i, 2) == "\\\\") return 0
+            else if (substr(text, i, 2) == "//")
+                return substr(text, i) !~ /^\/\/ *(zig fmt: (on|off)|tiger: event-loop)$/
+        }
+        return 0
+    }
     function raiser(path) {
         return path == "runtime/native/tasks/turn_verdict.zig" || path == "runtime/native/host.zig"
     }
@@ -100,7 +114,7 @@ git diff -U0 --no-color --no-ext-diff --no-renames "$base" "$head" -- '*.zig' | 
             body = trim(text[i])
             rule = ""
             key = "L" SUBSEP file[i] SUBSEP body
-            if (body ~ /^\/\// && body !~ /^\/\/ *(zig fmt:|tiger:)/) rule = "comment"
+            if (comment(body)) rule = "comment"
             else if (body ~ /meta\.eql/) {
                 rule = "std.meta.eql"
                 key = call[i]

@@ -118,6 +118,11 @@ async function verify() {
   symlinkSync(fetched, join(consumer, packageAlias), 'dir');
   assert.equal(realpathSync(join(consumer, packageAlias)), realpathSync(source));
   assert(existsSync(join(source, 'build.zig')));
+  const zigSources = git('--git-dir', objects, 'cat-file', 'blob', commit + ':repo_zig_paths.txt');
+  for (const path of [...zigSources.toString('utf8').trimEnd().split('\n'), 'ty.toml',
+    'tools/check-python-types.sh', 'tools/check_zig_paths.sh', 'tools/check_turn_writers.sh',
+    'tools/check_cut_causes.sh', 'tools/check_kosmos_calls.sh'])
+    assert(lstatSync(join(source, path)).isFile(), `missing package input: ${path}`);
   // Resolve the native qualifier's full module graph from the published bytes.
   // Loading its fixture helpers performs no provider or native execution.
   await import(pathToFileURL(join(source, 'test/protean/adaptive_native_peer.mjs')).href);

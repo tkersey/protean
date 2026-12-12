@@ -110,6 +110,7 @@ pub const Modules = struct {
     host_tool: *std.Build.Step.Compile,
     clang_inputs: std.Build.LazyPath,
     native_direct: bool = false,
+    reference_product: bool = false,
 };
 
 pub fn addWithModules(b: *std.Build, modules: Modules, options: Options) Product {
@@ -150,7 +151,7 @@ pub fn addWithModules(b: *std.Build, modules: Modules, options: Options) Product
         .root_source_file = options.entry orelse modules.root.path(b, "runtime/native/entry.zig"),
         .target = target,
         .optimize = optimize,
-        .strip = modules.native_direct,
+        .strip = modules.native_direct or (!modules.reference_product and optimize != .debug),
         .imports = &.{
             .{ .name = "protean_native", .module = modules.native },
             .{ .name = "protean_launch", .module = modules.launch },
