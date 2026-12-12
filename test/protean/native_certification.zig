@@ -1679,7 +1679,7 @@ fn storedStream(namespace: *native.Namespace, pair: certification.Pair) !certifi
     return taskStream(namespace, adaptive_subject.task, pair);
 }
 
-fn taskStream(
+pub fn taskStream(
     namespace: *native.Namespace,
     task: [16]u8,
     pair: certification.Pair,

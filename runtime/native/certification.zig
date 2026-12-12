@@ -272,6 +272,11 @@ pub const Job = extern struct {
     queued_at: u64 = 0,
     epoch: [16]u8 = @splat(0),
 
+    fn unstarted(self: Job) bool {
+        return self.phase == .pending and self.runs == 0 and self.charged == 0 and
+            self.spent == 0 and self.lost == 0;
+    }
+
     pub fn subject(self: Job) Subject {
         return .{ .task = self.task, .work = if (self.has_work != 0) self.work else null };
     }
@@ -950,7 +955,7 @@ const LiveStream = struct {
 
     fn observe(self: *LiveStream, instant: u64, clock: [16]u8) void {
         self.persisted = null;
-        self.row.opportunities += 1;
+        self.row.opportunities +|= 1;
         if (contracts.eql(self.row.clock, clock)) {
             const last = self.row.observed_at;
             if (instant <= last) return;
@@ -2056,7 +2061,7 @@ pub const Owner = struct {
             value.eligible = 1;
             value.seed = std.mem.readInt(u64, &seed, .little);
         }
-        value.opportunities += 1;
+        value.opportunities +|= 1;
         try self.pruneStreams(held, .of(pair), instant);
         const window = try self.stream(held, pair);
         window.first_grant = firstGrant(estimate);
@@ -2091,7 +2096,7 @@ pub const Owner = struct {
         if (value.unspent() < firstGrant(estimate)) return null;
         var next = value;
         next.outstanding = .of(key);
-        next.selections += 1;
+        next.selections +|= 1;
         next.reserved = estimate;
         const window = try self.stream(account_value, pair);
         if (!account_value.prefers(window, instant)) return null;
@@ -2104,7 +2109,7 @@ pub const Owner = struct {
         var chosen = window.row;
         chosen.served +|= estimate;
         chosen.target = 0;
-        chosen.selections += 1;
+        chosen.selections +|= 1;
         try self.putStream(chosen);
         try self.put(.adaptive_selection, &subject.task, Selection{
             .key = next.outstanding,
@@ -2232,8 +2237,7 @@ pub const Owner = struct {
             if (!contracts.eql(job.key, value.outstanding) or
                 !contracts.eql(job.task, value.task) or
                 job.obligation != .adaptive) return error.CorruptState;
-            if (job.phase != .pending or job.runs != 0 or job.charged != 0 or job.spent != 0 or
-                job.lost != 0 or self.namespace.replay_active.holds(job.key) or
+            if (!job.unstarted() or self.namespace.replay_active.holds(job.key) or
                 contracts.eql(candidate.pair, job.pair) or candidate.eligible == 0) return .busy;
             const pair = job.pair.toPair();
             var previous = if (account_value.streams.getPtr(job.pair)) |active|
@@ -2270,7 +2274,19 @@ pub const Owner = struct {
         try self.put(.report, Report.id, counters);
     }
 
+    fn transferService(self: *Owner, job: Job, direction: enum { arrive, leave }) !void {
+        if (!job.unstarted()) return;
+        const pair = job.pair.toPair();
+        var row = try self.storedStream(Stream.id(job.task, pair), job.task, pair);
+        row.served = switch (direction) {
+            .arrive => row.served +| job.estimate,
+            .leave => row.served -| job.estimate,
+        };
+        try self.putStream(row);
+    }
+
     pub fn adopt(self: *Owner, job: Job) !void {
+        try self.transferService(job, .arrive);
         var value = try self.pairState(job.pair.toPair());
         try self.enqueue(&value, job);
         try self.put(.pair, std.mem.asBytes(&value.pair), value);
@@ -2278,6 +2294,7 @@ pub const Owner = struct {
 
     pub fn relinquish(self: *Owner, job: Job, disposition: enum { moved, surrendered }) !void {
         std.debug.assert(job.obligation == .adaptive);
+        if (disposition == .moved) try self.transferService(job, .leave);
         var value = try self.pairState(job.pair.toPair());
         std.debug.assert(value.selected > 0);
         value.selected -= 1;

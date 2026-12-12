@@ -1082,6 +1082,8 @@ test "native_certification. failed freeze and unsent withdrawal preserve the con
     owner.frozen = owner.now() + std.time.ns_per_s;
     const balance = try owner.freezeBalance(task);
     try std.testing.expect(balance.earned > before.balance.earned);
+    const pair = before.job.pair.toPair();
+    const charged = try base.taskStream(&source.namespace, task, pair);
     const cut = try service.placementCut(a, subject);
     {
         source.namespace.store.observe_transition = failFreeze;
@@ -1092,14 +1094,18 @@ test "native_certification. failed freeze and unsent withdrawal preserve the con
         );
     }
     try std.testing.expectEqual(balance, try owner.ledger(task));
+    try std.testing.expectEqual(charged, try base.taskStream(&source.namespace, task, pair));
     try std.testing.expectEqual(before.job, try base.onlyJob(owner));
     _ = try service.placementFreeze(a, subject, "destination", cut, transfer);
     try std.testing.expect(!(try owner.budgetAuthority(task)).local());
+    const removed = try base.taskStream(&source.namespace, task, pair);
+    try std.testing.expectEqual(charged.served - before.job.estimate, removed.served);
     owner.frozen = owner.now() + 100 * std.time.ns_per_s;
     for (0..2) |_| {
         try service.placementWithdraw(a, task, transfer);
         try std.testing.expect((try owner.budgetAuthority(task)).local());
         try std.testing.expectEqual(balance, try owner.freezeBalance(task));
+        try std.testing.expectEqual(charged, try base.taskStream(&source.namespace, task, pair));
         try std.testing.expectEqual(before.job, try base.onlyJob(owner));
         try std.testing.expectEqual(before.slice, try owner.slice(before.job));
     }
@@ -1147,6 +1153,11 @@ test "native_certification. a signed refusal restores the escrowed adaptive righ
 }
 
 test "native_certification. a destination surrenders a moved job that never ran" {
+    try movedJobArbitration(false);
+    try movedJobArbitration(true);
+}
+
+fn movedJobArbitration(historical: bool) !void {
     var fixture: Fixture = undefined;
     try fixture.init(std.testing.allocator, &.{});
     defer fixture.deinit();
@@ -1157,23 +1168,29 @@ test "native_certification. a destination surrenders a moved job that never ran"
     var destination: Site = undefined;
     try destination.open(&fixture, "adaptive-destination", false);
     defer destination.close(&fixture);
-    try accept(&fixture, &placed, &destination, frozen.offered);
     const pair = moved.pair.toPair();
     const served: certification.Stream = .{
         .task = task,
         .pair = moved.pair,
-        .served = 2 * moved.estimate,
+        .served = if (historical) moved.estimate else 0,
     };
     const store = &destination.namespace.store;
-    try store.begin();
-    try store.putCertification(
-        @backingInt(certification.Kind.adaptive_stream),
-        &certification.Stream.id(task, pair),
-        std.mem.asBytes(&served),
+    if (historical) {
+        try store.begin();
+        try store.putCertification(
+            @backingInt(certification.Kind.adaptive_stream),
+            &certification.Stream.id(task, pair),
+            std.mem.asBytes(&served),
+        );
+        try destination.namespace.commit("test.served-stream");
+    }
+    try accept(&fixture, &placed, &destination, frozen.offered);
+    try std.testing.expectEqual(
+        served.served + moved.estimate,
+        (try base.taskStream(&destination.namespace, task, pair)).served,
     );
-    try destination.namespace.commit("test.served-stream");
     const owner = destination.owner();
-    const other = unrelatedPair(1);
+    const other = if (historical) unrelatedPair(1) else std.mem.zeroes(certification.Pair);
     owner.frozen = std.time.ns_per_s;
     try std.testing.expectEqual(null, try owner.adaptive(.{ .task = task }, other, 1, owner.now()));
     owner.frozen = owner.now() + std.time.ns_per_s;
@@ -1186,6 +1203,10 @@ test "native_certification. a destination surrenders a moved job that never ran"
     const surrendered = try owner.pairState(pair);
     try std.testing.expectEqual(0, surrendered.selected);
     try std.testing.expectEqual(1, surrendered.unchecked);
+    try std.testing.expectEqual(
+        served.served,
+        (try base.taskStream(&destination.namespace, task, pair)).served,
+    );
 }
 
 test "native_certification. a moved job sharing a running local slice's sequence still freezes" {
@@ -1240,6 +1261,51 @@ test "native_certification. a moved job sharing a running local slice's sequence
     try std.testing.expectEqual(held.selected - 1, (try owner.pairState(pair)).selected);
     base.VerifyHold.release();
     try base.awaitVerifier(service);
+}
+
+test "native_certification. a transferred account keeps sampling at the counter limit" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const target = try identity(&fixture, "adaptive-destination");
+    var placed: Placed = undefined;
+    const max = std.math.maxInt(u64);
+    var task: [16]u8 = undefined;
+    const offered = transfer: {
+        var source: Site = undefined;
+        try source.open(&fixture, "adaptive-source", false);
+        defer source.close(&fixture);
+        task = try base.submit(&source.service, std.testing.allocator, "full", base.text("x"));
+        try placed.configure(&source, target, task);
+        const ledger: certification.Ledger = .{
+            .task = task,
+            .eligible = 1,
+            .earned = 5 * std.time.ns_per_s,
+            .opportunities = max,
+            .selections = max,
+        };
+        const store = &source.namespace.store;
+        try store.begin();
+        const kind = @backingInt(certification.Kind.ledger);
+        try store.putCertification(kind, &task, std.mem.asBytes(&ledger));
+        try source.namespace.commit("test.full-ledger");
+        break :transfer try offer(&fixture, &source, task, "full.bundle");
+    };
+    var destination: Site = undefined;
+    try destination.open(&fixture, "adaptive-destination", false);
+    defer destination.close(&fixture);
+    try accept(&fixture, &placed, &destination, offered);
+    const owner = destination.owner();
+    const imported = try owner.ledger(task);
+    try std.testing.expectEqual(max, imported.opportunities);
+    try std.testing.expectEqual(max, imported.selections);
+    const key = try owner.adaptive(.{ .task = task }, any_pair, 1, owner.now()) orelse
+        return error.NoSelection;
+    const next = try owner.ledger(task);
+    try std.testing.expectEqual(certification.Id.of(key), next.outstanding);
+    try std.testing.expectEqual(1, next.reserved);
+    try std.testing.expectEqual(max, next.opportunities);
+    try std.testing.expectEqual(max, next.selections);
 }
 
 test "native_certification. a transfer grant rejects overdrawn spending with zero reserved" {
