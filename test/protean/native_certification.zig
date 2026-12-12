@@ -9033,6 +9033,51 @@ fn peerPair(index: u8) certification.Pair {
     return pair;
 }
 
+test "native_certification. shared roots stay attached until their last borrower closes" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    const frame = fixture.arena.allocator();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("borrowers"));
+    defer expectCleanup(namespace.close());
+    for ([_]bool{ true, false }) |first_leaves| {
+        var first = try fixture.open(&namespace, false);
+        var first_live = true;
+        defer if (first_live) expectCleanup(first.close(frame));
+        const host = first.certifier.?.host;
+        var second = try IdentityFixture.Service.init(
+            a,
+            std.testing.io,
+            &namespace,
+            first.assets,
+            first.application,
+            first.handlers,
+            first.profile,
+        );
+        var second_live = true;
+        defer if (second_live) expectCleanup(second.close(frame));
+        try std.testing.expectEqual(host, second.certifier.?.host);
+        const early = if (first_leaves) &first else &second;
+        const late = if (first_leaves) &second else &first;
+        try early.close(frame);
+        first_live = !first_leaves;
+        second_live = first_leaves;
+        try std.testing.expect(Certification.attached(host));
+        const pair = peerPair(if (first_leaves) 1 else 2);
+        const owner = late.certifier.?;
+        try std.testing.expect(!try owner.fenced(pair));
+        try namespace.store.begin();
+        try owner.importFence(pair, .{ .issuer = owner.keyIssuer(), .sequence = 2 });
+        try namespace.commit("test.surviving-borrower");
+        try std.testing.expect(try owner.fenced(pair));
+        try late.close(frame);
+        first_live = false;
+        second_live = false;
+        try std.testing.expect(!Certification.attached(host));
+    }
+}
+
 test "native_certification. a peer's durable fences decide another service's release" {
     const a = std.testing.allocator;
     var fixture: IdentityFixture = undefined;

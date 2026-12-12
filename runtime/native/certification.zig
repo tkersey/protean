@@ -456,10 +456,12 @@ pub const FenceView = struct {
 pub const FenceLog = struct {
     committed: ?*Certification.Fences = null,
     written: std.AutoArrayHashMapUnmanaged(Code, void) = .empty,
+    borrowers: std.AutoHashMapUnmanaged(*kosmos.Host, usize) = .empty,
 
     pub fn deinit(self: *FenceLog, a: std.mem.Allocator) void {
         if (self.committed) |committed| committed.release();
         self.written.deinit(a);
+        self.borrowers.deinit(a);
     }
 
     pub fn confirm(
@@ -493,14 +495,34 @@ pub const FenceLog = struct {
         try self.written.put(a, .of(pair), {});
     }
 
-    fn follow(
-        self: *FenceLog,
-        a: std.mem.Allocator,
-        store: *@import("store.zig").Store,
-        host: *kosmos.Host,
-    ) !void {
-        const committed = self.committed orelse try self.load(a, store);
+    fn acquire(self: *FenceLog, namespace: *Namespace, host: *kosmos.Host) !void {
+        const a = namespace.allocator;
+        const entry = try self.borrowers.getOrPut(a, host);
+        if (entry.found_existing) {
+            entry.value_ptr.* += 1;
+            return;
+        }
+        errdefer _ = self.borrowers.remove(host);
+        const committed = self.committed orelse try self.load(a, &namespace.store);
+        try Certification.attach(host, AttemptKeys.issuer(namespace));
+        errdefer detach(host);
         try Certification.follow(host, committed);
+        entry.value_ptr.* = 1;
+    }
+
+    fn release(self: *FenceLog, host: *kosmos.Host) void {
+        const count = self.borrowers.getPtr(host).?;
+        std.debug.assert(count.* > 0);
+        count.* -= 1;
+        if (count.* != 0) return;
+        _ = self.borrowers.remove(host);
+        detach(host);
+    }
+
+    fn detach(host: *kosmos.Host) void {
+        Certification.detach(host) catch |err| {
+            std.log.err("certification detach failed: {s}", .{@errorName(err)});
+        };
     }
 
     fn load(
@@ -1207,11 +1229,6 @@ pub const Owner = struct {
         io: std.Io,
         hold: bool,
     ) !Owner {
-        const issuer = AttemptKeys.issuer(namespace);
-        try Certification.attach(host, issuer);
-        errdefer Certification.detach(host) catch |err| {
-            std.log.err("certification detach failed: {s}", .{@errorName(err)});
-        };
         var self: Owner = .{
             .allocator = a,
             .namespace = namespace,
@@ -1224,11 +1241,11 @@ pub const Owner = struct {
         try io.randomSecure(&self.session);
         try io.randomSecure(&self.epoch);
         errdefer self.closing.deinit(a);
-        try namespace.fences.follow(namespace.allocator, &namespace.store, host);
         try self.importPolicies();
         try self.importClosing();
         _ = try AttemptKeys.highWater(namespace);
         self.queued = try self.count(.job);
+        try namespace.fences.acquire(namespace, host);
         return self;
     }
 
@@ -1258,9 +1275,7 @@ pub const Owner = struct {
             };
             slot.* = null;
         };
-        Certification.detach(self.host) catch |err| {
-            std.log.err("certification detach failed: {s}", .{@errorName(err)});
-        };
+        self.namespace.fences.release(self.host);
     }
 
     pub fn certifier(self: *Owner) evaluator.Certifier {
