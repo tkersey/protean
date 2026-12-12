@@ -9325,6 +9325,34 @@ test "native_certification. a format 33 namespace with a pre-epoch job row refus
     try std.testing.expectError(error.UnsupportedStateFormat, reopenedJobs(&fixture, path));
 }
 
+test "native_certification. a slice without a prepared verifier keeps its grant and cursor" {
+    var run: SliceRun = undefined;
+    try run.init("unprepared-slice");
+    defer run.deinit();
+    const owner = run.held.service.certifier.?;
+    try std.testing.expect(try fundSlice(owner));
+    const before = try owner.freezeBalance(run.job.task);
+    const right = try owner.slice(run.job);
+    owner.verifier.fail_prepare = true;
+    try std.testing.expectError(error.OutOfMemory, owner.work(.idle));
+    owner.verifier.fail_prepare = false;
+    try std.testing.expect(!owner.verifier.running());
+    try std.testing.expectEqual(run.job, try onlyJob(owner));
+    try std.testing.expectEqual(right, try owner.slice(run.job));
+    try std.testing.expectEqual(before, try owner.ledger(run.job.task));
+    owner.probe.crash = .start;
+    try std.testing.expectError(error.Crash, owner.work(.idle));
+    owner.probe.crash = null;
+    try std.testing.expect(!owner.verifier.running());
+    try std.testing.expectEqual(run.job, try onlyJob(owner));
+    try std.testing.expectEqual(right, try owner.slice(run.job));
+    try std.testing.expectEqual(before, try owner.ledger(run.job.task));
+    try run.issue();
+    try std.testing.expectEqual(right.number + 1, (try onlyJob(owner)).runs);
+    _ = try run.settled();
+    try std.testing.expectEqual(before.lost, (try owner.ledger(run.job.task)).lost);
+}
+
 test "native_certification. a probation run whose reservation never committed credits nothing" {
     const parent = std.testing.allocator;
     var held: VerifierFixture = undefined;
@@ -9340,6 +9368,11 @@ test "native_certification. a probation run whose reservation never committed cr
     defer expectCleanup(session.deinit());
     VerifyHold.arm();
     defer VerifyHold.disarm();
+    owner.verifier.fail_prepare = true;
+    try std.testing.expectError(error.OutOfMemory, service.certify());
+    owner.verifier.fail_prepare = false;
+    try std.testing.expect(!owner.verifier.running());
+    try std.testing.expectEqual(target, (try jobRow(owner, target.key)).?);
     owner.probe.crash = .start;
     try std.testing.expectError(error.Crash, service.certify());
     owner.probe.crash = null;

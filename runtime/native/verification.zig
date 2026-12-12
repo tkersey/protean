@@ -107,6 +107,7 @@ pub fn Verifications(comptime Ticket: type) type {
         stopping: std.atomic.Value(bool) = .init(false),
         jobs: [jobs_max]?*Job = @splat(null),
         refused_until: i64 = 0,
+        fail_prepare: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
 
         pub fn init(io: std.Io) Self {
             return .{ .io = io };
@@ -148,27 +149,50 @@ pub fn Verifications(comptime Ticket: type) type {
         }
 
         pub fn start(self: *Self, ticket: Ticket, input: Input) !?*Job {
+            var prepared = try self.prepare(input);
+            defer prepared.deinit();
+            return prepared.launch(ticket);
+        }
+
+        pub fn prepare(self: *Self, input: Input) !Prepared {
             assert(self.wake != null);
             const slot = for (&self.jobs) |*slot| {
                 if (slot.* == null) break slot;
             } else return error.VerifierCapacity;
             const job = try allocator.create(Job);
             errdefer allocator.destroy(job);
-            job.* = .{ .owner = self, .ticket = ticket, .input = try input.owned() };
-            job.thread = jobs.spawn(.verification, Job.run, job) catch {
-                self.refused_until = self.awake() + refused_ms;
-                return unstarted(job);
-            };
-            self.refused_until = 0;
-            slot.* = job;
-            return job;
+            if (builtin.is_test and self.fail_prepare) return error.OutOfMemory;
+            return .{ .owner = self, .slot = slot, .storage = job, .input = try input.owned() };
         }
 
-        fn unstarted(job: *Job) ?*Job {
-            job.input.deinit();
-            allocator.destroy(job);
-            return null;
-        }
+        pub const Prepared = struct {
+            owner: *Self,
+            slot: *?*Job,
+            storage: ?*Job,
+            input: Input,
+
+            pub fn deinit(prepared: *Prepared) void {
+                const job = prepared.storage orelse return;
+                prepared.input.deinit();
+                allocator.destroy(job);
+                prepared.storage = null;
+            }
+
+            pub fn launch(prepared: *Prepared, ticket: Ticket) ?*Job {
+                const owner = prepared.owner;
+                const job = prepared.storage.?;
+                assert(prepared.slot.* == null);
+                job.* = .{ .owner = owner, .ticket = ticket, .input = prepared.input };
+                job.thread = jobs.spawn(.verification, Job.run, job) catch {
+                    owner.refused_until = owner.awake() + refused_ms;
+                    return null;
+                };
+                owner.refused_until = 0;
+                prepared.storage = null;
+                prepared.slot.* = job;
+                return job;
+            }
+        };
 
         pub fn completed(self: *const Self) ?usize {
             for (self.jobs, 0..) |slot, index| if (slot) |job| {

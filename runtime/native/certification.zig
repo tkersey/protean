@@ -3528,13 +3528,16 @@ pub const Owner = struct {
         const replays = &self.namespace.replays;
         const grant = try replays.reserve(self.namespace.allocator, job.key);
         errdefer replays.release(job.key);
+        const input = self.wholeInput(key, job.pair.artifact, stored, captured, grant);
+        var prepared = try self.verifier.prepare(input);
+        defer prepared.deinit();
         var selected = job;
         try self.start(&selected);
-        const launched = try self.verifier.start(.{
+        const launched = prepared.launch(.{
             .setup = 0,
             .issued = self.now(),
             .run = .{ .probation = selected },
-        }, self.wholeInput(key, job.pair.artifact, stored, captured, grant)) orelse {
+        }) orelse {
             replays.release(job.key);
             try self.restoreProbation(selected, 0);
             return false;
@@ -3618,7 +3621,21 @@ pub const Owner = struct {
         return value;
     }
 
-    const Reservation = enum { waiting, recorded, issued };
+    const Reservation = union(enum) {
+        waiting,
+        recorded,
+        issued: struct { closed: u64, started: u64, launch: Launch },
+    };
+
+    const Launch = union(enum) {
+        local,
+        finished: runner.Finished,
+        ready: Verifier.Prepared,
+
+        fn deinit(self: *Launch) void {
+            if (self.* == .ready) self.ready.deinit();
+        }
+    };
 
     fn reserve(self: *Owner, job: *Job, right: *Slice) !Reservation {
         const store = &self.namespace.store;
@@ -3656,9 +3673,12 @@ pub const Owner = struct {
         try self.put(.job, id, job.*);
         try self.put(.adaptive_slice, id, right.*);
         try self.putLedger(value.*);
+        const started = self.cpu();
+        var launch = try self.prepareSlice(job.*, right.*, started);
+        errdefer launch.deinit();
         if (builtin.is_test and self.probe.crash == .start) return error.Crash;
         try self.namespace.commit("certification.slice");
-        return .issued;
+        return .{ .issued = .{ .closed = value.closed, .started = started, .launch = launch } };
     }
 
     fn advanceAdaptive(self: *Owner, selected: Job) !bool {
@@ -3670,20 +3690,15 @@ pub const Owner = struct {
         defer if (!issued) active.vacate();
         var job = selected;
         var right = try self.slice(job);
-        switch (try self.reserve(&job, &right)) {
+        var grant = switch (try self.reserve(&job, &right)) {
             .waiting => return false,
             .recorded => return true,
-            .issued => {},
-        }
+            .issued => |grant| grant,
+        };
+        defer grant.launch.deinit();
         if (builtin.is_test and self.probe.crash == .replay) return error.Crash;
-        const closed = (try self.loadLedger(job.task)).closed;
-        const started = self.cpu();
-        const run: Adaptive = .{ .job = job, .right = right, .closed = closed };
-        if (asynchronous) {
-            issued = try self.issueSlice(run, started);
-            return true;
-        }
-        try self.sliceOnOwner(run, started);
+        const run: Adaptive = .{ .job = job, .right = right, .closed = grant.closed };
+        issued = try self.issueSlice(run, grant.started, &grant.launch);
         return true;
     }
 
@@ -3733,17 +3748,28 @@ pub const Owner = struct {
         };
     }
 
-    fn issueSlice(self: *Owner, run: Adaptive, started: u64) !bool {
+    fn prepareSlice(self: *Owner, job: Job, right: Slice, started: u64) !Launch {
+        if (!self.verifier.asynchronous()) return .local;
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
-        const a = scratch.allocator();
-        const done = switch (try self.sliceInput(a, run.job, run.right, started)) {
+        return switch (try self.sliceInput(scratch.allocator(), job, right, started)) {
+            .finished => |done| .{ .finished = done },
+            .ready => |input| .{ .ready = try self.verifier.prepare(input) },
+        };
+    }
+
+    fn issueSlice(self: *Owner, run: Adaptive, started: u64, launch: *Launch) !bool {
+        const done = switch (launch.*) {
+            .local => {
+                try self.sliceOnOwner(run, self.cpu());
+                return false;
+            },
             .finished => |finished| finished,
-            .ready => |ready| if (try self.verifier.start(.{
+            .ready => |*prepared| if (prepared.launch(.{
                 .setup = 0,
                 .issued = self.now(),
                 .run = .{ .adaptive = run },
-            }, ready)) |launched| {
+            })) |launched| {
                 launched.ticket.setup = self.cpu() -| started;
                 return true;
             } else operational,
