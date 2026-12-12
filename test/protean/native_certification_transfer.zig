@@ -1759,6 +1759,113 @@ fn movedSettlement(mismatch: bool) !void {
     try std.testing.expect(try owner.adaptive(.{ .task = task }, any_pair, 1, owner.now()) != null);
 }
 
+fn issueNamedInspections(
+    fixture: *Fixture,
+    placed: *Placed,
+    moving: Moving,
+    decision: p.Signed(p.Decision),
+    names: []const []const u8,
+) ![]p.Signed(p.Control) {
+    const a = fixture.arena.allocator();
+    var source: Site = undefined;
+    try reopen(fixture, &source, "moving-source", &placed.source_config);
+    defer source.close(fixture);
+    const subject = moving.subject;
+    try source.service.placementApplyDecision(a, subject, decision);
+    try cannotSelect(&source, subject.task);
+    const support = @import("workspace_test_support.zig");
+    const reference = try support.workspaceRef(a, .work, subject.work.?);
+    const commands = try a.alloc(p.Signed(p.Control), names.len);
+    for (commands, names) |*command, name| {
+        const wire = try source.service.placementControl(a, name, subject.task, .{
+            .inspect = .{ .work = reference },
+        });
+        command.* = (try Wire.decodeOwned(p.Signed(p.Control), a, wire)).value;
+    }
+    return commands;
+}
+
+fn refuseMovedWork(
+    fixture: *Fixture,
+    placed: *Placed,
+    moving: Moving,
+    commands: []const p.Signed(p.Control),
+) ![]p.Signed(p.Report) {
+    const a = fixture.arena.allocator();
+    var destination: Site = undefined;
+    try reopen(fixture, &destination, "moving-destination", &placed.destination_config);
+    defer destination.close(fixture);
+    const task = moving.subject.task;
+    const work = moving.subject.work.?;
+    const support = @import("workspace_test_support.zig");
+    const eval = native.testing.evaluator;
+    defer eval.kosmosRefusals().* = .{};
+    const reports = try a.alloc(p.Signed(p.Report), commands.len);
+    for (commands, reports, 0..) |control, *report, index| {
+        if (index == 0 or index == 2) {
+            if (index == 2) try std.testing.io.sleep(.fromMilliseconds(110), .awake);
+            const remote = try destination.service.workspaceWork(a, task, work);
+            eval.kosmosRefusals().* = .{
+                .err = if (index == 0) error.Busy else error.Capacity,
+                .times = if (index == 0) 1 else 2,
+            };
+            const op = if (index == 0) "transient-refusal" else "deterministic-refusal";
+            _ = try destination.service.workspacePump(a, op, task, .{ .expected = .{
+                .work = try support.workspaceRef(a, .work, work),
+                .execution_revision = remote.value.execution_revision,
+                .control_revision = remote.value.control_revision,
+            }, .base_quantum = 1048576 });
+        }
+        const wire = try destination.service.placementExecuteControl(a, "source", control);
+        report.* = (try Wire.decodeOwned(p.Signed(p.Report), a, wire)).value;
+    }
+    return reports;
+}
+
+test "native_certification. moved work forfeits on deterministic refusal at unchanged revision" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var placed: Placed = undefined;
+    const transfer = try offerWork(&fixture, &placed);
+    const decision = try acceptWork(&fixture, &placed, transfer);
+    const moving = transfer.moving;
+    const task = moving.subject.task;
+    const names = [_][]const u8{ "transient-check", "repeat-check", "deterministic-check" };
+    const commands = try issueNamedInspections(&fixture, &placed, moving, decision, &names);
+    const reports = try refuseMovedWork(&fixture, &placed, moving, commands);
+    const transient_state = reports[0].value.work_state.?;
+    const settled_state = reports[2].value.work_state.?;
+    try std.testing.expectEqual(
+        transient_state.execution_revision,
+        settled_state.execution_revision,
+    );
+    try std.testing.expectEqual(
+        p.ObservedAttempt{ .open = .{
+            .issuer = moving.key.issuer,
+            .sequence = moving.key.sequence,
+        } },
+        transient_state.observed_attempt.?,
+    );
+    try std.testing.expectEqual(p.ObservedAttempt.none, settled_state.observed_attempt.?);
+    var source: Site = undefined;
+    try reopen(&fixture, &source, "moving-source", &placed.source_config);
+    defer source.close(&fixture);
+    const owner = source.owner();
+    try source.service.placementApplyReport(a, task, p.controlId(commands[0].value), reports[0]);
+    try cannotSelect(&source, task);
+    try std.testing.expectEqual(moving.key, (try owner.ledger(task)).outstanding);
+    try source.service.placementApplyReport(a, task, p.controlId(commands[2].value), reports[2]);
+    try std.testing.expectEqual(null, try owner.selection(task));
+    try std.testing.expect((try owner.ledger(task)).outstanding.empty());
+    try std.testing.expectEqual(@as(u64, 0), (try owner.ledger(task)).reserved);
+    try source.service.placementApplyReport(a, task, p.controlId(commands[1].value), reports[1]);
+    try std.testing.expectEqual(null, try owner.selection(task));
+    owner.frozen = owner.now() + 100 * std.time.ns_per_s;
+    try std.testing.expect(try owner.adaptive(.{ .task = task }, any_pair, 1, owner.now()) != null);
+}
+
 const DeferredCase = enum { start, request };
 
 fn deferredWork(fixture: *base.DeferredQuestion, case: DeferredCase) ![32]u8 {

@@ -425,10 +425,65 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     false,
                     true,
                 ),
+                .observed_attempt = try placementObservedAttempt(
+                    self,
+                    a,
+                    value.subject,
+                    observed_work.value,
+                ),
             };
             var lifecycle = observed;
             lifecycle.observer_active = activeObserver(self, observed_work.value);
             return lifecycle;
+        }
+        fn placementObservedAttempt(
+            self: *Self,
+            a: std.mem.Allocator,
+            subject: @import("../placement.zig").Subject,
+            work: @import("../workspace_state.zig").Work,
+        ) !?@import("../placement.zig").ObservedAttempt {
+            if (work.outer_operation) |pending| if (pending.attempt) |attempt|
+                return .{ .open = .{ .issuer = attempt.issuer, .sequence = attempt.sequence } };
+            if (work.guard) |guard| if (guard.reference_operation) |pending|
+                if (pending.attempt) |attempt|
+                    return .{ .open = .{ .issuer = attempt.issuer, .sequence = attempt.sequence } };
+            const stages = @import("request_stage.zig");
+            const staged = stages.load(a, store(self), .{
+                .task = subject.task,
+                .work = subject.work,
+            }) catch |err| return if (err == error.PrivateStageUnavailable) null else err;
+            if (staged) |found| {
+                var held = found;
+                defer held.deinit();
+                if (held.value.key) |key|
+                    return .{ .open = .{ .issuer = key.issuer, .sequence = key.sequence } };
+            }
+            return .none;
+        }
+        fn placementCurrentWorkState(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            control: @import("../placement.zig").Control,
+            report: @import("../placement.zig").Report,
+        ) !?@import("../placement.zig").WorkState {
+            const journal = @import("../placement_journal.zig");
+            const work_id = control.subject.work orelse return null;
+            const observed = report.work_state orelse return null;
+            var executor = try journal.custody(store(self), a, .{
+                .task = task_id,
+                .work = work_id,
+            }) orelse return null;
+            defer executor.deinit();
+            if (executor.value.phase != .away or
+                !contracts.eql(report.executor, executor.value.owner) or
+                report.custody_epoch != executor.value.epoch) return null;
+            var controller = try journal.custody(store(self), a, .{ .task = task_id }) orelse
+                return null;
+            defer controller.deinit();
+            if (!contracts.eql(control.controller, controller.value.owner) or
+                control.controller_epoch != controller.value.epoch) return null;
+            return observed;
         }
         pub fn placementFollowExecutor(
             self: *Self,
@@ -524,10 +579,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             try journal.putControl(store(self), a, saved.value);
-            if (self.certifier) |owner| try owner.reconcileRemoteSelection(.{
+            if (self.certifier) |owner| if (try placementCurrentWorkState(
+                self,
+                a,
+                task_id,
+                control,
+                report.value,
+            )) |observed| try owner.reconcileRemoteWork(.{
                 .task = task_id,
                 .work = control.subject.work,
-            });
+            }, observed);
             try self.namespace.commit("placement.acknowledge-control");
             if (wake) {
                 claim(self, task_id);

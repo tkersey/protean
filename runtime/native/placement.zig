@@ -119,6 +119,10 @@ pub const Control = struct {
     cleanup_request: ?u64 = null,
     parent_stopped: bool = false,
 };
+pub const ObservedAttempt = union(enum) {
+    none,
+    open: struct { issuer: u64, sequence: u64 },
+};
 /// Signed lifecycle facts from the current executor. These are observations;
 /// they carry no local continuation, value reference, or environmental grant.
 pub const WorkState = struct {
@@ -131,6 +135,7 @@ pub const WorkState = struct {
     explicitly_parked: bool = false,
     park_complete: bool = false,
     observer_active: bool = false,
+    observed_attempt: ?ObservedAttempt = null,
 
     pub fn parkSettled(self: WorkState) bool {
         return !self.observer_active and self.cancellation == null and

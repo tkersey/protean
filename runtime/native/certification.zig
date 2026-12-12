@@ -2263,7 +2263,20 @@ pub const Owner = struct {
         defer remote.deinit();
         const latest = remote.latest orelse return true;
         const observed = latest.value.report.?.value.work_state.?;
-        return observed.execution_revision <= held.value.execution_revision;
+        return remoteHoldsSelection(observed, held.value.execution_revision, key);
+    }
+
+    fn remoteHoldsSelection(
+        observed: @import("placement.zig").WorkState,
+        held_revision: u64,
+        key: Id,
+    ) bool {
+        if (observed.execution_revision > held_revision) return false;
+        const status = observed.observed_attempt orelse return true;
+        return switch (status) {
+            .none => false,
+            .open => |open| open.issuer == key.issuer and open.sequence == key.sequence,
+        };
     }
 
     fn stagedSelection(self: *Owner, subject: Subject, key: Id) !bool {
@@ -2275,10 +2288,36 @@ pub const Owner = struct {
         return contracts.eql(held.value.key, @as(?Id, key));
     }
 
-    pub fn reconcileRemoteSelection(self: *Owner, subject: Subject) !void {
+    pub fn reconcileRemoteWork(
+        self: *Owner,
+        subject: Subject,
+        observed: @import("placement.zig").WorkState,
+    ) !void {
+        const item = subject.work orelse return;
         const chosen = try self.selection(subject.task) orelse return;
-        if (!chosen.forSubject(subject) or try self.live(subject.task, chosen)) return;
-        try self.forfeit(subject.task, chosen);
+        if (!chosen.forSubject(subject)) return;
+        if (self.namespace.custody.contains(custodyId(chosen.key.toKey()))) return;
+        const store = &self.namespace.store;
+        const Work = @import("workspace_state.zig").Work;
+        var held = try parkRecord(
+            Work,
+            "workspace_work",
+            store,
+            self.allocator,
+            item,
+            subject.task,
+        ) orelse {
+            if (!try self.stagedSelection(subject, chosen.key))
+                try self.forfeit(subject.task, chosen);
+            return;
+        };
+        defer held.deinit();
+        const guard = held.value.guard;
+        const local = opens(held.value.outer_operation, chosen.key) or
+            (guard != null and opens(guard.?.reference_operation, chosen.key)) or
+            try self.stagedSelection(subject, chosen.key);
+        if (!local or !remoteHoldsSelection(observed, held.value.execution_revision, chosen.key))
+            try self.forfeit(subject.task, chosen);
     }
 
     fn parkRecord(
