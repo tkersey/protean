@@ -65,19 +65,33 @@ pub const Job = struct {
     fn exchange(self: *Job) !Result {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const connection = try self.slot.open(
+        const reused = self.slot.connected();
+        var connection = try self.slot.open(
             self.allocator,
             self.io,
             self.peer,
             &self.cancelled,
         );
-        defer self.slot.finish();
-        try self.reconcile(arena.allocator(), connection);
+        var retain = false;
+        defer self.slot.finishRetaining(retain);
+        self.reconcile(arena.allocator(), connection) catch |err| {
+            if (!reused or err != error.PeerDisconnected) return err;
+            connection = try self.slot.reopen(
+                self.allocator,
+                self.io,
+                self.peer,
+                &self.cancelled,
+            );
+            try self.reconcile(arena.allocator(), connection);
+        };
         var input = try contracts.decodeOwned(Input, arena.allocator(), self.owned_input);
         defer input.deinit();
         return switch (input.value) {
             .move => |move| .{ .decision = self.transfer(connection, move) catch |err| {
-                if (err == error.PeerBusy) return .{ .deferred = move.offer.value.intent.subject };
+                if (err == error.PeerBusy) {
+                    retain = true;
+                    return .{ .deferred = move.offer.value.intent.subject };
+                }
                 return err;
             } },
             .withdraw => |offer| withdrawn: {
@@ -302,7 +316,10 @@ test "staged placement keeps one peer across turns and releases it after the las
     try std.testing.expect(next.connection.?.staged.remove(one));
     next.finish();
     try std.testing.expect(next.connection.?.staged.remove(two));
-    next.finish();
+    next.finishRetaining(true);
+    try std.testing.expect(next.connection != null);
+    next.connection.?.usable = false;
+    next.finishRetaining(true);
     try std.testing.expect(next.connection == null);
     next.release();
 }

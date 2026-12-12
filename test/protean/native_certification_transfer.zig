@@ -1359,6 +1359,50 @@ fn movedJobArbitration(historical: bool) !void {
     );
 }
 
+test "native_certification. service credit near u64 saturation preserves exact arbitration" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    var placed: Placed = undefined;
+    const frozen = try freezeQueued(&fixture, &placed, 0);
+    const moved = frozen.before.job;
+    const task = frozen.before.task;
+    var destination: Site = undefined;
+    try destination.open(&fixture, "saturated-destination", false);
+    defer destination.close(&fixture);
+    const pair = moved.pair.toPair();
+    const initial: u64 = std.math.maxInt(u64) - 5;
+    const legacy_len = @offsetOf(certification.Stream, "served_high");
+    const seeded: certification.Stream = .{ .task = task, .pair = moved.pair, .served = initial };
+    const decoded = try certification.Stream.fromRow(std.mem.asBytes(&seeded)[0..legacy_len]);
+    try std.testing.expectEqual(@as(u128, initial), decoded.totalServed());
+    const store = &destination.namespace.store;
+    try store.begin();
+    try store.putCertification(
+        @backingInt(certification.Kind.adaptive_stream),
+        &certification.Stream.id(task, pair),
+        std.mem.asBytes(&seeded)[0..legacy_len],
+    );
+    try destination.namespace.commit("test.saturated-legacy-stream");
+    try accept(&fixture, &placed, &destination, frozen.offered);
+    const expected_added: u128 = @as(u128, initial) + moved.estimate;
+    try std.testing.expectEqual(
+        expected_added,
+        (try base.taskStream(&destination.namespace, task, pair)).totalServed(),
+    );
+    const owner = destination.owner();
+    const other = unrelatedPair(1);
+    owner.frozen = std.time.ns_per_s;
+    try std.testing.expectEqual(null, try owner.adaptive(.{ .task = task }, other, 1, owner.now()));
+    owner.frozen = owner.now() + std.time.ns_per_s;
+    _ = try owner.adaptive(.{ .task = task }, other, 1, owner.now()) orelse
+        return error.MovedJobKept;
+    const restored = try base.taskStream(&destination.namespace, task, pair);
+    try std.testing.expectEqual(@as(u128, initial), restored.totalServed());
+    try std.testing.expectEqual(initial, restored.served);
+    try std.testing.expectEqual(@as(u64, 0), restored.served_high);
+}
+
 test "native_certification. a moved job sharing a running local slice's sequence still freezes" {
     const a = std.testing.allocator;
     var fixture: Fixture = undefined;

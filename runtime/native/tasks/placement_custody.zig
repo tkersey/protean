@@ -613,15 +613,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const offer = try placementOffer(self, a, subject, peer_name, path);
             const slot = try self.placement_peers.claim(self.allocator, peer.site);
             defer slot.release();
-            const connection = try slot.open(self.allocator, self.io, peer, null);
+            const reused = slot.connected();
+            var connection = try slot.open(self.allocator, self.io, peer, null);
             defer slot.finish();
             const prepared = try Transport.placementPreparedNotice(self, a);
-            const noticed = try connection.reconcilePrepared(
+            const noticed = connection.reconcilePrepared(
                 a,
                 prepared.notice,
                 prepared.transfer,
                 null,
-            );
+            ) catch |err| blk: {
+                if (!reused or err != error.PeerDisconnected) return err;
+                connection = try slot.reopen(self.allocator, self.io, peer, null);
+                break :blk try connection.reconcilePrepared(
+                    a,
+                    prepared.notice,
+                    prepared.transfer,
+                    null,
+                );
+            };
             try Transport.placementNoticed(self, a, noticed);
             const decision = try connection.transfer(a, offer, path);
             try placementApplyDecision(self, a, subject, decision);

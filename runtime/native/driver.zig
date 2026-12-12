@@ -1834,6 +1834,15 @@ pub const Driver = opaque {
     pub fn omission(self: *Driver) ?Omission {
         return self.storage().attempt.omission();
     }
+    pub fn carryDropped(self: *Driver, saved: Omission) !void {
+        const owner = self.storage();
+        std.debug.assert(owner.attempt == .none);
+        if (saved.dropped == null or owner.owned == null) return;
+        const pair = (try self.pairOf()) orelse return;
+        var carried = saved;
+        carried.pair = pair;
+        owner.attempt = .of(carried);
+    }
     pub fn revise(self: *Driver, revision: u64) void {
         if (self.storage().owned) |*owned| owned.revision = revision;
     }

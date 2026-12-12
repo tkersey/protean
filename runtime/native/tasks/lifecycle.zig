@@ -452,7 +452,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var control = try contracts.decodeOwned(data.invocation.Control, a, root_control);
             defer control.deinit();
             const dropped = if (operation.omission) |report| report.dropped else null;
-            if (dropped == null or !try Refusals.fencedOperation(self, operation)) {
+            const fenced = try Refusals.fencedOperation(self, operation);
+            if (dropped == null or !fenced) {
                 try store(self).begin();
                 defer store(self).rollback();
                 try Controller.putRootOperation(self, a, .{
@@ -474,6 +475,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .realization_revision = value.realization_revision,
                 .driver = .{ .root = root },
             });
+            if (dropped != null and fenced) try root.driverOf().carryDropped(operation.omission.?);
             try root.begin(.{ .control = control.value, .quantum = operation.guest_quantum });
             self.active.?.root_control = root_control;
             self.active.?.root_quantum = operation.guest_quantum;

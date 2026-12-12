@@ -740,6 +740,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .root_cut_ready = ready,
                 .root_quantum = if (value.outer_operation) |pending| pending.guest_quantum else 0,
             });
+            if (value.outer_operation) |pending| if (!driver.advancing())
+                if (pending.omission) |saved| try driver.carryDropped(saved);
             return driver;
         }
         pub fn pumpControllerResidual(

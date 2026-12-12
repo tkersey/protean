@@ -408,6 +408,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .outer_operation = if (value.outer_operation) |pending| pending.capsule else null,
                 .driver = .{ .work = driver },
             });
+            if (value.outer_operation) |pending| if (!driver.advancing())
+                if (pending.omission) |saved| try driver.carryDropped(saved);
             return driver;
         }
         fn workspaceResultValue(

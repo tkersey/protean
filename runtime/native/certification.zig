@@ -465,17 +465,51 @@ pub const Stream = extern struct {
     clock: [16]u8 = @splat(0),
     observed_at: u64 = 0,
     gap: u64 = 0,
+    served_high: u64 = 0,
 
     pub const Address = [16 + @sizeOf(Code)]u8;
+    const legacy_size = @offsetOf(Stream, "served_high");
+
+    pub fn fromRow(raw: []const u8) !Stream {
+        if (raw.len == @sizeOf(Stream)) return decode(Stream, raw);
+        if (raw.len != legacy_size) return error.CorruptState;
+        var out: Stream = std.mem.zeroes(Stream);
+        @memcpy(std.mem.asBytes(&out)[0..legacy_size], raw);
+        return out;
+    }
 
     pub fn id(task: state.TaskId, pair: Pair) Address {
         const code: Code = .of(pair);
         return task ++ std.mem.asBytes(&code).*;
     }
 
+    pub fn totalServed(self: Stream) u128 {
+        return (@as(u128, self.served_high) << 64) | @as(u128, self.served);
+    }
+
+    pub fn creditServed(self: *Stream, delta: u64) void {
+        self.setServed(self.totalServed() +| delta);
+    }
+
+    pub fn debitServed(self: *Stream, delta: u64) bool {
+        const total = self.totalServed();
+        if (total < delta) return false;
+        self.setServed(total - delta);
+        return true;
+    }
+
+    pub fn saturatingDebitServed(self: *Stream, delta: u64) void {
+        self.setServed(self.totalServed() -| delta);
+    }
+
+    fn setServed(self: *Stream, total: u128) void {
+        self.served = @truncate(total);
+        self.served_high = @truncate(total >> 64);
+    }
+
     fn serviceOrder(left: *const Stream, right: *const Stream) std.math.Order {
-        const lhs = @as(u128, left.served) * @max(1, right.eligible);
-        const rhs = @as(u128, right.served) * @max(1, left.eligible);
+        const lhs = @as(u192, left.totalServed()) * @max(1, right.eligible);
+        const rhs = @as(u192, right.totalServed()) * @max(1, left.eligible);
         if (lhs != rhs) return std.math.order(lhs, rhs);
         return std.mem.order(u8, std.mem.asBytes(&left.pair), std.mem.asBytes(&right.pair));
     }
@@ -2114,7 +2148,7 @@ pub const Owner = struct {
         const bytes = try self.body(.adaptive_stream, &id, self.allocator) orelse
             return .{ .task = task, .pair = .of(pair) };
         defer self.allocator.free(bytes);
-        const value = try decode(Stream, bytes);
+        const value = try Stream.fromRow(bytes);
         if (!contracts.eql(Stream.id(value.task, value.pair.toPair()), id))
             return error.CorruptState;
         return value;
@@ -2187,7 +2221,7 @@ pub const Owner = struct {
             .free => {},
         }
         var chosen = window.row;
-        chosen.served +|= estimate;
+        chosen.creditServed(estimate);
         chosen.target = 0;
         chosen.selections +|= 1;
         try self.putStream(chosen);
@@ -2363,11 +2397,9 @@ pub const Owner = struct {
                 active.row
             else
                 try self.storedStream(Stream.id(value.task, pair), value.task, pair);
-            if (previous.served < job.estimate or value.reserved != job.estimate) return .busy;
-            previous.served -= job.estimate;
-            const service = if (candidate.served == 0) 0 else candidate.served +| estimate;
+            if (value.reserved != job.estimate or !previous.debitServed(job.estimate)) return .busy;
             var bid = candidate;
-            bid.served = service;
+            if (bid.totalServed() != 0) bid.creditServed(estimate);
             if (bid.serviceOrder(&previous) != .lt) return .busy;
             return .{ .exchange = .{ .job = job, .stream = previous } };
         }
@@ -2397,10 +2429,10 @@ pub const Owner = struct {
         if (!job.unstarted()) return;
         const pair = job.pair.toPair();
         var row = try self.storedStream(Stream.id(job.task, pair), job.task, pair);
-        row.served = switch (direction) {
-            .arrive => row.served +| job.estimate,
-            .leave => row.served -| job.estimate,
-        };
+        switch (direction) {
+            .arrive => row.creditServed(job.estimate),
+            .leave => row.saturatingDebitServed(job.estimate),
+        }
         try self.putStream(row);
     }
 

@@ -272,6 +272,10 @@ pub const Slot = struct {
     claimed: bool = false,
     connection: ?Connection = null,
 
+    pub fn connected(self: *const Slot) bool {
+        return if (self.connection) |*held| held.alive() else false;
+    }
+
     pub fn open(
         self: *Slot,
         a: std.mem.Allocator,
@@ -280,16 +284,39 @@ pub const Slot = struct {
         cancelled: ?*const std.atomic.Value(bool),
     ) !*Connection {
         std.debug.assert(self.claimed);
+        if (self.connection) |*held| if (!held.alive()) {
+            held.deinit();
+            self.connection = null;
+        };
         if (self.connection == null)
             self.connection = try Connection.openCancelable(a, io, peer, cancelled);
         self.connection.?.cancelled = cancelled;
         return &self.connection.?;
     }
 
+    pub fn reopen(
+        self: *Slot,
+        a: std.mem.Allocator,
+        io: std.Io,
+        peer: p.Peer,
+        cancelled: ?*const std.atomic.Value(bool),
+    ) !*Connection {
+        std.debug.assert(self.claimed);
+        if (self.connection) |*held| {
+            held.deinit();
+            self.connection = null;
+        }
+        return self.open(a, io, peer, cancelled);
+    }
+
     pub fn finish(self: *Slot) void {
+        self.finishRetaining(false);
+    }
+
+    pub fn finishRetaining(self: *Slot, retain: bool) void {
         const wire = if (self.connection) |*held| held else return;
         wire.cancelled = null;
-        if (wire.usable and wire.staged.count() != 0) return;
+        if (wire.usable and (retain or wire.staged.count() != 0)) return;
         wire.deinit();
         self.connection = null;
     }
@@ -380,6 +407,26 @@ pub const Connection = struct {
             peer.native_build,
         )) return error.InvalidPeer;
         return result;
+    }
+
+    pub fn alive(self: *const Connection) bool {
+        if (!self.usable or self.start != self.end) return false;
+        const stdin_fd = (self.child.stdin orelse return false).handle;
+        const stdout_fd = (self.child.stdout orelse return false).handle;
+        var descriptors = [2]c.struct_pollfd{
+            .{ .fd = stdin_fd, .events = c.POLLOUT, .revents = 0 },
+            .{ .fd = stdout_fd, .events = c.POLLIN, .revents = 0 },
+        };
+        for (0..8) |_| {
+            const n = c.poll(&descriptors, descriptors.len, 0);
+            if (n < 0 and std.c.errno(n) == .INTR) continue;
+            if (n < 0) return false;
+            const bad = c.POLLERR | c.POLLHUP | c.POLLNVAL;
+            if (descriptors[0].revents & bad != 0) return false;
+            if (descriptors[1].revents & (c.POLLIN | bad) != 0) return false;
+            return true;
+        }
+        return false;
     }
 
     pub fn deinit(self: *Connection) void {
@@ -731,4 +778,50 @@ test "notice staging buffers preserve snapshot binding across retries and reject
     try std.testing.expectError(error.InvalidTransfer, buffers.outboundChunk(site, second, 0));
     try std.testing.expectError(error.InvalidTransfer, buffers.outboundChunk(other, first, 0));
     try std.testing.expectError(error.InvalidTransfer, buffers.outboundChunk(site, first, 17));
+}
+
+test "retained peer connection detects exit and finishRetaining preserves usable slot" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var child = try @import("spawn.zig").child(io, .{
+        .argv = &.{ "/bin/sleep", "60" },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .inherit,
+    });
+    var owned_child = true;
+    errdefer if (owned_child) {
+        _ = stopChild(&child, io);
+    };
+    var peers: Peers = .{};
+    defer peers.deinit(a);
+    const site = std.mem.zeroes(p.Site);
+    const slot = try peers.claim(a, site);
+    defer slot.release();
+    const frame = try a.alloc(u8, 1);
+    slot.connection = .{
+        .allocator = a,
+        .io = io,
+        .child = child,
+        .channel = .{ .argv = &.{}, .remote_name = "peer" },
+        .site = site,
+        .frame = frame,
+    };
+    owned_child = false;
+    try std.testing.expect(slot.connected());
+    slot.finishRetaining(true);
+    try std.testing.expect(slot.connection != null);
+    try std.testing.expect(slot.connected());
+    _ = c.kill(slot.connection.?.child.id.?, c.SIGKILL);
+    var observed_dead = false;
+    for (0..50) |_| {
+        if (!slot.connected()) {
+            observed_dead = true;
+            break;
+        }
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(observed_dead);
+    slot.finishRetaining(false);
+    try std.testing.expect(slot.connection == null);
 }

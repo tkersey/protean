@@ -16841,6 +16841,9 @@ const S6cDrop = enum {
     pair_change,
     pair_change_refusal,
     unpaired_refusal,
+    fenced_paired_publish,
+    fenced_paired_refusal,
+    fenced_paired_transient,
 };
 
 const S6cOmitted = struct {
@@ -16886,14 +16889,21 @@ fn s6cCarried(fixture: *ControllerMicroprogressFixture, case: S6cDrop) !S6cDropp
     clearInjections();
     var row = try rootRow(&fixture.namespace, fixture.frame, id);
     const carried = row.pending.?.omission.?;
-    const changed = case == .pair_change or case == .pair_change_refusal;
+    const fenced = case == .fenced_paired_publish or
+        case == .fenced_paired_refusal or case == .fenced_paired_transient;
+    const changed = case == .pair_change or case == .pair_change_refusal or fenced;
     if (changed) {
-        row.pending.?.omission.?.pair.code = @splat(0x5c);
+        if (fenced) {
+            row.pending.?.omission.?.pair.compiler = @splat(0x5c);
+        } else {
+            row.pending.?.omission.?.pair.code = @splat(0x5c);
+        }
         const store = &fixture.namespace.store;
         try store.begin();
         const RootOperation = native.testing.state.RootOperation;
         try store.putTurnRecord(RootOperation, "root_operation", row.id, id, row);
         try fixture.namespace.commit("test.s6c-pair-change");
+        if (fenced) try fencePair(fixture, row.pending.?.omission.?.pair);
     }
     if (case == .restart) try restartOwner(fixture);
     if (case == .unpaired_refusal) {
@@ -16901,8 +16911,9 @@ fn s6cCarried(fixture: *ControllerMicroprogressFixture, case: S6cDrop) !S6cDropp
         const prepared = fixture.service.roots.source().prepared;
         try support.requireUnpairedReference(&fixture.service, prepared);
     }
-    if (case != .restart) evaluator.kosmos_refusals = .{
-        .err = if (case == .pair_change_refusal or case == .unpaired_refusal)
+    if (case != .restart and case != .fenced_paired_publish) evaluator.kosmos_refusals = .{
+        .err = if (case == .pair_change_refusal or case == .unpaired_refusal or
+            case == .fenced_paired_refusal)
             error.Capacity
         else
             error.Busy,
@@ -16915,6 +16926,37 @@ fn s6cCarried(fixture: *ControllerMicroprogressFixture, case: S6cDrop) !S6cDropp
         .bytes = carried.dropped.?.bytes,
         .pair = if (changed) carried.pair else null,
     };
+}
+
+fn s6cCheckFencedRefusal(
+    fixture: *ControllerMicroprogressFixture,
+    id: [16]u8,
+    expected_pair: native.certification.Pair,
+) !void {
+    const row = try rootRow(&fixture.namespace, fixture.frame, id);
+    try std.testing.expectEqual(null, row.pending);
+    try std.testing.expect(row.floor != null);
+    const cut_pair = row.cut.?.pair orelse return error.MissingCutPair;
+    try std.testing.expect(contracts.eql(cut_pair.artifact, expected_pair.artifact));
+    try std.testing.expect(contracts.eql(cut_pair.compiler, expected_pair.compiler));
+    try std.testing.expect(contracts.eql(cut_pair.code, expected_pair.code));
+    try fixture.service.validateWorkspace(fixture.frame, id);
+}
+
+fn s6cCheckUnpairedRefusal(
+    fixture: *ControllerMicroprogressFixture,
+    id: [16]u8,
+    dropped: S6cDropped,
+    omitted: S6cOmitted,
+) !void {
+    const row = try rootRow(&fixture.namespace, fixture.frame, id);
+    try std.testing.expectEqual(null, row.cut.?.pair);
+    try std.testing.expectEqual(0, omitted.rows);
+    const pending = row.pending orelse return error.MissingPendingTurn;
+    const saved = pending.omission orelse return error.MissingOmission;
+    try std.testing.expect(contracts.eql(dropped.key.?, saved.dropped.?.key));
+    try std.testing.expectEqual(dropped.bytes.?, saved.dropped.?.bytes);
+    try fixture.service.validateWorkspace(fixture.frame, id);
 }
 
 fn s6cDropCase(case: S6cDrop) !void {
@@ -16936,6 +16978,9 @@ fn s6cDropCase(case: S6cDrop) !void {
         .pair_change,
         .pair_change_refusal,
         .unpaired_refusal,
+        .fenced_paired_publish,
+        .fenced_paired_refusal,
+        .fenced_paired_transient,
         => try s6cCarried(&fixture, case),
     };
     const id = dropped.id;
@@ -16950,28 +16995,31 @@ fn s6cDropCase(case: S6cDrop) !void {
         .slot_key, .fresh => try std.testing.expectEqual(0, omitted.rows),
         .unpaired_refusal => {
             try std.testing.expectEqual(.publication_refused, settled.blocker.?);
-            const row = try rootRow(&fixture.namespace, fixture.frame, id);
-            try std.testing.expectEqual(null, row.cut.?.pair);
-            try std.testing.expectEqual(0, omitted.rows);
-            const pending = row.pending orelse return error.MissingPendingTurn;
-            const saved = pending.omission orelse return error.MissingOmission;
-            try std.testing.expect(contracts.eql(dropped.key.?, saved.dropped.?.key));
-            try std.testing.expectEqual(dropped.bytes.?, saved.dropped.?.bytes);
-            try fixture.service.validateWorkspace(fixture.frame, id);
+            try s6cCheckUnpairedRefusal(&fixture, id, dropped, omitted);
         },
-        .capacity, .pair_change_refusal => {
+        .capacity, .pair_change_refusal, .fenced_paired_refusal => {
             try std.testing.expectEqual(.publication_refused, settled.blocker.?);
             try std.testing.expectEqual(1, omitted.rows);
             try std.testing.expectEqual(.refusal, omitted.outcome.?);
             const key = dropped.key orelse held.?.key.toKey();
             try std.testing.expect(contracts.eql(key, omitted.key.?));
+            if (case == .fenced_paired_refusal)
+                try s6cCheckFencedRefusal(&fixture, id, dropped.pair.?);
         },
-        .continuing, .slot_report, .restart, .pair_change => {
+        .continuing,
+        .slot_report,
+        .restart,
+        .pair_change,
+        .fenced_paired_publish,
+        .fenced_paired_transient,
+        => {
             try std.testing.expectEqual(1, settled.execution_revision);
             try std.testing.expectEqual(1, omitted.rows);
             try std.testing.expectEqual(.publication, omitted.outcome.?);
             const key = dropped.key orelse held.?.key.toKey();
             try std.testing.expect(contracts.eql(key, omitted.key.?));
+            if (case == .fenced_paired_publish or case == .fenced_paired_transient)
+                try fixture.service.validateWorkspace(fixture.frame, id);
         },
     }
     if (dropped.pair) |pair| try std.testing.expect(contracts.eql(pair, omitted.pair.?));

@@ -345,8 +345,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         } else return error.InvalidArchive;
                     } else if (!ctx.execution_changed and
                         !state.Blocker.certification(ctx.actual.blocker) and ctx.prior != null and
-                        ctx.prior.?.outer_operation != null)
+                        ctx.prior.?.outer_operation != null and !try ctx.clearedFenced(ctx.prior.?))
                         return error.InvalidArchive;
+                }
+
+                fn clearedFenced(ctx: *@This(), before: state.WorkPublication) !bool {
+                    if (ctx.actual.blocker != .publication_refused or
+                        ctx.item.outer_operation != null or
+                        before.outer_operation == null) return false;
+                    var original = try ctx.observation(before);
+                    defer original.deinit();
+                    const previous = original.value.work.outer_operation orelse return false;
+                    return contracts.eql(previous.capsule, before.outer_operation.?) and
+                        try Refusals.fencedOperation(ctx.self, previous);
                 }
 
                 fn fencedRestart(
@@ -676,8 +687,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const refused = ctx.actual.blocker == .publication_refused;
                     const deferred = ctx.actual.blocker == .certification_deferred;
                     const turn = if (refused or deferred) before.outer_operation else null;
+                    const ok_turn = contracts.eql(ctx.item.outer_operation, turn) or
+                        (refused and try ctx.clearedFenced(before));
                     if (!state.Blocker.held(ctx.actual.blocker) or ctx.execution_changed or
-                        !contracts.eql(ctx.item.outer_operation, turn) or
+                        !ok_turn or
                         ctx.actual.delivery != before.control.delivery) return false;
                     ctx.cut_rule = if (refused) .refused else .carried;
                     ctx.expected.blocker = ctx.actual.blocker;

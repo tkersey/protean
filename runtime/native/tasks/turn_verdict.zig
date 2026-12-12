@@ -440,6 +440,33 @@ pub fn abandon(task: *state.Task, turn: Turn) !void {
     }
 }
 
+fn floorOfTurn(turn: Turn) ?u64 {
+    return switch (turn) {
+        .root => |row| row.floor,
+        .residual => |row| row.floor,
+        .work => |row| row.floor,
+        .succession => null,
+    };
+}
+
+fn clearPending(turn: Turn, next_floor: ?u64) void {
+    switch (turn) {
+        .root => |row| {
+            row.floor = next_floor;
+            row.pending = null;
+        },
+        .residual => |row| {
+            row.floor = next_floor;
+            row.outer_operation = null;
+        },
+        .work => |row| {
+            row.floor = next_floor;
+            row.outer_operation = null;
+        },
+        .succession => {},
+    }
+}
+
 fn settle(turn: Turn, record: state.CutRecord, settlement: ?evaluator.Settlement) void {
     switch (turn) {
         .root => |row| row.pending = settledTurn(record, row.pending),
@@ -1225,6 +1252,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const v, var record = Verdict.refusal(prior, value, cancel);
             if (record.class == .transient and record.pair == null)
                 record.pair = try livePair(self, turn.pending());
+            if (turn.pending()) |pending| if (record.class != .transient and
+                try fencedOperation(self, pending))
+            {
+                const dropped = if (pending.omission) |report| report.dropped != null else false;
+                if (record.pair != null or !dropped)
+                    clearPending(turn, try floorOf(self, a, floorOfTurn(turn), pending));
+            };
             if (turn != .succession)
                 record.at = try stampTurn(self, a, record.at, turn.pending(), revision_now);
             settle(turn, record, value.settlement);
