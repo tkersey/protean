@@ -4008,6 +4008,19 @@ fn readvance(service: *OwnerService, scratch: std.mem.Allocator, parked: Parked)
 }
 
 fn pumpWork(service: *OwnerService, scratch: std.mem.Allocator, work: native.workspace.Work) !void {
+    const until = std.Io.Clock.awake.now(service.io).toMilliseconds() + 5_000;
+    while (service.runnableWaits(.{ .task = work.task, .work = work.id })) {
+        if (std.Io.Clock.awake.now(service.io).toMilliseconds() >= until) return error.TestTimeout;
+        try service.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try pumpWorkNow(service, scratch, work);
+}
+
+fn pumpWorkNow(
+    service: *OwnerService,
+    scratch: std.mem.Allocator,
+    work: native.workspace.Work,
+) !void {
     const revisions = .{ work.execution_revision, work.control_revision };
     const operation = try std.fmt.allocPrint(scratch, "pump-{d}-{d}", revisions);
     _ = service.workspacePump(scratch, operation, work.task, .{
@@ -9524,6 +9537,50 @@ fn parkedPair(parked: Parked) certification.Pair {
     };
 }
 
+fn expectWorkWait(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    prior: native.workspace.Work,
+    work: native.workspace.Work,
+) !void {
+    const items = service.runnable.items(.subject);
+    const index = for (items, 0..) |item, index| {
+        if (contracts.eql(item.task, work.task) and item.work != null and
+            contracts.eql(item.work.?, work.id)) break index;
+    } else return error.WorkNotScheduled;
+    const deadline = service.runnable.items(.until)[index];
+    try std.testing.expect(deadline > 0);
+    service.runnable.items(.until)[index] = std.math.maxInt(i96);
+    try pumpWorkNow(service, a, prior);
+    try std.testing.expectError(error.Overloaded, pumpWorkNow(service, a, work));
+    try std.testing.expectError(error.Overloaded, service.workspaceControl(
+        a,
+        "early-advance",
+        work.task,
+        work.id,
+        work.execution_revision,
+        work.control_revision,
+        .advance,
+    ));
+    try std.testing.expectError(error.Overloaded, service.workspaceRequestCut(
+        a,
+        "early-cut",
+        work.task,
+        .{
+            .expected = .{
+                .work = try workspace_support.workspaceRef(a, .work, work.id),
+                .execution_revision = work.execution_revision,
+                .control_revision = work.control_revision,
+            },
+            .level = .outer_execution,
+        },
+    ));
+    const after = (try service.workspaceWork(a, work.task, work.id)).value;
+    try std.testing.expect(contracts.eql(work, after));
+    try std.testing.expectEqual(std.math.maxInt(i96), service.runnable.items(.until)[index]);
+    service.runnable.items(.until)[index] = deadline;
+}
+
 test "native_certification. T-B7 a sliced work's transient refusal retries from its parked state" {
     const parent = std.testing.allocator;
     var owned: Owned = undefined;
@@ -9550,6 +9607,7 @@ test "native_certification. T-B7 a sliced work's transient refusal retries from 
     try std.testing.expectEqual(.transient, refused.cut.?.class.?);
     try std.testing.expect(contracts.eql(held.outer_operation, refused.outer_operation));
     try std.testing.expectEqual(held.execution_revision, refused.execution_revision);
+    try expectWorkWait(&service, scratch, held, refused);
     const after = try owner.pairState(parkedPair(parked));
     try std.testing.expectEqual(before.ordinal, after.ordinal);
     try std.testing.expectEqual(before.refusals, after.refusals);

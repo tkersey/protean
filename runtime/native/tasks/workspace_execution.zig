@@ -1036,6 +1036,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var work = try runtimeWork(self, a, task_id, command.expected);
             defer work.deinit();
             if (work.value.terminal()) return error.InvalidState;
+            try Refusals.requireWorkReady(self, &work.value);
             try Refusals.admit(self, a, &parent.value, .{ .work = &work.value }, .{});
             if (workspaceParentStopped(self, parent.value) and
                 work.value.cancellation == null) return error.InvalidState;

@@ -997,6 +997,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return error.PublicationRefused;
         }
 
+        pub fn requireWorkReady(self: *Self, row: *const workspace.Work) !void {
+            if (row.cut == null) return;
+            if (Scheduling.waiting(self, .{ .task = row.task, .work = row.id }))
+                return error.Overloaded;
+        }
+
         pub fn admit(
             self: *Self,
             a: std.mem.Allocator,

@@ -460,6 +460,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.control_revision != expected_control)
                 return error.StaleRevision;
             if (value.terminal()) return error.InvalidState;
+            if (command == .advance) try Refusals.requireWorkReady(self, &value);
             if (command != .park) try Refusals.admit(
                 self,
                 a,
