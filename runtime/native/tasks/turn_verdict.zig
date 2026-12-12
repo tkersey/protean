@@ -1297,12 +1297,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             value: state.Task,
         ) !?contracts.Decoded(state.ControllerSuccession) {
+            var saved = try pendingBoot(self, a, value) orelse return null;
+            errdefer saved.deinit();
+            if (try reopenTurn(self, a, value, .{ .succession = &saved.value })) return saved;
+            saved.deinit();
+            return null;
+        }
+
+        fn pendingBoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: state.Task,
+        ) !?contracts.Decoded(state.ControllerSuccession) {
             const id = value.controller_succession orelse return null;
             const Succession = state.ControllerSuccession;
             var saved =
                 try Records.record(self, Succession, a, "controller_succession", id, value.id);
-            errdefer saved.deinit();
-            if (try reopenTurn(self, a, value, .{ .succession = &saved.value })) return saved;
+            if (saved.value.phase == .preparing) return saved;
             saved.deinit();
             return null;
         }
@@ -1401,10 +1412,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
 
         pub fn gateResume(self: *Self, a: std.mem.Allocator, value: *state.Task) !void {
-            if (value.controller_succession) |id| {
-                const Succession = state.ControllerSuccession;
-                var boot =
-                    try Records.record(self, Succession, a, "controller_succession", id, value.id);
+            if (try pendingBoot(self, a, value.*)) |saved_boot| {
+                var boot = saved_boot;
                 defer boot.deinit();
                 try admit(self, a, value, .{ .succession = &boot.value }, .{});
             }

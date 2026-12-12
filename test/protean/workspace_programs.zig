@@ -17249,6 +17249,7 @@ pub const ReconstructionCase = enum {
     boot_refused,
     boot_refused_deterministic,
     boot_refused_reopen,
+    boot_resumed_ready,
     boot_refused_cancel,
     boot_refused_lift,
     residual_outer,
@@ -17325,6 +17326,10 @@ test "WORK-C07 a controller boot's deterministic refusal fails its succession wi
 
 test "WORK-C07 a blocked boot resumes, counts reopens and reports its refusal" {
     try reconstructionContinuity(null, .boot_refused_reopen);
+}
+
+test "WORK-C07 a completed boot keeps its history without counting another reopen" {
+    try reconstructionContinuity(null, .boot_resumed_ready);
 }
 
 test "WORK-C07 a cancelled blocked boot aborts and clears its blocker" {
@@ -20226,6 +20231,7 @@ fn bootRefusedCase(scenario: ReconstructionCase) bool {
         .boot_refused,
         .boot_refused_deterministic,
         .boot_refused_reopen,
+        .boot_resumed_ready,
         .boot_refused_cancel,
         .boot_refused_lift,
         => true,
@@ -20295,6 +20301,7 @@ fn reconstructionBootRefused(fixture: anytype, frame: std.mem.Allocator, current
     try std.testing.expect(!fixture.namespace.store.fenced);
     switch (fixture.scenario) {
         .boot_refused_reopen => try reconstructionBootReopens(fixture, frame, id),
+        .boot_resumed_ready => try resumeReadyBoot(fixture, frame, id),
         .boot_refused_cancel => try reconstructionBootCancel(fixture, frame, id),
         .boot_refused_lift => try reconstructionBootLift(fixture, frame, id),
         else => {},
@@ -20361,6 +20368,38 @@ fn expectBlockedBoot(
     try std.testing.expectEqualStrings(name, native.json.get(shown, "error").?.string);
     try std.testing.expectEqualStrings(class, native.json.get(shown, "class").?.string);
     try std.testing.expectEqualStrings(count, native.json.get(shown, "count").?.string);
+}
+
+fn resumeReadyBoot(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
+    const service = fixture.service;
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    const limit = native.testing.turn_verdict.limit;
+    for (1..limit) |count| {
+        var task = try service.task(frame, fixture.task);
+        defer task.deinit();
+        const operation = try std.fmt.allocPrint(frame, "resume-preparing-{d}", .{count});
+        _ = try service.resumeTask(frame, operation, fixture.task, task.value.revision);
+        const row = try reconstructionRecord(Succession, fixture, frame, kind, id);
+        try std.testing.expectEqual(.preparing, row.phase);
+        try std.testing.expectEqual(count, row.cut.?.reopens);
+    }
+    native.evaluator.kosmosRefusals().* = .{};
+    for (0..4096) |_| {
+        _ = try service.pump(frame);
+        const row = try reconstructionRecord(Succession, fixture, frame, kind, id);
+        if (row.phase == .preparing) continue;
+        try std.testing.expectEqual(.ready, row.phase);
+        try std.testing.expect(row.boot != null);
+        try std.testing.expectEqual(limit - 1, row.cut.?.reopens);
+        var task = try service.task(frame, fixture.task);
+        defer task.deinit();
+        _ = try service.resumeTask(frame, "resume-ready", fixture.task, task.value.revision);
+        const ready = try reconstructionRecord(Succession, fixture, frame, kind, id);
+        try std.testing.expect(contracts.eql(row.cut, ready.cut));
+        try std.testing.expect(contracts.eql(row.boot, ready.boot));
+        return;
+    } else return error.UnfinishedControllerBoot;
 }
 
 fn reconstructionBootReopens(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
@@ -24381,6 +24420,7 @@ fn reconstructionExecutionOwner(placement_owner: anytype) !void {
         .boot_refused,
         .boot_refused_deterministic,
         .boot_refused_reopen,
+        .boot_resumed_ready,
         .boot_refused_cancel,
         .boot_refused_lift,
         => return error.UnheldControllerBoot,
