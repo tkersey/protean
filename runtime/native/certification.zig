@@ -2281,7 +2281,7 @@ pub const Owner = struct {
                 break :unpaired .incomplete;
             },
             .mismatch => mismatch: {
-                try self.reject(verdict, held.pair);
+                try self.reject(held.key, held.pair, verdict);
                 break :mismatch .mismatch;
             },
         };
@@ -2573,7 +2573,7 @@ pub const Owner = struct {
         const a = self.namespace.allocator;
         const next = try replays.settle(a, pending.key, pending.pair, finished.output);
         if (next == .decided and ruling(next.decided) == .mismatch)
-            try self.reject(next.decided, pending.pair);
+            try self.reject(pending.key, pending.pair, next.decided);
         if (!try self.currentStage(pending)) {
             replays.forget(.of(pending.key));
             self.stale_holds += 1;
@@ -2741,8 +2741,15 @@ pub const Owner = struct {
         return self.cpu() -| started;
     }
 
-    fn reject(self: *Owner, verdict: Verdict, pair: Pair) !void {
-        try Certification.fence(self.host, verdict);
+    fn latchMismatch(self: *Owner, key: Key, pair: Pair, verdict: Verdict) !void {
+        if (ruling(verdict) != .mismatch or !matchesAttempt(verdict, key, pair))
+            return error.InvalidState;
+        if (key.issuer == self.keyIssuer()) return Certification.fence(self.host, verdict);
+        try Certification.importFence(self.host, pair);
+    }
+
+    fn reject(self: *Owner, key: Key, pair: Pair, verdict: Verdict) !void {
+        try self.latchMismatch(key, pair, verdict);
         if (!self.quiescent()) return error.InvalidState;
         const store = &self.namespace.store;
         try store.begin();
@@ -3501,7 +3508,7 @@ pub const Owner = struct {
         };
         const pair = job.pair.toPair();
         if (ruling(verdict) != .mismatch or !matchesAttempt(verdict, job.key.toKey(), pair)) return;
-        try self.reject(verdict, pair);
+        try self.reject(job.key.toKey(), pair, verdict);
     }
 
     const SliceInput = union(enum) { finished: runner.Finished, ready: verification.Input };
@@ -3606,7 +3613,7 @@ pub const Owner = struct {
         switch (output) {
             .verdict => |verdict| {
                 if (ruling(verdict) == .mismatch)
-                    try Certification.importFence(self.host, job.pair.toPair());
+                    try self.latchMismatch(key, job.pair.toPair(), verdict);
                 const credit = value.closed == closed;
                 const compared: Compared = .{ .verdict = verdict, .cost = job.spent };
                 try self.dispose(&pair, job.*, compared, credit);
@@ -3715,7 +3722,7 @@ pub const Owner = struct {
 
     fn finish(self: *Owner, job: Job, compared: Compared) !void {
         if (compared.verdict) |known| if (ruling(known) == .mismatch)
-            try Certification.fence(self.host, known);
+            try self.latchMismatch(job.key.toKey(), job.pair.toPair(), known);
         if (builtin.is_test) if (self.probe.crash == .verdict) return error.Crash;
         const store = &self.namespace.store;
         try store.begin();

@@ -1393,6 +1393,7 @@ fn settleMovedWork(
     placed: *Placed,
     moving: Moving,
     commands: [2]p.Signed(p.Control),
+    mismatch: bool,
 ) ![2]p.Signed(p.Report) {
     const a = fixture.arena.allocator();
     var destination: Site = undefined;
@@ -1410,12 +1411,22 @@ fn settleMovedWork(
                 .execution_revision = remote.value.execution_revision,
                 .control_revision = remote.value.control_revision,
             }, .base_quantum = 1048576 });
-            const jobs = try destination.owner().jobs(a);
+            const owner = destination.owner();
+            try std.testing.expect(owner.keyIssuer() != moving.key.issuer);
+            const jobs = try owner.jobs(a);
             try std.testing.expectEqual(1, jobs.len);
             try std.testing.expectEqual(moving.key, jobs[0].key);
+            if (mismatch) owner.probe.verdict = base.mismatched;
+            defer owner.probe.verdict = null;
             try std.testing.expectEqual(1, try base.drain(&destination.service));
-            const coverage = try destination.owner().pairState(moving.pair);
-            try std.testing.expectEqual(1, coverage.agreements);
+            const coverage = try owner.pairState(moving.pair);
+            try std.testing.expectEqual(@as(u64, @intFromBool(!mismatch)), coverage.agreements);
+            try std.testing.expectEqual(mismatch, try owner.fenced(moving.pair));
+            try std.testing.expectEqual(mismatch, coverage.fenced != 0);
+            if (mismatch) {
+                try std.testing.expectEqual(moving.key.issuer, coverage.witness.issuer);
+                try std.testing.expectEqual(moving.key.sequence, coverage.witness.sequence);
+            }
         }
         const wire = try destination.service.placementExecuteControl(a, "source", control);
         report.* = (try Wire.decodeOwned(p.Signed(p.Report), a, wire)).value;
@@ -1426,6 +1437,14 @@ fn settleMovedWork(
 }
 
 test "native_certification. moved work keeps its selection until its signed settlement" {
+    try movedSettlement(false);
+}
+
+test "native_certification. moved work fences mismatches under the original attempt" {
+    try movedSettlement(true);
+}
+
+fn movedSettlement(mismatch: bool) !void {
     var fixture: Fixture = undefined;
     try fixture.init(std.testing.allocator, &.{});
     defer fixture.deinit();
@@ -1436,7 +1455,7 @@ test "native_certification. moved work keeps its selection until its signed sett
     const moving = transfer.moving;
     const task = moving.subject.task;
     const commands = try issueInspections(&fixture, &placed, moving, decision);
-    const reports = try settleMovedWork(&fixture, &placed, moving, commands);
+    const reports = try settleMovedWork(&fixture, &placed, moving, commands, mismatch);
     var source: Site = undefined;
     try reopen(&fixture, &source, "moving-source", &placed.source_config);
     defer source.close(&fixture);

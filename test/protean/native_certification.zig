@@ -369,7 +369,7 @@ pub fn flipMarker(record: []u8) void {
     record[at] ^= 1;
 }
 
-fn mismatched(verdict: certification.Verdict) certification.Verdict {
+pub fn mismatched(verdict: certification.Verdict) certification.Verdict {
     return switch (verdict) {
         .agreement => |agreed| .{ .mismatch = .{
             .key = agreed.key,
