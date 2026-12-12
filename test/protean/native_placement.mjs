@@ -6,6 +6,37 @@ import {mkdirSync, readFileSync, writeFileSync, readdirSync} from 'node:fs';
 import {join} from 'node:path';
 import {deployment} from './native_deployment.mjs';
 import {ProteanClient} from '../support/stdio-client.mts';
+import {decodeSchema, encodeSchema, encodeValue} from '../support/values.mjs';
+import {readArchive} from './native_archive.mjs';
+import {assertTransferOrigin, reapedTransport} from './runtime_placement_fixture.mjs';
+
+function checkTransferGrants(bytes, transfer) {
+  const settled = readArchive(bytes).grant;
+  assert.equal(settled.length, 3);
+  assert.deepEqual(settled[0], transfer);
+  const start = 32 + bytes.readUInt32LE(8) + bytes.readUInt32LE(12);
+  const body = bytes.subarray(start + bytes.readUInt32LE(20));
+  const schema = decodeSchema(bytes.subarray(start + 4, start + 4 + bytes.readUInt32LE(start)));
+  const fields = schema.types[schema.root].product;
+  const [, u64,,,, id] = schema.types[fields[1]].product;
+  const selection = schema.types.push({product: [id, u64, fields[0]]}) - 1;
+  fields.push(schema.types.push({sum: [schema.types[fields[2]].sum[0], selection]}) - 1);
+  const descriptor = encodeSchema(schema), prefix = Buffer.from(bytes.subarray(0, start + 4));
+  prefix.writeUInt32LE(descriptor.length, start);
+  const key = [33n, 4n], none = {tag: 0, value: null};
+  const ledger = [settled[1][0], 10n, 0n, 10n, 0n, key, 0n, 1n, 0n, 2n, 1n, 0n, 0n];
+  const pending = selection => {
+    const payload = encodeValue(schema, [transfer, ledger, none, selection]);
+    prefix.writeUInt32LE(4 + descriptor.length + payload.length, 20);
+    return readArchive(Buffer.concat([prefix, descriptor, payload, body])).grant;
+  };
+  for (const [hasWork, work] of [[0n, Array(32).fill(0)], [1n, Array(32).fill(9)]]) {
+    const choice = {tag: 1, value: [key, hasWork, work]};
+    assert.deepEqual(pending(choice), [transfer, ledger, none, choice]);
+  }
+  assert.throws(() => pending(none), assert.AssertionError);
+  assert.throws(() => pending({tag: 1, value: [[33n, 5n], 1n, transfer]}), assert.AssertionError);
+}
 
 const app = deployment(process.argv[2], 'protean');
 const realization = process.argv[3] ? ['--kosmos-realization', process.argv[3]] : [];
@@ -64,6 +95,7 @@ try {
   await request(active, 'freeze', move);
   const outgoing = join(source.spool, `outgoing-${hex(transfer)}.par`);
   const offer = await request(active, 'offer', {subject, peer: 'destination', path: outgoing});
+  checkTransferGrants(readFileSync(outgoing), transfer);
   await active.close(); active = null;
   active = await launch(destination);
   await assert.rejects(request(active, 'stage', {peer: 'source', offer, offset: '0', bytes: ''}),
@@ -77,7 +109,9 @@ try {
   assert.deepEqual(readdirSync(source.spool), []);
   assert.deepEqual(readdirSync(destination.spool), []);
   assert.deepEqual(await request(active, 'move', move), decision, 'duplicate source transfer returns the committed signed decision');
-  assert.equal((await request(active, 'status', subject)).phase, 'away');
+  const away = await request(active, 'status', subject);
+  assert.equal(away.phase, 'away');
+  await assertTransferOrigin(destination, away, reapedTransport);
   await assert.rejects(active.call('task.resume', {client_operation_id: 'stale-source', task_id: submitted.task_id, expected_revision: cut.control}), error => error.data?.kind === 'StateConflict');
   await active.close(); active = null;
   writeFileSync(join(source.spool, `outgoing-${hex(transfer)}.par`), 'interrupted source retirement', {mode: 0o600});
@@ -87,6 +121,7 @@ try {
   active = await launch(destination);
   const acquired = await request(active, 'status', subject);
   assert.equal(acquired.phase, 'local');
+  await assertTransferOrigin(destination, acquired, active);
   assert.deepEqual(acquired.owner, destination.identity.site);
   assert.equal(acquired.epoch, '1');
   const carried = await request(active, 'cut', subject);

@@ -8,7 +8,7 @@ import {createInterface} from 'node:readline';
 import {createHash} from 'node:crypto';
 import {isUtf8} from 'node:buffer';
 import {ProteanClient} from '../../test/support/stdio-client.mts';
-import {readArchive} from '../../test/protean/native_archive.mjs';
+import {readArchive, workspaceWork} from '../../test/protean/native_archive.mjs';
 import {decodeSchema, decodeValue} from '../../test/support/values.mjs';
 import {contract} from '../../test/protean/adaptive_capture_checks.mjs';
 import {createCorpus, createOnlineCorpus, gradeReport, gradeOnlineAnswers, combineOnlineGrading,
@@ -89,8 +89,9 @@ function guardCosts(archive) {
       const work = Buffer.from(publication[0]).toString('hex'), guard = publication[12];
       if (guard.tag === 0) { previous.delete(work); continue; }
       const value = guard.value;
+      assert.equal(value.length, 15);
       const id = Buffer.from(value[0][0]).toString('hex');
-      const current = {id, reference: Number(value[10]), candidate: Number(value[11])};
+      const current = {id, reference: Number(value[11]), candidate: Number(value[12])};
       const prior = previous.get(work);
       const continuing = prior?.id === id && value[2] !== 0n;
       if (continuing) assert(current.reference >= prior.reference && current.candidate >= prior.candidate);
@@ -181,7 +182,7 @@ export function workspaceMetrics(archive, application) {
     if (kind === 30) stats.controller_trials++;
     if (kind !== 27) continue;
     const succession = decodeValue(archive.schemas.get('controller_succession'), archive.object(reference));
-    assert.equal(succession.length, 23);
+    assert.equal(succession.length, 24);
     if (succession[17] === 2) stats.controller_adoptions++;
     if ([3, 4, 5, 6].includes(succession[17])) stats.rejected_adoptions++;
     if (succession[14].tag === 1) conversions.add(Buffer.from(succession[14].value).toString('hex'));
@@ -286,16 +287,15 @@ export function workspaceMetrics(archive, application) {
       stats.candidate_artifacts++;
     }
     if (kind === 9) {
-      const work = decodeValue(archive.schemas.get('workspace_work'), archive.object(reference));
-      assert.equal(work[0], 3);
-      assert.equal(work.length, 40);
-      stats.work_items++; stats.native_publication_nanoseconds += Number(work[35]);
-      if (conversions.has(Buffer.from(work[1]).toString('hex'))) stats.conversion_publication_nanoseconds += Number(work[35]);
-      stats.checkpoint_publications += Number(work[21]);
-      stats.current_checkpoint_bytes += Number(work[18][1]);
-      for (const ref of [work[11].tag === 1 ? work[11].value : null, work[12].tag === 1 ? work[12].value[1] : null, work[13].tag === 1 ? work[13].value[0] : null])
+      const work = workspaceWork(decodeValue(archive.schemas.get('workspace_work'), archive.object(reference)));
+      const elapsed = Number(work.native_publication_nanoseconds);
+      stats.work_items++; stats.native_publication_nanoseconds += elapsed;
+      if (conversions.has(digestHex(work.id))) stats.conversion_publication_nanoseconds += elapsed;
+      stats.checkpoint_publications += Number(work.execution_revision);
+      stats.current_checkpoint_bytes += Number(work.checkpoint[1]);
+      for (const ref of [work.runtime_capsule, work.runtime_trace?.[1], work.outer_operation?.[0]])
         if (ref) runtimeCapsules.set(Buffer.from(ref[0]).toString('hex'), Number(ref[1]));
-      if (work[29].tag === 1) stats.result_bytes += Number(work[29].value[1]);
+      if (work.result) stats.result_bytes += Number(work.result[1]);
     }
     if (kind !== 4) continue;
     const attempt = attempts.get(Buffer.from(id).toString('hex'));
@@ -742,11 +742,10 @@ export function decodeRecurrenceObservation(observation, schemas) {
       assert.equal(raw.length, 13);
       value = {id: raw[0], task: raw[1]};
     } else if (row.kind === 'workspace_work') {
-      assert.equal(raw.length, 40); assert.equal(raw[0], 3);
-      value = {id: raw[1], task: raw[2], program: raw[8], input: reference(raw[16]),
-        outcome_kind: ['progressed', 'yielded', 'requested', 'completed', 'failed', 'cancelled'][raw[20]],
-        result: reference(optional(raw[29])), result_value: reference(optional(raw[30])),
-        observer_inputs: optional(raw[36]) ? [reference(optional(raw[36])[3]), reference(optional(raw[36])[6])] : []};
+      const work = workspaceWork(raw);
+      value = {id: work.id, task: work.task, program: work.program, input: reference(work.input),
+        outcome_kind: work.outcome_kind, result: reference(work.result), result_value: reference(work.result_value),
+        observer_inputs: work.observer ? [reference(work.observer[3]), reference(work.observer[6])] : []};
     } else {
       assert.equal(raw.length, row.kind === 'workspace_value' ? 5 : 4);
       value = {id: raw[0], task: raw[1], artifact: reference(raw[2]), description: {}};

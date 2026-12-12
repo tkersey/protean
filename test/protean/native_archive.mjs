@@ -8,6 +8,55 @@ const hash = bytes => createHash('sha256').update(bytes).digest();
 const key = reference => Buffer.from(reference[0]).toString('hex');
 const taskFields = ['id', 'application_id', 'input_schema_id', 'output_schema_id', 'failure_schema_id', 'message_schema_id', 'principal', 'tenant', 'profile_id', 'profile', 'resources', 'image', 'controller', 'controller_epoch', 'controller_interaction', 'controller_succession', 'runtime_identity', 'input', 'checkpoint', 'outcome', 'outcome_kind', 'current_occurrence', 'revision', 'execution_revision', 'schedule', 'cancellation', 'cancellation_applied', 'blocker', 'result', 'client_result', 'result_artifact', 'event_floor', 'event_high', 'next_message', 'messages', 'inference_attempts', 'inference_request_bytes', 'inference_output_tokens', 'evidence_bytes', 'controller_runtime', 'realization_revision', 'observers_present', 'observer_heads'];
 
+const outcomes = ['progressed', 'yielded', 'requested', 'completed', 'failed', 'cancelled'];
+const optional = field => field.tag === 1 ? field.value : null;
+
+export function workspaceWork(raw) {
+  assert.equal(raw.length, 41);
+  assert.equal(raw[0], 3);
+  const outcome_kind = outcomes[raw[21]];
+  assert(outcome_kind);
+  return {
+    id: raw[1], task: raw[2], delegation: optional(raw[5]), program: raw[8],
+    runtime_capsule: optional(raw[11]), runtime_trace: optional(raw[12]), outer_operation: optional(raw[13]),
+    input: raw[17], input_value: optional(raw[18]), checkpoint: raw[19], outcome_kind,
+    execution_revision: raw[22], result: optional(raw[30]), result_value: optional(raw[31]),
+    native_publication_nanoseconds: raw[36], observer: optional(raw[37]),
+  };
+}
+
+function readGrant(frame) {
+  const size = frame.readUInt32LE(0);
+  assert(size <= frame.length - 4);
+  const grant = decodeValue(decodeSchema(frame.subarray(4, 4 + size)), frame.subarray(4 + size));
+  assert(grant.length === 3 || grant.length === 4);
+  const [, ledger, selected, pending] = grant;
+  assert.equal(ledger.length, 13);
+  const [, earned, spent, reserved, lost, outstanding, closed, eligible,,, selections] = ledger;
+  assert(spent + reserved <= earned && lost <= spent && closed <= 1n && eligible <= 1n);
+  assert(selected.tag === 0 || selected.tag === 1);
+  if (grant.length === 4) {
+    assert.equal(selected.tag, 0);
+    assert.equal(pending.tag, 1);
+    assert.equal(pending.value.length, 3);
+    const [id, hasWork, work] = pending.value;
+    assert.deepEqual(id, outstanding);
+    assert(id[0] > 0n && id[1] > 0n && eligible === 1n && selections > 0n);
+    assert.equal(work.length, 32);
+    assert(hasWork === 1n || (hasWork === 0n && work.every(byte => byte === 0)));
+  } else if (selected.tag === 0) {
+    assert.equal(outstanding[1], 0n);
+    assert.equal(reserved, 0n);
+  } else {
+    assert.equal(selected.value.length, 5);
+    const [job, slice] = selected.value;
+    assert(outstanding[1] > 0n);
+    assert.deepEqual(job[0], outstanding);
+    assert.deepEqual(slice[1], outstanding);
+  }
+  return grant;
+}
+
 export function readArchive(bytes) {
   const grantLength = bytes.readUInt32LE(20);
   assert.equal(bytes.subarray(0, 8).toString(), grantLength ? 'AGNX0002' : 'AGNX0001');
@@ -24,11 +73,7 @@ export function readArchive(bytes) {
   const transport = [...references];
   let grant = null;
   if (grantLength) {
-    const frame = bytes.subarray(offset, offset + grantLength);
-    const size = frame.readUInt32LE(0);
-    assert(size <= frame.length - 4);
-    grant = decodeValue(decodeSchema(frame.subarray(4, 4 + size)), frame.subarray(4 + size));
-    assert.equal(grant.length, 3);
+    grant = readGrant(bytes.subarray(offset, offset + grantLength));
     const selected = grant[2];
     if (selected.tag === 1) {
       const [,, evidence, cursor, origin] = selected.value;
