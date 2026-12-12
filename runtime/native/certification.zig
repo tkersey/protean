@@ -976,6 +976,7 @@ const Probe = struct {
     kill: bool = false,
     cpu_limit: ?u64 = null,
     setup: u64 = 0,
+    cursor_cpu: u64 = 0,
     completed_cursor: bool = false,
     slice_cost: u64 = 0,
     child_cpu: ?u64 = null,
@@ -3804,7 +3805,7 @@ pub const Owner = struct {
             return .{ .finished = incomplete(key, .capture) };
         const cursor = try self.body(.adaptive_cursor, id, a) orelse "";
         if (cursor.len != right.cursor_bytes) return .{ .finished = incomplete(key, .restore) };
-        if (builtin.is_test) burnSetup(self, started);
+        if (builtin.is_test) self.burnCpu(started, self.probe.setup);
         const setup = self.cpu() -| started;
         const execution_ns = right.nanoseconds -| runner.accounting_margin -| setup;
         const cpu_us = execution_ns / std.time.ns_per_us;
@@ -3834,10 +3835,10 @@ pub const Owner = struct {
         };
     }
 
-    fn burnSetup(self: *Owner, started: u64) void {
-        if (self.probe.setup == 0) return;
+    fn burnCpu(self: *Owner, started: u64, duration: u64) void {
+        if (duration == 0) return;
         var spin: u64 = 0;
-        while (self.cpu() -| started < self.probe.setup) spin +%= 1;
+        while (self.cpu() -| started < duration) spin +%= 1;
         std.mem.doNotOptimizeAway(spin);
     }
 
@@ -3874,8 +3875,8 @@ pub const Owner = struct {
                 .{ .verdict = .{ .incomplete = .{ .key = key, .reason = .origin } } },
             .retry, .cursor => settled,
         };
-        try self.storeOutput(id, right, output);
-        const cost = sliceCost(job.charged, result, parent);
+        const storage = try self.storeOutput(id, right, output);
+        const cost = sliceCost(job.charged, result, parent +| storage);
         const overrun = cost -| job.charged;
         value.spent -= job.charged - (cost - overrun);
         const covered = @min(overrun, value.available());
@@ -3899,7 +3900,6 @@ pub const Owner = struct {
             .retry, .cursor => {
                 try self.put(.pair, std.mem.asBytes(&pair.pair), pair);
                 try self.put(.job, id, job.*);
-                try self.put(.adaptive_slice, id, right.*);
             },
         }
         try self.putLedger(value.*);
@@ -3928,13 +3928,15 @@ pub const Owner = struct {
         return if (hung) @max(charged, observed) else observed;
     }
 
-    fn storeOutput(self: *Owner, id: []const u8, right: *Slice, output: runner.Output) !void {
+    fn storeOutput(self: *Owner, id: []const u8, right: *Slice, output: runner.Output) !u64 {
+        const started = self.cpu();
         const store = &self.namespace.store;
         switch (output) {
             .cursor => |cursor| {
                 right.authorized_cursor = cursor.digest;
                 right.cursor_bytes = cursor.bytes.len;
                 try store.putCertification(@backingInt(Kind.adaptive_cursor), id, cursor.bytes);
+                if (builtin.is_test) self.burnCpu(started, self.probe.cursor_cpu);
                 right.nanoseconds = runner.minimum_charge;
                 right.stalls = 0;
             },
@@ -3949,6 +3951,8 @@ pub const Owner = struct {
                     try store.deleteCertification(@backingInt(kind), id);
             },
         }
+        if (output != .verdict) try self.put(.adaptive_slice, id, right.*);
+        return self.cpu() -| started;
     }
 
     fn start(self: *Owner, job: *Job) !void {

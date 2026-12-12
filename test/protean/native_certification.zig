@@ -2867,6 +2867,33 @@ test "native_certification. an independently killed slice keeps its grant" {
     try expectBudget(owner, adaptive_subject);
 }
 
+test "native_certification. the replay debit includes the owner CPU storing its cursor" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("cursor-cpu"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    const selected = try enqueueSteps(&namespace, &service);
+    const before = try owner.pairState(selected.pair.toPair());
+    const elapsed = 20 * std.time.ns_per_ms;
+    owner.probe.cursor_cpu = elapsed;
+    var turn: Funded = .{};
+    try std.testing.expect(try fundedWork(owner, .idle, &turn));
+    const charged = try onlyJob(owner);
+    try std.testing.expect((try owner.slice(charged)).cursor_bytes > 0);
+    try std.testing.expect(charged.spent - turn.paid >= owner.probe.slice_cost + elapsed);
+    const balance = try owner.ledger(charged.task);
+    try std.testing.expectEqual(charged.spent, balance.spent + balance.overrun);
+    try std.testing.expect(balance.spent + balance.reserved <= balance.earned);
+    const after = try owner.pairState(charged.pair.toPair());
+    const total = after.replay_nanoseconds - before.replay_nanoseconds;
+    try std.testing.expectEqual(charged.spent - selected.spent, total);
+}
+
 test "native_certification. a slice's parent setup is charged inside its debit" {
     const a = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
