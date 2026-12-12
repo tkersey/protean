@@ -20793,7 +20793,9 @@ fn reconstructionBlockedCleanup(fixture: anytype, frame: std.mem.Allocator, id: 
         const after = (try service.task(frame, fixture.task)).value;
         const blocked, const revision, _ = try blockedCleanups(service, fixture.task, frame, id);
         if (blocked != 0) {
-            try std.testing.expect(revision > before.revision and revision <= after.revision);
+            try std.testing.expect(step == .progressed);
+            try std.testing.expectEqual(before.revision + 1, revision);
+            try std.testing.expectEqual(revision, after.revision);
             try std.testing.expectEqual(1, try eventsAt(service, fixture.task, revision));
             break;
         }
@@ -20820,6 +20822,8 @@ fn reconstructionBlockedCleanup(fixture: anytype, frame: std.mem.Allocator, id: 
     const recorded = (try blockedCleanups(service, fixture.task, frame, id))[2].?;
     const verdicts = native.testing.turn_verdict;
     try std.testing.expect(try verdicts.cleanupRecorded(recorded, held, held.cut.?));
+    const lifted = verdicts.under(held.cut, held.cut.?.premises, true);
+    try std.testing.expect(!try verdicts.cleanupRecorded(recorded, held, lifted));
     var moved = held.cut.?;
     moved.premises[0] +%= 1;
     try std.testing.expect(!try verdicts.cleanupRecorded(recorded, held, moved));

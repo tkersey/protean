@@ -292,6 +292,7 @@ pub fn cleanupRecorded(
     residual: state.ControllerResidual,
     record: state.CutRecord,
 ) !bool {
+    if (!refuses(record)) return false;
     var buffer: [256]u8 = undefined;
     const marker = std.fmt.bufPrint(
         &buffer,
@@ -1553,10 +1554,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             residual: state.ControllerResidual,
             issued: anytype,
         ) !bool {
-            _ = issued catch |err| {
-                if (err != error.PublicationRefused) return err;
-                try cleanupBlocked(self, a, parent, residual);
-                return false;
+            _ = issued catch |err| switch (err) {
+                error.UnsettledOccurrence => return false,
+                error.PublicationRefused => try cleanupBlocked(self, a, parent, residual),
+                else => return err,
             };
             return true;
         }
