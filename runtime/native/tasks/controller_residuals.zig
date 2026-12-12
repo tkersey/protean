@@ -614,32 +614,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (saved.value.execution_revision != active.execution_revision)
                 return error.CorruptState;
             const driver = active.driver.work;
-            const capsule = switch (try driver.retainCapsule(residualProvenance(saved.value))) {
-                .ok => |bytes| bytes,
+            const provenance = residualProvenance(saved.value);
+            const retained = switch (try driver.retainOperation(self.allocator, provenance)) {
+                .ok => |image| image,
                 .refused => |refused| return refused,
             };
-            const attempt = switch (try driver.copyAttempt(self.allocator)) {
-                .ok => |copied| copied,
-                .refused => |refused| return refused,
-            };
-            defer if (attempt) |held| self.allocator.free(held.record);
+            defer retained.deinit(self.allocator);
+            const capsule = retained.capsule;
+            const attempt = retained.attempt();
             const dependencies = try capsuleDependencies(a, capsule);
             defer a.free(dependencies);
-            const code = switch (try driver.runtimeBytes(a)) {
-                .ok => |bytes| bytes,
-                .refused => |refused| return refused,
-            };
-            defer a.free(code);
             try store(self).begin();
             defer store(self).rollback();
-            _ = try store(self).putObject(code);
+            _ = try store(self).putObject(retained.code);
             saved.value.outer_operation = .{
                 .capsule = try store(self).putObject(capsule),
                 .dependencies = .{ .items = dependencies },
                 .control = try store(self).putObject(active.root_control.?),
                 .guest_quantum = active.root_quantum,
                 .attempt = if (attempt) |held| try self.certifier.?.retain(held) else null,
-                .omission = active.driver.work.omission(),
+                .omission = retained.omission(),
             };
             saved.value.floor = null;
             const turn: turn_verdict.Turn = .{ .residual = &saved.value };

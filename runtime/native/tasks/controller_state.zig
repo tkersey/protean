@@ -421,36 +421,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (saved.value.execution_revision != active.execution_revision)
                 return error.CorruptState;
             const root = active.driver.root;
-            const suspension = switch (try root.retainTurn(rootProvenance(saved.value))) {
+            const Retained = evaluator.Driver.Retained;
+            const provenance = rootProvenance(saved.value);
+            const retained = switch (try Retained.fromRoot(root, self.allocator, provenance)) {
                 .ok => |value| value,
                 .refused => |refused| return refused,
             };
-            defer if (suspension.attempt) |attempt| self.allocator.free(attempt.record);
-            const capsule = suspension.capsule;
-            const control =
-                try contracts.encodeOwned(data.invocation.Control, a, suspension.control);
-            defer a.free(control);
+            defer retained.deinit(self.allocator);
+            const capsule = retained.capsule;
             const dependencies = try capsuleDependencies(a, capsule);
             defer a.free(dependencies);
-            const code = switch (try root.runtimeBytes(a)) {
-                .ok => |bytes| bytes,
-                .refused => |refused| return refused,
-            };
-            defer a.free(code);
             var prior = try rootOperation(self, a, saved.value);
             defer if (prior) |*held| held.deinit();
             const kept = if (prior) |held| held.value else null;
             try store(self).begin();
             defer store(self).rollback();
-            _ = try store(self).putObject(code);
+            _ = try store(self).putObject(retained.code);
             const capsule_ref = try store(self).putObject(capsule);
             const pending: state.OuterOperation = .{
                 .capsule = capsule_ref,
                 .dependencies = .{ .items = dependencies },
-                .control = try store(self).putObject(control),
-                .guest_quantum = suspension.quantum,
-                .omission = suspension.omission,
-                .attempt = if (suspension.attempt) |attempt|
+                .control = try store(self).putObject(active.root_control.?),
+                .guest_quantum = active.root_quantum,
+                .omission = retained.omission(),
+                .attempt = if (retained.attempt()) |attempt|
                     try self.certifier.?.retain(attempt)
                 else
                     null,
@@ -469,7 +463,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     null,
             });
             try self.namespace.commit("controller.outer-suspend");
-            root.slotCommitted(suspension.attempt != null);
+            root.slotCommitted(retained.attempt() != null);
             self.active.?.outer_operation = pending.capsule;
             return null;
         }

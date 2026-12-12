@@ -208,7 +208,8 @@ pub const CaptureSelection = union(enum) {
     omitted: MissingCapture,
     selected: Certification.Key,
 };
-pub const Refusal = union(enum) { captured: Attempt, missing: Omission };
+const Capture = union(enum) { captured: Attempt, missing: Omission };
+pub const Refusal = Capture;
 pub const Certifier = struct {
     context: *anyopaque,
     select: *const fn (
@@ -1132,6 +1133,66 @@ pub const Driver = opaque {
         const armed = owner.attempt.armed;
         return .{ .ok = .{ .key = armed.key, .pair = armed.pair, .record = record } };
     }
+    pub const Retained = struct {
+        capsule: []const u8,
+        code: []u8,
+        evidence: ?Capture,
+
+        pub fn attempt(self: Retained) ?Attempt {
+            const held = self.evidence orelse return null;
+            return if (held == .captured) held.captured else null;
+        }
+        pub fn omission(self: Retained) ?Omission {
+            const held = self.evidence orelse return null;
+            return if (held == .missing) held.missing else null;
+        }
+        pub fn deinit(self: Retained, a: std.mem.Allocator) void {
+            if (self.attempt()) |held| a.free(held.record);
+            a.free(self.code);
+        }
+        pub fn fromRoot(
+            root: *Root,
+            a: std.mem.Allocator,
+            provenance: kosmos.Capsule.Provenance,
+        ) !Outcome(Retained) {
+            if (try root.prepareRetention()) |why| return .{ .refused = why };
+            return root.driverOf().retainOperation(a, provenance);
+        }
+    };
+
+    pub fn retainOperation(
+        self: *Driver,
+        a: std.mem.Allocator,
+        provenance: kosmos.Capsule.Provenance,
+    ) !Outcome(Retained) {
+        const capsule = switch (try self.retainCapsule(provenance)) {
+            .ok => |bytes| bytes,
+            .refused => |why| return .{ .refused = why },
+        };
+        const code = switch (try self.runtimeBytes(a)) {
+            .ok => |bytes| bytes,
+            .refused => |why| return .{ .refused = why },
+        };
+        errdefer a.free(code);
+        const copied = switch (try self.copyAttempt(a)) {
+            .ok => |attempt| attempt,
+            .refused => |why| {
+                a.free(code);
+                return .{ .refused = why };
+            },
+        };
+        return .{ .ok = .{
+            .capsule = capsule,
+            .code = code,
+            .evidence = if (copied) |held|
+                .{ .captured = held }
+            else if (self.omission()) |missing|
+                .{ .missing = missing }
+            else
+                null,
+        } };
+    }
+
     pub fn slotCommitted(self: *Driver, named: bool) void {
         if (!named) return;
         switch (self.storage().attempt) {
@@ -2320,18 +2381,21 @@ pub const Root = opaque {
         const current = self.storage().turn orelse return false;
         return current.phase == .cut;
     }
+    fn prepareRetention(self: *Root) !?Driver.Refused {
+        const owner = self.storage();
+        const current = owner.turn orelse return error.InvalidState;
+        if (current.phase != .requested) return null;
+        try self.declareCoreEpisode();
+        if (owner.origin == .program) if (try self.rebase()) |refused| return refused;
+        return self.hand();
+    }
     pub fn retainTurn(
         self: *Root,
         provenance: kosmos.Capsule.Provenance,
     ) !Outcome(Suspension) {
+        if (try self.prepareRetention()) |refused| return .{ .refused = refused };
         const owner = self.storage();
-        const current = owner.turn orelse return error.InvalidState;
-        if (current.phase == .requested) {
-            try self.declareCoreEpisode();
-            if (owner.origin == .program) if (try self.rebase()) |refused|
-                return .{ .refused = refused };
-            if (try self.hand()) |refused| return .{ .refused = refused };
-        }
+        const current = owner.turn.?;
         const capsule = switch (try owner.driver.retainCapsule(provenance)) {
             .ok => |bytes| bytes,
             .refused => |refused| return .{ .refused = refused },

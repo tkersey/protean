@@ -1171,23 +1171,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             elapsed: u64,
             issued: GuardOperation,
         ) !Suspended {
-            const capsule = switch (try driver.retainCapsule(runtimeProvenance(initial))) {
-                .ok => |bytes| bytes,
+            const provenance = runtimeProvenance(initial);
+            const retained = switch (try driver.retainOperation(self.allocator, provenance)) {
+                .ok => |image| image,
                 .refused => |why| return .{ .refused = why },
             };
-            const attempt = switch (try driver.copyAttempt(self.allocator)) {
-                .ok => |copied| copied,
-                .refused => |why| return .{ .refused = why },
-            };
-            defer if (attempt) |held| self.allocator.free(held.record);
-            const code = switch (try driver.runtimeBytes(a)) {
-                .ok => |bytes| bytes,
-                .refused => |why| return .{ .refused = why },
-            };
-            defer a.free(code);
+            defer retained.deinit(self.allocator);
+            const capsule = retained.capsule;
+            const attempt = retained.attempt();
             try store(self).begin();
             defer store(self).rollback();
-            _ = try store(self).putObject(code);
+            _ = try store(self).putObject(retained.code);
             var value = initial;
             value.outer_operation = .{
                 .capsule = try store(self).putObject(capsule),
@@ -1198,7 +1192,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try store(self).putObject(control_bytes.?),
                 .guest_quantum = guest_quantum,
                 .attempt = if (attempt) |held| try self.certifier.?.retain(held) else null,
-                .omission = driver.omission(),
+                .omission = retained.omission(),
             };
             defer a.free(value.outer_operation.?.dependencies.items);
             value.runtime_capsule = null;

@@ -895,10 +895,7 @@ pub fn validReason(reason: state.Reason) !void {
 pub const GuardRetention = struct {
     candidate: ?[]const u8 = null,
     segment: ?kosmos.ExperimentSegment = null,
-    reference: ?[]const u8 = null,
-    code: ?[]const u8 = null,
-    attempt: ?evaluator.Attempt = null,
-    omission: ?evaluator.Omission = null,
+    reference: ?evaluator.Driver.Retained = null,
 };
 
 pub const PlacementPending = struct {

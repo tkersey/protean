@@ -763,15 +763,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .observation = try store(self).putObject(segment.observation),
                 .guest_work = segment.guest_work,
             };
-            if (retained.code) |bytes| _ = try store(self).putObject(bytes);
-            if (retained.reference) |bytes| guard.reference_operation = .{
-                .capsule = try store(self).putObject(bytes),
-                .dependencies = .{ .items = try capsuleDependencies(a, bytes) },
-                .control = guard.pending_control.?,
-                .guest_quantum = guard.guest_quantum,
-                .omission = retained.omission,
-                .attempt = if (retained.attempt) |held| try self.certifier.?.retain(held) else null,
-            };
+            if (retained.reference) |image| {
+                _ = try store(self).putObject(image.code);
+                const attempt = image.attempt();
+                guard.reference_operation = .{
+                    .capsule = try store(self).putObject(image.capsule),
+                    .dependencies = .{ .items = try capsuleDependencies(a, image.capsule) },
+                    .control = guard.pending_control.?,
+                    .guest_quantum = guard.guest_quantum,
+                    .omission = image.omission(),
+                    .attempt = if (attempt) |held| try self.certifier.?.retain(held) else null,
+                };
+            }
             defer if (retained.reference != null) a.free(
                 guard.reference_operation.?.dependencies.items,
             );
@@ -830,30 +833,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     issued,
                 );
             if (progress != .suspended) return error.InvalidRuntimeProgress;
-            const capsule = switch (try driver.retainCapsule(runtimeProvenance(work))) {
-                .ok => |bytes| bytes,
+            const provenance = runtimeProvenance(work);
+            const retained = switch (try driver.retainOperation(self.allocator, provenance)) {
+                .ok => |image| image,
                 .refused => |why| return refuse(self, a, initial, why, control, issued),
             };
-            const attempt = switch (try driver.copyAttempt(self.allocator)) {
-                .ok => |copied| copied,
-                .refused => |why| return refuse(self, a, initial, why, control, issued),
-            };
-            defer if (attempt) |held| self.allocator.free(held.record);
-            const code = switch (try driver.runtimeBytes(a)) {
-                .ok => |bytes| bytes,
-                .refused => |why| return refuse(self, a, initial, why, control, issued),
-            };
-            defer a.free(code);
+            defer retained.deinit(self.allocator);
             const admitted = try workspaceGuardRetain(self, a, parent, work, encoded, .{
-                .reference = capsule,
-                .code = code,
-                .attempt = attempt,
-                .omission = driver.omission(),
+                .reference = retained,
             }, issued);
-            driver.slotCommitted(attempt != null);
+            driver.slotCommitted(retained.attempt() != null);
             self.active.?.outer_operation = .{
-                .digest = storage.digest(capsule),
-                .bytes = capsule.len,
+                .digest = storage.digest(retained.capsule),
+                .bytes = retained.capsule.len,
             };
             return admitted;
         }

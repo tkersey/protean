@@ -4007,12 +4007,16 @@ fn readvance(service: *OwnerService, scratch: std.mem.Allocator, parked: Parked)
     );
 }
 
-fn pumpWork(service: *OwnerService, scratch: std.mem.Allocator, work: native.workspace.Work) !void {
+fn waitForWork(service: *OwnerService, work: native.workspace.Work) !void {
     const until = std.Io.Clock.awake.now(service.io).toMilliseconds() + 5_000;
     while (service.runnableWaits(.{ .task = work.task, .work = work.id })) {
         if (std.Io.Clock.awake.now(service.io).toMilliseconds() >= until) return error.TestTimeout;
         try service.io.sleep(.fromMilliseconds(1), .awake);
     }
+}
+
+fn pumpWork(service: *OwnerService, scratch: std.mem.Allocator, work: native.workspace.Work) !void {
+    try waitForWork(service, work);
     try pumpWorkNow(service, scratch, work);
 }
 
@@ -10331,6 +10335,11 @@ test "native_certification. T-B16 a work suspend's copyRecord RegistryFull is a 
 }
 
 test "native_certification. T-B16b a work suspend's copyRecord OutOfMemory drops the attempt" {
+    try suspendDropped(.copy, 2);
+    try suspendDropped(.runtime, 1);
+}
+
+fn suspendDropped(site: evaluator.RefusalSite, times: u32) !void {
     const parent = std.testing.allocator;
     var owned: Owned = undefined;
     try owned.init(parent);
@@ -10344,7 +10353,7 @@ test "native_certification. T-B16b a work suspend's copyRecord OutOfMemory drops
     const scratch = arena.allocator();
     const parked = try parkWorkspaceTurn(&service, &owned);
     const held = try parkedWork(&service, scratch, parked);
-    evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .site = .copy, .times = 2 };
+    evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .site = site, .times = times };
     defer evaluator.kosmos_refusals = .{};
     _ = try service.workspacePump(scratch, "suspend-dropped", parked.task, .{
         .expected = .{
@@ -10356,9 +10365,21 @@ test "native_certification. T-B16b a work suspend's copyRecord OutOfMemory drops
     });
     try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
     try std.testing.expect(!namespace.store.fenced);
-    try std.testing.expectEqual(null, (try parkedWork(&service, scratch, parked)).cut);
+    const saved = try parkedWork(&service, scratch, parked);
+    try std.testing.expectEqual(null, saved.cut);
+    const pending = saved.outer_operation orelse return error.LostSuspension;
+    try std.testing.expectEqual(null, pending.attempt);
+    const omission = pending.omission orelse return error.LostOmission;
+    const dropped = omission.dropped orelse return error.LostDroppedKey;
+    try std.testing.expectEqual(parked.attempt.issuer, dropped.key.issuer);
+    try std.testing.expectEqual(parked.attempt.sequence, dropped.key.sequence);
     try service.validateWorkspace(scratch, parked.task);
     evaluator.kosmos_refusals = .{};
+    if (site == .runtime) {
+        try service.park(scratch);
+        const task = (try service.task(scratch, parked.task)).value;
+        _ = try service.resumeTask(scratch, "resume-dropped", parked.task, task.revision);
+    }
     for (0..64) |_| {
         const current = try parkedWork(&service, scratch, parked);
         if (current.terminal()) break;
@@ -10696,6 +10717,7 @@ fn s6cGuardRefusal(cell: fair.S6cCell) !void {
     if (cell.expect() == .deterministic) {
         try std.testing.expectEqual(.publication_refused, refused.blocker.?);
     } else {
+        try waitForWork(&service, refused);
         const next = try pumpGuarded(&service, a, started, "guard-retry", 1048576);
         try std.testing.expect(next.execution_revision > refused.execution_revision);
         try std.testing.expectEqual(null, next.cut);
