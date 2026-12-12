@@ -108,17 +108,16 @@ fn inherit(owner: *certification.Owner, task: state.TaskId, carried: state.Archi
             .work = carried.work orelse @splat(0),
             .pair = code,
         };
-    if (carried.unchecked != 0)
-        value.first = if (value.unchecked == 0) carried.first else @min(value.first, carried.first);
-    value.last = @max(value.last, carried.last);
     value.uses +|= carried.uses;
-    value.unchecked +|= carried.unchecked;
-    value.inherited +|= carried.unchecked;
     if (carried.suspect and value.suspect == 0) {
         value.suspect = 1;
         value.witness = witnessFrom(carried.witness);
     }
-    try owner.putExposure(subject, code.toPair(), value);
+    try owner.inheritExposure(subject, code.toPair(), &value, .{
+        .count = carried.unchecked,
+        .first = carried.first,
+        .last = carried.last,
+    });
 }
 
 fn rows(a: std.mem.Allocator, store: *storage.Store, kind: Kind) ![]const []u8 {

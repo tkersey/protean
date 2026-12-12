@@ -63,6 +63,7 @@ pub const Kind = enum(u8) {
     artifact_usage = 22,
     export_state = 23,
     pending_manifest = 24,
+    exposure_window = 25,
 };
 
 pub const ExportState = extern struct {
@@ -348,6 +349,73 @@ pub const Exposure = extern struct {
     suspect: u64 = 0,
     witness: Witness = .{},
     inherited: u64 = 0,
+
+    fn range(self: Exposure) Unchecked {
+        return .{ .count = self.unchecked, .first = self.first, .last = self.last };
+    }
+
+    fn update(self: *Exposure, remaining: Unchecked) void {
+        self.unchecked = remaining.count;
+        self.first = remaining.first;
+        self.last = remaining.last;
+    }
+};
+
+pub const Unchecked = extern struct {
+    count: u64 = 0,
+    first: u64 = 0,
+    last: u64 = 0,
+
+    fn include(self: *Unchecked, other: Unchecked) void {
+        if (other.count == 0) return;
+        self.first = if (self.count == 0) other.first else @min(self.first, other.first);
+        self.last = if (self.count == 0) other.last else @max(self.last, other.last);
+        self.count +|= other.count;
+    }
+
+    fn add(self: *Unchecked, revision: u64) void {
+        self.include(.{ .count = 1, .first = revision, .last = revision });
+    }
+};
+
+const ExposureWindow = extern struct {
+    const Entry = extern struct { key: Id = .{}, revision: u64 = 0 };
+
+    fixed: Unchecked,
+    pending: [probation + 1]Entry = @splat(.{}),
+
+    fn track(self: *ExposureWindow, key: Id, revision: u64) !void {
+        if (key.empty()) return error.CorruptState;
+        for (&self.pending) |*entry| {
+            if (!entry.key.empty()) continue;
+            entry.* = .{ .key = key, .revision = revision };
+            return;
+        }
+        return error.CorruptState;
+    }
+
+    fn release(self: *ExposureWindow, job: Job) !bool {
+        for (&self.pending) |*entry| {
+            if (!contracts.eql(entry.key, job.key)) continue;
+            if (entry.revision != job.revision) return error.CorruptState;
+            entry.* = .{};
+            return true;
+        }
+        return false;
+    }
+
+    fn active(self: *const ExposureWindow) bool {
+        for (&self.pending) |*entry| if (!entry.key.empty()) return true;
+        return false;
+    }
+
+    fn range(self: *const ExposureWindow) Unchecked {
+        var remaining = self.fixed;
+        for (&self.pending) |*entry| {
+            if (!entry.key.empty()) remaining.add(entry.revision);
+        }
+        return remaining;
+    }
 };
 
 pub const Ledger = extern struct {
@@ -2298,7 +2366,10 @@ pub const Owner = struct {
         var value = try self.pairState(job.pair.toPair());
         std.debug.assert(value.selected > 0);
         value.selected -= 1;
-        if (disposition == .surrendered) value.unchecked += 1;
+        if (disposition == .surrendered) {
+            value.unchecked += 1;
+            try self.releaseExposure(job, false);
+        }
         try self.put(.pair, std.mem.asBytes(&value.pair), value);
         const id = std.mem.asBytes(&job.key);
         for ([_]Kind{ .job, .evidence, .adaptive_slice, .adaptive_cursor }) |kind|
@@ -2993,6 +3064,7 @@ pub const Owner = struct {
             if (outcome == .publication) .publication else .attempt,
             if (adaptive_capture) .queue else .surrender,
         );
+        var queued = false;
         const first32 = value.advance(outcome);
         if (outcome == .publication) try self.countPublication(pair.artifact);
         if (held) |compared| {
@@ -3002,7 +3074,7 @@ pub const Owner = struct {
             value.agreements += 1;
             if (probationary) value.compared(outcome, @intFromBool(first32));
         } else if (capture) |attempt| {
-            try self.oblige(
+            queued = try self.oblige(
                 &value,
                 subject,
                 revision,
@@ -3017,8 +3089,10 @@ pub const Owner = struct {
             try self.omitMissing(&value, subject, revision, outcome, obligation, arrival.missing);
         } else value.unchecked += 1;
         try self.put(.pair, std.mem.asBytes(&value.pair), value);
-        if (outcome == .publication)
-            try self.expose(subject, revision, pair, held != null, try self.fenced(pair));
+        if (outcome == .publication) {
+            const key: ?Id = if (queued) .of(capture.?.key) else null;
+            try self.expose(subject, revision, pair, held != null, key);
+        }
     }
 
     fn markSettled(self: *Owner, key: Key) !void {
@@ -3059,7 +3133,7 @@ pub const Owner = struct {
         outcome: Outcome,
         probationary: bool,
         selected: ?u64,
-    ) !void {
+    ) !bool {
         const obligation: Obligation = if (probationary) .probation else .adaptive;
         const estimate = selected orelse value.estimate;
         const full = probationary and outcome == .refusal and try self.refusalFull(value.*);
@@ -3075,7 +3149,7 @@ pub const Owner = struct {
                 estimate,
                 boundary,
             );
-            return;
+            return false;
         }
         const job: Job = .{
             .key = .of(attempt.key),
@@ -3094,12 +3168,13 @@ pub const Owner = struct {
         };
         if (!probationary and selected == null) {
             value.unchecked += 1;
-            return;
+            return false;
         }
         switch (attempt.record) {
             .retained => |bytes| try self.queue(value, job, bytes),
             .omitted => return error.CorruptState,
         }
+        return true;
     }
 
     fn refusalFull(self: *Owner, value: PairState) !bool {
@@ -3188,13 +3263,20 @@ pub const Owner = struct {
         return try decode(Exposure, bytes);
     }
 
+    fn exposureWindow(self: *Owner, subject: Subject, pair: Pair) !?ExposureWindow {
+        const id = exposureId(subject, pair);
+        const bytes = try self.body(.exposure_window, &id, self.allocator) orelse return null;
+        defer self.allocator.free(bytes);
+        return try decode(ExposureWindow, bytes);
+    }
+
     fn expose(
         self: *Owner,
         subject: Subject,
         revision: u64,
         pair: Pair,
         checked: bool,
-        covered: bool,
+        key: ?Id,
     ) !void {
         var value = (try self.exposure(subject, pair)) orelse Exposure{
             .task = subject.task,
@@ -3202,12 +3284,20 @@ pub const Owner = struct {
             .work = subject.work orelse @splat(0),
             .pair = .of(pair),
         };
-        value.uses += 1;
-        value.last = revision;
-        if (!checked) {
-            if (value.unchecked == 0) value.first = revision;
-            value.unchecked += 1;
-            if (covered) value.suspect = 1;
+        value.uses +|= 1;
+        if (checked) return self.putExposure(subject, pair, value);
+        var window = (try self.exposureWindow(subject, pair)) orelse ExposureWindow{
+            .fixed = value.range(),
+        };
+        if (key) |selected| try window.track(selected, revision) else window.fixed.add(revision);
+        if (window.active()) try self.put(.exposure_window, &exposureId(subject, pair), window);
+        value.update(window.range());
+        if (value.suspect == 0 and try self.fenced(pair)) {
+            var buffer: [1]Exposure = undefined;
+            var fresh = std.ArrayList(Exposure).initBuffer(&buffer);
+            fresh.appendAssumeCapacity(value);
+            try self.coverStored(&fresh);
+            if (fresh.items.len == 0) return;
         }
         try self.putExposure(subject, pair, value);
     }
@@ -3234,13 +3324,37 @@ pub const Owner = struct {
         if (value.suspect != 0) try self.put(.suspect, &id, value);
     }
 
-    fn certifyExposure(self: *Owner, job: Job) !void {
+    pub fn inheritExposure(
+        self: *Owner,
+        subject: Subject,
+        pair: Pair,
+        value: *Exposure,
+        carried: Unchecked,
+    ) !void {
+        var window = (try self.exposureWindow(subject, pair)) orelse ExposureWindow{
+            .fixed = value.range(),
+        };
+        window.fixed.include(carried);
+        value.inherited +|= carried.count;
+        value.update(window.range());
+        if (window.active()) try self.put(.exposure_window, &exposureId(subject, pair), window);
+        try self.putExposure(subject, pair, value.*);
+    }
+
+    pub fn releaseExposure(self: *Owner, job: Job, agreed: bool) !void {
+        if (job.outcome != .publication) return;
         const subject = job.subject();
         const pair = job.pair.toPair();
-        var value = (try self.exposure(subject, pair)) orelse return;
-        if (value.unchecked <= value.inherited) return;
-        value.unchecked -= 1;
-        if (value.unchecked == 0) value.first = 0;
+        var window = (try self.exposureWindow(subject, pair)) orelse return;
+        if (!try window.release(job)) return;
+        if (!agreed) window.fixed.add(job.revision);
+        const id = exposureId(subject, pair);
+        if (window.active()) {
+            try self.put(.exposure_window, &id, window);
+        } else try self.namespace.store.deleteCertification(@backingInt(Kind.exposure_window), &id);
+        if (!agreed) return;
+        var value = (try self.exposure(subject, pair)) orelse return error.CorruptState;
+        value.update(window.range());
         try self.putExposure(subject, pair, value);
     }
 
@@ -3320,6 +3434,10 @@ pub const Owner = struct {
         }
         var candidates = try self.uncovered(self.allocator);
         defer candidates.deinit(self.allocator);
+        try self.coverStored(&candidates);
+    }
+
+    fn coverStored(self: *Owner, candidates: *std.ArrayList(Exposure)) !void {
         if (candidates.items.len == 0) return;
         const staged = try FenceView.init(self);
         defer staged.deinit();
@@ -3327,7 +3445,8 @@ pub const Owner = struct {
         defer self.allocator.free(fenced_pairs);
         for (fenced_pairs) |value| {
             try staged.add(value.pair.toPair());
-            try self.markCovered(&candidates, .{ .staged = staged }, value.witness);
+            try self.markCovered(candidates, .{ .staged = staged }, value.witness);
+            if (candidates.items.len == 0) return;
         }
     }
 
@@ -3901,6 +4020,7 @@ pub const Owner = struct {
             .reason = .capture,
         } };
         const ruled = ruling(verdict);
+        try self.releaseExposure(job, credit and ruled == .agreement);
         if (job.obligation == .probation) {
             if (job.outcome == .publication) {
                 std.debug.assert(value.pending_publications > 0);
@@ -3920,7 +4040,6 @@ pub const Owner = struct {
                 value.agreements += 1;
                 value.estimate = (value.estimate +| compared.cost) / 2;
                 try self.put(.pair, std.mem.asBytes(&value.pair), value.*);
-                if (job.outcome == .publication) try self.certifyExposure(job);
             },
             .incomplete => {
                 value.incomplete += 1;

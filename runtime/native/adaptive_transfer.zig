@@ -295,7 +295,11 @@ pub fn closeEscrow(
 ) !void {
     if (intent.subject.work != null) return;
     const store = &owner.namespace.store;
-    if (disposition == .restore) if (try read(owner.allocator, store, intent.transfer)) |grant|
-        try restore(owner, grant);
+    if (try read(owner.allocator, store, intent.transfer)) |grant| {
+        switch (disposition) {
+            .restore => try restore(owner, grant),
+            .surrender => if (grant.selected) |replay| try owner.releaseExposure(replay.job, false),
+        }
+    }
     try store.deleteCertification(@backingInt(cert.Kind.adaptive_transfer), &intent.transfer);
 }

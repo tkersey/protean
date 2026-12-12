@@ -156,19 +156,35 @@ fn uncheckedExport(fixture: *Fixture) !Unchecked {
     return .{ .task = task, .pair = pair, .bundle = bundle };
 }
 
-fn settleBorrowed(site: *Site, task: [16]u8, pair: certification.Pair) !void {
+fn settleBorrowed(
+    site: *Site,
+    task: [16]u8,
+    pair: certification.Pair,
+    revision: u64,
+    checked: bool,
+) !void {
     var scratch = std.heap.ArenaAllocator.init(site.service.allocator);
     defer scratch.deinit();
     const owner = site.owner();
     const key = (try owner.lease());
     const source = site.service.roots.source();
     const record = try base.armedRecord(scratch.allocator(), owner, source, key);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(record, &digest, .{});
+    const held: ?certification.Held = if (checked) .{
+        .cost = 1,
+        .subject = .{ .task = task },
+        .key = key,
+        .pair = pair,
+        .record = digest,
+        .stage = .{ .digest = @splat(0), .revision = revision },
+    } else null;
     try site.namespace.store.begin();
     defer site.namespace.store.rollback();
-    try owner.settle(.{ .task = task }, 1, .{
+    try owner.settle(.{ .task = task }, revision, .{
         .pair = pair,
         .attempt = .{ .key = key, .pair = pair, .record = record },
-    }, source, null);
+    }, source, held);
     try site.namespace.commit("certification.test-suffix");
 }
 
@@ -186,7 +202,8 @@ test "native_certification. inherited exposure survives an agreeing suffix and l
         const owner = later.owner();
         try std.testing.expect(!try owner.suspected(.{ .task = exported.task }));
         _ = try base.complete(&later.service, parent, "local", base.text("local"));
-        try settleBorrowed(&later, exported.task, exported.pair);
+        const original = (try owner.exposure(.{ .task = exported.task }, exported.pair)).?;
+        try settleBorrowed(&later, exported.task, exported.pair, original.last + 7, false);
         const before = (try exposures(parent, &later, exported.task));
         defer parent.free(before);
         try std.testing.expect(try base.drain(&later.service) > 0);
@@ -194,10 +211,93 @@ test "native_certification. inherited exposure survives an agreeing suffix and l
         defer parent.free(after);
         try std.testing.expectEqual(before[0].unchecked - 1, after[0].unchecked);
         try std.testing.expectEqual(before[0].inherited, after[0].inherited);
+        try std.testing.expectEqual(original.first, after[0].first);
+        try std.testing.expectEqual(original.last, after[0].last);
         try std.testing.expect(after[0].inherited > 0);
         try later.fence(exported.pair, .{ .issuer = 5, .sequence = 7 });
         try std.testing.expect(try owner.suspected(.{ .task = exported.task }));
     }
+}
+
+fn publishUnchecked(site: *Site, task: [16]u8, pair: certification.Pair, revision: u64) !void {
+    try site.namespace.store.begin();
+    defer site.namespace.store.rollback();
+    try site.owner().settle(.{ .task = task }, revision, .{
+        .pair = pair,
+        .attempt = null,
+    }, site.service.roots.source(), null);
+    try site.namespace.commit("test.unchecked");
+}
+
+test "native_certification. agreements contract both ends around an unchecked revision" {
+    const a = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    const task: [16]u8 = @splat(42);
+    const subject: certification.Subject = .{ .task = task };
+    const pair = create: {
+        var site: Site = undefined;
+        try site.open(&fixture, "ranges", false);
+        defer site.close(&fixture);
+        _ = try base.complete(&site.service, a, "plain", base.text("a"));
+        const pair = try base.rewrittenPair(a, site.owner());
+        _ = try base.drain(&site.service);
+        try settleBorrowed(&site, task, pair, 2, false);
+        try publishUnchecked(&site, task, pair, 7);
+        try settleBorrowed(&site, task, pair, 11, false);
+        try settleBorrowed(&site, task, pair, 15, true);
+        const row = (try site.owner().exposure(subject, pair)).?;
+        try std.testing.expectEqual(4, row.uses);
+        try std.testing.expectEqual(3, row.unchecked);
+        try std.testing.expectEqual(2, row.first);
+        try std.testing.expectEqual(11, row.last);
+        break :create pair;
+    };
+    var site: Site = undefined;
+    try site.open(&fixture, "ranges", false);
+    defer site.close(&fixture);
+    try std.testing.expectEqual(2, try base.drain(&site.service));
+    const remaining = (try site.owner().exposure(subject, pair)).?;
+    try std.testing.expectEqual(1, remaining.unchecked);
+    try std.testing.expectEqual(7, remaining.first);
+    try std.testing.expectEqual(7, remaining.last);
+}
+
+test "native_certification. a late exposure keeps its first fence witness at capacity" {
+    const a = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var site: Site = undefined;
+    try site.open(&fixture, "late", false);
+    defer site.close(&fixture);
+    const pair = unrelatedPair(3);
+    const subject: certification.Subject = .{ .task = @splat(44) };
+    const witness: certification.Witness = .{ .issuer = 3, .sequence = 8, .step = 11 };
+    try site.fence(pair, witness);
+    const max = std.math.maxInt(u64);
+    try site.namespace.store.begin();
+    try site.owner().putExposure(subject, pair, .{
+        .task = subject.task,
+        .pair = .of(pair),
+        .first = 17,
+        .last = 17,
+        .uses = max,
+        .unchecked = max,
+        .inherited = max,
+    });
+    try site.namespace.commit("test.full-exposure");
+    try publishUnchecked(&site, subject.task, pair, 2);
+    try site.fence(pair, .{ .issuer = 4, .sequence = 12 });
+    const rows = try site.owner().suspects(a);
+    defer a.free(rows);
+    try std.testing.expectEqual(1, rows.len);
+    try std.testing.expectEqual(witness, rows[0].witness);
+    try std.testing.expectEqual(max, rows[0].uses);
+    try std.testing.expectEqual(max, rows[0].unchecked);
+    try std.testing.expectEqual(2, rows[0].first);
+    try std.testing.expectEqual(17, rows[0].last);
 }
 
 fn unrelatedPair(index: u8) certification.Pair {
