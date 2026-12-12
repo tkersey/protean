@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
@@ -94,6 +95,81 @@ test('a hosted build job may extend its lane only to the budget of the build it 
     assert.throws(() => list(linux, '--budget-seconds', '901', '--group', groups), groups);
 });
 
+test('ahead roots preserve adjacent files, the source and prior outputs', t => {
+  const source = mkdtempSync(join(tmpdir(), 'protean-ahead-'));
+  t.after(() => rmSync(source, {recursive: true, force: true}));
+  const core = Buffer.from([0, 42, 255]);
+  const name = createHash('sha256').update(core).digest('hex') + '.kar';
+  const write = directory => execFileSync(process.execPath, ['tools/native/ahead_roots.mjs', source, directory],
+    {cwd: root, stdio: 'pipe'});
+  mkdirSync(join(source, 'src'));
+  writeFileSync(join(source, 'src/semantic-core.kar'), core);
+  const output = join(source, 'build/roots');
+  write(output);
+  assert.deepEqual(readdirSync(output), [name]);
+  writeFileSync(join(output, 'existing.kar'), 'other');
+  write(output);
+  assert.deepEqual(readFileSync(join(output, name)), core);
+  assert.equal(readFileSync(join(output, 'existing.kar'), 'utf8'), 'other');
+  write(source);
+  assert.deepEqual(readFileSync(join(source, 'src/semantic-core.kar')), core);
+  writeFileSync(join(source, name), 'conflict');
+  assert.throws(() => write(source));
+  assert.equal(readFileSync(join(source, name), 'utf8'), 'conflict');
+});
+
+function checkDeadlines(repo, scratch, env, zig) {
+  const clock = `
+    import child from 'node:child_process';
+    import fs from 'node:fs';
+    import {syncBuiltinESMExports} from 'node:module';
+    let elapsed = 0;
+    performance.now = () => elapsed;
+    const {spawn} = child, {rmSync} = fs;
+    child.spawn = (program, args, options) => {
+      const command = spawn(program, args, options);
+      command.once('exit', () => {
+        if (args.includes('tools/native/dependencies.zig')) elapsed += Number(process.env.SETUP_MS);
+        if (args.includes('protean')) elapsed += Number(process.env.PRODUCT_MS);
+      });
+      return command;
+    };
+    fs.rmSync = (path, options) => {
+      if (path.endsWith('/run 0') && fs.existsSync(path)) {
+        if (process.env.RELEASE_MS === 'fail') throw Error('workspace release failed');
+        if (process.env.RELEASE_MS === 'abort') process.kill(process.pid, 'SIGTERM');
+        else elapsed += Number(process.env.RELEASE_MS);
+      }
+      return rmSync(path, options);
+    };
+    syncBuiltinESMExports();
+  `;
+  for (const [setup, product, release, failure] of [
+    [899999, 500000, 99999, null],
+    [900000, 1, 0, /deadline/],
+    [0, 1490000, 0, null],
+    [1, 1499999, 0, /deadline/],
+    [1, 1, 1499998, /deadline/],
+    [1, 1, 'fail', /workspace release failed/],
+    [1, 1, 'abort', /SIGTERM/],
+  ]) {
+    const artifacts = mkdtempSync(join(scratch, 'timed-'));
+    const build = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(clock),
+      'tools/native/qualify.mjs', join(scratch, 'local'), mkdtempSync(join(scratch, 'timed-global-')), '',
+      '--build-only', artifacts, '--group', 'product', '--budget-seconds', '1500'],
+    {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: zig,
+      SETUP_MS: String(setup), PRODUCT_MS: String(product), RELEASE_MS: String(release)}});
+    const log = build.stdout + build.stderr;
+    if (failure) {
+      assert.notEqual(build.status, 0, log);
+      assert.match(build.stderr, failure, log);
+      assert.doesNotMatch(build.stdout, /^(Passed lane|Selected groups passed)/m);
+    } else assert.equal(build.status, 0, log);
+    assert.equal(existsSync(join(artifacts, 'candidate')), !failure, log);
+    if (release) assert(existsSync(join(artifacts, 'product/bin/protean')), log);
+  }
+}
+
 test('the qualification loop preserves selected groups, Linux owner assignments and macOS native configurations', () => {
   const scratch = mkdtempSync(join(tmpdir(), 'protean-loop-'));
   const repo = join(scratch, 'repo');
@@ -108,7 +184,8 @@ test('the qualification loop preserves selected groups, Linux owner assignments 
     for (const file of ['dependencies.lock.json', 'native-dependencies.lock.json'])
       copyFileSync(join(root, 'conformance/protean', file), join(repo, 'conformance/protean', file));
     writeFileSync(join(repo, 'tools/test-tiger-style.sh'), 'exit "${TIGER_EXIT:-77}"\n');
-    writeFileSync(join(repo, 'tools/native/ahead_roots.mjs'), "console.log('prepared ahead roots');\n");
+    mkdirSync(join(repo, '.protean-native/inputs/kosmos/src'), {recursive: true});
+    writeFileSync(join(repo, '.protean-native/inputs/kosmos/src/semantic-core.kar'), 'fixture');
     mkdirSync(join(repo, 'test/protean'), {recursive: true});
     for (const file of ['native_placement', 'native_adaptive'])
       writeFileSync(join(repo, 'test/protean', file + '.mjs'), "console.log('product probe', process.argv.slice(1));\n");
@@ -162,12 +239,17 @@ test('the qualification loop preserves selected groups, Linux owner assignments 
     }
     const fakeZig = join(scratch, 'zig.mjs');
     writeFileSync(fakeZig, `#!${process.execPath}
-import {existsSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 const args = process.argv.slice(2);
 if (args[0] === 'build') {
   console.log('zig args', JSON.stringify(args));
+  if (args.includes('protean')) {
+    const directory = join(args[args.indexOf('--prefix') + 1], 'bin');
+    mkdirSync(directory, {recursive: true});
+    writeFileSync(join(directory, 'protean'), 'binary');
+  }
   if (process.env.PAIR) {
     const core = args.includes('check-realization-blind');
     writeFileSync(join(process.env.PAIR, String(core)), '');
@@ -180,6 +262,7 @@ if (args[0] === 'build') {
 }
 `);
     chmodSync(fakeZig, 0o755);
+    checkDeadlines(repo, scratch, env, fakeZig);
     const darwin = "Object.defineProperty(process,'platform',{value:'darwin'});Object.defineProperty(process,'arch',{value:'arm64'});";
     const mac = (options, opts) => execFileSync(process.execPath, ['--import', 'data:text/javascript,' +
       encodeURIComponent(darwin), 'tools/native/qualify.mjs', join(scratch, 'local'), join(scratch, 'global'), '', ...options],

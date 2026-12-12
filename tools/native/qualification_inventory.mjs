@@ -54,11 +54,17 @@ export function linuxOwnerSelection(names, declared, groups, lane) {
 }
 
 function decode(literal) {
+  const text = literal.slice(1, -1);
+  if (!text.includes('\\')) return text;
   const escapes = {n: '\n', r: '\r', t: '\t', '\\': '\\', '\'': '\'', '"': '"'};
-  return literal.slice(1, -1).replace(/\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)/g, (_, escape) =>
-    escape[0] === 'x' ? String.fromCharCode(parseInt(escape.slice(1), 16)) :
-      escape[0] === 'u' ? String.fromCodePoint(parseInt(escape.slice(2, -1), 16)) :
-        escapes[escape] ?? assert.fail(`invalid escape \\${escape}`));
+  const chunks = [];
+  for (const [part, escape] of text.matchAll(/[^\\]+|\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)/g)) {
+    if (!escape) chunks.push(Buffer.from(part));
+    else if (escape[0] === 'x' && escape.length === 3) chunks.push(Buffer.from(escape.slice(1), 'hex'));
+    else if (escape.startsWith('u{')) chunks.push(Buffer.from(String.fromCodePoint(parseInt(escape.slice(2, -1), 16))));
+    else chunks.push(Buffer.from(escapes[escape] ?? assert.fail(`invalid escape \\${escape}`)));
+  }
+  return Buffer.concat(chunks).toString();
 }
 
 function tokens(source, file) {
@@ -86,7 +92,7 @@ function tokens(source, file) {
       index = end;
     } else if (rest.startsWith('@"')) {
       const end = quoted('"', index + 1);
-      result.push({kind: 'identifier', text: decode(source.slice(index + 1, end)), line: index});
+      result.push({kind: 'quoted-identifier', text: decode(source.slice(index + 1, end)), line: index});
       index = end;
     } else {
       const word = rest.match(/^@?[A-Za-z_][A-Za-z0-9_]*|^[0-9][A-Za-z0-9_.]*/);

@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync} from 'node:fs';
+import {closeSync, copyFileSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync,
+  realpathSync, renameSync, rmSync, unlinkSync, writeFileSync} from 'node:fs';
 import {availableParallelism, totalmem} from 'node:os';
 import {basename, dirname, isAbsolute, join, resolve} from 'node:path';
+import {setImmediate as nextTurn} from 'node:timers/promises';
 import {ownerConcurrencyGroups} from './qualification_inventory.mjs';
 import {runQualificationCommand, runQualificationPair} from './qualification_process.mjs';
 import {acquireWorkspace, gitEnvironment} from './qualification_workspace.mjs';
@@ -72,7 +74,7 @@ function buildStart() {
   return started - age;
 }
 const origin = buildStart();
-let activeDeadline = origin + budgetSeconds * 1000;
+let activeDeadline;
 const identityKeys = ['program_sha256', 'application_assets_sha256', 'dependencies', 'compiler', 'target',
   'artifact_zig_backend'];
 const git = (cwd, ...args) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-C', cwd, ...args],
@@ -125,12 +127,24 @@ function seedArchives(work) {
   }
 }
 
-function packQualifiedProduct(work, prefix, stage, archive) {
-  rmSync(stage, {recursive: true, force: true});
-  mkdirSync(join(stage, 'adaptive-example'), {recursive: true});
+async function deliverProduct(work, prefix, stage, deadline) {
+  const identity = process.env.PROTEAN_PRODUCT_IDENTITY, archive = process.env.PROTEAN_PRODUCT_ARCHIVE;
+  if (!identity && !archive) return;
+  const options = {signal: controller.signal, deadline};
+  mkdirSync(stage);
   const binary = join(prefix, 'bin/protean');
+  const manifest = join(stage, 'protean.build.json');
+  const file = openSync(manifest, 'wx');
+  try {
+    await runQualificationCommand(binary, ['describe-build'], {...options, stdio: ['ignore', file, 'inherit']});
+  } finally { closeSync(file); }
+  if (identity) {
+    const build = JSON.parse(readFileSync(manifest));
+    writeFileSync(identity, JSON.stringify(Object.fromEntries(identityKeys.map(key => [key, build[key]]))));
+  }
+  if (!archive) return;
+  mkdirSync(join(stage, 'adaptive-example'));
   cpSync(binary, join(stage, 'protean'));
-  writeFileSync(join(stage, 'protean.build.json'), execFileSync(binary, ['describe-build']));
   cpSync(join(work, 'tools/native/install.mjs'), join(stage, 'install.mjs'));
   cpSync(join(work, 'docs/native-single-binary.md'), join(stage, 'RUNBOOK.md'));
   cpSync(join(work, 'examples/adaptive/README.md'), join(stage, 'ADAPTIVE.md'));
@@ -138,8 +152,15 @@ function packQualifiedProduct(work, prefix, stage, archive) {
   cpSync(join(work, 'examples/adaptive/adaptive.example.json'),
     join(stage, 'adaptive-example/adaptive.example.json'));
   cpSync(join(work, 'examples/adaptive/skills'), join(stage, 'adaptive-example/skills'), {recursive: true});
-  execFileSync('tar', ['-czf', archive, '-C', stage, 'protean', 'protean.build.json', 'install.mjs',
-    'RUNBOOK.md', 'ADAPTIVE.md', 'adaptive-program', 'adaptive-example']);
+  await runQualificationCommand('tar', ['-czf', resolve(archive), '-C', stage, 'protean', 'protean.build.json',
+    'install.mjs', 'RUNBOOK.md', 'ADAPTIVE.md', 'adaptive-program', 'adaptive-example'], options);
+}
+
+function singleRoot(directory) {
+  const entries = readdirSync(directory, {withFileTypes: true});
+  assert.equal(entries.length, 1, 'ahead compilation requires exactly one root');
+  assert(entries[0].isFile());
+  assert.match(entries[0].name, /^[0-9a-f]{64}\.kar$/);
 }
 
 function inventory(work, prefix, host = measuredHost) {
@@ -191,9 +212,7 @@ function inventory(work, prefix, host = measuredHost) {
     assert.equal(generations.length, 1, 'the fixture must export one generation');
     assert.match(generations[0], /^[0-9a-f]{64}$/);
     const roots = join(promotions, generations[0], 'roots');
-    const names = readdirSync(roots);
-    assert.equal(names.length, 1, 'the promotion proof compiles one exported entry');
-    assert.match(names[0], /^[0-9a-f]{64}\.kar$/);
+    singleRoot(roots);
     return buildIn(home('promotion-tests'), 'build-native-promotion-proof-check', '-Dahead=' + roots);
   }, ['promotion-export'], home('promotion-tests'));
   add('promotion', grouped('promotion-tests', 'native-promotion-proof', [['native_promotion.']]), ['promotion-tests']);
@@ -254,7 +273,7 @@ function inventory(work, prefix, host = measuredHost) {
   }
   const nativeBuilds = batchNative ? [combinedBuild('native-build-and-tests', 'concurrency-tests'),
     combinedBuild('product', 'ahead-tests')] : null;
-  return {commands, full: fullLanes(host, commands), product, promotions, nativeBuilds};
+  return {commands, full: fullLanes(host, commands), product, promotions, aheadRoots, nativeBuilds};
 }
 
 function fullLanes(host, commands) {
@@ -287,19 +306,22 @@ function selected(commands, names, selectionMode = mode) {
 }
 
 function plan(commands, full) {
-  if (selection) return [{name: 'selected', groups: selected(commands, selection)}];
-  const lanes = laneName ? full.filter(lane => lane.name === laneName) : full;
+  const lanes = selection ? [{name: 'selected', groups: selection}] :
+    laneName ? full.filter(lane => lane.name === laneName) : full;
   assert(lanes.length > 0, 'unknown qualification lane: ' + laneName);
-  return lanes.map(lane => ({name: lane.name, groups: selected(commands, lane.groups)}));
+  const proof = new Set(selected(commands, ['promotion'], 'full'));
+  return lanes.map(lane => {
+    const groups = selected(commands, lane.groups);
+    return {name: lane.name, groups, limit: laneBudget(groups, explicitBudget, proof)};
+  });
 }
 
 for (const host of supportedHosts) inventory(source, '', host);
 
 if (listing) {
   const {commands, full} = inventory(source, '');
-  const proof = new Set(selected(commands, ['promotion'], 'full'));
   for (const lane of plan(commands, full)) {
-    const limit = laneBudget(lane.groups, explicitBudget, proof);
+    const {limit} = lane;
     console.log(`Lane ${lane.name} (${limit} s) runs ` +
       lane.groups.map(name => `${name} (${groupBudget(name, limit)} s)`).join(', '));
   }
@@ -309,14 +331,12 @@ if (listing) {
 }
 
 let lease, pending = [], passed = 0, skipped = 0;
-let planned, invalidSelection;
-try {
-  const {commands, full} = inventory(source, '');
-  planned = plan(commands, full).flatMap(lane => lane.groups);
-} catch (error) { invalidSelection = error; }
 const ran = new Set();
 try {
-  if (invalidSelection) throw invalidSelection;
+  const initial = inventory(source, '');
+  const planned = plan(initial.commands, initial.full);
+  pending = planned.flatMap(lane => lane.groups);
+  activeDeadline = origin + planned[0].limit * 1000;
   const candidate = git(source, 'rev-parse', '--verify', 'HEAD^{commit}');
   clean(source);
   env.PROTEAN_QUALIFICATION_COMMIT = candidate;
@@ -327,11 +347,9 @@ try {
   const directory = join(slots, 'checkout-' + lease.slot);
   mkdirSync(directory, {recursive: true});
   const work = checkout(directory, candidate);
-  const {commands, full, product, promotions, nativeBuilds} = inventory(work, lease.path);
+  const {commands, full, product, promotions, aheadRoots, nativeBuilds} = inventory(work, lease.path);
   const lanes = plan(commands, full);
-  const proof = new Set(selected(commands, ['promotion'], 'full'));
   pending = lanes.flatMap(lane => lane.groups);
-  planned = undefined;
   assert(pending.length > 0, 'the selection runs nothing in ' + mode + ' mode');
   const stamp = artifacts && join(artifacts, 'candidate');
   if (mode === 'run') assert.equal(readFileSync(stamp, 'utf8'), candidate, 'prebuilt outputs belong to another candidate');
@@ -342,26 +360,32 @@ try {
   }
   console.log('Protean local qualification', candidate, process.platform, process.arch, mode);
   for (const [index, lane] of lanes.entries()) {
-    const laneStart = performance.now();
-    const limit = laneBudget(lane.groups, explicitBudget, proof);
-    const laneDeadline = (index === 0 ? origin : laneStart) + limit * 1000;
+    const laneOrigin = index === 0 ? origin : performance.now();
+    const {limit} = lane;
+    const laneDeadline = laneOrigin + limit * 1000;
     activeDeadline = laneDeadline;
+    const buildsProduct = lane.groups.includes('product') && !ran.has('product');
     const recordedLane = measured.get('lane-' + lane.name);
     console.log('Starting lane', lane.name,
       ...(recordedLane ? [`(recorded ${recordedLane.cold} s cold, ${recordedLane.warm} s warm)`] : []));
     async function run(groups, command, signal) {
-      const name = groups[0], label = groups.join(' + ');
-      const [program, ...args] = typeof command === 'function' ? command() : command;
-      const groupEnv = {...env, PROTEAN_QUALIFICATION_BUDGET_SECONDS: String(groupBudget(name, limit)),
-        ...(['promotion-export', 'promotion'].includes(name) ? {PROTEAN_PROMOTION_DIR: promotions} : {})};
       const start = performance.now();
+      const name = groups[0], label = groups.join(' + ');
+      const budget = groupBudget(name, limit);
+      assert(groups.every(group => groupBudget(group, limit) === budget), 'combined targets must share a budget');
+      const deadline = Math.min(laneDeadline, start + budget * 1000);
+      const [program, ...args] = typeof command === 'function' ? command() : command;
+      const groupEnv = {...env, PROTEAN_QUALIFICATION_BUDGET_SECONDS: String(budget),
+        ...(['promotion-export', 'promotion'].includes(name) ? {PROTEAN_PROMOTION_DIR: promotions} : {})};
       const conditional = name === 'tigerstyle-integration' && !selection?.includes(name);
       if (name === 'setup') seedArchives(work);
       const recorded = measured.get(name);
       console.log('Starting', label,
         ...(recorded && groups.length === 1 ? [`(recorded ${recorded.cold} s cold, ${recorded.warm} s warm)`] : []));
-      const code = await runQualificationCommand(program, args, {cwd: work, env: groupEnv, signal,
-        deadline: laneDeadline, allowedExitCodes: conditional ? [0, 77] : [0]});
+      const code = await runQualificationCommand(program, args, {cwd: work, env: groupEnv, signal, deadline,
+        allowedExitCodes: conditional ? [0, 77] : [0]});
+      if (name === 'ahead-roots') singleRoot(aheadRoots);
+      assert(performance.now() < deadline, label + ' deadline exceeded');
       if (code === 77) { skipped++; console.log('Skipped', name, '(launcher inputs unchanged)'); }
       else { passed += groups.length; console.log('Passed', label, seconds(performance.now() - start)); }
       for (const group of groups) ran.add(group);
@@ -388,29 +412,32 @@ try {
       } else await run([name], commands.get(name).command, controller.signal);
       pending.shift();
     }
-    assert(performance.now() < laneDeadline, 'lane ' + lane.name + ' exceeded its ' + limit + ' s deadline');
-    const laneOrigin = index === 0 ? origin : laneStart;
+    async function checkLane() {
+      await nextTurn();
+      controller.signal.throwIfAborted();
+      assert(performance.now() < laneDeadline, 'lane ' + lane.name + ' exceeded its ' + limit + ' s deadline');
+    }
+    if (buildsProduct) await deliverProduct(work, product, join(lease.path, 'qualified-product'), laneDeadline);
+    const last = index === lanes.length - 1;
+    if (last) {
+      clean(work);
+      assert.equal(git(work, 'rev-parse', 'HEAD'), candidate, 'qualification checkout changed');
+      lease.release();
+      lease = undefined;
+      if (mode === 'build') writeFileSync(stamp + '.partial', candidate, {flag: 'wx'});
+    }
+    await checkLane();
+    if (last && mode === 'build') {
+      renameSync(stamp + '.partial', stamp);
+      try { await checkLane(); } catch (error) { unlinkSync(stamp); throw error; }
+    }
     console.log('Passed lane', lane.name, seconds(performance.now() - laneOrigin));
   }
-  const identityPath = process.env.PROTEAN_PRODUCT_IDENTITY;
-  if (identityPath && ran.has('product')) {
-    const manifest = JSON.parse(execFileSync(join(product, 'bin/protean'), ['describe-build'], {encoding: 'utf8'}));
-    writeFileSync(identityPath, JSON.stringify(Object.fromEntries(identityKeys.map(key => [key, manifest[key]]))));
-  }
-  const productArchive = process.env.PROTEAN_PRODUCT_ARCHIVE;
-  if (productArchive && ran.has('product'))
-    packQualifiedProduct(work, product, join(lease.path, 'qualified-product'), resolve(productArchive));
-  clean(work);
-  assert.equal(git(work, 'rev-parse', 'HEAD'), candidate, 'qualification checkout changed');
-  if (mode === 'build') writeFileSync(stamp, candidate);
-  lease.release();
-  lease = undefined;
-  controller.signal.throwIfAborted();
   console.log(selection ? 'Selected groups passed:' : laneName ? 'Qualified lane ' + laneName + ':' : 'Qualified',
     selection?.join(', ') ?? candidate);
 } catch (error) {
   console.error(error.message);
-  console.error('Incomplete qualification. Remaining groups:', (planned ?? pending).filter(group => !ran.has(group)).join(', '));
+  console.error('Incomplete qualification. Remaining groups:', pending.filter(group => !ran.has(group)).join(', '));
   process.exitCode = 1;
 } finally {
   lease?.release();

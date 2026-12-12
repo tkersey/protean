@@ -68,19 +68,42 @@ test('Linux realization lanes retire only fixed-core fixture families owned by t
   }
 });
 
+test('the declared inventory decodes Zig string bytes as UTF-8', () => {
+  const samples = ['café', 'å中🌱', '\uFEFF', 'quote"\\x41', 'a\t\nb'];
+  const hex = text => [...Buffer.from(text)].map(byte => '\\x' + byte.toString(16).padStart(2, '0')).join('');
+  const root = fixture('octets', {
+    'root.zig': samples.map(text => 'test "' + hex(text) + '" {}\n').join('') +
+      'test "\\xff\\xe2\\x82" {}\n',
+  });
+  assert.deepEqual(declaredTests(root), [...samples.map(text => 'root.test.' + text), 'root.test.\ufffd\ufffd']);
+  const nested = fixture('nested', {
+    'root.zig': 'const child = @import("' + hex('café.zig') + '");\n',
+    'café.zig': 'test "ñ \\u{1f331} caf\\xc3\\xa9 \\\\x41" {}\n',
+  });
+  assert.deepEqual(declaredTests(nested), ['café.test.ñ 🌱 café \\x41']);
+});
+
+test('quoted identifiers do not introduce tests or imports', () => {
+  const root = fixture('quoted', {
+    'root.zig': 'const @"test" = 1; const @"@import" = 2; test { _ = @"t\\x65st" + @"@import"; } test "test" {}',
+  });
+  assert.deepEqual(declaredTests(root), ['root.test_0', 'root.test.test']);
+});
+
 test('the declared inventory equals the compiled inventory', () => {
   const root = fixture('compiled', {
     'root.zig': 'const child = @import("nested/child.zig");\n' +
+      'const @"test" = 1;\n' +
       'test "alpha\\x21 \\"quoted\\"" {}\n' +
-      'test { _ = child; }\n' +
+      'test { _ = child; _ = @"test"; }\n' +
       'test "multi" { const text = \\\\test "hidden" {}\n; _ = text; }\n',
     'nested/child.zig': '// test "commented" {}\n' +
-      'test "beta\\u{2014}" {}\n' +
+      'test "beta\\u{2014}caf\\xc3\\xa9" {}\n' +
       'test { _ = \'}\'; }\n',
   });
   const names = declaredTests(root);
   assert.deepEqual(names, ['root.test.alpha! "quoted"', 'root.test_0', 'root.test.multi',
-    'nested.child.test.beta—', 'nested.child.test_0']);
+    'nested.child.test.beta—café', 'nested.child.test_0']);
   const binary = join(directory, 'compiled-tests');
   execFileSync(process.env.PROTEAN_ZIG_EXE ?? 'zig', ['test', root, '--test-no-exec', `-femit-bin=${binary}`],
     {timeout: 300_000});
@@ -102,6 +125,7 @@ test('the derivation refuses forms it cannot name', () => {
     [{'root.zig': 'test name {}\n'}, /test declarations need a string name/],
     [{'root.zig': 'test "open" {\n'}, /unbalanced braces/],
     [{'root.zig': 'test "bad\\q" {}\n'}, /invalid escape/],
+    [{'root.zig': 'test "bad\\x1" {}\n'}, /invalid escape/],
   ];
   for (const [index, [files, message]] of refusals.entries())
     assert.throws(() => declaredTests(fixture('refused-' + index, files)), message);
