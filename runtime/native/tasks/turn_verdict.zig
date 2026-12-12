@@ -1002,7 +1002,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (Scheduling.waiting(self, .{ .task = row.task, .work = row.id }))
                 return error.Overloaded;
         }
-
         pub fn admit(
             self: *Self,
             a: std.mem.Allocator,

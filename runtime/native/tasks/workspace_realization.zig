@@ -225,11 +225,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             command: @FieldType(wc.Work, "request_cut"),
         ) !Admission {
-            const request =
-                try operation(workspace.CutRequest, a, .{
-                    .task = task_id,
-                    .command = command,
-                });
+            const request = try operation(workspace.CutRequest, a, .{
+                .task = task_id,
+                .command = command,
+            });
             if (try replay(self, a, operation_id, request)) |prior| return prior;
             var parent = try self.task(a, task_id);
             defer parent.deinit();
