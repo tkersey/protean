@@ -331,24 +331,29 @@ fn transportObjects(
 
 const Frame = struct { grant: ?Grant = null, ref: ?state.Reference = null };
 
+fn grantSchema(a: std.mem.Allocator, format: Grant.Format) ![]u8 {
+    return switch (format) {
+        .settled => values.schemaBytes(Grant.Settled, a),
+        .pending => values.schemaBytes(Grant.Pending, a),
+        .bounded => values.schemaBytes(Grant, a),
+    };
+}
+
 fn decodeGrant(a: std.mem.Allocator, wire: []const u8) !Frame {
     if (wire.len == 0) return .{};
     if (wire.len < 4) return error.InvalidArchive;
     const length = std.mem.readInt(u32, wire[0..4], .little);
     if (length > wire.len - 4) return error.InvalidArchive;
     const schema = wire[4..][0..length];
-    const legacy = try values.schemaBytes(Grant.Settled, a);
-    defer a.free(legacy);
-    const pending = !same(schema, legacy);
-    if (pending) {
-        const current = try values.schemaBytes(Grant, a);
+    const format = for (std.enums.values(Grant.Format)) |candidate| {
+        const current = try grantSchema(a, candidate);
         defer a.free(current);
-        if (!same(schema, current)) return error.NonPortable;
-    }
+        if (same(schema, current)) break candidate;
+    } else return error.NonPortable;
     const payload = wire[4..][length..];
     const grant = Grant.decode(a, payload) catch |err|
         return if (err == error.OutOfMemory) err else error.InvalidArchive;
-    if (pending != (grant.pending != null)) return error.InvalidArchive;
+    if (format != grant.format()) return error.InvalidArchive;
     return .{
         .grant = grant,
         .ref = .{ .digest = storage.digest(payload), .bytes = payload.len },
@@ -357,10 +362,7 @@ fn decodeGrant(a: std.mem.Allocator, wire: []const u8) !Frame {
 
 fn encodeGrant(a: std.mem.Allocator, grant: ?Grant) ![]const u8 {
     const value = grant orelse return "";
-    const schema = if (value.pending != null)
-        try values.schemaBytes(Grant, a)
-    else
-        try values.schemaBytes(Grant.Settled, a);
+    const schema = try grantSchema(a, value.format());
     const payload = try value.encode(a);
     var size: [4]u8 = undefined;
     std.mem.writeInt(u32, &size, @intCast(schema.len), .little);

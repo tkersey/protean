@@ -9,6 +9,7 @@ const Code = certification.Code;
 const PairState = certification.PairState;
 const Exposure = certification.Exposure;
 const Witness = certification.Witness;
+const Grant = @import("adaptive_transfer.zig").Grant;
 
 pub fn collect(
     a: std.mem.Allocator,
@@ -46,15 +47,22 @@ pub fn collect(
     };
 }
 
-pub fn admit(
+pub fn admitTransfer(
     owner: *certification.Owner,
     task: state.TaskId,
     facts: state.ArchiveCertification,
+    grant: ?Grant,
 ) !void {
     const store = &owner.namespace.store;
     if (!store.transaction or store.fenced) return error.InvalidState;
     try validate(facts);
-    for (facts.exposures.items) |carried| try inherit(owner, task, carried);
+    var matched = false;
+    for (facts.exposures.items) |carried| {
+        const replay = try adoption(task, carried, grant);
+        try inherit(owner, task, carried, replay);
+        if (replay != null) matched = true;
+    }
+    if (grant) |g| if (g.remaining != null and !matched) return error.InvalidTransfer;
     try fence(owner, facts.fences.items);
     if (facts.hold) try owner.adoptHold(task);
 }
@@ -98,7 +106,32 @@ fn validate(facts: state.ArchiveCertification) !void {
     }
 }
 
-fn inherit(owner: *certification.Owner, task: state.TaskId, carried: state.ArchiveExposure) !void {
+const Adoption = struct { job: certification.Job, rest: certification.Unchecked };
+
+fn adoption(task: state.TaskId, carried: state.ArchiveExposure, grant: ?Grant) !?Adoption {
+    const g = grant orelse return null;
+    const job = (g.selected orelse return null).job;
+    if (job.outcome != .publication or !contracts.eql(job.task, task) or
+        !contracts.eql(job.subject().work, carried.work) or
+        !contracts.eql(job.pair, codeOf(carried.pair))) return null;
+    const rest = g.remaining orelse certification.Unchecked{};
+    var combined = rest;
+    combined.add(job.revision);
+    if (combined.count != carried.unchecked or combined.first != carried.first or
+        combined.last != carried.last)
+    {
+        if (g.remaining == null) return null;
+        return error.InvalidTransfer;
+    }
+    return .{ .job = job, .rest = rest };
+}
+
+fn inherit(
+    owner: *certification.Owner,
+    task: state.TaskId,
+    carried: state.ArchiveExposure,
+    replay: ?Adoption,
+) !void {
     const code = codeOf(carried.pair);
     const subject: certification.Subject = .{ .task = task, .work = carried.work };
     var value: Exposure = (try owner.exposure(subject, code.toPair())) orelse
@@ -113,11 +146,13 @@ fn inherit(owner: *certification.Owner, task: state.TaskId, carried: state.Archi
         value.suspect = 1;
         value.witness = witnessFrom(carried.witness);
     }
-    try owner.inheritExposure(subject, code.toPair(), &value, .{
+    const rest: certification.Unchecked = if (replay) |r| r.rest else .{
         .count = carried.unchecked,
         .first = carried.first,
         .last = carried.last,
-    });
+    };
+    const active = if (replay) |r| r.job else null;
+    try owner.inheritExposure(subject, code.toPair(), &value, rest, active);
 }
 
 fn rows(a: std.mem.Allocator, store: *storage.Store, kind: Kind) ![]const []u8 {

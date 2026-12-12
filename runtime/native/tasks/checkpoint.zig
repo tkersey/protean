@@ -241,10 +241,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 task,
                 reader.manifest.value.certification.stages.items,
             );
-            try @import("../certification_archive.zig").admit(
+            try @import("../certification_archive.zig").admitTransfer(
                 owner,
                 task,
                 reader.manifest.value.certification,
+                if (placement != null) reader.grant else null,
             );
             try @import("../adaptive_transfer.zig").accepted(
                 owner,

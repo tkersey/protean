@@ -10,6 +10,7 @@ pub const Grant = struct {
     ledger: cert.Ledger,
     selected: ?Replay = null,
     pending: ?cert.Selection = null,
+    remaining: ?cert.Unchecked = null,
 
     const Replay = struct {
         job: cert.Job,
@@ -23,14 +24,36 @@ pub const Grant = struct {
         ledger: cert.Ledger,
         selected: ?Replay,
     };
+    pub const Pending = struct {
+        transfer: state.Digest,
+        ledger: cert.Ledger,
+        selected: ?Replay,
+        pending: ?cert.Selection,
+    };
+
+    pub const Format = enum { settled, pending, bounded };
+
+    pub fn format(self: Grant) Format {
+        if (self.remaining != null) return .bounded;
+        if (self.pending != null) return .pending;
+        return .settled;
+    }
 
     pub fn encode(self: Grant, a: std.mem.Allocator) ![]u8 {
-        if (self.pending != null) return contracts.encodeOwned(Grant, a, self);
-        return contracts.encodeOwned(Settled, a, .{
-            .transfer = self.transfer,
-            .ledger = self.ledger,
-            .selected = self.selected,
-        });
+        return switch (self.format()) {
+            .settled => contracts.encodeOwned(Settled, a, .{
+                .transfer = self.transfer,
+                .ledger = self.ledger,
+                .selected = self.selected,
+            }),
+            .pending => contracts.encodeOwned(Pending, a, .{
+                .transfer = self.transfer,
+                .ledger = self.ledger,
+                .selected = self.selected,
+                .pending = self.pending,
+            }),
+            .bounded => contracts.encodeOwned(Grant, a, self),
+        };
     }
 
     pub fn decode(a: std.mem.Allocator, wire: []const u8) !Grant {
@@ -43,9 +66,18 @@ pub const Grant = struct {
             .selected = base.value.selected,
         };
         if (consumed != wire.len) {
-            var suffix = try contracts.decodeOwned(?cert.Selection, a, wire[consumed..]);
-            defer suffix.deinit();
-            grant.pending = suffix.value orelse return error.InvalidTransfer;
+            var size: usize = undefined;
+            const tail = wire[consumed..];
+            var choice = try contracts.decodePrefixOwned(?cert.Selection, a, tail, &size);
+            defer choice.deinit();
+            if (size == tail.len) {
+                grant.pending = choice.value orelse return error.InvalidTransfer;
+            } else {
+                if (choice.value != null) return error.InvalidTransfer;
+                var range = try contracts.decodeOwned(?cert.Unchecked, a, tail[size..]);
+                defer range.deinit();
+                grant.remaining = range.value orelse return error.InvalidTransfer;
+            }
         }
         try grant.validate();
         return grant;
@@ -84,6 +116,11 @@ pub const Grant = struct {
 
     pub fn validate(self: Grant) !void {
         const ledger = self.ledger;
+        if (self.remaining) |rest| {
+            const replay = self.selected orelse return error.InvalidTransfer;
+            if (replay.job.outcome != .publication or rest.count == 0 or rest.first > rest.last)
+                return error.InvalidTransfer;
+        }
         if (ledger.spent > ledger.earned or ledger.reserved > ledger.earned - ledger.spent or
             ledger.lost > ledger.spent or
             ledger.eligible > 1 or ledger.closed > 1) return error.InvalidTransfer;
@@ -191,6 +228,7 @@ pub fn freeze(owner: *cert.Owner, intent: placement.Intent) !void {
             .cursor = try capture(a, store, .adaptive_cursor, id),
             .evidence = try capture(a, store, .evidence, id),
         };
+        grant.remaining = try owner.otherUnchecked(job);
         try owner.relinquish(job, .moved);
     }
     try grant.validate();

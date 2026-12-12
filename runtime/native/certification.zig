@@ -373,7 +373,7 @@ pub const Unchecked = extern struct {
         self.count +|= other.count;
     }
 
-    fn add(self: *Unchecked, revision: u64) void {
+    pub fn add(self: *Unchecked, revision: u64) void {
         self.include(.{ .count = 1, .first = revision, .last = revision });
     }
 };
@@ -3324,17 +3324,27 @@ pub const Owner = struct {
         if (value.suspect != 0) try self.put(.suspect, &id, value);
     }
 
+    pub fn otherUnchecked(self: *Owner, job: Job) !?Unchecked {
+        if (job.outcome != .publication) return null;
+        var window = (try self.exposureWindow(job.subject(), job.pair.toPair())) orelse return null;
+        if (!try window.release(job)) return null;
+        const rest = window.range();
+        return if (rest.count == 0) null else rest;
+    }
+
     pub fn inheritExposure(
         self: *Owner,
         subject: Subject,
         pair: Pair,
         value: *Exposure,
         carried: Unchecked,
+        adopted: ?Job,
     ) !void {
         var window = (try self.exposureWindow(subject, pair)) orelse ExposureWindow{
             .fixed = value.range(),
         };
         window.fixed.include(carried);
+        if (adopted) |job| try window.track(job.key, job.revision);
         value.inherited +|= carried.count;
         value.update(window.range());
         if (window.active()) try self.put(.exposure_window, &exposureId(subject, pair), window);

@@ -999,6 +999,7 @@ test "native_certification. a later source fence reaches a moved subject through
 
 const InFlight = struct {
     task: [16]u8,
+    prior: certification.Exposure,
     job: certification.Job,
     slice: certification.Slice,
     balance: certification.Ledger,
@@ -1010,9 +1011,15 @@ fn queued(source: *Site) !InFlight {
     _ = try base.drain(&source.service);
     source.owner().frozen = std.time.ns_per_s;
     const task = try base.submit(&source.service, a, "moving", base.text("move"));
+    const pair = try base.rewrittenPair(a, source.owner());
+    const prior = (try source.owner().exposure(.{ .task = task }, pair)).?;
+    try std.testing.expectEqual(1, prior.uses);
+    try std.testing.expectEqual(1, prior.unchecked);
+    try std.testing.expectEqual(prior.first, prior.last);
     const job = try base.enqueueTaskSteps(&source.namespace, &source.service, .{ .task = task });
     return .{
         .task = task,
+        .prior = prior,
         .job = job,
         .slice = try source.owner().slice(job),
         .balance = try source.owner().ledger(task),
@@ -1042,7 +1049,7 @@ const FrozenAdaptive = struct { before: InFlight, offered: Offered };
 fn freezeAdaptiveSource(
     fixture: *Fixture,
     placed: *Placed,
-    first: enum { offer, abort_unsent },
+    first: enum { offer, abort_unsent, unchecked_suffix },
 ) !FrozenAdaptive {
     const target = try identity(fixture, "adaptive-destination");
     var source: Site = undefined;
@@ -1050,6 +1057,10 @@ fn freezeAdaptiveSource(
     defer source.close(fixture);
     const before = try funded(&source);
     try placed.configure(&source, target, before.task);
+    if (first == .unchecked_suffix) {
+        try publishUnchecked(&source, before.task, before.job.pair.toPair(), 7);
+        try publishUnchecked(&source, before.task, before.job.pair.toPair(), 11);
+    }
     if (first == .abort_unsent) try abortBeforeOffer(&source, before, fixture.arena.allocator());
     const offered = try offer(fixture, &source, before.task, "adaptive.bundle");
     const moved = try source.owner().pairState(before.job.pair.toPair());
@@ -1073,7 +1084,11 @@ fn freezeQueued(fixture: *Fixture, placed: *Placed, burned: u64) !FrozenAdaptive
     };
 }
 
-fn resumeTransferred(fixture: *Fixture, placed: *Placed, frozen: FrozenAdaptive) !void {
+fn resumeTransferred(
+    fixture: *Fixture,
+    placed: *Placed,
+    frozen: FrozenAdaptive,
+) !certification.Exposure {
     var destination: Site = undefined;
     try destination.open(fixture, "adaptive-destination", false);
     defer destination.close(fixture);
@@ -1105,6 +1120,7 @@ fn resumeTransferred(fixture: *Fixture, placed: *Placed, frozen: FrozenAdaptive)
     try std.testing.expectEqual(0, stats.evidence_retained_bytes);
     try std.testing.expect(before.job.bytes > 0);
     try std.testing.expectEqual(before.job.bytes, stats.evidence_high_water_bytes);
+    return (try owner.exposure(resumed.subject(), resumed.pair.toPair())).?;
 }
 
 test "native_certification. controller placement transfers one adaptive right and cursor" {
@@ -1113,7 +1129,13 @@ test "native_certification. controller placement transfers one adaptive right an
     defer fixture.deinit();
     var placed: Placed = undefined;
     const frozen = try freezeAdaptiveSource(&fixture, &placed, .offer);
-    try resumeTransferred(&fixture, &placed, frozen);
+    const cleared = try resumeTransferred(&fixture, &placed, frozen);
+    const prior = frozen.before.prior;
+    try std.testing.expectEqual(2, cleared.uses);
+    try std.testing.expectEqual(prior.unchecked, cleared.unchecked);
+    try std.testing.expectEqual(prior.unchecked, cleared.inherited);
+    try std.testing.expectEqual(prior.first, cleared.first);
+    try std.testing.expectEqual(prior.last, cleared.last);
     {
         var source: Site = undefined;
         try source.open(&fixture, "adaptive-source", false);
@@ -1128,6 +1150,34 @@ test "native_certification. controller placement transfers one adaptive right an
     try std.testing.expect(!(try copy.owner().budgetAuthority(frozen.before.task)).local());
     try std.testing.expect(!try copy.service.certify());
     try cannotSelect(&copy, frozen.before.task);
+    const job = frozen.before.job;
+    const carried = (try copy.owner().exposure(job.subject(), job.pair.toPair())).?;
+    try std.testing.expectEqual(2, carried.inherited);
+    try std.testing.expectEqual(2, carried.unchecked);
+}
+
+test "native_certification. a moved agreement clears only its own revision" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    var placed: Placed = undefined;
+    const frozen = try freezeAdaptiveSource(&fixture, &placed, .unchecked_suffix);
+    const remaining = try resumeTransferred(&fixture, &placed, frozen);
+    try std.testing.expectEqual(4, remaining.uses);
+    try std.testing.expectEqual(3, remaining.unchecked);
+    try std.testing.expectEqual(3, remaining.inherited);
+    try std.testing.expectEqual(frozen.before.prior.first, remaining.first);
+    try std.testing.expectEqual(11, remaining.last);
+    var copy: Site = undefined;
+    try copy.open(&fixture, "copy-with-suffix", false);
+    defer copy.close(&fixture);
+    try importTask(&fixture, &copy, frozen.offered.bundle);
+    const job = frozen.before.job;
+    const kept = (try copy.owner().exposure(job.subject(), job.pair.toPair())).?;
+    try std.testing.expectEqual(4, kept.unchecked);
+    try std.testing.expectEqual(4, kept.inherited);
+    try std.testing.expectEqual(@min(job.revision, frozen.before.prior.first), kept.first);
+    try std.testing.expectEqual(11, kept.last);
 }
 
 fn abortBeforeOffer(source: *Site, before: InFlight, a: std.mem.Allocator) !void {
