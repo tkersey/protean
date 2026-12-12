@@ -16953,7 +16953,8 @@ fn s6cDropCase(case: S6cDrop) !void {
             const row = try rootRow(&fixture.namespace, fixture.frame, id);
             try std.testing.expectEqual(null, row.cut.?.pair);
             try std.testing.expectEqual(0, omitted.rows);
-            const saved = row.pending.?.omission orelse return error.MissingOmission;
+            const pending = row.pending orelse return error.MissingPendingTurn;
+            const saved = pending.omission orelse return error.MissingOmission;
             try std.testing.expect(contracts.eql(dropped.key.?, saved.dropped.?.key));
             try std.testing.expectEqual(dropped.bytes.?, saved.dropped.?.bytes);
             try fixture.service.validateWorkspace(fixture.frame, id);

@@ -239,7 +239,12 @@ pub fn runUntil(
 
 pub fn failure(status: c_int, restricted: bool, cost: u64, granted_us: u64) Retry {
     if (status == 3) return .hung;
-    if (status != 1 or cost < granted_us *| std.time.ns_per_us / 2) return .operational;
+    const threshold = switch (status) {
+        c.PROTEAN_REPLAY_KILLED => secondsOf(granted_us) *| std.time.ns_per_s,
+        1 => granted_us *| std.time.ns_per_us / 2,
+        else => return .operational,
+    };
+    if (cost < threshold) return .operational;
     return if (restricted) .restricted else .exhausted;
 }
 

@@ -667,8 +667,8 @@ int protean_replay_wait(struct protean_replay_child child, uint64_t *nanoseconds
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
     if (WIFEXITED(status) && WEXITSTATUS(status) == PROTEAN_REPLAY_FOREIGN_EXIT)
         return PROTEAN_REPLAY_FOREIGN;
-    if (WIFSIGNALED(status) && (WTERMSIG(status) == SIGPROF ||
-        WTERMSIG(status) == SIGXCPU || WTERMSIG(status) == SIGKILL))
+    if (WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL) return PROTEAN_REPLAY_KILLED;
+    if (WIFSIGNALED(status) && (WTERMSIG(status) == SIGPROF || WTERMSIG(status) == SIGXCPU))
         return 1;
     if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM) return 3;
     return 2;

@@ -667,7 +667,7 @@ pub const Replays = struct {
 
     fn paced(self: *const Replays, key: Id) bool {
         const run = self.runs.get(key) orelse return false;
-        return run.failures != 0;
+        return run.failures != 0 or run.stalls != 0 or run.cpu_us != verification.whole_cpu_us;
     }
 
     fn grant(self: *const Replays, key: Id) Run {

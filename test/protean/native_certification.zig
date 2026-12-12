@@ -9548,6 +9548,20 @@ fn issuedRun(owner: *certification.Owner) !verification_testing.Input {
     return error.MissingProbationRun;
 }
 
+fn expectPacedProbation(service: anytype, key: certification.Id) !void {
+    const owner = service.certifier.?;
+    const waiting = try jobRow(owner, key) orelse return error.MissingProbationJob;
+    const jobs = try owner.jobs(std.testing.allocator);
+    defer std.testing.allocator.free(jobs);
+    for (0..jobs.len) |_| {
+        if (!try service.certify()) break;
+        const issued = try issuedRun(owner);
+        try std.testing.expect(!contracts.eql(key.toKey(), issued.replay.key));
+        try awaitVerifier(service);
+    } else return error.NoIdleTurn;
+    try std.testing.expectEqual(@as(?certification.Job, waiting), try jobRow(owner, key));
+}
+
 test "native_certification. a probation replay that exhausts or hangs retries wider" {
     const parent = std.testing.allocator;
     var held: VerifierFixture = undefined;
@@ -9560,13 +9574,16 @@ test "native_certification. a probation replay that exhausts or hangs retries wi
     var session = try native.Session(Types).init(service);
     defer expectCleanup(session.deinit());
     try failProbationRun(service, target, 200, 0);
+    try expectPacedProbation(service, target.key);
     try failProbationRun(service, target, 0, 10 * std.time.ms_per_s);
+    try expectPacedProbation(service, target.key);
     try std.testing.expectEqual(target.key, (try firstProbation(owner)).key);
     VerifyHold.arm();
     defer VerifyHold.disarm();
-    try std.testing.expect(try service.certify());
+    try std.testing.expect(try owner.work(.due));
     try VerifyHold.reached();
     const reissued = try issuedRun(owner);
+    try std.testing.expectEqual(target.key.toKey(), reissued.replay.key);
     try std.testing.expectEqual(2 * verification_testing.whole_cpu_us, reissued.cpu_us);
     try std.testing.expectEqual(@as(u64, 1), reissued.stalls);
     VerifyHold.release();
@@ -9781,6 +9798,28 @@ test "native_certification. a fence import that rolls back leaves the live host 
     try std.testing.expect(try owner.fenced(kept));
     try std.testing.expect(!try owner.fenced(rolled));
     try std.testing.expect(!try Certification.fenced(owner.host, rolled));
+}
+
+test "native_certification. an early kill gets an operational retry up to the hard CPU limit" {
+    const c = native.testing.native_c;
+    var child: Launch = undefined;
+    try std.testing.expectEqual(0, c.protean_replay_launch(4 * std.time.us_per_s, 16, &child));
+    defer _ = c.close(child.channel);
+    const killed = std.c.kill(child.pid, .KILL);
+    var cost: u64 = 0;
+    const status = c.protean_replay_wait(child, &cost);
+    try std.testing.expectEqual(0, killed);
+    try std.testing.expectEqual(c.PROTEAN_REPLAY_KILLED, status);
+    const failure = native.testing.replay_failure;
+    const hard = 4 * std.time.ns_per_s;
+    const grant = 4 * std.time.us_per_s;
+    for ([_]bool{ false, true }) |restricted| {
+        try std.testing.expectEqual(.operational, failure(status, restricted, cost, grant));
+        try std.testing.expectEqual(.operational, failure(status, restricted, hard - 1, grant));
+    }
+    try std.testing.expectEqual(.operational, failure(status, false, hard - 1, grant - 1));
+    try std.testing.expectEqual(.restricted, failure(status, true, hard, grant));
+    try std.testing.expectEqual(.exhausted, failure(status, false, hard, grant));
 }
 
 test "native_certification. a replay killed at a lower inherited CPU limit closes at once" {

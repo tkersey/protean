@@ -43,6 +43,7 @@ struct protean_replay_child { int pid; int channel; int admission; };
 #define PROTEAN_REPLAY_FOREIGN_EXIT 125
 #define PROTEAN_REPLAY_OPERATIONAL 2
 #define PROTEAN_REPLAY_FOREIGN 4
+#define PROTEAN_REPLAY_KILLED 5
 #ifdef __APPLE__
 int protean_replay_initial_image(int pid, uint64_t device, uint64_t inode);
 #endif

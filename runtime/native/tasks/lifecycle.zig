@@ -451,17 +451,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer self.allocator.free(root_control);
             var control = try contracts.decodeOwned(data.invocation.Control, a, root_control);
             defer control.deinit();
-            try store(self).begin();
-            defer store(self).rollback();
-            try Controller.putRootOperation(self, a, .{
-                .id = Controller.rootIdentity(value.id),
-                .task = value.id,
-                .execution_revision = value.execution_revision,
-                .pending = null,
-                .cut = row.cut,
-                .floor = floor,
-            });
-            try self.namespace.commit("controller.outer-restart");
+            const dropped = if (operation.omission) |report| report.dropped else null;
+            if (dropped == null or !try Refusals.fencedOperation(self, operation)) {
+                try store(self).begin();
+                defer store(self).rollback();
+                try Controller.putRootOperation(self, a, .{
+                    .id = Controller.rootIdentity(value.id),
+                    .task = value.id,
+                    .execution_revision = value.execution_revision,
+                    .pending = null,
+                    .cut = row.cut,
+                    .floor = floor,
+                });
+                try self.namespace.commit("controller.outer-restart");
+            }
             const checkpoint = try store(self).object(a, value.checkpoint, null);
             defer a.free(checkpoint);
             const root = try rootResident(self, a, value, .{ .state = checkpoint }, floor orelse 0);
