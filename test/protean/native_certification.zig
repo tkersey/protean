@@ -5403,7 +5403,7 @@ test "native_certification. ping counts the full history and samples in key orde
             .suspect = 1,
             .witness = witness,
         };
-        const key = item.task ++ item.work ++ id.*;
+        const key = item.task ++ [1]u8{0} ++ item.work ++ id.*;
         const kind = @backingInt(certification.Kind.suspect);
         try store.putCertification(kind, &key, std.mem.asBytes(&item));
     }
@@ -11704,4 +11704,133 @@ fn s6cAdaptiveMatrix(comptime check: anytype, subject: []const u8) !void {
         }
     };
     try std.testing.expectEqual(0, failed);
+}
+
+test "native_certification. optional work digest distinguishes null from zero on the same pair" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("opt-digest"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const task: [16]u8 = @splat(0x41);
+    const pair: certification.Pair = .{
+        .artifact = @splat(0x51),
+        .compiler = @splat(0x52),
+        .code = @splat(0x53),
+    };
+    const code: certification.Code = .of(pair);
+    const null_sub: certification.Subject = .{ .task = task, .work = null };
+    const zero_sub: certification.Subject = .{ .task = task, .work = @splat(0) };
+    const job1: certification.Job = .{
+        .key = .{ .issuer = 7, .sequence = 1 },
+        .pair = code,
+        .task = task,
+        .has_work = 0,
+        .work = @splat(0),
+        .image = @splat(0x61),
+        .ordinal = 1,
+        .revision = 1,
+        .obligation = .adaptive,
+        .outcome = .publication,
+        .estimate = 1,
+        .bytes = 1,
+    };
+    var job2 = job1;
+    job2.key.sequence = 2;
+    job2.has_work = 1;
+    job2.ordinal = 2;
+    job2.revision = 2;
+    var null_exp: certification.Exposure = .{
+        .task = task,
+        .has_work = 0,
+        .work = @splat(0),
+        .pair = code,
+        .uses = 1,
+    };
+    var zero_exp = null_exp;
+    zero_exp.has_work = 1;
+    try namespace.store.begin();
+    try owner.inheritExposure(null_sub, pair, &null_exp, .{}, job1);
+    try owner.inheritExposure(zero_sub, pair, &zero_exp, .{}, job2);
+    try owner.releaseExposure(job2, true);
+    try owner.importFence(pair, .{ .issuer = 9, .sequence = 3, .step = 1, .field = 1 });
+    try namespace.commit("test.opt-digest");
+    const got_null = (try owner.exposure(null_sub, pair)).?;
+    const got_zero = (try owner.exposure(zero_sub, pair)).?;
+    try std.testing.expectEqual(@as(u64, 0), got_null.has_work);
+    try std.testing.expectEqual(@as(u64, 1), got_zero.has_work);
+    try std.testing.expectEqual(@as(u64, 1), got_null.unchecked);
+    try std.testing.expectEqual(@as(u64, 0), got_zero.unchecked);
+    try std.testing.expect(try owner.suspected(null_sub));
+    try std.testing.expect(!try owner.suspected(zero_sub));
+    try namespace.store.begin();
+    try owner.releaseExposure(job1, true);
+    try namespace.commit("test.opt-digest-clear");
+    try std.testing.expectEqual(@as(u64, 0), (try owner.exposure(null_sub, pair)).?.unchecked);
+}
+
+test "native_certification. live probation refusals restore capacity and upgrade rows" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("live-refusal"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    _ = try overflowSchedule(&service);
+    const pair = try rewrittenPair(a, owner);
+    const full = try owner.pairState(pair);
+    try std.testing.expectEqual(certification.refusal_envelope, full.pending_refusals);
+    const raw = std.mem.asBytes(&full);
+    inline for (.{
+        @offsetOf(certification.PairState, "pending_refusals"),
+        @offsetOf(certification.PairState, "executor"),
+        @offsetOf(certification.PairState, "pending_publications"),
+    }) |size| {
+        const upgraded = try certification.PairState.fromRow(a, &namespace.store, raw[0..size]);
+        try std.testing.expectEqual(certification.refusal_envelope, upgraded.pending_refusals);
+    }
+    const other: certification.Pair = .{
+        .artifact = @splat(0x71),
+        .compiler = @splat(0x72),
+        .code = @splat(0x73),
+    };
+    const residual: certification.Job = .{
+        .key = .{ .issuer = 99, .sequence = 1 },
+        .pair = .of(other),
+        .task = @splat(0x74),
+        .has_work = 0,
+        .work = @splat(0),
+        .image = @splat(0x75),
+        .ordinal = 1,
+        .revision = 1,
+        .obligation = .probation,
+        .outcome = .refusal,
+        .phase = .residual,
+        .estimate = 1,
+        .bytes = 1,
+    };
+    try namespace.store.begin();
+    const job_kind = @backingInt(certification.Kind.job);
+    try namespace.store.putCertification(
+        job_kind,
+        std.mem.asBytes(&residual.key),
+        std.mem.asBytes(&residual),
+    );
+    try namespace.commit("test.unrelated-residual");
+    try std.testing.expectEqual(certification.refusal_envelope, try drain(&service));
+    try std.testing.expectEqual(@as(u64, 0), (try owner.pairState(pair)).pending_refusals);
+    try readmitRefusal(&service, excess_refusals);
+    try std.testing.expectEqual(@as(u64, 1), (try owner.pairState(pair)).pending_refusals);
+    const stats = try owner.statistics(a);
+    try std.testing.expectEqual(
+        certification.refusal_envelope + excess_refusals + 1,
+        stats.probation_refusals,
+    );
 }

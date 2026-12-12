@@ -165,6 +165,7 @@ pub const PairState = extern struct {
 
     pending_publications: u64 = 0,
     executor: Executor = .unobserved,
+    pending_refusals: u64 = 0,
 
     fn probationary(self: *const PairState) bool {
         return self.compared_publications < probation;
@@ -180,21 +181,24 @@ pub const PairState = extern struct {
         bytes: []const u8,
     ) !PairState {
         if (bytes.len == @sizeOf(PairState)) return std.mem.bytesToValue(PairState, bytes);
+        const uncounted_refusals = @offsetOf(PairState, "pending_refusals");
         const unobserved_size = @offsetOf(PairState, "executor");
         const legacy_size = @offsetOf(PairState, "pending_publications");
-        if (bytes.len != unobserved_size and bytes.len != legacy_size) return error.CorruptState;
-        var value: PairState = undefined;
+        if (bytes.len != uncounted_refusals and bytes.len != unobserved_size and
+            bytes.len != legacy_size) return error.CorruptState;
+        var value: PairState = std.mem.zeroes(PairState);
         @memcpy(std.mem.asBytes(&value)[0..bytes.len], bytes);
-        value.executor = .unobserved;
-        if (bytes.len == unobserved_size) return value;
-        value.pending_publications = 0;
-        if (value.mandatory == 0) return value;
+        if (bytes.len <= unobserved_size) value.executor = .unobserved;
+        const need_publications = bytes.len == legacy_size and value.mandatory != 0;
+        const need_refusals = value.probation_refusals != 0;
+        if (!need_publications and !need_refusals) return value;
         var jobs = try store.certificationRows(@backingInt(Kind.job));
         defer jobs.deinit();
         while (try jobs.step() == .row) {
             const job = try decode(Job, try jobs.bytes(0));
-            if (job.obligation == .probation and job.outcome == .publication and
-                contracts.eql(job.pair, value.pair)) value.pending_publications += 1;
+            if (job.obligation != .probation or !contracts.eql(job.pair, value.pair)) continue;
+            if (need_publications and job.outcome == .publication) value.pending_publications += 1;
+            if (need_refusals and job.outcome == .refusal) value.pending_refusals += 1;
         }
         return value;
     }
@@ -226,7 +230,10 @@ pub const PairState = extern struct {
             .probation => {
                 switch (job.outcome) {
                     .publication => self.pending_publications += 1,
-                    .refusal => self.probation_refusals += 1,
+                    .refusal => {
+                        self.probation_refusals += 1;
+                        self.pending_refusals += 1;
+                    },
                 }
                 self.mandatory += 1;
             },
@@ -3141,7 +3148,7 @@ pub const Owner = struct {
     ) !bool {
         const obligation: Obligation = if (probationary) .probation else .adaptive;
         const estimate = selected orelse value.estimate;
-        const full = probationary and outcome == .refusal and try self.refusalFull(value.*);
+        const full = probationary and outcome == .refusal and refusalFull(value.*);
         if (full) {
             const boundary: @FieldType(Overflow, "boundary") = .probation_refusal_envelope;
             try self.omit(
@@ -3182,22 +3189,8 @@ pub const Owner = struct {
         return true;
     }
 
-    fn refusalFull(self: *Owner, value: PairState) !bool {
-        if (value.probation_refusals < refusal_envelope) return false;
-        var query = try self.namespace.store.database.prepare(
-            "SELECT body FROM certification WHERE kind=?",
-            &.{.{ .integer = @backingInt(Kind.job) }},
-        );
-        defer query.deinit();
-        var retained: u64 = 0;
-        while (try query.step() == .row) {
-            const job = try decode(Job, try query.bytes(0));
-            if (job.obligation != .probation or job.outcome != .refusal or
-                !contracts.eql(job.pair, value.pair)) continue;
-            retained += 1;
-            if (retained == refusal_envelope) return true;
-        }
-        return false;
+    fn refusalFull(value: PairState) bool {
+        return value.pending_refusals >= refusal_envelope;
     }
 
     fn omit(
@@ -3250,29 +3243,83 @@ pub const Owner = struct {
         return instantOf(std.Io.Clock.real.now(self.io).nanoseconds);
     }
 
-    fn exposurePrefix(subject: Subject) [16 + 32]u8 {
+    fn exposurePrefix(subject: Subject) [16 + 1 + 32]u8 {
+        return subject.task ++
+            [1]u8{@intFromBool(subject.work != null)} ++
+            (subject.work orelse @as(state.Digest, @splat(0)));
+    }
+
+    fn legacyExposurePrefix(subject: Subject) [16 + 32]u8 {
         return subject.task ++ (subject.work orelse @as(state.Digest, @splat(0)));
     }
 
-    fn exposureId(subject: Subject, pair: Pair) [16 + 32 + @sizeOf(Code)]u8 {
+    fn exposureId(subject: Subject, pair: Pair) [16 + 1 + 32 + @sizeOf(Code)]u8 {
         const code: Code = .of(pair);
         return exposurePrefix(subject) ++ std.mem.asBytes(&code).*;
+    }
+
+    fn legacyExposureId(subject: Subject, pair: Pair) [16 + 32 + @sizeOf(Code)]u8 {
+        const code: Code = .of(pair);
+        return legacyExposurePrefix(subject) ++ std.mem.asBytes(&code).*;
+    }
+
+    fn exposureMatches(value: Exposure, subject: Subject) bool {
+        if (!contracts.eql(value.task, subject.task)) return false;
+        const work_id = if (value.has_work != 0) @as(?state.Digest, value.work) else null;
+        return contracts.eql(work_id, subject.work);
+    }
+
+    fn legacyExposure(self: *Owner, subject: Subject, pair: Pair) !?Exposure {
+        const id = legacyExposureId(subject, pair);
+        const store = &self.namespace.store;
+        const kind = @backingInt(Kind.exposure);
+        const bytes = try store.certification(self.allocator, kind, &id) orelse return null;
+        defer self.allocator.free(bytes);
+        const value = try decode(Exposure, bytes);
+        return if (exposureMatches(value, subject)) value else null;
     }
 
     pub fn exposure(self: *Owner, subject: Subject, pair: Pair) !?Exposure {
         const id = exposureId(subject, pair);
         const store = &self.namespace.store;
         const kind = @backingInt(Kind.exposure);
-        const bytes = try store.certification(self.allocator, kind, &id) orelse return null;
-        defer self.allocator.free(bytes);
-        return try decode(Exposure, bytes);
+        if (try store.certification(self.allocator, kind, &id)) |bytes| {
+            defer self.allocator.free(bytes);
+            return try decode(Exposure, bytes);
+        }
+        return self.legacyExposure(subject, pair);
     }
 
     fn exposureWindow(self: *Owner, subject: Subject, pair: Pair) !?ExposureWindow {
         const id = exposureId(subject, pair);
-        const bytes = try self.body(.exposure_window, &id, self.allocator) orelse return null;
+        if (try self.body(.exposure_window, &id, self.allocator)) |bytes| {
+            defer self.allocator.free(bytes);
+            return try decode(ExposureWindow, bytes);
+        }
+        if (try self.legacyExposure(subject, pair) == null) return null;
+        const legacy = legacyExposureId(subject, pair);
+        const bytes = try self.body(.exposure_window, &legacy, self.allocator) orelse return null;
         defer self.allocator.free(bytes);
         return try decode(ExposureWindow, bytes);
+    }
+
+    fn syncExposureWindow(
+        self: *Owner,
+        subject: Subject,
+        pair: Pair,
+        window: ExposureWindow,
+    ) !void {
+        const id = exposureId(subject, pair);
+        if (window.active()) {
+            try self.put(.exposure_window, &id, window);
+        } else try self.namespace.store.deleteCertification(@backingInt(Kind.exposure_window), &id);
+        if (try self.legacyExposure(subject, pair) != null) {
+            const legacy = legacyExposureId(subject, pair);
+            try self.namespace.store.deleteCertification(
+                @backingInt(Kind.exposure_window),
+                &legacy,
+            );
+        }
     }
 
     fn expose(
@@ -3295,7 +3342,7 @@ pub const Owner = struct {
             .fixed = value.range(),
         };
         if (key) |selected| try window.track(selected, revision) else window.fixed.add(revision);
-        if (window.active()) try self.put(.exposure_window, &exposureId(subject, pair), window);
+        try self.syncExposureWindow(subject, pair, window);
         value.update(window.range());
         if (value.suspect == 0 and try self.fenced(pair)) {
             var buffer: [1]Exposure = undefined;
@@ -3327,6 +3374,11 @@ pub const Owner = struct {
         const id = exposureId(subject, pair);
         try self.put(.exposure, &id, value);
         if (value.suspect != 0) try self.put(.suspect, &id, value);
+        if (try self.legacyExposure(subject, pair) != null) {
+            const legacy = legacyExposureId(subject, pair);
+            try self.namespace.store.deleteCertification(@backingInt(Kind.exposure), &legacy);
+            try self.namespace.store.deleteCertification(@backingInt(Kind.suspect), &legacy);
+        }
     }
 
     pub fn otherUnchecked(self: *Owner, job: Job) !?Unchecked {
@@ -3352,7 +3404,7 @@ pub const Owner = struct {
         if (adopted) |job| try window.track(job.key, job.revision);
         value.inherited +|= carried.count;
         value.update(window.range());
-        if (window.active()) try self.put(.exposure_window, &exposureId(subject, pair), window);
+        try self.syncExposureWindow(subject, pair, window);
         try self.putExposure(subject, pair, value.*);
     }
 
@@ -3363,10 +3415,7 @@ pub const Owner = struct {
         var window = (try self.exposureWindow(subject, pair)) orelse return;
         if (!try window.release(job)) return;
         if (!agreed) window.fixed.add(job.revision);
-        const id = exposureId(subject, pair);
-        if (window.active()) {
-            try self.put(.exposure_window, &id, window);
-        } else try self.namespace.store.deleteCertification(@backingInt(Kind.exposure_window), &id);
+        try self.syncExposureWindow(subject, pair, window);
         if (!agreed) return;
         var value = (try self.exposure(subject, pair)) orelse return error.CorruptState;
         value.update(window.range());
@@ -4066,9 +4115,15 @@ pub const Owner = struct {
         const ruled = ruling(verdict);
         try self.releaseExposure(job, credit and ruled == .agreement);
         if (job.obligation == .probation) {
-            if (job.outcome == .publication) {
-                std.debug.assert(value.pending_publications > 0);
-                value.pending_publications -= 1;
+            switch (job.outcome) {
+                .publication => {
+                    std.debug.assert(value.pending_publications > 0);
+                    value.pending_publications -= 1;
+                },
+                .refusal => {
+                    std.debug.assert(value.pending_refusals > 0);
+                    value.pending_refusals -= 1;
+                },
             }
             if (ruled == .incomplete or ruled == .unpaired) switch (job.outcome) {
                 .publication => value.omitted_publications += 1,
@@ -4145,23 +4200,30 @@ pub const Owner = struct {
 
     pub fn suspected(self: *Owner, subject: Subject) !bool {
         if (builtin.is_test) if (self.probe.suspect_read_failure) |err| return err;
-        const prefix = exposurePrefix(subject);
-        const first = prefix ++ @as([@sizeOf(Code)]u8, @splat(0));
-        const last = prefix ++ @as([@sizeOf(Code)]u8, @splat(0xff));
+        if (try self.suspectedPrefix(subject, &exposurePrefix(subject))) return true;
+        return self.suspectedPrefix(subject, &legacyExposurePrefix(subject));
+    }
+
+    fn suspectedPrefix(self: *Owner, subject: Subject, prefix: []const u8) !bool {
+        var first: [16 + 1 + 32 + @sizeOf(Code)]u8 = undefined;
+        var last: [16 + 1 + 32 + @sizeOf(Code)]u8 = undefined;
+        const total = prefix.len + @sizeOf(Code);
+        @memcpy(first[0..prefix.len], prefix);
+        @memset(first[prefix.len..total], 0);
+        @memcpy(last[0..prefix.len], prefix);
+        @memset(last[prefix.len..total], 0xff);
         var query = try self.namespace.store.database.prepare(
             "SELECT body FROM certification WHERE kind=? AND id BETWEEN ? AND ?",
             &.{
                 .{ .integer = @backingInt(Kind.suspect) },
-                .{ .blob = &first },
-                .{ .blob = &last },
+                .{ .blob = first[0..total] },
+                .{ .blob = last[0..total] },
             },
         );
         defer query.deinit();
         while (try query.step() == .row) {
             const value = try decode(Exposure, try query.bytes(0));
-            if (!contracts.eql(value.task, subject.task)) continue;
-            const work_id = if (value.has_work != 0) @as(?state.Digest, value.work) else null;
-            if (contracts.eql(work_id, subject.work)) return true;
+            if (exposureMatches(value, subject)) return true;
         }
         return false;
     }
@@ -4202,8 +4264,6 @@ pub const Owner = struct {
         var oldest: u64 = instant;
         while (try queued.step() == .row) {
             const job = try decode(Job, try queued.bytes(0));
-            if (job.obligation == .probation and job.outcome == .refusal)
-                result.probation_refusals +|= 1;
             switch (job.phase) {
                 .pending => result.pending += 1,
                 .running => {
@@ -4246,7 +4306,8 @@ pub const Owner = struct {
             value.omitted_publications +| value.pending_publications;
         result.probation_publications_omitted +|= value.omitted_publications;
         result.probation_publications_compared +|= value.compared_publications;
-        result.probation_refusals +|= value.compared_refusals +| value.omitted_refusals;
+        result.probation_refusals +|= value.compared_refusals +|
+            value.omitted_refusals +| value.pending_refusals;
         result.probation_refusals_omitted +|= value.omitted_refusals;
         result.probation_refusals_compared +|= value.compared_refusals;
         result.hold_wall_nanoseconds +|= value.hold_wall_nanoseconds;
