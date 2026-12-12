@@ -164,10 +164,18 @@ def dbstate(path):
             raise ValueError("SQLite integrity_check failed")
         if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
             raise ValueError("unresolved foreign key")
-        gen, parent, head = db.execute("SELECT generation,parent,head FROM meta").fetchone()
+        metadata, = db.execute("SELECT singleton,format,namespace,generation,parent,head FROM meta")
+        singleton, version, namespace, gen, parent, head = metadata
+        if gen == 0 and (singleton != 1 or parent != bytes(32) or head != namespace or
+                         not isinstance(head, bytes) or len(head) != 32):
+            raise ValueError("invalid initial namespace head")
         attempts = {bytes(row[0]) for row in db.execute("SELECT id FROM records WHERE kind='attempt'")}
         body = hashlib.sha256()
         for line in sorted(db.iterdump()):
+            if gen == 0 and line == "CREATE INDEX attempt_tasks ON records(task,id) WHERE kind='attempt';":
+                continue
+            if gen == 0 and line.startswith('INSERT INTO "meta" VALUES('):
+                line = f"initial namespace format {version}"
             body.update(line.encode() + b"\n")
         return gen, parent, head, attempts, body.digest()
 
@@ -210,19 +218,30 @@ def check_trace(events, initial, path):
         raise ValueError("the trace contains no successful F_FULLFSYNC")
 
 
-def compare(state, reference, floor, maximum, attempts):
+def compare(state, reference, floor, maximum, attempts, *, recreated=False):
     gen, parent, head, actual_attempts, digest = state
     if gen < floor or gen > maximum or not attempts <= actual_attempts:
         raise ValueError(f"lost acknowledgement/dispatch or invalid head: {gen} outside [{floor},{maximum}]")
-    if gen > 0 and reference.get(gen) != (parent, head, digest):
+    if gen == 0 and recreated and gen in reference:
+        head = reference[gen][1]
+    if reference.get(gen) != (parent, head, digest):
         raise ValueError(f"mixed transaction at generation {gen}")
+
+
+def octets(value):
+    if isinstance(value, str):
+        return value.encode("utf-8")
+    if not isinstance(value, list) or any(type(item) is not int for item in value):
+        raise ValueError("expected a string or byte array")
+    return bytes(value)
 
 
 def inspect_cut(path, probe, image):
     with installed(image, path):
         data = json.loads(invoke(probe, path, "storage-open"))
         reopened = dbstate(path)
-        if reopened[0] != data["head"]["generation"] or reopened[2] != bytes(data["head"]["digest"]):
+        mark = data["head"]
+        if reopened[:3] != (mark["generation"], octets(mark["parent"]), octets(mark["digest"])):
             raise ValueError("head changed across close")
         return reopened
 
@@ -276,11 +295,11 @@ def replay(trace, path, probe, shim, scratch, initial=None, inherited=None, nest
                 mark = event.get("ack", event.get("dispatch"))
                 if mark:
                     gen = mark["generation"]
-                    if gen > 0 and (reference[gen][1] != bytes(mark["digest"])):
+                    if gen not in reference or reference[gen][1] != octets(mark["digest"]):
                         raise ValueError("unbound observed head")
                     floor = max(floor, gen)
                     if "attempt" in event:
-                        attempts.add(bytes(event["attempt"]))
+                        attempts.add(octets(event["attempt"]))
                     observations += 1
                 if event.get("workload") in ("check", "ask") and event.get("sample", 0) > 0:
                     floor = max(floor, pending)
@@ -309,7 +328,8 @@ def replay(trace, path, probe, shim, scratch, initial=None, inherited=None, nest
             visited.add(key)
             try:
                 state = inspect_cut(path, probe, image)
-                compare(state, reference, floor, maximum, attempts)
+                recreated = image.get(2) != b"AGNREADY" and (3 in image or 4 not in image)
+                compare(state, reference, floor, maximum, attempts, recreated=recreated)
                 reopens += 1
                 if nested and ((6 in image and image[6][:8] != bytes(8) and len(image[6]) > 512)
                                or (state[0] > 0 and not any(
@@ -374,8 +394,8 @@ def warm_reopen(probe, shim, directory, target):
     if len(errors) != 1 or reply["replayed"] != (checkpoint or target == "seal"):
         raise ValueError("the single failed sync did not precede the expected reply")
     head = reply["ack"]
-    expected = (head["generation"], bytes(head["parent"]), bytes(head["digest"]))
-    task = bytes(reply["task"])
+    expected = (head["generation"], octets(head["parent"]), octets(head["digest"]))
+    task = octets(reply["task"])
     volume = Volume(initial)
     for i, (op, file, offset, data) in enumerate(events):
         if op == "o":
@@ -396,7 +416,7 @@ def warm_reopen(probe, shim, directory, target):
     if cold["head"] != head:
         raise ValueError("cold reopen lost the acknowledged head")
     with closing(sqlite3.connect(path / NAMES[FILE])) as db:
-        receipt = bytes(reply["receipt"])
+        receipt = octets(reply["receipt"])
         row = db.execute("SELECT objects.body FROM operations JOIN tasks ON tasks.id=operations.task "
                          "JOIN objects ON objects.digest=operations.receipt "
                          "WHERE tasks.id=? AND operations.receipt=?", (task, receipt)).fetchone()

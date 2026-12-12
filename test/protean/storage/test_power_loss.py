@@ -1,7 +1,11 @@
+import sqlite3
+import tempfile
 import unittest
+from contextlib import closing
+from pathlib import Path
 
 from kill_matrix import passes
-from power_loss import Volume, compare, cut_images
+from power_loss import Volume, compare, cut_images, dbstate, octets
 
 
 class PowerCuts(unittest.TestCase):
@@ -46,6 +50,44 @@ class PowerCuts(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 compare(damaged, reference, floor, 2, attempts)
+
+    def test_json_bytes_preserve_both_zig_encodings(self):
+        self.assertEqual(bytes(32), octets("\0" * 32))
+        self.assertEqual(octets("é"), octets([195, 169]))
+        self.assertEqual(b"\xff", octets([255]))
+        for invalid in (32, [True], [256]):
+            with self.assertRaises(ValueError):
+                octets(invalid)
+
+    def test_initial_cut_requires_the_empty_database(self):
+        with tempfile.TemporaryDirectory() as target:
+            root = Path(target)
+            with closing(sqlite3.connect(root / "state.sqlite", isolation_level=None)) as db:
+                db.executescript("""
+                    CREATE TABLE meta(singleton, format, namespace, generation, parent, head);
+                    CREATE TABLE records(kind, id, task);
+                    CREATE TABLE objects(digest, body);
+                    INSERT INTO meta VALUES(1,35,zeroblob(32),0,zeroblob(32),zeroblob(32));
+                """)
+                _, parent, head, _, digest = dbstate(root)
+                reference = {0: (parent, head, digest)}
+                compare(dbstate(root), reference, 0, 0, set())
+                db.execute("CREATE INDEX IF NOT EXISTS attempt_tasks ON records(task,id) WHERE kind='attempt'")
+                compare(dbstate(root), reference, 0, 0, set())
+                db.execute("INSERT INTO objects VALUES(zeroblob(32),x'01')")
+                with self.assertRaises(ValueError):
+                    compare(dbstate(root), reference, 0, 0, set())
+                db.execute("DELETE FROM objects")
+                db.execute("UPDATE meta SET namespace=?", (b"a" * 32,))
+                with self.assertRaises(ValueError):
+                    dbstate(root)
+                db.execute("UPDATE meta SET head=namespace")
+                with self.assertRaises(ValueError):
+                    compare(dbstate(root), reference, 0, 0, set())
+                compare(dbstate(root), reference, 0, 0, set(), recreated=True)
+                db.execute("UPDATE meta SET parent=head")
+                with self.assertRaises(ValueError):
+                    compare(dbstate(root), reference, 0, 0, set(), recreated=True)
 
     def test_matrix_rejects_failed_or_unattached_reopen(self):
         clean = dict(killed=True, attached=True, storage_errors=[], fail=[], exit=-9)
