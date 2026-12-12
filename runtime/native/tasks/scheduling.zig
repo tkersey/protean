@@ -110,6 +110,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn waiting(self: *Self, subject: workspace.Subject) bool {
             const index = runnableIndex(self, subject) orelse return false;
+            return waitingAt(self, index);
+        }
+        fn waitingAt(self: *Self, index: usize) bool {
             const until = &self.runnable.items(.until)[index];
             if (until.* == 0) return false;
             if (now(self) < until.*) return true;
@@ -118,14 +121,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn pace(self: *Self, subject: workspace.Subject, refusals: u32) void {
             const index = runnableIndex(self, subject) orelse return;
-            const step: u6 = @intCast((refusals -| 1) % @import("turn_verdict.zig").retries);
+            const paced = &self.runnable.items(.paced)[index];
+            const step: u6 = if (paced.*) @intCast((refusals -| 1) % turn_verdict.retries) else 0;
             const base: i96 = 100 * std.time.ns_per_ms;
             const wait = @min(5 * std.time.ns_per_s, base << step);
             self.runnable.items(.until)[index] = now(self) + wait;
+            paced.* = true;
+        }
+        pub fn resumePacing(self: *Self, task: state.TaskId) void {
+            for (self.runnable.items(.subject), self.runnable.items(.paced)) |subject, *paced| {
+                if (same(&subject.task, &task)) paced.* = false;
+            }
         }
         pub fn unpace(self: *Self, subject: workspace.Subject) void {
             const index = runnableIndex(self, subject) orelse return;
             self.runnable.items(.until)[index] = 0;
+            self.runnable.items(.paced)[index] = false;
         }
         fn runnableIndex(self: *Self, subject: workspace.Subject) ?usize {
             for (self.runnable.items(.subject), 0..) |item, index| {
@@ -165,11 +176,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const count = self.runnable.len;
             for (0..count) |_| {
                 if (self.runnable.len == 0) break;
-                const id = self.runnable.items(.subject)[self.runnable_cursor];
+                const index = self.runnable_cursor;
+                const id = self.runnable.items(.subject)[index];
                 self.runnable_cursor += 1;
                 if (self.runnable_cursor == self.runnable.len) self.runnable_cursor = 0;
                 if (self.preparations.blocks(id) or self.realizations.blocks(id)) continue;
-                if (self.verifying(id) or waiting(self, id)) continue;
+                if (self.verifying(id) or waitingAt(self, index)) continue;
                 const step = (if (id.residual) |residual_id|
                     pumpControllerResidual(self, a, id.task, residual_id)
                 else if (id.work) |work_id|

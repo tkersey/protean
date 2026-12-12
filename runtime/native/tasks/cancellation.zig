@@ -300,6 +300,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .preserve,
                 eligible.items,
             );
+            Scheduling.resumePacing(self, task_id);
             claim(self, task_id);
             return admitted;
         }

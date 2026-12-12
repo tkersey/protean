@@ -15422,6 +15422,13 @@ test "root cut refusal: transient waits are 100 then 200 ms, block at the third,
     try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
     _ = try fixture.service.resumeTask(fixture.frame, "paced-reopen", id, blocked.revision);
     try s6bExpectWait(try s6bTransientWait(&fixture, id, 4), 100);
+    try fixture.service.park(fixture.frame);
+    const parked = (try fixture.service.task(fixture.frame, id)).value;
+    _ = try fixture.service.resumeTask(fixture.frame, "mid-reopen", id, parked.revision);
+    try s6bExpectWait(try s6bTransientWait(&fixture, id, 5), 100);
+    try std.testing.expectEqual(0, try s6bTransientWait(&fixture, id, 6));
+    const again = (try fixture.service.task(fixture.frame, id)).value;
+    try std.testing.expectEqual(.publication_refused, again.blocker.?);
 }
 
 fn s6bOverflowRows(fixture: *ControllerMicroprogressFixture, id: [16]u8) !usize {
