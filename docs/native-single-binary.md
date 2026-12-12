@@ -533,11 +533,13 @@ operational failure for one key closes the comparison as incomplete with reason
 `capture`; any other outcome resets that count. A probation's next run waits
 for the fairness floor's next due turn, so an idle session does not start it
 again at once, and later probations are served meanwhile. A request hold's
-outcome is remembered only when it is a verdict or the final incomplete; after
-any other outcome its task is issued the hold again, under the widened limits,
-when it next reaches the gate. The run history lives in memory, so it starts
-again when the namespace reopens. A stopped replay is not an outcome: it leaves
-the history unchanged.
+verdict or final incomplete stays with the staged request until the request
+is consumed or superseded. All services in the namespace share that decision.
+After any other outcome the task retries the hold when it next reaches the
+gate, using the updated limits. A released hold reports the sum of the CPU
+and wall times of its runs, excluding the waits between runs. The run history
+lives in memory, so it starts again when the namespace reopens. A stopped
+replay leaves the history unchanged.
 
 The owner reconciles the child's user and system CPU from `wait4` together with
 the parent thread CPU used to load the replay inputs, exchange the result and

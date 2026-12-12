@@ -637,6 +637,21 @@ pub const Replays = struct {
             }
             return run;
         }
+
+        fn decide(self: *Run, key: Key, pair: Pair, output: runner.Output) Next {
+            self.live = false;
+            const reason: runner.Retry = switch (restrictedIncomplete(output, key)) {
+                .verdict => |known| {
+                    if (matchesAttempt(known, key, pair)) return .{ .decided = known };
+                    return .{ .decided = .{ .incomplete = .{ .key = key, .reason = .origin } } };
+                },
+                .cursor => .operational,
+                .retry => |reason| reason,
+            };
+            self.* = self.next(reason) orelse
+                return .{ .decided = .{ .incomplete = .{ .key = key, .reason = .capture } } };
+            return .retry;
+        }
     };
 
     pub const Next = union(enum) { decided: Verdict, retry };
@@ -683,22 +698,10 @@ pub const Replays = struct {
         output: runner.Output,
     ) !Next {
         const id: Id = .of(key);
-        const reason: runner.Retry = switch (restrictedIncomplete(output, key)) {
-            .verdict => |known| {
-                self.forget(id);
-                if (matchesAttempt(known, key, pair)) return .{ .decided = known };
-                return .{ .decided = .{ .incomplete = .{ .key = key, .reason = .origin } } };
-            },
-            .cursor => .operational,
-            .retry => |reason| reason,
-        };
-        const entry = try self.runs.getOrPut(a, id);
-        if (!entry.found_existing) entry.value_ptr.* = .{};
-        entry.value_ptr.* = entry.value_ptr.next(reason) orelse {
-            self.forget(id);
-            return .{ .decided = .{ .incomplete = .{ .key = key, .reason = .capture } } };
-        };
-        return .retry;
+        var run = self.grant(id);
+        const result = run.decide(key, pair, output);
+        if (result == .retry) try self.runs.put(a, id, run) else self.forget(id);
+        return result;
     }
 };
 
@@ -1238,8 +1241,62 @@ pub const Ticket = struct {
 
 pub const Verifier = verification.Verifications(Ticket);
 
-const Decided = struct { pending: HoldRun, verdict: Verdict, cost: u64, wall: u64 };
-pub const decided_capacity = 8;
+const Decided = struct { verdict: Verdict, cost: u64, wall: u64 };
+
+pub const RequestHolds = struct {
+    stages: std.AutoHashMapUnmanaged(state.TaskId, Progress) = .empty,
+    retired: std.ArrayList(state.TaskId) = .empty,
+
+    const Progress = struct {
+        key: Key,
+        binding: StageBinding,
+        run: Replays.Run = .{},
+        verdict: ?Verdict = null,
+        cost: u64 = 0,
+        wall: u64 = 0,
+    };
+
+    pub fn deinit(self: *RequestHolds, a: std.mem.Allocator) void {
+        self.stages.deinit(a);
+        self.retired.deinit(a);
+    }
+
+    pub fn retire(
+        self: *RequestHolds,
+        a: std.mem.Allocator,
+        task: state.TaskId,
+        raw: ?[]const u8,
+    ) !void {
+        const held = self.stages.getPtr(task) orelse return;
+        if (raw) |bytes| {
+            const digest = @import("protean_content").digest(bytes);
+            if (contracts.eql(digest, held.binding.digest)) return;
+        }
+        try self.retired.append(a, task);
+    }
+
+    pub fn finish(self: *RequestHolds, accepted: bool) void {
+        if (accepted) for (self.retired.items) |task| {
+            _ = self.stages.remove(task);
+        };
+        self.retired.clearRetainingCapacity();
+    }
+
+    fn lookup(self: *RequestHolds, task: state.TaskId, key: Key, binding: StageBinding) ?*Progress {
+        const held = self.stages.getPtr(task) orelse return null;
+        if (!contracts.eql(held.key, key) or !contracts.eql(held.binding, binding)) return null;
+        return held;
+    }
+
+    fn reserve(self: *RequestHolds, a: std.mem.Allocator, pending: HoldRun) !*Progress {
+        const task = pending.subject.task;
+        if (self.lookup(task, pending.key, pending.binding)) |held| return held;
+        const entry = try self.stages.getOrPut(a, task);
+        entry.value_ptr.* = .{ .key = pending.key, .binding = pending.binding };
+        return entry.value_ptr;
+    }
+};
+
 const ReplayComparison = union(enum) { replayed: Compared, unreplayable: u64 };
 const Floor = struct { at: u64 = 0, owed: u64 = 0, overrun: u64 = 0 };
 
@@ -1259,7 +1316,6 @@ pub const Owner = struct {
     observer: replay_seam.Hook = replay_seam.none,
     epoch: [16]u8 = @splat(0),
     verifier: Verifier,
-    decided: [decided_capacity]?Decided = @splat(null),
     stale_holds: u64 = 0,
     waiting: std.AutoArrayHashMapUnmanaged(state.TaskId, void) = .empty,
 
@@ -2403,7 +2459,7 @@ pub const Owner = struct {
             return .{ .decided = .incomplete };
         defer self.allocator.free(stage.bytes);
         if (builtin.is_test) if (self.probe.comparing) |probe| try probe(self, subject, certified);
-        if (subject.work == null and self.verifier.asynchronous())
+        if (subject.work == null)
             if (try self.awaitHold(subject, source, stage)) |awaited| return awaited;
         const attempt = stage.attempt;
         const wall_started = self.now();
@@ -2446,6 +2502,7 @@ pub const Owner = struct {
             .verdict = decided.verdict,
         } };
         if (self.verifying(subject.task)) return .{ .decided = .deferred };
+        if (!self.verifier.asynchronous()) return null;
         if (!self.verifier.vacant()) {
             try self.waiting.put(self.allocator, subject.task, {});
             return .{ .decided = .deferred };
@@ -2470,6 +2527,8 @@ pub const Owner = struct {
             .record = @import("protean_content").digest(attempt.record),
             .binding = stage.binding,
         };
+        const store = &self.namespace.store;
+        const held = try store.request_holds.reserve(store.allocator, pending);
         const launched = try self.verifier.start(.{
             .setup = 0,
             .issued = self.now(),
@@ -2479,11 +2538,12 @@ pub const Owner = struct {
             artifact,
             stored,
             attempt.record,
-            self.namespace.replays.grant(.of(attempt.key)),
+            held.run,
         )) orelse {
             try self.waiting.put(self.allocator, subject.task, {});
             return true;
         };
+        held.run.live = true;
         launched.ticket.setup = self.cpu() -| started;
         return true;
     }
@@ -2514,47 +2574,17 @@ pub const Owner = struct {
         };
     }
 
-    fn currentStage(self: *Owner, pending: HoldRun) !bool {
-        const a = self.allocator;
-        const store = &self.namespace.store;
-        const raw = try request_stage.bytes(a, store, pending.subject) orelse return false;
-        defer a.free(raw);
-        const digest = @import("protean_content").digest(raw);
-        if (!contracts.eql(digest, pending.binding.digest)) return false;
-        var decoded = try @import("protean_contracts").decodeBorrowed(RequestStage, a, raw);
-        defer decoded.deinit();
-        const revision = decoded.value.revision;
-        const subject = pending.subject;
-        const current = try request_stage.currentRevision(a, store, subject, revision) orelse
-            return false;
-        return current == pending.binding.revision;
-    }
-
-    fn remember(self: *Owner, decided: Decided) void {
-        for (&self.decided) |*slot| if (slot.*) |held| {
-            if (!contracts.eql(held.pending.subject, decided.pending.subject)) continue;
-            slot.* = decided;
-            return;
-        };
-        for (&self.decided) |*slot| if (slot.* == null) {
-            slot.* = decided;
-            return;
-        };
-        self.decided[0] = decided;
-    }
-
     fn recall(self: *Owner, subject: Subject, key: Key, binding: StageBinding) ?Decided {
-        for (&self.decided) |*slot| if (slot.*) |held| {
-            if (!contracts.eql(held.pending.subject, subject)) continue;
-            slot.* = null;
-            if (!contracts.eql(held.pending.key, key)) return null;
-            if (!contracts.eql(held.pending.binding, binding)) return null;
-            return held;
-        };
-        return null;
+        const requests = &self.namespace.store.request_holds;
+        const held = requests.lookup(subject.task, key, binding) orelse return null;
+        const known = held.verdict orelse return null;
+        return .{ .verdict = known, .cost = held.cost, .wall = held.wall };
     }
 
     pub fn verifying(self: *const Owner, task: state.TaskId) bool {
+        if (self.namespace.store.request_holds.stages.getPtr(task)) |held| {
+            if (held.run.live) return true;
+        }
         if (self.waiting.contains(task) and !self.verifier.vacant()) return true;
         for (self.verifier.active()) |slot| if (slot) |job| switch (job.ticket.run) {
             .hold => |pending| {
@@ -2602,7 +2632,11 @@ pub const Owner = struct {
         for (self.verifier.active()) |slot| if (slot) |job| switch (job.ticket.run) {
             .adaptive => self.namespace.replay_active.vacate(),
             .probation => |run| self.namespace.replays.release(run.key),
-            .hold => {},
+            .hold => |pending| {
+                const requests = &self.namespace.store.request_holds;
+                if (requests.lookup(pending.subject.task, pending.key, pending.binding)) |held|
+                    held.run.live = false;
+            },
         };
         self.waiting.clearRetainingCapacity();
         self.verifier.discard();
@@ -2638,20 +2672,15 @@ pub const Owner = struct {
         elapsed: u64,
         finished: runner.Finished,
     ) !void {
-        const replays = &self.namespace.replays;
-        const a = self.namespace.allocator;
-        const next = try replays.settle(a, pending.key, pending.pair, finished.output);
-        if (!try self.currentStage(pending)) {
-            replays.forget(.of(pending.key));
+        const requests = &self.namespace.store.request_holds;
+        const held = requests.lookup(pending.subject.task, pending.key, pending.binding) orelse {
             self.stale_holds += 1;
             return self.forwardSlice(finished.measured);
-        }
-        if (next == .decided) self.remember(.{
-            .pending = pending,
-            .verdict = next.decided,
-            .cost = cost,
-            .wall = elapsed,
-        });
+        };
+        held.cost +|= cost;
+        held.wall +|= elapsed;
+        const next = held.run.decide(pending.key, pending.pair, finished.output);
+        if (next == .decided) held.verdict = next.decided;
         try self.forwardSlice(finished.measured);
     }
 

@@ -399,6 +399,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn replaceDepartedTask(db: *storage.Store, task: state.TaskId) !void {
             const cert = @import("../certification.zig");
             try db.writing();
+            try db.request_holds.retire(db.allocator, task, null);
             db.invalidateArchiveIndex();
             try db.database.run(
                 "DELETE FROM unsealed_dispatches WHERE attempt IN " ++

@@ -226,6 +226,7 @@ pub const Store = struct {
     sealed_generation: ?u64 = null,
     projecting: bool = false,
     root_stages: @import("tasks/request_stage.zig").Roots = .{},
+    request_holds: @import("certification.zig").RequestHolds = .{},
     job_totals: ?@import("certification.zig").JobTotals = null,
     prior_job_totals: ?@import("certification.zig").JobTotals = null,
     object_cache: ObjectCache = .{},
@@ -505,6 +506,7 @@ pub const Store = struct {
     }
 
     pub fn deinit(self: *Store) void {
+        self.request_holds.deinit(self.allocator);
         self.root_stages.ids.deinit(self.allocator);
         self.object_cache.clear();
         self.context_cache.deinit(self.allocator);
@@ -1092,6 +1094,7 @@ pub const Store = struct {
     }
     pub fn rollback(self: *Store) void {
         if (!self.transaction) return;
+        self.request_holds.finish(false);
         // A borrowed import snapshot must not silently disappear beneath a
         // projection. Ordinary rollback after project returns preserves custody.
         if (self.projecting) self.fence();
@@ -1148,6 +1151,7 @@ pub const Store = struct {
             if (self.observe_transition) |observe| try observe(self, transition);
         }
         if (self.batch != null) try self.database.exec("RELEASE transition;");
+        self.request_holds.finish(true);
         self.batch = hash;
         self.transaction = false;
         self.sealed_generation = null;
@@ -1570,6 +1574,7 @@ pub const Store = struct {
                 },
             );
             if (try self.database.changes() != 1) return error.StaleRevision;
+            try self.request_holds.retire(self.allocator, task.id, null);
         } else {
             if (task.revision != 1) return error.StaleRevision;
             try self.database.run("INSERT INTO tasks VALUES(?,?,?,?)", &.{ .{
@@ -1773,8 +1778,11 @@ pub const Store = struct {
         id: []const u8,
         body: []const u8,
     ) !void {
-        if (kind == @backingInt(@import("certification.zig").Kind.request_stage) and id.len == 16)
+        if (kind == @backingInt(@import("certification.zig").Kind.request_stage) and id.len == 16) {
+            try self.writing();
+            try self.request_holds.retire(self.allocator, id[0..16].*, body);
             try self.root_stages.put(self, id[0..16].*);
+        }
         return self.putCertificationRow(kind, id, body);
     }
     fn putCertificationRow(self: *Store, kind: u8, id: []const u8, body: []const u8) !void {
@@ -1792,8 +1800,10 @@ pub const Store = struct {
     }
     pub inline fn deleteCertification(self: *Store, kind: u8, id: []const u8) !void {
         try self.deleteCertificationRow(kind, id);
-        if (kind == @backingInt(@import("certification.zig").Kind.request_stage) and id.len == 16)
+        if (kind == @backingInt(@import("certification.zig").Kind.request_stage) and id.len == 16) {
+            try self.request_holds.retire(self.allocator, id[0..16].*, null);
             self.root_stages.remove(self, id[0..16].*);
+        }
     }
     fn deleteCertificationRow(self: *Store, kind: u8, id: []const u8) !void {
         try self.writing();

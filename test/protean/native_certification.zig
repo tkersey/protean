@@ -8153,6 +8153,102 @@ test "native_certification. a held hold comparison lets another task finish and 
     try std.testing.expectEqual(null, remaining);
 }
 
+test "native_certification. nine completed holds survive until each request settles" {
+    const a = std.testing.allocator;
+    var held: FairVerifier = undefined;
+    try held.init("nine-completed-holds", true);
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    var tasks: [9][16]u8 = undefined;
+    for (&tasks, 0..) |*task, i| {
+        var name: [32]u8 = undefined;
+        const id = try std.fmt.bufPrint(&name, "held-{d}", .{i});
+        task.* = try submit(service, a, id, @as(u32, 1));
+    }
+    for (0..tasks.len) |i| {
+        VerifyHold.arm();
+        defer VerifyHold.disarm();
+        try pumpUntilVerifying(service, a);
+        VerifyHold.release();
+        try awaitVerifier(service);
+        try std.testing.expectEqual(i + 1, held.namespace.store.request_holds.stages.count());
+    }
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try certification.request_stage.consume(store, .{ .task = tasks[0] });
+    store.rollback();
+    try std.testing.expectEqual(tasks.len, store.request_holds.stages.count());
+    for (tasks) |task| {
+        const stage = store.request_holds.stages.get(task) orelse return error.MissingHold;
+        try std.testing.expect(stage.verdict.? == .agreement);
+    }
+    VerifyHold.arm();
+    VerifyHold.release();
+    defer VerifyHold.disarm();
+    for (tasks) |task| try finishVerified(service, a, task);
+    try std.testing.expectEqual(0, VerifyHold.entered.load(.acquire));
+    try std.testing.expectEqual(0, store.request_holds.stages.count());
+    try std.testing.expectEqual(tasks.len, (try owner.statistics(a)).holds);
+}
+
+fn finishRetry(held: *FairVerifier, task: [16]u8) !void {
+    const owner = held.service.certifier.?;
+    VerifyHold.arm();
+    defer VerifyHold.disarm();
+    try pumpUntilVerifying(&held.service, std.testing.allocator);
+    VerifyHold.release();
+    owner.verifier.join();
+    const index = owner.verifier.completed() orelse return error.MissingResult;
+    const job = owner.verifier.active()[index].?;
+    try std.testing.expectEqual(task, job.ticket.run.hold.subject.task);
+    job.result.finished.output = .{ .retry = .operational };
+    try std.testing.expect(try held.service.serveVerifications());
+    const stage = held.namespace.store.request_holds.stages.get(task) orelse
+        return error.MissingHold;
+    try std.testing.expectEqual(1, stage.run.failures);
+    try std.testing.expect(!stage.run.live);
+}
+
+test "native_certification. a revision supersedes a hold retry only on commit" {
+    const a = std.testing.allocator;
+    var held: FairVerifier = undefined;
+    try held.init("hold-retry-revision", true);
+    defer held.deinit();
+    const service = &held.service;
+    const task = try submit(service, a, "before-message", @as(u32, 1));
+    try finishRetry(&held, task);
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try certification.request_stage.consume(store, .{ .task = task });
+    store.rollback();
+    try std.testing.expectEqual(1, store.request_holds.stages.get(task).?.run.failures);
+    _ = try service.message(held.fixture.arena.allocator(), "after-retry", task, 7);
+    try std.testing.expect(!store.request_holds.stages.contains(task));
+    try finishVerified(service, a, task);
+    try std.testing.expectEqual(1, (try service.certifier.?.statistics(a)).holds);
+}
+
+test "native_certification. released hold time includes earlier replay attempts" {
+    const a = std.testing.allocator;
+    var held: FairVerifier = undefined;
+    try held.init("hold-cost", true);
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    const task = try submit(service, a, "hold-cost", @as(u32, 1));
+    owner.probe.cost = 17;
+    try finishRetry(&held, task);
+    owner.probe.cost = 29;
+    try finishVerified(service, a, task);
+    const recorded = try owner.statistics(a);
+    try std.testing.expectEqual(1, recorded.holds);
+    try std.testing.expectEqual(46, recorded.hold_nanoseconds);
+    try std.testing.expectEqual(0, held.namespace.store.request_holds.stages.count());
+}
+
 fn refuseFence(_: *Store, transition: []const u8) anyerror!void {
     if (std.mem.eql(u8, transition, "certification.fence")) return error.OutOfMemory;
 }
