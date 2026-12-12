@@ -13924,7 +13924,72 @@ test "root cut refusal: cancelling before or at reopen eight publishes the aband
         try std.testing.expectEqual(final.value.execution_revision, row.execution_revision);
         try std.testing.expect(row.pending == null and row.cut == null);
         try service.validateWorkspace(frame, id);
+        if (cancel != 0) {
+            try fixture.exportOwner();
+            try fixture.importOwner();
+            _ = try fixture.imported.importCheckpoint(frame, "cleared-root", fixture.bundle);
+            try fixture.imported.validateWorkspace(frame, id);
+        }
     }
+}
+
+test "root cut refusal: a live suspension counts from its actual progress" {
+    for ([_]usize{ 0, cut_refusals_limit - 1 }) |reopens| {
+        var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+        defer fixture.deinit();
+        try legacyOwner(&fixture);
+        const frame = fixture.frame;
+        const service = &fixture.service;
+        service.roots.pace(1);
+        fixture.submitted = try service.submit(frame, "live-root", 10);
+        const id = fixture.submitted.receipt.task;
+        try handRoot(&fixture, id);
+        if (reopens != 0) try service.park(frame);
+        for (0..reopens) |i| {
+            const task = (try service.task(frame, id)).value;
+            const operation = try std.fmt.allocPrint(frame, "resume-live-{d}", .{i});
+            _ = try service.resumeTask(frame, operation, id, task.revision);
+        }
+        try std.testing.expectEqual(.progressed, try service.pump(frame));
+        try std.testing.expect(service.active.?.advanced);
+        const revision = (try service.task(frame, id)).value.revision;
+        const position = try service.active.?.driver.root.driverOf().outerRevision();
+        _ = try service.resumeTask(frame, "resume-progress", id, revision);
+        const row = try rootRow(&fixture.namespace, frame, id);
+        try std.testing.expectEqual(1, row.cut.?.reopens);
+        try std.testing.expectEqual(position, row.cut.?.at.?.revision);
+        try std.testing.expect(contracts.eql(row.pending.?.capsule, row.cut.?.at.?.capsule.?));
+        _ = try service.resumeTask(frame, "resume-progress", id, revision);
+        const replay = try rootRow(&fixture.namespace, frame, id);
+        try std.testing.expect(contracts.eql(row, replay));
+        try service.validateWorkspace(frame, id);
+    }
+}
+
+test "root cut refusal: a live resume cannot overwrite a refusal at suspension" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    service.roots.pace(1);
+    fixture.submitted = try service.submit(frame, "suspension-refusal", 10);
+    const id = fixture.submitted.receipt.task;
+    try handRoot(&fixture, id);
+    try std.testing.expectEqual(.progressed, try service.pump(frame));
+    const revision = (try service.task(frame, id)).value.revision;
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .site = .retain, .times = 1 };
+    try std.testing.expectError(
+        error.StaleRevision,
+        service.resumeTask(frame, "refusing-resume", id, revision),
+    );
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    const row = try rootRow(&fixture.namespace, frame, id);
+    try std.testing.expectEqual(1, row.cut.?.refusals);
+    try std.testing.expectEqual(0, row.cut.?.reopens);
+    try std.testing.expectEqual(revision + 1, (try service.task(frame, id)).value.revision);
+    try service.validateWorkspace(frame, id);
 }
 
 test "root cut refusal: a fresh refused cancel survives abandonment and counts each reopen" {

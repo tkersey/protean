@@ -1029,6 +1029,19 @@ pub fn visitWorkspaceEvent(
     event: Event,
     collector: anytype,
 ) anyerror!void {
+    for (event.subject_publications.items) |subject| switch (subject) {
+        .residual => {},
+        inline .root, .succession => |cut, kind| {
+            const T = if (kind == .root) RootOperation else ControllerSuccession;
+            const bytes = try store.object(a, cut.observation, null);
+            defer a.free(bytes);
+            var snapshot = try contracts.decodeOwned(T, a, bytes);
+            defer snapshot.deinit();
+            if (!contracts.eql(snapshot.value.task, event.task) or
+                !contracts.eql(snapshot.value.id, cut.id)) return error.CorruptState;
+            try collector.typed(T, cut.observation, snapshot.value);
+        },
+    };
     for (event.workspace_publications.items) |publication| {
         const ref = try store.objectReference(publication.observation, null);
         const bytes = try store.object(a, ref, null);
