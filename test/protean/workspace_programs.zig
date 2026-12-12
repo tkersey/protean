@@ -6991,6 +6991,23 @@ fn recheckRotation(
     const queued = rechecks.jobs.items.len;
     try std.testing.expect(queued > 1);
     const jobs = rechecks.jobs.items;
+    {
+        const original = jobs[0].control;
+        const cancel: data.invocation.Control = .{ .cancel = .{ .text = "stop" } };
+        jobs[0].control = try contracts.encodeOwned(data.invocation.Control, a, cancel);
+        defer {
+            a.free(jobs[0].control);
+            jobs[0].control = original;
+        }
+        var empty: [0]u8 = .{};
+        var limited = std.heap.FixedBufferAllocator.init(&empty);
+        for (0..2) |_| {
+            const attempt = Validation.pumpRecheck(service, limited.allocator());
+            try std.testing.expectError(error.OutOfMemory, attempt);
+            try std.testing.expect(jobs[0].resident == null);
+            try std.testing.expectEqual(queued, rechecks.jobs.items.len);
+        }
+    }
     std.mem.swap(@TypeOf(jobs[0]), &jobs[0], &jobs[queued - 1]);
     jobs[0].quantum = std.math.maxInt(u64);
     const looping = jobs[0].key;

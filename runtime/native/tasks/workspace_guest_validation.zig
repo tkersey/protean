@@ -501,13 +501,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             job: *Rechecks.Recheck,
         ) !?bool {
             const resident = job.resident orelse {
-                job.resident = if (job.restore)
+                var control = try contracts.decodeOwned(data.invocation.Control, a, job.control);
+                defer control.deinit();
+                const pending = if (job.restore)
                     try host.restore(job.prepared, self.allocator, job.initial, job.producer)
                 else
                     try host.start(job.prepared, self.allocator, job.initial);
-                var control = try contracts.decodeOwned(data.invocation.Control, a, job.control);
-                defer control.deinit();
-                try host.beginAdvance(job.resident.?, control.value, job.quantum);
+                errdefer host.discardResident(pending) catch
+                    @panic("invalid re-check resident");
+                try host.beginAdvance(pending, control.value, job.quantum);
+                job.resident = pending;
                 return null;
             };
             const finished = try sliceTurn(host, resident, a) orelse return null;
