@@ -25269,7 +25269,37 @@ fn s6bPublishedResidual(fixture: anytype, frame: std.mem.Allocator) !void {
     if (!contracts.eql(snapshot, pending.capsule)) return;
     try std.testing.expectEqual(0, residual.cut.?.reopens);
     try s6bExport(fixture, frame, "progressed");
+    try parkProgressedResidual(fixture, frame, residual);
     s6b_residual_progressed = true;
+}
+
+fn parkProgressedResidual(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    row: native.testing.state.ControllerResidual,
+) !void {
+    const service = fixture.service;
+    var expected: contracts.workspace.Expected = .{
+        .work = try workspaceRef(frame, .residual, row.id),
+        .execution_revision = row.execution_revision,
+        .control_revision = row.control_revision,
+    };
+    const task = fixture.task;
+    const parked = try service.workspaceCommand(frame, "pause-progress", task, .{
+        .work = .{ .park = expected },
+    });
+    try std.testing.expect(parked.disposition != .rejected);
+    const Residual = native.testing.state.ControllerResidual;
+    const held = try reconstructionRecord(Residual, fixture, frame, "controller_residual", row.id);
+    try std.testing.expectEqual(.parked, held.schedule);
+    try std.testing.expectEqual(row.control_revision + 1, held.control_revision);
+    try std.testing.expect(contracts.eql(row.cut, held.cut));
+    try service.validateWorkspace(frame, task);
+    expected.control_revision = held.control_revision;
+    const resumed = try service.workspaceCommand(frame, "continue-progress", task, .{
+        .work = .{ .advance = expected },
+    });
+    try std.testing.expect(resumed.disposition != .rejected);
 }
 
 var s6b_hold_dropped: ?bool = null;

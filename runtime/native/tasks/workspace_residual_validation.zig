@@ -486,7 +486,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try validateResidualObservation(ctx.self, ctx.a, ctx.value);
                 }
 
-                fn receiptObservation(ctx: *@This(), admitted: WorkspaceAdmission) !void {
+                fn receiptObservation(
+                    ctx: *@This(),
+                    admitted: WorkspaceAdmission,
+                    before: state.ResidualPublication,
+                    abandoned: bool,
+                ) !void {
                     var observed = try contracts.decodeOwned(
                         state.ControllerResidual,
                         ctx.a,
@@ -498,6 +503,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.value,
                         state.ControllerResidualObservation.from(observed.value),
                     )) return error.InvalidArchive;
+                    if (!contracts.eql(ctx.item.cut, observed.value.cut))
+                        return error.InvalidArchive;
+                    if (abandoned) {
+                        if (observed.value.outer_operation != null or observed.value.cut != null)
+                            return error.InvalidArchive;
+                        return;
+                    }
+                    const Refusals = turn_verdict.Operations(Types, Self);
+                    try Refusals.cutCarried(
+                        ctx.self,
+                        ctx.a,
+                        ctx.parent,
+                        .{ .residual = &observed.value },
+                        before.cut,
+                        ctx.item.cut,
+                    );
                 }
 
                 fn lifted(
@@ -548,10 +569,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             ctx.expected.execution_revision,
                             1,
                         ) catch return error.InvalidArchive;
-                        if (ctx.item.cut != null) return error.InvalidArchive;
-                        try ctx.clearedTurn(admitted);
-                    } else if (!contracts.eql(before.cut, ctx.item.cut))
-                        return error.InvalidArchive;
+                    }
                     const refused = if (before.occurrence) |old|
                         old.state == .refused and selected.residual.command != .dispose
                     else
@@ -586,19 +604,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ) catch return error.InvalidArchive;
                     }
                     if (!std.meta.eql(pending, ctx.item.occurrence)) return error.InvalidArchive;
-                    try ctx.receiptObservation(admitted);
-                }
-
-                fn clearedTurn(ctx: *@This(), admitted: WorkspaceAdmission) !void {
-                    var observed = try contracts.decodeOwned(
-                        state.ControllerResidual,
-                        ctx.a,
-                        try store(ctx.self).object(ctx.a, admitted.observation orelse
-                            return error.InvalidArchive, null),
-                    );
-                    defer observed.deinit();
-                    if (observed.value.outer_operation != null or observed.value.cut != null)
-                        return error.InvalidArchive;
+                    try ctx.receiptObservation(admitted, before, abandoned);
                 }
 
                 fn deliveryProgress(ctx: *@This(), before: state.ResidualPublication) !void {
