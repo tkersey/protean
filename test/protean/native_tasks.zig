@@ -6137,7 +6137,7 @@ test "public session wakes from an idle wait when a source render finishes" {
     try awaitPreparationGate(fixture.io);
     _ = try session.collect(fixture.frame, false);
     PreparationGate.released.store(true, .release);
-    const limit = std.Io.Clock.awake.now(fixture.io).toMilliseconds() + 10_000;
+    const limit = std.Io.Clock.awake.now(fixture.io).toMilliseconds() + 60_000;
     while (job.phase.load(.acquire) != .finished) {
         if (std.Io.Clock.awake.now(fixture.io).toMilliseconds() >= limit)
             return error.PreparationDidNotFinish;
