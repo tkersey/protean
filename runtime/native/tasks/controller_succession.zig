@@ -412,7 +412,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const failure = Refusals.refuseFirst(self, refused);
             if (store(self).fenced) return failure;
             const report: kosmos.Report = switch (refused.origin) {
-                .kosmos => kosmos.Scope.report(failure),
+                .kosmos => |origin| .{
+                    .failure = failure,
+                    .reason = if (origin.reason.len != 0) origin.reason else null,
+                },
                 .cut => .{ .failure = failure },
             };
             return controllerPreparationFailure(self, a, parent, operation_value, report);

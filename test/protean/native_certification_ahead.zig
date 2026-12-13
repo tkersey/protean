@@ -231,3 +231,45 @@ test "ahead_certification. fences in either order leave unrelated pairs open unt
         try checkFenceOrder(&fixture, pairs, order, 64);
     }
 }
+
+test "ahead_certification. R18.5 ahead-only fence on reused held resident selects compiled pair" {
+    const parent = std.testing.allocator;
+    var scout: Fixture = undefined;
+    try scout.init(parent, &.{});
+    defer scout.deinit();
+    const pairs = try rootPairs(&scout);
+    var fixture: base.FairFixture = undefined;
+    try fixture.init(parent, &base.fairDeclarations());
+    defer fixture.deinit();
+    const path = try fixture.path("reused-ahead-fence");
+    var namespace = try native.Namespace.open(parent, std.testing.io, path);
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, true);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    const task = try base.submit(&service, parent, "r18-5", @as(u32, 1));
+    var frame = std.heap.ArenaAllocator.init(parent);
+    defer frame.deinit();
+    const work = blk: for (0..64) |_| {
+        switch (try service.pump(frame.allocator())) {
+            .work => |item| break :blk item,
+            else => {},
+        }
+    } else return error.MissingWork;
+    const subject: certification.Subject = .{ .task = task };
+    try std.testing.expect(service.active != null);
+    try std.testing.expect(try owner.exposure(subject, pairs.ahead) != null);
+    try namespace.store.begin();
+    try owner.importFence(pairs.ahead, triggering);
+    try namespace.commit("certification.test-r18-5-ahead-fence");
+    try std.testing.expect(service.active != null);
+    try base.perform(&service, parent, frame.allocator(), work);
+    try base.finish(&service, parent, task);
+    _ = try base.drain(&service);
+    const compiled = (try owner.exposure(subject, pairs.compiled)) orelse
+        return error.MissingCompiledExposure;
+    try std.testing.expect(compiled.uses > 0);
+    const state = try owner.pairState(pairs.compiled);
+    try std.testing.expectEqual(@as(u64, 0), state.omitted_publications);
+    try std.testing.expect(state.compared_publications > 0);
+}

@@ -668,6 +668,64 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 floor orelse 0,
             );
         }
+        fn restoreResidualCapsule(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            value: state.ControllerResidual,
+            pending: state.OuterOperation,
+            image: storage.Content,
+            runtime: kosmos.RuntimeArtifact,
+            root_control: []const u8,
+            revision: u64,
+            ready: *bool,
+        ) !*evaluator.Driver {
+            if (try Refusals.fencedOperation(self, pending))
+                return restartResidual(self, a, parent, value, image, runtime);
+            const capsule = try store(self).object(a, pending.capsule, null);
+            defer a.free(capsule);
+            ready.* = try validateControllerOperation(self, a, parent, pending, value, false);
+            const Owner = struct {
+                value: state.ControllerResidual,
+                fn claim(
+                    context: *anyopaque,
+                    ref: kosmos.Capsule.Reference,
+                    record_value: kosmos.Capsule.Record,
+                    _: kosmos.Capsule.Reference,
+                ) kosmos.Capsule.ClaimError!void {
+                    const owner: *@This() = @ptrCast(@alignCast(context));
+                    if (!contracts.eql(
+                        ref.digest,
+                        owner.value.outer_operation.?.capsule.digest,
+                    ) or !contracts.eql(
+                        record_value.provenance,
+                        residualProvenance(owner.value),
+                    )) return error.UnauthorizedCapsule;
+                }
+            };
+            var owner: Owner = .{ .value = value };
+            var control = try contracts.decodeOwned(data.invocation.Control, a, root_control);
+            defer control.deinit();
+            const attempt = try Lifecycle.openAttempt(self, a, pending.attempt);
+            defer if (attempt) |held| a.free(held.record);
+            const restored = try evaluator.Driver.openCapsule(
+                self.allocator,
+                self.recordingHost().package(),
+                image,
+                runtime,
+                capsule,
+                .{ .context = &owner, .claim = Owner.claim },
+                attempt,
+                pending.omission,
+                self.execution(.{ .task = parent.id, .work = value.id }, revision),
+            );
+            restored.bindSegmentOrigin(
+                .{ .digest = value.checkpoint.digest, .bytes = value.checkpoint.bytes },
+                control.value,
+                pending.guest_quantum,
+            );
+            return restored;
+        }
         fn residualResident(
             self: *Self,
             a: std.mem.Allocator,
@@ -693,42 +751,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var ready = false;
             const driver = if (value.outer_operation) |pending| blk: {
                 root_control = try store(self).object(self.allocator, pending.control, null);
-                if (try Refusals.fencedOperation(self, pending))
-                    break :blk try restartResidual(self, a, parent, value, image, runtime);
-                const capsule = try store(self).object(a, pending.capsule, null);
-                defer a.free(capsule);
-                ready = try validateControllerOperation(self, a, parent, pending, value, false);
-                const Owner = struct {
-                    value: state.ControllerResidual,
-                    fn claim(
-                        context: *anyopaque,
-                        ref: kosmos.Capsule.Reference,
-                        record_value: kosmos.Capsule.Record,
-                        _: kosmos.Capsule.Reference,
-                    ) kosmos.Capsule.ClaimError!void {
-                        const owner: *@This() = @ptrCast(@alignCast(context));
-                        if (!std.meta.eql(
-                            ref.digest,
-                            owner.value.outer_operation.?.capsule.digest,
-                        ) or !std.meta.eql(
-                            record_value.provenance,
-                            residualProvenance(owner.value),
-                        )) return error.UnauthorizedCapsule;
-                    }
-                };
-                var owner: Owner = .{ .value = value };
-                const attempt = try Lifecycle.openAttempt(self, a, pending.attempt);
-                defer if (attempt) |held| a.free(held.record);
-                break :blk try evaluator.Driver.openCapsule(
-                    self.allocator,
-                    self.recordingHost().package(),
+                break :blk try restoreResidualCapsule(
+                    self,
+                    a,
+                    parent,
+                    value,
+                    pending,
                     image,
                     runtime,
-                    capsule,
-                    .{ .context = &owner, .claim = Owner.claim },
-                    attempt,
-                    pending.omission,
-                    self.execution(.{ .task = parent.id, .work = value.id }, revision),
+                    root_control.?,
+                    revision,
+                    &ready,
                 );
             } else try restartResidual(self, a, parent, value, image, runtime);
             Lifecycle.install(self, .{

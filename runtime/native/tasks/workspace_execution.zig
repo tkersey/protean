@@ -271,6 +271,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     guestSegmentKey(guestSegmentFact(segment, value.*)),
                 );
         }
+        fn openRestoredControl(
+            self: *Self,
+            a: std.mem.Allocator,
+            ref: state.Reference,
+        ) !contracts.Decoded(data.invocation.Control) {
+            const bytes = try store(self).object(a, ref, null);
+            defer a.free(bytes);
+            return contracts.decodeOwned(data.invocation.Control, a, bytes);
+        }
         fn workspaceRestoreCapsule(
             self: *Self,
             a: std.mem.Allocator,
@@ -326,22 +335,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // The task's immutable publication and current exclusive native
             // namespace ownership authorize this one resident installation.
             var owner: Owner = .{ .work = value, .reference = pending.capsule };
+            var control = try openRestoredControl(self, a, pending.control);
+            defer control.deinit();
             const attempt = try Lifecycle.openAttempt(self, a, pending.attempt);
             defer if (attempt) |held| a.free(held.record);
-            return evaluator.Driver.openCapsule(
+            const driver = try evaluator.Driver.openCapsule(
                 self.allocator,
                 self.roots.host(),
                 image,
                 runtime,
                 bytes,
-                .{
-                    .context = &owner,
-                    .claim = Owner.claim,
-                },
+                .{ .context = &owner, .claim = Owner.claim },
                 attempt,
                 pending.omission,
                 self.execution(.{ .task = value.task, .work = value.id }, revision),
             );
+            driver.bindSegmentOrigin(
+                .{ .digest = value.checkpoint.digest, .bytes = value.checkpoint.bytes },
+                control.value,
+                pending.guest_quantum,
+            );
+            return driver;
         }
         pub fn workspaceResident(
             self: *Self,

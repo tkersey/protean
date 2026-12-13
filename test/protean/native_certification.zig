@@ -209,7 +209,7 @@ pub fn finish(service: anytype, parent: std.mem.Allocator, task: [16]u8) !void {
     return error.UnfinishedTask;
 }
 
-fn perform(
+pub fn perform(
     service: anytype,
     parent: std.mem.Allocator,
     frame: std.mem.Allocator,
@@ -6768,6 +6768,111 @@ test "native_certification. a work parked by a control before release takes its 
         .advance,
     );
     try std.testing.expect(!contracts.eql(held.key, try releasedOnce(&service, a, held)));
+}
+
+fn interruptSuspendedWork(owned: *Owned, a: std.mem.Allocator) !InterruptedRequest {
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    const owner = service.certifier.?;
+    owner.hold = true;
+    const task = (try service.submit(a, "parent", .{ 25, 5 })).receipt.task;
+    const program = try workspaceQuestion(&service, a, task, true);
+    _ = try drain(&service);
+    const started = try service.workspaceStart(a, "yield", task, program, &.{}, .{
+        .stop = .terminal,
+        .continuation = .owner_scheduled,
+    });
+    const id = started.receipt.workspace.?;
+    const yielded = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.yielded, yielded.outcome_kind);
+    const work_ref = try workspace_support.workspaceRef(a, .work, id);
+    _ = try service.workspacePump(a, "suspend", task, .{
+        .expected = .{
+            .work = work_ref,
+            .execution_revision = yielded.execution_revision,
+            .control_revision = yielded.control_revision,
+        },
+        .base_quantum = 1,
+    });
+    const suspended = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(suspended.outer_operation != null);
+    try std.testing.expect(service.active != null);
+    owner.probe.staged = failDrive;
+    try std.testing.expectError(error.InjectedOwnerFailure, service.workspacePump(a, "cut", task, .{
+        .expected = .{
+            .work = work_ref,
+            .execution_revision = suspended.execution_revision,
+            .control_revision = suspended.control_revision,
+        },
+        .base_quantum = 65536,
+    }));
+    const subject: certification.Subject = .{ .task = task, .work = id };
+    var saved = try certification.request_stage.load(a, &namespace.store, subject) orelse
+        return error.MissingStagedEvidence;
+    defer saved.deinit();
+    try std.testing.expect(saved.value.segment != null);
+    return .{
+        .task = task,
+        .work = id,
+        .yielded = suspended,
+        .key = saved.value.key orelse return error.MissingStagedEvidence,
+        .control_revision = saved.value.control_revision,
+    };
+}
+
+var staged_saves: u32 = 0;
+
+fn countStagedSave() !void {
+    staged_saves += 1;
+}
+
+test "native_certification. R16.2 cold reopened suspended work matches staged segment" {
+    for ([_]bool{ false, true }) |change_control| {
+        var owned: Owned = undefined;
+        try owned.init(std.testing.allocator);
+        defer owned.deinit();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const held = try interruptSuspendedWork(&owned, a);
+        var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+        defer expectCleanup(namespace.close());
+        var service = try owned.service(&namespace);
+        defer expectCleanup(service.close(owned.parent));
+        var current = held.yielded;
+        if (change_control) {
+            _ = try service.workspaceControl(
+                a,
+                "park",
+                held.task,
+                held.work,
+                current.execution_revision,
+                current.control_revision,
+                .park,
+            );
+            current = (try service.workspaceWork(a, held.task, held.work)).value;
+            const expected_control = held.yielded.control_revision + 1;
+            try std.testing.expectEqual(expected_control, current.control_revision);
+        }
+        compared_key = null;
+        staged_saves = 0;
+        service.certifier.?.probe.verdict = keepComparedKey;
+        service.certifier.?.probe.staged = countStagedSave;
+        const work_ref = try workspace_support.workspaceRef(a, .work, held.work);
+        _ = try service.workspacePump(a, "reopen-cut", held.task, .{
+            .expected = .{
+                .work = work_ref,
+                .execution_revision = current.execution_revision,
+                .control_revision = current.control_revision,
+            },
+            .base_quantum = 65536,
+        });
+        const actual = try releasedOnce(&service, a, held);
+        try std.testing.expectEqual(held.key, actual);
+        try std.testing.expectEqual(@as(u32, if (change_control) 1 else 0), staged_saves);
+    }
 }
 
 test "native_certification. a deferred workspace start agrees once capacity returns" {

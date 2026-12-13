@@ -20610,6 +20610,7 @@ fn reconstructionBootRefused(fixture: anytype, frame: std.mem.Allocator, current
         const failed = try reconstructionRecord(Succession, fixture, frame, kind, id);
         try std.testing.expectEqual(.failed, failed.phase);
         try std.testing.expectEqualStrings("InvalidInput", failed.diagnostic.?.code.bytes);
+        try expectDistinctReason(failed.diagnostic.?);
         try std.testing.expectEqual(null, failed.cut);
         try std.testing.expect(!fixture.namespace.store.fenced);
         return true;
@@ -20653,6 +20654,11 @@ fn reconstructionBootRefused(fixture: anytype, frame: std.mem.Allocator, current
     }
     try fixture.service.validateWorkspace(frame, fixture.task);
     return true;
+}
+
+fn expectDistinctReason(diagnostic: anytype) !void {
+    try std.testing.expect(diagnostic.observation.bytes.len != 0);
+    try std.testing.expect(!std.mem.eql(u8, diagnostic.code.bytes, diagnostic.observation.bytes));
 }
 
 fn bootRefusal(fixture: anytype, frame: std.mem.Allocator, count: u32) !struct { i96, i96 } {
