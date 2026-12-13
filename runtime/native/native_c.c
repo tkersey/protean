@@ -421,7 +421,8 @@ __attribute__((constructor)) static void protean_replay_entry(void) {
     struct rlimit limit;
     struct itimerval cpu;
     if (getrlimit(RLIMIT_CPU, &limit) != 0 ||
-        limit.rlim_cur == RLIM_INFINITY || limit.rlim_cur != limit.rlim_max ||
+        limit.rlim_cur == RLIM_INFINITY || limit.rlim_max == RLIM_INFINITY ||
+        limit.rlim_cur > limit.rlim_max || limit.rlim_max - limit.rlim_cur > 1 ||
         getitimer(ITIMER_PROF, &cpu) != 0 ||
         (cpu.it_value.tv_sec == 0 && cpu.it_value.tv_usec == 0)) _exit(126);
     _exit(protean_replay_worker());
@@ -536,6 +537,16 @@ static int protean_replay_resume(pid_t pid, const struct protean_replay_image *i
 int protean_replay_launch(uint64_t cpu_us, uint64_t watchdog, struct protean_replay_child *child) {
     if (cpu_us == 0) return -1;
     uint64_t seconds = 1 + (cpu_us - 1) / 1000000;
+    struct rlimit current_limit;
+    if (getrlimit(RLIMIT_CPU, &current_limit) != 0) return -1;
+    rlim_t soft = (rlim_t)seconds;
+    if (current_limit.rlim_cur != RLIM_INFINITY && current_limit.rlim_cur < soft)
+        soft = current_limit.rlim_cur;
+    rlim_t hard = (soft < RLIM_INFINITY - 1) ? soft + 1 : soft;
+    if (current_limit.rlim_max != RLIM_INFINITY && current_limit.rlim_max < hard)
+        hard = current_limit.rlim_max;
+    if (soft > hard) soft = hard;
+    struct rlimit limit = { .rlim_cur = soft, .rlim_max = hard };
     struct protean_replay_image image;
     if (protean_replay_image_copy(&image) != 0) return -1;
     int fds[2], status = -1;
@@ -570,7 +581,6 @@ int protean_replay_launch(uint64_t cpu_us, uint64_t watchdog, struct protean_rep
     if (pid == 0) {
         struct sigaction action = { .sa_handler = SIG_DFL };
         sigset_t mask = previous;
-        struct rlimit limit = { .rlim_cur = seconds, .rlim_max = seconds };
         char *args[] = { image.path, NULL };
         char *env[] = { "PROTEAN_CERTIFICATION_WORKER=replay-v1", NULL };
 #ifdef __APPLE__

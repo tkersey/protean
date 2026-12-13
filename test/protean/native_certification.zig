@@ -10077,7 +10077,7 @@ test "native_certification. an early kill gets an operational retry up to the ha
     try std.testing.expectEqual(0, killed);
     try std.testing.expectEqual(c.PROTEAN_REPLAY_KILLED, status);
     const failure = native.testing.replay_failure;
-    const hard = 4 * std.time.ns_per_s;
+    const hard = 4 * std.time.ns_per_s -| native.testing.certification_runner.hard_kill_margin;
     const grant = 4 * std.time.us_per_s;
     for ([_]bool{ false, true }) |restricted| {
         try std.testing.expectEqual(.operational, failure(status, restricted, cost, grant));

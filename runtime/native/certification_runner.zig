@@ -237,10 +237,12 @@ pub fn runUntil(
     };
 }
 
+pub const hard_kill_margin = 50 * std.time.ns_per_ms;
+
 pub fn failure(status: c_int, restricted: bool, cost: u64, granted_us: u64) Retry {
     if (status == 3) return .hung;
     const threshold = switch (status) {
-        c.PROTEAN_REPLAY_KILLED => secondsOf(granted_us) *| std.time.ns_per_s,
+        c.PROTEAN_REPLAY_KILLED => secondsOf(granted_us) *| std.time.ns_per_s -| hard_kill_margin,
         1 => granted_us *| std.time.ns_per_us / 2,
         else => return .operational,
     };
