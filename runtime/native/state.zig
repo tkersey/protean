@@ -226,6 +226,7 @@ pub const OuterOperation = struct {
     guest_quantum: u64,
     attempt: ?OpenAttempt = null,
     omission: ?@import("protean_evaluator").Omission = null,
+    pair: ?CutPair = null,
 };
 pub const CutClass = enum { transient, deterministic, unclassified };
 pub const CutName = struct {
@@ -748,7 +749,7 @@ pub const RootHistory = struct {
         };
     }
 
-    fn observeRevision(self: *RootHistory, execution_revision: u64) !void {
+    pub fn observeRevision(self: *RootHistory, execution_revision: u64) !void {
         const origin = std.math.sub(u64, execution_revision, self.advances) catch
             return error.InvalidArchive;
         if (self.origin) |expected| if (origin != expected) return error.InvalidArchive;

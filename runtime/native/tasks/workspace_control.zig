@@ -324,11 +324,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             reason: state.Reason,
             issued: Refusals.Command,
         ) !?Admission {
-            if (try Refusals.cancelVerdict(self, parent, value) == .abandons)
-                return try Refusals.abandonWork(self, a, parent, value.*, reason, issued);
             const cancelled =
                 try workspaceObservationCancellation(self, a, parent, value.*, reason, issued);
             if (cancelled) |admitted| return admitted;
+            if (try Refusals.cancelVerdict(self, parent, value) == .abandons)
+                return try Refusals.abandonWork(self, a, parent, value.*, reason, issued);
             if (value.outer_operation == null) return null;
             try task_types.validReason(reason);
             if (value.cancellation == null) value.cancellation = reason;

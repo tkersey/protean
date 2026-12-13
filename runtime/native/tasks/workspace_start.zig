@@ -565,10 +565,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             id: state.Digest,
             image: storage.Content,
             blocker: ?state.Blocker,
-        ) !evaluator.Driver.Publication {
+        ) !evaluator.Driver.Published {
             try retire(self, a);
             const reference = try workspaceStartDriver(self, a, start, id, image, .reference);
-            return reference.drive(a, .none, startQuantum(reference, blocker));
+            return reference.publish(a, .none, startQuantum(reference, blocker));
         }
         fn startQuantum(driver: *evaluator.Driver, blocker: ?state.Blocker) u64 {
             return if (blocker != null or driver.sliced()) 0 else 256;
@@ -607,28 +607,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .refused => |refused| return refuseStart(self, start, refused),
             };
             defer a.free(publication.outcome);
-            var basis = stage.Basis{
-                .revision = 0,
-                .control = request,
-                .control_revision = null,
-            };
+            const basis: stage.Basis =
+                .{ .revision = 0, .control = request, .control_revision = null };
             var decision = try cuts.begin(Types, self, a, subject, null, publication, false, basis);
             defer decision.deinit();
             defer store(self).rollback();
-            if (decision == .refused) {
-                var refused = decision.refused;
-                refused.settlement = driver.rejected(publication.certified);
-                return refuseStart(self, start, refused);
-            }
+            if (decision == .refused)
+                return refuseStartedCut(self, start, driver, decision, publication);
             var blocker: ?state.Blocker = null;
             if (decision != .release) {
                 blocker = initialBlocker(decision);
-                const restored = try restartForInitialCut(self, a, start, id, image, blocker);
-                a.free(publication.outcome);
-                publication = restored;
-                basis.foundation = blocker != null;
-                decision = try cuts.begin(Types, self, a, subject, null, publication, false, basis);
-                if (decision != .release) return error.InvalidInitialCheckpoint;
+                decision = try restartInitialPublication(
+                    self,
+                    a,
+                    start,
+                    id,
+                    image,
+                    &publication,
+                    basis,
+                    blocker,
+                );
             }
             const native_ns = task_types.elapsedSince(self.io, native_started);
             const admitted = try workspaceCreateStartedWork(
@@ -650,6 +648,53 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             if (blocker != null) try retire(self, a);
             return admitted;
+        }
+        fn refuseStartedCut(
+            self: *Self,
+            start: WorkspaceStartAdmission,
+            driver: *evaluator.Driver,
+            decision: cuts.Decision,
+            publication: evaluator.Driver.Publication,
+        ) anyerror {
+            var refused = decision.refused;
+            refused.settlement = driver.rejected(publication.certified);
+            return refuseStart(self, start, refused);
+        }
+        fn restartInitialPublication(
+            self: *Self,
+            a: std.mem.Allocator,
+            start: WorkspaceStartAdmission,
+            id: state.Digest,
+            image: storage.Content,
+            publication: *evaluator.Driver.Publication,
+            initial_basis: stage.Basis,
+            blocker: ?state.Blocker,
+        ) !cuts.Decision {
+            const restored = switch (try restartForInitialCut(
+                self,
+                a,
+                start,
+                id,
+                image,
+                blocker,
+            )) {
+                .published => |value| value,
+                .refused => |refused| return refuseStart(self, start, refused),
+            };
+            a.free(publication.outcome);
+            publication.* = restored;
+            var basis = initial_basis;
+            basis.foundation = blocker != null;
+            const subject: evaluator.Subject = .{ .task = start.task_id, .work = id };
+            const decision =
+                try cuts.begin(Types, self, a, subject, null, publication.*, false, basis);
+            if (decision == .refused) {
+                var refused = decision.refused;
+                refused.settlement = self.active.?.driver.work.rejected(publication.certified);
+                return refuseStart(self, start, refused);
+            }
+            if (decision != .release) return error.InvalidInitialCheckpoint;
+            return decision;
         }
         const WorkIdentity = struct {
             namespace: state.Digest,

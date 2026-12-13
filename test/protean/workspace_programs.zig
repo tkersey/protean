@@ -27558,3 +27558,54 @@ fn verifyFlushOomPreservesTurn(
 test "workspace commands preserve active turn ownership across flush OOM" {
     try withContextOwner(flushOomPreservesActiveTurn);
 }
+
+fn requestCutPreservesParkedAndRejectsForgedHold(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile = profile;
+    }
+    const task = owned.validated.task;
+    try settleValidation(service, a, owned.held);
+    const spinning = try spinProgram(service, a, owned.validated);
+    const seed = try service.workspaceStart(
+        a,
+        "rc-seed",
+        task,
+        spinning.program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const id = seed.receipt.workspace.?;
+    const before = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.parked, before.schedule);
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.OutOfMemory, .site = .capsule, .times = 1 };
+    const reply = try service.workspaceCommand(a, "rc-oom", task, .{
+        .work = .{ .request_cut = .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = before.execution_revision,
+                .control_revision = before.control_revision,
+            },
+            .level = .guest_cut,
+        } },
+    });
+    try std.testing.expectEqual(.rejected, reply.disposition);
+    try std.testing.expect(
+        std.mem.indexOf(u8, reply.observation_json.bytes, "\"refusal\":") != null,
+    );
+    const after = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.parked, after.schedule);
+    try std.testing.expectEqual(null, after.blocker);
+    try std.testing.expect(after.cut != null);
+    try service.validateWorkspace(a, task);
+}
+
+test "T-m6 work request_cut refusal preserves parked schedule and reports structured rejection" {
+    try withContextOwner(requestCutPreservesParkedAndRejectsForgedHold);
+}

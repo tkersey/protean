@@ -1182,13 +1182,14 @@ fn driveHuman(
     defer c.protean_native_signals_end();
     var session = try Session(Types).init(service);
     const slot = &session;
-    defer {
+    var active_session = true;
+    defer if (active_session) {
         slot.stop();
         if (slot.busy()) std.process.exit(2);
         slot.deinit() catch |err| {
             _ = reportFailure(err);
         };
-    }
+    };
     var shutdown_at: ?i64 = null;
     while (true) { // tiger: event-loop
         var arena = std.heap.ArenaAllocator.init(a);
@@ -1224,6 +1225,8 @@ fn driveHuman(
                 try slot.park(frame);
                 const incomplete = shutdown_at != null and try service.shutdownIncomplete(frame);
                 try awaitReplays(Types, slot, shutdown_at orelse time);
+                active_session = false;
+                try slot.deinit();
                 return incomplete;
             },
         }
@@ -1612,9 +1615,9 @@ fn serve(
     else
         null;
     const worker: ?*Session(Types) = if (session) |*owner| owner else null;
-    defer if (worker) |slot| {
-        // Unexpected failure with live I/O uses process-crash recovery. Never
-        // release the namespace while a thread can still dispatch or publish.
+    var active_session = worker != null;
+    defer if (active_session) {
+        const slot = worker.?;
         slot.stop();
         if (slot.busy()) std.process.exit(74);
         slot.deinit() catch |err| {
@@ -1629,7 +1632,16 @@ fn serve(
     while (true) { // tiger: event-loop
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        if (try host.tick(arena.allocator())) |code| return code;
+        if (try host.tick(arena.allocator())) |code| {
+            if (worker) |slot| {
+                active_session = false;
+                slot.deinit() catch |err| {
+                    _ = reportFailure(err);
+                    return if (code != 0) code else 74;
+                };
+            }
+            return code;
+        }
     }
 }
 pub fn HostLoop(comptime Types: type) type {

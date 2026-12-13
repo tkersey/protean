@@ -217,8 +217,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (record == null or record.?.class == null)
                         return try ctx.pendingNonCancel(before) and
                             try ctx.cancelAbandoned(before, control);
+                    const can_cancel = !before.control.cancellation_applied and
+                        (before.control.delivery == null or before.control.cancellation == null);
                     const facts: turn_verdict.Facts =
-                        .{ .cancelling = true, .cancel = record.?.cancel };
+                        .{ .cancelling = can_cancel, .cancel = record.?.cancel };
                     if (turn_verdict.Verdict.validate(record.?, facts, .reopen) != .abandons)
                         return false;
                     if (ctx.item.outer_operation != null) return false;
@@ -698,7 +700,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
 
                 fn held(ctx: *@This(), before: state.WorkPublication) !bool {
-                    if (ctx.actual.blocker == null) return ctx.kept(before);
+                    if (ctx.actual.blocker == null or
+                        (!state.Blocker.held(ctx.actual.blocker) and
+                            ctx.actual.blocker == before.control.blocker))
+                        return ctx.kept(before);
                     const refused = ctx.actual.blocker == .publication_refused;
                     const deferred = ctx.actual.blocker == .certification_deferred;
                     const turn = if (refused or deferred) before.outer_operation else null;
@@ -720,9 +725,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const after = try ctx.cutOf(ctx.item) orelse return false;
                     const prior = try ctx.cutOf(before);
                     const same_cut = contracts.eql(@as(?state.CutRecord, after), prior);
-                    if (same_cut or !try ctx.refusal(prior, after)) return false;
+                    if (same_cut or !try ctx.refusal(prior, after) or
+                        ctx.blocks(after, .refusal)) return false;
                     ctx.cut_rule = .refused;
-                    ctx.expected.schedule = .queued;
+                    if (ctx.actual.blocker == null and
+                        (before.control.blocker == null or
+                            state.Blocker.held(before.control.blocker)))
+                    {
+                        ctx.expected.blocker = null;
+                        ctx.expected.schedule = if (ctx.actual.schedule == before.control.schedule)
+                            before.control.schedule
+                        else
+                            .queued;
+                    }
                     return true;
                 }
 
@@ -756,7 +771,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return;
                     }
                     const prior = try ctx.cutOf(before);
-                    if (contracts.eql(after, prior)) return;
+                    if (contracts.eql(after, prior)) {
+                        if (ctx.cut_rule == .refused) return error.InvalidArchive;
+                        return;
+                    }
                     if (ctx.cut_rule != .carried) {
                         const cut = after orelse return error.InvalidArchive;
                         ctx.executable = cut.executable;

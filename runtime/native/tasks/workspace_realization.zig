@@ -235,10 +235,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (workspaceParentStopped(self, parent.value)) return error.InvalidState;
             var work = try runtimeWork(self, a, task_id, command.expected);
             defer work.deinit();
+            if (work.value.terminal()) return error.InvalidState;
             try Observations.requireRuntimePolicy(self, a, task_id, work.value.runtime);
             if (command.level == .guest_cut and work.value.outer_operation != null)
                 return error.GuestCutUnavailable;
             try Refusals.requireWorkReady(self, &work.value);
+            try Refusals.admit(self, a, &parent.value, .{ .work = &work.value }, .{});
             const driver = try workspaceResident(self, a, work.value);
             const kind: kosmos.Capsule.Kind = switch (command.level) {
                 .guest_cut => .guest_cut,
@@ -257,34 +259,47 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .refused => |why| return refuseCutRequest(self, a, work.value, why),
             };
             defer a.free(code);
-            try store(self).begin();
-            defer store(self).rollback();
-            _ = try store(self).putObject(code);
-            work.value.runtime_capsule =
-                try store(self).putObject(capsule_receipt.capsule);
-            work.value.runtime_dependencies = .{
-                .items = try capsuleDependencies(a, capsule_receipt.capsule),
-            };
-            defer a.free(work.value.runtime_dependencies.items);
-            work.value.control_revision = try std.math.add(u64, work.value.control_revision, 1);
-            work.value.event_watermark = parent.value.event_high + 1;
-            try writeWorkspaceWork(self, &work.value, .replace);
-            return workspaceCommit(
+            return commitCutRequest(
                 self,
                 a,
                 parent.value,
+                &work.value,
                 operation_id,
                 request,
-                work.value.id,
+                command,
+                capsule_receipt.capsule,
+                code,
+            );
+        }
+        fn commitCutRequest(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            work: *workspace.Work,
+            operation_id: []const u8,
+            request: state.Digest,
+            command: @FieldType(wc.Work, "request_cut"),
+            capsule: []const u8,
+            code: []const u8,
+        ) !Admission {
+            try store(self).begin();
+            defer store(self).rollback();
+            _ = try store(self).putObject(code);
+            work.runtime_capsule = try store(self).putObject(capsule);
+            work.runtime_dependencies = .{ .items = try capsuleDependencies(a, capsule) };
+            defer a.free(work.runtime_dependencies.items);
+            work.control_revision = try std.math.add(u64, work.control_revision, 1);
+            work.event_watermark = parent.event_high + 1;
+            try writeWorkspaceWork(self, work, .replace);
+            return workspaceCommit(
+                self,
+                a,
+                parent,
+                operation_id,
+                request,
+                work.id,
                 .work,
-                try snapshotRecord(
-                    self,
-                    workspace.Work,
-                    a,
-                    "workspace_work",
-                    work.value.id,
-                    task_id,
-                ),
+                try snapshotRecord(self, workspace.Work, a, "workspace_work", work.id, parent.id),
                 .{ .request_cut = command },
             );
         }
@@ -310,7 +325,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             refused: evaluator.Driver.Refused,
         ) anyerror {
             const subject: workspace.Subject = .{ .task = work.task, .work = work.id };
-            _ = try Refusals.refuseCut(self, a, subject, refused, false, .{ .work = work });
+            _ = try Refusals.refuseCut(self, a, subject, refused, false, .{
+                .work = work,
+                .preserve_schedule = true,
+            });
+            var parent = try self.task(a, work.task);
+            defer parent.deinit();
+            var updated = try self.workspaceWork(a, work.task, work.id);
+            defer updated.deinit();
+            const scoped =
+                try Refusals.current(self, parent.value, .{ .work = &updated.value }, .{});
+            Refusals.recordRefusal(self, scoped, updated.value.cut orelse scoped.record);
             return refused.cause();
         }
         pub fn controllerRuntimeAt(

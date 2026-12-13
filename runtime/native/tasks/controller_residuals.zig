@@ -680,8 +680,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             revision: u64,
             ready: *bool,
         ) !*evaluator.Driver {
-            if (try Refusals.fencedOperation(self, pending))
+            if (try Refusals.fencedOperation(self, pending)) {
+                const dropped = if (pending.omission) |om| om.dropped else null;
+                if (dropped == null) {
+                    var cleared = value;
+                    cleared.floor = try Refusals.floorOf(self, a, value.floor, pending);
+                    cleared.outer_operation = null;
+                    try store(self).begin();
+                    defer store(self).rollback();
+                    try ControllerState.putResidual(self, cleared);
+                    try self.namespace.commit("controller.residual-restart");
+                }
                 return restartResidual(self, a, parent, value, image, runtime);
+            }
             const capsule = try store(self).object(a, pending.capsule, null);
             defer a.free(capsule);
             ready.* = try validateControllerOperation(self, a, parent, pending, value, false);
@@ -818,6 +829,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const task_id = parent.id;
 
             var control: data.invocation.Control = .none;
+            var reply_bytes: ?[]u8 = null;
+            defer if (reply_bytes) |bytes| a.free(bytes);
             if (!residual.cancellation_applied) {
                 control = .{ .cancel = .{ .text = "Controller superseded" } };
             } else if (current) |item| switch (item.value.state) {
@@ -830,8 +843,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     item.value,
                     .unavailable_environment,
                 ),
-                .settled_reply => |reply| control = .{
-                    .reply = try store(self).acquiredObject(a, reply.reply, null),
+                .settled_reply => |reply| {
+                    reply_bytes = try store(self).acquiredObject(a, reply.reply, null);
+                    control = .{ .reply = reply_bytes.? };
                 },
                 .unknown => |attempt| {
                     if (try pendingRecovery(
@@ -1064,7 +1078,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             residual.floor = try Refusals.floorOf(self, a, initial.floor, initial.outer_operation);
             residual.outer_operation = null;
             if (decision == .restart) {
-                _ = try residualResident(self, a, parent, residual);
+                const dropped = if (initial.outer_operation) |pending|
+                    if (pending.omission) |om| if (om.dropped != null) om else null else null
+                else
+                    null;
+                if (dropped == null and initial.outer_operation != null) {
+                    try store(self).begin();
+                    defer store(self).rollback();
+                    try ControllerState.putResidual(self, residual);
+                    try self.namespace.commit("controller.residual-restart");
+                }
+                const driver = try residualResident(self, a, parent, residual);
+                if (dropped) |saved| try driver.carryDropped(saved);
                 return .progressed;
             }
             residual.blocker = decision.hold;

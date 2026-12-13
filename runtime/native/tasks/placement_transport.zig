@@ -352,6 +352,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const config = self.profile.placement orelse return error.UnsupportedCapability;
             const owner = self.certifier orelse return error.InvalidState;
             const fences = try @import("../certification_archive.zig").fences(a, owner);
+            errdefer a.free(fences);
             return p.sign(p.Notice, a, config.signing_key, .{
                 .site = try placementSite(self),
                 .fences = .{ .items = fences },
@@ -365,6 +366,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const config = self.profile.placement orelse return error.UnsupportedCapability;
             const owner = self.certifier orelse return error.InvalidState;
             const fences = try @import("../certification_archive.zig").fences(a, owner);
+            errdefer a.free(fences);
             return p.prepareNotice(a, config.signing_key, try placementSite(self), fences);
         }
         fn placementNoticeReply(
@@ -376,6 +378,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const config = self.profile.placement orelse return error.UnsupportedCapability;
             const reply = try placementNotice(self, a);
             if (p.noticeFitsInline(reply.value)) return .{ .notice = reply };
+            defer a.free(reply.value.fences.items);
             const encoded = try contracts.encodeOwned(p.Signed(p.Notice), self.allocator, reply);
             errdefer self.allocator.free(encoded);
             const transfer = try p.sign(p.NoticeTransfer, a, config.signing_key, .{
@@ -397,7 +400,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             requester_site: @import("../placement.zig").Site,
         ) !json.Value {
             const p = @import("../placement.zig");
-            return switch (try placementNoticeReply(self, a, requester_site)) {
+            const reply = try placementNoticeReply(self, a, requester_site);
+            defer if (reply == .notice) a.free(reply.notice.value.fences.items);
+            return switch (reply) {
                 .notice => |signed| values.toJson(p.Signed(p.Notice), a, signed),
                 .transfer => |transfer| values.toJson(p.Signed(p.NoticeTransfer), a, transfer),
                 .staged => unreachable,
@@ -432,11 +437,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer decoded.deinit();
             if (!contracts.eql(decoded.value.value.site, peer.site)) return error.KeyOwnerMismatch;
             try placementNoticed(self, a, decoded.value);
-            return values.toJson(
-                p.NoticeStageReply,
-                a,
-                try placementNoticeReply(self, a, peer.site),
-            );
+            const reply = try placementNoticeReply(self, a, peer.site);
+            defer if (reply == .notice) a.free(reply.notice.value.fences.items);
+            return values.toJson(p.NoticeStageReply, a, reply);
         }
         fn placementNoticeChunkRequest(
             self: *Self,
@@ -477,6 +480,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !*@import("../placement_job.zig").Job {
             const jobs = @import("../placement_job.zig");
             const prepared = try placementPreparedNotice(self, a);
+            defer a.free(prepared.notice.value.fences.items);
             const peers = &self.placement_peers;
             return jobs.Job.start(self.allocator, self.io, peer, input, prepared, peers);
         }

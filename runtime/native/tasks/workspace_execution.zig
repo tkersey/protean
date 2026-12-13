@@ -1162,7 +1162,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     } else if (control.* != .cancel or
                         (occurrence_value.value.state != .ready and
                             occurrence_value.value.state != .awaiting and
-                            occurrence_value.value.state != .not_sent))
+                            occurrence_value.value.state != .not_sent and
+                            occurrence_value.value.state != .refused))
                         return error.WaitingInput;
                 }
                 break :blk @as(
@@ -1361,7 +1362,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var control = try contracts.decodeOwned(data.invocation.Control, a, turn.control);
             defer control.deinit();
             self.active.?.turn = null;
-            defer self.allocator.free(turn.control);
+            var consumed = false;
+            defer if (consumed) self.allocator.free(turn.control);
+            errdefer if (!consumed) {
+                if (self.active) |*current| if (task_types.owns(current.*, subject) and
+                    current.turn == null)
+                {
+                    current.turn = turn;
+                } else self.allocator.free(turn.control) else self.allocator.free(turn.control);
+            };
             var started = std.Io.Clock.awake.now(self.io);
             started.nanoseconds -= turn.elapsed;
             _ = try workspacePumpDriver(
@@ -1377,6 +1386,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 started,
                 .{ .operation_id = null, .request = @splat(0), .command = null },
             );
+            consumed = true;
             return true;
         }
         pub fn flushTurns(self: *Self, a: std.mem.Allocator, scope: ?*state.Task) !void {
@@ -1409,9 +1419,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var consumed = false;
                 defer if (consumed) self.allocator.free(turn.control);
                 errdefer if (!consumed) {
-                    if (self.active) |*active| {
+                    if (self.active) |*active| if (task_types.owns(active.*, subject) and
+                        active.turn == null)
+                    {
                         active.turn = turn;
-                    } else self.allocator.free(turn.control);
+                    } else self.allocator.free(turn.control) else self.allocator.free(turn.control);
                 };
                 const suspended = try workspaceSuspendPump(
                     self,
@@ -1498,11 +1510,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     control,
                     try observerGuestQuantum(self, a, initial),
                     base_quantum,
-                    issued.operation_id,
-                    issued.request,
-                    issued.command,
+                    issued,
                 );
             const driver = try workspaceResident(self, a, initial);
+            if (issued.dropped) |saved| if (!driver.advancing()) try driver.carryDropped(saved);
             return workspaceTurn(
                 self,
                 a,
@@ -1560,9 +1571,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 pending.guest_quantum
             else
                 guest_quantum;
+            var next = issued;
+            if (initial.outer_operation != null and !driver.advancing())
+                next.replaced_outer = true;
             if (!driver.advancing()) switch (try driver.beginAdvance(control, quantum)) {
                 .ok => {},
-                .refused => |why| return refuseWork(self, a, initial, why, control, issued),
+                .refused => |why| return refuseWork(self, a, initial, why, control, next),
             };
             return workspacePumpDriver(
                 self,
@@ -1575,7 +1589,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 guest_quantum,
                 base_quantum,
                 native_started,
-                issued,
+                next,
             );
         }
         pub fn workspaceConsumed(
@@ -1696,9 +1710,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     control,
                     try observerGuestQuantum(self, a, initial),
                     evaluator.turn_slice,
-                    issued.operation_id,
-                    issued.request,
-                    issued.command,
+                    issued,
                 );
             if (initial.outer_operation != null) return workspacePumpWorkIn(
                 self,
@@ -1710,6 +1722,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             const driver = try workspaceResident(self, a, initial);
+            if (issued.dropped) |saved| if (!driver.advancing()) try driver.carryDropped(saved);
             if (driver.sliced()) return workspaceTurn(
                 self,
                 a,
@@ -1834,8 +1847,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.cancellation = initial.cancellation;
             if (value.cancellation != null) value.guard = null;
             if (blocker != .certification_deferred) {
-                value.floor = try Refusals.floorOf(self, a, value.floor, value.outer_operation);
+                const pending = value.outer_operation orelse
+                    if (value.guard) |guard| guard.reference_operation else null;
+                value.floor = try Refusals.floorOf(self, a, value.floor, pending);
                 value.outer_operation = null;
+                if (value.guard) |*guard| if (guard.reference_operation != null) {
+                    guard.reference_operation = null;
+                    guard.revision += 1;
+                };
             }
             value.schedule = .parked;
             value.blocker = blocker;
@@ -1899,18 +1918,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .command = command,
                 });
             }
-            if (decision == .restart) return workspaceAdvanceIn(
+            if (decision == .restart) return restartWorkspaceFinish(
                 self,
                 a,
                 parent,
-                try workspaceRestarted(self, a, initial),
+                initial,
                 control,
-                .{
-                    .operation_id = operation_id,
-                    .request = request,
-                    .command = command,
-                    .replaced_outer = initial.outer_operation != null,
-                },
+                operation_id,
+                request,
+                command,
             );
             return try commitWorkspaceCut(
                 self,
@@ -1923,6 +1939,37 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_id,
                 request,
                 command,
+            );
+        }
+        fn restartWorkspaceFinish(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            control: data.invocation.Control,
+            operation_id: ?[]const u8,
+            request: state.Digest,
+            command: ?workspace.PublicationCommand,
+        ) !Stepped {
+            const pending = initial.outer_operation orelse
+                if (initial.guard) |guard| guard.reference_operation else null;
+            const dropped = if (pending) |held|
+                if (held.omission) |om| if (om.dropped != null) om else null else null
+            else
+                null;
+            return workspaceAdvanceIn(
+                self,
+                a,
+                parent,
+                try workspaceRestarted(self, a, initial),
+                control,
+                .{
+                    .operation_id = operation_id,
+                    .request = request,
+                    .command = command,
+                    .replaced_outer = pending != null,
+                    .dropped = dropped,
+                },
             );
         }
         fn commitWorkspaceCut(

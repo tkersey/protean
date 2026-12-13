@@ -612,11 +612,13 @@ pub const FenceView = struct {
 pub const FenceLog = struct {
     committed: ?*Certification.Fences = null,
     written: std.AutoArrayHashMapUnmanaged(Code, void) = .empty,
+    pending: std.AutoArrayHashMapUnmanaged(Code, void) = .empty,
     borrowers: std.AutoHashMapUnmanaged(*kosmos.Host, usize) = .empty,
 
     pub fn deinit(self: *FenceLog, a: std.mem.Allocator) void {
         if (self.committed) |committed| committed.release();
         self.written.deinit(a);
+        self.pending.deinit(a);
         self.borrowers.deinit(a);
     }
 
@@ -640,11 +642,25 @@ pub const FenceLog = struct {
         }
     }
 
-    pub fn staged(self: *FenceLog) void {
-        if (self.committed) |committed| {
-            for (self.written.keys()) |code| committed.commit(code.toPair());
-        }
+    pub fn ensurePending(self: *FenceLog, a: std.mem.Allocator) !void {
+        try self.pending.ensureUnusedCapacity(a, self.written.count());
+    }
+
+    pub fn stagePending(self: *FenceLog) void {
+        for (self.written.keys()) |code| self.pending.putAssumeCapacity(code, {});
         self.written.clearRetainingCapacity();
+    }
+
+    pub fn publishCommitted(self: *FenceLog) void {
+        if (self.committed) |committed| {
+            for (self.pending.keys()) |code| committed.commit(code.toPair());
+        }
+        self.pending.clearRetainingCapacity();
+    }
+
+    pub fn discardPending(self: *FenceLog) void {
+        self.written.clearRetainingCapacity();
+        self.pending.clearRetainingCapacity();
     }
 
     fn write(self: *FenceLog, a: std.mem.Allocator, pair: Pair) !void {
@@ -692,7 +708,8 @@ pub const FenceLog = struct {
         defer free(a, rows);
         for (rows) |row| {
             const value = try PairState.fromRow(a, store, row);
-            if (value.fenced == 0 or self.written.contains(value.pair)) continue;
+            if (value.fenced == 0 or self.written.contains(value.pair) or
+                self.pending.contains(value.pair)) continue;
             committed.commit(value.pair.toPair());
         }
         self.committed = committed;
@@ -1297,6 +1314,20 @@ pub const Refusals = struct {
         }
     }
 
+    fn detach(self: *Refusals, target: *Owner) void {
+        if (target.arrivals.id == 0) return;
+        var link: *?*Owner = &self.owners;
+        while (link.*) |owner| {
+            if (owner == target) {
+                link.* = owner.arrivals.next;
+                owner.arrivals = .{};
+                return;
+            }
+            link = &owner.arrivals.next;
+        }
+        target.arrivals = .{};
+    }
+
     pub fn acceptStage(self: *Refusals) void {
         if (self.count == 0) return;
         std.debug.assert(self.flushed == self.count);
@@ -1451,7 +1482,6 @@ pub const Owner = struct {
     frozen: ?u64 = null,
     arrivals: ArrivalOwners = .{},
     floor: Floor = .{},
-    closing: std.AutoArrayHashMapUnmanaged(state.TaskId, void) = .empty,
     programs: [program_capacity]?Program = @splat(null),
     probe: if (builtin.is_test) Probe else void = if (builtin.is_test) .{} else {},
     observer: replay_seam.Hook = replay_seam.none,
@@ -1478,9 +1508,7 @@ pub const Owner = struct {
         };
         try io.randomSecure(&self.session);
         try io.randomSecure(&self.epoch);
-        errdefer self.closing.deinit(a);
         try self.importPolicies();
-        try self.importClosing();
         _ = try AttemptKeys.highWater(namespace);
         _ = try self.runnableJobs();
         try namespace.fences.acquire(namespace, host);
@@ -1488,25 +1516,30 @@ pub const Owner = struct {
     }
 
     pub fn deinit(self: *Owner) !void {
+        defer self.releaseResources();
         if (self.namespace.store.fenced) {
             self.namespace.refusals.clear();
-        } else if (self.arrivals.id != 0) try self.namespace.barrier();
-        self.releaseResources();
+            return;
+        }
+        if (self.arrivals.id != 0) {
+            self.namespace.barrier() catch |err| {
+                self.namespace.store.fence();
+                self.namespace.refusals.clear();
+                return err;
+            };
+            self.namespace.refusals.detach(self);
+        }
     }
 
     pub fn abandon(self: *Owner) void {
         self.deinit() catch |err| {
             std.log.err("certification settlement failed during cleanup: {s}", .{@errorName(err)});
-            self.namespace.store.fence();
-            self.namespace.refusals.clear();
-            self.releaseResources();
         };
     }
 
     fn releaseResources(self: *Owner) void {
         self.discardVerifications();
         self.waiting.deinit(self.allocator);
-        self.closing.deinit(self.allocator);
         for (&self.programs) |*slot| if (slot.*) |held| {
             if (held.owned) self.host.releasePrepared(held.prepared) catch |err| {
                 std.log.err("certification program release failed: {s}", .{@errorName(err)});
@@ -1565,17 +1598,6 @@ pub const Owner = struct {
         return Certification.fenced(self.host, pair);
     }
 
-    fn importClosing(self: *Owner) !void {
-        const store = &self.namespace.store;
-        const rows = try store.certifications(self.allocator, @backingInt(Kind.ledger));
-        defer free(self.allocator, rows);
-        for (rows) |row| {
-            const value = try decode(Ledger, row);
-            if (value.closed != 0 and !value.outstanding.empty())
-                try self.closing.put(self.allocator, value.task, {});
-        }
-    }
-
     fn importPolicies(self: *Owner) !void {
         const store = &self.namespace.store;
         const rows = try store.certifications(self.allocator, @backingInt(Kind.policy));
@@ -1584,11 +1606,11 @@ pub const Owner = struct {
     }
 
     fn rememberHold(self: *Owner, task: state.TaskId) !void {
-        try self.namespace.held_tasks.put(self.namespace.allocator, task, {});
+        try self.namespace.stageHold(task);
     }
 
     pub fn holds(self: *const Owner, task: state.TaskId) bool {
-        return self.hold or self.namespace.held_tasks.contains(task);
+        return self.hold or self.namespace.hasHold(task);
     }
 
     pub fn adoptHold(self: *Owner, task: state.TaskId) !void {
@@ -1975,7 +1997,7 @@ pub const Owner = struct {
         local: bool,
     ) !void {
         try self.stageBudgetAuthority(task, epoch, local);
-        self.namespace.accounts.remove(self.namespace.allocator, task);
+        try self.namespace.stageAccountEvict(task);
     }
 
     pub fn stageBudgetAuthority(
@@ -2131,7 +2153,10 @@ pub const Owner = struct {
             }
             try self.putStream(window.row);
         }
-        if (writing) try self.namespace.commit("certification.expired-streams");
+        if (writing) {
+            try self.namespace.commit("certification.expired-streams");
+            held.ledger = observedLedger(held.ledger, try self.loadLedger(held.ledger.task));
+        }
         held.next_expiry = std.math.maxInt(u64);
         var index = held.streams.count();
         while (index > 0) {
@@ -2276,7 +2301,7 @@ pub const Owner = struct {
             if (try parkRecord(Root, "root_operation", store, a, id, task)) |found| {
                 var root = found;
                 defer root.deinit();
-                if (opens(root.value.pending, key)) return true;
+                if (try self.opens(root.value.pending, key)) return true;
             }
             return self.stagedSelection(subject, key);
         };
@@ -2284,15 +2309,15 @@ pub const Owner = struct {
         if (try parkRecord(Residual, "controller_residual", store, a, item, task)) |found| {
             var residual = found;
             defer residual.deinit();
-            if (opens(residual.value.outer_operation, key)) return true;
+            if (try self.opens(residual.value.outer_operation, key)) return true;
         }
         const Work = @import("workspace_state.zig").Work;
         var held = try parkRecord(Work, "workspace_work", store, a, item, task) orelse
             return self.stagedSelection(subject, key);
         defer held.deinit();
         const guard = held.value.guard;
-        if (!opens(held.value.outer_operation, key) and
-            !(guard != null and opens(guard.?.reference_operation, key)) and
+        if (!try self.opens(held.value.outer_operation, key) and
+            !(guard != null and try self.opens(guard.?.reference_operation, key)) and
             !try self.stagedSelection(subject, key)) return false;
         var remote = try @import("placement_journal.zig").remoteWorkState(store, a, task, item);
         defer remote.deinit();
@@ -2320,7 +2345,8 @@ pub const Owner = struct {
             return if (err == error.PrivateStageUnavailable) true else err;
         var held = stage orelse return false;
         defer held.deinit();
-        return contracts.eql(held.value.key, @as(?Id, key));
+        if (!contracts.eql(held.value.key, @as(?Id, key))) return false;
+        return !try self.fenced(held.value.pair.toPair());
     }
 
     pub fn reconcileRemoteWork(
@@ -2348,8 +2374,8 @@ pub const Owner = struct {
         };
         defer held.deinit();
         const guard = held.value.guard;
-        const local = opens(held.value.outer_operation, chosen.key) or
-            (guard != null and opens(guard.?.reference_operation, chosen.key)) or
+        const local = try self.opens(held.value.outer_operation, chosen.key) or
+            (guard != null and try self.opens(guard.?.reference_operation, chosen.key)) or
             try self.stagedSelection(subject, chosen.key);
         if (!local or !remoteHoldsSelection(observed, held.value.execution_revision, chosen.key))
             try self.forfeit(subject.task, chosen);
@@ -2368,9 +2394,15 @@ pub const Owner = struct {
         return try @import("protean_contracts").decodeOwned(T, a, bytes);
     }
 
-    fn opens(operation: ?state.OuterOperation, key: Id) bool {
+    fn opens(self: *Owner, operation: ?state.OuterOperation, key: Id) !bool {
         const attempt = (operation orelse return false).attempt orelse return false;
-        return attempt.issuer == key.issuer and attempt.sequence == key.sequence;
+        if (attempt.issuer != key.issuer or attempt.sequence != key.sequence) return false;
+        const pair: Pair = .{
+            .artifact = attempt.artifact,
+            .compiler = attempt.compiler,
+            .code = attempt.code,
+        };
+        return !try self.fenced(pair);
     }
 
     const Exchange = struct { job: Job, stream: Stream };
@@ -2461,11 +2493,20 @@ pub const Owner = struct {
     }
 
     fn reclaimClosed(self: *Owner) !void {
-        var index: usize = 0;
-        while (index < self.closing.count()) {
-            if (try self.reclaimClosedTask(self.closing.keys()[index])) {
-                self.closing.swapRemoveAt(index);
-            } else index += 1;
+        var rows = try self.namespace.store.database.prepare(
+            "SELECT id FROM certification WHERE kind=?",
+            &.{.{ .integer = @backingInt(Kind.adaptive_selection) }},
+        );
+        defer rows.deinit();
+        var tasks: std.ArrayList(state.TaskId) = .empty;
+        defer tasks.deinit(self.allocator);
+        while (try rows.step() == .row) {
+            const id = try rows.bytes(0);
+            if (id.len != 16) return error.CorruptState;
+            try tasks.append(self.allocator, id[0..16].*);
+        }
+        for (tasks.items) |task| {
+            if ((try self.loadLedger(task)).closed != 0) _ = try self.reclaimClosedTask(task);
         }
     }
 
@@ -2547,9 +2588,10 @@ pub const Owner = struct {
     }
 
     pub fn close(self: *Owner, task: state.TaskId) !void {
+        self.clearWaiting(task);
         if (!(try self.budgetAuthority(task)).local()) return;
         var value = try self.freezeBalance(task);
-        self.namespace.accounts.remove(self.namespace.allocator, task);
+        try self.namespace.stageAccountEvict(task);
         if (value.eligible == 0 and value.outstanding.empty()) return;
         value.closed = 1;
         try self.closeResidual(&value);
@@ -2562,8 +2604,7 @@ pub const Owner = struct {
         const id = std.mem.asBytes(&value.outstanding);
         if (try self.selection(value.task)) |chosen| {
             if (!contracts.eql(chosen.key, value.outstanding)) return error.CorruptState;
-            if (try self.live(value.task, chosen))
-                return self.closing.put(self.allocator, value.task, {});
+            if (try self.live(value.task, chosen)) return;
             try self.namespace.store.deleteCertification(
                 @backingInt(Kind.adaptive_selection),
                 &value.task,
@@ -2760,7 +2801,7 @@ pub const Owner = struct {
             attempt.record,
             held.run,
         )) orelse {
-            try self.waiting.put(self.allocator, subject.task, {});
+            if (!self.verifier.vacant()) try self.waiting.put(self.allocator, subject.task, {});
             return true;
         };
         held.run.live = true;
@@ -2801,6 +2842,10 @@ pub const Owner = struct {
         return .{ .verdict = known, .cost = held.cost, .wall = held.wall };
     }
 
+    pub fn clearWaiting(self: *Owner, task: state.TaskId) void {
+        _ = self.waiting.swapRemove(task);
+    }
+
     pub fn verifying(self: *const Owner, task: state.TaskId) bool {
         if (self.namespace.store.request_holds.stages.getPtr(task)) |held| {
             if (held.run.live) return true;
@@ -2833,10 +2878,10 @@ pub const Owner = struct {
                 const pending = job.ticket.run.hold;
                 try self.rejectMismatch(pending.key, pending.pair, job.result.finished.output);
             }
-            defer self.verifier.release(index);
-            served = true;
-            self.waiting.clearRetainingCapacity();
             try self.settleRun(job.ticket, job.result);
+            self.verifier.release(index);
+            self.waiting.clearRetainingCapacity();
+            served = true;
         }
         return served;
     }
@@ -2844,6 +2889,7 @@ pub const Owner = struct {
     pub fn drainVerifications(self: *Owner) !void {
         self.verifier.join();
         if (self.namespace.store.fenced) return self.discardVerifications();
+        if (!self.quiescent()) return error.Busy;
         _ = try self.serveVerifications();
     }
 
@@ -2894,14 +2940,15 @@ pub const Owner = struct {
     ) !void {
         const requests = &self.namespace.store.request_holds;
         const held = requests.lookup(pending.subject.task, pending.key, pending.binding) orelse {
+            try self.forwardSlice(finished.measured);
             self.stale_holds += 1;
-            return self.forwardSlice(finished.measured);
+            return;
         };
+        try self.forwardSlice(finished.measured);
         held.cost +|= cost;
         held.wall +|= elapsed;
         const next = held.run.decide(pending.key, pending.pair, finished.output);
         if (next == .decided) held.verdict = next.decided;
-        try self.forwardSlice(finished.measured);
     }
 
     fn baseGate(self: *Owner, subject: Subject, holding: bool) !Gate {
@@ -3057,15 +3104,13 @@ pub const Owner = struct {
         return self.cpu() -| started;
     }
 
-    fn latchMismatch(self: *Owner, key: Key, pair: Pair, verdict: Verdict) !void {
+    fn validateMismatch(key: Key, pair: Pair, verdict: Verdict) !void {
         if (ruling(verdict) != .mismatch or !matchesAttempt(verdict, key, pair))
             return error.InvalidState;
-        if (key.issuer == self.keyIssuer()) return Certification.fence(self.host, verdict);
-        try Certification.importFence(self.host, pair);
     }
 
     fn reject(self: *Owner, key: Key, pair: Pair, verdict: Verdict) !void {
-        try self.latchMismatch(key, pair, verdict);
+        try validateMismatch(key, pair, verdict);
         if (!self.quiescent()) return error.InvalidState;
         const store = &self.namespace.store;
         try store.begin();
@@ -3084,6 +3129,7 @@ pub const Owner = struct {
         source: Source,
         held: ?Held,
     ) !void {
+        if (subject.work == null) self.clearWaiting(subject.task);
         try self.namespace.refusals.flush(self.namespace);
         const certified = used orelse {
             _ = try self.takeSelection(subject, null, .publication, .surrender);
@@ -3512,7 +3558,7 @@ pub const Owner = struct {
         try self.fenceRow(value, witness);
         var candidates = try self.uncovered(self.allocator);
         defer candidates.deinit(self.allocator);
-        try self.markCovered(&candidates, .live, witness);
+        try self.coverStored(&candidates);
     }
 
     fn fenceRow(self: *Owner, value: *PairState, witness: Witness) !void {
@@ -3522,8 +3568,6 @@ pub const Owner = struct {
         value.witness = witness;
         try self.put(.pair, std.mem.asBytes(&value.pair), value.*);
     }
-
-    const Coverage = union(enum) { live, staged: FenceView };
 
     fn uncovered(self: *Owner, a: std.mem.Allocator) !std.ArrayList(Exposure) {
         const rows = try self.namespace.store.certifications(a, @backingInt(Kind.exposure));
@@ -3540,18 +3584,14 @@ pub const Owner = struct {
     fn markCovered(
         self: *Owner,
         candidates: *std.ArrayList(Exposure),
-        decision: Coverage,
+        decider: FenceView,
         witness: Witness,
     ) !void {
         var index: usize = 0;
         while (index < candidates.items.len) {
             var exposed = candidates.items[index];
             const pair = exposed.pair.toPair();
-            const covered = switch (decision) {
-                .live => try self.fenced(pair),
-                .staged => |decider| try decider.fenced(pair),
-            };
-            if (!covered) {
+            if (!try decider.fenced(pair)) {
                 index += 1;
                 continue;
             }
@@ -3591,7 +3631,7 @@ pub const Owner = struct {
         defer self.allocator.free(fenced_pairs);
         for (fenced_pairs) |value| {
             try staged.add(value.pair.toPair());
-            try self.markCovered(candidates, .{ .staged = staged }, value.witness);
+            try self.markCovered(candidates, staged, value.witness);
             if (candidates.items.len == 0) return;
         }
     }
@@ -3690,16 +3730,22 @@ pub const Owner = struct {
 
     fn settleProbation(self: *Owner, job: Job, cost: u64, finished: runner.Finished) !void {
         const replays = &self.namespace.replays;
-        replays.release(job.key);
         const a = self.namespace.allocator;
-        const next = try replays.settle(a, job.key.toKey(), job.pair.toPair(), finished.output);
-        const verdict = switch (next) {
-            .decided => |known| known,
-            .retry => return self.restoreProbation(job, cost),
-        };
-        try self.finish(job, .{ .verdict = verdict, .cost = cost });
-        self.serve(cost);
-        try self.forwardSlice(finished.measured);
+        var run = replays.grant(job.key);
+        const next = run.decide(job.key.toKey(), job.pair.toPair(), finished.output);
+        switch (next) {
+            .retry => {
+                try replays.runs.ensureUnusedCapacity(a, 1);
+                try self.restoreProbation(job, cost);
+                replays.runs.putAssumeCapacity(job.key, run);
+            },
+            .decided => |verdict| {
+                try self.finish(job, .{ .verdict = verdict, .cost = cost });
+                replays.forget(job.key);
+                self.serve(cost);
+                try self.forwardSlice(finished.measured);
+            },
+        }
     }
 
     fn restoreProbation(self: *Owner, job: Job, cost: u64) !void {
@@ -3919,7 +3965,6 @@ pub const Owner = struct {
     const operational: runner.Finished = .{ .output = .{ .retry = .operational }, .child_cpu = 0 };
 
     fn settleSlice(self: *Owner, run: Adaptive, parent: u64, finished: runner.Finished) !void {
-        defer self.namespace.replay_active.vacate();
         var job = run.job;
         var right = run.right;
         var done = finished;
@@ -3933,8 +3978,11 @@ pub const Owner = struct {
         }
         const cost = self.reconcile(&job, &right, done, parent, run.closed) catch |err| {
             if (err != error.StaleSlice) return err;
-            return self.staleSlice(job, done);
+            try self.staleSlice(job, done);
+            self.namespace.replay_active.vacate();
+            return;
         };
+        self.namespace.replay_active.vacate();
         self.serve(cost);
     }
 
@@ -4051,7 +4099,7 @@ pub const Owner = struct {
         switch (output) {
             .verdict => |verdict| {
                 if (ruling(verdict) == .mismatch)
-                    try self.latchMismatch(key, job.pair.toPair(), verdict);
+                    try validateMismatch(key, job.pair.toPair(), verdict);
                 const credit = value.closed == closed;
                 const compared: Compared = .{ .verdict = verdict, .cost = job.spent };
                 try self.dispose(&pair, job.*, compared, credit);
@@ -4163,7 +4211,7 @@ pub const Owner = struct {
 
     fn finish(self: *Owner, job: Job, compared: Compared) !void {
         if (compared.verdict) |known| if (ruling(known) == .mismatch)
-            try self.latchMismatch(job.key.toKey(), job.pair.toPair(), known);
+            try validateMismatch(job.key.toKey(), job.pair.toPair(), known);
         if (builtin.is_test) if (self.probe.crash == .verdict) return error.Crash;
         const store = &self.namespace.store;
         try store.begin();
@@ -4357,6 +4405,7 @@ pub const Owner = struct {
                 },
                 .residual => result.residual += 1,
             }
+            if (job.obligation == .probation) result.lost +|= job.lost;
             result.evidence_retained_bytes +|= job.bytes;
             if (job.phase != .residual and job.queued_at != 0) oldest = @min(oldest, job.queued_at);
         }
@@ -4402,6 +4451,7 @@ pub const Owner = struct {
             const value = try decode(Ledger, try ledgers.bytes(0));
             result.adaptive_earned_nanoseconds +|= value.earned;
             result.adaptive_spent_nanoseconds +|= value.spent +| value.overrun;
+            result.lost +|= value.lost;
             result.adaptive_opportunities +|= value.opportunities;
             result.adaptive_selections +|= value.selections;
             result.unreconciled_reserved_nanoseconds +|= value.reserved;

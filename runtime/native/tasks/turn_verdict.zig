@@ -45,9 +45,19 @@ pub const Turn = union(enum) {
             .work => |row| .{ .task = task, .work = row.id },
         };
     }
+    fn canCancel(self: Turn, task: state.Task) bool {
+        return switch (self) {
+            .root => !task.cancellation_applied and
+                (task.current_occurrence == null or task.cancellation == null),
+            .work => |row| !row.cancellation_applied and
+                (row.current_occurrence == null or row.cancellation == null),
+            .residual => true,
+            .succession => !task.cancellation_applied,
+        };
+    }
     fn facts(self: Turn, task: state.Task, input: Input, record: state.CutRecord) Facts {
         return .{
-            .cancelling = input.cancel_command or switch (self) {
+            .cancelling = (input.cancel_command and self.canCancel(task)) or switch (self) {
                 .root => supersedes(task),
                 .succession => task.cancellation != null and !task.cancellation_applied,
                 .residual => |row| !row.cancellation_applied,
@@ -116,7 +126,6 @@ pub fn under(stored: ?state.CutRecord, premise: state.Digest, voided: bool) stat
 
 pub fn follows(after: kosmos.Capsule.Record, before: kosmos.Capsule.Record) bool {
     return contracts.eql(after.provenance, before.provenance) and
-        contracts.eql(after.artifact, before.artifact) and
         after.outer_revision > before.outer_revision and
         after.guest_revision >= before.guest_revision;
 }
@@ -125,17 +134,19 @@ pub fn refused(record: state.CutRecord, value: Refused, cancel: bool) state.CutR
     var next = record;
     next.refusals +|= 1;
     next.cancel = cancel;
-    switch (value.origin) {
-        .kosmos => |failure| {
-            next.class = certification.cutClass(failure.err);
-            next.@"error" = .of(@errorName(failure.err));
-            next.reason = .of(failure.reason);
-        },
-        .cut => |cause| {
-            next.class = .deterministic;
-            next.@"error" = .of(cause.name);
-            next.reason = .{};
-        },
+    if (record.class == null or record.class == .transient) {
+        switch (value.origin) {
+            .kosmos => |failure| {
+                next.class = certification.cutClass(failure.err);
+                next.@"error" = .of(@errorName(failure.err));
+                next.reason = .of(failure.reason);
+            },
+            .cut => |cause| {
+                next.class = .deterministic;
+                next.@"error" = .of(cause.name);
+                next.reason = .{};
+            },
+        }
     }
     if (value.pair) |pair| {
         next.pair = pairOf(pair);
@@ -145,6 +156,20 @@ pub fn refused(record: state.CutRecord, value: Refused, cancel: bool) state.CutR
 
 pub fn recordedRefusal(scheduling: *const task_types.Scheduling, err: anyerror) ?state.CutRecord {
     return if (err == error.PublicationRefused) scheduling.cut_refusal else null;
+}
+
+pub fn isRefusal(err: anyerror) bool {
+    return err == error.PublicationRefused;
+}
+
+pub fn commandRefusal(
+    scheduling: *const task_types.Scheduling,
+    fenced: bool,
+    epoch: u64,
+    err: anyerror,
+) anyerror {
+    if (!fenced and scheduling.recorded_epoch != epoch) return error.PublicationRefused;
+    return err;
 }
 
 pub fn refusalOfRecord(record: state.CutRecord) workspace.ReplyEvidence.CutRefusal {
@@ -190,13 +215,16 @@ pub fn reopened(record: state.CutRecord, pair: ?state.CutPair) state.CutRecord {
 pub fn refusalOf(prior: ?state.CutRecord, after: state.CutRecord, recomputed: state.Digest) bool {
     const name = after.@"error".text() catch return false;
     if (name.len == 0) return false;
+    for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') return false;
     const transient = std.mem.eql(u8, name, "Busy") or
         std.mem.eql(u8, name, "RegistryFull") or
         std.mem.eql(u8, name, "OutOfMemory");
     if (after.class != (if (transient) state.CutClass.transient else .deterministic))
         return false;
+    if (prior) |held| if (refuses(held)) return false;
     const base = prior orelse baseOf(after, recomputed);
-    return contracts.eql(base.premises, after.premises) and
+    return contracts.eql(after.premises, recomputed) and
+        contracts.eql(base.premises, after.premises) and
         contracts.eql(base.executable, after.executable) and
         after.refusals == base.refusals +| 1 and after.reopens == base.reopens;
 }
@@ -219,22 +247,54 @@ fn effectiveCancel(
     work: workspace.Work,
     cancel: bool,
 ) !bool {
-    if (!cancel) return false;
-    const pending = work.outer_operation orelse return true;
+    const pending = work.outer_operation orelse return cancel;
     return pendingCancel(db, a, pending);
+}
+
+fn refusalCancelOk(
+    db: *storage.Store,
+    a: std.mem.Allocator,
+    task_id: state.TaskId,
+    cancelled: bool,
+    applied: bool,
+    current_occurrence: ?state.Digest,
+    after_cancel: bool,
+) !bool {
+    if (!cancelled or applied) return !after_cancel;
+    const id = current_occurrence orelse return after_cancel;
+    const bytes = try db.recordBytes(a, "occurrence", id, task_id) orelse return false;
+    defer a.free(bytes);
+    const occurrence = @import("../occurrence.zig");
+    var decoded = try contracts.decodeOwned(occurrence.Occurrence, a, bytes);
+    defer decoded.deinit();
+    if (decoded.value.state == .settled_reply) return !after_cancel;
+    return true;
 }
 
 fn refusalAdmitted(
     db: *storage.Store,
     a: std.mem.Allocator,
+    parent: state.Task,
     turn: Turn,
     after: state.CutRecord,
 ) !bool {
     if (turn == .succession)
         return after.class == .transient and !after.cancel and after.at == null;
     if (turn.pending()) |pending| return after.cancel == try pendingCancel(db, a, pending);
-    if (turn == .residual) return after.cancel == !turn.residual.cancellation_applied;
-    return true;
+    return switch (turn) {
+        .succession => unreachable,
+        .residual => |row| after.cancel == !row.cancellation_applied,
+        .work => |row| refusalCancelOk(
+            db,
+            a,
+            row.task,
+            row.cancellation != null,
+            row.cancellation_applied,
+            row.current_occurrence,
+            after.cancel,
+        ),
+        .root => if (parent.cancellation == null) !after.cancel else true,
+    };
 }
 
 fn reopenAdmitted(
@@ -248,10 +308,10 @@ fn reopenAdmitted(
     if (turn == .residual and pending == null) {
         if (expected.class == .unclassified and base.class == null)
             expected.cancel = !turn.residual.cancellation_applied;
-        if (after.at != null and after.at.?.capsule != null) {
-            if (base.pair == null) expected.pair = after.pair;
-            expected.at = after.at;
-        } else if (base.class == null) return false;
+        const has_capsule = after.at != null and after.at.?.capsule != null;
+        if (!has_capsule and base.class == null) return false;
+        if (base.pair == null) expected.pair = after.pair;
+        if (has_capsule) expected.at = after.at;
         return contracts.eql(expected, after);
     }
     if (pending == null and base.class == null) return false;
@@ -266,8 +326,10 @@ pub fn baseOf(after: state.CutRecord, recomputed: state.Digest) state.CutRecord 
 }
 
 pub fn reopenOf(prior: ?state.CutRecord, after: state.CutRecord, recomputed: state.Digest) bool {
+    if (prior) |held| if (refuses(held)) return false;
     const base = prior orelse baseOf(after, recomputed);
-    return contracts.eql(base.premises, after.premises) and
+    return contracts.eql(after.premises, recomputed) and
+        contracts.eql(base.premises, after.premises) and
         contracts.eql(base.executable, after.executable) and
         after.refusals == base.refusals and after.reopens == base.reopens +| 1;
 }
@@ -294,6 +356,7 @@ pub const Scoped = struct {
     record: state.CutRecord,
     stored: ?state.CutRecord,
     facts: Facts,
+    can_cancel: bool = true,
 
     pub fn lift(self: Scoped) ?state.CutRecord {
         const held = self.stored orelse return null;
@@ -362,12 +425,12 @@ fn decide(stored: ?state.CutRecord, facts: Facts, moment: Moment) Verdict {
 
 fn retried(record: state.CutRecord) bool {
     return record.class == .transient and record.refusals < limit and
-        record.refusals % retries != 0;
+        record.reopens < limit and record.refusals % retries != 0;
 }
 
 fn refuses(record: state.CutRecord) bool {
     const class = record.class orelse return false;
-    return class != .transient or record.refusals >= limit;
+    return class != .transient or record.refusals >= limit or record.reopens >= limit;
 }
 
 fn supersedes(row: anytype) bool {
@@ -400,6 +463,7 @@ pub fn settledTurn(record: state.CutRecord, turn: ?state.OuterOperation) ?state.
     if (kept.omission) |report| {
         if (report.dropped != null and record.pair == null) return kept;
     }
+    kept.pair = pendingPair(kept);
     kept.attempt = null;
     kept.omission = null;
     return kept;
@@ -411,6 +475,7 @@ pub fn apply(
     moment: Moment,
     v: Verdict,
     record: state.CutRecord,
+    preserve_schedule: bool,
 ) !void {
     if (v == .abandons) return abandon(task, turn);
     switch (turn) {
@@ -426,9 +491,12 @@ pub fn apply(
             row.blocker = .publication_refused;
             row.schedule = .parked;
         },
-        .work => |row| if (blocks or moment == .refusal) {
-            row.blocker = if (blocks) .publication_refused else null;
-            row.schedule = if (blocks) .parked else .queued;
+        .work => |row| if (blocks) {
+            row.blocker = .publication_refused;
+            row.schedule = .parked;
+        } else if (moment == .refusal and !preserve_schedule) {
+            if (state.Blocker.held(row.blocker)) row.blocker = null;
+            row.schedule = .queued;
         },
     }
 }
@@ -489,6 +557,10 @@ fn clearPending(turn: Turn, next_floor: ?u64) void {
         .work => |row| {
             row.floor = next_floor;
             row.outer_operation = null;
+            if (row.guard) |*guard| if (guard.reference_operation != null) {
+                guard.reference_operation = null;
+                guard.revision += 1;
+            };
         },
         .succession => {},
     }
@@ -501,6 +573,8 @@ fn settle(turn: Turn, record: state.CutRecord, settlement: ?evaluator.Settlement
         .residual => |row| row.outer_operation = settledTurn(record, row.outer_operation),
         .work => |row| {
             row.outer_operation = settledTurn(record, row.outer_operation);
+            if (row.guard) |*guard|
+                guard.reference_operation = settledTurn(record, guard.reference_operation);
             clearSlots(record, settlement, row);
         },
     }
@@ -537,7 +611,7 @@ pub fn pendingPair(turn: ?state.OuterOperation) ?state.CutPair {
             .code = attempt.code,
         };
     if (held.omission) |omitted| return pairOf(omitted.pair);
-    return null;
+    return held.pair;
 }
 
 pub const Reopened = struct {
@@ -555,6 +629,7 @@ const CutCommand = struct {
     request: state.Digest = @splat(0),
     command: ?workspace.PublicationCommand = null,
     work: ?workspace.Work = null,
+    preserve_schedule: bool = false,
 };
 
 const CutPosition = struct {
@@ -614,6 +689,8 @@ fn PublicationGuard(comptime Service: type) type {
     };
 }
 
+const CutOutcome = struct { step: task_types.Step, admitted: ?task_types.Admission };
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const Controller = @import("controller_state.zig").Operations(Types, Self);
@@ -622,11 +699,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Residuals = @import("controller_residuals.zig").Operations(Types, Self);
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Publication = @import("workspace_publication.zig").Operations(Types, Self);
+        const Observers = @import("workspace_observers.zig").Operations(Types, Self);
         const store = Lifecycle.store;
         pub const Command = CutCommand;
         pub const Position = CutPosition;
-        pub const Outcome = struct { step: task_types.Step, admitted: ?task_types.Admission };
-
+        pub const Outcome = CutOutcome;
         pub fn current(self: *Self, parent: state.Task, turn: Turn, input: Input) !Scoped {
             const stored = turn.stored();
             const voids = if (stored) |held| try fenced(self, held.pair) else false;
@@ -636,6 +713,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .record = record,
                 .stored = stored,
                 .facts = turn.facts(parent, input, record),
+                .can_cancel = turn.canCancel(parent),
             };
         }
 
@@ -831,7 +909,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 _ = try scope(self, a, parent, .{ .root = &saved.value }, .{});
             }
         }
-
         pub fn position(
             self: *Self,
             a: std.mem.Allocator,
@@ -843,7 +920,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(bytes);
             return Position.fromCapsule(a, ref, bytes);
         }
-
         pub fn later(
             self: *Self,
             a: std.mem.Allocator,
@@ -853,13 +929,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !bool {
             const held = before orelse return true;
             if (contracts.eql(after, held)) return false;
-            const moved = record orelse return after.revision > held.revision;
+            const moved = record orelse return held.capsule == null and
+                after.revision > held.revision;
             if (held.capsule == null) return after.revision > held.revision;
             var prior = try position(self, a, held.capsule, held.revision);
             defer prior.deinit();
             return follows(moved, prior.record().?);
         }
-
         pub fn stamp(
             self: *Self,
             a: std.mem.Allocator,
@@ -883,7 +959,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer now.deinit();
             return stamp(self, a, at, now.at, now.record());
         }
-
         pub fn progressedAt(
             self: *Self,
             a: std.mem.Allocator,
@@ -900,7 +975,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!try later(self, a, now.at, now.record(), held.at)) return stored;
             return progressed(held, now.at);
         }
-
         pub fn floorOf(
             self: *Self,
             a: std.mem.Allocator,
@@ -912,7 +986,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer dropped.deinit();
             return try std.math.add(u64, dropped.at.revision, 1);
         }
-
         fn provenanceOf(parent: state.Task, turn: Turn) ?kosmos.Capsule.Provenance {
             const Guards = @import("workspace_guards.zig").Operations(Types, Self);
             return switch (turn) {
@@ -922,7 +995,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .succession => null,
             };
         }
-
+        fn samePublication(
+            left: ?kosmos.Capsule.Reference,
+            right: ?kosmos.Capsule.Reference,
+        ) bool {
+            const lhs = left orelse return right == null;
+            const rhs = right orelse return false;
+            return contracts.eql(lhs.digest, rhs.digest);
+        }
         fn anchored(
             self: *Self,
             a: std.mem.Allocator,
@@ -936,7 +1016,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const record = held.record() orelse return held;
             const provenance = provenanceOf(parent, turn) orelse return error.InvalidArchive;
             const owner = contracts.eql(record.provenance.execution, provenance.execution) and
-                contracts.eql(record.provenance.custody, provenance.custody);
+                contracts.eql(record.provenance.custody, provenance.custody) and
+                samePublication(record.provenance.publication, provenance.publication);
             if (record.outer_revision != at.revision or !owner or
                 (exact and !contracts.eql(record.provenance, provenance)))
                 return error.InvalidArchive;
@@ -953,6 +1034,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             if (contracts.eql(base, after)) return;
             const held = after orelse return error.InvalidArchive;
+            if (held.capsule == null and turn.pending() != null) return error.InvalidArchive;
             var now = try anchored(self, a, parent, turn, held, turn != .root);
             defer now.deinit();
             const next = try stamp(self, a, base, held, now.record());
@@ -1004,7 +1086,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             kept: ?state.CutRecord,
         ) !void {
             if (kept) |*cut| try cut.validateNames();
-            if (contracts.eql(last, kept)) return;
+            if (contracts.eql(last, kept)) {
+                if (kept) |held| if (held.at) |at| if (at.capsule != null) {
+                    var now = try anchored(self, a, parent, turn, at, true);
+                    now.deinit();
+                };
+                return;
+            }
             const prior = last orelse return error.InvalidArchive;
             const held = kept orelse {
                 if (prior.class != null) return error.InvalidArchive;
@@ -1068,6 +1156,46 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return if (try fenced(self, pair)) null else pair;
         }
 
+        fn pairAdmitted(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            turn: Turn,
+            after: state.CutRecord,
+        ) !bool {
+            const pair = after.pair orelse return true;
+            const Programs = @import("workspace_programs.zig").Operations(Types, Self);
+            const runtime_ref: ?state.Reference = switch (turn) {
+                .root => parent.controller_runtime,
+                .work => |row| row.runtime,
+                .residual => |row| row.runtime,
+                .succession => null,
+            };
+            if (runtime_ref) |selected| {
+                var row = try Programs.findRuntimeRow(self, a, parent.id, selected.digest) orelse
+                    return false;
+                defer row.deinit();
+                return contracts.eql(pair.artifact, row.value.artifact.digest);
+            }
+            if (turn.pending()) |pending| {
+                var pos = try position(self, a, pending.capsule, 0);
+                defer pos.deinit();
+                return contracts.eql(pair.artifact, pos.record().?.artifact.digest);
+            }
+            if (turn == .residual) if (after.at) |at| if (at.capsule != null) {
+                var pos = try position(self, a, at.capsule, at.revision);
+                defer pos.deinit();
+                return contracts.eql(pair.artifact, pos.record().?.artifact.digest);
+            };
+            if (contracts.eql(after.executable, self.profile.runtime_identity)) {
+                const packaged = try self.roots.retainRuntime();
+                defer task_types.releaseRuntime(self.recordingHost(), packaged);
+                const host = self.recordingHost();
+                return contracts.eql(pair.artifact, try host.artifactIdentity(packaged));
+            }
+            return true;
+        }
+
         pub fn cutPublished(
             self: *Self,
             a: std.mem.Allocator,
@@ -1085,13 +1213,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const recomputed = premises(parent, turn, after.executable);
             const base = before orelse baseOf(after, recomputed);
             if (refusalOf(before, after, recomputed)) {
-                if (!try refusalAdmitted(store(self), a, turn, after)) return error.InvalidArchive;
+                if (!try refusalAdmitted(store(self), a, parent, turn, after))
+                    return error.InvalidArchive;
+                if (!try pairAdmitted(self, a, parent, turn, after)) return error.InvalidArchive;
                 try stampAdmitted(self, a, parent, turn, base.at, after.at);
                 return .refusal;
             }
             if (!reopenOf(before, after, recomputed)) return error.InvalidArchive;
             const replay = try reopenedTurn(self, a, base, turn.pending());
             if (!reopenAdmitted(turn, base, replay, after)) return error.InvalidArchive;
+            if (!try pairAdmitted(self, a, parent, turn, after)) return error.InvalidArchive;
             try stampAdmitted(self, a, parent, turn, base.at, after.at);
             return .reopen;
         }
@@ -1114,13 +1245,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.InvalidArchive;
         }
 
-        fn raise(self: *Self, scoped: Scoped, record: state.CutRecord) error{PublicationRefused} {
+        pub fn recordRefusal(
+            self: *Self,
+            scoped: Scoped,
+            record: state.CutRecord,
+        ) void {
             var cancelled = scoped;
             cancelled.record = record;
-            cancelled.facts.cancelling = true;
+            cancelled.facts.cancelling = scoped.can_cancel;
             cancelled.facts.cancel = record.cancel;
             self.scheduling.cut_refusal = record;
             self.scheduling.cut_cancel_refused = Verdict.plan(cancelled, .reopen) == .blocks;
+            self.scheduling.recorded_epoch +%= 1;
+        }
+
+        fn raise(self: *Self, scoped: Scoped, record: state.CutRecord) error{PublicationRefused} {
+            recordRefusal(self, scoped, record);
             return error.PublicationRefused;
         }
 
@@ -1175,6 +1315,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (staged.settlement == null or self.certifier == null) return;
             try store(self).begin();
             defer store(self).rollback();
+            if (staged.settling) |held|
+                if (contracts.eql(held.image, self.application.image.reference.digest)) {
+                    _ = try store(self).putContent(self.application.image);
+                };
             try staged.stage(self.certifier);
             try self.namespace.commit("certification.refusal");
         }
@@ -1293,7 +1437,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 record.at = try stampTurn(self, a, record.at, turn.pending(), revision_now);
             settle(turn, record, value.settlement);
             var task = parent;
-            try apply(&task, turn, .refusal, v, record);
+            try apply(&task, turn, .refusal, v, record, command.preserve_schedule);
             const refusals = record.refusals;
             return commit(self, a, parent, &task, turn, .refusal, v, refusals, staged, command);
         }
@@ -1563,7 +1707,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return false;
             }
             const parent = value.*;
-            try apply(value, turn, .reopen, v, next);
+            try apply(value, turn, .reopen, v, next, false);
             if (v != .blocks) return true;
             _ = try commit(self, a, parent, value, turn, .reopen, v, 0, .none, .{});
             return raise(self, scoped, next);
@@ -1634,8 +1778,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             try Lifecycle.requireCustody(self, a, parent.id, id);
             const next = try reopenedTurn(self, a, scoped.record, pending);
+            const v = Verdict.reopening(scoped, next);
+            if (v == .abandons) {
+                Observers.observerAdvanceAllowed(self, a, work.*) catch |err| switch (err) {
+                    error.ObservationBlocked => {
+                        saved.deinit();
+                        return null;
+                    },
+                    else => return err,
+                };
+            }
             var task = parent;
-            try apply(&task, turn, .reopen, Verdict.reopening(scoped, next), next);
+            try apply(&task, turn, .reopen, v, next, false);
             return saved;
         }
 
@@ -1670,7 +1824,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (row.outer_operation == null and scoped.record.class == null) return true;
             const next = try reopenedTurn(self, a, scoped.record, row.outer_operation);
             const v = Verdict.reopening(scoped, next);
-            try apply(parent, .{ .residual = row }, .reopen, v, next);
+            try apply(parent, .{ .residual = row }, .reopen, v, next, false);
             if (v.blocked()) |held| try blockedEvent(self, a, parent, held);
             try Controller.putResidual(self, row.*);
             try Residuals.residualProgressEvent(self, a, parent, row.*);
@@ -1701,21 +1855,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const record = self.scheduling.cut_refusal;
             var task = parent;
             task.revision = try std.math.add(u64, task.revision, 1);
-            try store(self).begin();
-            defer store(self).rollback();
-            try Records.event(self, &task, .blocked, try std.fmt.allocPrint(
+            const err_json = try json.canonical(a, json.string(try record.@"error".text()));
+            defer a.free(err_json);
+            const body = try std.fmt.allocPrint(
                 a,
-                "{{\"error\":\"{s}\",\"class\":\"{s}\",\"count\":\"{d}\"," ++
+                "{{\"error\":{s},\"class\":\"{s}\",\"count\":\"{d}\"," ++
                     "\"residual\":\"{s}\",\"control\":\"{d}\",\"premises\":\"{s}\"}}",
                 .{
-                    try record.@"error".text(),
+                    err_json,
                     if (record.class) |class| @tagName(class) else "deterministic",
                     count(record),
                     std.fmt.bytesToHex(residual.id, .lower),
                     residual.control_revision,
                     std.fmt.bytesToHex(record.premises, .lower),
                 },
-            ));
+            );
+            defer a.free(body);
+            try store(self).begin();
+            defer store(self).rollback();
+            try Records.event(self, &task, .blocked, body);
             const transition = "controller.cleanup-blocked";
             try Records.persist(self, a, task, parent.revision, transition, .preserve);
         }
@@ -1726,11 +1884,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value: *state.Task,
             blocked: Blocked,
         ) !void {
-            try Records.event(self, value, .blocked, try std.fmt.allocPrint(
+            const err_json = try json.canonical(a, json.string(try blocked.@"error".text()));
+            defer a.free(err_json);
+            const body = try std.fmt.allocPrint(
                 a,
-                "{{\"error\":\"{s}\",\"class\":\"{s}\",\"count\":\"{d}\"}}",
-                .{ try blocked.@"error".text(), @tagName(blocked.class), blocked.count },
-            ));
+                "{{\"error\":{s},\"class\":\"{s}\",\"count\":\"{d}\"}}",
+                .{ err_json, @tagName(blocked.class), blocked.count },
+            );
+            defer a.free(body);
+            try Records.event(self, value, .blocked, body);
         }
     };
 }

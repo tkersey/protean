@@ -96,6 +96,7 @@ pub fn fences(a: std.mem.Allocator, owner: *certification.Owner) ![]state.Archiv
 }
 
 fn validate(facts: state.ArchiveCertification) !void {
+    if (!facts.hold and facts.stages.items.len != 0) return error.InvalidArchive;
     const exposures = facts.exposures.items;
     for (exposures, 0..) |carried, index| {
         if (carried.inherited > carried.unchecked or carried.unchecked > carried.uses)

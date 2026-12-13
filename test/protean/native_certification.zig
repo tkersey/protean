@@ -4330,6 +4330,11 @@ fn controlRefusedWork(
     const after = (try service.workspaceWork(scratch, parked.task, parked.work)).value;
     if (fenced or command != .cancel) {
         try std.testing.expectEqual(reruns, rerunsWorkTurn(refused, after));
+        if (fenced and after.outer_operation != null)
+            try std.testing.expect(!contracts.eql(
+                after.outer_operation.?.capsule,
+                refused.outer_operation.?.capsule,
+            ));
         try pumpWork(service, scratch, after);
         const path = try std.fmt.allocPrint(scratch, "{s}.rerun.bundle", .{owned.path});
         _ = try service.exportCheckpoint(scratch, parked.task, path);
@@ -12035,4 +12040,91 @@ test "native_certification. putExposure migrates legacy exposure_window rows" {
     try namespace.commit("test.release-migrated-windows");
     try std.testing.expectEqual(@as(u64, 1), (try owner.exposure(sub, pair1)).?.unchecked);
     try std.testing.expectEqual(@as(u64, 1), (try owner.exposure(sub, pair2)).?.unchecked);
+}
+
+test "native_certification. staged fence and hold stay isolated until barrier seals" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("stage-iso"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const task: [16]u8 = @splat(0x44);
+    const pair: certification.Pair = .{
+        .artifact = @splat(0x54),
+        .compiler = @splat(0x55),
+        .code = @splat(0x56),
+    };
+    try namespace.store.begin();
+    try owner.adoptHold(task);
+    namespace.store.rollback();
+    try std.testing.expect(!owner.holds(task));
+    try namespace.store.begin();
+    try owner.importFence(pair, .{ .issuer = 5, .sequence = 1, .step = 1, .field = 1 });
+    try namespace.stage("test.staged-fence");
+    try std.testing.expect(!try owner.fenced(pair));
+    try namespace.barrier();
+    try std.testing.expect(try owner.fenced(pair));
+}
+
+test "native_certification. drainVerifications requires quiescent and summary counts lost" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("lost-stat"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const task: [16]u8 = @splat(0x61);
+    const pair: certification.Pair = .{
+        .artifact = @splat(0x71),
+        .compiler = @splat(0x72),
+        .code = @splat(0x73),
+    };
+    try namespace.store.begin();
+    defer namespace.store.rollback();
+    try std.testing.expectError(error.Busy, owner.drainVerifications());
+    const ledger: certification.Ledger = .{ .task = task, .lost = 42 };
+    try namespace.store.putCertification(
+        @backingInt(certification.Kind.ledger),
+        &task,
+        std.mem.asBytes(&ledger),
+    );
+    const prob: certification.Job = .{
+        .key = .{ .issuer = 3, .sequence = 1 },
+        .pair = .of(pair),
+        .task = task,
+        .has_work = 0,
+        .work = @splat(0),
+        .image = @splat(1),
+        .ordinal = 1,
+        .revision = 1,
+        .obligation = .probation,
+        .outcome = .publication,
+        .estimate = 1,
+        .lost = 17,
+        .bytes = 1,
+    };
+    var adapt = prob;
+    adapt.key.sequence = 2;
+    adapt.obligation = .adaptive;
+    adapt.lost = 42;
+    try namespace.store.putCertification(
+        @backingInt(certification.Kind.job),
+        std.mem.asBytes(&prob.key),
+        std.mem.asBytes(&prob),
+    );
+    try namespace.store.putCertification(
+        @backingInt(certification.Kind.job),
+        std.mem.asBytes(&adapt.key),
+        std.mem.asBytes(&adapt),
+    );
+    try namespace.commit("test.lost-rows");
+    const stats = try owner.statistics(a);
+    try std.testing.expectEqual(@as(u64, 59), stats.lost);
 }

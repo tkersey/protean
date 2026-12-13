@@ -628,9 +628,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     task_id,
                     .{ .unguard = request },
                 ) },
-                .request_cut => |request| return .{
-                    .admitted = try self.workspaceRequestCut(a, op_id, task_id, request),
-                },
+                .request_cut => |request| return executeWorkRequestCut(
+                    self,
+                    a,
+                    op_id,
+                    task_id,
+                    request,
+                ),
                 .advance, .park, .delegate, .cancel => return executeWorkControl(
                     self,
                     a,
@@ -644,6 +648,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
                 .inspect, .collect, .wait => unreachable,
             }
+        }
+        fn executeWorkRequestCut(
+            self: *Self,
+            a: std.mem.Allocator,
+            op_id: []const u8,
+            task_id: state.TaskId,
+            request: @FieldType(wc.Work, "request_cut"),
+        ) !WorkspaceExecution {
+            const epoch = self.scheduling.recorded_epoch;
+            return .{
+                .admitted = self.workspaceRequestCut(a, op_id, task_id, request) catch |err|
+                    return turn_verdict.commandRefusal(
+                        &self.scheduling,
+                        store(self).fenced,
+                        epoch,
+                        err,
+                    ),
+            };
         }
         fn executeWorkStart(
             self: *Self,

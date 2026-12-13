@@ -43,6 +43,8 @@ pub const Scope = struct {
 
     pub fn reraise(failure: raw.Error, reason: ?[]const u8) Failure {
         const scope = active orelse return failure;
+        if (@as(anyerror, failure) == error.OutOfMemory and !scope.capture_allocation)
+            return failure;
         scope.failure = failure;
         scope.reason = reason;
         return error.CapturedWorkspaceRefusal;

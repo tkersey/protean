@@ -13052,8 +13052,11 @@ fn failRealizationBeforeConversion(fixture: *FairSchedulingFixture, id: [16]u8) 
         try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
         const active = fixture.service.active orelse continue;
         const witness = fixture.launch.witness();
-        if (witness.coreEpisode(active.driver.root) and
-            try witness.rootRealization(active.driver.root) == .direct) return;
+        if (try witness.rootRealization(active.driver.root) == .direct) {
+            try std.testing.expect(!witness.coreEpisode(active.driver.root));
+            continue;
+        }
+        if (witness.coreEpisode(active.driver.root)) return;
     }
     return error.UnreachedEpisodeFault;
 }
@@ -16210,12 +16213,13 @@ test "T-m6 root a fenced restart floors the next lifetime across a discarded dri
     try Lifecycle.endActive(&fixture.service, .discard);
     try s6bBeginSlices(&fixture, lives.id);
     try std.testing.expectEqual(.progressed, try fixture.service.pump(frame));
+    const live_driver = evaluator.rootDriver(fixture.service.active.?.driver.root);
+    try std.testing.expect(try live_driver.outerRevision() >= floor);
     evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 1, .site = .retain };
     try fixture.service.park(frame);
     clearInjections();
     const stamped = (try rootRow(&fixture.namespace, frame, lives.id)).cut.?.at.?;
-    try std.testing.expectEqual(null, stamped.capsule);
-    try std.testing.expect(stamped.revision >= floor);
+    try std.testing.expect(contracts.eql(stamped, try walk.at(lives.before[2].capsule)));
     const first = try s6bSuspended(&fixture, lives.id);
     try std.testing.expect((try walk.record(first.capsule)).outer_revision > highest);
 }
@@ -16242,10 +16246,9 @@ test "T-m6 root a stamp with nothing pending holds until a capsule passes its re
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     defer clearInjections();
-    const lives = try s6bBefore(&fixture);
+    try s6bOwner(&fixture);
     const frame = fixture.frame;
-    const id = lives.id;
-    const floor = (try rootRow(&fixture.namespace, frame, id)).floor.?;
+    const id = (try fixture.service.submit(frame, "t-m6-null-stamp", 10)).receipt.task;
     try s6bBeginSlices(&fixture, id);
     for (0..2) |_| {
         for (fixture.service.runnable.items(.until)) |*until| until.* = 0;
@@ -16256,11 +16259,11 @@ test "T-m6 root a stamp with nothing pending holds until a capsule passes its re
     clearInjections();
     const stamped = (try rootRow(&fixture.namespace, frame, id)).cut.?.at.?;
     try std.testing.expectEqual(null, stamped.capsule);
-    try std.testing.expect(stamped.revision > floor + 1);
+    try std.testing.expect(stamped.revision > 1);
     var walk: S6bWalk = try .of(&fixture, id);
     const early = try s6bSuspended(&fixture, id);
     const outer = (try walk.record(early.capsule)).outer_revision;
-    try std.testing.expect(outer > floor and outer <= stamped.revision);
+    try std.testing.expect(outer > 0 and outer <= stamped.revision);
     const held = (try rootRow(&fixture.namespace, frame, id)).cut.?;
     try std.testing.expect(contracts.eql(held.at, @as(?S6bWalk.At, stamped)));
     for (0..64) |_| {
@@ -16270,6 +16273,7 @@ test "T-m6 root a stamp with nothing pending holds until a capsule passes its re
         const position: ?S6bWalk.At = try walk.at(next.capsule);
         try std.testing.expect(contracts.eql(moved.at, position));
         try std.testing.expectEqual(0, moved.reopens);
+        try fixture.service.validateWorkspace(frame, id);
         return;
     }
     return error.NoLaterCapsule;
@@ -17068,4 +17072,77 @@ test "root cut refusal: L3 a dropped capture survives a one-call publication ret
     try std.testing.expectEqual(dropped.key, carried.key);
     try std.testing.expectEqual(dropped.bytes, carried.bytes);
     try std.testing.expectEqual(null, driver.omission());
+}
+
+test "T-m6 root later, follows, refusalOf and reopenOf enforce invariants" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const lives = try s6bLives(&fixture);
+    var walk: S6bWalk = try .of(&fixture, lives.id);
+    const c = try walk.record(lives.before[1]);
+    var y = try walk.record(lives.before[2]);
+    y.artifact.digest = @splat(0xaa);
+    try std.testing.expect(S6bWalk.turns.follows(y, c));
+    const cap_at = try walk.at(lives.before[1]);
+    const null_at: S6bWalk.At = .{ .capsule = null, .revision = cap_at.revision + 100 };
+    try std.testing.expect(!try S6bWalk.Refusals.later(
+        walk.service,
+        walk.frame,
+        null_at,
+        null,
+        cap_at,
+    ));
+    const prior = try walk.refused(lives.before[1], 1);
+    var next = prior;
+    next.refusals += 1;
+    const other_premises: [32]u8 = @splat(0x5a);
+    try std.testing.expect(!S6bWalk.turns.refusalOf(prior, next, other_premises));
+    var reopen = prior;
+    reopen.reopens += 1;
+    try std.testing.expect(!S6bWalk.turns.reopenOf(prior, reopen, other_premises));
+    var blocked = prior;
+    blocked.class = .deterministic;
+    var after_blocked = blocked;
+    after_blocked.refusals += 1;
+    after_blocked.class = .transient;
+    after_blocked.@"error" = .of("Busy");
+    try std.testing.expect(!S6bWalk.turns.refusalOf(blocked, after_blocked, prior.premises));
+    var bad_name = prior;
+    bad_name.@"error" = .of("Bad\"Json");
+    try std.testing.expect(!S6bWalk.turns.refusalOf(null, bad_name, prior.premises));
+}
+
+test "public session failed deinit detaches so service close does not wedge" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    try legacyOwner(&fixture);
+    var session = try native.Session(FairTypes).init(&fixture.service);
+    session.stop();
+    try fixture.namespace.store.begin();
+    try std.testing.expectError(error.Busy, session.deinit());
+    fixture.namespace.store.rollback();
+    try std.testing.expect(!fixture.service.session_attached);
+}
+
+test "cancel shutdown settles sibling past publication_refused task" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    const first = (try fixture.service.submit(fixture.frame, "cxl-blocked-1", 10)).receipt.task;
+    const second = (try fixture.service.submit(fixture.frame, "cxl-live-2", 11)).receipt.task;
+    _ = try fixture.service.requestCancel(fixture.frame, "cxl-first", first, "stop");
+    evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .times = 1 };
+    for (0..8) |_| {
+        _ = try fixture.service.pump(fixture.frame);
+        if ((try fixture.service.task(fixture.frame, first)).value.blocker == .publication_refused)
+            break;
+    }
+    clearInjections();
+    const parked = (try fixture.service.task(fixture.frame, first)).value;
+    try std.testing.expectEqual(.publication_refused, parked.blocker.?);
+    try fixture.service.cancelOwned(fixture.frame, "shutdown-1", "host cancel");
+    const sibling = (try fixture.service.task(fixture.frame, second)).value;
+    try std.testing.expect(sibling.cancellation != null);
 }

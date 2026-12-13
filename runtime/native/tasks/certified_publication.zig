@@ -223,7 +223,7 @@ pub fn beginCut(
         custody,
         cut.publication.certified,
         source,
-        requested,
+        requested and storable,
         guarded,
         if (basis) |b| .{
             .revision = b.revision,

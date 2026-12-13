@@ -715,7 +715,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             return error.InvalidArchive;
                         try validateResidualObservation(ctx.self, ctx.a, ctx.value);
                     } else if (state.Blocker.held(ctx.value.blocker)) {
-                        _ = try ctx.cutChanged(before);
+                        if (ctx.value.blocker == .publication_refused) {
+                            if (!try ctx.cutChanged(before)) return error.InvalidArchive;
+                        } else {
+                            var row = state.ControllerResidualObservation.retained(ctx.value);
+                            const turn: turn_verdict.Turn = .{ .residual = &row };
+                            const Refusals = turn_verdict.Operations(Types, Self);
+                            try Refusals.cutCarried(
+                                ctx.self,
+                                ctx.a,
+                                ctx.parent,
+                                turn,
+                                before.cut,
+                                ctx.item.cut,
+                            );
+                        }
                         ctx.expected.schedule = .parked;
                         ctx.expected.blocker = ctx.value.blocker;
                         if (!contracts.eql(ctx.expected, ctx.value) or

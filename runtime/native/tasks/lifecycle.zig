@@ -269,7 +269,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.active = active;
         }
         pub fn release(self: *Self, a: std.mem.Allocator, ending: task_types.Release) !void {
-            if (ending == .retire and !store(self).fenced) if (try retainActive(self, a)) return;
+            if (store(self).fenced) return endActive(self, .discard);
+            if (ending == .retire) if (try retainActive(self, a)) return;
             try endActive(self, switch (ending) {
                 .retire => .retire,
                 .close => .close,

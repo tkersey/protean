@@ -96,6 +96,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .unguard => |selection| {
                     const guard = work.value.guard orelse return error.GuardUnavailable;
                     if (selection.guard_revision != guard.revision) return error.StaleRevision;
+                    work.value.floor = try Refusals.floorOf(
+                        self,
+                        a,
+                        work.value.floor,
+                        guard.reference_operation,
+                    );
                     work.value.guard = null;
                 },
             }
@@ -369,6 +375,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (guard.reference_operation) |*pending| {
                     pending.attempt = null;
                     pending.omission = null;
+                    pending.pair = null;
                 }
             }
             return contracts.eql(lhs, rhs);
@@ -625,15 +632,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             control: data.invocation.Control,
             quantum: u64,
             base_quantum: u64,
-            operation_id: ?[]const u8,
-            request: state.Digest,
-            command: ?workspace.PublicationCommand,
+            operation_value: GuardOperation,
         ) !Stepped {
-            const operation_value: GuardOperation = .{
-                .operation_id = operation_id,
-                .request = request,
-                .command = command,
-            };
             var work = initial;
             const guard = &work.guard.?;
             try requireGuardPolicy(self, a, work);
@@ -644,7 +644,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (!std.meta.eql(owned.digest, storage.digest(bytes)) or owned.bytes != bytes.len)
                     return error.GuardControlMismatch;
             } else guard.guest_quantum = quantum;
-            _ = try workspaceConsumed(self, a, parent, initial, control, command);
+            _ = try workspaceConsumed(self, a, parent, initial, control, operation_value.command);
             if (guard.candidate_segment != null)
                 return workspaceGuardReference(
                     self,
@@ -810,6 +810,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             provisional.outer_operation = guard.reference_operation;
             const driver = try workspaceResident(self, a, provisional);
             errdefer kosmos.Scope.unrecorded(retire, .{ self, a }) catch self.namespace.fence();
+            if (issued.dropped) |saved| if (!driver.advancing()) try driver.carryDropped(saved);
             const started = std.Io.Clock.awake.now(self.io);
             const refuse = Execution.refuseWork;
             if (guard.reference_operation == null or !driver.advancing())
@@ -894,19 +895,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(publication.outcome);
             const preparation_elapsed = task_types.elapsedSince(self.io, started);
             guard.reference_nanoseconds +|= preparation_elapsed;
-            if (!segmentAgrees(segment, publication.checkpoint, observed)) {
-                try retire(self, a);
-                guard.disposition = .diverged;
-                return try workspaceGuardRetain(
-                    self,
-                    a,
-                    parent,
-                    work,
-                    encoded,
-                    .{},
-                    operation_value,
-                );
-            }
+            if (!segmentAgrees(segment, publication.checkpoint, observed))
+                return divergeGuard(self, a, parent, work, encoded, operation_value);
             const fallback = Refusals.guardPublication(self);
             errdefer fallback.failed();
             return workspaceFinish(
@@ -920,6 +910,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_value.operation_id,
                 operation_value.request,
                 operation_value.command,
+            );
+        }
+        fn divergeGuard(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            encoded: []const u8,
+            operation_value: GuardOperation,
+        ) !Stepped {
+            var work = initial;
+            const guard = &work.guard.?;
+            try retire(self, a);
+            work.floor = try Refusals.floorOf(self, a, work.floor, guard.reference_operation);
+            guard.reference_operation = null;
+            guard.disposition = .diverged;
+            return try workspaceGuardRetain(
+                self,
+                a,
+                parent,
+                work,
+                encoded,
+                .{},
+                operation_value,
             );
         }
     };

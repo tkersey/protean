@@ -391,6 +391,12 @@ pub const Namespace = struct {
     identity: [32]u8,
     accounts: @import("certification.zig").Accounts = .{},
     held_tasks: std.AutoHashMapUnmanaged([16]u8, void) = .empty,
+    pending_holds: std.ArrayList([16]u8) = .empty,
+    staged_holds: std.ArrayList([16]u8) = .empty,
+    holds_epoch: u64 = 0,
+    pending_evicts: std.ArrayList([16]u8) = .empty,
+    staged_evicts: std.ArrayList([16]u8) = .empty,
+    evicts_epoch: u64 = 0,
     attempt_keys: @import("certification.zig").AttemptKeys = .{},
     refusals: @import("certification.zig").Refusals = .{},
     custody: std.AutoHashMapUnmanaged([2]u64, void) = .empty,
@@ -767,10 +773,27 @@ pub const Namespace = struct {
     pub fn stage(self: *Namespace, transition: []const u8) !void {
         try self.refusals.flush(self);
         try self.fences.confirm(self.allocator, &self.store);
+        try self.fences.ensurePending(self.allocator);
         const epoch = self.store.transition_epoch;
+        if (self.holds_epoch == epoch)
+            try self.staged_holds.ensureUnusedCapacity(
+                self.allocator,
+                self.pending_holds.items.len,
+            );
+        if (self.evicts_epoch == epoch)
+            try self.staged_evicts.ensureUnusedCapacity(
+                self.allocator,
+                self.pending_evicts.items.len,
+            );
         try self.store.stage(transition);
         self.refusals.acceptStage();
-        self.fences.staged();
+        self.fences.stagePending();
+        if (self.holds_epoch == epoch)
+            self.staged_holds.appendSliceAssumeCapacity(self.pending_holds.items);
+        self.pending_holds.clearRetainingCapacity();
+        if (self.evicts_epoch == epoch)
+            self.staged_evicts.appendSliceAssumeCapacity(self.pending_evicts.items);
+        self.pending_evicts.clearRetainingCapacity();
         if (self.settled_epoch == epoch) {
             for (self.settled.items) |id| {
                 if (self.custody.remove(id)) {
@@ -782,6 +805,47 @@ pub const Namespace = struct {
             }
         }
         self.settled.clearRetainingCapacity();
+    }
+
+    pub fn stageHold(self: *Namespace, task: [16]u8) !void {
+        if (!self.store.transaction and self.store.batch == null) {
+            try self.held_tasks.put(self.allocator, task, {});
+            return;
+        }
+        if (self.holds_epoch != self.store.transition_epoch) {
+            self.pending_holds.clearRetainingCapacity();
+            self.holds_epoch = self.store.transition_epoch;
+        }
+        try self.pending_holds.append(self.allocator, task);
+    }
+
+    pub fn hasHold(self: *const Namespace, task: [16]u8) bool {
+        if (self.held_tasks.contains(task)) return true;
+        for (self.staged_holds.items) |held| if (std.mem.eql(u8, &held, &task)) return true;
+        if (self.store.transaction and self.holds_epoch == self.store.transition_epoch) {
+            for (self.pending_holds.items) |held| if (std.mem.eql(u8, &held, &task)) return true;
+        }
+        return false;
+    }
+
+    pub fn stageAccountEvict(self: *Namespace, task: [16]u8) !void {
+        if (!self.store.transaction and self.store.batch == null) {
+            self.accounts.remove(self.allocator, task);
+            return;
+        }
+        if (self.evicts_epoch != self.store.transition_epoch) {
+            self.pending_evicts.clearRetainingCapacity();
+            self.evicts_epoch = self.store.transition_epoch;
+        }
+        try self.pending_evicts.append(self.allocator, task);
+    }
+
+    fn discardPending(self: *Namespace) void {
+        self.fences.discardPending();
+        self.pending_holds.clearRetainingCapacity();
+        self.staged_holds.clearRetainingCapacity();
+        self.pending_evicts.clearRetainingCapacity();
+        self.staged_evicts.clearRetainingCapacity();
     }
 
     pub fn settleCustody(self: *Namespace, id: [2]u64) !void {
@@ -813,9 +877,19 @@ pub const Namespace = struct {
             try self.stage("certification.refusal");
         }
         if (self.store.batch == null) return;
+        try self.held_tasks.ensureUnusedCapacity(
+            self.allocator,
+            @intCast(self.staged_holds.items.len),
+        );
+        errdefer self.discardPending();
         _ = try self.store.flush();
         errdefer self.store.fence();
         try self.publishSeal();
+        self.fences.publishCommitted();
+        for (self.staged_holds.items) |task| self.held_tasks.putAssumeCapacity(task, {});
+        self.staged_holds.clearRetainingCapacity();
+        for (self.staged_evicts.items) |task| self.accounts.remove(self.allocator, task);
+        self.staged_evicts.clearRetainingCapacity();
         if (self.store.dispatching) |dispatch| {
             std.debug.assert(dispatch.sealed_at.* == 0);
             dispatch.sealed_at.* = self.store.sealed_generation.?;
@@ -836,6 +910,7 @@ pub const Namespace = struct {
             std.log.warn("fence could not seal the preceding batch: {s}", .{@errorName(err)});
         };
         self.store.fence();
+        self.discardPending();
     }
     /// The task owner joins all workers and retires residents first.
     pub fn close(self: *Namespace) !void {
@@ -844,13 +919,20 @@ pub const Namespace = struct {
             if (!self.store.fenced) self.barrier() catch |err| {
                 self.close_status.owned = self.close_status.owned orelse err;
             };
-            if (self.store.fenced) self.store.discardBatch();
+            if (self.store.fenced) {
+                self.store.discardBatch();
+                self.discardPending();
+            }
             try self.database.close();
             try self.database.destroy();
             self.store.deinit();
             self.refusals.deinit(self.allocator);
             self.accounts.deinit(self.allocator);
             self.held_tasks.deinit(self.allocator);
+            self.pending_holds.deinit(self.allocator);
+            self.staged_holds.deinit(self.allocator);
+            self.pending_evicts.deinit(self.allocator);
+            self.staged_evicts.deinit(self.allocator);
             self.replays.deinit(self.allocator);
             self.fences.deinit(self.allocator);
             self.custody.deinit(self.allocator);

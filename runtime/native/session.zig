@@ -50,13 +50,23 @@ pub fn Session(comptime Types: type) type {
 
         pub fn deinit(self: *Self) !void {
             if (self.busy()) return error.Busy;
+            var failure: ?anyerror = null;
             if (self.service.certifier) |owner| {
-                try owner.drainVerifications();
+                owner.drainVerifications() catch |err| {
+                    failure = err;
+                    owner.discardVerifications();
+                };
                 owner.verifier.attach(null);
             }
-            if (!self.service.namespace.store.fenced) try self.barrier();
+            if (!self.service.namespace.store.fenced) {
+                self.barrier() catch |err| {
+                    if (failure == null) failure = err;
+                };
+            }
             for (self.slots) |*slot| if (slot.worker) |held| {
-                try held.deinit(self.service.allocator);
+                held.deinit(self.service.allocator) catch |err| {
+                    if (failure == null) failure = err;
+                };
                 slot.worker = null;
             };
             self.service.allocator.free(self.slots);
@@ -65,6 +75,7 @@ pub fn Session(comptime Types: type) type {
             self.mailbox.deinit();
             self.service.session_attached = false;
             self.* = undefined;
+            if (failure) |err| return err;
         }
 
         pub fn busy(self: *const Self) bool {
@@ -193,8 +204,7 @@ pub fn Session(comptime Types: type) type {
         }
 
         pub fn stop(self: *Self) void {
-            if (!self.verifying()) return;
-            self.service.certifier.?.discardVerifications();
+            if (self.service.certifier) |owner| owner.discardVerifications();
         }
 
         pub fn park(self: *Self, frame: std.mem.Allocator) !void {

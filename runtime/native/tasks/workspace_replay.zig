@@ -158,6 +158,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 residuals: *std.AutoHashMap(state.Digest, state.ResidualPublication),
                 cuts: *std.AutoHashMap(state.Digest, Published),
                 executable: ?state.Digest = null,
+                initial_root_checkpoint: ?state.Digest = null,
+                root_cancelled: bool = false,
 
                 fn recorded(validation: *@This(), executable: state.Digest) !void {
                     if (validation.executable) |prior| {
@@ -399,6 +401,33 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     );
                     try validation.cuts.put(item.id, .{ .cut = after });
                 }
+                fn rootCheckpoint(validation: *@This(), seq: u64) !state.Digest {
+                    if (validation.root_history.cut) |held| return held.checkpoint;
+                    if (validation.initial_root_checkpoint) |known| return known;
+                    var query = try store(validation.service).database.prepare(
+                        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
+                            "ERE e.task=? AND e.seq>? ORDER BY e.seq",
+                        &.{
+                            .{ .blob = &validation.parent.id },
+                            .{ .integer = @intCast(seq) },
+                        },
+                    );
+                    defer query.deinit();
+                    while (try query.step() == .row) {
+                        var saved = try contracts.decodeOwned(
+                            state.Event,
+                            validation.a,
+                            try query.bytes(0),
+                        );
+                        defer saved.deinit();
+                        if (saved.value.root_publication) |pub_value| {
+                            validation.initial_root_checkpoint = pub_value.before.checkpoint;
+                            return pub_value.before.checkpoint;
+                        }
+                    }
+                    validation.initial_root_checkpoint = validation.parent.checkpoint.digest;
+                    return validation.parent.checkpoint.digest;
+                }
                 fn rootCut(
                     validation: *@This(),
                     event_value: state.Event,
@@ -414,6 +443,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const row = &observed.value;
                     if (!contracts.eql(row.id, item.id) or
                         !contracts.eql(row.task, validation.parent.id)) return error.InvalidArchive;
+                    try validation.root_history.observeRevision(row.execution_revision);
                     const after = row.cut orelse return error.InvalidArchive;
                     try validation.recorded(after.executable);
                     const lift = try lifts(command);
@@ -421,6 +451,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const parent = validation.parent;
                     const runtime = try controllerRuntimeAt(service, a, parent, event_value.seq);
                     var at = parent;
+                    at.checkpoint.digest = try validation.rootCheckpoint(event_value.seq);
+                    if (parent.event_floor == 1 and !validation.root_cancelled)
+                        at.cancellation = null;
                     at.controller_runtime = runtime.runtime;
                     at.realization_revision = runtime.realization_revision;
                     const turn: turn_verdict.Turn = .{ .root = row };
@@ -529,6 +562,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         validation.captured_read += 1;
                     }
                     try validation.root_history.observe(event_value);
+                    if (event_value.kind == .cancellation_requested)
+                        validation.root_cancelled = true;
                     if (event_value.kind == .imported) try validation.imported(event_value);
                     errdefer std.debug.print("workspace publication: {s} at {d}\n", .{
                         @tagName(event_value.kind),

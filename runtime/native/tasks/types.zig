@@ -182,6 +182,7 @@ pub const Scheduling = struct {
     cut_refusal: state.CutRecord = .{ .premises = @splat(0) },
     cut_cancel_refused: bool = false,
     refusal_epoch: u64 = 0,
+    recorded_epoch: u64 = 0,
 };
 pub const attempts_count_default: u32 = 32;
 pub const attempts_bytes_default: u64 = 512 * 1024 * 1024;
@@ -582,7 +583,7 @@ pub const Resident = union(enum) {
     pub fn reap(self: Resident, reaper: *evaluator.Reaper) void {
         switch (self) {
             .root => |root| root.reap(),
-            .work => |driver| if (driver.ending()) reaper.push(driver),
+            .work => |driver| driver.reapInto(reaper),
         }
     }
 };
@@ -911,6 +912,7 @@ pub const GuardOperation = struct {
     request: state.Digest,
     command: ?workspace.PublicationCommand,
     replaced_outer: bool = false,
+    dropped: ?evaluator.Omission = null,
 };
 
 pub fn elapsedSince(io: std.Io, started: std.Io.Timestamp) u64 {

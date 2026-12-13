@@ -7,6 +7,7 @@ const discovery = @import("../discovery.zig");
 const workspace = @import("../workspace_state.zig");
 const archive_api = @import("../archive.zig");
 const task_types = @import("types.zig");
+const turn_verdict = @import("turn_verdict.zig");
 const FrozenInputs = task_types.FrozenInputs;
 const Status = task_types.Status;
 const Work = task_types.Work;
@@ -571,7 +572,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         std.fmt.bytesToHex(id, .lower),
                     });
                     defer a.free(operation_id);
-                    _ = try self.requestCancel(a, operation_id, id, reason);
+                    _ = self.requestCancel(a, operation_id, id, reason) catch |err| {
+                        if (turn_verdict.isRefusal(err)) continue;
+                        return err;
+                    };
                     continue;
                 }
                 const children = try workspaceIds(self, a, id);
@@ -600,7 +604,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         std.fmt.bytesToHex(identity, .lower),
                     });
                     defer a.free(operation_id);
-                    _ = try self.workspaceControl(
+                    _ = self.workspaceControl(
                         a,
                         operation_id,
                         id,
@@ -608,7 +612,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         child.value.execution_revision,
                         child.value.control_revision,
                         .{ .cancel = .{ .bytes = reason } },
-                    );
+                    ) catch |err| {
+                        if (turn_verdict.isRefusal(err)) continue;
+                        return err;
+                    };
                 }
             }
         }

@@ -516,6 +516,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             const finished = try sliceTurn(host, resident, a) orelse return null;
             defer self.allocator.free(finished.checkpoint.?.state);
+            defer a.free(finished.outcome.encoded);
             return sameSegment(finished, job.guest_work, job.checkpoint, job.outcome);
         }
         fn sliceTurn(
