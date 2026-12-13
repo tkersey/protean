@@ -1368,7 +1368,7 @@ test "native_certification. service credit near u64 saturation preserves exact a
     const moved = frozen.before.job;
     const task = frozen.before.task;
     var destination: Site = undefined;
-    try destination.open(&fixture, "saturated-destination", false);
+    try destination.open(&fixture, "adaptive-destination", false);
     defer destination.close(&fixture);
     const pair = moved.pair.toPair();
     const initial: u64 = std.math.maxInt(u64) - 5;
