@@ -654,10 +654,18 @@ pub const ReplyEvidence = union(enum) {
     placement: state.Reference,
     rejected: Rejection,
     kosmos_rejected: struct { rejection: Rejection, reason: contracts.Utf8 },
+    refusal_rejected: struct { rejection: Rejection, refusal: CutRefusal },
 
     pub const Rejection = struct {
         stage: enum { authorization, preparation, operation },
         code: state.Name,
+    };
+
+    pub const CutRefusal = struct {
+        @"error": state.CutName,
+        class: state.CutClass,
+        count: u32,
+        reason: state.CutName,
     };
 
     pub fn reject(

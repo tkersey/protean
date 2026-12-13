@@ -342,6 +342,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             predecessor: ?*workspace.Work,
             id: state.Digest,
         ) !void {
+            if (start.observer) |bound|
+                try Lifecycle.dropTurn(self, .{ .task = start.task_id, .work = bound.source_work });
             if (predecessor) |prior| {
                 prior.*.observer.?.successor = id;
                 prior.*.control_revision = try std.math.add(u64, prior.*.control_revision, 1);

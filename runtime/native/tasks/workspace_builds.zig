@@ -303,16 +303,46 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const evidence: workspace.ReplyEvidence = if (placement_evidence) |reference| .{
                 .placement = reference,
             } else if (observation.disposition == .rejected)
-                .reject(.operation, try name(try json.text(parsed.value.object.get("error") orelse
-                    return error.CorruptState)), if (parsed.value.object.get("reason")) |r|
-                    try json.text(r)
-                else
-                    null)
+                try rejectedReplyEvidence(parsed.value.object)
             else if (basis) |frozen| .{ .read = frozen.value } else .{ .admitted = .{
                 .replayed = (parsed.value.object.get("replayed") orelse
                     return error.CorruptState).bool,
             } };
             return settleWorkspaceReply(self, a, initial, pending, observation, evidence);
+        }
+        fn rejectedReplyEvidence(object: std.json.ObjectMap) !workspace.ReplyEvidence {
+            const code =
+                try name(try json.text(object.get("error") orelse return error.CorruptState));
+            if (object.get("refusal")) |value| {
+                if (value != .object) return error.CorruptState;
+                const detail = value.object;
+                const err_name = try json.text(detail.get("error") orelse
+                    return error.CorruptState);
+                const class_name = try json.text(detail.get("class") orelse
+                    return error.CorruptState);
+                const count_text = try json.text(detail.get("count") orelse
+                    return error.CorruptState);
+                const reason_text = try json.text(detail.get("reason") orelse
+                    return error.CorruptState);
+                if (err_name.len == 0 or err_name.len > 64 or reason_text.len > 64)
+                    return error.CorruptState;
+                const class = std.meta.stringToEnum(state.CutClass, class_name) orelse
+                    return error.CorruptState;
+                const counted = std.fmt.parseInt(u32, count_text, 10) catch
+                    return error.CorruptState;
+                if (counted == 0) return error.CorruptState;
+                return .{ .refusal_rejected = .{
+                    .rejection = .{ .stage = .operation, .code = code },
+                    .refusal = .{
+                        .@"error" = .of(err_name),
+                        .class = class,
+                        .count = counted,
+                        .reason = .of(reason_text),
+                    },
+                } };
+            }
+            const reason = if (object.get("reason")) |r| try json.text(r) else null;
+            return .reject(.operation, code, reason);
         }
         fn workspacePlacementEvidence(
             self: *Self,

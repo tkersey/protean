@@ -11939,3 +11939,100 @@ test "native_certification. live probation refusals restore capacity and upgrade
         stats.probation_refusals,
     );
 }
+
+fn seedLegacyExposureWindow(
+    namespace: *native.Namespace,
+    subject: certification.Subject,
+    pair: certification.Pair,
+    job: certification.Job,
+) !void {
+    const code: certification.Code = .of(pair);
+    const work_bytes: [32]u8 = subject.work orelse @splat(0);
+    const legacy_id = subject.task ++ work_bytes ++ std.mem.asBytes(&code).*;
+    const exposed: certification.Exposure = .{
+        .task = subject.task,
+        .has_work = @intFromBool(subject.work != null),
+        .work = work_bytes,
+        .pair = code,
+        .uses = 2,
+        .unchecked = 2,
+        .first = job.revision,
+        .last = job.revision + 1,
+    };
+    var window: certification.ExposureWindow = .{ .fixed = .{} };
+    try window.track(job.key, job.revision);
+    const second: certification.Id = .{
+        .issuer = job.key.issuer,
+        .sequence = job.key.sequence + 10,
+    };
+    try window.track(second, job.revision + 1);
+    try namespace.store.begin();
+    try namespace.store.putCertification(
+        @backingInt(certification.Kind.exposure),
+        &legacy_id,
+        std.mem.asBytes(&exposed),
+    );
+    try namespace.store.putCertification(
+        @backingInt(certification.Kind.exposure_window),
+        &legacy_id,
+        std.mem.asBytes(&window),
+    );
+    try namespace.commit("test.legacy-exposure-window");
+}
+
+test "native_certification. putExposure migrates legacy exposure_window rows" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("legacy-win"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const task: [16]u8 = @splat(0x31);
+    const pair1: certification.Pair = .{
+        .artifact = @splat(0x41),
+        .compiler = @splat(0x42),
+        .code = @splat(0x43),
+    };
+    const pair2: certification.Pair = .{
+        .artifact = @splat(0x51),
+        .compiler = @splat(0x52),
+        .code = @splat(0x53),
+    };
+    const sub: certification.Subject = .{ .task = task, .work = @splat(0x61) };
+    const job1: certification.Job = .{
+        .key = .{ .issuer = 11, .sequence = 1 },
+        .pair = .of(pair1),
+        .task = task,
+        .has_work = 1,
+        .work = sub.work.?,
+        .image = @splat(0x71),
+        .ordinal = 1,
+        .revision = 4,
+        .obligation = .adaptive,
+        .outcome = .publication,
+        .estimate = 1,
+        .bytes = 1,
+    };
+    var job2 = job1;
+    job2.key.sequence = 2;
+    job2.pair = .of(pair2);
+    try seedLegacyExposureWindow(&namespace, sub, pair1, job1);
+    try seedLegacyExposureWindow(&namespace, sub, pair2, job2);
+    try namespace.store.begin();
+    var checked = (try owner.exposure(sub, pair1)).?;
+    checked.uses +|= 1;
+    try owner.putExposure(sub, pair1, checked);
+    try owner.importFence(pair2, .{ .issuer = 12, .sequence = 1, .step = 1, .field = 1 });
+    try namespace.commit("test.migrate-legacy-windows");
+    try std.testing.expectEqual(@as(u64, 1), (try owner.otherUnchecked(job1)).?.count);
+    try std.testing.expectEqual(@as(u64, 1), (try owner.otherUnchecked(job2)).?.count);
+    try namespace.store.begin();
+    try owner.releaseExposure(job1, true);
+    try owner.releaseExposure(job2, true);
+    try namespace.commit("test.release-migrated-windows");
+    try std.testing.expectEqual(@as(u64, 1), (try owner.exposure(sub, pair1)).?.unchecked);
+    try std.testing.expectEqual(@as(u64, 1), (try owner.exposure(sub, pair2)).?.unchecked);
+}

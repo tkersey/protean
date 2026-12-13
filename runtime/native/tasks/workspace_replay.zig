@@ -62,6 +62,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceInteractionReply = Admission.workspaceInteractionReply;
         const workspaceInterruptedAt = Access.workspaceInterruptedAt;
         const workspaceIsRead = Access.workspaceIsRead;
+        const workspaceRefusalRejection = Commands.workspaceRefusalRejection;
         const workspaceRejection = Commands.workspaceRejection;
         const workspaceScopeAt = Access.workspaceScopeAt;
         const workspaceSemanticPolicy = Observations.workspaceSemanticPolicy;
@@ -1315,7 +1316,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     records,
                     checked,
                 ),
-                .rejected, .kosmos_rejected => try workspaceReplyRejected(
+                .rejected, .kosmos_rejected, .refusal_rejected => try workspaceReplyRejected(
                     self,
                     a,
                     saved.evidence,
@@ -1513,6 +1514,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const failure = switch (evidence) {
                 .rejected => |r| r,
                 .kosmos_rejected => |r| r.rejection,
+                .refusal_rejected => |r| r.rejection,
                 else => return error.InvalidArchive,
             };
             const reason = if (evidence == .kosmos_rejected)
@@ -1529,6 +1531,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (try store(self).savedReceipt(a, &key)) |committed| {
                 a.free(committed);
                 return error.InvalidArchive;
+            }
+            if (evidence == .refusal_rejected) {
+                const refusal = evidence.refusal_rejected.refusal;
+                const err_name = try refusal.@"error".text();
+                const detail = try refusal.reason.text();
+                const is_refused = same(failure.code.bytes, "PublicationRefused");
+                if (failure.stage != .operation or !is_refused or
+                    err_name.len == 0 or refusal.count == 0 or
+                    !std.unicode.utf8ValidateSlice(err_name) or
+                    !std.unicode.utf8ValidateSlice(detail))
+                    return error.InvalidArchive;
+                return workspaceRefusalRejection(a, failure.code.bytes, refusal);
             }
             // A captured operation failure is a diagnostic event. It
             // can carry no result, selected view, program or evidence.

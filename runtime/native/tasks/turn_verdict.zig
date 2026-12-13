@@ -147,16 +147,32 @@ pub fn recordedRefusal(scheduling: *const task_types.Scheduling, err: anyerror) 
     return if (err == error.PublicationRefused) scheduling.cut_refusal else null;
 }
 
-pub fn refusalJson(a: std.mem.Allocator, record: state.CutRecord) !json.Value {
-    const name = try record.@"error".text();
-    const reason = try record.reason.text();
+pub fn refusalOfRecord(record: state.CutRecord) workspace.ReplyEvidence.CutRefusal {
+    return .{
+        .@"error" = record.@"error",
+        .class = record.class orelse .unclassified,
+        .count = count(record),
+        .reason = record.reason,
+    };
+}
+
+pub fn cutRefusalJson(
+    a: std.mem.Allocator,
+    refusal: workspace.ReplyEvidence.CutRefusal,
+) !json.Value {
+    const name = try refusal.@"error".text();
+    const reason = try refusal.reason.text();
     var result = json.object();
     try json.put(a, &result, "error", json.string(try a.dupe(u8, name)));
-    try json.put(a, &result, "class", json.string(@tagName(record.class orelse .unclassified)));
-    const counted = try std.fmt.allocPrint(a, "{d}", .{count(record)});
+    try json.put(a, &result, "class", json.string(@tagName(refusal.class)));
+    const counted = try std.fmt.allocPrint(a, "{d}", .{refusal.count});
     try json.put(a, &result, "count", json.string(counted));
     try json.put(a, &result, "reason", json.string(try a.dupe(u8, reason)));
     return result;
+}
+
+pub fn refusalJson(a: std.mem.Allocator, record: state.CutRecord) !json.Value {
+    return cutRefusalJson(a, refusalOfRecord(record));
 }
 
 pub fn reopened(record: state.CutRecord, pair: ?state.CutPair) state.CutRecord {
@@ -195,6 +211,17 @@ pub fn pendingCancel(
     var control = try contracts.decodeOwned(data.invocation.Control, a, bytes);
     defer control.deinit();
     return control.value == .cancel;
+}
+
+fn effectiveCancel(
+    db: *storage.Store,
+    a: std.mem.Allocator,
+    work: workspace.Work,
+    cancel: bool,
+) !bool {
+    if (!cancel) return false;
+    const pending = work.outer_operation orelse return true;
+    return pendingCancel(db, a, pending);
 }
 
 fn refusalAdmitted(
@@ -1196,7 +1223,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (work.cancellation != null) work.guard = null;
                 }
                 const turn: Turn = .{ .work = work };
-                return refuse(self, a, task, turn, value, cancel, staged, command, revision_now);
+                const effective = try effectiveCancel(store(self), a, work.*, cancel);
+                return refuse(self, a, task, turn, value, effective, staged, command, revision_now);
             }
             if (subject.residual) |id| {
                 const Residual = state.ControllerResidual;

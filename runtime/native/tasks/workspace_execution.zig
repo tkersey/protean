@@ -1202,10 +1202,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.outer_operation = .{
                 .capsule = try store(self).putObject(capsule),
                 .dependencies = .{ .items = try capsuleDependencies(a, capsule) },
-                .control = if (initial.outer_operation) |pending|
-                    pending.control
+                .control = if (control_bytes) |bytes|
+                    try store(self).putObject(bytes)
                 else
-                    try store(self).putObject(control_bytes.?),
+                    initial.outer_operation.?.control,
                 .guest_quantum = guest_quantum,
                 .attempt = if (attempt) |held| try self.certifier.?.retain(held) else null,
                 .omission = retained.omission(),
@@ -1304,7 +1304,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 );
             }
             if (progress != .suspended) return error.InvalidRuntimeProgress;
-            if (issued.command == null and driver.sliced() and self.residents.holds()) {
+            if (issued.command == null and !issued.replaced_outer and
+                driver.sliced() and self.residents.holds())
+            {
                 const Control = data.invocation.Control;
                 self.active.?.turn = .{
                     .control = try contracts.encodeOwned(Control, self.allocator, control),
@@ -1345,6 +1347,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!cached and !active) return false;
             if (initial.cancellation == null)
                 try requireRuntimePolicy(self, a, initial.task, initial.runtime);
+            observerAdvanceAllowed(self, a, initial) catch |err| switch (err) {
+                error.ObservationBlocked => {
+                    try Lifecycle.dropTurn(self, subject);
+                    return err;
+                },
+                else => return err,
+            };
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             try Lifecycle.focus(self, a, subject);
             if (self.active == null) return false;
@@ -1389,6 +1398,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 var saved = try self.workspaceWork(a, subject.task, subject.work.?);
                 defer saved.deinit();
+                if (!try flushAdvanceAllowed(self, a, saved.value)) {
+                    try Lifecycle.dropTurn(self, subject);
+                    continue;
+                }
                 const turn = self.active.?.turn.?;
                 self.active.?.turn = null;
                 defer self.allocator.free(turn.control);
@@ -1417,6 +1430,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return error.CorruptState;
         }
+        fn flushAdvanceAllowed(self: *Self, a: std.mem.Allocator, value: workspace.Work) !bool {
+            observerAdvanceAllowed(self, a, value) catch |err| switch (err) {
+                error.ObservationBlocked => return false,
+                else => return err,
+            };
+            return true;
+        }
         fn heldTurn(self: *Self, id: ?state.TaskId) ?workspace.Subject {
             if (self.active) |active| if (active.turn != null and
                 (id == null or same(&active.task, &id.?)))
@@ -1438,6 +1458,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: state.Digest,
             command: ?workspace.PublicationCommand,
         ) !Stepped {
+            return workspacePumpWorkIn(self, a, parent, initial, base_quantum, .{
+                .operation_id = operation_id,
+                .request = request,
+                .command = command,
+            });
+        }
+        fn workspacePumpWorkIn(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            base_quantum: u64,
+            issued: GuardOperation,
+        ) !Stepped {
             if (initial.cancellation == null)
                 try requireRuntimePolicy(self, a, initial.task, initial.runtime);
             try requireCustody(self, a, initial.task, initial.id);
@@ -1458,9 +1492,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     control,
                     try observerGuestQuantum(self, a, initial),
                     base_quantum,
-                    operation_id,
-                    request,
-                    command,
+                    issued.operation_id,
+                    issued.request,
+                    issued.command,
                 );
             const driver = try workspaceResident(self, a, initial);
             return workspaceTurn(
@@ -1473,11 +1507,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 guest_quantum,
                 base_quantum,
                 native_started,
-                .{
-                    .operation_id = operation_id,
-                    .request = request,
-                    .command = command,
-                },
+                issued,
             );
         }
         fn workspaceTurn(
@@ -1511,16 +1541,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     var restarted = initial;
                     const floor = try Refusals.floorOf(self, a, initial.floor, pending);
                     turn_verdict.endOuter(&restarted, floor);
-                    return workspacePumpWork(
-                        self,
-                        a,
-                        parent,
-                        restarted,
-                        base_quantum,
-                        issued.operation_id,
-                        issued.request,
-                        issued.command,
-                    );
+                    var next = issued;
+                    next.replaced_outer = true;
+                    return workspacePumpWorkIn(self, a, parent, restarted, base_quantum, next);
                 }
             } else {
                 control_bytes = try contracts.encodeOwned(data.invocation.Control, a, control);
@@ -1640,6 +1663,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: state.Digest,
             command: ?workspace.PublicationCommand,
         ) !Stepped {
+            return workspaceAdvanceIn(self, a, parent, initial, control, .{
+                .operation_id = operation_id,
+                .request = request,
+                .command = command,
+            });
+        }
+        fn workspaceAdvanceIn(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            control: data.invocation.Control,
+            issued: GuardOperation,
+        ) !Stepped {
             if (initial.cancellation == null)
                 try requireRuntimePolicy(self, a, initial.task, initial.runtime);
             try requireCustody(self, a, initial.task, initial.id);
@@ -1653,19 +1690,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     control,
                     try observerGuestQuantum(self, a, initial),
                     evaluator.turn_slice,
-                    operation_id,
-                    request,
-                    command,
+                    issued.operation_id,
+                    issued.request,
+                    issued.command,
                 );
-            if (initial.outer_operation != null) return workspacePumpWork(
+            if (initial.outer_operation != null) return workspacePumpWorkIn(
                 self,
                 a,
                 parent,
                 initial,
                 evaluator.turn_slice,
-                operation_id,
-                request,
-                command,
+                issued,
             );
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             const driver = try workspaceResident(self, a, initial);
@@ -1679,13 +1714,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try advanceQuantum(self, a, initial, control),
                 evaluator.turn_slice,
                 std.Io.Clock.awake.now(self.io),
-                .{ .operation_id = operation_id, .request = request, .command = command },
+                issued,
             );
-            return workspaceOneCall(self, a, parent, initial, driver, control, .{
-                .operation_id = operation_id,
-                .request = request,
-                .command = command,
-            });
+            return workspaceOneCall(self, a, parent, initial, driver, control, issued);
         }
         fn workspaceOneCall(
             self: *Self,
@@ -1860,15 +1891,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .command = command,
                 });
             }
-            if (decision == .restart) return workspaceAdvance(
+            if (decision == .restart) return workspaceAdvanceIn(
                 self,
                 a,
                 parent,
                 try workspaceRestarted(self, a, initial),
                 control,
-                operation_id,
-                request,
-                command,
+                .{
+                    .operation_id = operation_id,
+                    .request = request,
+                    .command = command,
+                    .replaced_outer = initial.outer_operation != null,
+                },
             );
             return try commitWorkspaceCut(
                 self,

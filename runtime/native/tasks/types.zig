@@ -910,6 +910,7 @@ pub const GuardOperation = struct {
     operation_id: ?[]const u8,
     request: state.Digest,
     command: ?workspace.PublicationCommand,
+    replaced_outer: bool = false,
 };
 
 pub fn elapsedSince(io: std.Io, started: std.Io.Timestamp) u64 {

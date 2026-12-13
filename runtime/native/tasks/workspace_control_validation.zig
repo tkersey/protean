@@ -206,6 +206,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const before = ctx.prior orelse return false;
                     const issued = ctx.command orelse return ctx.refusalAbandoned(before, 0);
                     if (issued == .pump) return ctx.refusalAbandoned(before, 1);
+                    if (issued == .control and issued.control.command == .advance)
+                        return (before.outer_operation != null or try ctx.cutOf(before) != null) and
+                            issued.control.execution == before.execution_revision and
+                            issued.control.control == before.control_revision and
+                            try ctx.refusalAbandoned(before, 0);
                     if (issued != .control or issued.control.command != .cancel) return false;
                     const control = issued.control;
                     const record = try ctx.cutOf(before) orelse

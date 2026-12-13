@@ -385,13 +385,13 @@ pub const Unchecked = extern struct {
     }
 };
 
-const ExposureWindow = extern struct {
+pub const ExposureWindow = extern struct {
     const Entry = extern struct { key: Id = .{}, revision: u64 = 0 };
 
     fixed: Unchecked,
     pending: [probation + 1]Entry = @splat(.{}),
 
-    fn track(self: *ExposureWindow, key: Id, revision: u64) !void {
+    pub fn track(self: *ExposureWindow, key: Id, revision: u64) !void {
         if (key.empty()) return error.CorruptState;
         for (&self.pending) |*entry| {
             if (!entry.key.empty()) continue;
@@ -3448,6 +3448,16 @@ pub const Owner = struct {
         if (value.suspect != 0) try self.put(.suspect, &id, value);
         if (try self.legacyExposure(subject, pair) != null) {
             const legacy = legacyExposureId(subject, pair);
+            if (try self.body(.exposure_window, &id, self.allocator)) |current| {
+                self.allocator.free(current);
+            } else if (try self.body(.exposure_window, &legacy, self.allocator)) |bytes| {
+                defer self.allocator.free(bytes);
+                try self.put(.exposure_window, &id, try decode(ExposureWindow, bytes));
+            }
+            try self.namespace.store.deleteCertification(
+                @backingInt(Kind.exposure_window),
+                &legacy,
+            );
             try self.namespace.store.deleteCertification(@backingInt(Kind.exposure), &legacy);
             try self.namespace.store.deleteCertification(@backingInt(Kind.suspect), &legacy);
         }

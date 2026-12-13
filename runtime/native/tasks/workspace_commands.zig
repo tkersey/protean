@@ -229,9 +229,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const failure = refusal.caught(err);
             const recorded = turn_verdict.recordedRefusal(&self.scheduling, err) orelse
                 return workspaceRejection(a, failure.name(), failure.reason);
+            return workspaceRefusalRejection(
+                a,
+                failure.name(),
+                turn_verdict.refusalOfRecord(recorded),
+            );
+        }
+        pub fn workspaceRefusalRejection(
+            a: std.mem.Allocator,
+            code: []const u8,
+            refusal: workspace.ReplyEvidence.CutRefusal,
+        ) !wc.Reply {
             var rejected = json.object();
-            try json.put(a, &rejected, "error", json.string(failure.name()));
-            try json.put(a, &rejected, "refusal", try turn_verdict.refusalJson(a, recorded));
+            try json.put(a, &rejected, "error", json.string(code));
+            try json.put(a, &rejected, "refusal", try turn_verdict.cutRefusalJson(a, refusal));
             return .{ .disposition = .rejected, .observation_json = .{
                 .bytes = try json.canonical(a, rejected),
             } };

@@ -26785,3 +26785,432 @@ test "workspace commands L9 the fence matrix: residual and boot cells" {
     }
     try std.testing.expectEqual(0, failed);
 }
+
+fn spinCleanup(b: *source.Builder) !source.Module {
+    const unit = try b.scalar(void);
+    const u = try b.scalar(u64);
+    const info = try horos.source.library.cleanup.exitInfo(b, unit);
+    const recur_u = try b.declare(&.{u}, u, &.{}, &.{});
+    const next_u = try b.reference(b.parameter(recur_u, 0));
+    try b.define(recur_u, try b.term(.{ .call = .{
+        .function = recur_u,
+        .arguments = &.{next_u},
+    } }));
+    const recur_clean = try b.declare(&.{info}, unit, &.{}, &.{});
+    const next_clean = try b.reference(b.parameter(recur_clean, 0));
+    try b.define(recur_clean, try b.term(.{ .call = .{
+        .function = recur_clean,
+        .arguments = &.{next_clean},
+    } }));
+    const body = try b.declare(&.{}, u, &.{}, &.{});
+    const zero = try b.constant(u64, 0);
+    const loop = try b.term(.{ .call = .{
+        .function = recur_u,
+        .arguments = &.{zero},
+    } });
+    try b.define(body, try b.term(.{ .yield_then = loop }));
+    const body_type = try b.schema(.{ .internal = .{ .computation = .{
+        .parameters = &.{},
+        .result = u,
+    } } });
+    const clean_type = try b.schema(.{ .internal = .{ .computation = .{
+        .parameters = &.{info},
+        .result = unit,
+    } } });
+    const entry = try b.declare(&.{u}, u, &.{}, &.{});
+    try b.define(entry, try b.term(.{ .protect = .{
+        .body = try b.lambda(body, body_type),
+        .cleanup = try b.lambda(recur_clean, clean_type),
+    } }));
+    return b.module(entry, unit);
+}
+
+fn buildSourceModule(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    op: []const u8,
+    module: source.Module,
+) ![32]u8 {
+    const document = try native.source_records.encode(a, module);
+    var diagnostic: native.program_construction.Diagnostic = .{};
+    const built = try service.workspaceBuild(a, op, task, document, &diagnostic);
+    return built.receipt.workspace.?;
+}
+
+fn observeSourceWork(
+    service: anytype,
+    a: std.mem.Allocator,
+    op: []const u8,
+    work: native.workspace.Work,
+    observer_program: [32]u8,
+    accumulator: contracts.workspace.Ref,
+    level: @FieldType(contracts.workspace.GuestViewSelection, "level"),
+    granularity: @FieldType(contracts.workspace.ObserverPolicy, "granularity"),
+) ![32]u8 {
+    const observed = try service.workspaceObserve(a, op, work.task, .{
+        .program = try workspaceRef(a, .program, observer_program),
+        .source = .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, work.id),
+                .execution_revision = work.execution_revision,
+                .control_revision = work.control_revision,
+            },
+            .realization_revision = work.realization_revision,
+            .nodes = .{ .all = .{} },
+            .level = level,
+        },
+        .accumulator = accumulator,
+        .policy = .{ .delivery = .lossless, .granularity = granularity },
+    });
+    return observed.receipt.workspace.?;
+}
+
+fn abandonedSlicedCancelFlush(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile = profile;
+    }
+    const task = owned.validated.task;
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    const program = try buildSourceModule(service, a, task, "ab-prog", try spinCleanup(&builder));
+    const seed = try service.workspaceStart(
+        a,
+        "ab-seed",
+        task,
+        program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const seeded = (try service.workspaceWork(a, task, seed.receipt.workspace.?)).value;
+    var start = try authoredStart(
+        service,
+        a,
+        .{ .task = task, .program = program, .runtime = owned.validated.runtime },
+        seeded,
+        owned.authored,
+    );
+    start.work.start.policy = .{ .stop = .terminal, .continuation = .owner_scheduled };
+    const id = try startedWork(service, a, task, start, "ab-work");
+    const yielded = try explicitPumps(service, a, task, id, turnFinished);
+    try std.testing.expectEqual(.yielded, yielded.outcome_kind);
+    _ = try service.workspacePump(a, "ab-pump-1", task, .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = yielded.execution_revision,
+            .control_revision = yielded.control_revision,
+        },
+        .base_quantum = 1,
+    });
+    try settleValidation(service, a, owned.held);
+    try abandonedSlicedCancelObserve(service, a, task, id, seeded.input_value.?.digest);
+    try service.validateWorkspace(a, task);
+    const archive = try std.fmt.allocPrint(a, "{s}-abandoned.tar", .{fixture.path});
+    _ = try service.exportCheckpoint(a, task, archive);
+}
+
+fn abandonedSlicedCancelObserve(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    acc_digest: [32]u8,
+) !void {
+    var obs_builder = source.Builder.init(a);
+    defer obs_builder.deinit();
+    const obs_prog = try buildSourceModule(
+        service,
+        a,
+        task,
+        "ab-obs-prog",
+        try @import("workspace_sources.zig").outerCutObserver(&obs_builder),
+    );
+    const acc = try workspaceRef(a, .value, acc_digest);
+    const flight = (try service.workspaceWork(a, task, id)).value;
+    const obs_id = try observeSourceWork(
+        service,
+        a,
+        "ab-obs",
+        flight,
+        obs_prog,
+        acc,
+        .outer_execution,
+        .publication,
+    );
+    _ = try service.workspacePump(a, "ab-pump-2", task, .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = flight.execution_revision,
+            .control_revision = flight.control_revision,
+        },
+        .base_quantum = 1,
+    });
+    try controlWork(service, a, task, id, .{ .cancel = .{ .bytes = "abandon-sliced" } }, "ab-cxl");
+    try service.park(a);
+    const parked = (try service.task(a, task)).value;
+    _ = try service.resumeTask(a, "ab-resume-1", task, parked.revision);
+    const obs = (try service.workspaceWork(a, task, obs_id)).value;
+    _ = try service.workspaceStopObserving(a, "ab-obs-stop", task, .{
+        .work = try workspaceRef(a, .work, obs_id),
+        .execution_revision = obs.execution_revision,
+        .control_revision = obs.control_revision,
+    });
+    try verifyAbandonedControlFlushed(service, a, task, id);
+}
+
+fn verifyAbandonedControlFlushed(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !void {
+    const before = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(before.cut != null);
+    for (0..8) |_| {
+        _ = try service.pump(a);
+        const now = (try service.workspaceWork(a, task, id)).value;
+        if (now.outer_operation) |pending| {
+            if (!contracts.eql(pending.capsule, before.outer_operation.?.capsule)) break;
+        }
+    }
+    _ = try service.pump(a);
+    try service.park(a);
+    const flushed = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(null, flushed.cut);
+    const control_bytes =
+        try service.namespace.store.object(a, flushed.outer_operation.?.control, null);
+    var decoded = try contracts.decodeOwned(data.invocation.Control, a, control_bytes);
+    defer decoded.deinit();
+    try std.testing.expect(decoded.value == .cancel);
+    _ = try service.workspacePump(a, "ab-reopen-pump", task, .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = flushed.execution_revision,
+            .control_revision = flushed.control_revision,
+        },
+        .base_quantum = 1,
+    });
+}
+
+test "workspace commands preserve abandoned sliced outer control across flush and reopen" {
+    try withContextOwner(abandonedSlicedCancelFlush);
+}
+
+fn observerBlocksCachedSlicedTurn(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile = profile;
+    }
+    const task = owned.validated.task;
+    const spinning = try spinProgram(service, a, owned.validated);
+    const seed = try service.workspaceStart(
+        a,
+        "obs-turn-seed",
+        task,
+        spinning.program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const seeded = (try service.workspaceWork(a, task, seed.receipt.workspace.?)).value;
+    var start = try authoredStart(service, a, spinning, seeded, owned.authored);
+    start.work.start.policy = .{ .stop = .terminal, .continuation = .owner_scheduled };
+    const id = try startedWork(service, a, task, start, "obs-turn-work");
+    const held = try ownerHolds(service, a, task, id);
+    try std.testing.expect(holdsTurn(service, task, id));
+    try std.testing.expectEqual(@as(u64, 1), held.execution_revision);
+    try verifyObserverDropsAndPaces(service, a, task, held, seeded.input_value.?.digest);
+    try settleValidation(service, a, owned.held);
+    try service.validateWorkspace(a, task);
+    const archive = try std.fmt.allocPrint(a, "{s}-obs-turn.tar", .{fixture.path});
+    _ = try service.exportCheckpoint(a, task, archive);
+}
+
+fn verifyObserverDropsAndPaces(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    held: native.workspace.Work,
+    acc_digest: [32]u8,
+) !void {
+    var fail_builder = source.Builder.init(a);
+    defer fail_builder.deinit();
+    const fail_prog = try buildSourceModule(
+        service,
+        a,
+        task,
+        "obs-fail-prog",
+        try @import("workspace_sources.zig").cutObserver(&fail_builder, true),
+    );
+    const acc = try workspaceRef(a, .value, acc_digest);
+    const blocker_id = try observeSourceWork(
+        service,
+        a,
+        "obs-fail",
+        held,
+        fail_prog,
+        acc,
+        .guest_cut,
+        .publication,
+    );
+    try std.testing.expect(!holdsTurn(service, task, held.id));
+    for (0..4) |_| _ = try service.pump(a);
+    const blocked = (try service.workspaceWork(a, task, held.id)).value;
+    try std.testing.expectEqual(@as(u64, 1), blocked.execution_revision);
+    try std.testing.expectEqual(null, blocked.outer_operation);
+    const blocker = (try service.workspaceWork(a, task, blocker_id)).value;
+    _ = try service.workspaceStopObserving(a, "obs-fail-stop", task, .{
+        .work = try workspaceRef(a, .work, blocker_id),
+        .execution_revision = blocker.execution_revision,
+        .control_revision = blocker.control_revision,
+    });
+    _ = try ownerHolds(service, a, task, held.id);
+    try std.testing.expect(holdsTurn(service, task, held.id));
+    var step_builder = source.Builder.init(a);
+    defer step_builder.deinit();
+    const step_prog = try buildSourceModule(
+        service,
+        a,
+        task,
+        "obs-step-prog",
+        try @import("workspace_sources.zig").cutObserver(&step_builder, false),
+    );
+    _ = try observeSourceWork(
+        service,
+        a,
+        "obs-step",
+        (try service.workspaceWork(a, task, held.id)).value,
+        step_prog,
+        acc,
+        .guest_cut,
+        .one_guest_step,
+    );
+    try std.testing.expect(!holdsTurn(service, task, held.id));
+    for (0..64) |_| {
+        _ = try service.pump(a);
+        const now = (try service.workspaceWork(a, task, held.id)).value;
+        if (now.execution_revision == 2) {
+            try std.testing.expectEqual(@as(u64, 1), now.guest_work);
+            return;
+        }
+    }
+    return error.UnfinishedWork;
+}
+
+test "workspace commands drop and block cached sliced turns when a lossless observer attaches" {
+    try withContextOwner(observerBlocksCachedSlicedTurn);
+}
+
+fn controllerPublicationRefusedExport(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const seed = try service.submit(a, "refusal-seed", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } });
+    const seed_prog = try buildSourceModule(
+        service,
+        a,
+        seed.receipt.task,
+        "refusal-prog",
+        fixture.gcd_module,
+    );
+    const input_bytes = try contracts.encodeOwned(struct { u64, u64 }, a, .{ 25, 5 });
+    const seed_work = try service.workspaceStart(
+        a,
+        "refusal-seed-work",
+        seed.receipt.task,
+        seed_prog,
+        input_bytes,
+        .{},
+    );
+    const seed_row = (try service.workspaceWork(
+        a,
+        seed.receipt.task,
+        seed_work.receipt.workspace.?,
+    )).value;
+    for (0..16) |_| {
+        _ = try service.pump(a);
+        if ((try service.task(a, seed.receipt.task)).value.terminal()) break;
+    }
+    const parent = try service.submit(a, "refusal-parent", .{ .work = .{ .start = .{
+        .program = try workspaceRef(a, .program, seed_prog),
+        .input = .{ .reference = try workspaceRef(a, .value, seed_row.input_value.?.digest) },
+        .policy = .{},
+    } } });
+    const task = parent.receipt.task;
+    const target_prog =
+        try buildSourceModule(service, a, task, "refusal-target-prog", fixture.gcd_module);
+    try std.testing.expectEqualDeep(seed_prog, target_prog);
+    const target_work = try service.workspaceStart(
+        a,
+        "refusal-target-work",
+        task,
+        target_prog,
+        input_bytes,
+        .{},
+    );
+    const target_row = (try service.workspaceWork(a, task, target_work.receipt.workspace.?)).value;
+    try std.testing.expectEqualDeep(seed_row.input_value.?, target_row.input_value.?);
+    try verifyControllerRefusalArchive(fixture, service, a, task);
+}
+
+fn verifyControllerRefusalArchive(
+    fixture: anytype,
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+) !void {
+    for (0..16) |_| {
+        const current = (try service.task(a, task)).value;
+        if (current.outcome_kind == .requested) break;
+        _ = try service.pump(a);
+    }
+    try std.testing.expectEqual(.requested, (try service.task(a, task)).value.outcome_kind);
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{
+        .err = error.InvalidInput,
+        .site = .publish,
+        .times = 1,
+    };
+    _ = try service.pump(a);
+    try std.testing.expectEqual(@as(u32, 1), refusals.fired);
+    refusals.* = .{};
+    for (0..32) |_| {
+        const now = (try service.task(a, task)).value;
+        if (now.terminal()) break;
+        _ = try service.pump(a);
+    }
+    const finished = (try service.task(a, task)).value;
+    try std.testing.expectEqual(.completed, finished.outcome_kind);
+    const result_bytes = try service.namespace.store.object(a, finished.result.?, null);
+    var reply = try contracts.decodeOwned(contracts.workspace.Reply, a, result_bytes);
+    defer reply.deinit();
+    try std.testing.expectEqual(.rejected, reply.value.disposition);
+    const parsed = (try native.json.parseAsset(
+        a,
+        reply.value.observation_json.bytes,
+        reply.value.observation_json.bytes.len,
+    )).value;
+    try std.testing.expectEqualStrings("PublicationRefused", parsed.object.get("error").?.string);
+    const refusal = (parsed.object.get("refusal") orelse return error.MissingRefusal).object;
+    try std.testing.expectEqualStrings("InvalidInput", refusal.get("error").?.string);
+    try std.testing.expectEqualStrings("deterministic", refusal.get("class").?.string);
+    try std.testing.expectEqualStrings("1", refusal.get("count").?.string);
+    try service.validateWorkspace(a, task);
+    const archive = try std.fmt.allocPrint(a, "{s}-refusal-reply.tar", .{fixture.path});
+    _ = try service.exportCheckpoint(a, task, archive);
+}
+
+test "workspace commands preserve PublicationRefused refusal evidence across archive export" {
+    try withContextOwner(controllerPublicationRefusedExport);
+}
