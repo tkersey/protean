@@ -1619,7 +1619,7 @@ fn selectedWork(
     const started = try base.startListWorkspace(&source.service, &builder, a, task);
     try base.advanceListWork(&source.service, a, started);
     const subject: certification.Subject = .{ .task = task, .work = started.work };
-    const prepared = source.service.active.?.driver.work.source().prepared;
+    const prepared = (try source.service.active.?.driver.work.source()).prepared;
     const pair = (try Certification.planned(owner.host, prepared)).?;
     _ = try base.drain(&source.service);
     var state = try owner.pairState(pair);
@@ -2029,7 +2029,7 @@ fn refusedPrivateStage(sliced: bool) !void {
         try @import("native_tasks.zig").handTurn(service, &destination.namespace, a, task);
         const root = service.active.?.driver.root;
         try std.testing.expect(root.attemptOpen());
-        const key = root.driverOf().custodyKey() orelse return error.MissingCaptureKey;
+        const key = root.custodyKey() orelse return error.MissingCaptureKey;
         try std.testing.expectEqual(owner.keyIssuer(), key.issuer);
         break :blk .of(key);
     } else null;

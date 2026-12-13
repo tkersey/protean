@@ -127,7 +127,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .control = evaluator.recordDigest(data.invocation.Control, control),
                 .control_revision = initial.revision,
                 .cancel = control == .cancel,
-            } else null, root.source(), decided);
+            } else null, try root.source(), decided);
         }
         fn finishRoot(
             self: *Self,
@@ -190,7 +190,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 checked.failure,
                 .{
                     .certified = cut.publication.certified,
-                    .source = root.source(),
+                    .source = try root.source(),
                     .held = cut.comparison,
                 },
             );

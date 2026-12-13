@@ -1327,7 +1327,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer a.free(parked);
             const source = switch (try root.runtimeBytes(a)) {
                 .ok => |bytes| bytes,
-                .refused => |why| return root.driverOf().failed(why),
+                .refused => |why| return root.failed(why),
             };
             errdefer a.free(source);
             return .{

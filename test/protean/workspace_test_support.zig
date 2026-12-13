@@ -323,10 +323,10 @@ fn keyHolders(
     key: native.certification.Key,
 ) KeyHolders {
     var count: KeyHolders = .{};
-    if (service.active) |active| count.live(active.driver.driverOf(), key);
+    if (service.active) |active| count.live(active.driver, key);
     const residents = &service.residents;
     for (residents.entries[0..residents.count]) |parked|
-        count.live(parked.active.driver.driverOf(), key);
+        count.live(parked.active.driver, key);
     if (service.roots.reaper().holdsKey(key)) count.add(true);
     for (service.namespace.refusals.entries.items) |pending|
         count.add(contracts.eql(pending.key, key));
@@ -345,7 +345,7 @@ const KeyHolders = struct {
 
     fn live(
         self: *KeyHolders,
-        driver: *native.evaluator.Driver,
+        driver: anytype,
         key: native.certification.Key,
     ) void {
         const custody = driver.custodyKey();

@@ -1028,7 +1028,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .task = task_id, .work = id },
                 residual.execution_revision,
                 publication.certified,
-                driver.source(),
+                try driver.source(),
                 released.comparison,
             );
 

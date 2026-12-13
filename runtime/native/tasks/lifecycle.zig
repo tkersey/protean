@@ -248,7 +248,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn focus(self: *Self, a: std.mem.Allocator, subject: workspace.Subject) !void {
             try selectResident(self, a, subject);
             const active = self.active orelse return;
-            const pair = active.driver.driverOf().progressPair() orelse return;
+            const pair = active.driver.progressPair() orelse return;
             const owner = self.certifier orelse return;
             if (!try owner.fenced(pair)) return;
             if (active.subject == .root) return retire(self, a);
@@ -475,7 +475,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .realization_revision = value.realization_revision,
                 .driver = .{ .root = root },
             });
-            if (dropped != null and fenced) try root.driverOf().carryDropped(operation.omission.?);
+            if (dropped != null and fenced) try root.carryDropped(operation.omission.?);
             try root.begin(.{ .control = control.value, .quantum = operation.guest_quantum });
             self.active.?.root_control = root_control;
             self.active.?.root_quantum = operation.guest_quantum;

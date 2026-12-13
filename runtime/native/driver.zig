@@ -455,23 +455,26 @@ pub fn Outcome(comptime T: type) type {
 }
 
 pub const Reaper = struct {
-    head: ?*Driver = null,
+    head: ?*anyopaque = null,
 
+    fn asDriver(ptr: *anyopaque) *Driver {
+        return @ptrCast(@alignCast(ptr));
+    }
     pub fn push(self: *Reaper, driver: *Driver) void {
         std.debug.assert(driver.storage().life == .ending);
-        driver.storage().reap_next = self.head;
+        driver.storage().reap_next = if (self.head) |ptr| asDriver(ptr) else null;
         self.head = driver;
     }
     pub fn empty(self: *const Reaper) bool {
         return self.head == null;
     }
     pub fn holds(self: *const Reaper, driver: *Driver) bool {
-        var next = self.head;
+        var next = if (self.head) |ptr| asDriver(ptr) else null;
         while (next) |held| : (next = held.storage().reap_next) if (held == driver) return true;
         return false;
     }
     pub fn holdsKey(self: *const Reaper, key: Certification.Key) bool {
-        var next = self.head;
+        var next = if (self.head) |ptr| asDriver(ptr) else null;
         while (next) |held| : (next = held.storage().reap_next) {
             const custody = held.custodyKey() orelse continue;
             if (contracts.eql(custody, key)) return true;
@@ -479,7 +482,8 @@ pub const Reaper = struct {
         return false;
     }
     pub fn reapOne(self: *Reaper) !bool {
-        const driver = self.head orelse return false;
+        const ptr = self.head orelse return false;
+        const driver = asDriver(ptr);
         try driver.end(.discard);
         self.head = driver.storage().reap_next;
         try driver.destroy();
@@ -489,7 +493,8 @@ pub const Reaper = struct {
         while (try self.reapOne()) {}
     }
     pub fn adopt(self: *Reaper, other: *Reaper) void {
-        while (other.head) |driver| {
+        while (other.head) |ptr| {
+            const driver = asDriver(ptr);
             other.head = driver.storage().reap_next;
             self.push(driver);
         }
@@ -693,8 +698,12 @@ pub const Program = opaque {
         return .{ .prepared = self.reference(), .image = self.storage().image };
     }
     pub fn close(self: *Program) !void {
+        if (self.storage().residents != 0) return error.UnfinishedSession;
+        try self.releaseHandles();
+        self.freeStorage();
+    }
+    fn releaseHandles(self: *Program) !void {
         const owner = self.storage();
-        if (owner.residents != 0) return error.UnfinishedSession;
         if (owner.baseline) |prepared| {
             try release(owner.host, prepared);
             owner.baseline = null;
@@ -711,6 +720,9 @@ pub const Program = opaque {
             try releaseRuntime(owner.host, owner.artifact);
             owner.artifact_held = false;
         }
+    }
+    fn freeStorage(self: *Program) void {
+        const owner = self.storage();
         owner.parent.free(owner.image_bytes);
         owner.parent.destroy(owner);
     }
@@ -1270,7 +1282,7 @@ pub const Driver = opaque {
             provenance: kosmos.Capsule.Provenance,
         ) !Outcome(Retained) {
             if (try root.prepareRetention()) |why| return .{ .refused = why };
-            return root.driverOf().retainOperation(a, provenance);
+            return root.storage().driver.retainOperation(a, provenance);
         }
     };
 
@@ -1780,8 +1792,10 @@ pub const Driver = opaque {
         if (owner.life != .live) return error.InvalidState;
         return (try Certification.executing(owner.host(), owner.resident)) != null;
     }
-    pub fn source(self: *Driver) Source {
-        return self.storage().program.source();
+    pub fn source(self: *Driver) !Source {
+        const owner = self.storage();
+        if (owner.life != .live) return error.InvalidState;
+        return owner.program.source();
     }
     pub fn failed(self: *Driver, value: Refused) anyerror {
         if (value.settlement) |held| {
@@ -1793,6 +1807,7 @@ pub const Driver = opaque {
     }
     pub fn settling(self: *Driver) ?Settling {
         const owner = self.storage();
+        if (owner.life == .ended) return null;
         const owned = owner.owned orelse return null;
         return .{
             .subject = owned.subject,
@@ -1808,7 +1823,7 @@ pub const Driver = opaque {
         const described = try Certification.describeResident(host, owner.resident);
         if (described.executor == .direct) return null;
         if (described.pair) |pair| if (!described.fenced) return pair;
-        return Certification.planned(host, self.source().prepared);
+        return Certification.planned(host, (try self.source()).prepared);
     }
     fn arm(self: *Driver) !?Refused {
         const owner = self.storage();
@@ -1832,7 +1847,8 @@ pub const Driver = opaque {
         const pair = (try self.pairOf()) orelse return null;
         if (try Certification.fenced(host, pair)) return null;
         const certifier = owned.certifier;
-        const choice = try certifier.select(certifier.context, owned.subject, pair, self.source());
+        const choice =
+            try certifier.select(certifier.context, owned.subject, pair, try self.source());
         const contingent = choice == .contingent;
         const key = switch (choice) {
             .skipped => {
@@ -2002,6 +2018,7 @@ pub const Driver = opaque {
     }
     pub fn carryDropped(self: *Driver, saved: Omission) !void {
         const owner = self.storage();
+        if (owner.life != .live) return error.InvalidState;
         std.debug.assert(owner.attempt == .none);
         if (saved.dropped == null or owner.owned == null) return;
         const pair = (try self.pairOf()) orelse return;
@@ -2023,6 +2040,7 @@ pub const Driver = opaque {
     }
     pub fn description(self: *Driver) !Certification.Description {
         const owner = self.storage();
+        if (owner.life != .live) return error.InvalidState;
         return Certification.describeResident(owner.host(), owner.resident);
     }
     fn adoptSlot(self: *Driver, attempt: Attempt) void {
@@ -2070,14 +2088,14 @@ pub const Driver = opaque {
             try self.giveBack(key);
             ending_value.key = null;
         }
+        if (ending_value.program) {
+            try endFault(.release);
+            try owner.program.releaseHandles();
+            ending_value.program = false;
+        }
         if (ending_value.resident) {
             try self.tearDown(ending_value.teardown);
             ending_value.resident = false;
-        }
-        if (ending_value.program) {
-            try endFault(.release);
-            try owner.program.close();
-            ending_value.program = false;
         }
         try owner.private.release();
         owner.life = .ended;
@@ -2147,6 +2165,7 @@ pub const Driver = opaque {
             .ending => |held| try self.end(held.teardown),
             .ended => {},
         }
+        if (owner.own_program) owner.program.freeStorage();
         owner.parent.destroy(owner);
     }
 };
@@ -2465,7 +2484,7 @@ pub const Root = opaque {
 
     pub fn begin(self: *Root, turn: Request) !void {
         const owner = self.storage();
-        if (owner.turn != null) return error.InvalidState;
+        if (!owner.driver.live() or owner.turn != null) return error.InvalidState;
         const owned = try owner.allocator.dupe(u8, payload(turn.control));
         owner.turn = .{
             .control = withPayload(turn.control, owned),
@@ -2500,8 +2519,26 @@ pub const Root = opaque {
     pub fn rejected(self: *Root, certified: ?Certified) ?Settlement {
         return self.storage().driver.rejected(certified);
     }
-    pub fn driverOf(self: *Root) *Driver {
-        return self.storage().driver;
+    pub fn settling(self: *Root) ?Settling {
+        return self.storage().driver.settling();
+    }
+    pub fn outerRevision(self: *Root) !u64 {
+        return self.storage().driver.outerRevision();
+    }
+    pub fn progressPair(self: *Root) ?Certification.Pair {
+        return self.storage().driver.progressPair();
+    }
+    pub fn failed(self: *Root, value: Driver.Refused) anyerror {
+        return self.storage().driver.failed(value);
+    }
+    pub fn carryDropped(self: *Root, saved: Omission) !void {
+        return self.storage().driver.carryDropped(saved);
+    }
+    pub fn custodyKey(self: *Root) ?Certification.Key {
+        return self.storage().driver.custodyKey();
+    }
+    pub fn slotKey(self: *Root) ?Certification.Key {
+        return self.storage().driver.slotKey();
     }
     fn drive(self: *Root, output: std.mem.Allocator, base_quantum: u64) !?Stepped {
         const owner = self.storage();
@@ -2558,7 +2595,7 @@ pub const Root = opaque {
             .owned = publication.owned,
         };
     }
-    pub fn source(self: *Root) Source {
+    pub fn source(self: *Root) !Source {
         return self.storage().driver.source();
     }
     fn inherit(self: *Root, next: *Driver) void {
@@ -2633,7 +2670,7 @@ pub const Root = opaque {
         provenance: kosmos.Capsule.Provenance,
     ) ![]u8 {
         const owner = self.storage();
-        if (owner.turn != null) return error.InvalidState;
+        if (!owner.driver.live() or owner.turn != null) return error.InvalidState;
         try self.prepareCoreRequest();
         const receipt = switch (try owner.driver.publishCapsule(a, .outer_execution, provenance)) {
             .ok => |value| value,
@@ -2648,6 +2685,7 @@ pub const Root = opaque {
         publisher: Publisher,
     ) !kosmos.Capsule.SwitchDecision {
         const owner = self.storage();
+        if (!owner.driver.live()) return error.InvalidState;
         const identity = try owner.roots.host.artifactIdentity(selected);
         try self.prepareCoreRequest();
         var relay: Relay = .{ .publisher = publisher };
@@ -2766,6 +2804,11 @@ pub const Root = opaque {
         owner.allocator.destroy(owner);
     }
 };
+
+pub fn rootDriver(root: *Root) *Driver {
+    if (comptime !watching) @compileError("rootDriver is test-only");
+    return root.storage().driver;
+}
 
 fn originOf(program: *Program, image: kosmos.Capsule.Reference, runtime: kosmos.Digest) Origin {
     return if (program.packages(image, runtime)) .program else .selected;
@@ -3606,10 +3649,31 @@ test "T-B13 a finish whose program release fails returns the error and resumes" 
     try std.testing.expectError(error.InvalidHandle, driver.discard());
     try std.testing.expect(!driver.live());
     try std.testing.expect(driver.ending());
-    try std.testing.expectEqual(0, program.storage().residents);
+    try std.testing.expectEqual(1, program.storage().residents);
+    try std.testing.expectEqual(1, (try kosmos.Diagnostics.census(host)).resident);
+    try std.testing.expectError(error.InvalidState, driver.description());
+    try std.testing.expectError(error.InvalidState, driver.source());
     program.storage().prepared = prepared;
     try driver.discard();
     try std.testing.expect(!driver.live() and !driver.ending());
+    try std.testing.expectEqual(0, program.storage().residents);
+    const after = try kosmos.Diagnostics.census(host);
+    try std.testing.expectEqual(0, after.resident);
+    try std.testing.expectEqual(0, after.prepared);
+    try std.testing.expectEqual(0, after.runtime);
+    try std.testing.expectError(error.InvalidState, driver.description());
+    try std.testing.expectError(error.InvalidState, driver.source());
+    try std.testing.expectEqual(null, driver.settling());
+    const launched = try launch(a, .of(&image), .core);
+    defer launched.close() catch |err| std.debug.panic("tb13 roots close: {s}", .{@errorName(err)});
+    const root = try launched.roots.start(a, @splat(1), instance, .reference);
+    defer root.destroy() catch |err| std.debug.panic("tb13 root destroy: {s}", .{@errorName(err)});
+    try root.end(.discard);
+    try std.testing.expectError(
+        error.InvalidState,
+        root.begin(.{ .control = .none, .quantum = 1 }),
+    );
+    try std.testing.expectError(error.InvalidState, root.source());
 }
 
 fn expectBusyPairRead(driver: *Driver, omission: Omission) !void {
@@ -4540,7 +4604,7 @@ test "R14.4 and R16.6 certified realize updates source and discharges handed key
     const first = try root.complete(a, .{ .control = .none, .quantum = 256 });
     defer a.free(first.outcome);
     try std.testing.expect(first.certified.?.attempt != null);
-    const initial_source = root.source();
+    const initial_source = try root.source();
     const Counter = struct {
         calls: u32 = 0,
         fn publish(ctx: *anyopaque, _: []const u8, _: []const u8) kosmos.Capsule.SwitchDecision {
@@ -4559,13 +4623,13 @@ test "R14.4 and R16.6 certified realize updates source and discharges handed key
     capture.refusal = error.OutOfMemory;
     try std.testing.expectError(error.OutOfMemory, root.realize(foreign, prov, publisher));
     try std.testing.expectEqual(0, counter.calls);
-    try std.testing.expectEqual(initial_source.prepared, root.source().prepared);
+    try std.testing.expectEqual(initial_source.prepared, (try root.source()).prepared);
     capture.refusal = null;
     try std.testing.expectEqual(.committed, try root.realize(foreign, prov, publisher));
     try std.testing.expectEqual(1, counter.calls);
     try std.testing.expectEqual(2, capture.surrendered);
     try std.testing.expectEqual(1, capture.released);
-    try std.testing.expect(root.source().prepared != initial_source.prepared);
+    try std.testing.expect((try root.source()).prepared != initial_source.prepared);
     try std.testing.expectEqualSlices(
         u8,
         &foreign_id,

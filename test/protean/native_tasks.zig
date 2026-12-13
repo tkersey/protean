@@ -13953,7 +13953,7 @@ test "root cut refusal: a live suspension counts from its actual progress" {
         try std.testing.expectEqual(.progressed, try service.pump(frame));
         try std.testing.expect(service.active.?.advanced);
         const revision = (try service.task(frame, id)).value.revision;
-        const position = try service.active.?.driver.root.driverOf().outerRevision();
+        const position = try service.active.?.driver.root.outerRevision();
         _ = try service.resumeTask(frame, "resume-progress", id, revision);
         const row = try rootRow(&fixture.namespace, frame, id);
         try std.testing.expectEqual(1, row.cut.?.reopens);
@@ -16006,7 +16006,7 @@ fn s6bLives(fixture: *ControllerMicroprogressFixture) !S6bPositions {
     try std.testing.expectEqual(.progressed, try service.pump(frame));
     const task = (try service.task(frame, id)).value;
     try std.testing.expectEqual(1, task.execution_revision);
-    const driver = service.active.?.driver.root.driverOf();
+    const driver = evaluator.rootDriver(service.active.?.driver.root);
     try (try driver.beginAdvance(.none, native.testing.root_turns.guest_quantum)).value();
     var lives: S6bPositions = .{ .id = id, .before = undefined, .after = undefined };
     const store = &fixture.namespace.store;
@@ -16026,7 +16026,7 @@ fn s6bLives(fixture: *ControllerMicroprogressFixture) !S6bPositions {
     try s6bBeginSlices(fixture, id);
     for (0..64) |_| {
         try std.testing.expectEqual(.progressed, try service.pump(frame));
-        const next = service.active.?.driver.root.driverOf();
+        const next = evaluator.rootDriver(service.active.?.driver.root);
         if (try next.outerRevision() > last.outer_revision) break;
     } else return error.NoLaterCapsule;
     try service.park(frame);
@@ -17044,7 +17044,7 @@ test "root cut refusal: L3 a dropped capture survives a one-call publication ret
     try legacyOwner(&fixture);
     fixture.submitted = try fixture.service.submit(fixture.frame, "legacy-operation", 10);
     const root = try s6bOpenedRoot(&fixture, fixture.submitted.receipt.task);
-    const driver = root.driverOf();
+    const driver = evaluator.rootDriver(root);
     const quantum = native.testing.root_turns.guest_quantum;
     var exhausted = std.testing.FailingAllocator.init(fixture.frame, .{ .fail_index = 0 });
     const first = try driver.publish(exhausted.allocator(), .none, quantum);

@@ -111,7 +111,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (self.certifier) |owner| {
                 try owner.admit(task_id);
                 const certified = publication.certified;
-                try owner.settle(.{ .task = task_id }, 0, certified, root.source(), null);
+                try owner.settle(.{ .task = task_id }, 0, certified, try root.source(), null);
                 root.revise(1);
             }
             return persistSubmittedTask(

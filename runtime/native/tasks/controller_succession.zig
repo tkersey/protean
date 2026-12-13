@@ -502,7 +502,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_value,
                 private_ref,
                 publication,
-                driver.source(),
+                try driver.source(),
             );
         }
         fn controllerBootRequested(

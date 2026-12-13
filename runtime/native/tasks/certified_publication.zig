@@ -184,7 +184,7 @@ pub fn begin(
         publication,
         guarded,
         basis,
-        service.active.?.driver.work.source(),
+        try service.active.?.driver.work.source(),
         &decided,
     );
 }

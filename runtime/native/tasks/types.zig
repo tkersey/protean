@@ -543,10 +543,40 @@ pub const Resident = union(enum) {
             .work => |driver| try driver.end(teardown),
         }
     }
-    pub fn driverOf(self: Resident) *evaluator.Driver {
+    pub fn source(self: Resident) !evaluator.Source {
         return switch (self) {
-            .root => |root| root.driverOf(),
-            .work => |driver| driver,
+            .root => |root| root.source(),
+            .work => |driver| driver.source(),
+        };
+    }
+    pub fn settling(self: Resident) ?evaluator.Settling {
+        return switch (self) {
+            .root => |root| root.settling(),
+            .work => |driver| driver.settling(),
+        };
+    }
+    pub fn outerRevision(self: Resident) !u64 {
+        return switch (self) {
+            .root => |root| root.outerRevision(),
+            .work => |driver| driver.outerRevision(),
+        };
+    }
+    pub fn progressPair(self: Resident) ?kosmos.Diagnostics.Certification.Pair {
+        return switch (self) {
+            .root => |root| root.progressPair(),
+            .work => |driver| driver.progressPair(),
+        };
+    }
+    pub fn custodyKey(self: Resident) ?kosmos.Diagnostics.Certification.Key {
+        return switch (self) {
+            .root => |root| root.custodyKey(),
+            .work => |driver| driver.custodyKey(),
+        };
+    }
+    pub fn slotKey(self: Resident) ?kosmos.Diagnostics.Certification.Key {
+        return switch (self) {
+            .root => |root| root.slotKey(),
+            .work => |driver| driver.slotKey(),
         };
     }
     pub fn reap(self: Resident, reaper: *evaluator.Reaper) void {

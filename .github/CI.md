@@ -403,24 +403,35 @@ accepted:
 - The launcher. `run` in `runtime/native/host.zig` takes the launch module as its
   comptime `Launcher` parameter, so native code there can read
   `Launcher.product_realization`; it reads it only for `describe-build`.
-- Handles. The outward table checks the results of `Root` and `Roots`, not the
-  handles they return: `Roots.reference` returns a `*Driver`, whose public calls
-  include what the table forbids on a root, such as `Driver.drive` returning a
-  `Driver.Publication`.
+- Handles. The outward table checks the results of `Root` and `Roots`, and
+  forbids returning `*Driver` outside `core_only`: `Root` no longer exposes
+  `driverOf`, while `Roots.reference` is marked `core_only` for the separate
+  reference driver used by import validation (whose public calls include
+  `Driver.drive` returning `Driver.Publication`).
 - Coverage. PAREDROS's R2 drives only the core in its qualification.
 
 `runtime/native/executor.zig` checks the result types at compile time: every
 public function of `Root` and `Roots` must appear in its table with exactly the
-declared result, only `Root.step` and `Root.awaitingPublication` may return an
-optional or a flag, and no declared result may contain a realization,
+declared result; optional and boolean results are restricted to the declared
+`pending` entries (`step`, `stepped`, `awaitingPublication`, `attemptOpen`,
+`live`, `rejected`, `settling`, `progressPair`, `custodyKey`, `slotKey`); and
+no non-`core_only` declared result may contain a realization, `Driver`,
 `Driver.Segment`, `Driver.Publication`, a runtime binding, a capsule receipt or
-statistics (`Roots.prepare` returns a guest preparation whose realization is the
-core by construction). The law `executor outward values agree` drives core,
-direct and lockstep roots through the same calls and compares every value they
-return: the admission cut, the retained capsule, control
-and quantum, the cut of the root restored from that capsule, the runtime bytes,
-the preparation's realization, the realization decision with its source and
-target capsules, and the next two cuts.
+statistics (`Roots.prepare`, `Roots.deriveProgram`, and `Roots.reference` are
+marked `core_only` because their realization is the core by construction). On
+certified executions, `Turned.certified` (including `Certified.executor`) is
+the certification-boundary observation populated for eligible rewritten core
+execution and absent on direct execution, while application outcomes,
+checkpoints, capsules, errors and turn-pending progression agree across forms.
+The law `executor outward values agree` drives core, direct and lockstep roots
+through the same calls and compares every value they return: the admission cut,
+the retained capsule, control and quantum, the cut of the root restored from
+that capsule, the runtime bytes, the preparation's realization, the realization
+decision with its source and target capsules, and the next two cuts. The
+certified-transcript test in `test/protean/executor_transcripts.zig` verifies
+that certified executions agree on application outcomes, checkpoints and
+capsules across core, direct and lockstep while emitting `Turned.certified`
+only for eligible rewritten core execution.
 
 The law `executor transcripts agree` (`test/protean/executor_transcripts.zig`)
 generates walks over one root at a time and runs each walk on core, direct and

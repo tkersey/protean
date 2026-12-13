@@ -1388,7 +1388,7 @@ test "native_certification. an adaptive refusal whose key a writer clears keeps 
     const settlement = driver.rejected(publication.certified) orelse return error.ExpectedRefusal;
     defer settling.free(settlement);
     try std.testing.expect(settlement == .captured);
-    const origin = try owner.registerSettlement(settlement, driver.source());
+    const origin = try owner.registerSettlement(settlement, try driver.source());
     defer if (origin) |held| held.deinit();
     try driver.discard();
     try namespace.store.begin();
@@ -2616,7 +2616,7 @@ fn overlapProbation(service: anytype, guest: *evaluator.Program) !certification.
     try std.testing.expect(try publishUnderPressure(service, guest, 32, true));
     try service.namespace.store.begin();
     defer service.namespace.store.rollback();
-    try owner.settle(early_subject, 1, used, early.source(), null);
+    try owner.settle(early_subject, 1, used, try early.source(), null);
     try service.namespace.commit("test.overlap-probation");
     try std.testing.expectEqual(null, try owner.evidence(a, .of(attempt.key)));
     const row = try owner.pairState(used.pair);
@@ -2665,7 +2665,7 @@ fn refuseAtCapacity(service: anytype, guest: *evaluator.Program) !void {
     const refused = driver.rejected(used) orelse return error.NoSettlement;
     if (refused != .captured) return error.MissingAttempt;
     const key = refused.captured.key;
-    try settleRefusal(owner, omitted_subject, 33, refused, driver.source());
+    try settleRefusal(owner, omitted_subject, 33, refused, try driver.source());
     try std.testing.expect(try hasEvidence(owner, .of(key)));
     const state = try owner.pairState(used.pair);
     try std.testing.expectEqual(32, state.pending_publications);
@@ -2745,7 +2745,7 @@ fn heldBesidePending(service: anytype, guest: *evaluator.Program) !void {
     std.crypto.hash.sha2.Sha256.hash(attempt.record, &record, .{});
     try service.namespace.store.begin();
     defer service.namespace.store.rollback();
-    try owner.settle(subject, 1, used, driver.source(), .{
+    try owner.settle(subject, 1, used, try driver.source(), .{
         .cost = 1,
         .subject = subject,
         .key = attempt.key,
@@ -3723,7 +3723,7 @@ fn pinnedOrigin(service: anytype, guest: *evaluator.Program, refusal: bool) !voi
     defer a.free(publication.outcome);
     const used = publication.certified orelse return error.MissingPair;
     const attempt = used.attempt orelse return error.MissingAttempt;
-    const source = driver.source();
+    const source = try driver.source();
     const artifact = used.pair.artifact;
     try std.testing.expect(!try owner.register(artifact, source));
     const ns = service.namespace;
@@ -3814,7 +3814,7 @@ fn publishUnderPressure(
     const used = publication.certified orelse return error.MissingPair;
     if (!service.namespace.store.transaction) try service.namespace.store.begin();
     defer service.namespace.store.rollback();
-    try service.certifier.?.settle(omitted_subject, revision, used, driver.source(), null);
+    try service.certifier.?.settle(omitted_subject, revision, used, try driver.source(), null);
     if (commit) try service.namespace.commit("certification.test-pressure");
     return used.attempt != null;
 }
@@ -3879,7 +3879,7 @@ fn splitTurn(service: anytype, guest: *evaluator.Program, comptime probationary:
     try std.testing.expect(used.attempt == null);
     try service.namespace.store.begin();
     defer service.namespace.store.rollback();
-    try owner.settle(omitted_subject, 33, used, driver.source(), null);
+    try owner.settle(omitted_subject, 33, used, try driver.source(), null);
     try service.namespace.commit("test.split-turn");
     const pair = try owner.pairState(used.pair);
     try std.testing.expectEqual(0, pair.selected);
@@ -3977,7 +3977,7 @@ fn omittedRefusal(service: anytype, guest: *evaluator.Program) !void {
             try std.testing.expect(!certification.retryable(refused.cause()));
             const settlement = refused.settlement orelse return error.MissingSettlement;
             const owner = service.certifier.?;
-            try settleRefusal(owner, omitted_subject, 1, settlement, driver.source());
+            try settleRefusal(owner, omitted_subject, 1, settlement, try driver.source());
         },
     }
     try freeProgramSlots(service, a);
@@ -11032,7 +11032,7 @@ fn expectCustodyHeld(
     var keys = namespace.custody.keyIterator();
     while (keys.next()) |held| {
         const key: certification.Key = .{ .issuer = held[0], .sequence = held[1] };
-        const live = root.driverOf().custodyKey();
+        const live = root.custodyKey();
         if (live != null and contracts.eql(live.?, key)) continue;
         if (roots.reaper().holdsKey(key)) continue;
         return error.UnheldCustody;
@@ -11069,7 +11069,7 @@ test "native_certification. L1 a rebase moves a handed key with the root's drive
     const certified = publication.certified orelse return error.MissingCertification;
     const attempt = certified.attempt orelse return error.MissingHandedKey;
     const expected = try arena.allocator().dupe(u8, attempt.record);
-    const before = root.driverOf();
+    const before = evaluator.rootDriver(root);
     const key = before.custodyKey() orelse return error.MissingHandedKey;
     try std.testing.expect(contracts.eql(key, attempt.key));
     try std.testing.expect(!before.attemptOpen() and before.live());
@@ -11077,7 +11077,7 @@ test "native_certification. L1 a rebase moves a handed key with the root's drive
     try expectCustodyHeld(&namespace, roots, root);
     const capsule = try root.parkCapsule(a, handed_provenance);
     defer a.free(capsule);
-    const after = root.driverOf();
+    const after = evaluator.rootDriver(root);
     try std.testing.expect(after != before);
     const moved = after.custodyKey() orelse return error.MissingHandedKey;
     try std.testing.expect(contracts.eql(key, moved));
@@ -11092,7 +11092,7 @@ test "native_certification. L1 a rebase moves a handed key with the root's drive
     try std.testing.expect(contracts.eql(key, settlement.captured.key));
     try std.testing.expectEqualSlices(u8, expected, settlement.captured.record);
     try std.testing.expectEqual(null, after.custodyKey());
-    const origin = try owner.registerSettlement(settlement, root.source());
+    const origin = try owner.registerSettlement(settlement, try root.source());
     defer if (origin) |held| held.deinit();
     try namespace.store.begin();
     defer namespace.store.rollback();

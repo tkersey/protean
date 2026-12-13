@@ -1401,3 +1401,126 @@ test "executor transcripts agree across core direct and lockstep" {
         return err;
     };
 }
+
+const CertifiedCapture = struct {
+    next: u64 = 1,
+
+    fn certifier(self: *CertifiedCapture) evaluator.Certifier {
+        return .{ .context = self, .select = select };
+    }
+    fn select(
+        context: *anyopaque,
+        _: evaluator.Subject,
+        _: evaluator.Certification.Pair,
+        _: evaluator.Source,
+    ) anyerror!evaluator.CaptureSelection {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        const sequence = self.next;
+        self.next += 1;
+        return .{ .selected = .{ .issuer = 9, .sequence = sequence } };
+    }
+};
+
+const CertifiedView = struct {
+    outcome1: []u8,
+    checkpoint1: []u8,
+    owned1: bool,
+    certified1: bool,
+    attempt1: bool,
+    executor1: bool,
+    capsule: []u8,
+    outcome2: []u8,
+    checkpoint2: []u8,
+    owned2: bool,
+    certified2: bool,
+};
+
+fn runCertifiedForm(
+    a: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    form: evaluator.Realization,
+) !CertifiedView {
+    const launched = try evaluator.launch(a, .of(&yielding_image), form);
+    defer launched.close() catch |err| std.debug.panic("certified close: {s}", .{@errorName(err)});
+    const host = launched.roots.host();
+    try kosmos.Diagnostics.Certification.attach(host, 9);
+    defer kosmos.Diagnostics.Certification.detach(host) catch |err|
+        std.debug.panic("certified detach: {s}", .{@errorName(err)});
+    var capture: CertifiedCapture = .{};
+    const execution: evaluator.Execution = .{ .certified = .{
+        .certifier = capture.certifier(),
+        .subject = .{ .task = @splat(7) },
+        .revision = 1,
+    } };
+    const args: protocol.Instance = .{ .initial_args = start_args };
+    const root = try launched.roots.start(a, @splat(7), args, execution);
+    defer discardFlooredRoot(root);
+    const first = try root.complete(scratch, req(.none, 256).value());
+    const checkpoint1 = try scratch.dupe(u8, first.checkpoint);
+    try root.begin(req(.resume_yield, 256).value());
+    const kept = try retainedTurn(root, provenance);
+    defer if (kept.attempt) |held| a.free(held.record);
+    const capsule = try scratch.dupe(u8, kept.capsule);
+    const Accept = struct {
+        fn claim(
+            _: *anyopaque,
+            _: kosmos.Capsule.Reference,
+            _: kosmos.Capsule.Record,
+            _: kosmos.Capsule.Reference,
+        ) kosmos.Capsule.ClaimError!void {}
+    };
+    var ctx: u8 = 0;
+    const restored = try launched.roots.restore(
+        a,
+        @splat(7),
+        .of(&yielding_image),
+        null,
+        capsule,
+        .{ .context = &ctx, .claim = Accept.claim },
+        .{
+            .control = kept.control,
+            .quantum = kept.quantum,
+            .cut_ready = false,
+            .attempt = kept.attempt,
+            .omission = kept.omission,
+        },
+        execution,
+    );
+    defer discardFlooredRoot(restored);
+    const second = try finished(restored, scratch);
+    return .{
+        .outcome1 = first.outcome,
+        .checkpoint1 = checkpoint1,
+        .owned1 = first.owned,
+        .certified1 = first.certified != null,
+        .attempt1 = if (first.certified) |c| c.attempt != null else false,
+        .executor1 = if (first.certified) |c| c.executor != null else false,
+        .capsule = capsule,
+        .outcome2 = second.outcome,
+        .checkpoint2 = try scratch.dupe(u8, second.checkpoint),
+        .owned2 = second.owned,
+        .certified2 = second.certified != null,
+    };
+}
+
+test "executor certified transcripts agree on outcomes across core direct and lockstep" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const core = try runCertifiedForm(a, scratch, .core);
+    try std.testing.expect(core.certified1 and core.attempt1 and core.executor1);
+    try std.testing.expect(core.certified2);
+    for ([_]evaluator.Realization{ .direct, .lockstep }) |form| {
+        const view = try runCertifiedForm(a, scratch, form);
+        try std.testing.expectEqualSlices(u8, core.outcome1, view.outcome1);
+        try std.testing.expectEqualSlices(u8, core.checkpoint1, view.checkpoint1);
+        try std.testing.expectEqual(core.owned1, view.owned1);
+        try std.testing.expect(!view.certified1);
+        try std.testing.expectEqualSlices(u8, core.capsule, view.capsule);
+        try std.testing.expectEqualSlices(u8, core.outcome2, view.outcome2);
+        try std.testing.expectEqualSlices(u8, core.checkpoint2, view.checkpoint2);
+        try std.testing.expectEqual(core.owned2, view.owned2);
+        try std.testing.expect(view.certified2);
+    }
+}

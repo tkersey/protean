@@ -1773,7 +1773,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .task = value.task, .work = value.id },
                 value.execution_revision,
                 released.publication.certified,
-                active.driver.work.source(),
+                try active.driver.work.source(),
                 released.comparison,
             );
         }

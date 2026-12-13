@@ -555,10 +555,10 @@ const Staged = struct {
 
     const none: Staged = .{ .settlement = null, .settling = null };
 
-    fn prepare(staged: *Staged, owner: ?*certification.Owner, driver: *evaluator.Driver) !void {
+    fn prepare(staged: *Staged, owner: ?*certification.Owner, source: evaluator.Source) !void {
         const settlement = staged.settlement orelse return;
         const certifier = owner orelse return;
-        staged.origin = try certifier.registerSettlement(settlement, driver.source());
+        staged.origin = try certifier.registerSettlement(settlement, source);
     }
 
     fn deinit(staged: Staged) void {
@@ -1119,13 +1119,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
         pub fn refuseFirst(self: *Self, value: Refused) anyerror {
             store(self).rollback();
-            const driver = self.active.?.driver.driverOf();
+            const resident = self.active.?.driver;
             var staged: Staged = .{
                 .settlement = value.settlement,
-                .settling = driver.settling(),
+                .settling = resident.settling(),
             };
             defer staged.deinit();
-            settleFirst(self, driver, &staged) catch |err| {
+            settleFirst(self, resident, &staged) catch |err| {
                 self.namespace.fence();
                 return err;
             };
@@ -1141,8 +1141,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return error.PublicationRefused;
         }
 
-        fn settleFirst(self: *Self, driver: *evaluator.Driver, staged: *Staged) !void {
-            try staged.prepare(self.certifier, driver);
+        fn settleFirst(self: *Self, resident: task_types.Resident, staged: *Staged) !void {
+            if (staged.settlement != null)
+                try staged.prepare(self.certifier, try resident.source());
             try Lifecycle.endActive(self, .discard);
             if (staged.settlement == null or self.certifier == null) return;
             try store(self).begin();
@@ -1159,10 +1160,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             cancel: bool,
             command: Command,
         ) !Outcome {
-            const driver = self.active.?.driver.driverOf();
+            const resident = self.active.?.driver;
             var staged: Staged = .{
                 .settlement = value.settlement,
-                .settling = driver.settling(),
+                .settling = resident.settling(),
             };
             defer staged.deinit();
             var discarded = false;
@@ -1172,13 +1173,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else
                     self.scheduling.refusal_epoch +%= 1;
             }
-            const revision_now = try driver.outerRevision();
+            const revision_now = try resident.outerRevision();
             {
                 var lifted = try self.task(a, subject.task);
                 defer lifted.deinit();
                 try liftSubject(self, a, &lifted.value, subject);
             }
-            try staged.prepare(self.certifier, driver);
+            if (staged.settlement != null)
+                try staged.prepare(self.certifier, try resident.source());
             try Lifecycle.endActive(self, .discard);
             discarded = true;
             var parent = try self.task(a, subject.task);

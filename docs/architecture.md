@@ -58,10 +58,12 @@ that choice and the build's defaults: a launch receives the roots the task
 service drives and a separate witness it keeps for status, and the native module
 sees only the executor, where a program root's requested turn reaches Kosmos as
 one publication on every realization, and a selected root's turn, or one already
-handed to Kosmos, as an advance pumped to its cut on the core. Everything the
-executor returns to scheduling, admission, lifecycle, workspace and recovery
-code, including whether a turn remains pending across steps, is the same on
-every realization.
+handed to Kosmos, as an advance pumped to its cut on the core. Everything the executor returns for application outcomes, checkpoints,
+capsules, errors and turn-pending progression to scheduling, admission,
+lifecycle, workspace and recovery code is the same on every realization; for
+certified executions, the optional `Turned.certified` report carries the
+certification-boundary observation for eligible rewritten core execution and is
+absent on unrewritten direct execution.
 Programs on any other interpreter artifact, including a rewritten one, run on
 the semantic core. Import validation
 re-observes roots on that core as the reference engine. Inspection
