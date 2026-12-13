@@ -1852,11 +1852,12 @@ pub const Owner = struct {
 
     pub fn reopen(self: *Owner, a: std.mem.Allocator, saved: state.OpenAttempt) !Attempt {
         if (try self.fencedAttempt(saved)) return error.AttemptFenced;
-        return .{
-            .key = .{ .issuer = saved.issuer, .sequence = saved.sequence },
-            .pair = retainedPair(saved),
-            .record = try self.namespace.store.object(a, saved.record, null),
-        };
+        const key: Key = .{ .issuer = saved.issuer, .sequence = saved.sequence };
+        const pair = retainedPair(saved);
+        const bytes = try self.namespace.store.object(a, saved.record, null);
+        errdefer a.free(bytes);
+        if (!evaluator.matchAttemptRecord(bytes, key, pair)) return error.InvalidArchive;
+        return .{ .key = key, .pair = pair, .record = bytes };
     }
 
     pub fn fencedAttempt(self: *Owner, saved: state.OpenAttempt) !bool {

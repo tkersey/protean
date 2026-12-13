@@ -25,6 +25,7 @@ pub const Status = launch.Status;
 pub const recordDigest = launch.recordDigest;
 pub const Subject = launch.Subject;
 pub const Attempt = launch.Attempt;
+pub const matchAttemptRecord = launch.matchAttemptRecord;
 pub const Omission = launch.Omission;
 pub const Dropped = launch.Dropped;
 pub const Failure = launch.Failure;
