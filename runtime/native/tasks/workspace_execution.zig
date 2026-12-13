@@ -1358,10 +1358,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try Lifecycle.focus(self, a, subject);
             if (self.active == null) return false;
             const turn = self.active.?.turn.?;
-            self.active.?.turn = null;
-            defer self.allocator.free(turn.control);
             var control = try contracts.decodeOwned(data.invocation.Control, a, turn.control);
             defer control.deinit();
+            self.active.?.turn = null;
+            defer self.allocator.free(turn.control);
             var started = std.Io.Clock.awake.now(self.io);
             started.nanoseconds -= turn.elapsed;
             _ = try workspacePumpDriver(
@@ -1403,8 +1403,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     continue;
                 }
                 const turn = self.active.?.turn.?;
+                var control = try contracts.decodeOwned(data.invocation.Control, a, turn.control);
+                defer control.deinit();
                 self.active.?.turn = null;
-                defer self.allocator.free(turn.control);
+                var consumed = false;
+                defer if (consumed) self.allocator.free(turn.control);
+                errdefer if (!consumed) {
+                    if (self.active) |*active| {
+                        active.turn = turn;
+                    } else self.allocator.free(turn.control);
+                };
                 const suspended = try workspaceSuspendPump(
                     self,
                     a,
@@ -1417,15 +1425,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .{ .operation_id = null, .request = @splat(0), .command = null },
                 );
                 if (suspended == .refused) {
-                    const Control = data.invocation.Control;
-                    var control = try contracts.decodeOwned(Control, a, turn.control);
-                    defer control.deinit();
                     const cancel = control.value == .cancel;
                     const command: Refusals.Command = .{ .work = saved.value };
                     const refused = suspended.refused;
                     _ = try Refusals.refuseCut(self, a, subject, refused, cancel, command);
+                    consumed = true;
                     if (scope != null) return error.StaleRevision;
-                }
+                } else consumed = true;
                 if (scope) |target| try Refusals.refreshParent(self, a, target);
             }
             return error.CorruptState;

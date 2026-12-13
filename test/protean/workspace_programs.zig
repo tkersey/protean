@@ -27486,3 +27486,75 @@ fn verifyGuardedRestartFloor(
 test "workspace commands guarded work raises floor from guard reference on fenced restart" {
     try withContextOwner(guardedFencedRestartFloor);
 }
+
+fn flushOomPreservesActiveTurn(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile = profile;
+    }
+    const task = owned.validated.task;
+    const spinning = try spinProgram(service, a, owned.validated);
+    const seed = try service.workspaceStart(
+        a,
+        "fo-seed",
+        task,
+        spinning.program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const seeded = (try service.workspaceWork(a, task, seed.receipt.workspace.?)).value;
+    var start = try authoredStart(service, a, spinning, seeded, owned.authored);
+    start.work.start.policy = .{ .stop = .terminal, .continuation = .owner_scheduled };
+    const id = try startedWork(service, a, task, start, "fo-work-1");
+    _ = try ownerHolds(service, a, task, id);
+    try settleValidation(service, a, owned.held);
+    const last_fail = try verifyFlushOomPreservesTurn(service, a, task, id);
+    try std.testing.expect(last_fail >= 2);
+    const id2 = try startedWork(service, a, task, start, "fo-work-2");
+    _ = try ownerHolds(service, a, task, id2);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = last_fail });
+    try std.testing.expectError(error.OutOfMemory, service.park(failing.allocator()));
+    try std.testing.expect(!service.namespace.store.fenced);
+    try std.testing.expect(holdsTurn(service, task, id2));
+    try controlWork(service, a, task, id2, .{ .cancel = .{ .bytes = "flush-oom" } }, "fo-cxl");
+    try std.testing.expect(!holdsTurn(service, task, id2));
+    try service.validateWorkspace(a, task);
+}
+
+fn verifyFlushOomPreservesTurn(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !usize {
+    var last_fail: usize = 0;
+    for (0..256) |index| {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = index });
+        const result = service.park(failing.allocator());
+        if (result) |_| {
+            try std.testing.expect(!holdsTurn(service, task, id));
+            const work = (try service.workspaceWork(a, task, id)).value;
+            try std.testing.expect(work.outer_operation != null);
+            return last_fail;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(!service.namespace.store.fenced);
+            const work = (try service.workspaceWork(a, task, id)).value;
+            if (work.outer_operation != null) {
+                try std.testing.expect(!holdsTurn(service, task, id));
+                return last_fail;
+            }
+            try std.testing.expect(holdsTurn(service, task, id));
+            last_fail = index;
+        }
+    }
+    return error.UnfinishedWork;
+}
+
+test "workspace commands preserve active turn ownership across flush OOM" {
+    try withContextOwner(flushOomPreservesActiveTurn);
+}
