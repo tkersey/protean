@@ -1503,7 +1503,7 @@ fn runCertifiedForm(
     };
 }
 
-test "executor certified transcripts agree on outcomes across core direct and lockstep" {
+test "executor transcripts agree on certified outcomes across core direct and lockstep" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
