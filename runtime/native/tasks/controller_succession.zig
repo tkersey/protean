@@ -332,15 +332,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             initial: state.ControllerSuccession,
             private_ref: state.Reference,
+            input: []const u8,
             publication: evaluator.Driver.Publication,
             source: evaluator.Source,
         ) !Step {
-            var operation_value = initial;
-            const id = operation_value.id;
-            operation_value.converted = private_ref;
-            operation_value.phase = .ready;
-            var value = parent;
-            value.revision = try std.math.add(u64, value.revision, 1);
+            const id = initial.id;
             const held = if (self.certifier) |owner| owner.holds(parent.id) else false;
             var decided = try cuts.decide(self, a, publication);
             defer decided.deinit();
@@ -371,22 +367,52 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .hold => |blocker| return parkControllerBoot(self, a, parent, blocker),
                 .refused => |*refused| {
                     refused.settlement = self.active.?.driver.work.rejected(publication.certified);
-                    return refusedBoot(self, a, parent, operation_value, refused.*);
+                    return refusedBoot(self, a, parent, initial, refused.*);
                 },
             };
+            if (!validControllerBoot(released.decided, input)) {
+                store(self).rollback();
+                try retire(self, a);
+                const report: kosmos.Report = .{ .failure = error.InvalidControllerBoot };
+                return controllerPreparationFailure(self, a, parent, initial, report);
+            }
+            return publishControllerBoot(
+                self,
+                a,
+                parent,
+                initial,
+                private_ref,
+                released,
+                source,
+            );
+        }
+        fn publishControllerBoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: state.ControllerSuccession,
+            private_ref: state.Reference,
+            released: cuts.Released,
+            source: evaluator.Source,
+        ) !Step {
+            var operation_value = initial;
+            operation_value.converted = private_ref;
+            operation_value.phase = .ready;
             operation_value.boot = .{
-                .checkpoint = try store(self).putObject(publication.checkpoint),
-                .outcome = try store(self).putObject(publication.outcome),
+                .checkpoint = try store(self).putObject(released.publication.checkpoint),
+                .outcome = try store(self).putObject(released.publication.outcome),
             };
+            var value = parent;
+            value.revision = try std.math.add(u64, value.revision, 1);
             try store(self).putRecord(
                 state.ControllerSuccession,
                 "controller_succession",
-                id,
+                operation_value.id,
                 parent.id,
                 operation_value,
             );
             if (self.certifier) |owner| try owner.settle(
-                .{ .task = parent.id, .work = id },
+                .{ .task = parent.id, .work = operation_value.id },
                 value.revision,
                 released.publication.certified,
                 source,
@@ -490,40 +516,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .refused => |refused| return refusedBoot(self, a, parent, operation_value, refused),
             };
             defer a.free(publication.outcome);
-            if (!try controllerBootRequested(a, publication.outcome, input)) {
-                try retire(self, a);
-                const report: kosmos.Report = .{ .failure = error.InvalidControllerBoot };
-                return controllerPreparationFailure(self, a, parent, operation_value, report);
-            }
+            const fallback = Refusals.guardPublication(self);
+            errdefer fallback.failed();
             return commitControllerBoot(
                 self,
                 a,
                 parent,
                 operation_value,
                 private_ref,
+                input,
                 publication,
                 try driver.source(),
             );
         }
-        fn controllerBootRequested(
-            a: std.mem.Allocator,
-            outcome_bytes: []const u8,
-            input: []const u8,
-        ) !bool {
-            var outcome = try data.invocation.decode(data.invocation.Outcome, a, outcome_bytes);
-            defer outcome.deinit();
+        fn validControllerBoot(decided: cuts.Decided, input: []const u8) bool {
+            const outcome = decided.outcome orelse return false;
             if (outcome.value != .requested) return false;
-            var request = try data.invocation.decode(
-                data.invocation.Request,
-                a,
-                outcome.value.requested.request,
-            );
-            defer request.deinit();
-            if (!same(
+            const request = decided.request orelse return false;
+            return same(
                 request.value.binding.semantic_identity,
                 contracts.controller.boot_identity,
-            ) or !same(request.value.binding.payload, input)) return error.InvalidControllerBoot;
-            return true;
+            ) and same(request.value.binding.payload, input);
         }
         fn admitControllerSuccession(
             self: *Self,

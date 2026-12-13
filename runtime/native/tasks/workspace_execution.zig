@@ -1770,7 +1770,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !workspace.Work {
             try retire(self, a);
             var restarted = initial;
-            restarted.floor = try Refusals.floorOf(self, a, initial.floor, initial.outer_operation);
+            const pending = initial.outer_operation orelse
+                if (initial.guard) |guard| guard.reference_operation else null;
+            restarted.floor = try Refusals.floorOf(self, a, initial.floor, pending);
             restarted.outer_operation = null;
             if (restarted.guard) |*guard| guard.reference_operation = null;
             return restarted;

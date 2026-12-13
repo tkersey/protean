@@ -25584,7 +25584,13 @@ test "T-B9a a residual suspend's retainCapsule OutOfMemory twice is a refusal" {
     try std.testing.expect(retained_residual_refused);
 }
 
-const S6eCell = enum { plan_residual, plan_boot, fence_residual };
+const S6eCell = enum {
+    plan_residual,
+    plan_boot,
+    fence_residual,
+    boot_undecodable,
+    boot_needs_capacity,
+};
 var s6e_cell: ?S6eCell = null;
 var s6e_reached = false;
 
@@ -25604,7 +25610,8 @@ fn s6eExpectNoPlanCalls(calls: anytype) !void {
 
 fn s6eBootCell(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
     const cell = s6e_cell orelse return false;
-    if (cell != .plan_boot or s6e_reached) return false;
+    const is_boot = cell == .plan_boot or cell == .boot_undecodable or cell == .boot_needs_capacity;
+    if (!is_boot or s6e_reached) return false;
     const id = current.value.controller_succession orelse return false;
     const Succession = native.testing.state.ControllerSuccession;
     const kind = "controller_succession";
@@ -25614,6 +25621,7 @@ fn s6eBootCell(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bo
     var work = try fixture.service.workspaceWork(frame, fixture.task, conversion);
     defer work.deinit();
     if (!work.value.terminal()) return false;
+    if (cell != .plan_boot) return s6eBootOutcome(fixture, frame, id, cell);
     fixture.stage.* = "T-N2 boot transient plan";
     const refusals = native.evaluator.kosmosRefusals();
     defer refusals.* = .{};
@@ -25630,14 +25638,44 @@ fn s6eBootCell(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bo
     return true;
 }
 
+fn s6eBootOutcome(fixture: anytype, frame: std.mem.Allocator, id: [32]u8, cell: S6eCell) !bool {
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    fixture.stage.* = "boot outcome certification gate";
+    const injected = native.evaluator.outcomes();
+    defer injected.* = .{};
+    injected.* = .{
+        .kind = if (cell == .boot_undecodable) .undecodable else .needs_capacity,
+        .times = 1,
+    };
+    for (0..4096) |_| {
+        _ = try fixture.service.pump(frame);
+        if (injected.fired != 0) break;
+    } else return error.UnrefusedBoot;
+    s6e_reached = true;
+    try std.testing.expectEqual(@as(u32, 1), injected.fired);
+    try std.testing.expectEqual(null, fixture.service.active);
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    const failed = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    try std.testing.expectEqual(.failed, failed.phase);
+    const code = failed.diagnostic.?.code.bytes;
+    if (cell == .boot_needs_capacity) {
+        try std.testing.expectEqualStrings("Capacity", code);
+    } else {
+        try std.testing.expect(!std.mem.eql(u8, code, "InvalidControllerBoot"));
+    }
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    return true;
+}
+
 fn s6eResidualCell(fixture: anytype, frame: std.mem.Allocator) !void {
     const cell = s6e_cell orelse return;
-    if (cell == .plan_boot or s6e_reached) return;
+    if ((cell != .plan_residual and cell != .fence_residual) or s6e_reached) return;
     const id = s6cResidualTurn(fixture) orelse return;
     switch (cell) {
         .plan_residual => try s6eResidualPlan(fixture, frame, id),
         .fence_residual => try s6eResidualFence(fixture, frame, id),
-        .plan_boot => unreachable,
+        .plan_boot, .boot_undecodable, .boot_needs_capacity => unreachable,
     }
     s6e_reached = true;
     fixture.progress.residual_refused = true;
@@ -27213,4 +27251,238 @@ fn verifyControllerRefusalArchive(
 
 test "workspace commands preserve PublicationRefused refusal evidence across archive export" {
     try withContextOwner(controllerPublicationRefusedExport);
+}
+
+fn cancelAbandonAfterReopen(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile = profile;
+    }
+    const task = owned.validated.task;
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    const program = try buildSourceModule(service, a, task, "rc-prog", try spinCleanup(&builder));
+    const seed = try service.workspaceStart(
+        a,
+        "rc-seed",
+        task,
+        program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const seeded = (try service.workspaceWork(a, task, seed.receipt.workspace.?)).value;
+    var start = try authoredStart(
+        service,
+        a,
+        .{ .task = task, .program = program, .runtime = owned.validated.runtime },
+        seeded,
+        owned.authored,
+    );
+    start.work.start.policy = .{ .stop = .terminal, .continuation = .owner_scheduled };
+    const id = try startedWork(service, a, task, start, "rc-work");
+    const yielded = try explicitPumps(service, a, task, id, turnFinished);
+    try std.testing.expectEqual(.yielded, yielded.outcome_kind);
+    try pumpQuantum(service, a, task, id, "rc-pump-1", 1);
+    try settleValidation(service, a, owned.held);
+    try service.park(a);
+    const parked = (try service.task(a, task)).value;
+    _ = try service.resumeTask(a, "rc-resume", task, parked.revision);
+    const reopened = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(reopened.outer_operation != null);
+    try std.testing.expect(reopened.cut != null and reopened.cut.?.class == null);
+    try verifyCancelAbandonAfterReopen(fixture, service, a, task, id, reopened);
+}
+
+fn verifyCancelAbandonAfterReopen(
+    fixture: anytype,
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    reopened: native.workspace.Work,
+) !void {
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.InvalidInput, .site = .advance, .times = 1 };
+    try controlWork(service, a, task, id, .{ .cancel = .{ .bytes = "reopen-abandon" } }, "rc-cxl");
+    try std.testing.expectEqual(@as(u32, 1), refusals.fired);
+    const after = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(reopened.execution_revision + 1, after.execution_revision);
+    try std.testing.expectEqual(null, after.outer_operation);
+    try std.testing.expectEqual(null, after.cut);
+    try std.testing.expect(!after.cancellation_applied);
+    try service.validateWorkspace(a, task);
+    const archive = try std.fmt.allocPrint(a, "{s}-reopen-cancel-abandon.tar", .{fixture.path});
+    _ = try service.exportCheckpoint(a, task, archive);
+}
+
+test "workspace commands validation admits cancel abandonment after reopen" {
+    try withContextOwner(cancelAbandonAfterReopen);
+}
+
+test "WORK-C07 controller boot gates undecodable and capacity outcomes before request validation" {
+    try s6eScenario(.boot_undecodable, .boot_refused);
+    try s6eScenario(.boot_needs_capacity, .boot_refused);
+}
+
+fn spinRequest(b: *source.Builder) !source.Module {
+    const u = try b.scalar(u64);
+    const unit = try b.scalar(void);
+    const boolean = try b.scalar(bool);
+    const ask = try b.effect(.{
+        .identity = "example/binary-question",
+        .payload = unit,
+        .result = boolean,
+        .external = false,
+    });
+    const recur = try b.declare(&.{u}, boolean, &.{ask}, &.{});
+    const n = try b.reference(b.parameter(recur, 0));
+    const zero = try b.constant(u64, 0);
+    const one = try b.constant(u64, 1);
+    const condition = try b.primitive(boolean, .equal, &.{ n, zero }, 0);
+    const fault = try b.failureLiteral(try b.constant(void, {}));
+    const dec = try b.value(.{
+        .schema = u,
+        .expression = .{ .primitive = .{
+            .opcode = .integer_sub,
+            .operands = &.{ n, one },
+            .failures = &.{.{ .kind = .arithmetic_overflow, .value = fault }},
+        } },
+    });
+    const done = try b.term(.{
+        .perform = .{ .effect = ask, .payload = try b.constant(void, {}) },
+    });
+    const again = try b.term(.{ .call = .{ .function = recur, .arguments = &.{dec} } });
+    try b.define(recur, try b.term(.{ .conditional = .{
+        .condition = condition,
+        .when_true = done,
+        .when_false = again,
+    } }));
+    const entry = try b.declare(&.{u}, boolean, &.{ask}, &.{});
+    const start_call = try b.term(.{ .call = .{
+        .function = recur,
+        .arguments = &.{try b.reference(b.parameter(entry, 0))},
+    } });
+    try b.define(entry, try b.term(.{ .yield_then = start_call }));
+    return b.module(entry, unit);
+}
+
+const GuardRestartFence = struct {
+    var owner: ?*native.certification.Owner = null;
+    var pair: ?kosmos.Diagnostics.Certification.Pair = null;
+    var fired = false;
+
+    fn fence() anyerror!void {
+        const current = owner orelse return;
+        const target = pair orelse return;
+        current.namespace.fences.committed.?.commit(target);
+        current.probe.releasing = null;
+        fired = true;
+    }
+};
+
+fn guardedFencedRestartFloor(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    try validatedPolicy(service, null);
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    service.profile.semantic_construction.?.guard = true;
+    const task = (try service.submit(a, "gf-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    const encoded = try native.source_records.encode(a, try spinRequest(&builder));
+    const built = try service.workspaceCommand(a, "gf-prog", task, .{
+        .program = .{ .build = .{
+            .source = .{ .json_text = .{ .bytes = encoded } },
+            .source_kind = .source_records,
+            .exposures = .{ .items = &.{.{ .effect = 0, .class = .input }} },
+        } },
+    });
+    const program = try nativeIdentity(built.program.?);
+    const started = try service.workspaceStart(
+        a,
+        "gf-work",
+        task,
+        program,
+        try contracts.encodeOwned(u64, a, 40),
+        .{ .stop = .terminal, .continuation = .owner_scheduled },
+    );
+    const id = started.receipt.workspace.?;
+    const packaged = try support.packagedRuntime(service.roots, a);
+    const binding = try service.workspaceInstallRoot(
+        a,
+        task,
+        program,
+        packaged,
+        native.testing.digest(packaged),
+    );
+    const own = try workspaceRef(a, .runtime, binding.digest);
+    try guardCandidate(service, a, task, id, own, "gf-guard");
+    try verifyGuardedRestartFloor(service, a, task, id);
+}
+
+fn verifyGuardedRestartFloor(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !void {
+    for (0..16) |i| {
+        const work = (try service.workspaceWork(a, task, id)).value;
+        if (work.guard.?.candidate_segment != null) break;
+        try pumpQuantum(service, a, task, id, try std.fmt.allocPrint(a, "gf-c-{d}", .{i}), 1048576);
+    } else return error.UnfinishedWork;
+    try pumpQuantum(service, a, task, id, "gf-stash", 1);
+    const pair = (try service.active.?.driver.work.description()).pair orelse
+        return error.MissingPair;
+    try service.park(a);
+    const parked = (try service.task(a, task)).value;
+    _ = try service.resumeTask(a, "gf-resume", task, parked.revision);
+    const before = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(@as(u32, 1), before.cut.?.reopens);
+    const prior_rev = before.cut.?.at.?.revision;
+    GuardRestartFence.owner = service.certifier.?;
+    GuardRestartFence.pair = pair;
+    GuardRestartFence.fired = false;
+    service.certifier.?.probe.releasing = GuardRestartFence.fence;
+    defer {
+        service.certifier.?.probe.releasing = null;
+        GuardRestartFence.owner = null;
+        GuardRestartFence.pair = null;
+    }
+    try pumpQuantum(service, a, task, id, "gf-restart", 1048576);
+    try std.testing.expect(GuardRestartFence.fired);
+    const after = (try service.workspaceWork(a, task, id)).value;
+    const ref_op = after.guard.?.reference_operation orelse return error.MissingReference;
+    const cap_bytes = try service.namespace.store.object(a, ref_op.capsule, null);
+    var cap = try contracts.decodeOwned(kosmos.Capsule.Envelope, a, cap_bytes);
+    defer cap.deinit();
+    try std.testing.expect(cap.value.record.outer_revision > prior_rev + 1);
+    try std.testing.expectEqual(null, after.floor);
+    var progressed = after;
+    for (0..16) |step| {
+        if (progressed.cut == null or progressed.cut.?.reopens == 0) break;
+        const op = try std.fmt.allocPrint(a, "gf-step-{d}", .{step});
+        try pumpQuantum(service, a, task, id, op, 65536);
+        progressed = (try service.workspaceWork(a, task, id)).value;
+    }
+    try std.testing.expect(progressed.cut == null or
+        (progressed.cut.?.reopens == 0 and progressed.cut.?.at.?.revision > prior_rev));
+    try service.validateWorkspace(a, task);
+}
+
+test "workspace commands guarded work raises floor from guard reference on fenced restart" {
+    try withContextOwner(guardedFencedRestartFloor);
 }

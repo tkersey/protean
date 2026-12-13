@@ -213,16 +213,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             try ctx.refusalAbandoned(before, 0);
                     if (issued != .control or issued.control.command != .cancel) return false;
                     const control = issued.control;
-                    const record = try ctx.cutOf(before) orelse
-                        return before.outer_operation != null and
+                    const record = try ctx.cutOf(before);
+                    if (record == null or record.?.class == null)
+                        return try ctx.pendingNonCancel(before) and
                             try ctx.cancelAbandoned(before, control);
                     const facts: turn_verdict.Facts =
-                        .{ .cancelling = true, .cancel = record.cancel };
-                    if (turn_verdict.Verdict.validate(record, facts, .reopen) != .abandons)
+                        .{ .cancelling = true, .cancel = record.?.cancel };
+                    if (turn_verdict.Verdict.validate(record.?, facts, .reopen) != .abandons)
                         return false;
                     if (ctx.item.outer_operation != null) return false;
                     if (!try ctx.cancelAbandoned(before, control)) return error.InvalidArchive;
                     return true;
+                }
+                fn pendingNonCancel(ctx: *@This(), before: state.WorkPublication) !bool {
+                    if (before.outer_operation == null or before.control.delivery != null)
+                        return false;
+                    var decoded = try ctx.observation(before);
+                    defer decoded.deinit();
+                    const pending = decoded.value.work.outer_operation orelse
+                        return error.InvalidArchive;
+                    return !try turn_verdict.pendingCancel(store(ctx.self), ctx.a, pending);
                 }
 
                 fn cancelAbandoned(
