@@ -83,7 +83,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 initial.id,
                 initial.controller_runtime,
             );
+            const epoch = self.scheduling.retained_epoch;
             const root = try resident(self, a, initial);
+            var latest = initial;
+            if (self.scheduling.retained_epoch != epoch) {
+                try Refusals.refreshParent(self, a, &latest);
+                if (latest.schedule == .parked or latest.blocker == .publication_refused) {
+                    try Lifecycle.endActive(self, .discard);
+                    return .waiting;
+                }
+            }
             var decoded = try decodeOwned(
                 data.invocation.Control,
                 a,
@@ -91,18 +100,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             defer decoded.deinit();
             const control = decoded.value;
-            const consumed = try rootConsumed(self, a, initial, control);
+            const consumed = try rootConsumed(self, a, latest, control);
             const stepped = try root.stepped(a) orelse {
                 self.active.?.advanced = true;
                 return .progressed;
             };
             const publication = switch (stepped) {
                 .turned => |turned_value| turned_value,
-                .refused => |refused| return refuseRoot(self, a, initial, refused, control),
+                .refused => |refused| return refuseRoot(self, a, latest, refused, control),
             };
             self.allocator.free(self.active.?.root_control.?);
             self.active.?.root_control = null;
-            return finishRoot(self, a, initial, root, control, consumed, publication);
+            return finishRoot(self, a, latest, root, control, consumed, publication);
         }
         fn gateRoot(
             self: *Self,
@@ -167,7 +176,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .hold => |b| return rejectRoot(self, a, initial, root, ending, holdReason(b)),
                 .refused => |cut_refused| {
                     var refused = cut_refused;
-                    refused.settlement = root.rejected(publication.certified);
+                    if (refused.settles())
+                        refused.settlement = root.rejected(publication.certified);
                     return refuseRoot(self, a, initial, refused, control);
                 },
             };
@@ -507,12 +517,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             store(self).rollback();
             std.debug.assert(self.active.?.driver.root == root);
             std.debug.assert(self.active.?.root_control == null);
+            const epoch = self.scheduling.retained_epoch;
             try release(self, a, ending);
-            var value = initial;
+            var latest = initial;
+            try Refusals.syncParent(self, a, &latest, epoch);
+            var value = latest;
             value.revision = try std.math.add(u64, value.revision, 1);
             value.blocker = .denied;
             value.schedule = .parked;
-            var saved = try Controller.rootOperation(self, a, initial);
+            var saved = try Controller.rootOperation(self, a, latest);
             defer if (saved) |*held| held.deinit();
             const kept: ?state.RootOperation = if (saved) |held|
                 if (held.value.execution_revision == value.execution_revision) held.value else null
@@ -534,7 +547,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const detail = try std.fmt.allocPrint(a, "{{\"reason\":\"{s}\"}}", .{reason});
             defer a.free(detail);
             try event(self, &value, .blocked, detail);
-            try persist(self, a, value, initial.revision, "task.blocked", .preserve);
+            try persist(self, a, value, latest.revision, "task.blocked", .preserve);
             runnableRemove(self, value.id);
             return .waiting;
         }

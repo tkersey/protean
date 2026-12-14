@@ -245,8 +245,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !try turn_verdict.pendingCancel(store(self), a, pending))
                 return error.GuestCutUnavailable;
             try Refusals.requireWorkReady(self, &work.value);
-            try Refusals.admit(self, a, &parent.value, .{ .work = &work.value }, .{});
+            if (try Refusals.admit(self, a, &parent.value, .{ .work = &work.value }, .{}) ==
+                .abandons) return error.GuestCutUnavailable;
+            const epoch = self.scheduling.retained_epoch;
             const driver = try workspaceResident(self, a, work.value);
+            try Refusals.syncParent(self, a, &parent.value, epoch);
             const kind: kosmos.Capsule.Kind = switch (command.level) {
                 .guest_cut => .guest_cut,
                 .outer_execution => .outer_execution,
@@ -1127,7 +1130,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             eligible: Eligibility,
         ) !realization.Input {
             const work = view.work.value;
+            const epoch = self.scheduling.retained_epoch;
             const driver = try workspaceResident(self, a, work);
+            try Refusals.syncParent(self, a, &view.parent.value, epoch);
             if (driver.hasActiveAttempt()) return error.GuestCutUnavailable;
             const provenance = runtimeProvenance(work);
             var program = try self.workspaceProgram(a, work.task, work.program);
@@ -1348,7 +1353,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             view: *ControllerView,
             eligible: Eligibility,
         ) !realization.Input {
+            const epoch = self.scheduling.retained_epoch;
             const root = try resident(self, a, view.parent.value);
+            try Refusals.syncParent(self, a, &view.parent.value, epoch);
             if (root.hasActiveAttempt()) return error.GuestCutUnavailable;
             const provenance = rootProvenance(view.parent.value);
             const image = try store(self).objectContent(a, view.image, null);

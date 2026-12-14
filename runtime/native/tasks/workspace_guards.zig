@@ -808,7 +808,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const guard = &work.guard.?;
             var provisional = work;
             provisional.outer_operation = guard.reference_operation;
+            const epoch = self.scheduling.retained_epoch;
             const driver = try workspaceResident(self, a, provisional);
+            var latest = parent;
+            try Refusals.syncParent(self, a, &latest, epoch);
             errdefer kosmos.Scope.unrecorded(retire, .{ self, a }) catch self.namespace.fence();
             if (issued.dropped) |saved| if (!driver.advancing()) try driver.carryDropped(saved);
             const started = std.Io.Clock.awake.now(self.io);
@@ -828,7 +831,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return workspaceGuardCompare(
                     self,
                     a,
-                    parent,
+                    latest,
                     work,
                     control,
                     encoded,
@@ -843,7 +846,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .refused => |why| return refuse(self, a, initial, why, control, issued),
             };
             defer retained.deinit(self.allocator);
-            const admitted = try workspaceGuardRetain(self, a, parent, work, encoded, .{
+            const admitted = try workspaceGuardRetain(self, a, latest, work, encoded, .{
                 .reference = retained,
             }, issued);
             driver.slotCommitted(retained.attempt() != null);
@@ -922,14 +925,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Stepped {
             var work = initial;
             const guard = &work.guard.?;
+            const epoch = self.scheduling.retained_epoch;
             try retire(self, a);
+            var latest = parent;
+            try Refusals.syncParent(self, a, &latest, epoch);
             work.floor = try Refusals.floorOf(self, a, work.floor, guard.reference_operation);
             guard.reference_operation = null;
             guard.disposition = .diverged;
             return try workspaceGuardRetain(
                 self,
                 a,
-                parent,
+                latest,
                 work,
                 encoded,
                 .{},

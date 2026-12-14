@@ -27681,3 +27681,106 @@ fn cancellingParkedRequestCutCountsAndPaces(fixture: anytype) !void {
 test "T-m6 cancelling parked work request_cut counts refusal and preserves schedule" {
     try withContextOwner(cancellingParkedRequestCutCountsAndPaces);
 }
+
+fn liftClearsWorkBlockerAndValidates(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile = profile;
+    }
+    const task = owned.validated.task;
+    try settleValidation(service, a, owned.held);
+    const spinning = try spinProgram(service, a, owned.validated);
+    const seed = try service.workspaceStart(
+        a,
+        "e4-lift-seed",
+        task,
+        spinning.program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const id = seed.receipt.workspace.?;
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.InvalidInput, .times = 1 };
+    try controlWork(service, a, task, id, .advance, "e4-lift-refuse");
+    const blocked = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    try std.testing.expectEqual(.parked, blocked.schedule);
+    const pair = blocked.cut.?.pair orelse return error.MissingCutPair;
+    try service.namespace.store.begin();
+    try service.certifier.?.importFence(.{
+        .artifact = pair.artifact,
+        .compiler = pair.compiler,
+        .code = pair.code,
+    }, .{ .issuer = 7, .sequence = 1, .step = 1, .field = 1 });
+    try service.namespace.commit("test.e4-lift-fence");
+    try controlWork(
+        service,
+        a,
+        task,
+        id,
+        .{ .delegate = .{ .continuation = .explicit_only } },
+        "e4-lift-delegate",
+    );
+    const after = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(null, after.blocker);
+    try std.testing.expectEqual(.parked, after.schedule);
+    try service.validateWorkspace(a, task);
+}
+
+test "T-m6 lift clears publication_refused blocker on work and validates archive" {
+    try withContextOwner(liftClearsWorkBlockerAndValidates);
+}
+
+fn autoCleanupHonorsThirdAttemptTransientBlock(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile = profile;
+    }
+    const task = owned.validated.task;
+    try settleValidation(service, a, owned.held);
+    const spinning = try spinProgram(service, a, owned.validated);
+    const seed = try service.workspaceStart(
+        a,
+        "e4-t3-seed",
+        task,
+        spinning.program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const id = seed.receipt.workspace.?;
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .times = 1 };
+    try controlWork(service, a, task, id, .{ .cancel = .{ .bytes = "stop-work" } }, "e4-t3-1");
+    for (1..3) |attempt| {
+        const current = (try service.workspaceWork(a, task, id)).value;
+        try awaitWorkRetry(service, current);
+        refusals.* = .{ .err = error.Busy, .times = 1 };
+        const op = try std.fmt.allocPrint(a, "e4-t3-{d}", .{attempt + 1});
+        try controlWork(service, a, task, id, .advance, op);
+    }
+    const blocked = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    try std.testing.expectEqual(.parked, blocked.schedule);
+    try std.testing.expectEqual(@as(u32, 3), blocked.cut.?.refusals);
+    _ = try service.requestCancel(a, "e4-t3-parent-cancel", task, "stop");
+    for (0..16) |_| _ = try service.pump(a);
+    const still_blocked = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.publication_refused, still_blocked.blocker.?);
+    try std.testing.expectEqual(.parked, still_blocked.schedule);
+    try std.testing.expectEqual(@as(u32, 3), still_blocked.cut.?.refusals);
+    try service.validateWorkspace(a, task);
+}
+
+test "T-m6 automatic cleanup does not bypass third-attempt transient refusal block" {
+    try withContextOwner(autoCleanupHonorsThirdAttemptTransientBlock);
+}

@@ -887,7 +887,9 @@ pub const Driver = opaque {
         const driver = try restoreCapsule(a, host, image, runtime, bytes, verifier, execution);
         const owner = driver.storage();
         owner.advance = .advancing;
-        if (omitted) |saved| owner.attempt = .of(saved);
+        if (execution.owned() != null) {
+            if (omitted) |saved| owner.attempt = .of(saved);
+        }
         if (attempt) |held| driver.adoptSlot(held);
         return driver;
     }
@@ -1065,7 +1067,7 @@ pub const Driver = opaque {
     ) !kosmos.Capsule.SwitchDecision {
         const owner = self.storage();
         if (owner.life != .live) return error.InvalidState;
-        if (owner.attempt == .armed) return error.GuestCutUnavailable;
+        if (self.attemptOpen()) return error.GuestCutUnavailable;
         var next_program = try owner.program.retarget(owner.parent, selected);
         defer if (next_program) |prog| prog.destroyUnreferenced();
         try self.clearBeforeRealize();
@@ -1591,25 +1593,39 @@ pub const Driver = opaque {
             return err;
         };
     }
+    fn drainDeferred(self: *Driver) !?Refused {
+        const owner = self.storage();
+        const held = owner.deferred orelse return null;
+        const kind = Failure.of(held.resolved.failure);
+        const saved_attempt = owner.attempt;
+        if ((kind.settles() or kind.drops()) and held.bytes != 0) {
+            owner.attempt = .{ .dropped = .{
+                .pair = held.pair,
+                .key = held.key,
+                .started = true,
+                .bytes = held.bytes,
+                .held = false,
+            } };
+        }
+        var refused = self.refusal(held.resolved) catch |err| {
+            owner.attempt = saved_attempt;
+            return err;
+        };
+        if (refused.settles() or (!kind.settles() and kind.drops())) {
+            self.releaseSlot(held.key);
+            owner.deferred = null;
+        } else {
+            owner.attempt = saved_attempt;
+        }
+        if (!refused.settles() and refused.pair == null)
+            refused.pair = held.pair;
+        return refused;
+    }
     fn callScoped(self: *Driver, comptime f: anytype, args: anytype) !Outcome(Called(f)) {
-        if (self.storage().deferred) |held| {
-            const kind = Failure.of(held.resolved.failure);
-            if (kind.settles() or kind.drops()) {
-                self.storage().deferred = null;
-                if (held.bytes != 0) {
-                    self.storage().attempt = .{ .dropped = .{
-                        .pair = held.pair,
-                        .key = held.key,
-                        .started = true,
-                        .bytes = held.bytes,
-                        .held = false,
-                    } };
-                }
-            }
-            var refused = try self.refusal(held.resolved);
-            if (!kind.settles() and refused.pair == null)
-                refused.pair = held.pair;
-            return .{ .refused = refused };
+        if (try self.drainDeferred()) |refused| return .{ .refused = refused };
+        if (self.storage().attempt == .armed and self.storage().attempt.armed.settled) {
+            if (try self.clearSettled(self.storage().attempt.armed)) |refused|
+                return .{ .refused = refused };
         }
         if (@call(.auto, f, .{self} ++ args)) |value| return .{ .ok = value } else |caught| {
             const first = kosmos.resolve(caught);
@@ -1622,10 +1638,14 @@ pub const Driver = opaque {
             switch (try self.dropArmed(armed)) {
                 .dropped => {},
                 .settled => {
-                    self.storage().attempt.armed.settled = true;
+                    if (!Failure.of(first.failure).settles())
+                        self.storage().attempt.armed.settled = true;
                     return .{ .refused = try self.refusal(first) };
                 },
-                .busy => |busy| return .{ .refused = try self.refusal(busy) },
+                .busy => |busy| {
+                    self.storage().attempt.armed.settled = true;
+                    return .{ .refused = try self.refusal(busy) };
+                },
             }
             if (@call(.auto, f, .{self} ++ args)) |value| return .{ .ok = value } else |again| {
                 return .{ .refused = try self.refusal(kosmos.resolve(again)) };
@@ -1730,6 +1750,7 @@ pub const Driver = opaque {
                     try hostFault(untaken.failure);
                     if (untaken.failure != error.OutOfMemory) {
                         if (Failure.of(untaken.failure).transient()) {
+                            owner.attempt.armed.settled = true;
                             origin.* = untaken;
                             return null;
                         }
@@ -1741,7 +1762,10 @@ pub const Driver = opaque {
                             owner.attempt.armed.settled = true;
                             break :blk untaken;
                         },
-                        .busy => |busy| busy,
+                        .busy => |busy| blk: {
+                            owner.attempt.armed.settled = true;
+                            break :blk busy;
+                        },
                     };
                     return null;
                 };
@@ -1807,6 +1831,7 @@ pub const Driver = opaque {
     pub fn progressPair(self: *Driver) !?Certification.Pair {
         const owner = self.storage();
         if (owner.life != .live or !self.advancing()) return null;
+        if (owner.deferred) |held| return held.pair;
         if (owner.attempt == .dropped and owner.attempt.dropped.started)
             return (try self.description()).pair;
         return owner.attempt.pair();
@@ -1895,8 +1920,23 @@ pub const Driver = opaque {
         if (described.pair) |pair| if (!described.fenced) return pair;
         return Certification.planned(host, (try self.source()).prepared);
     }
+    fn takeSettled(self: *Driver, armed: Armed) !Outcome(?[]u8) {
+        var scope: kosmos.Scope = .{ .capture_allocation = true };
+        const prior = kosmos.Scope.exchange(&scope);
+        defer _ = kosmos.Scope.exchange(prior);
+        const bytes = self.take(armed) catch |err| {
+            const resolved = kosmos.resolve(err);
+            try hostFault(resolved.failure);
+            return .{ .refused = .{
+                .origin = .{ .kosmos = .{ .err = resolved.failure, .reason = resolved.reason } },
+                .pair = armed.pair,
+                .settlement = null,
+            } };
+        };
+        return .{ .ok = bytes };
+    }
     fn clearSettled(self: *Driver, armed: Armed) !?Refused {
-        const record = switch (try self.call(take, .{armed})) {
+        const record = switch (try self.takeSettled(armed)) {
             .ok => |bytes| bytes,
             .refused => |refused| return refused,
         };
@@ -1910,12 +1950,12 @@ pub const Driver = opaque {
     }
     fn arm(self: *Driver) !?Refused {
         const owner = self.storage();
-        if (self.advancing()) return null;
+        if (owner.attempt == .armed and owner.attempt.armed.settled) {
+            if (try self.clearSettled(owner.attempt.armed)) |refused| return refused;
+        }
+        if (self.advancing() or owner.deferred != null) return null;
         switch (owner.attempt) {
-            .armed => |armed| {
-                if (!armed.settled) return null;
-                if (try self.clearSettled(armed)) |refused| return refused;
-            },
+            .armed => return null,
             .dropped => |*held| {
                 if (held.held) {
                     try self.giveBack(held.key);
@@ -1995,6 +2035,7 @@ pub const Driver = opaque {
         owner.attempt = .none;
     }
     pub fn hasActiveAttempt(self: *Driver) bool {
+        if (self.storage().deferred != null) return true;
         return switch (self.storage().attempt) {
             .armed => true,
             .dropped => |held| held.started,
@@ -2132,7 +2173,12 @@ pub const Driver = opaque {
     fn retentionOmission(self: *Driver) !?Omission {
         var missing = self.omission() orelse return null;
         if (missing.dropped != null) {
-            if ((try self.description()).pair) |pair| missing.pair = pair;
+            const described = try self.description();
+            if (described.pair) |pair| {
+                missing.pair = pair;
+            } else if (!contracts.eql(described.artifact, missing.pair.artifact)) {
+                return null;
+            }
         }
         return missing;
     }
@@ -2150,9 +2196,10 @@ pub const Driver = opaque {
         if (self.storage().owned) |*owned| owned.revision = revision;
     }
     pub fn attemptOpen(self: *Driver) bool {
-        return self.storage().attempt == .armed;
+        return self.storage().attempt == .armed or self.storage().deferred != null;
     }
     pub fn slotKey(self: *Driver) ?Certification.Key {
+        if (self.storage().deferred) |held| return held.key;
         return switch (self.storage().attempt) {
             .armed => |held| if (held.slot) held.key else null,
             .handed => |held| if (held.slot) held.key else null,
@@ -2198,8 +2245,8 @@ pub const Driver = opaque {
         switch (owner.life) {
             .ended => return error.InvalidState,
             .live => self.mark(teardown),
-            .ending => |*held| if (held.resident) {
-                held.teardown = teardown;
+            .ending => |*held| if (held.resident and teardown == .discard) {
+                held.teardown = .discard;
             },
         }
         const ending_value = &owner.life.ending;
@@ -2243,6 +2290,10 @@ pub const Driver = opaque {
             .armed => |held| if (held.slot) self.releaseSlot(held.key),
             .handed => |held| if (held.slot) self.releaseSlot(held.key),
             else => {},
+        }
+        if (owner.deferred) |held| {
+            self.releaseSlot(held.key);
+            owner.deferred = null;
         }
         owner.attempt = .none;
         owner.life = .{ .ending = .{
@@ -2832,6 +2883,7 @@ pub const Root = opaque {
         const owner = self.storage();
         if (!owner.driver.live()) return error.InvalidState;
         if (owner.turn) |turn| if (turn.phase != .requested) return error.GuestCutUnavailable;
+        if (owner.driver.attemptOpen()) return error.GuestCutUnavailable;
         const identity = try owner.roots.host.artifactIdentity(selected);
         try self.prepareCoreRequest();
         var relay: Relay = .{ .publisher = publisher };
@@ -4948,4 +5000,137 @@ test "E2-15-F3 E2-13-F2 realize rejects armed capture and failed releases slot k
     try std.testing.expectEqual(error.OutOfMemory, err);
     try std.testing.expectEqual(@as(usize, 0), capture.surrendered);
     try std.testing.expect(owner.program.census().prepared == 1);
+}
+
+test "E4 driver openCapsule reference ignores omission and end preserves discard" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .core);
+    defer launched.close() catch |err| std.debug.panic("e4.1 close: {s}", .{@errorName(err)});
+    const capsule = try parkedCapsule(a, launched.roots);
+    defer a.free(capsule);
+    var accepting: u8 = 0;
+    const verifier: kosmos.Capsule.Verifier = .{ .context = &accepting, .claim = acceptClaim };
+    const omitted: Omission = .{
+        .pair = .{ .artifact = @splat(1), .compiler = @splat(2), .code = @splat(3) },
+        .reason = .evidence_unavailable,
+        .dropped = .{ .key = .{ .issuer = 9, .sequence = 1 }, .bytes = 64 },
+    };
+    const driver = try Driver.openCapsule(
+        a,
+        launched.roots.host(),
+        .of(&image),
+        null,
+        capsule,
+        verifier,
+        null,
+        omitted,
+        .reference,
+    );
+    defer driver.destroy() catch |err| std.debug.panic("e4.1 destroy: {s}", .{@errorName(err)});
+    try std.testing.expect(!driver.hasActiveAttempt());
+    try std.testing.expectEqual(null, driver.omission());
+    teardown_faults = .{ .times = 1 };
+    defer teardown_faults = .{};
+    try std.testing.expectError(error.Busy, driver.discard());
+    try std.testing.expectEqual(.discard, driver.storage().life.ending.teardown);
+    try driver.retire();
+    try std.testing.expectEqual(.discard, teardown_faults.requested_teardown.?);
+}
+
+test "E4 driver settled attempt drains through callScoped and arm while advancing" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .core);
+    defer launched.close() catch |err| std.debug.panic("e4.2 close: {s}", .{@errorName(err)});
+    const host = launched.roots.storage().host;
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err|
+        std.debug.panic("e4.2 detach: {s}", .{@errorName(err)});
+    var capture: CountedCapture = .{};
+    const owned: Owned = .{
+        .certifier = capture.certifier(),
+        .subject = .{ .task = @splat(21) },
+        .revision = 1,
+    };
+    const driver = try Driver.startReference(
+        a,
+        launched.roots.storage().program,
+        .{ .initial_args = &.{ 1, 42 } },
+        .{ .certified = owned },
+    );
+    defer driver.destroy() catch |err| std.debug.panic("e4.2 destroy: {s}", .{@errorName(err)});
+    defer driver.discard() catch |err| std.debug.panic("e4.2 discard: {s}", .{@errorName(err)});
+    defer kosmos_refusals = .{};
+    kosmos_refusals = .{ .err = error.Busy, .site = .take, .times = 1 };
+    const refused = try driver.publish(a, .{ .reply = "unexpected" }, 256);
+    try std.testing.expect(refused == .refused);
+    try std.testing.expectEqual(error.Busy, refused.refused.cause());
+    try std.testing.expect(driver.storage().attempt == .armed);
+    try std.testing.expect(driver.storage().attempt.armed.settled);
+    kosmos_refusals = .{ .err = error.Busy, .site = .take, .times = 1 };
+    const blocked = try driver.copyAttempt(a);
+    try std.testing.expect(blocked == .refused);
+    try std.testing.expectEqual(error.Busy, blocked.refused.cause());
+    try std.testing.expect(driver.storage().attempt.armed.settled);
+    const cleared = try driver.copyAttempt(a);
+    try std.testing.expect(cleared == .ok and cleared.ok == null);
+    try std.testing.expect(driver.storage().attempt == .none);
+}
+
+test "E4 driver deferred adopt reports open slot and root realize rejects armed before rebase" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .core);
+    defer launched.close() catch |err| std.debug.panic("e4.3 close: {s}", .{@errorName(err)});
+    const host = launched.roots.storage().host;
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err|
+        std.debug.panic("e4.3 detach: {s}", .{@errorName(err)});
+    const foreign = try foreignRuntime(a, host);
+    defer releaseForTest(host, foreign);
+    var capture: CountedCapture = .{};
+    const root = try launched.roots.start(a, @splat(22), .{ .initial_args = &.{ 1, 42 } }, .{
+        .certified = .{
+            .certifier = capture.certifier(),
+            .subject = .{ .task = @splat(22) },
+            .revision = 1,
+        },
+    });
+    defer root.destroy() catch |err| std.debug.panic("e4.3 destroy: {s}", .{@errorName(err)});
+    defer root.end(.discard) catch |err| std.debug.panic("e4.3 discard: {s}", .{@errorName(err)});
+    const key: Certification.Key = .{ .issuer = 9, .sequence = 91 };
+    const pair: Certification.Pair = .{
+        .artifact = @splat(1),
+        .compiler = @splat(2),
+        .code = @splat(3),
+    };
+    const d_owner = root.storage().driver.storage();
+    d_owner.deferred = .{
+        .resolved = .{ .failure = error.Busy, .reason = "busy" },
+        .pair = pair,
+        .key = key,
+        .bytes = 128,
+    };
+    d_owner.advance = .advancing;
+    try std.testing.expect(root.storage().driver.attemptOpen());
+    try std.testing.expect(root.storage().driver.hasActiveAttempt());
+    try std.testing.expectEqual(key, root.storage().driver.slotKey().?);
+    try std.testing.expectEqual(pair, (try root.storage().driver.progressPair()).?);
+    const Reject = struct {
+        fn publish(_: *anyopaque, _: []const u8, _: []const u8) kosmos.Capsule.SwitchDecision {
+            return .committed;
+        }
+    };
+    var dummy: u8 = 0;
+    const prov: kosmos.Capsule.Provenance = .{
+        .execution = @splat(1),
+        .custody = @splat(2),
+        .publication = null,
+    };
+    try std.testing.expectError(error.GuestCutUnavailable, root.realize(foreign, prov, .{
+        .context = &dummy,
+        .publish = Reject.publish,
+    }));
+    try std.testing.expectEqual(.program, root.storage().origin);
 }

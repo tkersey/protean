@@ -366,7 +366,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
                 .hold => |blocker| return parkControllerBoot(self, a, parent, blocker),
                 .refused => |*refused| {
-                    refused.settlement = self.active.?.driver.work.rejected(publication.certified);
+                    if (refused.settles())
+                        refused.settlement =
+                            self.active.?.driver.work.rejected(publication.certified);
                     return refusedBoot(self, a, parent, initial, refused.*);
                 },
             };
@@ -452,15 +454,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             blocker: state.Blocker,
         ) !Step {
+            const epoch = self.scheduling.retained_epoch;
             try retire(self, a);
-            var value = parent;
-            value.revision = try std.math.add(u64, parent.revision, 1);
+            var latest = parent;
+            try Refusals.syncParent(self, a, &latest, epoch);
+            var value = latest;
+            value.revision = try std.math.add(u64, latest.revision, 1);
             value.schedule = .parked;
             value.blocker = blocker;
             try store(self).begin();
             defer store(self).rollback();
             try requireCustody(self, a, value.id, null);
-            try persist(self, a, value, parent.revision, "controller.boot-held", .preserve);
+            try persist(self, a, value, latest.revision, "controller.boot-held", .preserve);
             runnableRemove(self, value.id);
             return .waiting;
         }
@@ -473,35 +478,38 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             input: []const u8,
             image: storage.Content,
         ) !Step {
+            const epoch = self.scheduling.retained_epoch;
             try Lifecycle.shelve(self, a);
+            var latest = parent;
+            try Refusals.syncParent(self, a, &latest, epoch);
             const host = self.recordingHost();
             const reference = try ControllerState.successionRuntime(self, a, operation_value);
-            try Observations.requireRuntimePolicy(self, a, parent.id, reference);
+            try Observations.requireRuntimePolicy(self, a, latest.id, reference);
             const runtime = try ControllerState.controllerRuntime(
                 self,
                 a,
-                parent.id,
+                latest.id,
                 image.reference,
                 reference,
             );
             defer @import("types.zig").releaseRuntime(host, runtime);
-            const revision = try std.math.add(u64, parent.revision, 1);
+            const revision = try std.math.add(u64, latest.revision, 1);
             const driver = evaluator.Driver.openSelected(
                 self.allocator,
                 host.package(),
                 image,
                 .{ .initial_args = input },
                 runtime,
-                self.execution(.{ .task = parent.id, .work = operation_value.id }, revision),
+                self.execution(.{ .task = latest.id, .work = operation_value.id }, revision),
             ) catch |err| return controllerPreparationFailure(
                 self,
                 a,
-                parent,
+                latest,
                 operation_value,
                 kosmos.Scope.report(err),
             );
             Lifecycle.install(self, .{
-                .task = parent.id,
+                .task = latest.id,
                 .subject = .{ .preparation = operation_value.id },
                 .execution_revision = 0,
                 .driver = .{ .work = driver },
@@ -509,11 +517,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const published = driver.publish(a, .none, 256) catch |err| {
                 const report = kosmos.Scope.report(err);
                 try retire(self, a);
-                return controllerPreparationFailure(self, a, parent, operation_value, report);
+                return controllerPreparationFailure(self, a, latest, operation_value, report);
             };
             const publication = switch (published) {
                 .published => |value| value,
-                .refused => |refused| return refusedBoot(self, a, parent, operation_value, refused),
+                .refused => |refused| return refusedBoot(self, a, latest, operation_value, refused),
             };
             defer a.free(publication.outcome);
             const fallback = Refusals.guardPublication(self);
@@ -521,7 +529,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return commitControllerBoot(
                 self,
                 a,
-                parent,
+                latest,
                 operation_value,
                 private_ref,
                 input,

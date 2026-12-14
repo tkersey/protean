@@ -3470,7 +3470,9 @@ pub const Owner = struct {
         try self.syncExposureWindow(subject, pair, window);
         value.update(window.range());
         if (value.suspect == 0 and
-            (try self.fenced(pair) or (try self.pairState(pair)).fenced != 0))
+            (try self.fenced(pair) or (try self.pairState(pair)).fenced != 0 or
+                self.namespace.fences.written.count() != 0 or
+                self.namespace.fences.pending.count() != 0))
         {
             var buffer: [1]Exposure = undefined;
             var fresh = std.ArrayList(Exposure).initBuffer(&buffer);

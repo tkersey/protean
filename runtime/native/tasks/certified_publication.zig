@@ -214,6 +214,7 @@ pub fn beginCut(
     else
         Staging.absent;
     if (prepared == .hold) return .{ .hold = prepared.hold };
+    if (prepared == .refused) return .{ .refused = prepared.refused };
     const staged = prepared == .staged;
     const gate = try beginGate(
         Types,
@@ -242,7 +243,28 @@ pub fn beginCut(
     return cut.take(gate.release, decided);
 }
 
-const Staging = union(enum) { absent, staged, hold: state.Blocker };
+const Staging = union(enum) {
+    absent,
+    staged,
+    hold: state.Blocker,
+    refused: evaluator.Driver.Refused,
+};
+
+fn captureOuter(
+    service: anytype,
+    a: std.mem.Allocator,
+    subject: certification.Subject,
+    cut: *Released,
+) !?evaluator.Driver.Refused {
+    if (cut.publication.trace == null) return null;
+    switch (try stage.Outer.capture(a, service.active.?.driver.work, subject, cut.publication)) {
+        .ok => |outer| {
+            cut.outer = outer;
+            return null;
+        },
+        .refused => |why| return why,
+    }
+}
 
 fn prepare(
     service: anytype,
@@ -280,13 +302,8 @@ fn prepare(
         if (cut.recovered) |saved| {
             if (try owner.suspected(subject)) return .{ .hold = .certification_suspect };
             if (store.batch != null) try owner.namespace.barrier();
-            if (requested and cut.publication.trace != null)
-                cut.outer = try stage.Outer.capture(
-                    a,
-                    service.active.?.driver.work,
-                    subject,
-                    cut.publication,
-                );
+            if (requested) if (try captureOuter(service, a, subject, cut)) |why|
+                return .{ .refused = why };
             const image = source.image.digest;
             if (!requested or !saved.value.matches(basis, image, cut.publication, cut.outer))
                 return .{ .hold = .certification_incomplete };
@@ -296,13 +313,7 @@ fn prepare(
         } else if (storable and requested and cut.publication.certified != null and
             try owner.currentHold(subject.task))
         {
-            if (cut.publication.trace != null)
-                cut.outer = try stage.Outer.capture(
-                    a,
-                    service.active.?.driver.work,
-                    subject,
-                    cut.publication,
-                );
+            if (try captureOuter(service, a, subject, cut)) |why| return .{ .refused = why };
             try stage.save(owner, subject, basis, source, cut.publication, cut.outer);
             if (@import("builtin").is_test) if (owner.probe.staged) |interrupt| try interrupt();
             staged = true;

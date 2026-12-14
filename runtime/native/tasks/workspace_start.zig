@@ -490,7 +490,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .sources = .{ .items = observer_inputs },
                 },
             );
-            try workspacePublication(self, a, &saved, released);
+            if (try workspacePublication(self, a, &saved, released)) |why|
+                return refuseStartedPublication(self, start, released, why);
             if (sliced and blocker == null) saved.schedule = .queued;
             if (blocker) |reason|
                 try stage.bindInitialCheckpoint(a, store(self), request, &saved, reason);
@@ -573,6 +574,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn startQuantum(driver: *evaluator.Driver, blocker: ?state.Blocker) u64 {
             return if (blocker != null or driver.sliced()) 0 else 256;
         }
+        fn refuseStartedPublication(
+            self: *Self,
+            start: WorkspaceStartAdmission,
+            released: cuts.Released,
+            why: evaluator.Driver.Refused,
+        ) anyerror {
+            store(self).rollback();
+            var refused = why;
+            if (refused.settles())
+                refused.settlement =
+                    self.active.?.driver.work.rejected(released.publication.certified);
+            return refuseStart(self, start, refused);
+        }
         fn refuseStart(
             self: *Self,
             start: WorkspaceStartAdmission,
@@ -580,6 +594,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) anyerror {
             if (start.preparation != null) return Refusals.refuseFirst(self, refused);
             return Refusals.refuseRequest(self, refused);
+        }
+        fn openStartedDriver(
+            self: *Self,
+            a: std.mem.Allocator,
+            start: WorkspaceStartAdmission,
+            parent: *state.Task,
+            id: state.Digest,
+            image: storage.Content,
+            execution: evaluator.Execution,
+        ) !*evaluator.Driver {
+            const epoch = self.scheduling.retained_epoch;
+            const driver = try workspaceStartDriver(self, a, start, id, image, execution);
+            try Refusals.syncParent(self, a, parent, epoch);
+            return driver;
         }
         fn workspacePublishStartedDriver(
             self: *Self,
@@ -597,7 +625,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Admission {
             const subject: evaluator.Subject = .{ .task = start.task_id, .work = id };
             const execution = self.execution(subject, start_revision);
-            const driver = try workspaceStartDriver(self, a, start, id, image, execution);
+            var latest = parent;
+            const driver = try openStartedDriver(self, a, start, &latest, id, image, execution);
             const fallback = Refusals.guardPublication(self);
             errdefer fallback.failed();
             const native_started = std.Io.Clock.awake.now(self.io);
@@ -621,6 +650,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     self,
                     a,
                     start,
+                    &latest,
                     id,
                     image,
                     &publication,
@@ -633,7 +663,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self,
                 a,
                 start,
-                parent,
+                latest,
                 artifact,
                 predecessor,
                 heads,
@@ -657,19 +687,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             publication: evaluator.Driver.Publication,
         ) anyerror {
             var refused = decision.refused;
-            refused.settlement = driver.rejected(publication.certified);
+            if (refused.settles()) refused.settlement = driver.rejected(publication.certified);
             return refuseStart(self, start, refused);
         }
         fn restartInitialPublication(
             self: *Self,
             a: std.mem.Allocator,
             start: WorkspaceStartAdmission,
+            parent: *state.Task,
             id: state.Digest,
             image: storage.Content,
             publication: *evaluator.Driver.Publication,
             initial_basis: stage.Basis,
             blocker: ?state.Blocker,
         ) !cuts.Decision {
+            const epoch = self.scheduling.retained_epoch;
             const restored = switch (try restartForInitialCut(
                 self,
                 a,
@@ -681,6 +713,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .published => |value| value,
                 .refused => |refused| return refuseStart(self, start, refused),
             };
+            try Refusals.syncParent(self, a, parent, epoch);
             a.free(publication.outcome);
             publication.* = restored;
             var basis = initial_basis;
@@ -690,7 +723,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try cuts.begin(Types, self, a, subject, null, publication.*, false, basis);
             if (decision == .refused) {
                 var refused = decision.refused;
-                refused.settlement = self.active.?.driver.work.rejected(publication.certified);
+                if (refused.settles())
+                    refused.settlement = self.active.?.driver.work.rejected(publication.certified);
                 return refuseStart(self, start, refused);
             }
             if (decision != .release) return error.InvalidInitialCheckpoint;

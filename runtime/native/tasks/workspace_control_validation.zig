@@ -117,7 +117,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return issued == .pump or (issued == .control and try ctx.sliced());
                 }
                 fn run(ctx: *@This()) !void {
-                    try refusedUnderCancel(ctx.self, ctx.a, ctx.item);
+                    try refusedUnderCancel(ctx.self, ctx.a, ctx.item, ctx.prefix);
                     if (try validateObserverSuccessionPublication(
                         ctx.self,
                         ctx.a,
@@ -194,6 +194,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     var unlifted = after.value;
                     unlifted.work.cut = prior.value.work.cut;
                     unlifted.work.event_watermark = prior.value.work.event_watermark;
+                    if (prior.value.work.blocker == .publication_refused and
+                        after.value.work.blocker == null)
+                        unlifted.work.blocker = .publication_refused;
                     if (!contracts.eql(unlifted, prior.value)) return error.InvalidArchive;
                     const turn: turn_verdict.Turn = .{ .work = &after.value.work };
                     const prior_cut = prior.value.work.cut;
@@ -211,24 +214,31 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             issued.control.execution == before.execution_revision and
                             issued.control.control == before.control_revision and
                             try ctx.refusalAbandoned(before, 0);
-                    if (issued != .control or issued.control.command != .cancel) return false;
+                    if (issued != .control or (issued.control.command != .cancel and
+                        issued.control.command != .cancel_unknown)) return false;
                     const control = issued.control;
+                    const unknown = control.command == .cancel_unknown;
+                    if (unknown and (before.control.delivery != .unknown or
+                        before.outer_operation != null)) return false;
                     const record = try ctx.cutOf(before);
                     if (record == null or record.?.class == null)
-                        return try ctx.pendingNonCancel(before) and
+                        return !unknown and try ctx.pendingNonCancel(before) and
                             try ctx.cancelAbandoned(before, control);
                     const can_cancel = !before.control.cancellation_applied and
-                        turn_verdict.deliveryCanCancel(before.control.delivery);
+                        (turn_verdict.deliveryCanCancel(before.control.delivery) or
+                            (unknown and before.control.delivery == .unknown));
                     const facts: turn_verdict.Facts =
                         .{ .cancelling = can_cancel, .cancel = record.?.cancel };
                     if (turn_verdict.Verdict.validate(record.?, facts, .reopen) != .abandons)
                         return false;
-                    if (ctx.item.outer_operation != null) return false;
+                    if (ctx.item.outer_operation != null or
+                        ctx.actual.blocker == .observation_blocked) return false;
                     if (!try ctx.cancelAbandoned(before, control)) return error.InvalidArchive;
                     return true;
                 }
                 fn pendingNonCancel(ctx: *@This(), before: state.WorkPublication) !bool {
-                    if (before.outer_operation == null or before.control.delivery != null)
+                    if (before.outer_operation == null or
+                        !turn_verdict.deliveryCanCancel(before.control.delivery))
                         return false;
                     var decoded = try ctx.observation(before);
                     defer decoded.deinit();
@@ -249,7 +259,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         !try ctx.abandonKeeps(before)) return false;
                     var expected = before.control;
                     if (expected.cancellation == null)
-                        expected.cancellation = control.command.cancel;
+                        expected.cancellation = switch (control.command) {
+                            .cancel => |reason| reason,
+                            .cancel_unknown => |selected| selected.reason,
+                            else => return false,
+                        };
                     expected.cancellation_applied = false;
                     expected.blocker = null;
                     expected.schedule = .queued;
@@ -271,7 +285,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             )) return false;
                     }
                     const cancelling = before.control.cancellation != null and
-                        !before.control.cancellation_applied and before.control.delivery == null;
+                        !before.control.cancellation_applied and
+                        turn_verdict.deliveryCanCancel(before.control.delivery);
                     if (!cancelling or ctx.item.outer_operation != null or
                         ctx.item.control_revision != before.control_revision +| bump or
                         !try ctx.abandonKeeps(before)) return false;
@@ -853,7 +868,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ) bool {
                     const facts: turn_verdict.Facts = .{
                         .cancelling = ctx.actual.cancellation != null and
-                            !ctx.actual.cancellation_applied and ctx.actual.delivery == null,
+                            !ctx.actual.cancellation_applied and
+                            turn_verdict.deliveryCanCancel(ctx.actual.delivery),
                         .cancel = record.cancel,
                     };
                     return turn_verdict.Verdict.validate(record, facts, moment) == .blocks;

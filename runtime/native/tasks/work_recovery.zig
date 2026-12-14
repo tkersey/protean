@@ -498,16 +498,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 return false;
             }
-            if (child.value.cancellation != null and (child.value.schedule != .parked or
-                try Refusals.cancelVerdict(self, a, parent, &child.value) == .blocks or
-                !try workspaceCancellationPending(self, a, parent.id, id)))
-            {
-                if (child.value.schedule != .parked) try subjectAdd(self, .{
-                    .task = parent.id,
-                    .work = id,
-                });
+            if (child.value.cancellation != null and child.value.schedule != .parked) {
+                try subjectAdd(self, .{ .task = parent.id, .work = id });
                 return false;
             }
+            if (try Refusals.cancelBlocked(self, a, parent, &child.value)) return false;
+            if (child.value.cancellation != null and
+                !try workspaceCancellationPending(self, a, parent.id, id)) return false;
             const operation_id = try std.fmt.allocPrint(a, "task-cancel-{s}-{d}", .{
                 std.fmt.bytesToHex(id, .lower),
                 child.value.control_revision,

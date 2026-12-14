@@ -433,6 +433,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             item: state.WorkPublication,
+            prefix: *@import("../workspace_observers.zig").PublicationPrefix,
         ) !void {
             if (item.outer_operation == null or item.control.cancellation == null or
                 item.control.cancellation_applied) return;
@@ -444,6 +445,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer observed.deinit();
             const record = observed.value.work.cut orelse return;
             if (record.class == null) return;
+            const Observers = @import("workspace_observers.zig").Operations(Types, Self);
+            if (item.control.blocker == .observation_blocked and
+                try Observers.observationBlockedAt(item, prefix)) return;
             const pending = observed.value.work.outer_operation orelse return error.InvalidArchive;
             var frozen = try contracts.decodeOwned(
                 data.invocation.Control,
@@ -471,7 +475,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !bool {
             var facts: turn_verdict.Facts = .{
                 .cancelling = item.control.cancellation != null and
-                    !before.control.cancellation_applied and before.control.delivery == null,
+                    !before.control.cancellation_applied and
+                    turn_verdict.deliveryCanCancel(before.control.delivery),
                 .cancel = frozen == .cancel,
                 .in_flight = guest_quantum != 0,
             };

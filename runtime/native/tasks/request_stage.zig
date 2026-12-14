@@ -92,8 +92,8 @@ pub const Outer = struct {
         driver: *evaluator.Driver,
         subject: cert.Subject,
         value: evaluator.Driver.Publication,
-    ) !?Outer {
-        if (value.trace == null) return null;
+    ) !evaluator.Outcome(?Outer) {
+        if (value.trace == null) return .{ .ok = null };
         const checkpoint = value.checkpoint;
         const receipt = switch (try driver.publishCapsule(a, .outer_execution, .{
             .execution = subject.work.?,
@@ -101,9 +101,9 @@ pub const Outer = struct {
             .publication = .{ .digest = storage.digest(checkpoint), .bytes = checkpoint.len },
         })) {
             .ok => |published| published,
-            .refused => |why| return driver.failed(why),
+            .refused => |why| return .{ .refused = why },
         };
-        return .{ .allocator = a, .bytes = receipt.capsule };
+        return .{ .ok = .{ .allocator = a, .bytes = receipt.capsule } };
     }
 
     pub fn identity(self: ?Outer) ?state.Digest {

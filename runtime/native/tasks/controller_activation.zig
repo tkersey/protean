@@ -27,6 +27,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             @import("controller_succession.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
         pub fn activateController(
             self: *Self,
@@ -349,9 +350,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             defer a.free(event_data);
             try self.runnable.ensureUnusedCapacity(self.allocator, 2);
+            const retained_epoch = self.scheduling.retained_epoch;
             try retire(self, a);
+            var latest = parent;
+            try Refusals.syncParent(self, a, &latest, retained_epoch);
             var value = try activatedControllerTask(
-                parent,
+                latest,
                 initial.boot.?,
                 binding_id,
                 occurrence_id,
@@ -364,7 +368,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_value.activation_event = try std.math.add(u64, value.event_high, 1);
             operation_value.residual = residual_id;
             const records = controllerActivationRecords(
-                parent,
+                latest,
                 initial,
                 program,
                 old,
@@ -377,7 +381,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return commitControllerActivation(
                 self,
                 a,
-                parent,
+                latest,
                 &value,
                 initial,
                 operation_value,

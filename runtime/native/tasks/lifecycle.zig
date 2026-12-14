@@ -229,6 +229,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (parked.turn) |turn| self.allocator.free(turn.control);
                 _ = self.residents.take(index);
                 parked.driver.reap(self.roots.reaper());
+                self.namespace.fence();
                 return err;
             };
             if (parked.turn) |turn| self.allocator.free(turn.control);
@@ -284,6 +285,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const cancel = control.value == .cancel;
             const refused = try retainRootOperation(self, a) orelse return false;
             _ = try Refusals.refuseCut(self, a, subjectOf(self.active.?), refused, cancel, .{});
+            self.scheduling.retained_epoch +%= 1;
             return true;
         }
         pub fn endActive(self: *Self, teardown: evaluator.Teardown) !void {
@@ -293,6 +295,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (active.driver.live()) return err;
                 active.driver.reap(self.roots.reaper());
                 freeActive(self);
+                self.namespace.fence();
                 return err;
             };
             try destroyActive(self);

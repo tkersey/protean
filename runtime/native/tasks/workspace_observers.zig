@@ -1,5 +1,6 @@
 const std = @import("std");
 const contracts = @import("protean_contracts");
+const evaluator = @import("protean_evaluator");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
@@ -990,7 +991,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             value: *workspace.Work,
-        ) !void {
+        ) !?evaluator.Driver.Refused {
             var parent = try self.task(a, value.task);
             defer parent.deinit();
             if (parent.value.observer_heads.items.len != 0)
@@ -1001,22 +1002,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const observer = work.value.observer orelse return error.CorruptState;
                 if (!activeObserver(self, work.value)) return error.CorruptState;
                 if (observer.selection.source.level != .outer_execution or
-                    !std.meta.eql(observer.source_work, value.id)) continue;
+                    !contracts.eql(observer.source_work, value.id)) continue;
                 const driver = self.active.?.driver.work;
                 const capsule = switch (try driver.retainCapsule(runtimeProvenance(value.*))) {
                     .ok => |bytes| bytes,
-                    .refused => |why| return driver.failed(why),
+                    .refused => |why| return why,
                 };
                 const code = switch (try driver.runtimeBytes(a)) {
                     .ok => |bytes| bytes,
-                    .refused => |why| return driver.failed(why),
+                    .refused => |why| return why,
                 };
                 defer a.free(code);
                 _ = try store(self).putObject(code);
                 value.runtime_capsule = try store(self).putObject(capsule);
                 value.runtime_dependencies = .{ .items = try capsuleDependencies(a, capsule) };
-                return;
+                return null;
             }
+            return null;
         }
         fn workspaceObserverSource(
             self: *Self,

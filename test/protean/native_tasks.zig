@@ -17164,3 +17164,70 @@ test "cancel shutdown settles paced transient refusal and clears task preparatio
         !fixture.service.preparations.blocks(.{ .task = first, .work = @splat(1) }),
     );
 }
+
+test "T-m6 stampAdmitted rejects null at, abandon preserves floor, reopening preserves cancel" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const lives = try s6bLives(&fixture);
+    const walk: S6bWalk = try .of(&fixture, lives.id);
+    const parent = (try fixture.service.task(fixture.frame, lives.id)).value;
+    var row = try rootRow(&fixture.namespace, fixture.frame, lives.id);
+    row.pending = .{
+        .capsule = lives.before[1],
+        .dependencies = .{ .items = &.{} },
+        .control = lives.before[1],
+        .guest_quantum = 1,
+    };
+    try std.testing.expectError(error.InvalidArchive, S6bWalk.Refusals.stampAdmitted(
+        walk.service,
+        walk.frame,
+        parent,
+        .{ .root = &row },
+        null,
+        null,
+    ));
+    const expected_floor = try S6bWalk.Refusals.abandonFloor(
+        walk.service,
+        walk.frame,
+        .{ .root = &row },
+    );
+    try std.testing.expect(expected_floor != null and expected_floor.? > 0);
+    var abandoned_task = parent;
+    try S6bWalk.turns.abandon(&abandoned_task, .{ .root = &row }, expected_floor);
+    try std.testing.expectEqual(expected_floor, row.floor);
+    const scoped: S6bWalk.turns.Scoped = .{
+        .record = .{ .premises = @splat(1), .reopens = 1, .cancel = false },
+        .stored = null,
+        .facts = .{ .cancelling = true, .cancel = true, .in_flight = true },
+        .can_cancel = true,
+    };
+    const next: native.testing.state.CutRecord = .{
+        .premises = @splat(1),
+        .reopens = 2,
+        .cancel = false,
+    };
+    try std.testing.expectEqual(
+        S6bWalk.turns.Verdict.runs,
+        S6bWalk.turns.Verdict.reopening(scoped, next),
+    );
+}
+
+test "T-m6 reaped endActive outside refuseCut fences namespace storage" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    _ = try fixture.service.submit(fixture.frame, "e4-reap-fence", 10);
+    _ = try fixture.service.pump(fixture.frame);
+    try std.testing.expect(fixture.service.active != null);
+    evaluator.teardown_faults = .{ .times = 1 };
+    defer evaluator.teardown_faults = .{};
+    const ended = fixture.service.park(fixture.frame);
+    try std.testing.expect(std.meta.isError(ended));
+    try std.testing.expect(fixture.namespace.store.fenced);
+    const reaper = fixture.service.roots.reaper();
+    try std.testing.expect(!reaper.empty());
+    try reaper.drain();
+    try std.testing.expect(reaper.empty());
+}

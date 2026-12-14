@@ -526,9 +526,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     before: state.ResidualPublication,
                     lift: @FieldType(workspace.PublicationCommand, "lift"),
                 ) !void {
+                    var unlifted = ctx.value;
+                    if (before.value.blocker == .publication_refused and ctx.value.blocker == null)
+                        unlifted.blocker = .publication_refused;
                     if (lift.execution != before.value.execution_revision or
                         lift.control != before.value.control_revision or
-                        !contracts.eql(ctx.value, before.value) or
+                        !contracts.eql(unlifted, before.value) or
                         !contracts.eql(ctx.item.occurrence, before.occurrence))
                         return error.InvalidArchive;
                     const after = ctx.item.cut orelse return error.InvalidArchive;

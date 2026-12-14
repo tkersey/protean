@@ -334,6 +334,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return false;
         }
+        fn residualScoped(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            residual: state.ControllerResidual,
+        ) !?turn_verdict.Scoped {
+            var row = residual;
+            const input: turn_verdict.Input = .{ .cancel_command = true };
+            const scoped = try Refusals.current(self, a, parent, .{ .residual = &row }, input);
+            if (residual.blocker == .publication_refused and
+                turn_verdict.Verdict.plan(scoped, .refusal) == .blocks and
+                turn_verdict.Verdict.plan(scoped, .reopen) != .blocks) return null;
+            return scoped;
+        }
         fn residualCancellationPending(
             self: *Self,
             a: std.mem.Allocator,
@@ -342,8 +356,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !bool {
             const task_id = parent.id;
             const id = residual.id;
-            var row = residual;
-            const scoped = try Refusals.current(self, a, parent, .{ .residual = &row }, .{});
+            const scoped = try residualScoped(self, a, parent, residual) orelse return false;
             var query = try store(self).database.prepare(
                 "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
                     "ERE e.task=? ORDER BY e.seq DESC",
@@ -570,8 +583,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 initial.controller_runtime,
             );
             try requireCustody(self, a, initial.id, null);
+            const epoch = self.scheduling.retained_epoch;
             const root = try resident(self, a, initial);
-            const cancelling = initial.cancellation != null and !initial.cancellation_applied;
+            var latest = initial;
+            if (self.scheduling.retained_epoch != epoch) {
+                try Refusals.refreshParent(self, a, &latest);
+                if (latest.schedule == .parked or latest.blocker == .publication_refused) {
+                    try Lifecycle.endActive(self, .discard);
+                    return .waiting;
+                }
+            }
+            const cancelling = latest.cancellation != null and !latest.cancellation_applied;
             const applied = root_turns.request(control, cancelling);
             std.debug.assert(self.active.?.driver.root == root);
             _ = consumed;
@@ -583,7 +605,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             self.active.?.root_control = encoded_control;
             self.active.?.root_quantum = applied.quantum;
-            return pumpRoot(self, a, initial);
+            return pumpRoot(self, a, latest);
         }
     };
 }

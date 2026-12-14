@@ -12172,3 +12172,38 @@ test "native_certification. close persists ineligible ledger and expose marks st
     try namespace.commit("test.expose-under-staged-fence");
     try std.testing.expect(try owner.suspected(sub));
 }
+
+test "native_certification. expose covers indirect pair under staged fence" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("e4-cert"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const fenced_pair: certification.Pair = .{
+        .artifact = @splat(0x81),
+        .compiler = @splat(0x82),
+        .code = @splat(0x83),
+    };
+    const sibling_pair: certification.Pair = .{
+        .artifact = @splat(0x81),
+        .compiler = @splat(0x82),
+        .code = @splat(0x84),
+    };
+    const sub: certification.Subject = .{ .task = @splat(0x85) };
+    const certified: native.evaluator.Certified = .{
+        .pair = sibling_pair,
+        .attempt = null,
+        .executor = .compiled,
+    };
+    try namespace.store.begin();
+    try owner.importFence(fenced_pair, .{ .issuer = 6, .sequence = 1, .step = 1, .field = 1 });
+    try namespace.stage("test.stage-indirect-fence");
+    try namespace.store.begin();
+    try owner.settle(sub, 1, certified, service.roots.source(), null);
+    try namespace.commit("test.expose-under-staged-indirect-fence");
+    try std.testing.expect(try owner.suspected(sub));
+}

@@ -183,6 +183,7 @@ pub const Scheduling = struct {
     cut_cancel_refused: bool = false,
     refusal_epoch: u64 = 0,
     recorded_epoch: u64 = 0,
+    retained_epoch: u64 = 0,
     paced: std.ArrayList(Runnable) = .empty,
 };
 pub const attempts_count_default: u32 = 32;
