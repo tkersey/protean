@@ -917,6 +917,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 (pending.value.state == .ready or pending.value.state == .awaiting or
                     pending.value.state == .not_sent or pending.value.state == .refused))
                 return workspaceCancel(self, a, parent, value);
+            if (value.cancellation != null and !value.cancellation_applied and
+                pending.value.state == .unknown)
+            {
+                if (unknownCancellationEvent(
+                    self,
+                    a,
+                    value,
+                    id,
+                    pending.value.state.unknown.id,
+                    null,
+                )) |_| {
+                    return workspaceCancel(self, a, parent, value);
+                } else |err| switch (err) {
+                    error.StaleOccurrence => {},
+                    else => return err,
+                }
+            }
             if (try pumpWorkspaceDelivery(
                 self,
                 a,
@@ -942,6 +959,40 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 null,
             );
             return .progressed;
+        }
+        fn pumpWorkCut(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: *state.Task,
+            work: *workspace.Work,
+            subject: workspace.Subject,
+        ) !?Step {
+            if (work.cut == null) return null;
+            const turn: turn_verdict.Turn = .{ .work = work };
+            const pending = turn.pending();
+            const turn_cancel = if (pending) |held|
+                try turn_verdict.pendingCancel(store(self), a, held)
+            else
+                null;
+            const cut = try Refusals.scope(self, a, parent, turn, .{ .turn_cancel = turn_cancel });
+            return switch (turn_verdict.Verdict.plan(cut, .reopen)) {
+                .blocks => blk: {
+                    subjectRemove(self, subject);
+                    break :blk .progressed;
+                },
+                .abandons => if (try flushAdvanceAllowed(self, a, work.*)) blk: {
+                    _ = try Refusals.abandonWork(
+                        self,
+                        a,
+                        parent.*,
+                        work.*,
+                        work.cancellation.?,
+                        .{},
+                    );
+                    break :blk .progressed;
+                } else .idle,
+                .runs, .retries => null,
+            };
         }
         pub fn pumpWorkspace(
             self: *Self,
@@ -980,6 +1031,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 subjectRemove(self, subject);
                 return .progressed;
             }
+            if (try pumpWorkCut(self, a, &parent.value, &saved.value, subject)) |step| return step;
             if (try continueTurn(self, a, parent.value, saved.value)) return .progressed;
             if (saved.value.outer_operation != null) {
                 _ = try workspacePumpWork(
@@ -1527,6 +1579,47 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 issued,
             );
         }
+        fn abandonPendingOuter(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            driver: *evaluator.Driver,
+            pending: workspace.OuterOperation,
+            control: data.invocation.Control,
+            base_quantum: u64,
+            issued: GuardOperation,
+        ) !?Stepped {
+            var row = initial;
+            const scoped = try Refusals.current(self, a, parent, .{ .work = &row }, .{
+                .turn_cancel = control == .cancel,
+                .in_flight = pending.guest_quantum != 0 and driver.sliced(),
+            });
+            if (turn_verdict.Verdict.plan(scoped, .reopen) != .abandons) return null;
+            if (initial.cut == null) {
+                try Lifecycle.discardSubject(self, .{ .task = parent.id, .work = initial.id });
+                var restarted = initial;
+                const floor = try Refusals.floorOf(self, a, initial.floor, pending);
+                turn_verdict.endOuter(&restarted, floor);
+                var next = issued;
+                next.replaced_outer = true;
+                return try workspacePumpWorkIn(self, a, parent, restarted, base_quantum, next);
+            }
+            var current = try self.workspaceWork(a, initial.task, initial.id);
+            defer current.deinit();
+            return try Refusals.abandonWork(
+                self,
+                a,
+                parent,
+                current.value,
+                initial.cancellation.?,
+                .{
+                    .operation_id = issued.operation_id,
+                    .request = issued.request,
+                    .command = issued.command,
+                },
+            );
+        }
         fn workspaceTurn(
             self: *Self,
             a: std.mem.Allocator,
@@ -1549,19 +1642,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer a.free(bytes);
                 decoded = try contracts.decodeOwned(data.invocation.Control, a, bytes);
                 control = decoded.?.value;
-                var row = initial;
-                const scoped = try Refusals.current(self, parent, .{ .work = &row }, .{
-                    .turn_cancel = control == .cancel,
-                    .in_flight = pending.guest_quantum != 0 and driver.sliced(),
-                });
-                if (turn_verdict.Verdict.plan(scoped, .reopen) == .abandons) {
-                    var restarted = initial;
-                    const floor = try Refusals.floorOf(self, a, initial.floor, pending);
-                    turn_verdict.endOuter(&restarted, floor);
-                    var next = issued;
-                    next.replaced_outer = true;
-                    return workspacePumpWorkIn(self, a, parent, restarted, base_quantum, next);
-                }
+                if (try abandonPendingOuter(
+                    self,
+                    a,
+                    parent,
+                    initial,
+                    driver,
+                    pending,
+                    control,
+                    base_quantum,
+                    issued,
+                )) |abandoned| return abandoned;
             } else {
                 control_bytes = try contracts.encodeOwned(data.invocation.Control, a, control);
                 const command = issued.command;
@@ -1616,7 +1707,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (pending.value.state == .unknown and !unknownIssued(command))
                             break :blk .{ .cancel_unknown = .{
                                 .id = pending.value.state.unknown.id,
-                                .publication = try unknownCancellationEvent(self, a, work, id),
+                                .publication = try unknownCancellationEvent(
+                                    self,
+                                    a,
+                                    work,
+                                    id,
+                                    pending.value.state.unknown.id,
+                                    null,
+                                ),
                             } };
                         const issued = command orelse break :blk .cancel;
                         if (issued != .control or issued.control.command != .cancel_unknown)
@@ -1639,11 +1737,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const issued = command orelse return false;
             return issued == .control and issued.control.command == .cancel_unknown;
         }
-        fn unknownCancellationEvent(
+        pub fn unknownCancellationEvent(
             self: *Self,
             a: std.mem.Allocator,
             work: workspace.Work,
             occurrence_id: state.Digest,
+            attempt: ?state.Digest,
+            before_seq: ?u64,
         ) !u64 {
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
@@ -1654,6 +1754,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             defer query.deinit();
             while (try query.step() == .row) {
+                const seq = std.math.cast(u64, try query.integer(0)) orelse
+                    return error.CorruptState;
+                if (before_seq) |limit| if (seq >= limit) continue;
                 _ = arena.reset(.retain_capacity);
                 const event_value =
                     try contracts.decodeOwned(state.Event, arena.allocator(), try query.bytes(1));
@@ -1667,9 +1770,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try store(self).object(arena.allocator(), ref, null),
                 );
                 if (!unknownIssued(issued.value)) continue;
-                const cancelled = issued.value.control.command.cancel_unknown.occurrence;
-                if (!contracts.eql(cancelled, occurrence_id)) return error.StaleOccurrence;
-                return std.math.cast(u64, try query.integer(0)) orelse error.CorruptState;
+                const selected = issued.value.control.command.cancel_unknown;
+                if (!contracts.eql(selected.occurrence, occurrence_id))
+                    return error.StaleOccurrence;
+                if (attempt) |wanted|
+                    if (!contracts.eql(selected.attempt, wanted)) return error.StaleOccurrence;
+                return seq;
             }
             return error.StaleOccurrence;
         }
@@ -1845,7 +1951,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var value = saved.value;
             value.control_revision = initial.control_revision;
             value.cancellation = initial.cancellation;
-            if (value.cancellation != null) value.guard = null;
+            if (value.cancellation != null) {
+                value.floor = try Refusals.floorGuard(self, a, value.floor, value.guard);
+                value.guard = null;
+            }
             if (blocker != .certification_deferred) {
                 const pending = value.outer_operation orelse
                     if (value.guard) |guard| guard.reference_operation else null;

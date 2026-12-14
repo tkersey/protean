@@ -471,6 +471,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var received = try contracts.decodeOwned(p.Signed(p.Notice), a, bytes);
             defer received.deinit();
             try placementNoticed(self, a, received.value);
+            job.allocator.free(bytes);
+            job.received = null;
         }
         fn placementJob(
             self: *Self,
@@ -735,17 +737,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (result == .deferred)
                         try self.placement_pending.ensureUnusedCapacity(self.allocator, 1);
                 } else |_| {}
-                defer {
-                    running.job.deinit();
-                    self.placement_job = null;
-                }
-                const result = running.job.result catch |err| {
-                    try placementFailure(self, a, running.task, running.id, running.kind, err);
-                    try placementJoinNotice(self, a, running.job);
-                    return true;
-                };
-                try publishPlacementJob(self, a, running, result);
                 try placementJoinNotice(self, a, running.job);
+                if (running.job.result) |result| {
+                    try publishPlacementJob(self, a, running, result);
+                } else |err| {
+                    try placementFailure(self, a, running.task, running.id, running.kind, err);
+                }
+                running.job.deinit();
+                self.placement_job = null;
                 return true;
             }
             for (self.placement_pending.items, 0..) |pending, index| {

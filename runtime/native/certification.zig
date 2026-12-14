@@ -2138,9 +2138,10 @@ pub const Owner = struct {
         return entry.value_ptr;
     }
 
-    fn pruneStreams(self: *Owner, held: *Account, current: Code, instant: u64) !void {
-        if (instant <= held.next_expiry or !self.quiescent()) return;
+    fn pruneStreams(self: *Owner, held: *Account, current: Code, instant: u64) !?*Account {
+        if (instant <= held.next_expiry or !self.quiescent()) return held;
         const store = &self.namespace.store;
+        const task = held.ledger.task;
         var writing = false;
         defer if (writing) store.rollback();
         for (held.streams.values()) |*window| {
@@ -2153,21 +2154,24 @@ pub const Owner = struct {
             }
             try self.putStream(window.row);
         }
+        var active = held;
         if (writing) {
             try self.namespace.commit("certification.expired-streams");
-            held.ledger = observedLedger(held.ledger, try self.loadLedger(held.ledger.task));
+            active = self.namespace.accounts.tasks.getPtr(task) orelse return null;
+            active.ledger = observedLedger(active.ledger, try self.loadLedger(task));
         }
-        held.next_expiry = std.math.maxInt(u64);
-        var index = held.streams.count();
+        active.next_expiry = std.math.maxInt(u64);
+        var index = active.streams.count();
         while (index > 0) {
             index -= 1;
-            const window = &held.streams.values()[index];
+            const window = &active.streams.values()[index];
             if (contracts.eql(window.row.pair, current)) continue;
             const expiry = window.row.observed_at +| window.horizon();
-            if (instant > expiry) held.streams.swapRemoveAt(index) else {
-                held.next_expiry = @min(held.next_expiry, expiry);
+            if (instant > expiry) active.streams.swapRemoveAt(index) else {
+                active.next_expiry = @min(active.next_expiry, expiry);
             }
         }
+        return active;
     }
 
     fn storedStream(self: *Owner, id: Stream.Address, task: state.TaskId, pair: Pair) !Stream {
@@ -2202,19 +2206,20 @@ pub const Owner = struct {
             value.seed = std.mem.readInt(u64, &seed, .little);
         }
         value.opportunities +|= 1;
-        try self.pruneStreams(held, .of(pair), instant);
-        const window = try self.stream(held, pair);
+        const active = try self.pruneStreams(held, .of(pair), instant) orelse return null;
+        const window = try self.stream(active, pair);
         window.first_grant = firstGrant(estimate);
-        window.observe(instant, held.clock);
-        held.next_expiry = @min(held.next_expiry, window.row.observed_at +| window.horizon());
+        window.observe(instant, active.clock);
+        active.next_expiry = @min(active.next_expiry, window.row.observed_at +| window.horizon());
         if (window.row.target == 0)
-            window.row.target = window.row.opportunities +| offset(value.*, window.*, estimate);
+            window.row.target = window.row.opportunities +|
+                offset(active.ledger, window.*, estimate);
         if (window.row.opportunities < window.row.target) return null;
-        if (value.unspent() < firstGrant(estimate)) return null;
+        if (active.ledger.unspent() < firstGrant(estimate)) return null;
         if (self.namespace.store.fenced) return error.StorageUnavailable;
         if (!self.quiescent()) return null;
-        if (!held.prefers(window, instant)) return null;
-        if ((try self.accessRight(held, window.row, estimate)) == .busy) return null;
+        if (!active.prefers(window, instant)) return null;
+        if ((try self.accessRight(active, window.row, estimate)) == .busy) return null;
         return self.acquire(subject, pair, try self.lease(), estimate, instant);
     }
 
@@ -2261,15 +2266,18 @@ pub const Owner = struct {
         try custody.ensureUnusedCapacity(self.namespace.allocator, 1);
         try self.namespace.commit("certification.selection");
         custody.putAssumeCapacity(custodyId(key), {});
+        const refreshed = self.namespace.accounts.tasks.getPtr(subject.task) orelse return key;
         if (access == .exchange) {
             const surrendered = access.exchange.stream;
-            if (account_value.streams.getPtr(surrendered.pair)) |former| {
+            if (refreshed.streams.getPtr(surrendered.pair)) |former| {
                 former.row = surrendered;
                 former.persisted = store.validationStamp();
             }
         }
-        window.row = chosen;
-        window.persisted = store.validationStamp();
+        if (refreshed.streams.getPtr(.of(pair))) |selected| {
+            selected.row = chosen;
+            selected.persisted = store.validationStamp();
+        }
         return key;
     }
 
@@ -2592,7 +2600,6 @@ pub const Owner = struct {
         if (!(try self.budgetAuthority(task)).local()) return;
         var value = try self.freezeBalance(task);
         try self.namespace.stageAccountEvict(task);
-        if (value.eligible == 0 and value.outstanding.empty()) return;
         value.closed = 1;
         try self.closeResidual(&value);
         try self.putLedger(value);
@@ -3462,7 +3469,9 @@ pub const Owner = struct {
         if (key) |selected| try window.track(selected, revision) else window.fixed.add(revision);
         try self.syncExposureWindow(subject, pair, window);
         value.update(window.range());
-        if (value.suspect == 0 and try self.fenced(pair)) {
+        if (value.suspect == 0 and
+            (try self.fenced(pair) or (try self.pairState(pair)).fenced != 0))
+        {
             var buffer: [1]Exposure = undefined;
             var fresh = std.ArrayList(Exposure).initBuffer(&buffer);
             fresh.appendAssumeCapacity(value);

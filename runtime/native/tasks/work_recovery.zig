@@ -499,7 +499,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return false;
             }
             if (child.value.cancellation != null and (child.value.schedule != .parked or
-                try Refusals.cancelVerdict(self, parent, &child.value) == .blocks or
+                try Refusals.cancelVerdict(self, a, parent, &child.value) == .blocks or
                 !try workspaceCancellationPending(self, a, parent.id, id)))
             {
                 if (child.value.schedule != .parked) try subjectAdd(self, .{

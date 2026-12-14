@@ -398,6 +398,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         last,
                         after,
                         try lifts(command),
+                        null,
                     );
                     try validation.cuts.put(item.id, .{ .cut = after });
                 }

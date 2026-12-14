@@ -304,7 +304,7 @@ fn descendExisting(arena: Allocator, owner: *cert.Owner, found: *Dir, name: []co
         error.NotDir, error.SymLinkLoop => {
             const target = found.openDir(owner.io, name, .{ .iterate = true }) catch |failure|
                 switch (failure) {
-                    error.FileNotFound => return false,
+                    error.FileNotFound => return error.InvalidArguments,
                     else => return failure,
                 };
             try followLink(arena, owner, found, name, target);

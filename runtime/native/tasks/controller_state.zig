@@ -372,6 +372,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer prior.deinit();
             const held = certification.turnAttempt(prior.value.pending);
             const kept = certification.turnAttempt(value.pending);
+            try Lifecycle.discardDisplaced(self, .{ .task = value.task }, &.{held}, &.{kept});
             try owner.retireDisplaced(.{ .task = value.task }, &.{held}, &.{kept});
         }
         pub fn putResidual(self: *Self, next: state.ControllerResidual) !void {
@@ -386,6 +387,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const stored = prior orelse return;
             const held = certification.turnAttempt(stored.value.outer_operation);
             const kept = certification.turnAttempt(next.outer_operation);
+            try Lifecycle.discardDisplaced(
+                self,
+                .{ .task = next.task, .residual = next.id },
+                &.{held},
+                &.{kept},
+            );
             const subject: certification.Subject = .{ .task = next.task, .work = next.id };
             try self.certifier.?.retireDisplaced(subject, &.{held}, &.{kept});
         }

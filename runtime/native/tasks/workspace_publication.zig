@@ -246,8 +246,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).putTurnRecord(Row, "workspace_work", work.id, work.task, work);
             const stored = prior orelse return;
             const keys = certification.workAttempts;
+            const before = keys(stored.value);
+            const after = keys(work);
+            try Lifecycle.discardDisplaced(
+                self,
+                .{ .task = work.task, .work = work.id },
+                &before,
+                &after,
+            );
             const subject: certification.Subject = .{ .task = work.task, .work = work.id };
-            try self.certifier.?.retireDisplaced(subject, &keys(stored.value), &keys(work));
+            try self.certifier.?.retireDisplaced(subject, &before, &after);
         }
         fn prepareWorkspaceCommitPublication(
             self: *Self,

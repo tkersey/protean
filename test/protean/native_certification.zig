@@ -12128,3 +12128,47 @@ test "native_certification. drainVerifications requires quiescent and summary co
     const stats = try owner.statistics(a);
     try std.testing.expectEqual(@as(u64, 59), stats.lost);
 }
+
+test "native_certification. close persists ineligible ledger and expose marks staged fences" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("e2-cert"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const task: [16]u8 = @splat(0x62);
+    try namespace.store.begin();
+    try owner.close(task);
+    try namespace.commit("test.close-ineligible");
+    const kind = @backingInt(certification.Kind.ledger);
+    const saved = (try namespace.store.certification(a, kind, &task)).?;
+    defer a.free(saved);
+    const size = @sizeOf(certification.Ledger);
+    try std.testing.expectEqual(size, saved.len);
+    const ledger = std.mem.bytesToValue(certification.Ledger, saved[0..size]);
+    try std.testing.expectEqual(@as(u8, 1), ledger.closed);
+    const sub: certification.Subject = .{ .task = @splat(0x63) };
+    const pair: certification.Pair = .{
+        .artifact = @splat(0x74),
+        .compiler = @splat(0x75),
+        .code = @splat(0x76),
+    };
+    const certified: native.evaluator.Certified = .{
+        .pair = pair,
+        .attempt = null,
+        .executor = .compiled,
+    };
+    try namespace.store.begin();
+    try owner.importFence(pair, .{ .issuer = 5, .sequence = 2, .step = 1, .field = 1 });
+    try namespace.stage("test.stage-fence-expose");
+    try namespace.stageHold(sub.task);
+    try namespace.stageHold(sub.task);
+    try std.testing.expectEqual(@as(usize, 1), namespace.staged_holds.items.len);
+    try namespace.store.begin();
+    try owner.settle(sub, 1, certified, service.roots.source(), null);
+    try namespace.commit("test.expose-under-staged-fence");
+    try std.testing.expect(try owner.suspected(sub));
+}

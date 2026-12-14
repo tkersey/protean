@@ -248,7 +248,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn focus(self: *Self, a: std.mem.Allocator, subject: workspace.Subject) !void {
             try selectResident(self, a, subject);
             const active = self.active orelse return;
-            const pair = active.driver.progressPair() orelse return;
+            const pair = (try active.driver.progressPair()) orelse return;
             const owner = self.certifier orelse return;
             if (!try owner.fenced(pair)) return;
             if (active.subject == .root) return retire(self, a);
@@ -324,6 +324,41 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (held) return endActive(self, .discard);
             const index = self.residents.owner(subject) orelse return;
             if (self.residents.entries[index].active.turn != null) try retireParked(self, index);
+        }
+        fn hasSlotKey(
+            items: []const ?state.OpenAttempt,
+            key: kosmos.Diagnostics.Certification.Key,
+        ) bool {
+            for (items) |slot| {
+                const open = slot orelse continue;
+                if (open.issuer == key.issuer and open.sequence == key.sequence) return true;
+            }
+            return false;
+        }
+        pub fn discardDisplaced(
+            self: *Self,
+            subject: workspace.Subject,
+            before: []const ?state.OpenAttempt,
+            after: []const ?state.OpenAttempt,
+        ) !void {
+            if (self.active) |active| if (task_types.owns(active, subject) and
+                active.driver.attemptOpen())
+            {
+                if (active.driver.slotKey()) |key| if (hasSlotKey(before, key) and
+                    !hasSlotKey(after, key)) return endActive(self, .discard);
+            };
+            const index = self.residents.owner(subject) orelse return;
+            const parked = self.residents.entries[index].active;
+            if (parked.driver.attemptOpen()) if (parked.driver.slotKey()) |key| {
+                if (hasSlotKey(before, key) and !hasSlotKey(after, key))
+                    try retireParked(self, index);
+            };
+        }
+        pub fn discardSubject(self: *Self, subject: workspace.Subject) !void {
+            if (self.active) |active| if (task_types.owns(active, subject))
+                return endActive(self, .discard);
+            const index = self.residents.owner(subject) orelse return;
+            try retireParked(self, index);
         }
         pub fn resident(self: *Self, a: std.mem.Allocator, value: state.Task) !*evaluator.Root {
             try compatible(self, value);
@@ -504,6 +539,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             if (self.owns_roots) try self.roots.close();
             self.runnable.deinit(self.allocator);
+            self.scheduling.paced.deinit(self.allocator);
             self.placement_pending.deinit(self.allocator);
             self.owned.deinit(self.allocator);
             self.checked_workspace_programs.deinit(self.allocator);
@@ -549,6 +585,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try persist(self, a, value, previous, "task.park", .preserve);
             }
             self.runnable.clearRetainingCapacity();
+            self.scheduling.paced.clearRetainingCapacity();
             self.runnable_cursor = 0;
             self.resident_turns = 0;
             try retireAll(self, a);

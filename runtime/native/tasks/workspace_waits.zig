@@ -67,10 +67,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             compatible(self, parent.*) catch |err| switch (err) {
                 error.IncompatibleProfile => return,
             };
-            if (!parent.terminal()) if (parent.current_occurrence) |id| {
-                if (try workspaceWaitReadyAt(self, a, parent.*, id))
-                    try wake.append(a, .{ .task = parent.id });
-            };
+            if (!parent.terminal() and parent.blocker != .publication_refused) {
+                if (parent.current_occurrence) |id| {
+                    if (try workspaceWaitReadyAt(self, a, parent.*, id))
+                        try wake.append(a, .{ .task = parent.id });
+                }
+            }
             const ids = try controllerResidualIds(self, a, parent.id);
             defer a.free(ids);
             for (ids) |id| {

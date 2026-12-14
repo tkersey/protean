@@ -36,6 +36,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceWork = Programs.workspaceWork;
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Access = @import("workspace_access.zig").Operations(Types, Self);
+        const Execution = @import("workspace_execution.zig").Operations(Types, Self);
         const Inspection = @import("workspace_inspection.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
         const Replay = @import("workspace_replay.zig").Operations(Types, Self);
@@ -155,13 +156,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ctx: *@This(),
                     prior: workspace.WorkObservation,
                 ) !void {
-                    const command = ctx.command orelse return error.InvalidArchive;
+                    const pending = prior.occurrence orelse return error.InvalidArchive;
+                    if (pending.state != .unknown) return error.InvalidArchive;
+                    const command = ctx.command orelse {
+                        _ = Execution.unknownCancellationEvent(
+                            ctx.self,
+                            ctx.a,
+                            prior.work,
+                            pending.id,
+                            pending.state.unknown.id,
+                            ctx.work.event_watermark,
+                        ) catch |err| switch (err) {
+                            error.StaleOccurrence => return error.InvalidArchive,
+                            else => return err,
+                        };
+                        return;
+                    };
                     if (command != .control or command.control.command != .cancel_unknown)
                         return error.InvalidArchive;
                     const selected = command.control.command.cancel_unknown;
-                    const pending = prior.occurrence orelse return error.InvalidArchive;
-                    if (pending.state != .unknown or
-                        !contracts.eql(selected.occurrence, pending.id) or
+                    if (!contracts.eql(selected.occurrence, pending.id) or
                         !contracts.eql(selected.attempt, pending.state.unknown.id))
                         return error.InvalidArchive;
                 }

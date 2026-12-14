@@ -440,6 +440,28 @@ pub const Preparations = struct {
         self.supersede(subject, .discard);
     }
 
+    pub fn cancelTaskWaits(self: *Preparations, task_id: state.TaskId) void {
+        var index: usize = 0;
+        while (index < self.waiting.items.len) {
+            if (contracts.eql(self.waiting.items[index].subject.task, task_id)) {
+                const item = self.waiting.swapRemove(index);
+                if (self.waiters(item.key) == 0) {
+                    for (self.queued.items, 0..) |queued, i| {
+                        if (!contracts.eql(queued.key, item.key)) continue;
+                        self.discardQueued(self.queued.orderedRemove(i));
+                        break;
+                    }
+                }
+            } else index += 1;
+        }
+        var delivery: usize = 0;
+        while (delivery < self.deliveries.items.len) {
+            if (contracts.eql(self.deliveries.items[delivery].subject.task, task_id)) {
+                self.undeliver(delivery, .discard);
+            } else delivery += 1;
+        }
+    }
+
     fn discardQueued(self: *Preparations, item: Queued) void {
         const size = item.request.size();
         item.request.deinit();

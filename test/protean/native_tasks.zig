@@ -12724,7 +12724,8 @@ fn retainedOutward(
     defer retireOutward(root);
     result.admitted = try completedOutward(a, root, .{ .control = .none, .quantum = 0 });
     try root.begin(.{ .control = .none, .quantum = 256 });
-    const suspension = try (try root.retainTurn(outward_provenance)).value();
+    const suspension = try (try root.retainTurn(a, outward_provenance)).value();
+    defer suspension.deinit(a);
     result.retained = try outwardCapsule(a, suspension.capsule);
     result.retained_control = suspension.control;
     result.retained_quantum = suspension.quantum;
@@ -13093,7 +13094,7 @@ pub fn handTurn(
     try root.begin(request);
     var custody: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(&id, &custody, .{});
-    const suspension = try (try root.retainTurn(.{
+    const suspension = try (try root.retainTurn(service.allocator, .{
         .execution = native.testing.state.controllerExecutionIdentity(id),
         .custody = custody,
         .publication = .{
@@ -13101,7 +13102,7 @@ pub fn handTurn(
             .bytes = saved.value.checkpoint.bytes,
         },
     })).value();
-    if (suspension.attempt) |attempt| service.allocator.free(attempt.record);
+    defer suspension.deinit(service.allocator);
     service.active = .{
         .task = id,
         .execution_revision = saved.value.execution_revision,
@@ -15950,8 +15951,8 @@ fn s6bBeginSlices(fixture: *ControllerMicroprogressFixture, id: [16]u8) !void {
         );
         service.active.?.root_quantum = request.quantum;
     }
-    const turn = try (try root.retainTurn(s6bProvenance(task))).value();
-    if (turn.attempt) |attempt| service.allocator.free(attempt.record);
+    const turn = try (try root.retainTurn(service.allocator, s6bProvenance(task))).value();
+    defer turn.deinit(service.allocator);
 }
 
 fn s6bProvenance(task: native.testing.state.Task) kosmos.Capsule.Provenance {
@@ -17145,4 +17146,21 @@ test "cancel shutdown settles sibling past publication_refused task" {
     try fixture.service.cancelOwned(fixture.frame, "shutdown-1", "host cancel");
     const sibling = (try fixture.service.task(fixture.frame, second)).value;
     try std.testing.expect(sibling.cancellation != null);
+}
+
+test "cancel shutdown settles paced transient refusal and clears task preparation waits" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    const first = (try fixture.service.submit(fixture.frame, "paced-shutdown-1", 10)).receipt.task;
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 1 };
+    _ = try fixture.service.pump(fixture.frame);
+    clearInjections();
+    try std.testing.expect(fixture.service.runnableWaits(.{ .task = first }));
+    try std.testing.expect(fixture.service.shutdownWaiting());
+    fixture.service.preparations.cancelTaskWaits(first);
+    try std.testing.expect(
+        !fixture.service.preparations.blocks(.{ .task = first, .work = @splat(1) }),
+    );
 }

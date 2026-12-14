@@ -183,6 +183,7 @@ pub const Scheduling = struct {
     cut_cancel_refused: bool = false,
     refusal_epoch: u64 = 0,
     recorded_epoch: u64 = 0,
+    paced: std.ArrayList(Runnable) = .empty,
 };
 pub const attempts_count_default: u32 = 32;
 pub const attempts_bytes_default: u64 = 512 * 1024 * 1024;
@@ -474,7 +475,7 @@ pub const Residents = struct {
         for (self.entries[0..self.count], 0..) |entry, index| {
             if (entry.active.turn != null) continue;
             if (oldest == null or entry.stopped < self.entries[oldest.?].stopped) oldest = index;
-            if (entry.active.driver.attemptOpen()) continue;
+            if (entry.active.driver.hasActiveAttempt()) continue;
             if (chosen == null or entry.stopped < self.entries[chosen.?].stopped) chosen = index;
         }
         return chosen orelse oldest.?;
@@ -511,6 +512,13 @@ pub const Resident = union(enum) {
         return switch (self) {
             .root => |root| root.attemptOpen(),
             .work => |driver| driver.attemptOpen(),
+        };
+    }
+
+    pub fn hasActiveAttempt(self: Resident) bool {
+        return switch (self) {
+            .root => |root| root.hasActiveAttempt(),
+            .work => |driver| driver.hasActiveAttempt(),
         };
     }
 
@@ -562,7 +570,7 @@ pub const Resident = union(enum) {
             .work => |driver| driver.outerRevision(),
         };
     }
-    pub fn progressPair(self: Resident) ?kosmos.Diagnostics.Certification.Pair {
+    pub fn progressPair(self: Resident) !?kosmos.Diagnostics.Certification.Pair {
         return switch (self) {
             .root => |root| root.progressPair(),
             .work => |driver| driver.progressPair(),

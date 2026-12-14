@@ -570,9 +570,10 @@ const Run = struct {
             .complete => |value| try self.turn(index, root, value.request, value.fault),
             .retain => {
                 self.heap.watch(null);
-                const retained = retainedTurn(root, provenance);
+                const retained = retainedTurn(root, self.a, provenance);
                 const suspension = retained catch |err|
                     return t.text(self.a, index, @errorName(err));
+                defer suspension.deinit(self.a);
                 const capsule = try self.suspended(root, suspension);
                 try self.capsules.append(self.a, capsule);
                 var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -853,8 +854,9 @@ const Run = struct {
         self.heap.watch(null);
         var parked: ?Capsule = null;
         if (self.held != .none) {
-            const retained = retainedTurn(root, provenance);
+            const retained = retainedTurn(root, self.a, provenance);
             const suspension = retained catch |err| return t.text(self.a, index, @errorName(err));
+            defer suspension.deinit(self.a);
             parked = try self.suspended(root, suspension);
             self.held = .{ .some = controlKind(suspension.control) };
         }
@@ -949,9 +951,10 @@ const Run = struct {
 
 fn retainedTurn(
     root: *evaluator.Root,
+    a: std.mem.Allocator,
     retained: kosmos.Capsule.Provenance,
 ) anyerror!evaluator.Suspension {
-    return (try root.retainTurn(retained)).value();
+    return (try root.retainTurn(a, retained)).value();
 }
 
 fn finished(root: *evaluator.Root, output: std.mem.Allocator) anyerror!evaluator.Turned {
@@ -1384,7 +1387,8 @@ test "executor transcripts agree on the restart floor before the first advance" 
         defer evaluator.kosmos_refusals = .{};
         try std.testing.expectError(error.Busy, root.complete(scratch, req(.none, 0).value()));
         try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
-        const pending = try retainedTurn(root, provenance);
+        const pending = try retainedTurn(root, scratch, provenance);
+        defer pending.deinit(scratch);
         const advanced = try kosmos.Capsule.read(scratch, pending.capsule);
         try std.testing.expect(advanced.record.outer_revision > checkpoint.record.outer_revision);
     }
@@ -1458,8 +1462,8 @@ fn runCertifiedForm(
     const first = try root.complete(scratch, req(.none, 256).value());
     const checkpoint1 = try scratch.dupe(u8, first.checkpoint);
     try root.begin(req(.resume_yield, 256).value());
-    const kept = try retainedTurn(root, provenance);
-    defer if (kept.attempt) |held| a.free(held.record);
+    const kept = try retainedTurn(root, scratch, provenance);
+    defer kept.deinit(scratch);
     const capsule = try scratch.dupe(u8, kept.capsule);
     const Accept = struct {
         fn claim(

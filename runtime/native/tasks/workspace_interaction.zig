@@ -290,7 +290,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             value.control_revision = try std.math.add(u64, value.control_revision, 1);
             value.event_watermark = try std.math.add(u64, publication.parent.event_high, 1);
-            value.schedule = .queued;
+            if (value.blocker != .publication_refused) value.schedule = .queued;
             try writeWorkspaceWork(self, &value, .replace);
             return workspaceCommit(
                 self,

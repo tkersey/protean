@@ -544,7 +544,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const subject: workspace.Subject = .{ .task = task_id, .residual = id };
             var row = initial;
             const input: turn_verdict.Input = .{ .cancel_command = true };
-            const decided = try Refusals.current(self, parent, .{ .residual = &row }, input);
+            const decided = try Refusals.current(self, a, parent, .{ .residual = &row }, input);
             if (command == .cancel and turn_verdict.Verdict.plan(decided, .reopen) == .abandons) {
                 var task = parent;
                 try turn_verdict.abandon(&task, .{ .residual = &value });
@@ -784,6 +784,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .root_cut_ready = ready,
                 .root_quantum = if (value.outer_operation) |pending| pending.guest_quantum else 0,
             });
+            root_control = null;
             if (value.outer_operation) |pending| if (!driver.advancing())
                 if (pending.omission) |saved| try driver.carryDropped(saved);
             return driver;

@@ -30,6 +30,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Controller = @import("controller_state.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
+        const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
         const Access = @import("workspace_access.zig").Operations(Types, Self);
         const Execution = @import("workspace_execution.zig").Operations(Types, Self);
@@ -55,6 +56,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!observation_waiting) return null;
             var value = initial;
             if (value.cancellation == null) value.cancellation = reason;
+            value.floor = try Refusals.floorGuard(self, a, value.floor, value.guard);
             value.guard = null;
             value.schedule = .queued;
             value.blocker = .observation_blocked;
@@ -138,6 +140,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             publication_command: workspace.PublicationCommand,
         ) !Admission {
             var value = initial;
+            value.floor = try Refusals.floorGuard(self, a, value.floor, value.guard);
             value.guard = null;
             try task_types.validReason(reason);
             if (value.cancellation == null) value.cancellation = reason;
@@ -283,6 +286,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Admission {
             var value = initial;
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
+            if (command == .park) try Scheduling.ensureParkPacingCapacity(
+                self,
+                .{ .task = value.task, .work = value.id },
+            );
             value.control_revision = try std.math.add(u64, value.control_revision, 1);
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
             var rearmed: ?occurrence.Occurrence = null;
@@ -327,7 +334,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const cancelled =
                 try workspaceObservationCancellation(self, a, parent, value.*, reason, issued);
             if (cancelled) |admitted| return admitted;
-            if (try Refusals.cancelVerdict(self, parent, value) == .abandons)
+            if (try Refusals.cancelVerdict(self, a, parent, value) == .abandons)
                 return try Refusals.abandonWork(self, a, parent, value.*, reason, issued);
             if (value.outer_operation == null) return null;
             try task_types.validReason(reason);
@@ -411,6 +418,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (reason.bytes.len > 256 or !std.unicode.utf8ValidateSlice(reason.bytes))
                 return error.InvalidParams;
             var child = initial;
+            child.floor = try Refusals.floorGuard(self, a, child.floor, child.guard);
             child.guard = null;
             if (child.cancellation == null) child.cancellation = reason;
             child.control_revision = try std.math.add(u64, child.control_revision, 1);

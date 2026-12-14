@@ -140,7 +140,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // The receipt now survives retries. If applying its cancellation
             // fails, only restart recovery may resume this owner's work.
             errdefer self.namespace.fence();
-            self.preparations.cancelWait(.{ .task = task_id });
+            self.preparations.cancelTaskWaits(task_id);
             if (self.certifier) |owner| owner.clearWaiting(task_id);
             // Cancellation intent survives a different launch configuration,
             // but it grants no authority to run the root or retained cleanup.

@@ -785,3 +785,28 @@ test "native_promotion. only the CLI host imports the export module in product s
     }
     try std.testing.expect(host_imports);
 }
+
+test "native_promotion. dangling symlink destination rejects before pending state" {
+    var fixture: base.IdentityFixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    var site: Site = undefined;
+    try site.open(&fixture, try fixture.path("dangling-state"), false);
+    defer site.close();
+    _ = try seedCrash(&site);
+    try fixture.temporary.dir.symLink(io, "nowhere-target", "dangling-dest", .{});
+    const dest = try fixture.path("dangling-dest");
+    try std.testing.expectError(
+        error.InvalidArguments,
+        promotion.exportGeneration(
+            site.a,
+            site.service.certifier.?,
+            site.service.roots.source(),
+            dest,
+            .none,
+        ),
+    );
+    const watermark = try site.state();
+    try std.testing.expectEqual(@as(u64, 0), watermark.pending);
+    try std.testing.expectEqual(@as(u64, 0), watermark.committed);
+}

@@ -218,7 +218,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return try ctx.pendingNonCancel(before) and
                             try ctx.cancelAbandoned(before, control);
                     const can_cancel = !before.control.cancellation_applied and
-                        (before.control.delivery == null or before.control.cancellation == null);
+                        turn_verdict.deliveryCanCancel(before.control.delivery);
                     const facts: turn_verdict.Facts =
                         .{ .cancelling = can_cancel, .cancel = record.?.cancel };
                     if (turn_verdict.Verdict.validate(record.?, facts, .reopen) != .abandons)
@@ -362,19 +362,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         } else return error.InvalidArchive;
                     } else if (!ctx.execution_changed and
                         !state.Blocker.certification(ctx.actual.blocker) and ctx.prior != null and
-                        ctx.prior.?.outer_operation != null and !try ctx.clearedFenced(ctx.prior.?))
+                        ctx.prior.?.outer_operation != null and !try ctx.clearedOuter(ctx.prior.?))
                         return error.InvalidArchive;
                 }
 
-                fn clearedFenced(ctx: *@This(), before: state.WorkPublication) !bool {
-                    if (ctx.actual.blocker != .publication_refused or
-                        ctx.item.outer_operation != null or
+                fn clearedOuter(ctx: *@This(), before: state.WorkPublication) !bool {
+                    if (ctx.item.outer_operation != null or
                         before.outer_operation == null) return false;
+                    const after = try ctx.cutOf(ctx.item) orelse return false;
+                    const prior = try ctx.cutOf(before);
+                    const changed = !contracts.eql(@as(?state.CutRecord, after), prior);
                     var original = try ctx.observation(before);
                     defer original.deinit();
                     const previous = original.value.work.outer_operation orelse return false;
-                    return contracts.eql(previous.capsule, before.outer_operation.?) and
-                        try Refusals.fencedOperation(ctx.self, previous);
+                    if (!contracts.eql(previous.capsule, before.outer_operation.?)) return false;
+                    if (try Refusals.fencedOperation(ctx.self, previous))
+                        return ctx.actual.blocker == .publication_refused or changed;
+                    return changed and after.cancel and ctx.actual.cancellation != null and
+                        !ctx.actual.cancellation_applied and
+                        !try turn_verdict.pendingCancel(store(ctx.self), ctx.a, previous);
                 }
 
                 fn fencedRestart(
@@ -496,7 +502,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.item.execution_revision != before.execution_revision or
                         ctx.item.control_revision -| before.control_revision != 1 or
                         ctx.actual.delivery != .settled_reply) return error.InvalidArchive;
-                    ctx.expected.schedule = .queued;
+                    ctx.expected.schedule = if (before.control.blocker == .publication_refused)
+                        .parked
+                    else
+                        .queued;
                 }
 
                 fn commandControl(
@@ -708,7 +717,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const deferred = ctx.actual.blocker == .certification_deferred;
                     const turn = if (refused or deferred) before.outer_operation else null;
                     const ok_turn = contracts.eql(ctx.item.outer_operation, turn) or
-                        (refused and try ctx.clearedFenced(before));
+                        (refused and try ctx.clearedOuter(before));
                     if (!state.Blocker.held(ctx.actual.blocker) or ctx.execution_changed or
                         !ok_turn or
                         ctx.actual.delivery != before.control.delivery) return false;
@@ -719,8 +728,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
 
                 fn kept(ctx: *@This(), before: state.WorkPublication) !bool {
+                    const same_turn = contracts.eql(
+                        ctx.item.outer_operation,
+                        before.outer_operation,
+                    ) or try ctx.clearedOuter(before);
                     if (ctx.execution_changed or ctx.actual.delivery != before.control.delivery or
-                        !contracts.eql(ctx.item.outer_operation, before.outer_operation))
+                        !same_turn)
                         return false;
                     const after = try ctx.cutOf(ctx.item) orelse return false;
                     const prior = try ctx.cutOf(before);
@@ -730,7 +743,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ctx.cut_rule = .refused;
                     if (ctx.actual.blocker == null and
                         (before.control.blocker == null or
-                            state.Blocker.held(before.control.blocker)))
+                            state.Blocker.held(before.control.blocker) or
+                            ctx.actual.schedule == .queued))
                     {
                         ctx.expected.blocker = null;
                         ctx.expected.schedule = if (ctx.actual.schedule == before.control.schedule)
@@ -753,6 +767,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         prior,
                         after,
                         false,
+                        ctx.actual.delivery,
                     ) catch |err| switch (err) {
                         error.InvalidArchive => return false,
                         else => return err,
@@ -822,6 +837,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         prior,
                         after,
                         false,
+                        ctx.actual.delivery,
                     );
                     if (moment != .reopen) return error.InvalidArchive;
                     ctx.cut_rule = .reopened;

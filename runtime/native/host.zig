@@ -531,7 +531,8 @@ fn runApplication(
     if (namespace) |*owner| service =
         try tasks.Service(Types).init(a, init.io, owner, assets, &application, handlers, profile);
     if (options.promotion_directory) |directory|
-        return promoteExport(Types, profile_allocator, &service.?, directory, .stdout());
+        return promoteExport(Types, profile_allocator, &service.?, directory, .stdout()) catch |err|
+            promotionCode(err);
     var launch: Launch(Types, Environment) = .{
         .init = init,
         .assets = assets,
@@ -750,7 +751,7 @@ fn Launch(comptime Types: type, comptime Environment: type) type {
                 self.options.human_options,
                 self.instance,
                 .stdout(),
-            ) catch |err| return self.humanFailure(err);
+            ) catch |err| return self.humanFailure(&client.?, err);
             if (self.options.demo) return self.demo(&self.service.*.?, &client.?);
             var connection: Connection(Types) = .{
                 .application = self.application,
@@ -790,7 +791,7 @@ fn Launch(comptime Types: type, comptime Environment: type) type {
             try std.Io.File.stdout().writeStreamingAll(self.init.io, "\n");
             return 0;
         }
-        fn humanFailure(self: *@This(), err: anyerror) !u8 {
+        fn humanFailure(self: *@This(), client: *client_api.Client(Types), err: anyerror) !u8 {
             var arena = std.heap.ArenaAllocator.init(self.a);
             defer arena.deinit();
             const frame = arena.allocator();
@@ -798,7 +799,17 @@ fn Launch(comptime Types: type, comptime Environment: type) type {
             var failure = json.object();
             try json.put(frame, &failure, "error", json.string(@tagName(kind)));
             try json.put(frame, &failure, "reason", json.string(@errorName(err)));
-            try json.put(frame, &failure, "recovery", json.string(failureRecovery(kind)));
+            const recovery = if (kind == .PublicationRefused)
+                client.refusalHint()
+            else
+                failureRecovery(kind);
+            try json.put(frame, &failure, "recovery", json.string(recovery));
+            if (kind == .PublicationRefused) try json.put(
+                frame,
+                &failure,
+                "refusal",
+                try client_api.refusalJson(frame, client.refusal()),
+            );
             try std.Io.File.stdout().writeStreamingAll(
                 self.init.io,
                 try json.canonical(frame, failure),
@@ -1326,8 +1337,9 @@ fn shutdownCanPark(
     pump_failed: bool,
     pump_idle: bool,
     placement_active: bool,
+    shutdown_waiting: bool,
 ) bool {
-    return mode == .park or pump_failed or (pump_idle and !placement_active);
+    return mode == .park or pump_failed or (pump_idle and !placement_active and !shutdown_waiting);
 }
 fn humanCanPark(worker_live: bool, runnable: bool, placement_active: bool) bool {
     return !worker_live and !runnable and !placement_active;
@@ -1335,12 +1347,18 @@ fn humanCanPark(worker_live: bool, runnable: bool, placement_active: bool) bool 
 test "cancel shutdown retains placement activity until quiescence or failure" {
     for ([_]bool{ false, true }) |idle| {
         for ([_]bool{ false, true }) |placement_active| {
-            try std.testing.expectEqual(
-                idle and !placement_active,
-                shutdownCanPark(.cancel, false, idle, placement_active),
-            );
-            try std.testing.expect(shutdownCanPark(.park, false, idle, placement_active));
-            try std.testing.expect(shutdownCanPark(.cancel, true, idle, placement_active));
+            for ([_]bool{ false, true }) |waiting| {
+                try std.testing.expectEqual(
+                    idle and !placement_active and !waiting,
+                    shutdownCanPark(.cancel, false, idle, placement_active, waiting),
+                );
+                try std.testing.expect(
+                    shutdownCanPark(.park, false, idle, placement_active, waiting),
+                );
+                try std.testing.expect(
+                    shutdownCanPark(.cancel, true, idle, placement_active, waiting),
+                );
+            }
             for ([_]bool{ false, true }) |worker_live| {
                 try std.testing.expectEqual(
                     !worker_live and idle and !placement_active,
@@ -1867,6 +1885,7 @@ pub fn HostLoop(comptime Types: type) type {
                         self.pump_failed,
                         pump_idle,
                         service.placementActive(),
+                        service.shutdownWaiting(),
                     ))
                 {
                     if (!service.namespace.store.fenced) try slot.park(frame);
@@ -2357,6 +2376,15 @@ fn namespaceCode(err: anyerror) !u8 {
         error.Busy => 75,
         error.UnsafeStatePath, error.ForeignNamespace => 64,
         error.UnsupportedStateFormat, error.MissingNamespace => err,
+        else => 74,
+    };
+}
+
+fn promotionCode(err: anyerror) u8 {
+    _ = reportFailure(err);
+    return switch (err) {
+        error.InvalidArguments, error.NotDir, error.SymLinkLoop, error.NameTooLong => 64,
+        error.Busy => 75,
         else => 74,
     };
 }

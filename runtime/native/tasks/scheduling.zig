@@ -69,12 +69,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             subjectAppendAssumeCapacity(self, .{ .task = id });
         }
         fn subjectAppendAssumeCapacity(self: *Self, subject: workspace.Subject) void {
+            const entry: task_types.Runnable = .{
+                .subject = subject,
+                .until = takePaced(self, subject),
+            };
             if (self.runnable_cursor == 0) {
-                self.runnable.appendAssumeCapacity(.{ .subject = subject });
+                self.runnable.appendAssumeCapacity(entry);
             } else {
                 // Insert immediately before the logical head, preserving that
                 // head's position after insertion. New work is always last.
-                self.runnable.insertAssumeCapacity(self.runnable_cursor, .{ .subject = subject });
+                self.runnable.insertAssumeCapacity(self.runnable_cursor, entry);
                 self.runnable_cursor += 1;
             }
         }
@@ -100,17 +104,62 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn runnableRemove(self: *Self, id: state.TaskId) void {
             subjectRemove(self, .{ .task = id });
         }
+        pub fn ensurePacingCapacity(self: *Self, subject: workspace.Subject) !void {
+            if (runnableIndex(self, subject) != null) return;
+            for (self.scheduling.paced.items) |entry|
+                if (contracts.eql(entry.subject, subject)) return;
+            try self.scheduling.paced.ensureUnusedCapacity(self.allocator, 1);
+        }
+        pub fn ensureParkPacingCapacity(self: *Self, subject: workspace.Subject) !void {
+            if (!waiting(self, subject)) return;
+            for (self.scheduling.paced.items) |entry|
+                if (contracts.eql(entry.subject, subject)) return;
+            try self.scheduling.paced.ensureUnusedCapacity(self.allocator, 1);
+        }
+        fn takePaced(self: *Self, subject: workspace.Subject) i96 {
+            for (self.scheduling.paced.items, 0..) |entry, i| {
+                if (!contracts.eql(entry.subject, subject)) continue;
+                _ = self.scheduling.paced.swapRemove(i);
+                return if (now(self) < entry.until) entry.until else 0;
+            }
+            return 0;
+        }
+        fn setPaced(self: *Self, subject: workspace.Subject, until: i96) void {
+            for (self.scheduling.paced.items) |*entry| {
+                if (contracts.eql(entry.subject, subject)) {
+                    entry.until = until;
+                    return;
+                }
+            }
+            if (self.scheduling.paced.items.len < self.scheduling.paced.capacity)
+                self.scheduling.paced.appendAssumeCapacity(.{ .subject = subject, .until = until });
+        }
+        fn removePaced(self: *Self, subject: workspace.Subject) void {
+            for (self.scheduling.paced.items, 0..) |entry, i| {
+                if (!contracts.eql(entry.subject, subject)) continue;
+                _ = self.scheduling.paced.swapRemove(i);
+                return;
+            }
+        }
         pub fn subjectRemove(self: *Self, subject: workspace.Subject) void {
             for (self.runnable.items(.subject), 0..) |item, i| if (contracts.eql(item, subject)) {
+                const until = self.runnable.items(.until)[i];
                 _ = self.runnable.orderedRemove(i);
                 if (i < self.runnable_cursor) self.runnable_cursor -= 1;
                 if (self.runnable_cursor == self.runnable.len) self.runnable_cursor = 0;
+                if (until > now(self)) setPaced(self, subject, until);
                 return;
             };
         }
         pub fn waiting(self: *Self, subject: workspace.Subject) bool {
-            const index = runnableIndex(self, subject) orelse return false;
-            return waitingAt(self, index);
+            if (runnableIndex(self, subject)) |index| return waitingAt(self, index);
+            for (self.scheduling.paced.items, 0..) |entry, i| {
+                if (!contracts.eql(entry.subject, subject)) continue;
+                if (now(self) < entry.until) return true;
+                _ = self.scheduling.paced.swapRemove(i);
+                return false;
+            }
+            return false;
         }
         fn waitingAt(self: *Self, index: usize) bool {
             const until = &self.runnable.items(.until)[index];
@@ -120,15 +169,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return false;
         }
         pub fn pace(self: *Self, subject: workspace.Subject, refusals: u32) void {
-            const index = runnableIndex(self, subject) orelse return;
             const step: u6 = @intCast((refusals -| 1) % turn_verdict.retries);
             const base: i96 = 100 * std.time.ns_per_ms;
             const wait = @min(5 * std.time.ns_per_s, base << step);
-            self.runnable.items(.until)[index] = now(self) + wait;
+            const until = now(self) + wait;
+            if (runnableIndex(self, subject)) |index| {
+                self.runnable.items(.until)[index] = until;
+                removePaced(self, subject);
+            } else setPaced(self, subject, until);
         }
         pub fn unpace(self: *Self, subject: workspace.Subject) void {
-            const index = runnableIndex(self, subject) orelse return;
-            self.runnable.items(.until)[index] = 0;
+            if (runnableIndex(self, subject)) |index| self.runnable.items(.until)[index] = 0;
+            removePaced(self, subject);
+        }
+        pub fn shutdownWaiting(self: *Self) bool {
+            for (self.runnable.items(.subject), 0..) |id, index| {
+                if (self.preparations.blocks(id) or self.realizations.blocks(id) or
+                    self.verifying(id) or waitingAt(self, index)) return true;
+            }
+            return false;
         }
         fn runnableIndex(self: *Self, subject: workspace.Subject) ?usize {
             for (self.runnable.items(.subject), 0..) |item, index| {
@@ -284,7 +343,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const task_id = parent.id;
             const id = residual.id;
             var row = residual;
-            const scoped = try Refusals.current(self, parent, .{ .residual = &row }, .{});
+            const scoped = try Refusals.current(self, a, parent, .{ .residual = &row }, .{});
             var query = try store(self).database.prepare(
                 "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
                     "ERE e.task=? ORDER BY e.seq DESC",
@@ -377,14 +436,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value,
                 succession,
             );
-            if (value.cancellation != null and !value.cancellation_applied) {
-                if (try rootOperation(self, a, value)) |held| {
-                    var saved = held;
-                    defer saved.deinit();
-                    const root: turn_verdict.Turn = .{ .root = &saved.value };
-                    const cut = try Refusals.scope(self, a, &value, root, .{});
-                    if (turn_verdict.Verdict.plan(cut, .reopen) == .abandons)
-                        return Refusals.abandonRoot(self, a, value, saved.value);
+            if (try rootOperation(self, a, value)) |held| {
+                var saved = held;
+                defer saved.deinit();
+                const root: turn_verdict.Turn = .{ .root = &saved.value };
+                const cut = try Refusals.scope(self, a, &value, root, .{});
+                switch (turn_verdict.Verdict.plan(cut, .reopen)) {
+                    .abandons => return Refusals.abandonRoot(self, a, value, saved.value),
+                    .blocks => {
+                        runnableRemove(self, id);
+                        return .progressed;
+                    },
+                    .runs, .retries => {},
                 }
             }
             if (self.active) |active| {

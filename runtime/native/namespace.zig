@@ -808,8 +808,13 @@ pub const Namespace = struct {
     }
 
     pub fn stageHold(self: *Namespace, task: [16]u8) !void {
+        if (self.hasHold(task)) return;
         if (!self.store.transaction and self.store.batch == null) {
             try self.held_tasks.put(self.allocator, task, {});
+            return;
+        }
+        if (!self.store.transaction) {
+            try self.staged_holds.append(self.allocator, task);
             return;
         }
         if (self.holds_epoch != self.store.transition_epoch) {
@@ -833,10 +838,16 @@ pub const Namespace = struct {
             self.accounts.remove(self.allocator, task);
             return;
         }
+        if (!self.store.transaction) {
+            for (self.staged_evicts.items) |held| if (std.mem.eql(u8, &held, &task)) return;
+            try self.staged_evicts.append(self.allocator, task);
+            return;
+        }
         if (self.evicts_epoch != self.store.transition_epoch) {
             self.pending_evicts.clearRetainingCapacity();
             self.evicts_epoch = self.store.transition_epoch;
         }
+        for (self.pending_evicts.items) |held| if (std.mem.eql(u8, &held, &task)) return;
         try self.pending_evicts.append(self.allocator, task);
     }
 

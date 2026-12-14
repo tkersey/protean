@@ -435,6 +435,10 @@ pub fn Service(comptime Types: type) type {
             const domain = @import("tasks/scheduling.zig").Operations(Types, Self);
             return domain.waiting(self, subject);
         }
+        pub fn shutdownWaiting(self: *Self) bool {
+            const domain = @import("tasks/scheduling.zig").Operations(Types, Self);
+            return domain.shutdownWaiting(self);
+        }
         pub fn certify(self: *Self) !bool {
             const owner = self.certifier orelse return false;
             if (self.namespace.store.fenced) return false;

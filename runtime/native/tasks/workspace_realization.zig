@@ -10,6 +10,7 @@ const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
 const task_types = @import("types.zig");
+const turn_verdict = @import("turn_verdict.zig");
 const Admission = task_types.Admission;
 const ControllerRuntimeCut = task_types.ControllerRuntimeCut;
 const SelectedRuntime = task_types.SelectedRuntime;
@@ -239,6 +240,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try Observations.requireRuntimePolicy(self, a, task_id, work.value.runtime);
             if (command.level == .guest_cut and work.value.outer_operation != null)
                 return error.GuestCutUnavailable;
+            if (work.value.outer_operation) |pending| if (work.value.cancellation != null and
+                !work.value.cancellation_applied and
+                !try turn_verdict.pendingCancel(store(self), a, pending))
+                return error.GuestCutUnavailable;
             try Refusals.requireWorkReady(self, &work.value);
             try Refusals.admit(self, a, &parent.value, .{ .work = &work.value }, .{});
             const driver = try workspaceResident(self, a, work.value);
@@ -325,7 +330,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             refused: evaluator.Driver.Refused,
         ) anyerror {
             const subject: workspace.Subject = .{ .task = work.task, .work = work.id };
-            _ = try Refusals.refuseCut(self, a, subject, refused, false, .{
+            const outcome = try Refusals.refuseCut(self, a, subject, refused, false, .{
                 .work = work,
                 .preserve_schedule = true,
             });
@@ -334,8 +339,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var updated = try self.workspaceWork(a, work.task, work.id);
             defer updated.deinit();
             const scoped =
-                try Refusals.current(self, parent.value, .{ .work = &updated.value }, .{});
-            Refusals.recordRefusal(self, scoped, updated.value.cut orelse scoped.record);
+                try Refusals.current(self, a, parent.value, .{ .work = &updated.value }, .{});
+            Refusals.recordRefusal(self, scoped, outcome.record);
             return refused.cause();
         }
         pub fn controllerRuntimeAt(
@@ -1123,7 +1128,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !realization.Input {
             const work = view.work.value;
             const driver = try workspaceResident(self, a, work);
-            if (driver.attemptOpen()) return error.GuestCutUnavailable;
+            if (driver.hasActiveAttempt()) return error.GuestCutUnavailable;
             const provenance = runtimeProvenance(work);
             var program = try self.workspaceProgram(a, work.task, work.program);
             defer program.deinit();
@@ -1344,7 +1349,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             eligible: Eligibility,
         ) !realization.Input {
             const root = try resident(self, a, view.parent.value);
-            if (root.attemptOpen()) return error.GuestCutUnavailable;
+            if (root.hasActiveAttempt()) return error.GuestCutUnavailable;
             const provenance = rootProvenance(view.parent.value);
             const image = try store(self).objectContent(a, view.image, null);
             errdefer a.free(image.bytes);

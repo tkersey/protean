@@ -27009,14 +27009,15 @@ fn verifyAbandonedControlFlushed(
 ) !void {
     const before = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expect(before.cut != null);
-    for (0..8) |_| {
+    for (0..16) |_| {
         _ = try service.pump(a);
+        if (holdsTurn(service, task, id)) break;
         const now = (try service.workspaceWork(a, task, id)).value;
         if (now.outer_operation) |pending| {
             if (!contracts.eql(pending.capsule, before.outer_operation.?.capsule)) break;
         }
     }
-    _ = try service.pump(a);
+    try std.testing.expect(holdsTurn(service, task, id));
     try service.park(a);
     const flushed = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expectEqual(null, flushed.cut);
@@ -27309,12 +27310,21 @@ fn verifyCancelAbandonAfterReopen(
     defer refusals.* = .{};
     refusals.* = .{ .err = error.InvalidInput, .site = .advance, .times = 1 };
     try controlWork(service, a, task, id, .{ .cancel = .{ .bytes = "reopen-abandon" } }, "rc-cxl");
-    try std.testing.expectEqual(@as(u32, 1), refusals.fired);
+    try std.testing.expectEqual(@as(u32, 0), refusals.fired);
     const after = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expectEqual(reopened.execution_revision + 1, after.execution_revision);
     try std.testing.expectEqual(null, after.outer_operation);
     try std.testing.expectEqual(null, after.cut);
     try std.testing.expect(!after.cancellation_applied);
+    try service.validateWorkspace(a, task);
+    for (0..8) |_| {
+        _ = try service.pump(a);
+        if (refusals.fired != 0) break;
+    }
+    try std.testing.expectEqual(@as(u32, 1), refusals.fired);
+    const blocked = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    try std.testing.expect(blocked.cut != null and blocked.cut.?.cancel);
     try service.validateWorkspace(a, task);
     const archive = try std.fmt.allocPrint(a, "{s}-reopen-cancel-abandon.tar", .{fixture.path});
     _ = try service.exportCheckpoint(a, task, archive);
@@ -27603,9 +27613,71 @@ fn requestCutPreservesParkedAndRejectsForgedHold(fixture: anytype) !void {
     try std.testing.expectEqual(.parked, after.schedule);
     try std.testing.expectEqual(null, after.blocker);
     try std.testing.expect(after.cut != null);
+    try std.testing.expect(service.runnableWaits(.{ .task = task, .work = id }));
     try service.validateWorkspace(a, task);
 }
 
 test "T-m6 work request_cut refusal preserves parked schedule and reports structured rejection" {
     try withContextOwner(requestCutPreservesParkedAndRejectsForgedHold);
+}
+
+fn cancellingParkedRequestCutCountsAndPaces(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile = profile;
+    }
+    const task = owned.validated.task;
+    try settleValidation(service, a, owned.held);
+    const spinning = try spinProgram(service, a, owned.validated);
+    const seed = try service.workspaceStart(
+        a,
+        "rc-cxl-seed",
+        task,
+        spinning.program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const id = seed.receipt.workspace.?;
+    const started = (try service.workspaceWork(a, task, id)).value;
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .times = 1 };
+    try controlWork(service, a, task, id, .{ .cancel = .{ .bytes = "stop-work" } }, "rc-cxl");
+    const cancelled = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(cancelled.cancellation != null and !cancelled.cancellation_applied);
+    try controlWork(service, a, task, id, .park, "rc-cxl-park");
+    const parked = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.parked, parked.schedule);
+    try std.testing.expect(service.runnableWaits(.{ .task = task, .work = id }));
+    try awaitWorkRetry(service, parked);
+    refusals.* = .{ .err = error.OutOfMemory, .site = .capsule, .times = 1 };
+    const reply = try service.workspaceCommand(a, "rc-cxl-oom", task, .{
+        .work = .{ .request_cut = .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = parked.execution_revision,
+                .control_revision = parked.control_revision,
+            },
+            .level = .guest_cut,
+        } },
+    });
+    try std.testing.expectEqual(.rejected, reply.disposition);
+    try std.testing.expect(
+        std.mem.indexOf(u8, reply.observation_json.bytes, "\"error\":\"OutOfMemory\"") != null,
+    );
+    const after = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(started.execution_revision, after.execution_revision);
+    try std.testing.expectEqual(.parked, after.schedule);
+    try std.testing.expect(after.cut != null and after.cut.?.cancel);
+    try std.testing.expectEqual(@as(u32, 2), after.cut.?.refusals);
+    try std.testing.expect(service.runnableWaits(.{ .task = task, .work = id }));
+    try service.validateWorkspace(a, task);
+}
+
+test "T-m6 cancelling parked work request_cut counts refusal and preserves schedule" {
+    try withContextOwner(cancellingParkedRequestCutCountsAndPaces);
 }
