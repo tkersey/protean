@@ -30,7 +30,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Controller = @import("controller_state.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
-        const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
         const Access = @import("workspace_access.zig").Operations(Types, Self);
         const Execution = @import("workspace_execution.zig").Operations(Types, Self);
@@ -286,10 +285,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Admission {
             var value = initial;
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
-            if (command == .park) try Scheduling.ensureParkPacingCapacity(
-                self,
-                .{ .task = value.task, .work = value.id },
-            );
             value.control_revision = try std.math.add(u64, value.control_revision, 1);
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
             var rearmed: ?occurrence.Occurrence = null;
@@ -467,10 +462,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             command: workspace.Command,
         ) !@import("turn_verdict.zig").Verdict {
             if (command == .park) return .runs;
-            return Refusals.admit(self, a, parent, .{ .work = value }, .{
-                .cancel_command = command == .cancel or command == .cancel_unknown,
+            const cancel = command == .cancel or command == .cancel_unknown;
+            const verdict = try Refusals.admit(self, a, parent, .{ .work = value }, .{
+                .cancel_command = cancel,
                 .cancel_unknown = command == .cancel_unknown,
             });
+            if (cancel and verdict != .abandons) try Refusals.requireWorkReady(self, value);
+            return verdict;
         }
         pub fn workspaceControl(
             self: *Self,

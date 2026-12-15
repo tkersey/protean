@@ -175,6 +175,48 @@ pub const Work = struct {
     }
 };
 pub const Runnable = struct { subject: workspace.Subject, until: i96 = 0 };
+pub const RunnableQueue = struct {
+    const Rows = std.MultiArrayList(Runnable);
+    rows: Rows = .empty,
+    len: usize = 0,
+    pub fn deinit(self: *RunnableQueue, a: std.mem.Allocator) void {
+        self.rows.deinit(a);
+    }
+    pub fn items(self: *const RunnableQueue, comptime field: Rows.Field) []@FieldType(
+        Runnable,
+        @tagName(field),
+    ) {
+        return self.rows.items(field)[0..self.len];
+    }
+    pub fn ensureUnusedCapacity(self: *RunnableQueue, a: std.mem.Allocator, n: usize) !void {
+        try self.rows.ensureUnusedCapacity(a, n);
+    }
+    pub fn append(self: *RunnableQueue, a: std.mem.Allocator, entry: Runnable) !void {
+        try self.ensureUnusedCapacity(a, 1);
+        self.appendAssumeCapacity(entry);
+    }
+    pub fn appendAssumeCapacity(self: *RunnableQueue, entry: Runnable) void {
+        if (self.len == self.rows.len) {
+            self.rows.appendAssumeCapacity(entry);
+        } else {
+            self.rows.appendAssumeCapacity(self.rows.get(self.len));
+            self.rows.set(self.len, entry);
+        }
+        self.len += 1;
+    }
+    pub fn find(self: *const RunnableQueue, subject: workspace.Subject, start: usize) ?usize {
+        for (self.rows.items(.subject)[start..], start..) |item, i| {
+            if (contracts.eql(item, subject)) return i;
+        }
+        return null;
+    }
+    pub fn expireParked(self: *RunnableQueue, at: i96) void {
+        var i = self.len;
+        while (i < self.rows.len) {
+            if (self.rows.items(.until)[i] <= at) self.rows.swapRemove(i) else i += 1;
+        }
+    }
+};
 pub const Scheduling = struct {
     resident_releases: u64 = 0,
     resident_opens: u64 = 0,
@@ -184,7 +226,6 @@ pub const Scheduling = struct {
     refusal_epoch: u64 = 0,
     recorded_epoch: u64 = 0,
     retained_epoch: u64 = 0,
-    paced: std.ArrayList(Runnable) = .empty,
 };
 pub const attempts_count_default: u32 = 32;
 pub const attempts_bytes_default: u64 = 512 * 1024 * 1024;
@@ -948,7 +989,7 @@ pub const PlacementPending = struct {
 };
 
 pub const PlacementJob = struct {
-    task: state.TaskId,
+    subject: PlacementSubject,
     id: state.Digest,
     kind: PlacementKind,
     job: *@import("../placement_job.zig").Job,

@@ -200,9 +200,12 @@ pub const Job = struct {
         self.result = self.exchange();
         self.finished.store(true, .release);
     }
-    pub fn deinit(self: *Job) void {
+    pub fn stop(self: *Job) void {
         self.cancelled.store(true, .release);
         self.future.await(self.io);
+    }
+    pub fn deinit(self: *Job) void {
+        self.stop();
         self.slot.release();
         if (self.result) |result| switch (result) {
             .report => |bytes| self.allocator.free(bytes),

@@ -57,8 +57,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return subjectAdd(self, .{ .task = id });
         }
         pub fn subjectAdd(self: *Self, subject: workspace.Subject) !void {
-            for (self.runnable.items(.subject)) |item| if (contracts.eql(item, subject)) return;
-            try self.runnable.ensureUnusedCapacity(self.allocator, 1);
+            if (self.runnable.find(subject, 0)) |i| {
+                if (i < self.runnable.len) return;
+            } else try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             subjectAppendAssumeCapacity(self, subject);
         }
         pub fn subjectAddAssumeCapacity(self: *Self, subject: workspace.Subject) void {
@@ -69,16 +70,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             subjectAppendAssumeCapacity(self, .{ .task = id });
         }
         fn subjectAppendAssumeCapacity(self: *Self, subject: workspace.Subject) void {
-            const entry: task_types.Runnable = .{
-                .subject = subject,
-                .until = takePaced(self, subject),
-            };
+            const queue = &self.runnable;
+            var entry: task_types.Runnable = .{ .subject = subject };
+            if (queue.find(subject, queue.len)) |i| {
+                const until = queue.rows.items(.until)[i];
+                if (until > now(self)) entry.until = until;
+                queue.rows.swapRemove(i);
+            }
             if (self.runnable_cursor == 0) {
-                self.runnable.appendAssumeCapacity(entry);
+                queue.appendAssumeCapacity(entry);
             } else {
                 // Insert immediately before the logical head, preserving that
                 // head's position after insertion. New work is always last.
-                self.runnable.insertAssumeCapacity(self.runnable_cursor, entry);
+                queue.rows.insertAssumeCapacity(self.runnable_cursor, entry);
+                queue.len += 1;
                 self.runnable_cursor += 1;
             }
         }
@@ -104,83 +109,61 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn runnableRemove(self: *Self, id: state.TaskId) void {
             subjectRemove(self, .{ .task = id });
         }
-        pub fn ensurePacingCapacity(self: *Self, subject: workspace.Subject) !void {
-            if (runnableIndex(self, subject) != null) return;
-            for (self.scheduling.paced.items) |entry|
-                if (contracts.eql(entry.subject, subject)) return;
-            try self.scheduling.paced.ensureUnusedCapacity(self.allocator, 1);
+        pub fn reserveWait(self: *Self, subject: workspace.Subject) !bool {
+            const queue = &self.runnable;
+            queue.expireParked(now(self));
+            if (queue.find(subject, 0) != null) return false;
+            try queue.rows.append(self.allocator, .{ .subject = subject });
+            return true;
         }
-        pub fn ensureParkPacingCapacity(self: *Self, subject: workspace.Subject) !void {
-            if (!waiting(self, subject)) return;
-            for (self.scheduling.paced.items) |entry|
-                if (contracts.eql(entry.subject, subject)) return;
-            try self.scheduling.paced.ensureUnusedCapacity(self.allocator, 1);
-        }
-        fn takePaced(self: *Self, subject: workspace.Subject) i96 {
-            for (self.scheduling.paced.items, 0..) |entry, i| {
-                if (!contracts.eql(entry.subject, subject)) continue;
-                _ = self.scheduling.paced.swapRemove(i);
-                return if (now(self) < entry.until) entry.until else 0;
-            }
-            return 0;
-        }
-        fn setPaced(self: *Self, subject: workspace.Subject, until: i96) void {
-            for (self.scheduling.paced.items) |*entry| {
-                if (contracts.eql(entry.subject, subject)) {
-                    entry.until = until;
-                    return;
-                }
-            }
-            if (self.scheduling.paced.items.len < self.scheduling.paced.capacity)
-                self.scheduling.paced.appendAssumeCapacity(.{ .subject = subject, .until = until });
-        }
-        fn removePaced(self: *Self, subject: workspace.Subject) void {
-            for (self.scheduling.paced.items, 0..) |entry, i| {
-                if (!contracts.eql(entry.subject, subject)) continue;
-                _ = self.scheduling.paced.swapRemove(i);
-                return;
-            }
+        pub fn parkAll(self: *Self) void {
+            self.runnable.len = 0;
+            self.runnable.expireParked(now(self));
+            self.runnable_cursor = 0;
+            self.resident_turns = 0;
         }
         pub fn subjectRemove(self: *Self, subject: workspace.Subject) void {
-            for (self.runnable.items(.subject), 0..) |item, i| if (contracts.eql(item, subject)) {
-                const until = self.runnable.items(.until)[i];
-                _ = self.runnable.orderedRemove(i);
-                if (i < self.runnable_cursor) self.runnable_cursor -= 1;
-                if (self.runnable_cursor == self.runnable.len) self.runnable_cursor = 0;
-                if (until > now(self)) setPaced(self, subject, until);
-                return;
-            };
+            const queue = &self.runnable;
+            const i = queue.find(subject, 0) orelse return;
+            if (i >= queue.len) return;
+            const until = queue.items(.until)[i];
+            queue.rows.orderedRemove(i);
+            queue.len -= 1;
+            if (i < self.runnable_cursor) self.runnable_cursor -= 1;
+            if (self.runnable_cursor == queue.len) self.runnable_cursor = 0;
+            if (until != 0 and until > now(self)) {
+                queue.rows.appendAssumeCapacity(.{ .subject = subject, .until = until });
+            }
         }
         pub fn waiting(self: *Self, subject: workspace.Subject) bool {
-            if (runnableIndex(self, subject)) |index| return waitingAt(self, index);
-            for (self.scheduling.paced.items, 0..) |entry, i| {
-                if (!contracts.eql(entry.subject, subject)) continue;
-                if (now(self) < entry.until) return true;
-                _ = self.scheduling.paced.swapRemove(i);
-                return false;
-            }
-            return false;
+            const i = self.runnable.find(subject, 0) orelse return false;
+            return waitingAt(self, i);
         }
         fn waitingAt(self: *Self, index: usize) bool {
-            const until = &self.runnable.items(.until)[index];
-            if (until.* == 0) return false;
-            if (now(self) < until.*) return true;
-            until.* = 0;
+            const until = self.runnable.rows.items(.until)[index];
+            if (until == 0) return false;
+            if (now(self) < until) return true;
+            clearWait(self, index);
             return false;
+        }
+        fn clearWait(self: *Self, index: usize) void {
+            const queue = &self.runnable;
+            if (index < queue.len) {
+                queue.items(.until)[index] = 0;
+            } else queue.rows.swapRemove(index);
         }
         pub fn pace(self: *Self, subject: workspace.Subject, refusals: u32) void {
             const step: u6 = @intCast((refusals -| 1) % turn_verdict.retries);
             const base: i96 = 100 * std.time.ns_per_ms;
             const wait = @min(5 * std.time.ns_per_s, base << step);
             const until = now(self) + wait;
-            if (runnableIndex(self, subject)) |index| {
-                self.runnable.items(.until)[index] = until;
-                removePaced(self, subject);
-            } else setPaced(self, subject, until);
+            const queue = &self.runnable;
+            if (queue.find(subject, 0)) |index| {
+                queue.rows.items(.until)[index] = until;
+            } else queue.rows.appendAssumeCapacity(.{ .subject = subject, .until = until });
         }
         pub fn unpace(self: *Self, subject: workspace.Subject) void {
-            if (runnableIndex(self, subject)) |index| self.runnable.items(.until)[index] = 0;
-            removePaced(self, subject);
+            if (self.runnable.find(subject, 0)) |i| clearWait(self, i);
         }
         pub fn shutdownWaiting(self: *Self) bool {
             for (self.runnable.items(.subject), 0..) |id, index| {
@@ -188,12 +171,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     self.verifying(id) or waitingAt(self, index)) return true;
             }
             return false;
-        }
-        fn runnableIndex(self: *Self, subject: workspace.Subject) ?usize {
-            for (self.runnable.items(.subject), 0..) |item, index| {
-                if (contracts.eql(item, subject)) return index;
-            }
-            return null;
         }
         fn now(self: *Self) i96 {
             return std.Io.Clock.awake.now(self.io).nanoseconds;

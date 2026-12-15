@@ -71,7 +71,7 @@ pub fn Service(comptime Types: type) type {
         residents: task_types.Residents = .{},
         /// Only this process's explicit admissions/resumes are runnable. Merely
         /// opening a namespace never resumes a persisted task.
-        runnable: std.MultiArrayList(task_types.Runnable) = .empty,
+        runnable: task_types.RunnableQueue = .{},
         /// Logical queue order is items[cursor..] followed by items[0..cursor].
         /// Advancing a turn must not move every remaining ID.
         runnable_cursor: usize = 0,

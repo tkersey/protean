@@ -758,19 +758,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!std.meta.eql(saved.value.owner, site)) return error.CustodyNotLocal;
             if (saved.value.decision != null or saved.value.cancelled) return;
             try self.placement_pending.ensureUnusedCapacity(self.allocator, 1);
-            if (self.placement_job) |running| if (running.kind == .move and
-                std.meta.eql(running.id, transfer))
-            {
-                running.job.deinit();
-                self.placement_job = null;
-            };
-            var i: usize = 0;
-            while (i < self.placement_pending.items.len) {
-                const pending = self.placement_pending.items[i];
-                if (pending.kind == .move and std.meta.eql(pending.id, transfer)) {
-                    _ = self.placement_pending.orderedRemove(i);
-                } else i += 1;
-            }
+            const joined = try Transport.joinMove(self, a, saved.value.subject, transfer);
             var custody = try journal.custody(store(self), a, saved.value.subject);
             defer if (custody) |*value| value.deinit();
             const same_transfer =
@@ -796,6 +784,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             try store(self).putRecord(p.Move, "placement_move", transfer, task_id, saved.value);
             try self.namespace.commit("placement.withdraw-requested");
+            if (joined) Transport.releasePlacementJob(self);
+            var i: usize = 0;
+            while (i < self.placement_pending.items.len) {
+                const pending = self.placement_pending.items[i];
+                if (pending.kind == .move and std.meta.eql(pending.id, transfer)) {
+                    _ = self.placement_pending.orderedRemove(i);
+                } else i += 1;
+            }
             self.rechecks.retire(self.allocator, transfer);
             if (offered and saved.value.decision == null) placementQueue(self, .{
                 .subject = saved.value.subject,

@@ -220,10 +220,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
         }
         fn retireParked(self: *Self, index: usize) !void {
+            const active = self.residents.entries[index].active;
+            const discard = store(self).fenced or active.turn != null;
+            try endParked(self, index, if (discard) .discard else .retire);
+        }
+        fn endParked(self: *Self, index: usize, teardown: evaluator.Teardown) !void {
             const parked = self.residents.entries[index].active;
             std.debug.assert(parked.root_control == null);
             self.scheduling.resident_releases +|= 1;
-            const teardown: evaluator.Teardown = if (parked.turn != null) .discard else .retire;
             parked.driver.end(teardown) catch |err| {
                 if (parked.driver.live()) return err;
                 if (parked.turn) |turn| self.allocator.free(turn.control);
@@ -354,14 +358,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const parked = self.residents.entries[index].active;
             if (parked.driver.attemptOpen()) if (parked.driver.slotKey()) |key| {
                 if (hasSlotKey(before, key) and !hasSlotKey(after, key))
-                    try retireParked(self, index);
+                    try endParked(self, index, .discard);
             };
         }
         pub fn discardSubject(self: *Self, subject: workspace.Subject) !void {
             if (self.active) |active| if (task_types.owns(active, subject))
                 return endActive(self, .discard);
             const index = self.residents.owner(subject) orelse return;
-            try retireParked(self, index);
+            try endParked(self, index, .discard);
         }
         pub fn resident(self: *Self, a: std.mem.Allocator, value: state.Task) !*evaluator.Root {
             try compatible(self, value);
@@ -542,7 +546,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             if (self.owns_roots) try self.roots.close();
             self.runnable.deinit(self.allocator);
-            self.scheduling.paced.deinit(self.allocator);
             self.placement_pending.deinit(self.allocator);
             self.owned.deinit(self.allocator);
             self.checked_workspace_programs.deinit(self.allocator);
@@ -587,10 +590,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try event(self, &value, .parked, "{}");
                 try persist(self, a, value, previous, "task.park", .preserve);
             }
-            self.runnable.clearRetainingCapacity();
-            self.scheduling.paced.clearRetainingCapacity();
-            self.runnable_cursor = 0;
-            self.resident_turns = 0;
+            @import("scheduling.zig").Operations(Types, Self).parkAll(self);
             try retireAll(self, a);
         }
     };

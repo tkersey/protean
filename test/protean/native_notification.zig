@@ -280,6 +280,7 @@ fn notificationCustody(initial: Environment, child: bool) !void {
     owner.env.profile.placement = &source_config;
     destination_env.profile.placement = &destination_config;
     try placementGateTrace(&owner, destination_env, subject);
+    if (child) try joinPlacementDecision(&owner, destination_env, subject);
     try notificationTransfers(&owner, destination_env, subject);
 }
 
@@ -326,7 +327,7 @@ fn placementGateTrace(
     try std.testing.expectEqual(2, probe.calls);
     try std.testing.expectEqualDeep(head, owner.namespace.store.head);
     try std.testing.expectEqual(null, try owner.service.placementStatus(env.frame, subject));
-    try queueGatePlacement(env, &owner.service, subject);
+    try queuePlacement(env, &owner.service, subject, "gate-move", "gate-transfer");
     try std.testing.expectEqual(1, owner.service.placement_pending.items.len);
     probe.identity = owner.service.placement_pending.items[0].id;
     _ = try owner.service.pump(env.frame);
@@ -366,14 +367,16 @@ fn expectHeldPlacement(
     }));
 }
 
-fn queueGatePlacement(
+fn queuePlacement(
     env: Environment,
     service: *native.tasks.Service(Types),
     subject: native.placement.Subject,
+    label: []const u8,
+    operation: []const u8,
 ) !void {
-    const reply = try service.workspaceCommand(env.frame, "gate-move", subject.task, .{
+    const reply = try service.workspaceCommand(env.frame, label, subject.task, .{
         .placement = .{ .move = .{
-            .operation = .{ .bytes = "gate-transfer" },
+            .operation = .{ .bytes = operation },
             .subject = if (subject.work) |work| .{ .work = .{
                 .kind = .work,
                 .id = .{ .bytes = try std.fmt.allocPrint(env.frame, "{s}", .{
@@ -385,6 +388,81 @@ fn queueGatePlacement(
         } },
     });
     try std.testing.expect(reply.disposition != .rejected);
+}
+
+fn joinPlacementDecision(
+    owner: *NotificationHistoryOwner,
+    destination: Environment,
+    subject: native.placement.Subject,
+) !void {
+    const service = &owner.service;
+    const a = owner.env.frame;
+    const exposed = try service.submit(a, "independent", .{ .inspect = {} });
+    const task = exposed.receipt.task;
+    try queuePlacement(owner.env, service, subject, "live-move", "live-transfer");
+    try std.testing.expectEqual(.progressed, try service.pump(a));
+    const running = service.placement_job orelse return error.MissingJob;
+    const frozen = (try service.placementStatus(a, subject)).?;
+    const offer = frozen.offer.?;
+    const p = native.placement;
+    const intent = offer.value.intent;
+    const refusal = try p.sign(p.Decision, a, destination.profile.placement.?.signing_key, .{
+        .transfer = intent.transfer,
+        .offer_digest = try p.digest(p.Offer, a, offer.value),
+        .source = intent.source,
+        .destination = intent.destination,
+        .epoch = try std.math.add(u64, intent.epoch, 1),
+        .verdict = .{ .refused = .withdrawn },
+    });
+    const job = running.job;
+    job.future.await(job.io);
+    try std.testing.expect(job.finished.load(.acquire));
+    try std.testing.expect(job.received == null);
+    job.received = try receivedNotice(owner, destination, task, intent.destination);
+    job.result = .{ .decision = refusal };
+    try std.testing.expect(!try service.certifier.?.suspected(.{ .task = task }));
+    try service.placementApplyDecision(a, subject, refusal);
+    try service.placementWithdraw(a, subject.task, running.id);
+    try std.testing.expect(service.placement_job == null);
+    try std.testing.expectEqual(0, service.placement_pending.items.len);
+    try owner.close();
+    try owner.open();
+    try std.testing.expect(try service.certifier.?.suspected(.{ .task = task }));
+    var saved = try readGateMove(owner, subject.task, running.id);
+    defer saved.deinit();
+    try std.testing.expectEqualDeep(refusal, saved.value.decision.?);
+}
+
+fn receivedNotice(
+    owner: *NotificationHistoryOwner,
+    destination: Environment,
+    task: [16]u8,
+    site: native.placement.Site,
+) ![]u8 {
+    const p = native.placement;
+    const pair: native.certification.Pair = .{
+        .artifact = @splat(73),
+        .compiler = @splat(63),
+        .code = @splat(66),
+    };
+    try owner.namespace.store.begin();
+    defer owner.namespace.store.rollback();
+    try owner.service.certifier.?.settle(.{ .task = task }, 1, .{
+        .pair = pair,
+        .attempt = null,
+    }, owner.service.roots.source(), null);
+    try owner.namespace.commit("test.unchecked");
+    const rows = try owner.env.frame.alloc(native.testing.state.ArchiveFence, 1);
+    rows[0] = .{
+        .pair = .{ .artifact = pair.artifact, .compiler = pair.compiler, .code = pair.code },
+        .witness = .{ .issuer = 11, .sequence = 8, .step = 2, .field = 1 },
+    };
+    const key = destination.profile.placement.?.signing_key;
+    const notice = try p.sign(p.Notice, owner.env.frame, key, .{
+        .site = site,
+        .fences = .{ .items = rows },
+    });
+    return contracts.encodeOwned(p.Signed(p.Notice), owner.service.allocator, notice);
 }
 
 fn readGateMove(

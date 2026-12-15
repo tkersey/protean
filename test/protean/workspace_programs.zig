@@ -5603,6 +5603,44 @@ fn refusedPackagedCancel(fixture: anytype) !void {
     try std.testing.expectEqual(1, refusals.fired);
     try service.validateWorkspace(a, task);
     try cancelUnsuspendedWork(service, a, validated);
+    try delegatedRefusalWait(service, a, validated);
+}
+
+fn holdWorkRetry(service: anytype, work: native.workspace.Work) !void {
+    const key: native.workspace.Subject = .{ .task = work.task, .work = work.id };
+    for (service.runnable.items(.subject), service.runnable.items(.until)) |subject, *until| {
+        if (!contracts.eql(subject, key)) continue;
+        try std.testing.expect(until.* != 0);
+        until.* = std.Io.Clock.awake.now(service.io).nanoseconds + 60 * std.time.ns_per_s;
+        return;
+    }
+    return error.MissingRunnable;
+}
+
+fn delegatedRefusalWait(service: anytype, a: std.mem.Allocator, validated: anytype) !void {
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "delegate-wait")).id;
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+    try pumpQuantum(service, a, task, id, "before-delegate", 65536);
+    const refused = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(1, refusals.fired);
+    try holdWorkRetry(service, refused);
+    try controlWork(
+        service,
+        a,
+        task,
+        id,
+        .{ .delegate = .{ .continuation = .explicit_only } },
+        "explicit-delegate",
+    );
+    try std.testing.expect(service.runnableWaits(.{ .task = task, .work = id }));
+    try std.testing.expectError(
+        error.Overloaded,
+        pumpQuantum(service, a, task, id, "delegated-early", 65536),
+    );
+    try service.validateWorkspace(a, task);
 }
 
 fn cancelUnsuspendedWork(service: anytype, a: std.mem.Allocator, validated: anytype) !void {
@@ -5632,6 +5670,21 @@ fn cancelUnsuspendedWork(service: anytype, a: std.mem.Allocator, validated: anyt
     try std.testing.expect(row.outer_operation == null and row.cut == null);
     try std.testing.expect(row.cancellation != null and !row.cancellation_applied);
     try std.testing.expectEqual(.queued, row.schedule);
+    try service.validateWorkspace(a, task);
+    refusals.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+    try pumpQuantum(service, a, task, id, "refuse-cancel", 65536);
+    const held = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(1, refusals.fired);
+    try std.testing.expect(held.cut.?.cancel);
+    try holdWorkRetry(service, held);
+    const cancel = native.workspace.Command{ .cancel = .{ .bytes = "stop" } };
+    try std.testing.expectError(
+        error.Overloaded,
+        controlWork(service, a, task, id, cancel, "cancel-again"),
+    );
+    const after = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(held.control_revision, after.control_revision);
+    try std.testing.expectEqual(held.execution_revision, after.execution_revision);
     try service.validateWorkspace(a, task);
 }
 

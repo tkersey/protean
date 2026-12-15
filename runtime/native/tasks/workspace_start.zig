@@ -595,20 +595,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (start.preparation != null) return Refusals.refuseFirst(self, refused);
             return Refusals.refuseRequest(self, refused);
         }
-        fn openStartedDriver(
-            self: *Self,
-            a: std.mem.Allocator,
-            start: WorkspaceStartAdmission,
-            parent: *state.Task,
-            id: state.Digest,
-            image: storage.Content,
-            execution: evaluator.Execution,
-        ) !*evaluator.Driver {
-            const epoch = self.scheduling.retained_epoch;
-            const driver = try workspaceStartDriver(self, a, start, id, image, execution);
-            try Refusals.syncParent(self, a, parent, epoch);
-            return driver;
-        }
         fn workspacePublishStartedDriver(
             self: *Self,
             a: std.mem.Allocator,
@@ -626,7 +612,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const subject: evaluator.Subject = .{ .task = start.task_id, .work = id };
             const execution = self.execution(subject, start_revision);
             var latest = parent;
-            const driver = try openStartedDriver(self, a, start, &latest, id, image, execution);
+            const driver = try workspaceStartDriver(self, a, start, id, image, execution);
             const fallback = Refusals.guardPublication(self);
             errdefer fallback.failed();
             const native_started = std.Io.Clock.awake.now(self.io);
@@ -779,6 +765,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const image =
                 try store(self).objectContent(a, artifact.value.description.image, null);
             defer a.free(image.bytes);
+            try self.runnable.ensureUnusedCapacity(self.allocator, 1);
+            const epoch = self.scheduling.retained_epoch;
+            try Lifecycle.shelve(self, a);
+            try Refusals.syncParent(self, a, &parent.value, epoch);
             const trial_view = if (start.trial != .none)
                 try controllerView(self, a, parent.value)
             else
@@ -787,8 +777,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a.free(view.bytes);
                 freeControllerViewWorks(a, view.works);
             };
-            try self.runnable.ensureUnusedCapacity(self.allocator, 1);
-            try Lifecycle.shelve(self, a);
             const id = workIdentity(self, start, request);
             const heads = if (start.observer != null)
                 try observerHeadsAfter(

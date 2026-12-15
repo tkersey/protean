@@ -639,6 +639,28 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try placementApplyDecision(self, a, subject, decision);
             return decision;
         }
+        fn completeMove(
+            self: *Self,
+            a: std.mem.Allocator,
+            subject: @import("../placement.zig").Subject,
+            signed: @import("../placement.zig").Signed(@import("../placement.zig").Decision),
+        ) !void {
+            const p = @import("../placement.zig");
+            const id = signed.value.transfer;
+            var saved = try record(self, p.Move, a, "placement_move", id, subject.task);
+            defer saved.deinit();
+            if (!contracts.eql(saved.value.owner, signed.value.source) or
+                !contracts.eql(saved.value.subject, subject) or saved.value.cancelled)
+                return error.InvalidTransfer;
+            if (saved.value.decision) |prior| {
+                if (!contracts.eql(prior, signed)) return error.OperationConflict;
+                return;
+            }
+            saved.value.decision = signed;
+            saved.value.last_error = null;
+            saved.value.last_error_reason = null;
+            try store(self).putRecord(p.Move, "placement_move", id, subject.task, saved.value);
+        }
         pub fn placementApplyDecision(
             self: *Self,
             a: std.mem.Allocator,
@@ -652,17 +674,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.InvalidTransfer;
             defer saved.deinit();
             const result = try saved.value.decided(a, signed);
-            if (std.meta.eql(result, saved.value))
-                return retirePlacementFiles(self, a, signed);
+            const joined = try Transport.joinMove(self, a, subject, signed.value.transfer);
+            const changed = saved.value.decision == null;
+            if (!changed and !joined) return retirePlacementFiles(self, a, signed);
             try store(self).begin();
             defer store(self).rollback();
-            if (self.certifier) |owner| try @import("../adaptive_transfer.zig").closeEscrow(
-                owner,
-                saved.value.intent.?,
-                if (signed.value.verdict == .refused) .restore else .surrender,
-            );
-            try journal.putCustody(store(self), a, result);
+            if (joined) try completeMove(self, a, subject, signed);
+            if (changed) {
+                if (self.certifier) |owner| try @import("../adaptive_transfer.zig").closeEscrow(
+                    owner,
+                    saved.value.intent.?,
+                    if (signed.value.verdict == .refused) .restore else .surrender,
+                );
+                try journal.putCustody(store(self), a, result);
+            }
             try self.namespace.commit("placement.decision");
+            if (joined) Transport.releasePlacementJob(self);
             try retirePlacementFiles(self, a, signed);
             // Refusal releases custody but does not override a user's parked
             // state or implicitly select the next execution action.

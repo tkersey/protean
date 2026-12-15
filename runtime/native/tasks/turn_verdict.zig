@@ -1603,7 +1603,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Outcome {
             const subject = turn.subject(parent.id);
             const persists = turn != .work;
-            if (v == .retries or v == .runs) try Scheduling.ensurePacingCapacity(self, subject);
+            const reserved = (v == .retries or v == .runs) and
+                try Scheduling.reserveWait(self, subject);
+            errdefer if (reserved) Scheduling.unpace(self, subject);
             task.revision = try std.math.add(u64, parent.revision, 1);
             try store(self).begin();
             defer store(self).rollback();
@@ -1756,7 +1758,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (value.cut == null) return false;
             const input: Input = .{ .cancel_command = true };
             const scoped = try current(self, a, parent, .{ .work = value }, input);
-            if (Verdict.plan(scoped, .reopen) == .blocks) return true;
+            const verdict = Verdict.plan(scoped, .reopen);
+            if (verdict == .blocks) return true;
+            if (verdict != .abandons and Scheduling.waiting(
+                self,
+                .{ .task = value.task, .work = value.id },
+            )) return true;
             return value.blocker == .publication_refused and
                 Verdict.plan(scoped, .refusal) == .blocks;
         }

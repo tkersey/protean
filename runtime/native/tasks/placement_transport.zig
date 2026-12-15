@@ -474,6 +474,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             job.allocator.free(bytes);
             job.received = null;
         }
+        pub fn joinMove(
+            self: *Self,
+            a: std.mem.Allocator,
+            subject: @import("../placement.zig").Subject,
+            transfer: state.Digest,
+        ) !bool {
+            const running = self.placement_job orelse return false;
+            if (running.kind != .move or !contracts.eql(running.id, transfer) or
+                !contracts.eql(running.subject, subject)) return false;
+            running.job.stop();
+            try placementJoinNotice(self, a, running.job);
+            return true;
+        }
+        pub fn releasePlacementJob(self: *Self) void {
+            const running = self.placement_job orelse return;
+            running.job.deinit();
+            self.placement_job = null;
+        }
         fn placementJob(
             self: *Self,
             a: std.mem.Allocator,
@@ -741,10 +759,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (running.job.result) |result| {
                     try publishPlacementJob(self, a, running, result);
                 } else |err| {
-                    try placementFailure(self, a, running.task, running.id, running.kind, err);
+                    try placementFailure(
+                        self,
+                        a,
+                        running.subject.task,
+                        running.id,
+                        running.kind,
+                        err,
+                    );
                 }
-                running.job.deinit();
-                self.placement_job = null;
+                releasePlacementJob(self);
                 return true;
             }
             for (self.placement_pending.items, 0..) |pending, index| {
@@ -778,7 +802,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .gate_error => |err| return err,
                     .complete => {},
                     .started => |job| self.placement_job = .{
-                        .task = task,
+                        .subject = pending.subject,
                         .id = pending.id,
                         .kind = pending.kind,
                         .job = job,
@@ -803,23 +827,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .kind = .move,
                 }),
                 .decision => |decision| {
-                    var saved =
-                        try record(self, p.Move, a, "placement_move", running.id, running.task);
-                    defer saved.deinit();
-                    try self.placementApplyDecision(a, saved.value.subject, decision);
-                    saved.value.decision = decision;
-                    saved.value.last_error = null;
-                    saved.value.last_error_reason = null;
-                    try store(self).begin();
-                    defer store(self).rollback();
-                    try store(self).putRecord(
-                        p.Move,
-                        "placement_move",
-                        running.id,
-                        running.task,
-                        saved.value,
-                    );
-                    try self.namespace.commit("placement.move-complete");
+                    if (!contracts.eql(decision.value.transfer, running.id))
+                        return error.InvalidTransfer;
+                    try self.placementApplyDecision(a, running.subject, decision);
                 },
                 .report => |bytes| {
                     var resolution = try contracts.decodeOwned(p.ControlResolution, a, bytes);
@@ -827,7 +837,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     switch (resolution.value) {
                         .report => |report| try self.placementApplyReport(
                             a,
-                            running.task,
+                            running.subject.task,
                             running.id,
                             report,
                         ),
@@ -836,7 +846,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             // enqueue directly after reserving before commit.
                             self.placementFollowExecutor(
                                 a,
-                                running.task,
+                                running.subject.task,
                                 running.id,
                                 next,
                             ) catch |err| {
@@ -846,7 +856,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 try placementFailure(
                                     self,
                                     a,
-                                    running.task,
+                                    running.subject.task,
                                     running.id,
                                     .control,
                                     err,
