@@ -26957,6 +26957,76 @@ fn observeSourceWork(
     return observed.receipt.workspace.?;
 }
 
+fn refusedObservationSchedule(fixture: anytype) !void {
+    const service = fixture.service;
+    const a = fixture.scratch;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    defer {
+        service.allocator.free(service.profile.semantic_construction.?.roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const spin_program = try spinProgram(service, a, validated);
+    const seed = try service.workspaceStart(
+        a,
+        "deferred-observer-seed",
+        task,
+        spin_program.program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const seeded = (try service.workspaceWork(a, task, seed.receipt.workspace.?)).value;
+    const id = (try gcdWork(service, a, validated, "observed-source")).id;
+    try parkAtOuterOperation(service, a, task, id);
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 1 };
+    const refused = try pumpRefused(service, a, task, id);
+    try std.testing.expect(refused.outer_operation != null and !refused.cut.?.cancel);
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    const observer_program = try buildSourceModule(
+        service,
+        a,
+        task,
+        "failed-fold",
+        try @import("workspace_sources.zig").cutObserver(&builder, true),
+    );
+    const observer_id = try observeSourceWork(
+        service,
+        a,
+        "subscribe",
+        refused,
+        observer_program,
+        try workspaceRef(a, .value, seeded.input_value.?.digest),
+        .guest_cut,
+        .one_guest_step,
+    );
+    try controlWork(service, a, task, id, .{ .cancel = .{ .bytes = "stop" } }, "cancel-source");
+    const pending = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.observation_blocked, pending.blocker.?);
+    try std.testing.expectEqualDeep(refused.cut, pending.cut);
+    const observer = (try service.workspaceWork(a, task, observer_id)).value;
+    _ = try service.workspaceStopObserving(a, "stop-observing", task, .{
+        .work = try workspaceRef(a, .work, observer_id),
+        .execution_revision = observer.execution_revision,
+        .control_revision = observer.control_revision,
+    });
+    try service.validateWorkspace(a, task);
+    try controlWork(service, a, task, id, .park, "park-after-stop");
+    try service.validateWorkspace(a, task);
+    const command: native.workspace.Command = .{ .delegate = .{ .continuation = .explicit_only } };
+    try controlWork(service, a, task, id, command, "delegate-after-stop");
+    try service.validateWorkspace(a, task);
+}
+
+test "workspace commands carry a refused cancellation deferral after observation stops" {
+    try withContextOwner(refusedObservationSchedule);
+}
+
 fn abandonedSlicedCancelFlush(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;

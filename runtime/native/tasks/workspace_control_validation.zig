@@ -116,8 +116,33 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const issued = ctx.command orelse return ctx.sliced();
                     return issued == .pump or (issued == .control and try ctx.sliced());
                 }
+                fn carriesDeferredCancel(ctx: *@This()) !bool {
+                    const before = ctx.prior orelse return false;
+                    if (before.control.blocker != .observation_blocked or
+                        before.control.cancellation == null or
+                        before.control.cancellation_applied or
+                        before.outer_operation == null) return false;
+                    if (ctx.command) |issued| {
+                        if (issued != .control) return false;
+                        switch (issued.control.command) {
+                            .park, .delegate => {},
+                            else => return false,
+                        }
+                    } else if (ctx.actual.schedule != .parked) return false;
+                    var prior = try ctx.observation(before);
+                    defer prior.deinit();
+                    var after = try ctx.observation(ctx.item);
+                    defer after.deinit();
+                    var carried = after.value;
+                    carried.work.policy = prior.value.work.policy;
+                    carried.work.schedule = prior.value.work.schedule;
+                    carried.work.control_revision = prior.value.work.control_revision;
+                    carried.work.event_watermark = prior.value.work.event_watermark;
+                    return contracts.eql(carried, prior.value);
+                }
                 fn run(ctx: *@This()) !void {
-                    try refusedUnderCancel(ctx.self, ctx.a, ctx.item, ctx.prefix);
+                    if (!try ctx.carriesDeferredCancel())
+                        try refusedUnderCancel(ctx.self, ctx.a, ctx.item, ctx.prefix);
                     if (try validateObserverSuccessionPublication(
                         ctx.self,
                         ctx.a,

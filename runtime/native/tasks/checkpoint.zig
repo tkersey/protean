@@ -177,10 +177,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try prepareCompilerFacts(self, reader.manifest.value, &reader);
             try store(self).begin();
             defer store(self).rollback();
-            switch (try importNamespace(self, a, placement, &reader)) {
-                .empty => {},
-                .departed => |task| try replaceDepartedTask(store(self), task),
-            }
+            const departure = try importNamespace(self, a, placement, &reader);
+            if (departure) |prior| try replaceDepartedTask(store(self), prior.task);
             try reader.acquire(store(self));
             var inspected = inspected: {
                 var arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -204,6 +202,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const manifest = reader.manifest.value;
             try checkIncoming(self, a, value, original_runtime, manifest, placement);
             try validateImportedState(self, a, value, inspected.current);
+            if (departure) |prior| if (prior.move) |move| {
+                const subject: @import("../placement.zig").Subject = .{ .task = prior.task };
+                try PlacementCustody.completeMove(self, a, subject, prior.decision, move);
+            };
             if (placement) |transfer| if (transfer.offer.value.intent.subject.work == null)
                 try PlacementCustody.requireSettledPlacementOccurrences(self, a, .{
                     .task = value.id,
@@ -296,13 +298,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // rollback failures retain their own fencing behavior.
             _ = try @import("../retention.zig").verify(store(self), self.handlers);
         }
-        const ImportNamespace = union(enum) { empty, departed: state.TaskId };
+        const Departure = struct {
+            task: state.TaskId,
+            decision: @import("../placement.zig").Signed(@import("../placement.zig").Decision),
+            move: ?PlacementCustody.OutboundMove,
+        };
         fn importNamespace(
             self: *Self,
             a: std.mem.Allocator,
             placement: ?PlacementImport,
             reader: *archive_api.Reader,
-        ) !ImportNamespace {
+        ) !?Departure {
             const db = store(self);
             try db.writing();
             if ((placement == null and db.head.generation != 0) or
@@ -310,7 +316,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.runnable.len != 0) return error.NonEmptyNamespace;
             var rows = try db.database.prepare("SELECT id FROM tasks LIMIT 2", &.{});
             defer rows.deinit();
-            if (try rows.step() == .done) return .empty;
+            if (try rows.step() == .done) return null;
             const transfer = placement orelse return error.NonEmptyNamespace;
             const intent = transfer.offer.value.intent;
             if (intent.subject.work != null or !same(try rows.bytes(0), &intent.subject.task) or
@@ -356,7 +362,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!contracts.eql(saved.value, departed) or
                 !try continuesDeparture(a, reader, departed, intent))
                 return error.NonEmptyNamespace;
-            return .{ .departed = intent.subject.task };
+            return .{
+                .task = intent.subject.task,
+                .decision = departed,
+                .move = try PlacementCustody.outboundMove(self, a, intent.subject.task, departed),
+            };
         }
         fn continuesDeparture(
             a: std.mem.Allocator,

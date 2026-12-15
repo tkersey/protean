@@ -668,6 +668,62 @@ fn earnedAway(site: *Site, task: [16]u8) !certification.Ledger {
     return balance;
 }
 
+fn expectOutboundAcceptance(
+    home: *Site,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    signed: p.Signed(p.Decision),
+) !void {
+    const id = signed.value.transfer;
+    const bytes = try home.namespace.store.recordBytes(a, "placement_move", id, task);
+    var move = try Wire.decodeOwned(p.Move, a, bytes orelse return error.MissingMove);
+    defer move.deinit();
+    try std.testing.expect(!move.value.cancelled and move.value.withdraw_requested);
+    try std.testing.expectEqualDeep(signed, move.value.decision orelse return error.LostDecision);
+}
+
+test "native_certification. a queued controller move stays accepted on return" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const spool = try fixture.path("outgoing");
+    try std.Io.Dir.cwd().createDir(std.testing.io, spool, .fromMode(0o700));
+    route.configs[0].transport_directory = spool;
+    route.peers[1].channel = .{ .argv = &.{"peer"}, .remote_name = "home" };
+    const source = &(try route.at(0)).service;
+    const operation = "queued-outbound";
+    const transfer = p.operationId(route.peers[0].site, task, operation, .move);
+    const reply = try source.workspaceCommand(a, "move-controller", task, .{ .placement = .{
+        .move = .{
+            .operation = .{ .bytes = operation },
+            .subject = .{ .controller = .{} },
+            .site = .{ .bytes = "away" },
+            .custody_epoch = 0,
+        },
+    } });
+    try std.testing.expectEqual(.observed, reply.disposition);
+    const subject = p.Subject{ .task = task };
+    const cut = try source.placementCut(a, subject);
+    _ = try source.placementFreeze(a, subject, "away", cut, transfer);
+    const bundle = try fixture.path("queued-bundle");
+    const offered = try source.placementOffer(a, subject, "away", bundle);
+    const accepted = try route.receive(0, 1, .{ .offer = offered, .bundle = bundle }, 1);
+    const departed = try route.at(0);
+    try departed.service.placementApplyDecision(a, subject, accepted);
+    try departed.service.placementWithdraw(a, task, transfer);
+    try expectOutboundAcceptance(departed, a, task, accepted);
+    try route.move(1, 0, task, 2);
+    const home = try route.at(0);
+    try expectOutboundAcceptance(home, a, task, accepted);
+    try home.service.placementWithdraw(a, task, transfer);
+    try expectOutboundAcceptance(home, a, task, accepted);
+    try route.move(0, 2, task, 3);
+}
+
 test "native_certification. a returned task finishes at home and carries its exposure onward" {
     const parent = std.testing.allocator;
     var fixture: Fixture = undefined;

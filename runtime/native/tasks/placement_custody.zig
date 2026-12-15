@@ -639,23 +639,58 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try placementApplyDecision(self, a, subject, decision);
             return decision;
         }
-        fn completeMove(
+        pub const OutboundMove = struct {
+            action: state.Reference,
+            withdraw_requested: bool,
+        };
+        pub fn outboundMove(
+            self: *Self,
+            a: std.mem.Allocator,
+            task: state.TaskId,
+            signed: @import("../placement.zig").Signed(@import("../placement.zig").Decision),
+        ) !?OutboundMove {
+            const p = @import("../placement.zig");
+            const id = signed.value.transfer;
+            const bytes = try store(self).recordBytes(a, "placement_move", id, task) orelse
+                return null;
+            defer a.free(bytes);
+            var saved = try contracts.decodeOwned(p.Move, a, bytes);
+            defer saved.deinit();
+            try requireMove(saved.value, .{ .task = task }, signed);
+            return .{
+                .action = saved.value.action,
+                .withdraw_requested = saved.value.withdraw_requested,
+            };
+        }
+        fn requireMove(
+            move: @import("../placement.zig").Move,
+            subject: @import("../placement.zig").Subject,
+            signed: @import("../placement.zig").Signed(@import("../placement.zig").Decision),
+        ) !void {
+            if (!contracts.eql(move.id, signed.value.transfer) or
+                !contracts.eql(move.owner, signed.value.source) or
+                !contracts.eql(move.subject, subject) or move.cancelled)
+                return error.InvalidTransfer;
+            if (move.decision) |prior| {
+                if (!contracts.eql(prior, signed)) return error.OperationConflict;
+            }
+        }
+        pub fn completeMove(
             self: *Self,
             a: std.mem.Allocator,
             subject: @import("../placement.zig").Subject,
             signed: @import("../placement.zig").Signed(@import("../placement.zig").Decision),
+            outbound: ?OutboundMove,
         ) !void {
             const p = @import("../placement.zig");
             const id = signed.value.transfer;
             var saved = try record(self, p.Move, a, "placement_move", id, subject.task);
             defer saved.deinit();
-            if (!contracts.eql(saved.value.owner, signed.value.source) or
-                !contracts.eql(saved.value.subject, subject) or saved.value.cancelled)
-                return error.InvalidTransfer;
-            if (saved.value.decision) |prior| {
-                if (!contracts.eql(prior, signed)) return error.OperationConflict;
-                return;
-            }
+            try requireMove(saved.value, subject, signed);
+            if (outbound) |prior| {
+                if (!contracts.eql(prior.action, saved.value.action)) return error.InvalidArchive;
+                saved.value.withdraw_requested = prior.withdraw_requested;
+            } else if (saved.value.decision != null) return;
             saved.value.decision = signed;
             saved.value.last_error = null;
             saved.value.last_error_reason = null;
@@ -679,7 +714,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!changed and !joined) return retirePlacementFiles(self, a, signed);
             try store(self).begin();
             defer store(self).rollback();
-            if (joined) try completeMove(self, a, subject, signed);
+            if (joined) try completeMove(self, a, subject, signed, null);
             if (changed) {
                 if (self.certifier) |owner| try @import("../adaptive_transfer.zig").closeEscrow(
                     owner,
