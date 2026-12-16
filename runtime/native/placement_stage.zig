@@ -91,7 +91,7 @@ pub fn retire(
     if (c.flock(fd, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
     _ = try size(fd);
     if (c.unlinkat(dir, name.ptr, 0) != 0) return error.StorageUnavailable;
-    try space.persist(dir);
+    try space.persistWith(dir, fd);
 }
 
 pub fn write(
@@ -143,7 +143,7 @@ pub fn write(
     if (c.flock(fd, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
     try writeRange(fd, offset, bytes, current_size);
     try space.persist(fd);
-    try space.persist(dir);
+    try space.persistWith(dir, fd);
     return next_size;
 }
 

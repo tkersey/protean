@@ -660,13 +660,18 @@ pub const Namespace = struct {
     }
 
     pub fn persist(self: *Namespace, fd: c_int) !void {
+        return self.persistWith(fd, fd);
+    }
+
+    pub fn persistWith(self: *Namespace, fd: c_int, witness: c_int) !void {
         const device = (try durability.identify(fd)).device;
         if (device == (try durability.identify(self.lock)).device)
             return self.stabilize(fd, self.lock, .external);
+        const local = fd == witness or device == (try durability.identify(witness)).device;
         const entry = try self.outside.getOrPutValue(self.allocator, device, .{});
         const primary = self.database.device();
         defer primary.degraded = primary.degraded or entry.value_ptr.degraded;
-        try entry.value_ptr.stabilize(fd, fd, .external);
+        try entry.value_ptr.stabilize(fd, if (local) witness else fd, .external);
     }
 
     fn recover(self: *Namespace, fresh: bool) !void {

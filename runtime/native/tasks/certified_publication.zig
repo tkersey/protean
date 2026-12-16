@@ -125,8 +125,19 @@ pub const Released = struct {
     recovered: ?contracts.Decoded(stage.Stage) = null,
     outer: ?stage.Outer = null,
     publication: Driver.Publication,
+    live: ?certification.Certified,
     comparison: ?certification.Held = null,
     decided: Decided = .{},
+
+    fn init(publication: Driver.Publication) Released {
+        return .{ .publication = publication, .live = publication.certified };
+    }
+
+    pub fn reject(self: Released, driver: *Driver, why: Driver.Refused) Driver.Refused {
+        var refused = why;
+        if (refused.settles()) refused.settlement = driver.rejected(self.live);
+        return refused;
+    }
 
     fn deinit(self: *Released) void {
         if (self.recovered) |*saved| saved.deinit();
@@ -204,7 +215,7 @@ pub fn beginCut(
     const store = &service.namespace.store;
     const storable = decided.cause == null;
     const requested = if (decided.outcome) |held| held.value == .requested else false;
-    var cut: Released = .{ .publication = publication };
+    var cut = Released.init(publication);
     defer cut.deinit();
     const prepared = if (basis) |b|
         prepare(service, a, subject, &cut, b, source, requested, storable) catch |err| {

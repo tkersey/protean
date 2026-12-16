@@ -94,6 +94,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (pending.state == .dispatching or pending.state == .unknown or
                 pending.state == .captured)
             {
+                if (pending.state == .captured and value.blocker == .publication_refused)
+                    value.blocker = null;
                 value.schedule = switch (pending.state) {
                     .captured => .queued,
                     .dispatching => .active,
@@ -467,7 +469,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .cancel_command = cancel,
                 .cancel_unknown = command == .cancel_unknown,
             });
-            if (cancel and verdict != .abandons) try Refusals.requireWorkReady(self, value);
+            if (command == .advance or (cancel and verdict != .abandons))
+                try Refusals.requireWorkReady(self, value);
             return verdict;
         }
         pub fn workspaceControl(
@@ -503,8 +506,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var value = saved.value;
             if (value.execution_revision != expected_execution or
                 value.control_revision != expected_control) return error.StaleRevision;
-            if (value.terminal()) return error.InvalidState;
-            if (command == .advance) try Refusals.requireWorkReady(self, &value);
+            if (value.terminal()) {
+                if (command == .cancel_unknown) return error.TerminalTask;
+                return error.InvalidState;
+            }
             const verdict = try admitControl(self, a, &parent.value, &value, command);
             if (command == .cancel_unknown) return cancelUnknownChild(
                 self,

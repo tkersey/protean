@@ -574,8 +574,10 @@ fn interruptAt(fixture: *IdentityFixture, point: certification.Point) !void {
     defer parent.free(queued);
     try std.testing.expectEqual(publications, queued.len);
     var running: u64 = 0;
+    var interrupted: u64 = 0;
     for (queued) |job| if (job.phase == .running) {
         running += 1;
+        interrupted += job.charged;
         try std.testing.expectEqual(@as(u64, 1), job.runs);
         try std.testing.expectEqual(job.estimate, job.charged);
     };
@@ -584,6 +586,7 @@ fn interruptAt(fixture: *IdentityFixture, point: certification.Point) !void {
     const resumed = try owner.statistics(parent);
     try std.testing.expectEqual(publications, resumed.publications);
     try std.testing.expectEqual(publications, resumed.agreements);
+    try std.testing.expectEqual(interrupted, resumed.lost);
     try std.testing.expectEqual(@as(u64, 0), resumed.pending + resumed.interrupted);
     for (queued) |job| try std.testing.expectEqual(null, try owner.evidence(parent, job.key));
 }

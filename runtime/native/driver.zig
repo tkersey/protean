@@ -1611,7 +1611,8 @@ pub const Driver = opaque {
             owner.attempt = saved_attempt;
             return err;
         };
-        if (refused.settles() or (!kind.settles() and kind.drops())) {
+        const result = Failure.of(refused.cause());
+        if (result.settles() or (kind == .memory and result == .memory)) {
             self.releaseSlot(held.key);
             owner.deferred = null;
         } else {
@@ -1642,10 +1643,7 @@ pub const Driver = opaque {
                         self.storage().attempt.armed.settled = true;
                     return .{ .refused = try self.refusal(first) };
                 },
-                .busy => |busy| {
-                    self.storage().attempt.armed.settled = true;
-                    return .{ .refused = try self.refusal(busy) };
-                },
+                .busy => |busy| return .{ .refused = try self.refusal(busy) },
             }
             if (@call(.auto, f, .{self} ++ args)) |value| return .{ .ok = value } else |again| {
                 return .{ .refused = try self.refusal(kosmos.resolve(again)) };
@@ -1665,30 +1663,36 @@ pub const Driver = opaque {
             return .{ .busy = busy };
         };
         if (outcome == .settled) return .settled;
+        try self.releaseDropped(armed);
+        return .dropped;
+    }
+    fn releaseDropped(self: *Driver, armed: Armed) !void {
         if (armed.slot) self.releaseSlot(armed.key) else {
             try self.giveBack(armed.key);
             self.storage().attempt.dropped.held = false;
         }
-        return .dropped;
     }
     fn drop(self: *Driver, armed: Armed) kosmos.Failure!enum { dropped, settled } {
         const owner = self.storage();
         const dropped = try Certification.drop(owner.host(), owner.resident, armed.key);
-        const started, const bytes = switch (dropped) {
-            .dropped => |measured| .{ true, measured },
-            .unstarted => .{ false, null },
+        const bytes: ?u64 = switch (dropped) {
+            .dropped => |measured| measured,
+            .unstarted => null,
             .settled => return .settled,
             .key_mismatch => return error.InvalidState,
         };
-        owner.attempt = .{ .dropped = .{
+        self.recordDrop(armed, bytes);
+        return .dropped;
+    }
+    fn recordDrop(self: *Driver, armed: Armed, bytes: ?u64) void {
+        self.storage().attempt = .{ .dropped = .{
             .pair = armed.pair,
             .key = armed.key,
-            .started = started,
+            .started = bytes != null,
             .bytes = bytes,
             .held = !armed.slot,
         } };
         observeKey(armed.key, .drop);
-        return .dropped;
     }
     fn refusal(self: *Driver, resolved: kosmos.Resolved) !Refused {
         const owner = self.storage();
@@ -1940,7 +1944,14 @@ pub const Driver = opaque {
             .ok => |bytes| bytes,
             .refused => |refused| return refused,
         };
-        if (record) |bytes| self.storage().parent.free(bytes);
+        if (record) |bytes| {
+            defer self.storage().parent.free(bytes);
+            if (self.advancing() and bytes.len != 0) {
+                self.recordDrop(armed, bytes.len);
+                try self.releaseDropped(armed);
+                return null;
+            }
+        }
         self.storage().attempt = .none;
         if (armed.slot)
             self.releaseSlot(armed.key)

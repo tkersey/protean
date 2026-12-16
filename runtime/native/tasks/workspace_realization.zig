@@ -78,6 +78,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Controller = @import("controller_state.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
+        const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Root = @import("root_execution.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
@@ -244,9 +245,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !work.value.cancellation_applied and
                 !try turn_verdict.pendingCancel(store(self), a, pending))
                 return error.GuestCutUnavailable;
-            try Refusals.requireWorkReady(self, &work.value);
             if (try Refusals.admit(self, a, &parent.value, .{ .work = &work.value }, .{}) ==
                 .abandons) return error.GuestCutUnavailable;
+            try Refusals.requireWorkReady(self, &work.value);
             const epoch = self.scheduling.retained_epoch;
             const driver = try workspaceResident(self, a, work.value);
             try Refusals.syncParent(self, a, &parent.value, epoch);
@@ -257,14 +258,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const capsule_receipt =
                 switch (try driver.publishCapsule(a, kind, runtimeProvenance(work.value))) {
                     .ok => |value| value,
-                    .refused => |why| return refuseCutRequest(self, a, work.value, why),
+                    .refused => |why| return refuseCutRequest(self, a, work.value, command, why),
                 };
             defer a.free(capsule_receipt.capsule);
             if (parent.value.observers_present)
                 try requireCutObservers(self, a, work.value, capsule_receipt.capsule);
             const code = switch (try driver.runtimeBytes(a)) {
                 .ok => |bytes| bytes,
-                .refused => |why| return refuseCutRequest(self, a, work.value, why),
+                .refused => |why| return refuseCutRequest(self, a, work.value, command, why),
             };
             defer a.free(code);
             return commitCutRequest(
@@ -330,12 +331,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             work: workspace.Work,
+            command: @FieldType(wc.Work, "request_cut"),
             refused: evaluator.Driver.Refused,
         ) anyerror {
             const subject: workspace.Subject = .{ .task = work.task, .work = work.id };
             const outcome = try Refusals.refuseCut(self, a, subject, refused, false, .{
                 .work = work,
-                .preserve_schedule = true,
+                .command = .{ .request_cut = command },
             });
             var parent = try self.task(a, work.task);
             defer parent.deinit();
@@ -1193,7 +1195,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             const snapshot =
                 try snapshotRecord(self, workspace.Work, a, "workspace_work", next.id, next.task);
-            return workspaceCommit(
+            const admitted = try workspaceCommit(
                 self,
                 a,
                 view.parent.value,
@@ -1212,6 +1214,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .dependencies = .{ .items = &dependencies },
                 } },
             );
+            Scheduling.unpace(self, .{ .task = next.task, .work = next.id });
+            return admitted;
         }
         const ControllerView = controllerViewType();
         fn controllerViewType() type {
@@ -1411,7 +1415,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var next = parent;
             next.controller_runtime = view.target;
             next.realization_revision = try std.math.add(u64, next.realization_revision, 1);
-            return workspaceCommit(
+            const admitted = try workspaceCommit(
                 self,
                 a,
                 next,
@@ -1422,6 +1426,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 observation,
                 .{ .realize_controller = fact },
             );
+            Scheduling.unpace(self, .{ .task = next.id });
+            return admitted;
         }
         fn requireControllerRealizationOccurrence(
             self: *Self,

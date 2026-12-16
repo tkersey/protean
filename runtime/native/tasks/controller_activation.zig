@@ -216,7 +216,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.id,
                 records.binding,
             );
-            if (self.certifier) |owner| try owner.forkResidual(value.id, records.residual.id);
+            if (self.certifier) |owner|
+                try owner.activateController(value.id, records.residual.id, initial.id);
             try store(self).createRecord(
                 state.ControllerResidual,
                 "controller_residual",

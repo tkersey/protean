@@ -164,9 +164,9 @@ const Output = struct {
         // retain the private temporary hard link, not a partial final archive.
         if (c.linkat(self.directory, &self.temporary, self.directory, self.name.ptr, 0) != 0)
             return if (std.c.errno(-1) == .EXIST) error.AlreadyExists else error.StorageUnavailable;
-        try self.space.persist(self.directory);
+        try self.space.persistWith(self.directory, self.fd);
         if (c.unlinkat(self.directory, &self.temporary, 0) != 0) return error.StorageUnavailable;
-        try self.space.persist(self.directory);
+        try self.space.persistWith(self.directory, self.fd);
         var digest: state.Digest = undefined;
         self.hash.final(&digest);
         return .{ .sha256 = digest, .bytes = self.bytes };
@@ -1706,7 +1706,7 @@ fn finishArchive(a: std.mem.Allocator, path: []const u8, output: *Output, replay
         // The interrupted writer may have linked before syncing the directory.
         // The offer can become durable only after both retained bytes and name.
         try output.space.persist(retained.fd);
-        try output.space.persist(output.directory);
+        try output.space.persistWith(output.directory, retained.fd);
         return .{ .sha256 = expected, .bytes = output.bytes };
     };
 }

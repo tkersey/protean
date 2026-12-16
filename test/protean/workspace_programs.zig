@@ -17640,6 +17640,7 @@ pub const ReconstructionCase = enum {
     boot_hold,
     boot_resume,
     boot_diagnostic,
+    boot_held_cancel,
     boot_refused,
     boot_refused_deterministic,
     boot_refused_reopen,
@@ -17713,6 +17714,10 @@ test "WORK-C07 certification resumes a held controller boot with its own hold" {
 
 test "WORK-C07 certification deletes a held controller boot stage on its diagnostic" {
     try reconstructionContinuity(null, .boot_diagnostic);
+}
+
+test "WORK-C07 cancellation retires a held controller boot without resume" {
+    try reconstructionContinuity(null, .boot_held_cancel);
 }
 
 test "WORK-C07 a controller boot's transient refusals back off and never fail the host" {
@@ -20541,7 +20546,10 @@ const BootResume = struct {
 };
 
 fn reconstructionBootResume(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
-    if (fixture.scenario != .boot_resume and fixture.scenario != .boot_diagnostic) return false;
+    switch (fixture.scenario) {
+        .boot_resume, .boot_diagnostic, .boot_held_cancel => {},
+        else => return false,
+    }
     const owner = fixture.service.certifier.?;
     if (!contracts.eql(BootResume.task, @as(?[16]u8, fixture.task))) BootResume.phase = .idle;
     switch (BootResume.phase) {
@@ -20579,6 +20587,10 @@ fn reconstructionBootHeld(fixture: anytype, frame: std.mem.Allocator, current: a
     BootResume.compared = null;
     BootResume.comparisons = 0;
     BootResume.phase = .resumed;
+    if (fixture.scenario == .boot_held_cancel) {
+        _ = try fixture.service.requestCancel(frame, "boot-cancel", fixture.task, "Cancel it");
+        return false;
+    }
     if (fixture.scenario == .boot_diagnostic) _ = try fixture.service.message(
         frame,
         "instructions-during-held-boot",
@@ -20618,6 +20630,7 @@ fn reconstructionBootEnded(fixture: anytype, frame: std.mem.Allocator, current: 
     } else {
         try std.testing.expectEqual(0, BootResume.comparisons);
         try std.testing.expect(current.value.controller_succession == null);
+        try std.testing.expect(!native.testing.state.Blocker.held(current.value.blocker));
     }
     owner.probe.comparing = null;
     owner.probe.verdict = null;
@@ -21261,6 +21274,12 @@ fn reconstructionBlockedCleanup(fixture: anytype, frame: std.mem.Allocator, id: 
     try std.testing.expect((try service.task(frame, other)).value.revision > queued.revision);
     const unchanged = (try service.task(frame, fixture.task)).value;
     try std.testing.expectEqual(idle.revision, unchanged.revision);
+    try std.testing.expectEqual(1, (try blockedCleanups(service, fixture.task, frame, id))[0]);
+    _ = try service.requestCancel(frame, "blocked-cleanup-repeat", fixture.task, "Cancel it");
+    const renewed = (try service.task(frame, fixture.task)).value;
+    try pumpIdle(service, frame);
+    const quiet = (try service.task(frame, fixture.task)).value;
+    try std.testing.expectEqual(renewed.revision, quiet.revision);
     try std.testing.expectEqual(1, (try blockedCleanups(service, fixture.task, frame, id))[0]);
     fixture.stage.* = "blocked cleanup reissue gate";
     const Residual = native.testing.state.ControllerResidual;
@@ -24868,6 +24887,7 @@ fn reconstructionExecutionOwner(placement_owner: anytype) !void {
         .boot_hold,
         .boot_resume,
         .boot_diagnostic,
+        .boot_held_cancel,
         .boot_refused,
         .boot_refused_deterministic,
         .boot_refused_reopen,

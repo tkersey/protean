@@ -799,8 +799,13 @@ the reopen that reaches the limit. Its recovery is `cancel_or_change_premises`,
 or `change_premises` when a cancel of that subject would be refused. A work or
 residual `advance` is rejected with `PublicationRefused`, and a later commit
 clears the blocker. Each resume of a root, residual, work or boot turn in
-flight, and each cancel of a root turn in flight, counts a reopen unless its
-guest has run since; the eighth blocks it with class `unclassified`. A cancel
+flight, and each cancel of a root turn in flight, counts a reopen. The eighth
+blocks it with class `unclassified`. A suspension resets the count only when
+its capsule advances beyond the turn's recorded position. The outer revision
+must increase. If the position names a capsule, the provenance must also
+match and the guest revision must not decrease. Replaying earlier slices
+after a restart keeps the count. A boot restarts from scratch, so every
+reopen counts until the boot ends. A cancel
 ends a root, residual or work turn that carries a refusal, including the cancel
 the owner issues to a residual when its task is cancelled. Its attempt key is
 decided, its commit advances the turn's execution revision, and the

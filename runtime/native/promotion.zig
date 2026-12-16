@@ -350,7 +350,9 @@ fn publish(
     };
     if (existing) |generation| {
         defer generation.close(io);
-        try verifyAndPersist(owner, generation, manifest, entries);
+        const file = try verifyAndPersist(owner, generation, manifest, entries);
+        defer file.close(io);
+        try owner.namespace.persistWith(parent.handle, file.handle);
     } else {
         var buffer: [80]u8 = undefined;
         const partial = try std.fmt.bufPrint(&buffer, ".{s}.partial", .{id});
@@ -358,11 +360,12 @@ fn publish(
         try parent.createDir(io, partial, .fromMode(0o700));
         const generation = try parent.openDir(io, partial, open_directory);
         defer generation.close(io);
-        try writeGeneration(owner, generation, manifest, entries);
+        const file = try writeGeneration(owner, generation, manifest, entries);
+        defer file.close(io);
         if (builtin.is_test and fault == .files) return error.Crash;
         try parent.renamePreserve(partial, parent, id, io);
+        try owner.namespace.persistWith(parent.handle, file.handle);
     }
-    try owner.namespace.persist(parent.handle);
 }
 
 const Sink = struct {
@@ -379,7 +382,7 @@ fn writeGeneration(
     generation: Dir,
     manifest: []const u8,
     entries: []const []const u8,
-) !void {
+) !std.Io.File {
     const io = owner.io;
     const store = &owner.namespace.store;
     try generation.createDir(io, "roots", .fromMode(0o700));
@@ -393,12 +396,13 @@ fn writeGeneration(
         try store.writeObject(ref, Sink{ .file = file, .io = io });
         try owner.namespace.persist(file.handle);
     }
-    try owner.namespace.persist(roots.handle);
     const file = try generation.createFile(io, "manifest.json", create_file);
-    defer file.close(io);
+    errdefer file.close(io);
+    try owner.namespace.persistWith(roots.handle, file.handle);
     try file.writeStreamingAll(io, manifest);
     try owner.namespace.persist(file.handle);
-    try owner.namespace.persist(generation.handle);
+    try owner.namespace.persistWith(generation.handle, file.handle);
+    return file;
 }
 
 fn verifyAndPersist(
@@ -406,7 +410,7 @@ fn verifyAndPersist(
     generation: Dir,
     manifest: []const u8,
     names: []const []const u8,
-) !void {
+) !std.Io.File {
     const io = owner.io;
     var children = generation.iterate();
     var count: usize = 0;
@@ -418,7 +422,7 @@ fn verifyAndPersist(
     }
     if (count != 2) return error.GenerationMismatch;
     const file = try generation.openFile(io, "manifest.json", .{ .follow_symlinks = false });
-    defer file.close(io);
+    errdefer file.close(io);
     if ((try file.stat(io)).size != manifest.len) return error.GenerationMismatch;
     var scratch: [4096]u8 = undefined;
     var offset: usize = 0;
@@ -448,9 +452,10 @@ fn verifyAndPersist(
         seen += 1;
     }
     if (seen != names.len) return error.GenerationMismatch;
-    try owner.namespace.persist(roots.handle);
+    try owner.namespace.persistWith(roots.handle, file.handle);
     try owner.namespace.persist(file.handle);
-    try owner.namespace.persist(generation.handle);
+    try owner.namespace.persistWith(generation.handle, file.handle);
+    return file;
 }
 
 fn fileDigest(io: std.Io, file: std.Io.File) !Digest {

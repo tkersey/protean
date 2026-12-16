@@ -280,6 +280,7 @@ fn notificationCustody(initial: Environment, child: bool) !void {
     owner.env.profile.placement = &source_config;
     destination_env.profile.placement = &destination_config;
     try placementGateTrace(&owner, destination_env, subject);
+    try replacedGatePlacement(&owner, destination_env, subject);
     if (child) try joinPlacementDecision(&owner, destination_env, subject);
     try notificationTransfers(&owner, destination_env, subject);
 }
@@ -528,6 +529,38 @@ fn recoverGatePlacement(
         probe.identity,
     ));
     try std.testing.expectEqual(calls, probe.calls);
+}
+
+fn replacedGatePlacement(
+    owner: *NotificationHistoryOwner,
+    destination: Environment,
+    subject: native.placement.Subject,
+) !void {
+    const a = owner.env.frame;
+    const service = &owner.service;
+    try queuePlacement(owner.env, service, subject, "old-move", "old-transfer");
+    const id = service.placement_pending.items[0].id;
+    const cut = try service.placementCut(a, subject);
+    _ = try service.placementFreeze(a, subject, "destination", cut, id);
+    const offer = try service.placementOffer(
+        a,
+        subject,
+        "destination",
+        try notificationArchive(owner.env, 68),
+    );
+    try owner.close();
+    const refusal = try notificationDecision(destination, offer, null);
+    try owner.open();
+    try service.placementApplyDecision(a, subject, refusal);
+    _ = try service.placementFreeze(a, subject, "destination", cut, @splat(69));
+    try owner.close();
+    try owner.open();
+    try service.placementWithdraw(a, subject.task, id);
+    var recovered = try readGateMove(owner, subject.task, id);
+    defer recovered.deinit();
+    try std.testing.expect(!recovered.value.cancelled);
+    try std.testing.expectEqualDeep(refusal, recovered.value.decision.?);
+    try service.placementAbortUnsent(a, subject, @splat(69));
 }
 
 const NotificationHistoryOwner = struct {

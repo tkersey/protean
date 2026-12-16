@@ -29,6 +29,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceWorkSettled = Tasks.workspaceWorkSettled;
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Transport = @import("placement_transport.zig").Operations(Types, Self);
+        const Custody = @import("placement_custody.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
@@ -527,14 +528,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             try journal.putControl(store(self), a, updated);
-            if (update) {
-                directory.value.owner = successor.site;
-                directory.value.epoch = successor.epoch;
-                directory.value.intent = next.offer.value.intent;
-                directory.value.offer = next.offer;
-                directory.value.decision = next.decision;
-                try journal.putCustody(store(self), a, directory.value);
-            }
+            if (update) try followMove(self, a, directory.value, next.offer, next.decision);
             try self.namespace.commit("placement.executor-succession");
             self.placement_pending.appendAssumeCapacity(.{
                 .subject = control.subject,
@@ -689,16 +683,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 source_peer_value.site,
             )) return error.StaleController;
             try journal.requireSettled(store(self), a, subject, site);
-            saved.value.owner = decision.value.destination;
-            saved.value.epoch = decision.value.epoch;
-            saved.value.phase = .away;
-            saved.value.intent = offer.value.intent;
-            saved.value.offer = offer;
-            saved.value.decision = decision;
             try store(self).begin();
             defer store(self).rollback();
-            try journal.putCustody(store(self), a, saved.value);
+            try followMove(self, a, saved.value, offer, decision);
             try self.namespace.commit("placement.controller-succession");
+        }
+        fn followMove(
+            self: *Self,
+            a: std.mem.Allocator,
+            prior: @import("../placement.zig").Custody,
+            offer: @import("../placement.zig").Signed(@import("../placement.zig").Offer),
+            decision: @import("../placement.zig").Signed(@import("../placement.zig").Decision),
+        ) !void {
+            try Custody.settleCustodyMove(self, a, try placementSite(self), prior);
+            var next = prior;
+            next.owner = decision.value.destination;
+            next.epoch = decision.value.epoch;
+            next.phase = .away;
+            next.intent = offer.value.intent;
+            next.offer = offer;
+            next.decision = decision;
+            try @import("../placement_journal.zig").putCustody(store(self), a, next);
         }
         pub fn placementAbortUnsent(
             self: *Self,

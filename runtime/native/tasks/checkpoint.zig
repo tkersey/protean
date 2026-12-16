@@ -47,6 +47,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Controller = @import("controller_state.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const PlacementCustody = @import("placement_custody.zig").Operations(Types, Self);
+        const requireSettled = PlacementCustody.requireSettledPlacementOccurrences;
         const Transport = @import("placement_transport.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Root = @import("root_execution.zig").Operations(Types, Self);
@@ -204,12 +205,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try validateImportedState(self, a, value, inspected.current);
             if (departure) |prior| if (prior.move) |move| {
                 const subject: @import("../placement.zig").Subject = .{ .task = prior.task };
-                try PlacementCustody.completeMove(self, a, subject, prior.decision, move);
+                try PlacementCustody.completeMove(self, a, subject, prior.decision, .{
+                    .returning = move,
+                });
             };
             if (placement) |transfer| if (transfer.offer.value.intent.subject.work == null)
-                try PlacementCustody.requireSettledPlacementOccurrences(self, a, .{
-                    .task = value.id,
-                });
+                try requireSettled(self, a, .{ .task = value.id });
             const accepted_custody =
                 try acceptImportedCustody(self, a, value, original_runtime, placement);
             try retireImportedCustody(self, a, value.id, reader.manifest.value.records.items);
@@ -311,12 +312,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !?Departure {
             const db = store(self);
             try db.writing();
-            if ((placement == null and db.head.generation != 0) or
-                self.active != null or self.residents.count != 0 or
-                self.runnable.len != 0) return error.NonEmptyNamespace;
+            const busy = self.active != null or self.residents.count != 0 or self.runnable.len != 0;
+            if (placement == null and (busy or db.head.generation != 0))
+                return error.NonEmptyNamespace;
             var rows = try db.database.prepare("SELECT id FROM tasks LIMIT 2", &.{});
             defer rows.deinit();
-            if (try rows.step() == .done) return null;
+            if (try rows.step() == .done) {
+                if (busy) return error.NonEmptyNamespace;
+                return null;
+            }
             const transfer = placement orelse return error.NonEmptyNamespace;
             const intent = transfer.offer.value.intent;
             if (intent.subject.work != null or !same(try rows.bytes(0), &intent.subject.task) or
@@ -336,31 +340,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var custody = try journal.custody(db, a, intent.subject) orelse
                 return error.NonEmptyNamespace;
             defer custody.deinit();
-            const departed = custody.value.decision orelse return error.NonEmptyNamespace;
-            if (custody.value.phase != .away or departed.value.verdict != .accepted or
-                !contracts.eql(departed.value.source, try placementSite(self)) or
-                !contracts.eql(departed.value.destination, custody.value.owner) or
-                custody.value.epoch != departed.value.epoch or intent.epoch < custody.value.epoch)
+            const home = try placementSite(self);
+            const current = custody.value;
+            if (current.phase != .away or current.epoch <= local.value.controller_epoch or
+                intent.epoch < current.epoch) return error.NonEmptyNamespace;
+            const lineage = try journal.controllerLineage(db, a, intent.subject.task);
+            defer a.free(lineage);
+            var start: usize = 0;
+            while (start < lineage.len and lineage[start].epoch() <= local.value.controller_epoch)
+                start += 1;
+            const known = lineage[start..];
+            if (known.len != current.epoch - local.value.controller_epoch or known[0] != .move)
                 return error.NonEmptyNamespace;
-            const children = try workspaceIds(self, a, intent.subject.task);
-            defer a.free(children);
-            for (children) |work| {
-                var child = try journal.custody(db, a, .{
-                    .task = intent.subject.task,
-                    .work = work,
-                });
-                defer if (child) |*c| c.deinit();
-                const held = if (child) |c|
-                    c.value.phase != .away and contracts.eql(c.value.owner, departed.value.source)
-                else
-                    try db.locallyAdmitted(intent.subject.task);
-                if (held) return error.ChildCustodyRetained;
-            }
+            const departed = known[0].move.decision;
+            if (departed.value.verdict != .accepted or
+                departed.value.epoch != local.value.controller_epoch + 1 or
+                !contracts.eql(departed.value.source, home) or
+                known[0].move.offer.value.intent.epoch != local.value.controller_epoch)
+                return error.NonEmptyNamespace;
             var saved = try journal.decision(db, a, departed.value.transfer) orelse
                 return error.NonEmptyNamespace;
             defer saved.deinit();
-            if (!contracts.eql(saved.value, departed) or
-                !try continuesDeparture(a, reader, departed, intent))
+            if (!contracts.eql(saved.value, departed)) return error.NonEmptyNamespace;
+            try requireNoHomeChildren(self, a, intent.subject.task, home);
+            if (busy or !try continuesDeparture(a, reader, known, current, intent))
                 return error.NonEmptyNamespace;
             return .{
                 .task = intent.subject.task,
@@ -368,54 +371,85 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .move = try PlacementCustody.outboundMove(self, a, intent.subject.task, departed),
             };
         }
+        fn requireNoHomeChildren(
+            self: *Self,
+            a: std.mem.Allocator,
+            task: state.TaskId,
+            home: @import("../placement.zig").Site,
+        ) !void {
+            const journal = @import("../placement_journal.zig");
+            const db = store(self);
+            const children = try workspaceIds(self, a, task);
+            defer a.free(children);
+            for (children) |work| {
+                var child = try journal.custody(db, a, .{ .task = task, .work = work });
+                defer if (child) |*c| c.deinit();
+                const held = if (child) |c|
+                    c.value.phase != .away and contracts.eql(c.value.owner, home)
+                else
+                    try db.locallyAdmitted(task);
+                if (held) return error.ChildCustodyRetained;
+            }
+        }
         fn continuesDeparture(
             a: std.mem.Allocator,
             reader: *archive_api.Reader,
-            departed: @import("../placement.zig").Signed(@import("../placement.zig").Decision),
+            known: []const @import("../placement.zig").ControllerTransition,
+            directory: @import("../placement.zig").Custody,
             intent: @import("../placement.zig").Intent,
         ) !bool {
             const p = @import("../placement.zig");
             const Edge = struct { source: p.Site, destination: p.Site };
             var path: std.AutoHashMapUnmanaged(u64, Edge) = .empty;
             defer path.deinit(a);
-            var anchored = false;
+            const first = known[0].epoch();
+            var last_move = known[0].move;
+            for (known) |proof| if (proof == .move) {
+                last_move = proof.move;
+            };
+            if (!contracts.eql(last_move.decision, directory.decision orelse return false) or
+                !contracts.eql(last_move.offer, directory.offer orelse return false) or
+                !contracts.eql(last_move.decision.value.destination, directory.owner)) return false;
             for (reader.manifest.value.records.items) |row| {
                 if (row.kind != .placement_succession and row.kind != .placement_behavior) continue;
                 const raw = try reader.object(a, row.body, null);
                 defer a.free(raw);
-                const epoch, const edge: Edge = switch (row.kind) {
+                const proof: p.ControllerTransition = switch (row.kind) {
                     .placement_succession => blk: {
                         var move = try contracts.decodeBorrowed(p.Succession, a, raw);
                         defer move.deinit();
                         if (!contracts.eql(intent.subject, move.value.offer.value.intent.subject))
                             continue;
-                        const decision = move.value.decision;
-                        if (contracts.eql(departed, decision)) anchored = true;
-                        break :blk .{ decision.value.epoch, .{
-                            .source = decision.value.source,
-                            .destination = decision.value.destination,
-                        } };
+                        break :blk .{ .move = move.value };
                     },
                     .placement_behavior => blk: {
                         var change = try contracts.decodeBorrowed(p.BehaviorRecord, a, raw);
                         defer change.deinit();
-                        const value = change.value.decision.value;
-                        break :blk .{ value.epoch, .{
-                            .source = value.owner,
-                            .destination = value.owner,
-                        } };
+                        break :blk .{ .behavior = change.value.decision };
                     },
                     else => unreachable,
                 };
-                if (epoch < departed.value.epoch) continue;
+                const epoch = proof.epoch();
+                if (epoch < first) continue;
                 if (epoch > intent.epoch) return false;
+                if (epoch <= directory.epoch and
+                    !contracts.eql(known[@intCast(epoch - first)], proof)) return false;
                 const entry = try path.getOrPut(a, epoch);
                 if (entry.found_existing) return false;
-                entry.value_ptr.* = edge;
+                entry.value_ptr.* = switch (proof) {
+                    .move => |move| .{
+                        .source = move.decision.value.source,
+                        .destination = move.decision.value.destination,
+                    },
+                    .behavior => |change| .{
+                        .source = change.value.owner,
+                        .destination = change.value.owner,
+                    },
+                };
             }
-            if (!anchored or path.count() - 1 != intent.epoch - departed.value.epoch) return false;
-            var current = departed.value.destination;
-            var epoch = departed.value.epoch;
+            if (path.count() != intent.epoch - known[0].move.offer.value.intent.epoch) return false;
+            var current = known[0].move.decision.value.source;
+            var epoch = known[0].move.offer.value.intent.epoch;
             while (epoch < intent.epoch) {
                 epoch += 1;
                 const edge = path.get(epoch) orelse return false;

@@ -174,7 +174,11 @@ pub const Work = struct {
         return true;
     }
 };
-pub const Runnable = struct { subject: workspace.Subject, until: i96 = 0 };
+pub const Runnable = struct {
+    subject: workspace.Subject,
+    until: i96 = 0,
+    pair: ?state.CutPair = null,
+};
 pub const RunnableQueue = struct {
     const Rows = std.MultiArrayList(Runnable);
     rows: Rows = .empty,

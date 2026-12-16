@@ -520,6 +520,7 @@ const Lease = extern struct { high_water: u64 };
 pub const Report = extern struct {
     base_publications: u64 = 0,
     evidence_high_water: u64 = 0,
+    probation_lost: u64 = 0,
 
     const id = "report";
 };
@@ -1422,6 +1423,7 @@ pub const RequestHolds = struct {
     const Progress = struct {
         key: Key,
         binding: StageBinding,
+        waiting: bool = false,
         run: Replays.Run = .{},
         verdict: ?Verdict = null,
         cost: u64 = 0,
@@ -1488,7 +1490,6 @@ pub const Owner = struct {
     epoch: [16]u8 = @splat(0),
     verifier: Verifier,
     stale_holds: u64 = 0,
-    waiting: std.AutoArrayHashMapUnmanaged(state.TaskId, void) = .empty,
 
     pub fn init(
         a: std.mem.Allocator,
@@ -1539,7 +1540,6 @@ pub const Owner = struct {
 
     fn releaseResources(self: *Owner) void {
         self.discardVerifications();
-        self.waiting.deinit(self.allocator);
         for (&self.programs) |*slot| if (slot.*) |held| {
             if (held.owned) self.host.releasePrepared(held.prepared) catch |err| {
                 std.log.err("certification program release failed: {s}", .{@errorName(err)});
@@ -1577,6 +1577,8 @@ pub const Owner = struct {
             .captured => |attempt| .{ .capture = Capture.of(attempt) },
         };
         try self.record(subject, revision, pair, .unobserved, arrival, image, .refusal, null);
+        if (arrival.key()) |key|
+            try request_stage.consumeSettled(&self.namespace.store, subject, .of(key));
     }
 
     pub fn registerSettlement(
@@ -1745,7 +1747,7 @@ pub const Owner = struct {
             if (!held.owned) continue;
             for (rows) |row| {
                 const job = try decode(Job, row);
-                if (job.phase == .residual) continue;
+                if (job.phase == .residual or job.obligation == .adaptive) continue;
                 if (contracts.eql(job.pair.artifact, held.artifact) and
                     contracts.eql(job.image, held.image.digest)) continue :slots;
             }
@@ -1937,9 +1939,10 @@ pub const Owner = struct {
         if (value.needsPublication() and registered) return self.selectMandatory();
         const held = try self.currentHold(subject.task);
         if (!registered and !held) return .{ .omitted = .no_program_slot };
-        if (held) return self.selectMandatory();
+        if (held and value.probationary()) return self.selectMandatory();
         if (try self.adaptive(subject, pair, value.estimate, self.now())) |key|
             return .{ .selected = key };
+        if (held) return self.selectMandatory();
         if (value.probationary()) return .{ .contingent = try self.lease() };
         return .skipped;
     }
@@ -2771,10 +2774,6 @@ pub const Owner = struct {
         } };
         if (self.verifying(subject.task)) return .{ .decided = .deferred };
         if (!self.verifier.asynchronous()) return null;
-        if (!self.verifier.vacant()) {
-            try self.waiting.put(self.allocator, subject.task, {});
-            return .{ .decided = .deferred };
-        }
         if (!try self.issueHold(subject, source, stage)) return null;
         return .{ .decided = .deferred };
     }
@@ -2786,8 +2785,6 @@ pub const Owner = struct {
         defer scratch.deinit();
         const artifact = attempt.pair.artifact;
         const image = source.image.digest;
-        const stored = try self.storedOrigin(scratch.allocator(), artifact, image) orelse
-            return false;
         const pending: HoldRun = .{
             .subject = subject,
             .key = attempt.key,
@@ -2797,6 +2794,10 @@ pub const Owner = struct {
         };
         const store = &self.namespace.store;
         const held = try store.request_holds.reserve(store.allocator, pending);
+        held.waiting = !self.verifier.vacant();
+        if (held.waiting) return true;
+        const stored = try self.storedOrigin(scratch.allocator(), artifact, image) orelse
+            return false;
         const launched = try self.verifier.start(.{
             .setup = 0,
             .issued = self.now(),
@@ -2808,7 +2809,7 @@ pub const Owner = struct {
             attempt.record,
             held.run,
         )) orelse {
-            if (!self.verifier.vacant()) try self.waiting.put(self.allocator, subject.task, {});
+            held.waiting = !self.verifier.vacant();
             return true;
         };
         held.run.live = true;
@@ -2850,22 +2851,17 @@ pub const Owner = struct {
     }
 
     pub fn clearWaiting(self: *Owner, task: state.TaskId) void {
-        _ = self.waiting.swapRemove(task);
+        if (self.namespace.store.request_holds.stages.getPtr(task)) |held| held.waiting = false;
+    }
+
+    fn wakeWaiting(self: *Owner) void {
+        var stages = self.namespace.store.request_holds.stages.valueIterator();
+        while (stages.next()) |held| held.waiting = false;
     }
 
     pub fn verifying(self: *const Owner, task: state.TaskId) bool {
-        if (self.namespace.store.request_holds.stages.getPtr(task)) |held| {
-            if (held.run.live) return true;
-        }
-        if (self.waiting.contains(task) and !self.verifier.vacant()) return true;
-        for (self.verifier.active()) |slot| if (slot) |job| switch (job.ticket.run) {
-            .hold => |pending| {
-                if (pending.subject.work == null and contracts.eql(pending.subject.task, task))
-                    return true;
-            },
-            else => {},
-        };
-        return false;
+        const held = self.namespace.store.request_holds.stages.getPtr(task) orelse return false;
+        return held.run.live or (held.waiting and !self.verifier.vacant());
     }
 
     fn backgroundVacant(self: *const Owner) bool {
@@ -2887,7 +2883,7 @@ pub const Owner = struct {
             }
             try self.settleRun(job.ticket, job.result);
             self.verifier.release(index);
-            self.waiting.clearRetainingCapacity();
+            self.wakeWaiting();
             served = true;
         }
         return served;
@@ -2911,7 +2907,7 @@ pub const Owner = struct {
                     held.run.live = false;
             },
         };
-        self.waiting.clearRetainingCapacity();
+        self.wakeWaiting();
         self.verifier.discard();
     }
 
@@ -3361,6 +3357,11 @@ pub const Owner = struct {
     fn report(self: *Owner) !Report {
         const bytes = try self.body(.report, Report.id, self.allocator) orelse return .{};
         defer self.allocator.free(bytes);
+        if (bytes.len == @offsetOf(Report, "probation_lost")) {
+            var legacy: Report = .{};
+            @memcpy(std.mem.asBytes(&legacy)[0..bytes.len], bytes);
+            return legacy;
+        }
         return decode(Report, bytes);
     }
 
@@ -3483,20 +3484,78 @@ pub const Owner = struct {
         try self.putExposure(subject, pair, value);
     }
 
-    pub fn forkResidual(self: *Owner, task: state.TaskId, residual: state.Digest) !void {
-        const rows = try self.namespace.store.certifications(self.allocator, @backingInt(
-            Kind.exposure,
-        ));
-        defer free(self.allocator, rows);
-        for (rows) |row| {
-            var value = try decode(Exposure, row);
-            if (!contracts.eql(value.task, task) or value.has_work != 0 or
-                (value.unchecked == 0 and value.suspect == 0)) continue;
-            value.has_work = 1;
-            value.work = residual;
-            value.inherited = value.unchecked;
-            try self.putExposure(.{ .task = task, .work = residual }, value.pair.toPair(), value);
+    fn taskExposures(self: *Owner, task: state.TaskId, pending: ?Code) ![]Exposure {
+        const last = task ++ @as([1 + 32 + @sizeOf(Code)]u8, @splat(0xff));
+        const index: Kind = if (pending == null) .exposure else .exposure_window;
+        var query = try self.namespace.store.database.prepare(
+            "SELECT e.body FROM certification w JOIN certification e ON e.id=w.id " ++
+                "WHERE w.kind=? AND w.id BETWEEN ? AND ? AND e.kind=?",
+            &.{
+                .{ .integer = @backingInt(index) },
+                .{ .blob = &task },
+                .{ .blob = &last },
+                .{ .integer = @backingInt(Kind.exposure) },
+            },
+        );
+        defer query.deinit();
+        var list: std.ArrayList(Exposure) = .empty;
+        errdefer list.deinit(self.allocator);
+        while (try query.step() == .row) {
+            const value = try decode(Exposure, try query.bytes(0));
+            if (!contracts.eql(value.task, task)) return error.CorruptState;
+            if (pending) |code| if (!contracts.eql(value.pair, code)) continue;
+            if (value.unchecked != 0 or value.suspect != 0)
+                try list.append(self.allocator, value);
         }
+        return list.toOwnedSlice(self.allocator);
+    }
+
+    pub fn activateController(
+        self: *Owner,
+        task: state.TaskId,
+        residual: state.Digest,
+        boot: state.Digest,
+    ) !void {
+        const rows = try self.taskExposures(task, null);
+        defer self.allocator.free(rows);
+        const root: Subject = .{ .task = task };
+        const predecessor: Subject = .{ .task = task, .work = residual };
+        const successor: Subject = .{ .task = task, .work = boot };
+        for (rows) |value| {
+            if (exposureMatches(value, root)) try self.copyExposure(root, predecessor, value);
+        }
+        for (rows) |value| {
+            if (exposureMatches(value, successor)) try self.copyExposure(successor, root, value);
+        }
+    }
+
+    fn copyExposure(self: *Owner, from: Subject, to: Subject, source: Exposure) !void {
+        const pair = source.pair.toPair();
+        const carried = (try self.exposureWindow(from, pair)) orelse ExposureWindow{
+            .fixed = source.range(),
+        };
+        var value = (try self.exposure(to, pair)) orelse Exposure{
+            .task = to.task,
+            .has_work = @intFromBool(to.work != null),
+            .work = to.work orelse @splat(0),
+            .pair = source.pair,
+        };
+        var window = (try self.exposureWindow(to, pair)) orelse ExposureWindow{
+            .fixed = value.range(),
+        };
+        window.fixed.include(carried.fixed);
+        for (carried.pending) |entry| {
+            if (!entry.key.empty()) try window.track(entry.key, entry.revision);
+        }
+        value.uses +|= source.uses;
+        value.inherited +|= carried.fixed.count;
+        if (source.suspect != 0 and value.suspect == 0) {
+            value.suspect = source.suspect;
+            value.witness = source.witness;
+        }
+        value.update(window.range());
+        try self.syncExposureWindow(to, pair, window);
+        try self.putExposure(to, pair, value);
     }
 
     pub fn putExposure(self: *Owner, subject: Subject, pair: Pair, value: Exposure) !void {
@@ -3549,16 +3608,22 @@ pub const Owner = struct {
 
     pub fn releaseExposure(self: *Owner, job: Job, agreed: bool) !void {
         if (job.outcome != .publication) return;
-        const subject = job.subject();
+        const rows = try self.taskExposures(job.task, job.pair);
+        defer self.allocator.free(rows);
         const pair = job.pair.toPair();
-        var window = (try self.exposureWindow(subject, pair)) orelse return;
-        if (!try window.release(job)) return;
-        if (!agreed) window.fixed.add(job.revision);
-        try self.syncExposureWindow(subject, pair, window);
-        if (!agreed) return;
-        var value = (try self.exposure(subject, pair)) orelse return error.CorruptState;
-        value.update(window.range());
-        try self.putExposure(subject, pair, value);
+        for (rows) |*value| {
+            const subject: Subject = .{
+                .task = job.task,
+                .work = if (value.has_work == 0) null else value.work,
+            };
+            var window = (try self.exposureWindow(subject, pair)) orelse return error.CorruptState;
+            if (!try window.release(job)) continue;
+            if (!agreed) window.fixed.add(job.revision);
+            try self.syncExposureWindow(subject, pair, window);
+            if (!agreed) continue;
+            value.update(window.range());
+            try self.putExposure(subject, pair, value.*);
+        }
     }
 
     fn suspect(self: *Owner, value: *PairState, verdict: Verdict) !void {
@@ -4236,6 +4301,11 @@ pub const Owner = struct {
         }
         try self.dispose(&value, job, compared, true);
         std.debug.assert(job.obligation == .probation);
+        if (job.lost != 0) {
+            var counters = try self.report();
+            counters.probation_lost +|= job.lost;
+            try self.put(.report, Report.id, counters);
+        }
         const id = std.mem.asBytes(&job.key);
         try store.deleteCertification(@backingInt(Kind.job), id);
         try store.deleteCertification(@backingInt(Kind.evidence), id);
@@ -4422,6 +4492,7 @@ pub const Owner = struct {
         }
         result.oldest_pending_age_nanoseconds = instant -| oldest;
         const reported = try self.report();
+        result.lost +|= reported.probation_lost;
         const retained = result.evidence_retained_bytes;
         result.evidence_high_water_bytes = @max(reported.evidence_high_water, retained);
         result.base_publications = reported.base_publications;

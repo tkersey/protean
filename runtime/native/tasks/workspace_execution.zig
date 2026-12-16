@@ -1104,9 +1104,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var work = try runtimeWork(self, a, task_id, command.expected);
             defer work.deinit();
             if (work.value.terminal()) return error.InvalidState;
-            try Refusals.requireWorkReady(self, &work.value);
             const verdict =
                 try Refusals.admit(self, a, &parent.value, .{ .work = &work.value }, .{});
+            try Refusals.requireWorkReady(self, &work.value);
             if (workspaceParentStopped(self, parent.value) and
                 work.value.cancellation == null) return error.InvalidState;
             if (verdict == .abandons) {
@@ -2124,10 +2124,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             issued: GuardOperation,
         ) !Stepped {
             store(self).rollback();
-            var refused = why;
-            if (refused.settles())
-                refused.settlement =
-                    self.active.?.driver.work.rejected(released.publication.certified);
+            const refused = released.reject(self.active.?.driver.work, why);
             return refuseWork(self, a, initial, refused, control, issued);
         }
         fn commitWorkspaceCut(

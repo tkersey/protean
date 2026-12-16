@@ -422,6 +422,8 @@ fn failureKind(err: anyerror) protocol.Kind {
         error.PeerBusy,
         => .Overloaded,
         error.TerminalTask,
+        error.InvalidControl,
+        error.ObservationBlocked,
         error.StaleRevision,
         error.UnsettledOccurrence,
         error.IncompatibleProfile,

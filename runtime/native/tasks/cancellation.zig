@@ -283,22 +283,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (try retainProgress(self, a, task_id, .@"resume")) return error.StaleRevision;
             try Refusals.gateResume(self, a, &value);
             var reopened = try Refusals.reopenTask(self, a, &value);
-            defer reopened.deinit();
+            defer reopened.deinit(a);
             try ensureOwnershipCapacity(self, task_id);
             const rearmed = try resumedOccurrence(self, a, value);
             const children = try workspaceIds(self, a, task_id);
             defer a.free(children);
-            var eligible: ArrayList(workspace.Subject) = .empty;
-            defer eligible.deinit(a);
-            try eligible.append(a, .{ .task = task_id });
+            var ready: ArrayList(workspace.Subject) = .empty;
+            defer ready.deinit(a);
+            try ready.append(a, .{ .task = task_id });
             for (children) |child_id| {
                 var child = try workspaceWork(self, a, task_id, child_id);
                 defer child.deinit();
                 if (try workspaceRunnable(self, a, value, child.value))
-                    try eligible.append(a, .{ .task = task_id, .work = child_id });
+                    try ready.append(a, .{ .task = task_id, .work = child_id });
             }
-            try appendControllerResiduals(self, a, task_id, &eligible);
-            for (eligible.items[1..]) |child| try Refusals.liftSubject(self, a, &value, child);
+            try appendControllerResiduals(self, a, task_id, &ready);
+            for (ready.items[1..]) |child| try Refusals.liftSubject(self, a, &value, child);
             const previous = value.revision;
             value.revision = try std.math.add(u64, value.revision, 1);
             value.schedule = .queued;
@@ -312,18 +312,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 task_id,
                 pending,
             );
-            try Refusals.reopenTurns(self, a, &value, &reopened, &eligible);
+            try Refusals.reopenTurns(self, a, &value, &reopened, &ready);
             const admitted =
                 try receipt(self, a, .@"resume", id, request, value, .resumed, null, null);
-            try persistScheduled(
-                self,
-                a,
-                value,
-                previous,
-                "task.resume",
-                .preserve,
-                eligible.items,
-            );
+            try persistScheduled(self, a, value, previous, "task.resume", .preserve, ready.items);
+            for (reopened.retired.items) |removed| {
+                Scheduling.unpace(self, removed.subject);
+                if (removed.blocked) Scheduling.subjectRemove(self, removed.subject);
+            }
             claim(self, task_id);
             return admitted;
         }

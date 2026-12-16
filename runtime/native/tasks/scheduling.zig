@@ -73,8 +73,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const queue = &self.runnable;
             var entry: task_types.Runnable = .{ .subject = subject };
             if (queue.find(subject, queue.len)) |i| {
-                const until = queue.rows.items(.until)[i];
-                if (until > now(self)) entry.until = until;
+                if (queue.rows.items(.until)[i] > now(self)) entry = queue.rows.get(i);
                 queue.rows.swapRemove(i);
             }
             if (self.runnable_cursor == 0) {
@@ -126,14 +125,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const queue = &self.runnable;
             const i = queue.find(subject, 0) orelse return;
             if (i >= queue.len) return;
-            const until = queue.items(.until)[i];
+            const entry = queue.rows.get(i);
             queue.rows.orderedRemove(i);
             queue.len -= 1;
             if (i < self.runnable_cursor) self.runnable_cursor -= 1;
             if (self.runnable_cursor == queue.len) self.runnable_cursor = 0;
-            if (until != 0 and until > now(self)) {
-                queue.rows.appendAssumeCapacity(.{ .subject = subject, .until = until });
-            }
+            if (entry.until != 0 and entry.until > now(self))
+                queue.rows.appendAssumeCapacity(entry);
         }
         pub fn waiting(self: *Self, subject: workspace.Subject) bool {
             const i = self.runnable.find(subject, 0) orelse return false;
@@ -142,7 +140,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn waitingAt(self: *Self, index: usize) bool {
             const until = self.runnable.rows.items(.until)[index];
             if (until == 0) return false;
-            if (now(self) < until) return true;
+            if (now(self) < until) {
+                const pair = self.runnable.rows.items(.pair)[index];
+                if (!(Refusals.fenced(self, pair) catch false)) return true;
+            }
             clearWait(self, index);
             return false;
         }
@@ -150,17 +151,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const queue = &self.runnable;
             if (index < queue.len) {
                 queue.items(.until)[index] = 0;
+                queue.items(.pair)[index] = null;
             } else queue.rows.swapRemove(index);
         }
-        pub fn pace(self: *Self, subject: workspace.Subject, refusals: u32) void {
-            const step: u6 = @intCast((refusals -| 1) % turn_verdict.retries);
+        pub fn pace(self: *Self, subject: workspace.Subject, cut: state.CutRecord) void {
+            const step: u6 = @intCast((cut.refusals -| 1) % turn_verdict.retries);
             const base: i96 = 100 * std.time.ns_per_ms;
             const wait = @min(5 * std.time.ns_per_s, base << step);
-            const until = now(self) + wait;
+            const entry: task_types.Runnable = .{
+                .subject = subject,
+                .until = now(self) + wait,
+                .pair = cut.pair,
+            };
             const queue = &self.runnable;
             if (queue.find(subject, 0)) |index| {
-                queue.rows.items(.until)[index] = until;
-            } else queue.rows.appendAssumeCapacity(.{ .subject = subject, .until = until });
+                queue.rows.set(index, entry);
+            } else queue.rows.appendAssumeCapacity(entry);
         }
         pub fn unpace(self: *Self, subject: workspace.Subject) void {
             if (self.runnable.find(subject, 0)) |i| clearWait(self, i);
@@ -325,6 +331,41 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 turn_verdict.Verdict.plan(scoped, .reopen) != .blocks) return null;
             return scoped;
         }
+        fn reconciledResidual(
+            self: *Self,
+            a: std.mem.Allocator,
+            event: state.Event,
+            task_id: state.TaskId,
+        ) !?state.Digest {
+            var data_value = try json.parse(a, event.data.bytes, .{});
+            defer data_value.deinit();
+            const text = try json.text(
+                json.get(data_value.value, "reconciliation_id") orelse
+                    return error.CorruptState,
+            );
+            var recovery_id: state.Digest = undefined;
+            if (text.len != 64) return error.CorruptState;
+            _ = try std.fmt.hexToBytes(&recovery_id, text);
+            var recovery = try record(
+                self,
+                state.Reconciliation,
+                a,
+                "reconciliation",
+                recovery_id,
+                task_id,
+            );
+            defer recovery.deinit();
+            var pending = try record(
+                self,
+                occurrence.Occurrence,
+                a,
+                "occurrence",
+                recovery.value.occurrence,
+                task_id,
+            );
+            defer pending.deinit();
+            return pending.value.residual;
+        }
         fn residualCancellationPending(
             self: *Self,
             a: std.mem.Allocator,
@@ -341,43 +382,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             defer query.deinit();
             const expected = std.fmt.bytesToHex(id, .lower);
+            var renewed = false;
             while (try query.step() == .row) {
                 var saved = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
                 defer saved.deinit();
-                if (saved.value.kind == .cancellation_requested) return true;
+                if (saved.value.kind == .cancellation_requested) {
+                    if (turn_verdict.Verdict.plan(scoped, .reopen) != .blocks) return true;
+                    renewed = true;
+                }
                 if (saved.value.kind == .blocked and
                     try turn_verdict.cleanupRecorded(saved.value, residual, scoped.record))
                     return false;
-                if (saved.value.kind == .reconciled) {
-                    var data_value = try json.parse(a, saved.value.data.bytes, .{});
-                    defer data_value.deinit();
-                    const text = try json.text(
-                        json.get(data_value.value, "reconciliation_id") orelse
-                            return error.CorruptState,
-                    );
-                    var recovery_id: state.Digest = undefined;
-                    if (text.len != 64) return error.CorruptState;
-                    _ = try std.fmt.hexToBytes(&recovery_id, text);
-                    var recovery = try record(
-                        self,
-                        state.Reconciliation,
-                        a,
-                        "reconciliation",
-                        recovery_id,
-                        task_id,
-                    );
-                    defer recovery.deinit();
-                    var pending = try record(
-                        self,
-                        occurrence.Occurrence,
-                        a,
-                        "occurrence",
-                        recovery.value.occurrence,
-                        task_id,
-                    );
-                    defer pending.deinit();
-                    if (std.meta.eql(pending.value.residual, id)) return false;
-                }
+                if (saved.value.kind == .reconciled and
+                    contracts.eql(try reconciledResidual(self, a, saved.value, task_id), id))
+                    return renewed;
                 const ref = saved.value.workspace_command orelse continue;
                 const bytes = try store(self).object(a, ref, null);
                 defer a.free(bytes);
@@ -390,9 +408,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer event_data.deinit();
                 const identity =
                     json.get(event_data.value, "workspace_id") orelse return error.CorruptState;
-                if (identity == .string and same(identity.string, &expected)) return false;
+                if (identity == .string and same(identity.string, &expected)) return renewed;
             }
-            return false;
+            return renewed;
         }
         fn rootCleanupRunnable(self: *Self, a: std.mem.Allocator, value: state.Task) !bool {
             if (value.cancellation == null or value.terminal() or value.schedule == .parked)

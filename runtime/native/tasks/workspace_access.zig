@@ -277,6 +277,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !state.WorkPublication {
             const bytes = try contracts.encodeOwned(workspace.WorkObservation, a, observed);
             defer a.free(bytes);
+            return publicationOf(observed, storage.digest(bytes));
+        }
+        pub fn publicationOf(
+            observed: workspace.WorkObservation,
+            digest: state.Digest,
+        ) state.WorkPublication {
             return .{
                 .observer = observed.work.observer,
                 .work = observed.work.id,
@@ -294,7 +300,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else
                     null,
                 .checkpoint = observed.work.checkpoint,
-                .observation = storage.digest(bytes),
+                .observation = digest,
                 .control = workspace.ControlObservation.from(observed),
             };
         }

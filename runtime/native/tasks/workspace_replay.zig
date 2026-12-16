@@ -295,7 +295,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             validation.a,
                             try store(validation.service).object(validation.a, ref, null),
                         );
-                        if (command.*.?.value != .lift) return error.InvalidArchive;
+                        if (command.*.?.value == .request_cut) {
+                            if (event_value.kind != .workspace_progress or
+                                event_value.workspace_publications.items.len != 1 or
+                                event_value.subject_publications.items.len != 0)
+                                return error.InvalidArchive;
+                        } else if (command.*.?.value != .lift) return error.InvalidArchive;
                     } else if (event_value.kind != .workspace_read and
                         event_value.controller_read != null)
                         return error.InvalidArchive;
@@ -459,7 +464,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     at.realization_revision = runtime.realization_revision;
                     const turn: turn_verdict.Turn = .{ .root = row };
                     const last = lastCut(validation.cuts.get(item.id), row.execution_revision);
-                    _ = try Refusals.cutAdmitted(service, a, at, turn, last, after, lift);
+                    const moment =
+                        try Refusals.cutAdmitted(service, a, at, turn, last, after, lift);
+                    if (moment == .refusal and row.pending == null and parent.event_floor == 1 and
+                        validation.root_cancelled)
+                    {
+                        if (row.execution_revision == 0 and !after.cancel)
+                            return error.InvalidArchive;
+                        if (row.execution_revision == parent.execution_revision and
+                            parent.current_occurrence == null and
+                            after.cancel == parent.cancellation_applied)
+                            return error.InvalidArchive;
+                    }
                     const published: Published =
                         .{ .cut = after, .execution = row.execution_revision };
                     try validation.cuts.put(item.id, published);

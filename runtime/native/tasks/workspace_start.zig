@@ -581,11 +581,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             why: evaluator.Driver.Refused,
         ) anyerror {
             store(self).rollback();
-            var refused = why;
-            if (refused.settles())
-                refused.settlement =
-                    self.active.?.driver.work.rejected(released.publication.certified);
-            return refuseStart(self, start, refused);
+            return refuseStart(self, start, released.reject(self.active.?.driver.work, why));
         }
         fn refuseStart(
             self: *Self,

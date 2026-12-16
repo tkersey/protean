@@ -256,6 +256,12 @@ pub fn discard(namespace: *Namespace, owner: ?*cert.Owner, subject: cert.Subject
     try namespace.commit("certification.request-stale");
 }
 
+pub fn consumeSettled(store: *storage.Store, subject: cert.Subject, key: cert.Id) !void {
+    if (subject.work == null and !try store.root_stages.contains(store, subject.task)) return;
+    const saved = try stagedKey(store.allocator, store, subject) orelse return;
+    if (contracts.eql(saved, key)) try consume(store, subject);
+}
+
 fn stagedKey(a: std.mem.Allocator, store: *storage.Store, subject: cert.Subject) !?cert.Id {
     const loaded = load(a, store, subject) catch |err|
         return if (err == error.PrivateStageUnavailable) null else err;

@@ -673,23 +673,20 @@ fn expectOutboundAcceptance(
     a: std.mem.Allocator,
     task: [16]u8,
     signed: p.Signed(p.Decision),
+    requested: bool,
 ) !void {
     const id = signed.value.transfer;
     const bytes = try home.namespace.store.recordBytes(a, "placement_move", id, task);
     var move = try Wire.decodeOwned(p.Move, a, bytes orelse return error.MissingMove);
     defer move.deinit();
-    try std.testing.expect(!move.value.cancelled and move.value.withdraw_requested);
+    try std.testing.expect(!move.value.cancelled);
+    try std.testing.expectEqual(requested, move.value.withdraw_requested);
     try std.testing.expectEqualDeep(signed, move.value.decision orelse return error.LostDecision);
 }
 
-test "native_certification. a queued controller move stays accepted on return" {
-    var fixture: Fixture = undefined;
-    try fixture.init(std.testing.allocator, &.{});
-    defer fixture.deinit();
+fn queuedDeparture(route: *Route, task: [16]u8) !p.Signed(p.Decision) {
+    const fixture = route.fixture;
     const a = fixture.arena.allocator();
-    var route: Route = undefined;
-    const task = try route.start(&fixture);
-    defer route.close();
     const spool = try fixture.path("outgoing");
     try std.Io.Dir.cwd().createDir(std.testing.io, spool, .fromMode(0o700));
     route.configs[0].transport_directory = spool;
@@ -714,14 +711,55 @@ test "native_certification. a queued controller move stays accepted on return" {
     const accepted = try route.receive(0, 1, .{ .offer = offered, .bundle = bundle }, 1);
     const departed = try route.at(0);
     try departed.service.placementApplyDecision(a, subject, accepted);
+    return accepted;
+}
+
+test "native_certification. a queued controller move stays accepted on return" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const accepted = try queuedDeparture(&route, task);
+    const transfer = accepted.value.transfer;
+    const departed = try route.at(0);
     try departed.service.placementWithdraw(a, task, transfer);
-    try expectOutboundAcceptance(departed, a, task, accepted);
+    try expectOutboundAcceptance(departed, a, task, accepted, true);
     try route.move(1, 0, task, 2);
     const home = try route.at(0);
-    try expectOutboundAcceptance(home, a, task, accepted);
+    try expectOutboundAcceptance(home, a, task, accepted, true);
     try home.service.placementWithdraw(a, task, transfer);
-    try expectOutboundAcceptance(home, a, task, accepted);
+    try expectOutboundAcceptance(home, a, task, accepted, true);
     try route.move(0, 2, task, 3);
+}
+
+test "native_certification. an onward proof preserves the queued departure and return" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const accepted = try queuedDeparture(&route, task);
+    const onward = try route.propose(1, 2, task, 2);
+    try route.complete(1, 2, onward, 2);
+    const subject = p.Subject{ .task = task };
+    const away = &(try route.at(1)).service;
+    const next = (try away.placementStatus(a, subject)).?.decision.?;
+    const home = try route.at(0);
+    try home.service.placementFollowController(a, "away", "third", onward.offer, next);
+    route.close();
+    const reopened = try route.at(0);
+    const learned = (try reopened.service.placementStatus(a, subject)).?;
+    try std.testing.expectEqualDeep(next, learned.decision.?);
+    try reopened.service.placementWithdraw(a, task, accepted.value.transfer);
+    try expectOutboundAcceptance(reopened, a, task, accepted, false);
+    try route.move(2, 0, task, 3);
+    try expectOutboundAcceptance(try route.at(0), a, task, accepted, false);
+    try route.move(0, 1, task, 4);
 }
 
 test "native_certification. a returned task finishes at home and carries its exposure onward" {
@@ -942,6 +980,43 @@ test "native_certification. a returning controller is refused while home keeps a
     _ = try route.receive(1, 0, returning, 2);
 }
 
+test "native_certification. a returning controller reports the active home child" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const child = try startYieldingChild(&route, task, true);
+    try route.move(0, 1, task, 1);
+    const returning = try route.propose(1, 0, task, 2);
+    const home = try route.at(0);
+    const service = &home.service;
+    const work = (try service.workspaceWork(a, task, child.work.?)).value;
+    _ = try service.workspaceControl(
+        a,
+        "advance",
+        task,
+        work.id,
+        work.execution_revision,
+        work.control_revision,
+        .advance,
+    );
+    try std.testing.expect(service.active != null or service.residents.count != 0);
+    const kept = (try service.workspaceWork(a, task, work.id)).value;
+    const head = home.namespace.store.head;
+    try std.testing.expectError(error.ChildCustodyRetained, service.placementAccept(
+        a,
+        "return",
+        Route.names[1],
+        returning.offer,
+        returning.bundle,
+    ));
+    try std.testing.expectEqual(head, home.namespace.store.head);
+    try std.testing.expectEqualDeep(kept, (try service.workspaceWork(a, task, work.id)).value);
+}
+
 test "native_certification. a returning controller is refused while home keeps a finished child" {
     var fixture: Fixture = undefined;
     try fixture.init(std.testing.allocator, &.{});
@@ -981,9 +1056,13 @@ test "native_certification. a returning controller is refused while home keeps a
 }
 
 fn startHomeChild(route: *Route, task: [16]u8) !p.Subject {
+    return startYieldingChild(route, task, false);
+}
+
+fn startYieldingChild(route: *Route, task: [16]u8, yielding: bool) !p.Subject {
     const a = route.fixture.arena.allocator();
     const home = &(try route.at(0)).service;
-    const program = try base.workspaceQuestion(home, a, task, false);
+    const program = try base.workspaceQuestion(home, a, task, yielding);
     const started = try home.workspaceStart(a, "home-child", task, program, &.{}, .{});
     const child: p.Subject = .{ .task = task, .work = started.receipt.workspace.? };
     const work = (try home.workspaceWork(a, task, child.work.?)).value;

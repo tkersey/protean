@@ -751,6 +751,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const guard = &work.guard.?;
             guard.revision = try std.math.add(u64, guard.revision, 1);
             work.event_watermark = try std.math.add(u64, parent.event_high, 1);
+            if (work.blocker == .publication_refused) work.blocker = null;
             work.schedule = if (guard.disposition == .diverged or guard.failure != null or
                 work.policy.continuation == .explicit_only) .parked else .queued;
             try store(self).begin();

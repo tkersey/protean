@@ -74,7 +74,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var value = parent;
             value.revision = try std.math.add(u64, value.revision, 1);
             if (operation_value.diagnostic != null) value.controller_succession = null;
-            if (operation_value.diagnostic != null and value.blocker == .publication_refused)
+            if (operation_value.diagnostic != null and state.Blocker.held(value.blocker))
                 value.blocker = null;
             const parked = operation_value.diagnostic != null and
                 operation_value.operator_admission != null and

@@ -233,20 +233,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             transfer: state.Digest,
         ) !void {
             const p = @import("../placement.zig");
-            if (subject.work == null) {
-                var moves = try store(self).database.prepare(
-                    "SELECT o.body FROM records r JOIN objects o ON o.digest=r.body W" ++
-                        "HERE r.kind='placement_move' AND r.task=?",
-                    &.{.{ .blob = &subject.task }},
-                );
-                defer moves.deinit();
-                while (try moves.step() == .row) {
-                    var moving = try contracts.decodeOwned(p.Move, a, try moves.bytes(0));
-                    defer moving.deinit();
-                    if (std.meta.eql(moving.value.owner, site) and moving.value.decision == null and
-                        !moving.value.cancelled and !std.meta.eql(moving.value.id, transfer))
-                        return error.UnsettledRemoteControl;
-                }
+            const journal = @import("../placement_journal.zig");
+            if (subject.work != null) return;
+            var moves = try store(self).database.prepare(
+                "SELECT o.body FROM records r JOIN objects o ON o.digest=r.body " ++
+                    "WHERE r.kind='placement_move' AND r.task=?",
+                &.{.{ .blob = &subject.task }},
+            );
+            defer moves.deinit();
+            while (try moves.step() == .row) {
+                var moving = try contracts.decodeOwned(p.Move, a, try moves.bytes(0));
+                defer moving.deinit();
+                const move = moving.value;
+                if (!contracts.eql(move.owner, site) or move.decision != null or
+                    move.cancelled or contracts.eql(move.id, transfer)) continue;
+                var prior = try journal.custody(store(self), a, move.subject) orelse
+                    return error.UnsettledRemoteControl;
+                defer prior.deinit();
+                const signed = prior.value.decision orelse return error.UnsettledRemoteControl;
+                if (!contracts.eql(move.id, signed.value.transfer) or
+                    !contracts.eql(site, signed.value.source)) return error.UnsettledRemoteControl;
             }
         }
         fn requireSettledPlacementDelegations(
@@ -377,7 +383,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var controller =
                 try journal.custody(store(self), a, .{ .task = subject.task });
             defer if (controller) |*record_value| record_value.deinit();
-            if (controller == null) {
+            if (controller) |saved| {
+                if (subject.work == null) try settleCustodyMove(self, a, site, saved.value);
+            } else {
                 try journal.putCustody(
                     store(self),
                     a,
@@ -393,7 +401,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .work = id,
                     });
                 defer if (child) |*record_value| record_value.deinit();
-                if (child == null) try journal.putCustody(
+                if (child) |saved| {
+                    if (subject.work == null or contracts.eql(id, subject.work.?))
+                        try settleCustodyMove(self, a, site, saved.value);
+                } else try journal.putCustody(
                     store(self),
                     a,
                     p.Custody.initial(.{ .task = subject.task, .work = id }, site),
@@ -675,19 +686,37 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (!contracts.eql(prior, signed)) return error.OperationConflict;
             }
         }
+        pub fn settleCustodyMove(
+            self: *Self,
+            a: std.mem.Allocator,
+            site: @import("../placement.zig").Site,
+            custody: @import("../placement.zig").Custody,
+        ) !void {
+            const signed = custody.decision orelse return;
+            if (!contracts.eql(signed.value.source, site)) return;
+            try completeMove(self, a, .{
+                .task = custody.task,
+                .work = custody.work,
+            }, signed, .directory);
+        }
+        const Completion = union(enum) { joined, directory, returning: OutboundMove };
         pub fn completeMove(
             self: *Self,
             a: std.mem.Allocator,
             subject: @import("../placement.zig").Subject,
             signed: @import("../placement.zig").Signed(@import("../placement.zig").Decision),
-            outbound: ?OutboundMove,
+            source: Completion,
         ) !void {
             const p = @import("../placement.zig");
             const id = signed.value.transfer;
-            var saved = try record(self, p.Move, a, "placement_move", id, subject.task);
+            const bytes = try store(self).recordBytes(a, "placement_move", id, subject.task) orelse
+                return if (source == .directory) {} else error.CorruptState;
+            defer a.free(bytes);
+            var saved = try contracts.decodeOwned(p.Move, a, bytes);
             defer saved.deinit();
             try requireMove(saved.value, subject, signed);
-            if (outbound) |prior| {
+            if (source == .returning) {
+                const prior = source.returning;
                 if (!contracts.eql(prior.action, saved.value.action)) return error.InvalidArchive;
                 saved.value.withdraw_requested = prior.withdraw_requested;
             } else if (saved.value.decision != null) return;
@@ -714,7 +743,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!changed and !joined) return retirePlacementFiles(self, a, signed);
             try store(self).begin();
             defer store(self).rollback();
-            if (joined) try completeMove(self, a, subject, signed, null);
+            if (joined) try completeMove(self, a, subject, signed, .joined);
             if (changed) {
                 if (self.certifier) |owner| try @import("../adaptive_transfer.zig").closeEscrow(
                     owner,
