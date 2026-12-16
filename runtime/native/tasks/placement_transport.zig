@@ -1060,6 +1060,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try custody_value.requireLocal(placement.site);
                     if (custody_value.epoch != selected.custody_epoch)
                         return error.StaleCustody;
+                    try @import("../placement_journal.zig").requireAvailable(
+                        store(placement.service),
+                        placement.a,
+                        move_id,
+                        null,
+                    );
                     placement.new_move = .{
                         .id = move_id,
                         .task = placement.task_id,

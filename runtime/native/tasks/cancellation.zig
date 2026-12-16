@@ -115,7 +115,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 null,
             );
             try persistScheduled(self, a, value, previous, "task.cancel", .preserve, cleanup.items);
-            if (root != null and root.?.value.cut == null)
+            if (value.controller_succession != null or (root != null and root.?.value.cut == null))
                 Scheduling.unpace(self, .{ .task = task_id });
             return applyPublishedCancellation(
                 self,

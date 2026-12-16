@@ -281,7 +281,7 @@ fn notificationCustody(initial: Environment, child: bool) !void {
     destination_env.profile.placement = &destination_config;
     try placementGateTrace(&owner, destination_env, subject);
     try replacedGatePlacement(&owner, destination_env, subject);
-    try abortQueuedPlacement(&owner, subject);
+    try abortQueuedPlacement(&owner, destination_env, subject);
     if (child) try joinPlacementDecision(&owner, destination_env, subject);
     try notificationTransfers(&owner, destination_env, subject);
 }
@@ -534,6 +534,7 @@ fn recoverGatePlacement(
 
 fn abortQueuedPlacement(
     owner: *NotificationHistoryOwner,
+    destination: Environment,
     subject: native.placement.Subject,
 ) !void {
     const a = owner.env.frame;
@@ -556,6 +557,20 @@ fn abortQueuedPlacement(
     try std.testing.expect(saved.value.cancelled);
     try std.testing.expect(saved.value.decision == null);
     try std.testing.expectEqual(.local, (try service.placementStatus(a, subject)).?.phase);
+    const next = try service.placementCut(a, subject);
+    _ = try service.placementFreeze(a, subject, "destination", next, id);
+    const path = try notificationArchive(owner.env, 70);
+    const offer = try service.placementOffer(a, subject, "destination", path);
+    try owner.close();
+    const refusal = try notificationDecision(destination, offer, null);
+    try owner.open();
+    try service.placementApplyDecision(a, subject, refusal);
+    _ = try service.placementFreeze(a, subject, "destination", next, @splat(71));
+    try service.placementAbortUnsent(a, subject, @splat(71));
+    var cancelled = try readGateMove(owner, subject.task, id);
+    defer cancelled.deinit();
+    try std.testing.expect(cancelled.value.cancelled);
+    try std.testing.expectEqual(null, cancelled.value.decision);
 }
 
 fn replacedGatePlacement(

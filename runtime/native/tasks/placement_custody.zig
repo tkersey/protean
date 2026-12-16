@@ -202,11 +202,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 expected,
                 transfer,
             );
+            try requireMoveIntent(self, a, intent, .freeze);
             const frozen = try current.freeze(site, intent);
             try retirePlacementSubject(self, a, subject);
             try publishPlacementFreeze(self, a, parent.value, subject, site, frozen, intent);
             subjectRemove(self, .{ .task = subject.task, .work = subject.work });
             return intent;
+        }
+        fn requireMoveIntent(
+            self: *Self,
+            a: std.mem.Allocator,
+            intent: @import("../placement.zig").Intent,
+            phase: enum { freeze, offer },
+        ) !void {
+            const journal = @import("../placement_journal.zig");
+            var pending = try journal.pendingMove(store(self), a, intent.transfer) orelse return;
+            defer pending.deinit();
+            const move = pending.value;
+            if (phase == .freeze and !contracts.eql(move.subject, intent.subject)) return;
+            if (!move.matchesOrigin(intent)) return error.OperationConflict;
+            const selected = try placementPeer(self, move.request.site.bytes);
+            if (!contracts.eql(selected.site, intent.destination)) return error.OperationConflict;
         }
         fn retirePlacementSubject(
             self: *Self,
@@ -504,6 +520,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 peer,
                 prior,
             );
+            try requireMoveIntent(self, a, saved.value.intent.?, .offer);
             return publishPlacementOffer(self, a, subject, path, peer, saved.value);
         }
         fn publishPlacementOffer(
@@ -667,6 +684,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(bytes);
             var saved = try contracts.decodeOwned(p.Move, a, bytes);
             defer saved.deinit();
+            if (saved.value.cancelled) return null;
             try requireMove(saved.value, .{ .task = task }, signed);
             return .{
                 .action = saved.value.action,
@@ -714,6 +732,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(bytes);
             var saved = try contracts.decodeOwned(p.Move, a, bytes);
             defer saved.deinit();
+            if (source == .directory and saved.value.cancelled) return;
             try requireMove(saved.value, subject, signed);
             if (source == .returning) {
                 const prior = source.returning;

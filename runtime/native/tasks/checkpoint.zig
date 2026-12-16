@@ -179,6 +179,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             const departure = try importNamespace(self, a, placement, &reader);
+            defer if (departure) |prior| a.free(prior.executors);
             if (departure) |prior| try replaceDepartedTask(store(self), prior.task);
             try reader.acquire(store(self));
             var inspected = inspected: {
@@ -203,17 +204,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const manifest = reader.manifest.value;
             try checkIncoming(self, a, value, original_runtime, manifest, placement);
             try validateImportedState(self, a, value, inspected.current);
-            if (departure) |prior| if (prior.move) |move| {
-                const subject: @import("../placement.zig").Subject = .{ .task = prior.task };
-                try PlacementCustody.completeMove(self, a, subject, prior.decision, .{
-                    .returning = move,
-                });
-            };
+            if (departure) |prior| try prior.complete(self, a);
             if (placement) |transfer| if (transfer.offer.value.intent.subject.work == null)
                 try requireSettled(self, a, .{ .task = value.id });
             const accepted_custody =
                 try acceptImportedCustody(self, a, value, original_runtime, placement);
             try retireImportedCustody(self, a, value.id, reader.manifest.value.records.items);
+            if (departure) |prior| try restoreExecutors(self, a, prior.executors);
             try publishImportedCustody(self, a, &value, placement, accepted_custody);
             try restoreCertification(self, a, value.id, &reader, placement);
             return publishCheckpointImport(
@@ -303,6 +300,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task: state.TaskId,
             decision: @import("../placement.zig").Signed(@import("../placement.zig").Decision),
             move: ?PlacementCustody.OutboundMove,
+            executors: []@import("../placement.zig").Succession,
+
+            fn complete(prior: Departure, self: *Self, a: std.mem.Allocator) !void {
+                const move = prior.move orelse return;
+                const subject: @import("../placement.zig").Subject = .{ .task = prior.task };
+                try PlacementCustody.completeMove(self, a, subject, prior.decision, .{
+                    .returning = move,
+                });
+            }
         };
         fn importNamespace(
             self: *Self,
@@ -362,21 +368,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.NonEmptyNamespace;
             defer saved.deinit();
             if (!contracts.eql(saved.value, departed)) return error.NonEmptyNamespace;
-            try requireNoHomeChildren(self, a, intent.subject.task, home);
+            const executors = try departedExecutors(self, a, intent.subject.task, home);
+            errdefer a.free(executors);
             if (busy or !try continuesDeparture(a, reader, known, current, intent))
                 return error.NonEmptyNamespace;
             return .{
                 .task = intent.subject.task,
                 .decision = departed,
+                .executors = executors,
                 .move = try PlacementCustody.outboundMove(self, a, intent.subject.task, departed),
             };
         }
-        fn requireNoHomeChildren(
+        fn departedExecutors(
             self: *Self,
             a: std.mem.Allocator,
             task: state.TaskId,
             home: @import("../placement.zig").Site,
-        ) !void {
+        ) ![]@import("../placement.zig").Succession {
+            var executors: std.ArrayList(@import("../placement.zig").Succession) = .empty;
+            defer executors.deinit(a);
             const journal = @import("../placement_journal.zig");
             const db = store(self);
             const children = try workspaceIds(self, a, task);
@@ -389,6 +399,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else
                     try db.locallyAdmitted(task);
                 if (held) return error.ChildCustodyRetained;
+                const saved = child orelse continue;
+                const proof = try saved.value.succession() orelse continue;
+                if (contracts.eql(proof.decision.value.source, home))
+                    try executors.append(a, proof);
+            }
+            return executors.toOwnedSlice(a);
+        }
+        fn restoreExecutors(
+            self: *Self,
+            a: std.mem.Allocator,
+            executors: []const @import("../placement.zig").Succession,
+        ) !void {
+            const p = @import("../placement.zig");
+            const journal = @import("../placement_journal.zig");
+            const Control = @import("placement_control.zig").Operations(Types, Self);
+            for (executors) |proof| {
+                const intent = proof.offer.value.intent;
+                var copied = try journal.custody(store(self), a, intent.subject) orelse continue;
+                defer copied.deinit();
+                const prior = copied.value;
+                if (!contracts.eql(prior.owner, intent.source)) continue;
+                const head: p.Executor = .{ .site = prior.owner, .epoch = prior.epoch };
+                _ = try p.routeNext(a, intent.subject, head, proof);
+                try Control.followMove(self, a, prior, proof.offer, proof.decision);
             }
         }
         fn continuesDeparture(

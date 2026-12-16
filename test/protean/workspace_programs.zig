@@ -17646,6 +17646,7 @@ pub const ReconstructionCase = enum {
     boot_refused_reopen,
     boot_resumed_ready,
     boot_refused_cancel,
+    boot_retry_cancel,
     boot_refused_lift,
     residual_outer,
     residual_refused,
@@ -17738,6 +17739,7 @@ test "WORK-C07 a completed boot keeps its history without counting another reope
 
 test "WORK-C07 a cancelled blocked boot aborts and clears its blocker" {
     try reconstructionContinuity(null, .boot_refused_cancel);
+    try reconstructionContinuity(null, .boot_retry_cancel);
 }
 
 test "WORK-C07 a succession's premises change with its successor runtime" {
@@ -20645,6 +20647,7 @@ fn bootRefusedCase(scenario: ReconstructionCase) bool {
         .boot_refused_reopen,
         .boot_resumed_ready,
         .boot_refused_cancel,
+        .boot_retry_cancel,
         .boot_refused_lift,
         => true,
         else => false,
@@ -20662,6 +20665,12 @@ fn reconstructionBootRefused(fixture: anytype, frame: std.mem.Allocator, current
     var work = try fixture.service.workspaceWork(frame, fixture.task, conversion);
     defer work.deinit();
     if (!work.value.terminal()) return false;
+    return checkBootRefusal(fixture, frame, id);
+}
+
+fn checkBootRefusal(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !bool {
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
     fixture.stage.* = "refused controller boot";
     const refusals = native.evaluator.kosmosRefusals();
     defer refusals.* = .{};
@@ -20693,6 +20702,12 @@ fn reconstructionBootRefused(fixture: anytype, frame: std.mem.Allocator, current
         const wait = (@as(i96, 100) << @intCast(attempt - 1)) * std.time.ns_per_ms;
         const until = runnableUntil(fixture.service, fixture.task).?;
         try std.testing.expect(until.* >= before + wait and until.* <= after + wait);
+        if (fixture.scenario == .boot_retry_cancel) {
+            until.* = std.math.maxInt(i96);
+            try reconstructionBootCancel(fixture, frame, id);
+            try fixture.service.validateWorkspace(frame, fixture.task);
+            return true;
+        }
         if (attempt == 1 and fixture.scenario == .boot_refused) {
             try reconstructionBootRestart(fixture, frame);
             var reopened = try fixture.service.task(frame, fixture.task);
@@ -20852,6 +20867,7 @@ fn reconstructionBootCancel(fixture: anytype, frame: std.mem.Allocator, id: [32]
     const Succession = native.testing.state.ControllerSuccession;
     native.evaluator.kosmosRefusals().* = .{};
     _ = try fixture.service.requestCancel(frame, "cancel-refused-boot", fixture.task, "operator");
+    try std.testing.expect(!fixture.service.runnableWaits(.{ .task = fixture.task }));
     const kind = "controller_succession";
     for (0..4096) |_| {
         const row = try reconstructionRecord(Succession, fixture, frame, kind, id);
@@ -24893,6 +24909,7 @@ fn reconstructionExecutionOwner(placement_owner: anytype) !void {
         .boot_refused_reopen,
         .boot_resumed_ready,
         .boot_refused_cancel,
+        .boot_retry_cancel,
         .boot_refused_lift,
         => return error.UnheldControllerBoot,
         else => {},

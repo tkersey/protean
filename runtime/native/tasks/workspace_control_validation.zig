@@ -838,7 +838,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             issued.control.command == .cancel_unknown)
                     else
                         false;
-                    if (ctx.actual.cancellation_applied and !explicit) return false;
+                    if (ctx.actual.cancellation_applied and
+                        (!explicit or observed.work.outer_operation != null)) return false;
                     if (ctx.actual.delivery != .unknown)
                         return turn_verdict.deliveryCanCancel(ctx.actual.delivery);
                     const pending = observed.occurrence orelse return error.InvalidArchive;

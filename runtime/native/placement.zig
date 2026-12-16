@@ -280,6 +280,13 @@ pub const Move = struct {
     cancelled: bool = false,
     last_error: ?state.Name = null,
     last_error_reason: ?contracts.Utf8 = null,
+
+    pub fn matchesOrigin(self: Move, intent: Intent) bool {
+        return contracts.eql(self.id, intent.transfer) and
+            contracts.eql(self.owner, intent.source) and
+            contracts.eql(self.subject, intent.subject) and
+            self.request.custody_epoch == intent.epoch;
+    }
 };
 /// Native stdio requests. Paths and signed peer messages never enter the
 /// authored guest or the model's placement action schema.
@@ -484,6 +491,16 @@ pub const Custody = struct {
             .work = subject.work,
             .owner = site,
             .phase = .local,
+        };
+    }
+    pub fn succession(self: Custody) !?Succession {
+        const signed = self.decision orelse return null;
+        if (signed.value.verdict != .accepted) return null;
+        return .{
+            .id = signed.value.transfer,
+            .task = self.task,
+            .offer = self.offer orelse return error.InvalidTransfer,
+            .decision = signed,
         };
     }
     pub fn requireLocal(self: Custody, site: Site) !void {

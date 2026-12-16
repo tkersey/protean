@@ -247,13 +247,18 @@ pub fn save(
 pub fn discard(namespace: *Namespace, owner: ?*cert.Owner, subject: cert.Subject) !void {
     try namespace.store.begin();
     defer namespace.store.rollback();
+    try discardStaged(namespace, owner, subject);
+    try namespace.commit("certification.request-stale");
+}
+
+pub fn discardStaged(namespace: *Namespace, owner: ?*cert.Owner, subject: cert.Subject) !void {
+    std.debug.assert(namespace.store.transaction);
     const prior = try stagedKey(namespace.allocator, &namespace.store, subject);
     try consume(&namespace.store, subject);
     if (owner) |held| {
         try retireStaged(held, subject, prior, null);
         if (subject.work == null) held.clearWaiting(subject.task);
     }
-    try namespace.commit("certification.request-stale");
 }
 
 pub fn consumeSettled(store: *storage.Store, subject: cert.Subject, key: cert.Id) !void {

@@ -705,6 +705,12 @@ fn queuedDeparture(route: *Route, task: [16]u8) !p.Signed(p.Decision) {
     try std.testing.expectEqual(.observed, reply.disposition);
     const subject = p.Subject{ .task = task };
     const cut = try source.placementCut(a, subject);
+    const head = source.namespace.store.head;
+    try std.testing.expectError(
+        error.OperationConflict,
+        source.placementFreeze(a, subject, "third", cut, transfer),
+    );
+    try std.testing.expectEqual(head, source.namespace.store.head);
     _ = try source.placementFreeze(a, subject, "away", cut, transfer);
     const bundle = try fixture.path("queued-bundle");
     const offered = try source.placementOffer(a, subject, "away", bundle);
@@ -977,7 +983,36 @@ test "native_certification. a returning controller is refused while home keeps a
         (try home.service.workspaceWork(a, task, child.work.?)).value,
     );
     try route.moveChild(0, 2, child, 1, 3);
-    _ = try route.receive(1, 0, returning, 2);
+    const decision = try route.receive(1, 0, returning, 2);
+    try inspectReturnedChild(&route, child, returning.offer, decision);
+}
+
+fn inspectReturnedChild(
+    route: *Route,
+    child: p.Subject,
+    returning: p.Signed(p.Offer),
+    decision: p.Signed(p.Decision),
+) !void {
+    const a = route.fixture.arena.allocator();
+    const executor = &(try route.at(2)).service;
+    try executor.placementFollowController(a, "away", "home", returning, decision);
+    const home = &(try route.at(0)).service;
+    const support = @import("workspace_test_support.zig");
+    const command = try home.placementControl(a, "returned-inspect", child.task, .{
+        .inspect = .{ .work = try support.workspaceRef(a, .work, child.work.?) },
+    });
+    var control = try Wire.decodeOwned(p.Signed(p.Control), a, command);
+    defer control.deinit();
+    try std.testing.expectEqualDeep(route.peers[2].site, control.value.value.executor);
+    try std.testing.expectEqual(1, control.value.value.custody_epoch);
+    const remote = &(try route.at(2)).service;
+    const response = try remote.placementExecuteControl(a, "home", control.value);
+    var report = try Wire.decodeOwned(p.Signed(p.Report), a, response);
+    defer report.deinit();
+    try p.matchReport(a, control.value.value, &.{}, report.value);
+    const controller = &(try route.at(0)).service;
+    const id = p.controlId(control.value.value);
+    try controller.placementApplyReport(a, child.task, id, report.value);
 }
 
 test "native_certification. a returning controller reports the active home child" {

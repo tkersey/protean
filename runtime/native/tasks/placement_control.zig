@@ -688,7 +688,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try followMove(self, a, saved.value, offer, decision);
             try self.namespace.commit("placement.controller-succession");
         }
-        fn followMove(
+        pub fn followMove(
             self: *Self,
             a: std.mem.Allocator,
             prior: @import("../placement.zig").Custody,

@@ -84,7 +84,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer store(self).rollback();
             if (operation_value.diagnostic != null and self.certifier != null and
                 self.certifier.?.holds(value.id))
-                try @import("request_stage.zig").consume(store(self), .{
+                try @import("request_stage.zig").discardStaged(self.namespace, self.certifier, .{
                     .task = value.id,
                     .work = operation_value.id,
                 });
