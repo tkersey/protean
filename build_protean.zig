@@ -841,6 +841,14 @@ const BuildGraph = struct {
             .os_tag = .linux,
             .abi = .musl,
         }) else s.target;
+        if (s.native_target.query.os_tag == null and s.native_target.result.os.tag == .macos) {
+            const core = "/System/Library/CoreServices/";
+            const platform = core ++ ".SystemVersionPlatform.plist";
+            s.b.dependOnFileContents(s.b.graph.cwdRelativePath(core ++ "SystemVersion.plist"));
+            if (std.Io.Dir.accessAbsolute(s.b.graph.io, platform, .{ .read = true })) {
+                s.b.dependOnFileContents(s.b.graph.cwdRelativePath(platform));
+            } else |_| s.b.graph.poisonCache();
+        }
         const dep = if (!s.default_musl and s.target.query.isNative())
             s.host_kosmos
         else
