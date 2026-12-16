@@ -728,7 +728,42 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             try restoreUnsent(self, a, saved.value);
+            const cancelled = try cancelUnsentMove(self, a, saved.value.intent.?);
             try self.namespace.commit("placement.withdraw-unsent");
+            if (cancelled) retireMove(self, transfer);
+        }
+        fn cancelUnsentMove(
+            self: *Self,
+            a: std.mem.Allocator,
+            intent: @import("../placement.zig").Intent,
+        ) !bool {
+            const p = @import("../placement.zig");
+            const bytes = try store(self).recordBytes(
+                a,
+                "placement_move",
+                intent.transfer,
+                intent.subject.task,
+            ) orelse return false;
+            defer a.free(bytes);
+            var saved = try contracts.decodeOwned(p.Move, a, bytes);
+            defer saved.deinit();
+            const move = &saved.value;
+            if (!contracts.eql(move.id, intent.transfer) or
+                !contracts.eql(move.task, intent.subject.task)) return error.CorruptState;
+            if (move.cancelled or move.decision != null or
+                !contracts.eql(move.owner, intent.source) or
+                !contracts.eql(move.subject, intent.subject)) return false;
+            move.cancelled = true;
+            try putWithdrawal(self, move.*);
+            return true;
+        }
+        fn putWithdrawal(self: *Self, move: @import("../placement.zig").Move) !void {
+            var value = move;
+            value.withdraw_requested = true;
+            value.last_error = null;
+            value.last_error_reason = null;
+            const p = @import("../placement.zig");
+            try store(self).putRecord(p.Move, "placement_move", value.id, value.task, value);
         }
         fn restoreUnsent(
             self: *Self,
@@ -775,9 +810,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else
                     false;
             const offered = same_transfer and custody.?.value.offer != null;
-            saved.value.withdraw_requested = true;
-            saved.value.last_error = null;
-            saved.value.last_error_reason = null;
             try store(self).begin();
             defer store(self).rollback();
             if (same_transfer and custody.?.value.decision != null) {
@@ -787,9 +819,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try restoreUnsent(self, a, custody.?.value);
                 saved.value.cancelled = true;
             }
-            try store(self).putRecord(p.Move, "placement_move", transfer, task_id, saved.value);
+            try putWithdrawal(self, saved.value);
             try self.namespace.commit("placement.withdraw-requested");
             if (joined) Transport.releasePlacementJob(self);
+            retireMove(self, transfer);
+            if (offered and saved.value.decision == null) placementQueue(self, .{
+                .subject = saved.value.subject,
+                .id = transfer,
+                .kind = .move,
+            });
+        }
+        fn retireMove(self: *Self, transfer: state.Digest) void {
             var i: usize = 0;
             while (i < self.placement_pending.items.len) {
                 const pending = self.placement_pending.items[i];
@@ -798,11 +838,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 } else i += 1;
             }
             self.rechecks.retire(self.allocator, transfer);
-            if (offered and saved.value.decision == null) placementQueue(self, .{
-                .subject = saved.value.subject,
-                .id = transfer,
-                .kind = .move,
-            });
         }
     };
 }

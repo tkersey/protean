@@ -276,6 +276,52 @@ fn retireStaged(owner: *cert.Owner, subject: cert.Subject, prior: ?cert.Id, kept
     try owner.retireAttempt(subject, held.toKey());
 }
 
+pub fn retireStarts(
+    owner: *cert.Owner,
+    task: state.TaskId,
+    at: enum { stop, recovery },
+) !void {
+    if (!owner.holds(task)) return;
+    const store = &owner.namespace.store;
+    std.debug.assert(store.transaction == (at == .stop));
+    const a = owner.allocator;
+    const last = task ++ @as(state.Digest, @splat(255));
+    var query = try store.database.prepare(
+        "SELECT c.id FROM certification c WHERE c.kind=? AND c.id BETWEEN ? AND ? " ++
+            "AND length(c.id)=48 AND length(c.body)>0 AND NOT EXISTS (" ++
+            "SELECT 1 FROM records r WHERE r.task=? AND r.id=substr(c.id,17) " ++
+            "AND r.kind IN ('workspace_work','controller_residual','controller_succession'))",
+        &.{
+            .{ .integer = @backingInt(cert.Kind.request_stage) },
+            .{ .blob = &task },
+            .{ .blob = &last },
+            .{ .blob = &task },
+        },
+    );
+    defer query.deinit();
+    var starts: std.ArrayList(state.Digest) = .empty;
+    defer starts.deinit(a);
+    while (try query.step() == .row) {
+        const id = try query.bytes(0);
+        if (id.len != 48) return error.CorruptState;
+        try starts.append(a, id[16..48].*);
+    }
+    if (starts.items.len == 0) return;
+    if (at == .recovery) try store.begin();
+    defer if (at == .recovery) store.rollback();
+    var retired = false;
+    for (starts.items) |work| {
+        const subject: cert.Subject = .{ .task = task, .work = work };
+        var saved = try load(a, store, subject) orelse return error.CorruptState;
+        defer saved.deinit();
+        if (saved.value.revision != 0 or saved.value.control_revision != null) continue;
+        try consume(store, subject);
+        try retireStaged(owner, subject, saved.value.key, null);
+        retired = true;
+    }
+    if (retired and at == .recovery) try owner.namespace.commit("certification.request-stale");
+}
+
 pub fn bindInitialCheckpoint(
     a: std.mem.Allocator,
     store: *storage.Store,

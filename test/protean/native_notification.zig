@@ -281,6 +281,7 @@ fn notificationCustody(initial: Environment, child: bool) !void {
     destination_env.profile.placement = &destination_config;
     try placementGateTrace(&owner, destination_env, subject);
     try replacedGatePlacement(&owner, destination_env, subject);
+    try abortQueuedPlacement(&owner, subject);
     if (child) try joinPlacementDecision(&owner, destination_env, subject);
     try notificationTransfers(&owner, destination_env, subject);
 }
@@ -529,6 +530,32 @@ fn recoverGatePlacement(
         probe.identity,
     ));
     try std.testing.expectEqual(calls, probe.calls);
+}
+
+fn abortQueuedPlacement(
+    owner: *NotificationHistoryOwner,
+    subject: native.placement.Subject,
+) !void {
+    const a = owner.env.frame;
+    const service = &owner.service;
+    try queuePlacement(owner.env, service, subject, "abort-move", "abort-transfer");
+    const id = service.placement_pending.items[0].id;
+    const cut = try service.placementCut(a, subject);
+    _ = try service.placementFreeze(a, subject, "destination", cut, id);
+    try service.placementAbortUnsent(a, subject, id);
+    try std.testing.expectEqual(0, service.placement_pending.items.len);
+    try owner.close();
+    try owner.open();
+    const reply = try service.workspaceCommand(a, "abort-retry", subject.task, .{
+        .placement = .{ .retry = .{ .operation = .{ .bytes = "abort-transfer" } } },
+    });
+    try std.testing.expectEqual(.observed, reply.disposition);
+    try std.testing.expectEqual(0, service.placement_pending.items.len);
+    var saved = try readGateMove(owner, subject.task, id);
+    defer saved.deinit();
+    try std.testing.expect(saved.value.cancelled);
+    try std.testing.expect(saved.value.decision == null);
+    try std.testing.expectEqual(.local, (try service.placementStatus(a, subject)).?.phase);
 }
 
 fn replacedGatePlacement(

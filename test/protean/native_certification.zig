@@ -6437,6 +6437,10 @@ const StagedQuestion = struct {
 };
 
 fn stageQuestion(owned: *Owned, a: std.mem.Allocator) !StagedQuestion {
+    return interruptInitialRequest(owned, a, false);
+}
+
+fn interruptInitialRequest(owned: *Owned, a: std.mem.Allocator, fund: bool) !StagedQuestion {
     var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
     defer expectCleanup(namespace.close());
     var service = try owned.service(&namespace);
@@ -6445,6 +6449,16 @@ fn stageQuestion(owned: *Owned, a: std.mem.Allocator) !StagedQuestion {
     owner.hold = true;
     const task = (try service.submit(a, "staged-parent", .{ 25, 5 })).receipt.task;
     const program = try workspaceQuestion(&service, a, task, false);
+    if (fund) {
+        owner.frozen = owner.now();
+        for (0..certification.probation + 1) |i| {
+            const operation = try label(a, "warm-question", i);
+            _ = try service.workspaceStart(a, operation, task, program, &.{}, .{});
+            _ = try drain(&service);
+        }
+        try std.testing.expect((try owner.ledger(task)).eligible != 0);
+        owner.frozen = owner.now() + 100 * std.time.ns_per_s;
+    }
     owner.probe.staged = failDrive;
     try std.testing.expectError(
         error.InjectedOwnerFailure,
@@ -6543,6 +6557,92 @@ test "native_certification. a private staged workspace request resumes its exact
     const rows = try namespace.store.certifications(a, kind);
     try std.testing.expectEqual(@as(usize, 0), rows.len);
     try std.testing.expectEqual(@as(u64, 1), (try owner.statistics(a)).holds);
+}
+
+test "native_certification. parent completion releases a funded interrupted start" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const saved = try interruptInitialRequest(&owned, a, true);
+    var ns = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(ns.close());
+    var service = try owned.service(&ns);
+    defer expectCleanup(service.close(parent));
+    const owner = service.certifier.?;
+    const choice = try owner.selection(saved.task) orelse return error.SelectionMissing;
+    try std.testing.expectEqual(saved.key, choice.key);
+    try std.testing.expect(choice.has_work != 0);
+    const task = (try service.task(a, saved.task)).value;
+    _ = try service.resumeTask(a, "resume-parent", saved.task, task.revision);
+    try finish(&service, parent, saved.task);
+    try expectReclaimed(owner, saved.task);
+    try std.testing.expectEqual(null, try certification.request_stage.bytes(a, &ns.store, .{
+        .task = saved.task,
+        .work = choice.work,
+    }));
+    try std.testing.expectError(
+        error.InvalidState,
+        service.workspaceStart(a, "staged-question", saved.task, saved.program, &.{}, .{}),
+    );
+}
+
+fn failParentCancel(_: *Store, transition: []const u8) !void {
+    if (std.mem.eql(u8, transition, "task.cancel")) return error.InjectedOwnerFailure;
+}
+
+test "native_certification. parent cancellation retires an interrupted start but keeps a hold" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const saved = try stageQuestion(&owned, a);
+    const stages = certification.request_stage;
+    const kind = @backingInt(certification.Kind.request_stage);
+    {
+        var ns = try native.Namespace.open(parent, std.testing.io, owned.path);
+        defer expectCleanup(ns.close());
+        var service = try owned.service(&ns);
+        defer expectCleanup(service.close(parent));
+        const raw = (try ns.store.certifications(a, kind))[0];
+        const staged = (try contracts.decodeOwned(certification.RequestStage, a, raw)).value;
+        const subject: certification.Subject = .{ .task = saved.task, .work = staged.work };
+        service.certifier.?.probe.verdict = incompleteComparison;
+        const held = try service.workspaceStart(a, "held", saved.task, saved.program, &.{}, .{});
+        const child: certification.Subject = .{
+            .task = saved.task,
+            .work = held.receipt.workspace,
+        };
+        const prior = (try stages.bytes(a, &ns.store, child)).?;
+        ns.store.observe_transition = failParentCancel;
+        try std.testing.expectError(
+            error.InjectedOwnerFailure,
+            service.requestCancel(a, "cancel", saved.task, "stopping"),
+        );
+        ns.store.observe_transition = null;
+        try std.testing.expectEqualSlices(u8, raw, (try stages.bytes(a, &ns.store, subject)).?);
+        _ = try service.requestCancel(a, "cancel", saved.task, "stopping");
+        try std.testing.expectEqual(null, try stages.bytes(a, &ns.store, subject));
+        try std.testing.expectEqualSlices(u8, prior, (try stages.bytes(a, &ns.store, child)).?);
+        const path = try std.fmt.allocPrint(a, "{s}.bundle", .{owned.path});
+        _ = try service.exportCheckpoint(a, saved.task, path);
+        try ns.store.begin();
+        defer ns.store.rollback();
+        try ns.store.putCertification(kind, &(saved.task ++ staged.work), raw);
+        try ns.commit("test.legacy-interrupted-start");
+    }
+    var ns = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(ns.close());
+    var service = try owned.service(&ns);
+    defer expectCleanup(service.close(parent));
+    const remaining = try stages.parkedStages(a, &ns.store, saved.task);
+    try std.testing.expectEqual(1, remaining.len);
 }
 
 fn matchesStagedTrace(
@@ -11953,10 +12053,13 @@ fn seedLegacyExposureWindow(
     subject: certification.Subject,
     pair: certification.Pair,
     job: certification.Job,
+    split: bool,
 ) !void {
     const code: certification.Code = .of(pair);
     const work_bytes: [32]u8 = subject.work orelse @splat(0);
     const legacy_id = subject.task ++ work_bytes ++ std.mem.asBytes(&code).*;
+    const tagged = subject.task ++ [1]u8{@intFromBool(subject.work != null)} ++
+        work_bytes ++ std.mem.asBytes(&code).*;
     const exposed: certification.Exposure = .{
         .task = subject.task,
         .has_work = @intFromBool(subject.work != null),
@@ -11982,10 +12085,64 @@ fn seedLegacyExposureWindow(
     );
     try namespace.store.putCertification(
         @backingInt(certification.Kind.exposure_window),
-        &legacy_id,
+        if (split) &tagged else &legacy_id,
         std.mem.asBytes(&window),
     );
     try namespace.commit("test.legacy-exposure-window");
+}
+
+test "native_certification. an incomplete legacy comparison keeps later jobs releasable" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("legacy-split"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const pair: certification.Pair = .{
+        .artifact = @splat(0x41),
+        .compiler = @splat(0x42),
+        .code = @splat(0x43),
+    };
+    for (0..4) |i| {
+        const subject: certification.Subject = .{
+            .task = @splat(@intCast(i + 1)),
+            .work = if (i % 2 == 0) null else @as([32]u8, @splat(0)),
+        };
+        var job: certification.Job = .{
+            .key = .{ .issuer = 11, .sequence = i + 1 },
+            .pair = .of(pair),
+            .task = subject.task,
+            .has_work = @intFromBool(subject.work != null),
+            .work = @splat(0),
+            .image = @splat(0x71),
+            .ordinal = 1,
+            .revision = 4,
+            .obligation = .probation,
+            .outcome = .publication,
+            .estimate = 1,
+            .bytes = 1,
+        };
+        try seedLegacyExposureWindow(&namespace, subject, pair, job, i >= 2);
+        try namespace.store.begin();
+        defer namespace.store.rollback();
+        try owner.releaseExposure(job, false);
+        try namespace.commit("test.incomplete");
+        try std.testing.expectEqual(null, try owner.otherUnchecked(job));
+        job.key.sequence += 10;
+        job.revision += 1;
+        try std.testing.expectEqual(@as(u64, 1), (try owner.otherUnchecked(job)).?.count);
+        try namespace.store.begin();
+        try owner.releaseExposure(job, true);
+        try namespace.commit("test.agreed");
+        const value = (try owner.exposure(subject, pair)).?;
+        try std.testing.expectEqual(1, value.unchecked);
+        try std.testing.expectEqual(4, value.first);
+        try std.testing.expectEqual(4, value.last);
+        try std.testing.expectEqual(null, try owner.otherUnchecked(job));
+    }
 }
 
 test "native_certification. putExposure migrates legacy exposure_window rows" {
@@ -12027,8 +12184,8 @@ test "native_certification. putExposure migrates legacy exposure_window rows" {
     var job2 = job1;
     job2.key.sequence = 2;
     job2.pair = .of(pair2);
-    try seedLegacyExposureWindow(&namespace, sub, pair1, job1);
-    try seedLegacyExposureWindow(&namespace, sub, pair2, job2);
+    try seedLegacyExposureWindow(&namespace, sub, pair1, job1, false);
+    try seedLegacyExposureWindow(&namespace, sub, pair2, job2, false);
     try namespace.store.begin();
     var checked = (try owner.exposure(sub, pair1)).?;
     checked.uses +|= 1;

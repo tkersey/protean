@@ -3484,24 +3484,44 @@ pub const Owner = struct {
         try self.putExposure(subject, pair, value);
     }
 
+    fn splitExposure(self: *Owner, task: state.TaskId, id: []const u8) !Exposure {
+        const suffix = @sizeOf(state.Digest) + @sizeOf(Code);
+        if (id.len != task.len + 1 + suffix) return error.CorruptState;
+        const legacy = task ++ id[task.len + 1 ..][0..suffix].*;
+        const bytes = try self.body(.exposure, &legacy, self.allocator) orelse
+            return error.CorruptState;
+        defer self.allocator.free(bytes);
+        const value = try decode(Exposure, bytes);
+        const subject: Subject = .{
+            .task = value.task,
+            .work = if (value.has_work == 0) null else value.work,
+        };
+        const expected = exposureId(subject, value.pair.toPair());
+        if (!std.mem.eql(u8, id, &expected)) return error.CorruptState;
+        return value;
+    }
+
     fn taskExposures(self: *Owner, task: state.TaskId, pending: ?Code) ![]Exposure {
         const last = task ++ @as([1 + 32 + @sizeOf(Code)]u8, @splat(0xff));
         const index: Kind = if (pending == null) .exposure else .exposure_window;
         var query = try self.namespace.store.database.prepare(
-            "SELECT e.body FROM certification w JOIN certification e ON e.id=w.id " ++
-                "WHERE w.kind=? AND w.id BETWEEN ? AND ? AND e.kind=?",
+            "SELECT e.body,w.id FROM certification w LEFT JOIN certification e " ++
+                "ON e.id=w.id AND e.kind=? WHERE w.kind=? AND w.id BETWEEN ? AND ?",
             &.{
+                .{ .integer = @backingInt(Kind.exposure) },
                 .{ .integer = @backingInt(index) },
                 .{ .blob = &task },
                 .{ .blob = &last },
-                .{ .integer = @backingInt(Kind.exposure) },
             },
         );
         defer query.deinit();
         var list: std.ArrayList(Exposure) = .empty;
         errdefer list.deinit(self.allocator);
         while (try query.step() == .row) {
-            const value = try decode(Exposure, try query.bytes(0));
+            const value = if (query.isNull(0))
+                try self.splitExposure(task, try query.bytes(1))
+            else
+                try decode(Exposure, try query.bytes(0));
             if (!contracts.eql(value.task, task)) return error.CorruptState;
             if (pending) |code| if (!contracts.eql(value.pair, code)) continue;
             if (value.unchecked != 0 or value.suspect != 0)
@@ -3620,7 +3640,6 @@ pub const Owner = struct {
             if (!try window.release(job)) continue;
             if (!agreed) window.fixed.add(job.revision);
             try self.syncExposureWindow(subject, pair, window);
-            if (!agreed) continue;
             value.update(window.range());
             try self.putExposure(subject, pair, value.*);
         }

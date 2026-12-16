@@ -94,17 +94,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var cleanup: ArrayList(workspace.Subject) = .empty;
             defer cleanup.deinit(a);
             if (needs_cancellation) try ensureOwnershipCapacity(self, task_id);
-            if (needs_cancellation and executable) try cancellationCleanup(
-                self,
-                a,
-                task_id,
-                queue_root,
-                &cleanup,
-            );
+            if (needs_cancellation and executable)
+                try cancellationCleanup(self, a, task_id, queue_root, &cleanup);
             try applyCancellation(&value, reason, needs_cancellation, executable, queue_root);
             try store(self).begin();
             defer store(self).rollback();
             if (root) |*held| try Refusals.cancelRoot(self, a, &value, &held.value);
+            if (self.certifier) |owner|
+                try @import("request_stage.zig").retireStarts(owner, task_id, .stop);
             try event(self, &value, .cancellation_requested, "{}");
             const admitted = try receipt(
                 self,

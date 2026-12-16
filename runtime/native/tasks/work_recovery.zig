@@ -139,6 +139,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     else => return err,
                 };
                 defer authorized.deinit();
+                const parent = authorized.value;
+                if (parent.terminal() or parent.cancellation != null) {
+                    const stages = @import("request_stage.zig");
+                    if (self.certifier) |owner| {
+                        if (owner.holds(task_id) and try hasLocalCustody(self, a, task_id, null))
+                            try stages.retireStarts(owner, task_id, .recovery);
+                    }
+                }
                 const ids = try controllerResidualIds(self, a, task_id);
                 defer a.free(ids);
                 for (ids) |id| {

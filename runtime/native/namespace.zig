@@ -207,6 +207,10 @@ fn walkDirectory(
     // Walk every component without following symlinks. Only the selected
     // final directory may be created; no ambient parent tree is modified.
     var components = std.mem.tokenizeScalar(u8, path, '/');
+    var check = components;
+    while (check.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return error.UnsafeStatePath;
+    }
     var dir = c.open(if (path[0] == '/') "/" else ".", c.O_RDONLY | c.O_DIRECTORY | c.O_CLOEXEC);
     if (dir < 0) return error.StorageUnavailable;
     errdefer _ = c.close(dir);
@@ -215,7 +219,6 @@ fn walkDirectory(
     var component = components.next();
     while (component) |part| {
         const parent = try trustedParent(dir);
-        if (std.mem.eql(u8, part, "..")) return error.UnsafeStatePath;
         const next = components.next();
         if (!std.mem.eql(u8, part, ".")) {
             const name = try a.dupeSentinel(u8, part, 0);
@@ -234,7 +237,7 @@ fn walkDirectory(
                 );
             }
             if (child < 0) {
-                const absent = next == null and std.c.errno(child) == .NOENT;
+                const absent = (!create_final or next == null) and std.c.errno(child) == .NOENT;
                 return if (absent) error.FileNotFound else error.UnsafeStatePath;
             }
             errdefer _ = c.close(child);

@@ -84,13 +84,16 @@ try {
     assert.notEqual(rejected.status, 0);
     assert.match(rejected.stderr, /protected authentication directory/);
     const promotions = join(app.data, 'promotions'), unopened = join(app.data, 'unopened state');
-    const promote = probe('promote', 'export', promotions, '--offline', '--state-dir', unopened);
-    assert.equal(promote.status, 74, JSON.stringify({signal: promote.signal, stderr: promote.stderr,
-      stdout: promote.stdout}));
-    assert.equal(promote.stdout, '');
-    assert.match(promote.stderr, /--state-dir names no namespace/);
-    assert(!existsSync(unopened), 'promote export does not create a state directory');
-    assert(!existsSync(promotions), 'promote export does not create its destination');
+    for (const state of [unopened, join(unopened, 'state'), unopened + '/.']) {
+      const promote = probe('promote', 'export', promotions, '--offline', '--state-dir', state);
+      assert.equal(promote.status, 74, JSON.stringify({
+        signal: promote.signal, stderr: promote.stderr, stdout: promote.stdout,
+      }));
+      assert.equal(promote.stdout, '');
+      assert.match(promote.stderr, /--state-dir names no namespace/);
+      assert(!existsSync(unopened), 'promote export does not create a state directory');
+      assert(!existsSync(promotions), 'promote export does not create its destination');
+    }
   }
   assert.equal(manifest.format, 'agent-native-build/v2');
   assert.equal(manifest.application_id, 'adaptive-agent');

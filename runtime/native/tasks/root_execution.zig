@@ -473,7 +473,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 settled.source,
                 settled.held,
             );
-            if (terminal) try owner.close(value.id);
+            if (terminal) {
+                try certification.request_stage.retireStarts(owner, value.id, .stop);
+                try owner.close(value.id);
+            }
         }
         fn endingOf(outcome: data.invocation.Outcome) task_types.Release {
             return switch (outcome) {
