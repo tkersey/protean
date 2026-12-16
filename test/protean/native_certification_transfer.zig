@@ -1219,7 +1219,7 @@ const FrozenAdaptive = struct { before: InFlight, offered: Offered };
 fn freezeAdaptiveSource(
     fixture: *Fixture,
     placed: *Placed,
-    first: enum { offer, abort_unsent, unchecked_suffix },
+    first: enum { offer, abort_unsent, unchecked_suffix, copies },
 ) !FrozenAdaptive {
     const target = try identity(fixture, "adaptive-destination");
     var source: Site = undefined;
@@ -1227,6 +1227,16 @@ fn freezeAdaptiveSource(
     defer source.close(fixture);
     const before = try funded(&source);
     try placed.configure(&source, target, before.task);
+    if (first == .copies) {
+        for (0..2) |index| {
+            if (index == 1)
+                try publishUnchecked(&source, before.task, before.job.pair.toPair(), 11);
+            try source.namespace.store.begin();
+            defer source.namespace.store.rollback();
+            try source.owner().activateController(before.task, @splat(@intCast(index)), @splat(8));
+            try source.namespace.commit("test.activate");
+        }
+    }
     if (first == .unchecked_suffix) {
         try publishUnchecked(&source, before.task, before.job.pair.toPair(), 7);
         try publishUnchecked(&source, before.task, before.job.pair.toPair(), 11);
@@ -1324,6 +1334,38 @@ test "native_certification. controller placement transfers one adaptive right an
     const carried = (try copy.owner().exposure(job.subject(), job.pair.toPair())).?;
     try std.testing.expectEqual(2, carried.inherited);
     try std.testing.expectEqual(2, carried.unchecked);
+}
+
+test "native_certification. a moved agreement clears its copies and preserves other revisions" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    var placed: Placed = undefined;
+    const frozen = try freezeAdaptiveSource(&fixture, &placed, .copies);
+    const root = try resumeTransferred(&fixture, &placed, frozen);
+    try std.testing.expectEqual(2, root.unchecked);
+    const task = frozen.before.task;
+    const pair = frozen.before.job.pair.toPair();
+    {
+        var site: Site = undefined;
+        try site.open(&fixture, "adaptive-destination", false);
+        defer site.close(&fixture);
+        const first = (try site.owner().exposure(.{ .task = task, .work = @splat(0) }, pair)).?;
+        try std.testing.expectEqual(1, first.unchecked);
+        try std.testing.expectEqual(frozen.before.prior.first, first.first);
+        try std.testing.expectEqual(first.first, first.last);
+        const second = (try site.owner().exposure(.{ .task = task, .work = @splat(1) }, pair)).?;
+        try std.testing.expectEqual(2, second.unchecked);
+        try std.testing.expectEqual(root.first, second.first);
+        try std.testing.expectEqual(11, second.last);
+    }
+    var copy: Site = undefined;
+    try copy.open(&fixture, "copy-with-links", false);
+    defer copy.close(&fixture);
+    try importTask(&fixture, &copy, frozen.offered.bundle);
+    const kept = (try copy.owner().exposure(.{ .task = task, .work = @splat(0) }, pair)).?;
+    try std.testing.expectEqual(2, kept.unchecked);
+    try std.testing.expectEqual(2, kept.inherited);
 }
 
 test "native_certification. a moved agreement clears only its own revision" {

@@ -580,6 +580,13 @@ spend already exceeds its earnings keeps the historical charge. Controller
 freeze refuses that account until earnings cover its spend and reservations.
 A closed overdrawn account remains at the original site.
 
+When controller activation copies a pending publication to another work
+record, the signed offer carries a link for each copy and the range of
+unchecked revisions that would remain there after agreement. A credited
+agreement clears that publication on every linked record. Other revisions
+remain unchecked, even when their revision numbers coincide. Older offers
+without these links leave the copies unchecked.
+
 SQLite uses its system allocator and filesystem capacity; Protean imposes no
 namespace byte quota or fixed SQLite heap. The linked library's actual BLOB
 limit is queried at admission. A storage failure during capture publication

@@ -385,6 +385,9 @@ pub const Unchecked = extern struct {
     }
 };
 
+pub const ExposureLink = struct { work: ?state.Digest, rest: Unchecked };
+pub const ExposureLinks = contracts.Vector(ExposureLink, null);
+
 pub const ExposureWindow = extern struct {
     const Entry = extern struct { key: Id = .{}, revision: u64 = 0 };
 
@@ -3599,12 +3602,37 @@ pub const Owner = struct {
         }
     }
 
+    fn withoutReplay(self: *Owner, subject: Subject, job: Job) !?Unchecked {
+        var window = (try self.exposureWindow(subject, job.pair.toPair())) orelse return null;
+        if (!try window.release(job)) return null;
+        return window.range();
+    }
+
     pub fn otherUnchecked(self: *Owner, job: Job) !?Unchecked {
         if (job.outcome != .publication) return null;
-        var window = (try self.exposureWindow(job.subject(), job.pair.toPair())) orelse return null;
-        if (!try window.release(job)) return null;
-        const rest = window.range();
+        const rest = try self.withoutReplay(job.subject(), job) orelse return null;
         return if (rest.count == 0) null else rest;
+    }
+
+    pub fn replayCopies(self: *Owner, job: Job) !?state.Reference {
+        if (job.outcome != .publication) return null;
+        const rows = try self.taskExposures(job.task, job.pair);
+        defer self.allocator.free(rows);
+        var copies: std.ArrayList(ExposureLink) = .empty;
+        defer copies.deinit(self.allocator);
+        for (rows) |row| {
+            const item = if (row.has_work == 0) null else row.work;
+            if (contracts.eql(item, job.subject().work)) continue;
+            const subject: Subject = .{ .task = job.task, .work = item };
+            const rest = try self.withoutReplay(subject, job) orelse continue;
+            try copies.append(self.allocator, .{ .work = item, .rest = rest });
+        }
+        if (copies.items.len == 0) return null;
+        const data = try contracts.encodeOwned(ExposureLinks, self.allocator, .{
+            .items = copies.items,
+        });
+        defer self.allocator.free(data);
+        return try self.namespace.store.putObject(data);
     }
 
     pub fn inheritExposure(

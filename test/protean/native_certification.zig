@@ -5078,6 +5078,75 @@ pub fn startListWorkspace(
     return .{ .task = task, .work = started.receipt.workspace.? };
 }
 
+test "native_certification. a refused cleanup retains its control after losing a fenced capsule" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const task = (try service.submit(a, "parent", .{ 25, 5 })).receipt.task;
+    const started = try startCleanup(&service, a, task);
+    const parked = try parkStartedWorkspaceTurn(&service, a, started);
+    const work = (try service.workspaceWork(a, task, started.work)).value;
+    try std.testing.expect(work.cancellation_applied and work.current_occurrence == null);
+    try namespace.store.begin();
+    try service.certifier.?.importFence(attemptPair(parked.attempt), .{});
+    try namespace.commit("certification.test-fence");
+    evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .site = .pump, .times = 1 };
+    defer evaluator.kosmos_refusals = .{};
+    _ = try service.workspaceControl(
+        a,
+        "repeat",
+        task,
+        started.work,
+        work.execution_revision,
+        work.control_revision,
+        .{ .cancel = .{ .bytes = "again" } },
+    );
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    const after = (try service.workspaceWork(a, task, started.work)).value;
+    try std.testing.expectEqual(null, after.outer_operation);
+    try std.testing.expectEqual(.deterministic, after.cut.?.class.?);
+    try std.testing.expect(!after.cut.?.cancel);
+    try service.validateWorkspace(a, task);
+}
+
+fn startCleanup(service: *OwnerService, a: std.mem.Allocator, task: [16]u8) !Started {
+    var builder = horos.source.Builder.init(a);
+    defer builder.deinit();
+    const source = try native.source_records.encode(a, try workspace_sources.yieldingDisposal(
+        &builder,
+    ));
+    const reply = try service.workspaceCommand(a, "build", task, .{
+        .program = .{ .build = .{
+            .source = .{ .json_text = .{ .bytes = source } },
+            .source_kind = .source_records,
+            .exposures = .{ .items = &.{.{ .effect = 0, .class = .observation }} },
+        } },
+    });
+    var program: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&program, reply.program.?.id.bytes);
+    const start = try service.workspaceStart(a, "start", task, program, &.{}, .{});
+    const id = start.receipt.workspace.?;
+    const work = (try service.workspaceWork(a, task, id)).value;
+    _ = try service.workspaceControl(
+        a,
+        "cancel",
+        task,
+        id,
+        work.execution_revision,
+        work.control_revision,
+        .{ .cancel = .{ .bytes = "stop" } },
+    );
+    return .{ .task = task, .work = id };
+}
+
 fn parkWorkspaceTurn(service: *OwnerService, owned: *Owned) !Parked {
     var arena = std.heap.ArenaAllocator.init(owned.parent);
     defer arena.deinit();

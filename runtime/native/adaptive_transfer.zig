@@ -11,6 +11,7 @@ pub const Grant = struct {
     selected: ?Replay = null,
     pending: ?cert.Selection = null,
     remaining: ?cert.Unchecked = null,
+    links: ?state.Reference = null,
 
     const Replay = struct {
         job: cert.Job,
@@ -31,9 +32,17 @@ pub const Grant = struct {
         pending: ?cert.Selection,
     };
 
-    pub const Format = enum { settled, pending, bounded };
+    pub const Bounded = struct {
+        transfer: state.Digest,
+        ledger: cert.Ledger,
+        selected: ?Replay,
+        pending: ?cert.Selection,
+        remaining: ?cert.Unchecked,
+    };
+    pub const Format = enum { settled, pending, bounded, linked };
 
     pub fn format(self: Grant) Format {
+        if (self.links != null) return .linked;
         if (self.remaining != null) return .bounded;
         if (self.pending != null) return .pending;
         return .settled;
@@ -52,7 +61,14 @@ pub const Grant = struct {
                 .selected = self.selected,
                 .pending = self.pending,
             }),
-            .bounded => contracts.encodeOwned(Grant, a, self),
+            .bounded => contracts.encodeOwned(Bounded, a, .{
+                .transfer = self.transfer,
+                .ledger = self.ledger,
+                .selected = self.selected,
+                .pending = self.pending,
+                .remaining = self.remaining,
+            }),
+            .linked => contracts.encodeOwned(Grant, a, self),
         };
     }
 
@@ -74,9 +90,17 @@ pub const Grant = struct {
                 grant.pending = choice.value orelse return error.InvalidTransfer;
             } else {
                 if (choice.value != null) return error.InvalidTransfer;
-                var range = try contracts.decodeOwned(?cert.Unchecked, a, tail[size..]);
+                const suffix = tail[size..];
+                var range = try contracts.decodePrefixOwned(?cert.Unchecked, a, suffix, &size);
                 defer range.deinit();
-                grant.remaining = range.value orelse return error.InvalidTransfer;
+                grant.remaining = range.value;
+                if (size == suffix.len) {
+                    if (grant.remaining == null) return error.InvalidTransfer;
+                } else {
+                    var ref = try contracts.decodeOwned(?state.Reference, a, suffix[size..]);
+                    defer ref.deinit();
+                    grant.links = ref.value orelse return error.InvalidTransfer;
+                }
             }
         }
         try grant.validate();
@@ -86,13 +110,14 @@ pub const Grant = struct {
     pub fn references(
         self: Grant,
         present: []const state.Reference,
-        out: *[4]state.Reference,
+        out: *[5]state.Reference,
     ) ![]const state.Reference {
         const selected = self.selected orelse return &.{};
         const origin = selected.origin;
         const candidates = [_]?state.Reference{
             selected.evidence,
             selected.cursor,
+            self.links,
             if (origin) |o| .{ .digest = o.image, .bytes = o.image_bytes } else null,
             if (origin) |o| .{ .digest = o.runtime, .bytes = o.runtime_bytes } else null,
         };
@@ -116,6 +141,10 @@ pub const Grant = struct {
 
     pub fn validate(self: Grant) !void {
         const ledger = self.ledger;
+        if (self.links != null) {
+            const replay = self.selected orelse return error.InvalidTransfer;
+            if (replay.job.outcome != .publication) return error.InvalidTransfer;
+        }
         if (self.remaining) |rest| {
             const replay = self.selected orelse return error.InvalidTransfer;
             if (replay.job.outcome != .publication or rest.count == 0 or rest.first > rest.last)
@@ -230,6 +259,7 @@ pub fn freeze(owner: *cert.Owner, intent: placement.Intent) !void {
             .evidence = try capture(a, store, .evidence, id),
         };
         grant.remaining = try owner.otherUnchecked(job);
+        grant.links = try owner.replayCopies(job);
         try owner.relinquish(job, .moved);
     }
     try grant.validate();

@@ -56,13 +56,18 @@ pub fn admitTransfer(
     const store = &owner.namespace.store;
     if (!store.transaction or store.fenced) return error.InvalidState;
     try validate(facts);
-    var matched = false;
+    var copies = try replayCopies(owner, grant);
+    defer if (copies) |*decoded| decoded.deinit();
+    const links = if (copies) |held| held.value.items else &.{};
+    var matched: usize = 0;
     for (facts.exposures.items) |carried| {
-        const replay = try adoption(task, carried, grant);
+        const replay = try adoption(task, carried, grant, links);
         try inherit(owner, task, carried, replay);
-        if (replay != null) matched = true;
+        if (replay != null) matched += 1;
     }
-    if (grant) |g| if (g.remaining != null and !matched) return error.InvalidTransfer;
+    if (grant) |g| if (g.remaining != null or g.links != null) {
+        if (matched == 0 or matched - 1 != links.len) return error.InvalidTransfer;
+    };
     try fence(owner, facts.fences.items);
     if (facts.hold) try owner.adoptHold(task);
 }
@@ -109,21 +114,46 @@ fn validate(facts: state.ArchiveCertification) !void {
 
 const Adoption = struct { job: certification.Job, rest: certification.Unchecked };
 
-fn adoption(task: state.TaskId, carried: state.ArchiveExposure, grant: ?Grant) !?Adoption {
+fn replayCopies(
+    owner: *certification.Owner,
+    grant: ?Grant,
+) !?contracts.Decoded(certification.ExposureLinks) {
+    const g = grant orelse return null;
+    const ref = g.links orelse return null;
+    const a = owner.allocator;
+    const bytes = try owner.namespace.store.object(a, ref, null);
+    defer a.free(bytes);
+    var decoded = try contracts.decodeOwned(certification.ExposureLinks, a, bytes);
+    errdefer decoded.deinit();
+    if (decoded.value.items.len == 0) return error.InvalidTransfer;
+    return decoded;
+}
+
+fn adoption(
+    task: state.TaskId,
+    carried: state.ArchiveExposure,
+    grant: ?Grant,
+    links: []const certification.ExposureLink,
+) !?Adoption {
     const g = grant orelse return null;
     const job = (g.selected orelse return null).job;
     if (job.outcome != .publication or !contracts.eql(job.task, task) or
-        !contracts.eql(job.subject().work, carried.work) or
         !contracts.eql(job.pair, codeOf(carried.pair))) return null;
-    const rest = g.remaining orelse certification.Unchecked{};
+    const rest = if (contracts.eql(job.subject().work, carried.work))
+        g.remaining orelse certification.Unchecked{}
+    else for (links) |link| {
+        if (contracts.eql(link.work, carried.work)) break link.rest;
+    } else return null;
     var combined = rest;
     combined.add(job.revision);
     if (combined.count != carried.unchecked or combined.first != carried.first or
         combined.last != carried.last)
     {
-        if (g.remaining == null) return null;
+        if (g.remaining == null and g.links == null) return null;
         return error.InvalidTransfer;
     }
+    if (g.links != null and (rest.first > rest.last or carried.inherited > rest.count or
+        (rest.count == 0 and rest.last != 0))) return error.InvalidTransfer;
     return .{ .job = job, .rest = rest };
 }
 

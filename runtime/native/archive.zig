@@ -324,7 +324,7 @@ fn transportObjects(
 ) ![]const state.Reference {
     const present = manifest.objects.items;
     const carried = grant orelse return present;
-    var buffer: [4]state.Reference = undefined;
+    var buffer: [5]state.Reference = undefined;
     const extra = try carried.references(present, &buffer);
     return std.mem.concat(a, state.Reference, &.{ present, extra });
 }
@@ -335,7 +335,8 @@ fn grantSchema(a: std.mem.Allocator, format: Grant.Format) ![]u8 {
     return switch (format) {
         .settled => values.schemaBytes(Grant.Settled, a),
         .pending => values.schemaBytes(Grant.Pending, a),
-        .bounded => values.schemaBytes(Grant, a),
+        .bounded => values.schemaBytes(Grant.Bounded, a),
+        .linked => values.schemaBytes(Grant, a),
     };
 }
 
