@@ -279,6 +279,8 @@ if (args[0] === 'build') {
     assert(output.indexOf('Passed ahead-roots ') < output.indexOf('Starting product + ahead-tests'));
     assert(output.indexOf('Starting product + ahead-tests') < output.indexOf('Passed tigerstyle '));
     assert(output.indexOf('Skipped tigerstyle-integration ') < output.indexOf('Starting native-build-and-tests'));
+    const cache = args => args[args.indexOf('--cache-dir') + 1];
+    assert.notEqual(cache(core), cache(ahead));
     assert(!core.some(arg => arg.startsWith('-Dahead=')));
     assert(ahead.some(arg => arg.startsWith('-Dahead=')));
     const suite = output.match(/^suite binary .*native-checks\/verification\/native-owner-laws-concurrency (.*)$/m);

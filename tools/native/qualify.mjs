@@ -173,8 +173,10 @@ function inventory(work, prefix, host = measuredHost) {
   const direct = ['-Dtarget=x86_64-linux-musl', '-Dnative-direct=true'];
   const offline = systemPackages ? ['--system', systemPackages] : [];
   const jobs = Math.max(1, Math.min(availableParallelism(), Math.floor(totalmem() / 3 / 2 ** 30)));
+  const workspaceCache = join(localCache, 'protean-build', createHash('sha256').update(work).digest('hex'));
   const buildIn = (dest, ...targets) => [zig, 'build', ...targets, '-Doptimize=safe', '-j' + jobs, '--prefix',
-    dest, '--cache-dir', localCache, '--summary', 'all', ...offline];
+    dest, '--cache-dir', batchNative && dest === product ? join(workspaceCache, 'ahead') : workspaceCache,
+    '--summary', 'all', ...offline];
   const build = (...targets) => buildIn(prefix, ...targets);
   const smoke = (root, backend) => [process.execPath, 'test/protean/native_adaptive.mjs', join(root, 'bin/protean'),
     join(root, 'protean/adaptive/application.json'), join(root, 'protean/adaptive/program.bpi3'), 'smoke', backend];

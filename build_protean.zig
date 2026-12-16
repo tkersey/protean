@@ -306,12 +306,29 @@ const BuildGraph = struct {
     }
 
     fn kosmosDependency(s: *BuildGraph, target: std.Build.ResolvedTarget) *std.Build.Dependency {
-        return s.b.dependency("kosmos", .{
+        const dep = s.b.dependency("kosmos", .{
             .target = target,
             .optimize = s.optimize,
             .@"horos-source" = s.source,
             .ahead = s.ahead,
         });
+        s.isolateHorosSnapshot(dep);
+        return dep;
+    }
+
+    fn isolateHorosSnapshot(s: *BuildGraph, dep: *std.Build.Dependency) void {
+        const index = dep.module("horos").root_source_file.?.generated.index;
+        const data = dep.module("horos_data").root_source_file.?.generated;
+        std.debug.assert(data.index == index);
+        const producer = s.b.graph.generated_files.items[@backingInt(index)];
+        const extract = producer.cast(std.Build.Step.Run).?;
+        for (extract.argv.items) |arg| {
+            if (arg != .output_directory) continue;
+            if (arg.output_directory.generated_file != index) continue;
+            arg.output_directory.basename = s.b.fmt("horos-{d}", .{@backingInt(index)});
+            return;
+        }
+        @panic("Missing Kosmos Horos snapshot output");
     }
 
     fn horosModules(s: *BuildGraph, target: std.Build.ResolvedTarget) struct {
