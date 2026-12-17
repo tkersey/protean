@@ -20,24 +20,12 @@ observed=$(awk '
         next
     }
     container != "Driver" && container != "Root" { next }
-    /host\(\)\.[a-z]|(^|[^A-Za-z_])host\.[a-z][A-Za-z]*\(|\.host\.[a-z][A-Za-z]*\(|Certification\.[a-z][A-Za-z]*\(|kosmos\.(Diagnostics|Host|Checks)\.[a-z][A-Za-z]*\(|(^|[^A-Za-z_.])(formOf|retireResident|projectResident|prepareOn)\(/ {
+    /kosmos\.recordingHost\(.*\)\.[a-z]|host\(\)\.[a-z]|(^|[^A-Za-z_])host\.[a-z][A-Za-z]*\(|\.host\.[a-z][A-Za-z]*\(|Certification\.[a-z][A-Za-z]*\(|kosmos\.(Diagnostics|Host|Checks)\.[a-z][A-Za-z]*\(|(^|[^A-Za-z_.])(formOf|retireResident|projectResident|prepareOn)\(/ {
         print container "." name
     }
 ' "$source" | LC_ALL=C sort -u)
 called=$(grep -o 'call([a-z][A-Za-z]*Call,' "$source" | sed 's/^call(/Driver./; s/,$//' | LC_ALL=C sort -u)
 raw=$(printf '%s\n' "$observed" | grep -vxF "$called" || true)
-# Kosmos calls outside `call`, each with the reason it cannot fail transiently while an attempt is armed:
-# adoptCall: runs inside moveCall, or from adoptSlot, which defers its failure to the next call's refusal.
-# arm, pairOf: run before Certification.arm sets `armed`; the attempt is none there.
-# drop, readExecutingPair: build the refusal outcome; a transient pair read retains the drop.
-# take: settle's read of an armed record on that path; when it runs out of memory, settle drops the capture and the refusal turns transient.
-# certified: runs after publishCall returned, once handed() left the attempt handed or none.
-# realization, description, outerRevision, rewritten: allocation-free resident reads under a lease.
-# startPrepared: construction; a driver has no attempt before it exists.
-# tearDown: runs inside end, after mark set the attempt to none.
-# injected: the refusal seam inside the call functions.
-# observeStatistics, retiring, runtimeBinding, statistics: reached only from Witness, the test observation surface.
-# Root.realize: artifactIdentity reads a runtime artifact, not the resident, and allocates nothing.
 expected='Driver.adoptCall
 Driver.arm
 Driver.certified
@@ -49,6 +37,7 @@ Driver.outerRevision
 Driver.pairOf
 Driver.readExecutingPair
 Driver.realization
+Driver.restoreCapsule
 Driver.retiring
 Driver.rewritten
 Driver.runtimeBinding

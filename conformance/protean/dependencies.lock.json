@@ -1,6 +1,6 @@
 {
   "format": "agent-native-source-lock/v2",
-  "status": "released-integration",
+  "status": "development-integration",
   "boundary": {
     "repository": "tkersey/horos",
     "commit": "b5e28c17fc54861e24f3b03f3e2242400a35ac70",

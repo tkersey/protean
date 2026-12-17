@@ -19,7 +19,17 @@ zig build protean -Doptimize=safe \
   -Dsqlite-source=.protean-native/inputs/sqlite
 ```
 
-The build uses the Horos and Kosmos releases selected in the source lock, and SQLite 3.53.4.
+This command runs the packaged core on the compiled tier. To build with the
+same ahead-of-time core selection as the CI product, generate the roots from
+the pinned Kosmos source and pass them to the build.
+
+```sh
+node tools/native/ahead_roots.mjs .protean-native/inputs/kosmos .protean-native/ahead-roots
+zig build protean -Doptimize=safe -Dahead=.protean-native/ahead-roots \
+  -Dsqlite-source=.protean-native/inputs/sqlite
+```
+
+The build uses the Horos and Kosmos candidates selected in the source lock and SQLite 3.53.4.
 The [source lock](../conformance/protean/dependencies.lock.json) records the
 exact commits, authenticated archives, and complete
 source/package inventories under `agent-native-source-lock/v2`. Kosmos owns
@@ -365,8 +375,9 @@ fence that covers it, whether or not its own pair's row is fenced. An import
 writes only the store. Apart from its own mismatch verdicts, a service's live
 Kosmos host takes fences only from committed rows. An import that rolls back leaves every live
 host's fence decisions unchanged, and services that share a namespace decide
-from the same stored set. Release builds compile Kosmos's packaged core ahead
-of time (`-Dahead`); other builds run it on the compiled tier.
+from the same stored set. The CI product includes Kosmos's packaged core
+in its `-Dahead` roots. Selecting `-Doptimize=safe` alone leaves the core on
+the compiled tier.
 
 ### Export promoted runtimes
 
@@ -396,7 +407,7 @@ on the compiled tier counts: probation comparisons of an ahead-of-time pair, or
 of a pair whose executor was never reported, do not qualify a runtime. A fence under any compiler
 or a suspect exposure disqualifies the runtime. At 65 fences Kosmos fences
 every pair. The stored runtime bytes must be available, and the packaged core
-is excluded because release builds already compile it. Selection takes up to
+is excluded because the CI product already compiles it ahead of time. Selection takes up to
 four entries by publications since the preceding export, with ties broken by
 ascending SHA-256.
 
@@ -438,8 +449,11 @@ it: the task revision for a root or a controller boot, and the control revision
 of a workspace work or a controller residual. A resume, message, park or any
 other advance of that revision before the release makes the stage stale, and so
 does any control that runs a work its hold parked. The re-executed turn stages
-its own attempt, compares it in the foreground and only then sends; a turn that
-stages no attempt of its own deletes the stale stage without a comparison.
+its own attempt and waits for agreement before sending. An attached session
+can compare a root request asynchronously. Direct comparisons and asynchronous
+runs share the staged attempt's history. A deferred release rechecks the stage
+and current revision and reuses its completed verdict. A turn that stages no
+attempt of its own deletes the stale stage without a comparison.
 A cancelling turn that sends no request deletes any stage of its subject in its
 own commit before its gate, so a fenced gate restarts that turn and a failed
 publication leaves no stage behind.
@@ -460,13 +474,12 @@ namespace is replaying; a comparison found started with no replay running in
 the namespace is charged and run again. Publications continue
 when all prepared program slots are pinned. The next available capture resumes
 probation immediately, even while earlier jobs await comparison. Certification
-buffers at most 64 arrival records and 16 refusal payloads per namespace, plus
-the payload being written or read. Private temporary files hold larger batches
-until settlement. During probation up to 64 queued refusals per pair retain
-evidence. Outside probation the first 16 captures awaiting writable settlement
-remain eligible. Completing a
-refusal job frees its slot. Refusals take pair ordinals and have a separate
-retention allowance.
+buffers at most 64 arrival records per namespace. Larger batches spill
+attempt keys and subject identifiers to private temporary files. The transaction
+that writes each refusal also settles its capture. During probation up to 64
+queued refusals per pair retain evidence. Completing a refusal job frees its
+slot. Outside probation a matching adaptive selection queues the capture.
+Refusals take pair ordinals and have a separate retention allowance.
 
 Attempt keys come from a block of 2^32 sequence numbers that the namespace
 claims durably in its seal file each time it opens, outside the task journal
@@ -934,7 +947,9 @@ node tools/native/install.mjs zig-out/bin/protean "$HOME/.local"
 ```
 
 CI does not publish product archives; install an executable you built from a
-checkout of the qualified commit.
+checkout of the qualified commit. Use the `-Dahead` recipe above for the CI
+product's core selection. A build from the same commit can use a different
+tier and have a different executable identity.
 
 Its JSON output names `previous` and `current` executable paths. Keep the previous
 path with the corresponding state-directory location, and use it for the old

@@ -5442,21 +5442,30 @@ fn forgedCutWork(fixture: anytype) !void {
     const work = (try service.workspaceWork(a, sliced.task, sliced.work)).value;
     try std.testing.expect(work.outer_operation != null and work.cut == null);
     try service.validateWorkspace(a, sliced.task);
-    var facts = try service.prepareWorkspaceValidation(sliced.task);
+    try rejectForgedCut(service, a, work, .{ .premises = @splat(1), .reopens = 1 });
+}
+
+fn rejectForgedCut(
+    service: anytype,
+    a: std.mem.Allocator,
+    work: native.workspace.Work,
+    cut: native.testing.state.CutRecord,
+) !void {
+    var facts = try service.prepareWorkspaceValidation(work.task);
     defer facts.deinit();
     const store = &service.namespace.store;
     try store.begin();
     defer store.rollback();
-    try forgeLastCut(service, a, work, .{ .premises = @splat(1), .reopens = 1 });
+    try forgeLastCut(service, a, work, cut);
     var manifest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(service.assets.manifest, &manifest, .{});
-    const index = try store.archiveIndex(a, sliced.task, .{
+    const index = try store.archiveIndex(a, work.task, .{
         .digest = manifest,
         .bytes = service.assets.manifest.len,
     });
     try std.testing.expectError(
         error.InvalidArchive,
-        service.validateWorkspaceRecordsPrepared(a, sliced.task, index.records.items, &facts),
+        service.validateWorkspaceRecordsPrepared(a, work.task, index.records.items, &facts),
     );
 }
 
@@ -5718,6 +5727,10 @@ fn expectHeldRefusalAbandoned(
 }
 
 fn refusedPackagedCancelSuspends(fixture: anytype) !void {
+    try suspendedPackagedCancel(fixture, completeSuspendedCancel);
+}
+
+fn suspendedPackagedCancel(fixture: anytype, comptime check: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
     const profile = service.profile;
@@ -5759,10 +5772,83 @@ fn refusedPackagedCancelSuspends(fixture: anytype) !void {
     try std.testing.expect(!suspended.terminal());
     try std.testing.expect(suspended.outer_operation != null);
     try service.validateWorkspace(a, task);
-    const ended = (try pumpFinished(service, a, task, id, 256)).work;
+    try check(fixture, suspended);
+}
+
+fn completeSuspendedCancel(fixture: anytype, suspended: native.workspace.Work) !void {
+    const service = fixture.service;
+    const a = fixture.scratch;
+    const task = suspended.task;
+    const ended = (try pumpFinished(service, a, task, suspended.id, 256)).work;
     try std.testing.expectEqual(.cancelled, ended.outcome_kind);
-    try std.testing.expectEqual(1, refusals.fired);
+    try std.testing.expectEqual(1, native.evaluator.refusals().fired);
     try service.validateWorkspace(a, task);
+}
+
+test "workspace commands replay an outer cut refused after fencing a suspended cancel" {
+    try withContextOwner(fencedCancelCut);
+}
+
+fn fencedCancelCut(fixture: anytype) !void {
+    try suspendedPackagedCancel(fixture, refuseFencedCancelCut);
+}
+
+fn refuseFencedCancelCut(fixture: anytype, suspended: native.workspace.Work) !void {
+    try refuseOuterCut(fixture, suspended, true, false, false);
+}
+
+fn refuseOuterCut(
+    fixture: anytype,
+    suspended: native.workspace.Work,
+    fence: bool,
+    transient: bool,
+    runtime: bool,
+) !void {
+    const service = fixture.service;
+    const a = fixture.scratch;
+    const task = suspended.task;
+    const id = suspended.id;
+    const pending = suspended.outer_operation orelse return error.NoPendingCancel;
+    const attempt = pending.attempt orelse return error.AttemptNotRetained;
+    try std.testing.expectEqual(null, suspended.cut);
+    const control = try service.namespace.store.object(a, pending.control, null);
+    const command = try contracts.decodeOwned(data.invocation.Control, a, control);
+    try std.testing.expect(command.value == .cancel);
+    if (fence) {
+        try service.namespace.store.begin();
+        try service.certifier.?.importFence(.{
+            .artifact = attempt.artifact,
+            .compiler = attempt.compiler,
+            .code = attempt.code,
+        }, .{});
+        try service.namespace.commit("workspace.test-cancel-fence");
+    }
+    const fault = native.evaluator.kosmosRefusals();
+    defer fault.* = .{};
+    fault.* = .{
+        .err = if (transient) error.Busy else error.InvalidInput,
+        .site = if (runtime) .runtime else .capsule,
+        .times = 1,
+    };
+    const reply = try service.workspaceCommand(a, "cancel-cut", task, .{
+        .work = .{ .request_cut = .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = suspended.execution_revision,
+                .control_revision = suspended.control_revision,
+            },
+            .level = .outer_execution,
+        } },
+    });
+    try std.testing.expectEqual(1, fault.fired);
+    try std.testing.expectEqual(.rejected, reply.disposition);
+    const after = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(fence and !transient, after.outer_operation == null);
+    var cut = after.cut orelse return error.MissingCut;
+    try std.testing.expect(cut.cancel);
+    try service.validateWorkspace(a, task);
+    cut.cancel = false;
+    try rejectForgedCut(service, a, after, cut);
 }
 
 fn refusedCancelTurnHint(fixture: anytype) !void {
@@ -17689,6 +17775,7 @@ pub const ReconstructionCase = enum {
     residual_request_retry,
     boot_hold,
     boot_resume,
+    boot_release_retry,
     boot_diagnostic,
     boot_held_cancel,
     boot_refused,
@@ -17761,6 +17848,10 @@ test "WORK-C07 certification parks a suspect controller boot before publication"
 
 test "WORK-C07 certification resumes a held controller boot with its own hold" {
     try reconstructionContinuity(null, .boot_resume);
+}
+
+test "WORK-C07 a deferred controller boot release keeps the completed replay" {
+    try reconstructionContinuity(null, .boot_release_retry);
 }
 
 test "WORK-C07 certification deletes a held controller boot stage on its diagnostic" {
@@ -20555,6 +20646,7 @@ const BootResume = struct {
     var compared: ?native.certification.Id = null;
     var comparisons: usize = 0;
     var comparing = false;
+    var replays: usize = 0;
 
     fn compare(
         owner: *native.certification.Owner,
@@ -20581,6 +20673,7 @@ const BootResume = struct {
     fn verdict(value: native.certification.Verdict) native.certification.Verdict {
         const boot = comparing;
         comparing = false;
+        if (boot and phase == .resumed) replays += 1;
         if (!boot or phase != .held) return value;
         return switch (value) {
             .agreement => |agreed| .{ .incomplete = .{ .key = agreed.key, .reason = .capture } },
@@ -20599,7 +20692,7 @@ const BootResume = struct {
 
 fn reconstructionBootResume(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
     switch (fixture.scenario) {
-        .boot_resume, .boot_diagnostic, .boot_held_cancel => {},
+        .boot_resume, .boot_release_retry, .boot_diagnostic, .boot_held_cancel => {},
         else => return false,
     }
     const owner = fixture.service.certifier.?;
@@ -20639,6 +20732,11 @@ fn reconstructionBootHeld(fixture: anytype, frame: std.mem.Allocator, current: a
     BootResume.compared = null;
     BootResume.comparisons = 0;
     BootResume.phase = .resumed;
+    BootResume.replays = 0;
+    if (fixture.scenario == .boot_release_retry) {
+        deferred_releases = 1;
+        fixture.service.certifier.?.probe.releasing = deferRelease;
+    }
     if (fixture.scenario == .boot_held_cancel) {
         _ = try fixture.service.requestCancel(frame, "boot-cancel", fixture.task, "Cancel it");
         return false;
@@ -20669,14 +20767,24 @@ fn reconstructionBootEnded(fixture: anytype, frame: std.mem.Allocator, current: 
         BootResume.succession.?,
     );
     const ended = switch (fixture.scenario) {
-        .boot_resume => succession.boot != null,
+        .boot_resume, .boot_release_retry => succession.boot != null,
         else => succession.diagnostic != null,
     };
     if (!ended) return false;
     fixture.stage.* = "resumed controller boot";
     try std.testing.expectEqual(null, try BootResume.stage(fixture, frame));
-    if (fixture.scenario == .boot_resume) {
-        try std.testing.expectEqual(1, BootResume.comparisons);
+    try std.testing.expect(!fixture.namespace.store.request_holds.stages.contains(.{
+        .task = fixture.task,
+        .work = BootResume.succession.?,
+    }));
+    const retry = fixture.scenario == .boot_release_retry;
+    if (retry or fixture.scenario == .boot_resume) {
+        if (retry) {
+            owner.probe.releasing = null;
+            try std.testing.expectEqual(0, deferred_releases);
+        }
+        try std.testing.expectEqual(@as(usize, if (retry) 2 else 1), BootResume.comparisons);
+        try std.testing.expectEqual(1, BootResume.replays);
         const compared = BootResume.compared orelse return error.UnsealedControllerBoot;
         try std.testing.expect(!contracts.eql(BootResume.staged.?, compared));
     } else {
@@ -22647,6 +22755,8 @@ fn reconstructionResidualRetry(fixture: anytype, a: std.mem.Allocator) !bool {
     const id = succession.residual.?;
     const owner = fixture.service.certifier.?;
     owner.hold = true;
+    owner.probe.cost = 13;
+    defer owner.probe.cost = null;
     ResidualRetry.residual = id;
     ResidualRetry.compared = null;
     ResidualRetry.comparisons = 0;
@@ -22686,7 +22796,10 @@ fn reconstructionResidualRetry(fixture: anytype, a: std.mem.Allocator) !bool {
         };
         try std.testing.expect(ResidualRetry.comparisons >= 3);
         try std.testing.expectEqual(original, ResidualRetry.compared.?);
-        try std.testing.expectEqual(@as(u64, 1), (try owner.statistics(a)).holds);
+        const stats = try owner.statistics(a);
+        try std.testing.expectEqual(13 * ResidualRetry.comparisons, stats.hold_nanoseconds);
+        try std.testing.expectEqual(@as(u64, 1), stats.holds);
+        try std.testing.expect(!fixture.namespace.store.request_holds.stages.contains(subject));
         return true;
     }
     return error.ResidualRequestWasNotRetried;
@@ -22948,6 +23061,22 @@ fn reconstructionRecord(
 }
 
 fn reconstructionFinished(fixture: anytype) !void {
+    switch (fixture.scenario) {
+        .boot_hold,
+        .boot_resume,
+        .boot_release_retry,
+        .boot_diagnostic,
+        .boot_held_cancel,
+        .boot_refused,
+        .boot_refused_deterministic,
+        .boot_refused_reopen,
+        .boot_resumed_ready,
+        .boot_refused_cancel,
+        .boot_retry_cancel,
+        .boot_refused_lift,
+        => return error.UnheldControllerBoot,
+        else => {},
+    }
     try std.testing.expectEqual(@as(usize, 3), fixture.progress.calls);
     try std.testing.expectEqual(@as(usize, 2), fixture.progress.epochs);
     try std.testing.expectEqual(@as(usize, 2), fixture.progress.cleanups);
@@ -24949,21 +25078,6 @@ fn reconstructionExecutionOwner(placement_owner: anytype) !void {
         .scenario = service_owner.scenario.*,
     };
     if (try reconstructionExecution(fixture)) return;
-    switch (fixture.scenario) {
-        .boot_hold,
-        .boot_resume,
-        .boot_diagnostic,
-        .boot_held_cancel,
-        .boot_refused,
-        .boot_refused_deterministic,
-        .boot_refused_reopen,
-        .boot_resumed_ready,
-        .boot_refused_cancel,
-        .boot_retry_cancel,
-        .boot_refused_lift,
-        => return error.UnheldControllerBoot,
-        else => {},
-    }
     try reconstructionFinished(fixture);
 }
 

@@ -307,6 +307,24 @@ resident revision under a Kosmos lease. The read allocates no memory. A
 refusal uses it after the failed call returns, and a root changing evaluators
 uses it to carry the current revision into its replacement driver.
 
+The other calls permitted outside the driver's refusal wrapper have specific
+owners and timing.
+
+- `Driver.startPrepared` and `Driver.restoreCapsule` construct a driver before
+  it has an armed attempt. Restoration calls the host returned by
+  `kosmos.recordingHost` and propagates failure before installing the resident.
+- `adoptCall` runs inside `moveCall` or from `adoptSlot`, which defers failure
+  to the next call's refusal. `arm` and `pairOf` run before the attempt is armed.
+- `drop` and `readExecutingPair` construct the refusal. A transient pair read
+  preserves the drop. During settlement, an allocation failure in `take` drops
+  the capture and makes the refusal transient.
+- `certified` runs after publication hands off or clears the attempt.
+  `tearDown` runs after `end` clears it.
+- `realization`, `description` and `rewritten` read the leased resident without
+  allocating. `Root.realize` reads the runtime artifact identity without allocating.
+- `injected` supplies the refusal test hook. `observeStatistics`, `retiring`,
+  `runtimeBinding` and `statistics` serve the test witness.
+
 Scheduling, admission, lifecycle, workspace and recovery code give each turn's
 `root_turns.request`, or for admission's first publication
 `root_turns.admission` (no control, quantum 0), to `Root.begin`, which only
@@ -351,8 +369,11 @@ this hold depend only on facts that are identical on every form:
   a failed publication back. A pumped turn stays requested when `beginAdvance`
   fails, advancing when a pump fails, and at its cut, awaiting publication, when
   its publication fails. Each mechanism is the same Kosmos mechanism on every
-  form, so `awaitingPublication`, `Root.retainTurn` and through it
-  `retainRootOperation` agree after a failure.
+  form. Both `Root.retainTurn` and the controller's `retainRootOperation`
+  use `Root.prepareRetention` and agree on the turn after a failure.
+  The controller uses `Driver.Retained.fromRoot`, which retains the capsule,
+  reads the runtime and copies the certification evidence. The controller
+  stores the control and quantum used to begin or restore that turn.
 - `Root.retainTurn` rebases a requested turn of a program root onto a fresh core
   resident of the roots' packaged program at the root's current cut and hands it
   there, so its capsule is the same bytes in every form, whichever resident the

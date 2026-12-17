@@ -8829,7 +8829,8 @@ test "native_certification. nine completed holds survive until each request sett
     store.rollback();
     try std.testing.expectEqual(tasks.len, store.request_holds.stages.count());
     for (tasks) |task| {
-        const stage = store.request_holds.stages.get(task) orelse return error.MissingHold;
+        const stage = store.request_holds.stages.get(.{ .task = task }) orelse
+            return error.MissingHold;
         try std.testing.expect(stage.verdict.? == .agreement);
     }
     VerifyHold.arm();
@@ -8857,7 +8858,7 @@ fn finishRetry(held: *FairVerifier, task: [16]u8) !void {
     owner.frozen = finished + std.time.ns_per_s;
     defer owner.frozen = null;
     try std.testing.expect(try held.service.serveVerifications());
-    const stage = held.namespace.store.request_holds.stages.get(task) orelse
+    const stage = held.namespace.store.request_holds.stages.get(.{ .task = task }) orelse
         return error.MissingHold;
     try std.testing.expect(stage.wall > 0 and stage.wall <= finished - before);
     try std.testing.expectEqual(1, stage.run.failures);
@@ -8877,9 +8878,10 @@ test "native_certification. a revision supersedes a hold retry only on commit" {
     defer store.rollback();
     try certification.request_stage.consume(store, .{ .task = task });
     store.rollback();
-    try std.testing.expectEqual(1, store.request_holds.stages.get(task).?.run.failures);
+    const retry = store.request_holds.stages.get(.{ .task = task }).?;
+    try std.testing.expectEqual(1, retry.run.failures);
     _ = try service.message(held.fixture.arena.allocator(), "after-retry", task, 7);
-    try std.testing.expect(!store.request_holds.stages.contains(task));
+    try std.testing.expect(!store.request_holds.stages.contains(.{ .task = task }));
     try finishVerified(service, a, task);
     try std.testing.expectEqual(1, (try service.certifier.?.statistics(a)).holds);
 }
@@ -8899,7 +8901,7 @@ fn releaseAfterRetry(detach: bool) !void {
     const task = try submit(service, a, "hold-cost", @as(u32, 1));
     owner.probe.cost = 17;
     try finishRetry(&held, task);
-    const prior = held.namespace.store.request_holds.stages.get(task).?.wall;
+    const prior = held.namespace.store.request_holds.stages.get(.{ .task = task }).?.wall;
     if (detach) {
         try held.session.deinit();
         owner.frozen = owner.now();
@@ -8913,6 +8915,67 @@ fn releaseAfterRetry(detach: bool) !void {
     try std.testing.expect(recorded.hold_wall_nanoseconds >= prior);
     if (detach) try std.testing.expectEqual(prior, recorded.hold_wall_nanoseconds);
     try std.testing.expectEqual(0, held.namespace.store.request_holds.stages.count());
+}
+
+test "native_certification. a staged verdict survives a deferred foreground release" {
+    try retryForegroundHold(false, true, false, false);
+}
+
+test "native_certification. a failed foreground replay contributes its own charge" {
+    try retryForegroundHold(true, false, false, false);
+}
+
+fn retryForegroundHold(fail: bool, defer_release: bool, replace: bool, reattach: bool) !void {
+    const a = std.testing.allocator;
+    var held: FairVerifier = undefined;
+    try held.init("direct-retry", true);
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    const task = try submit(service, a, "hold", @as(u32, 1));
+    owner.probe.cost = 17;
+    try finishRetry(&held, task);
+    const holds = &held.namespace.store.request_holds;
+    const prior = holds.stages.get(.{ .task = task }).?.wall;
+    try held.session.deinit();
+    const key = try stagedRootKey(a, &held.namespace, task);
+    hold_comparisons = 0;
+    owner.probe.verdict = countComparison;
+    owner.probe.cost = 29;
+    if (fail) {
+        var failed = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        owner.probe.replay_allocator = failed.allocator();
+        defer owner.probe.replay_allocator = null;
+        try pumpOnce(service, a);
+        try std.testing.expect(failed.has_induced_failure);
+        try std.testing.expectEqual(0, hold_comparisons);
+    }
+    if (defer_release) {
+        release_failures = 1;
+        owner.probe.releasing = exhaustRelease;
+        defer owner.probe.releasing = null;
+        try pumpOnce(service, a);
+        try std.testing.expectEqual(0, release_failures);
+        try std.testing.expectEqual(1, hold_comparisons);
+    }
+    try std.testing.expectEqual(key, try stagedRootKey(a, &held.namespace, task));
+    try std.testing.expectEqual(0, (try owner.statistics(a)).holds);
+    if (replace) _ = try service.message(held.fixture.arena.allocator(), "revision", task, 7);
+    owner.probe.cost = 41;
+    if (reattach) held.session = try native.Session(fair.FairTypes).init(service);
+    owner.frozen = if (reattach) null else owner.now();
+    defer owner.frozen = null;
+    try finishVerified(service, a, task);
+    const stats = try owner.statistics(a);
+    const attempts: u64 = if (fail) 29 else 0;
+    const cost: u64 = if (replace) 41 else 17 + attempts + @as(u64, if (defer_release) 29 else 41);
+    try std.testing.expectEqual(1, stats.holds);
+    try std.testing.expectEqual(0, holds.stages.count());
+    try std.testing.expectEqual(cost, stats.hold_nanoseconds);
+    if (!replace and (fail or defer_release))
+        try std.testing.expect(stats.hold_wall_nanoseconds > prior);
+    const comparisons: u64 = if (replace and defer_release) 2 else 1;
+    if (!reattach) try std.testing.expectEqual(comparisons, hold_comparisons);
 }
 
 fn refuseFence(_: *Store, transition: []const u8) anyerror!void {

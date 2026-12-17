@@ -67,6 +67,14 @@ pub const Roots = struct {
     }
 };
 
+pub fn subjectOf(id: []const u8) !cert.Subject {
+    return switch (id.len) {
+        16 => .{ .task = id[0..16].* },
+        48 => .{ .task = id[0..16].*, .work = id[16..48].* },
+        else => error.CorruptState,
+    };
+}
+
 const Address = struct {
     bytes: [48]u8,
     len: usize,

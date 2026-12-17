@@ -12782,7 +12782,21 @@ fn retainedOutward(
     result.retained = try outwardCapsule(a, suspension.capsule);
     result.retained_control = suspension.control;
     result.retained_quantum = suspension.quantum;
-    return a.dupe(u8, suspension.capsule);
+    const capsule = try a.dupe(u8, suspension.capsule);
+    errdefer a.free(capsule);
+    const retained = try (try evaluator.Driver.Retained.fromRoot(
+        root,
+        a,
+        outward_provenance,
+    )).value();
+    defer retained.deinit(a);
+    try std.testing.expectEqualSlices(u8, capsule, retained.capsule);
+    try std.testing.expectEqualDeep(suspension.attempt, retained.attempt());
+    try std.testing.expectEqualDeep(suspension.omission, retained.omission());
+    const runtime = try (try root.runtimeBytes(a)).value();
+    defer a.free(runtime);
+    try std.testing.expectEqualSlices(u8, runtime, retained.code);
+    return capsule;
 }
 
 const OutwardPublication = struct {

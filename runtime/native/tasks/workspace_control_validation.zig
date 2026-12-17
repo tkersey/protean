@@ -823,12 +823,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.command != null and ctx.command.? == .request_cut;
                 }
 
+                fn priorCancel(ctx: *@This()) !?bool {
+                    const before = ctx.prior orelse return error.InvalidArchive;
+                    if (before.outer_operation == null) return null;
+                    var original = try ctx.observation(before);
+                    defer original.deinit();
+                    const turn = original.value.work.outer_operation orelse
+                        return error.InvalidArchive;
+                    return try turn_verdict.pendingCancel(store(ctx.self), ctx.a, turn);
+                }
+
                 fn refusedCancel(
                     ctx: *@This(),
                     observed: workspace.WorkObservation,
                     prior: ?state.CutRecord,
                 ) !bool {
                     if (ctx.requestedCut()) {
+                        if (try ctx.priorCancel()) |cancel| return cancel;
                         const previous = prior orelse return false;
                         return previous.class != null and previous.cancel;
                     }
@@ -839,14 +850,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     else
                         false;
                     if (ctx.actual.cancellation_applied) {
-                        const before = ctx.prior orelse return error.InvalidArchive;
-                        if (before.outer_operation != null) {
-                            var original = try ctx.observation(before);
-                            defer original.deinit();
-                            const turn = original.value.work.outer_operation orelse
-                                return error.InvalidArchive;
-                            return turn_verdict.pendingCancel(store(ctx.self), ctx.a, turn);
-                        }
+                        if (try ctx.priorCancel()) |cancel| return cancel;
                         if (!explicit) return false;
                     }
                     if (ctx.actual.delivery != .unknown)

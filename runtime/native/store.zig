@@ -4,6 +4,7 @@ const std = @import("std");
 const contracts = @import("protean_contracts");
 const sqlite = @import("sqlite.zig");
 const state = @import("state.zig");
+const request_stage = @import("tasks/request_stage.zig");
 const occurrence = @import("occurrence.zig");
 const Sha256 = @import("protean_content").Sha256;
 const Digest = state.Digest;
@@ -225,7 +226,7 @@ pub const Store = struct {
     data_version: u64 = 0,
     sealed_generation: ?u64 = null,
     projecting: bool = false,
-    root_stages: @import("tasks/request_stage.zig").Roots = .{},
+    root_stages: request_stage.Roots = .{},
     request_holds: @import("certification.zig").RequestHolds = .{},
     job_totals: ?@import("certification.zig").JobTotals = null,
     prior_job_totals: ?@import("certification.zig").JobTotals = null,
@@ -1606,7 +1607,7 @@ pub const Store = struct {
                 },
             );
             if (try self.database.changes() != 1) return error.StaleRevision;
-            try self.request_holds.retire(self.allocator, task.id, null);
+            try self.request_holds.retire(self.allocator, .{ .task = task.id }, null);
         } else {
             if (task.revision != 1) return error.StaleRevision;
             try self.database.run("INSERT INTO tasks VALUES(?,?,?,?)", &.{ .{
@@ -1810,10 +1811,11 @@ pub const Store = struct {
         id: []const u8,
         body: []const u8,
     ) !void {
-        if (kind == @backingInt(@import("certification.zig").Kind.request_stage) and id.len == 16) {
+        if (kind == @backingInt(@import("certification.zig").Kind.request_stage)) {
             try self.writing();
-            try self.request_holds.retire(self.allocator, id[0..16].*, body);
-            try self.root_stages.put(self, id[0..16].*);
+            const subject = try request_stage.subjectOf(id);
+            try self.request_holds.retire(self.allocator, subject, body);
+            if (subject.work == null) try self.root_stages.put(self, subject.task);
         }
         return self.putCertificationRow(kind, id, body);
     }
@@ -1832,9 +1834,10 @@ pub const Store = struct {
     }
     pub inline fn deleteCertification(self: *Store, kind: u8, id: []const u8) !void {
         try self.deleteCertificationRow(kind, id);
-        if (kind == @backingInt(@import("certification.zig").Kind.request_stage) and id.len == 16) {
-            try self.request_holds.retire(self.allocator, id[0..16].*, null);
-            self.root_stages.remove(self, id[0..16].*);
+        if (kind == @backingInt(@import("certification.zig").Kind.request_stage)) {
+            const subject = try request_stage.subjectOf(id);
+            try self.request_holds.retire(self.allocator, subject, null);
+            if (subject.work == null) self.root_stages.remove(self, subject.task);
         }
     }
     fn deleteCertificationRow(self: *Store, kind: u8, id: []const u8) !void {

@@ -1418,8 +1418,8 @@ pub const Ticket = struct {
 pub const Verifier = verification.Verifications(Ticket);
 
 pub const RequestHolds = struct {
-    stages: std.AutoHashMapUnmanaged(state.TaskId, Progress) = .empty,
-    retired: std.ArrayList(state.TaskId) = .empty,
+    stages: std.AutoHashMapUnmanaged(Subject, Progress) = .empty,
+    retired: std.ArrayList(Subject) = .empty,
 
     const Progress = struct {
         key: Key,
@@ -1439,40 +1439,53 @@ pub const RequestHolds = struct {
     pub fn retire(
         self: *RequestHolds,
         a: std.mem.Allocator,
-        task: state.TaskId,
+        subject: Subject,
         raw: ?[]const u8,
     ) !void {
-        const held = self.stages.getPtr(task) orelse return;
+        const held = self.stages.getPtr(subject) orelse return;
         if (raw) |bytes| {
             const digest = @import("protean_content").digest(bytes);
             if (contracts.eql(digest, held.binding.digest)) return;
         }
-        try self.retired.append(a, task);
+        try self.retired.append(a, subject);
+    }
+
+    pub fn retireTask(self: *RequestHolds, a: std.mem.Allocator, task: state.TaskId) !void {
+        var subjects = self.stages.keyIterator();
+        while (subjects.next()) |subject| {
+            if (contracts.eql(subject.task, task)) try self.retired.append(a, subject.*);
+        }
     }
 
     pub fn finish(self: *RequestHolds, accepted: bool) void {
-        if (accepted) for (self.retired.items) |task| {
-            _ = self.stages.remove(task);
+        if (accepted) for (self.retired.items) |subject| {
+            _ = self.stages.remove(subject);
         };
         self.retired.clearRetainingCapacity();
     }
 
-    fn lookup(self: *RequestHolds, task: state.TaskId, key: Key, binding: StageBinding) ?*Progress {
-        const held = self.stages.getPtr(task) orelse return null;
-        if (!contracts.eql(held.key, key) or !contracts.eql(held.binding, binding)) return null;
+    fn lookup(self: *RequestHolds, pending: HoldRun) ?*Progress {
+        const held = self.stages.getPtr(pending.subject) orelse return null;
+        if (!contracts.eql(held.key, pending.key) or
+            !contracts.eql(held.binding.digest, pending.binding.digest)) return null;
+        if (pending.subject.work == null and
+            held.binding.revision != pending.binding.revision) return null;
         return held;
     }
 
     fn reserve(self: *RequestHolds, a: std.mem.Allocator, pending: HoldRun) !*Progress {
-        const task = pending.subject.task;
-        if (self.lookup(task, pending.key, pending.binding)) |held| return held;
-        const entry = try self.stages.getOrPut(a, task);
+        if (self.lookup(pending)) |held| return held;
+        const entry = try self.stages.getOrPut(a, pending.subject);
         entry.value_ptr.* = .{ .key = pending.key, .binding = pending.binding };
         return entry.value_ptr;
     }
 };
 
-const ReplayComparison = union(enum) { replayed: Compared, unreplayable: u64 };
+const ReplayComparison = union(enum) {
+    replayed: Compared,
+    unreplayable: u64,
+    deferred: struct { err: anyerror, cost: u64 },
+};
 const Floor = struct { at: u64 = 0, owed: u64 = 0, overrun: u64 = 0 };
 
 pub const Owner = struct {
@@ -2732,54 +2745,6 @@ pub const Owner = struct {
         defer self.allocator.free(stage.bytes);
         if (builtin.is_test) if (self.probe.comparing) |probe| try probe(self, subject, certified);
         const attempt = stage.attempt;
-        var cost: u64 = 0;
-        var elapsed: u64 = 0;
-        var verdict: ?Verdict = null;
-        if (subject.work == null) {
-            const requests = &self.namespace.store.request_holds;
-            if (requests.lookup(subject.task, attempt.key, stage.binding)) |prior| {
-                cost = prior.cost;
-                elapsed = prior.wall;
-                verdict = prior.verdict;
-            }
-            if (verdict == null) {
-                if (self.verifying(subject.task)) return .{ .decided = .deferred };
-                if (self.verifier.asynchronous() and try self.issueHold(subject, source, stage))
-                    return .{ .decided = .deferred };
-            }
-        }
-        if (verdict == null) {
-            const started = self.now();
-            const replayed = try self.foreground(attempt.pair.artifact, source, attempt.record);
-            const compared = switch (replayed) {
-                .replayed => |result| result,
-                .unreplayable => return .{ .decided = .incomplete },
-            };
-            cost +|= compared.cost;
-            elapsed +|= self.now() -| started;
-            verdict = compared.verdict;
-        }
-        return .{ .compared = .{
-            .held = .{
-                .subject = subject,
-                .key = attempt.key,
-                .pair = attempt.pair,
-                .record = @import("protean_content").digest(attempt.record),
-                .cost = cost,
-                .wall = elapsed,
-                .stage = stage.binding,
-            },
-            .verdict = verdict,
-        } };
-    }
-
-    fn issueHold(self: *Owner, subject: Subject, source: Source, stage: StagedAttempt) !bool {
-        const started = self.cpu();
-        const attempt = stage.attempt;
-        var scratch = std.heap.ArenaAllocator.init(self.allocator);
-        defer scratch.deinit();
-        const artifact = attempt.pair.artifact;
-        const image = source.image.digest;
         const pending: HoldRun = .{
             .subject = subject,
             .key = attempt.key,
@@ -2789,6 +2754,53 @@ pub const Owner = struct {
         };
         const store = &self.namespace.store;
         const held = try store.request_holds.reserve(store.allocator, pending);
+        if (held.verdict == null and subject.work == null) {
+            if (self.verifying(subject.task)) return .{ .decided = .deferred };
+            if (self.verifier.asynchronous() and try self.issueHold(pending, source, attempt, held))
+                return .{ .decided = .deferred };
+        }
+        if (held.verdict == null) {
+            const started = self.now();
+            const replayed = try self.foreground(attempt.pair.artifact, source, attempt.record);
+            held.wall +|= self.now() -| started;
+            const compared: Compared = switch (replayed) {
+                .replayed => |result| result,
+                .unreplayable => |cost| .{ .verdict = null, .cost = cost },
+                .deferred => |failure| {
+                    held.cost +|= failure.cost;
+                    return failure.err;
+                },
+            };
+            held.cost +|= compared.cost;
+            held.verdict = compared.verdict orelse
+                .{ .incomplete = .{ .key = attempt.key, .reason = .capture } };
+        }
+        return .{ .compared = .{
+            .held = .{
+                .subject = subject,
+                .key = attempt.key,
+                .pair = attempt.pair,
+                .record = pending.record,
+                .cost = held.cost,
+                .wall = held.wall,
+                .stage = stage.binding,
+            },
+            .verdict = held.verdict,
+        } };
+    }
+
+    fn issueHold(
+        self: *Owner,
+        pending: HoldRun,
+        source: Source,
+        attempt: Attempt,
+        held: *RequestHolds.Progress,
+    ) !bool {
+        const started = self.cpu();
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const artifact = attempt.pair.artifact;
+        const image = source.image.digest;
         held.waiting = !self.verifier.vacant();
         if (held.waiting) return true;
         const stored = try self.storedOrigin(scratch.allocator(), artifact, image) orelse
@@ -2839,7 +2851,8 @@ pub const Owner = struct {
     }
 
     pub fn clearWaiting(self: *Owner, task: state.TaskId) void {
-        if (self.namespace.store.request_holds.stages.getPtr(task)) |held| held.waiting = false;
+        const requests = &self.namespace.store.request_holds;
+        if (requests.stages.getPtr(.{ .task = task })) |held| held.waiting = false;
     }
 
     fn wakeWaiting(self: *Owner) void {
@@ -2848,7 +2861,8 @@ pub const Owner = struct {
     }
 
     pub fn verifying(self: *const Owner, task: state.TaskId) bool {
-        const held = self.namespace.store.request_holds.stages.getPtr(task) orelse return false;
+        const requests = &self.namespace.store.request_holds;
+        const held = requests.stages.getPtr(.{ .task = task }) orelse return false;
         return held.run.live or (held.waiting and !self.verifier.vacant());
     }
 
@@ -2891,7 +2905,7 @@ pub const Owner = struct {
             .probation => |run| self.namespace.replays.release(run.key),
             .hold => |pending| {
                 const requests = &self.namespace.store.request_holds;
-                if (requests.lookup(pending.subject.task, pending.key, pending.binding)) |held|
+                if (requests.lookup(pending)) |held|
                     held.run.live = false;
             },
         };
@@ -2930,7 +2944,7 @@ pub const Owner = struct {
         finished: runner.Finished,
     ) !void {
         const requests = &self.namespace.store.request_holds;
-        const held = requests.lookup(pending.subject.task, pending.key, pending.binding) orelse {
+        const held = requests.lookup(pending) orelse {
             try self.forwardSlice(finished.measured);
             self.stale_holds += 1;
             return;
@@ -3068,8 +3082,9 @@ pub const Owner = struct {
             std.math.maxInt(u64),
             measure,
         ) catch |err| {
-            if (deferrable(err)) return err;
-            return .{ .unreplayable = self.measured(started) };
+            const cost = self.measured(started);
+            if (deferrable(err)) return .{ .deferred = .{ .err = err, .cost = cost } };
+            return .{ .unreplayable = cost };
         };
         const cost = self.measured(started);
         if (replayed.measurement) |measurement| {
@@ -4298,6 +4313,7 @@ pub const Owner = struct {
         defer self.allocator.free(bytes);
         const key = job.key.toKey();
         return switch (try self.compare(prepared, bytes)) {
+            .deferred => |failure| return failure.err,
             .replayed => |result| .{
                 .verdict = if (result.verdict) |verdict|
                     if (matchesAttempt(verdict, key, job.pair.toPair()))

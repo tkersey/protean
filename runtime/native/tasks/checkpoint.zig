@@ -567,7 +567,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try retainDepartedReceipts(self, prior, incoming);
             const cert = @import("../certification.zig");
             try db.writing();
-            try db.request_holds.retire(db.allocator, task, null);
+            try db.request_holds.retireTask(db.allocator, task);
             db.invalidateArchiveIndex();
             try db.database.run(
                 "DELETE FROM unsealed_dispatches WHERE attempt IN " ++
