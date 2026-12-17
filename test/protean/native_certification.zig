@@ -8062,7 +8062,7 @@ test "native_concurrency. a switch queued before session detach is delivered onc
     try std.testing.expectEqual(before.realization_revision + 1, after.realization_revision);
 }
 
-test "native_concurrency. each direct pump after detach commits one queued switch" {
+test "native_concurrency. each direct pump commits one switch queued before detach" {
     var fixture: SwitchFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
