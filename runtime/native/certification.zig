@@ -1417,8 +1417,6 @@ pub const Ticket = struct {
 
 pub const Verifier = verification.Verifications(Ticket);
 
-const Decided = struct { verdict: Verdict, cost: u64, wall: u64 };
-
 pub const RequestHolds = struct {
     stages: std.AutoHashMapUnmanaged(state.TaskId, Progress) = .empty,
     retired: std.ArrayList(state.TaskId) = .empty,
@@ -2733,52 +2731,46 @@ pub const Owner = struct {
             return .{ .decided = .incomplete };
         defer self.allocator.free(stage.bytes);
         if (builtin.is_test) if (self.probe.comparing) |probe| try probe(self, subject, certified);
-        if (subject.work == null)
-            if (try self.awaitHold(subject, source, stage)) |awaited| return awaited;
         const attempt = stage.attempt;
-        const wall_started = self.now();
-        const replayed = try self.foreground(attempt.pair.artifact, source, attempt.record);
-        const compared = switch (replayed) {
-            .replayed => |result| result,
-            .unreplayable => return .{ .decided = .incomplete },
-        };
+        var cost: u64 = 0;
+        var elapsed: u64 = 0;
+        var verdict: ?Verdict = null;
+        if (subject.work == null) {
+            const requests = &self.namespace.store.request_holds;
+            if (requests.lookup(subject.task, attempt.key, stage.binding)) |prior| {
+                cost = prior.cost;
+                elapsed = prior.wall;
+                verdict = prior.verdict;
+            }
+            if (verdict == null) {
+                if (self.verifying(subject.task)) return .{ .decided = .deferred };
+                if (self.verifier.asynchronous() and try self.issueHold(subject, source, stage))
+                    return .{ .decided = .deferred };
+            }
+        }
+        if (verdict == null) {
+            const started = self.now();
+            const replayed = try self.foreground(attempt.pair.artifact, source, attempt.record);
+            const compared = switch (replayed) {
+                .replayed => |result| result,
+                .unreplayable => return .{ .decided = .incomplete },
+            };
+            cost +|= compared.cost;
+            elapsed +|= self.now() -| started;
+            verdict = compared.verdict;
+        }
         return .{ .compared = .{
             .held = .{
                 .subject = subject,
                 .key = attempt.key,
                 .pair = attempt.pair,
                 .record = @import("protean_content").digest(attempt.record),
-                .cost = compared.cost,
-                .wall = self.now() -| wall_started,
+                .cost = cost,
+                .wall = elapsed,
                 .stage = stage.binding,
             },
-            .verdict = compared.verdict,
+            .verdict = verdict,
         } };
-    }
-
-    fn awaitHold(
-        self: *Owner,
-        subject: Subject,
-        source: Source,
-        stage: StagedAttempt,
-    ) !?Foreground {
-        const attempt = stage.attempt;
-        if (self.recall(subject, attempt.key, stage.binding)) |decided| return .{ .compared = .{
-            .held = .{
-                .subject = subject,
-                .key = attempt.key,
-                .pair = attempt.pair,
-                .record = @import("protean_content").digest(attempt.record),
-                .cost = decided.cost,
-                .wall = decided.wall,
-                .stage = stage.binding,
-            },
-            .verdict = decided.verdict,
-        } };
-        if (self.verifying(subject.task)) return .{ .decided = .deferred };
-        if (!self.verifier.asynchronous()) return null;
-        if (!try self.issueHold(subject, source, stage)) return null;
-        return .{ .decided = .deferred };
     }
 
     fn issueHold(self: *Owner, subject: Subject, source: Source, stage: StagedAttempt) !bool {
@@ -2844,13 +2836,6 @@ pub const Owner = struct {
             .cpu_us = grant.cpu_us,
             .stalls = grant.stalls,
         };
-    }
-
-    fn recall(self: *Owner, subject: Subject, key: Key, binding: StageBinding) ?Decided {
-        const requests = &self.namespace.store.request_holds;
-        const held = requests.lookup(subject.task, key, binding) orelse return null;
-        const known = held.verdict orelse return null;
-        return .{ .verdict = known, .cost = held.cost, .wall = held.wall };
     }
 
     pub fn clearWaiting(self: *Owner, task: state.TaskId) void {

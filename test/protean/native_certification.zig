@@ -8749,7 +8749,7 @@ const FairVerifier = struct {
     }
 
     fn deinit(self: *FairVerifier) void {
-        expectCleanup(self.session.deinit());
+        if (self.service.session_attached) expectCleanup(self.session.deinit());
         expectCleanup(self.service.close(self.fixture.arena.allocator()));
         expectCleanup(self.namespace.close());
         self.fixture.deinit();
@@ -8885,6 +8885,11 @@ test "native_certification. a revision supersedes a hold retry only on commit" {
 }
 
 test "native_certification. released hold time includes earlier replay attempts" {
+    try releaseAfterRetry(false);
+    try releaseAfterRetry(true);
+}
+
+fn releaseAfterRetry(detach: bool) !void {
     const a = std.testing.allocator;
     var held: FairVerifier = undefined;
     try held.init("hold-cost", true);
@@ -8894,11 +8899,19 @@ test "native_certification. released hold time includes earlier replay attempts"
     const task = try submit(service, a, "hold-cost", @as(u32, 1));
     owner.probe.cost = 17;
     try finishRetry(&held, task);
+    const prior = held.namespace.store.request_holds.stages.get(task).?.wall;
+    if (detach) {
+        try held.session.deinit();
+        owner.frozen = owner.now();
+    }
+    defer owner.frozen = null;
     owner.probe.cost = 29;
     try finishVerified(service, a, task);
     const recorded = try owner.statistics(a);
     try std.testing.expectEqual(1, recorded.holds);
     try std.testing.expectEqual(46, recorded.hold_nanoseconds);
+    try std.testing.expect(recorded.hold_wall_nanoseconds >= prior);
+    if (detach) try std.testing.expectEqual(prior, recorded.hold_wall_nanoseconds);
     try std.testing.expectEqual(0, held.namespace.store.request_holds.stages.count());
 }
 
