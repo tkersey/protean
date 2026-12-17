@@ -784,10 +784,7 @@ pub const Namespace = struct {
         try self.fences.ensurePending(self.allocator);
         const epoch = self.store.transition_epoch;
         if (self.holds_epoch == epoch)
-            try self.staged_holds.ensureUnusedCapacity(
-                self.allocator,
-                self.pending_holds.items.len,
-            );
+            try self.reserveStagedHolds(self.pending_holds.items.len);
         if (self.evicts_epoch == epoch)
             try self.staged_evicts.ensureUnusedCapacity(
                 self.allocator,
@@ -815,6 +812,14 @@ pub const Namespace = struct {
         self.settled.clearRetainingCapacity();
     }
 
+    fn reserveStagedHolds(self: *Namespace, additional: usize) !void {
+        const staged = try std.math.add(usize, self.staged_holds.items.len, additional);
+        const count = std.math.cast(u32, staged) orelse return error.Capacity;
+        const total = try std.math.add(u32, self.held_tasks.count(), count);
+        try self.staged_holds.ensureTotalCapacity(self.allocator, staged);
+        try self.held_tasks.ensureTotalCapacity(self.allocator, total);
+    }
+
     pub fn stageHold(self: *Namespace, task: [16]u8) !void {
         if (self.hasHold(task)) return;
         if (!self.store.transaction and self.store.batch == null) {
@@ -822,7 +827,8 @@ pub const Namespace = struct {
             return;
         }
         if (!self.store.transaction) {
-            try self.staged_holds.append(self.allocator, task);
+            try self.reserveStagedHolds(1);
+            self.staged_holds.appendAssumeCapacity(task);
             return;
         }
         if (self.holds_epoch != self.store.transition_epoch) {
@@ -896,10 +902,6 @@ pub const Namespace = struct {
             try self.stage("certification.refusal");
         }
         if (self.store.batch == null) return;
-        try self.held_tasks.ensureUnusedCapacity(
-            self.allocator,
-            @intCast(self.staged_holds.items.len),
-        );
         errdefer self.discardPending();
         _ = try self.store.flush();
         errdefer self.store.fence();

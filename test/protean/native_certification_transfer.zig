@@ -426,6 +426,89 @@ fn accept(fixture: anytype, placed: *Placed, destination: anytype, offered: Offe
     try std.testing.expect(decision.value.verdict == .accepted);
 }
 
+test "native_certification. a failed hold allocation cannot acknowledge a placement retry" {
+    const a = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    const target = try identity(&fixture, "held-destination");
+    var placed: Placed = undefined;
+    var task: [16]u8 = undefined;
+    const offered = offered: {
+        var source: Site = undefined;
+        try source.open(&fixture, "held-source", true);
+        defer source.close(&fixture);
+        task = try base.complete(&source.service, a, "held", base.text(base.marker));
+        try placed.configure(&source, target, task);
+        break :offered try offer(&fixture, &source, task, "held.bundle");
+    };
+    var destination: Site = undefined;
+    try destination.open(&fixture, "held-destination", false);
+    defer destination.close(&fixture);
+    const space = &destination.namespace;
+    const prior = try space.sealedHead();
+    try space.pending_holds.ensureUnusedCapacity(a, 1);
+    try space.staged_holds.ensureUnusedCapacity(a, 1);
+    try space.pending_evicts.ensureUnusedCapacity(a, 1);
+    try space.staged_evicts.ensureUnusedCapacity(a, 1);
+    var fault = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    {
+        space.allocator = fault.allocator();
+        defer space.allocator = a;
+        try std.testing.expectError(error.OutOfMemory, accept(
+            &fixture,
+            &placed,
+            &destination,
+            offered,
+        ));
+    }
+    try std.testing.expect(fault.has_induced_failure);
+    try std.testing.expectEqual(prior, try space.sealedHead());
+    try std.testing.expect(!space.hasHold(task));
+    try std.testing.expect(try destination.service.operationLookup(a, "accept") == null);
+    try accept(&fixture, &placed, &destination, offered);
+    const sealed = try space.sealedHead();
+    try std.testing.expect(sealed.head.generation > prior.head.generation);
+    try std.testing.expect(space.hasHold(task));
+    try accept(&fixture, &placed, &destination, offered);
+    try std.testing.expectEqual(sealed, try space.sealedHead());
+}
+
+test "native_certification. hold growth failure preserves earlier staged decisions" {
+    const a = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var space = try native.Namespace.open(a, std.testing.io, try fixture.path("batch-holds"));
+    defer expectCleanup(space.close());
+    const prior = try space.sealedHead();
+    try space.store.begin();
+    const retained = try space.store.putObject("first");
+    try space.stageHold(@splat(1));
+    try space.stage("test.held");
+    for (2..17) |i| try space.stageHold(@splat(@intCast(i)));
+    try space.store.begin();
+    const dropped = try space.store.putObject("second");
+    for (17..65) |i| try space.stageHold(@splat(@intCast(i)));
+    try space.staged_holds.ensureTotalCapacity(a, 64);
+    var fault = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    {
+        space.allocator = fault.allocator();
+        defer space.allocator = a;
+        try std.testing.expectError(error.OutOfMemory, space.commit("test.rejected"));
+    }
+    try std.testing.expect(fault.has_induced_failure);
+    space.store.rollback();
+    try space.barrier();
+    const sealed = try space.sealedHead();
+    try std.testing.expectEqual(prior.head.generation + 1, sealed.head.generation);
+    const body = try space.store.object(a, retained, null);
+    defer a.free(body);
+    try std.testing.expectEqualStrings("first", body);
+    try std.testing.expectError(error.MissingArtifact, space.store.object(a, dropped, null));
+    for (1..65) |i| try std.testing.expectEqual(i < 17, space.hasHold(@splat(@intCast(i))));
+}
+
 test "native_certification. a placement move carries suspect marks, fences and the hold" {
     const parent = std.testing.allocator;
     var fixture: Fixture = undefined;
