@@ -5441,18 +5441,28 @@ fn forgedCutWork(fixture: anytype) !void {
     try pumpSlice(service, a, sliced.task, sliced.work, "forged-cut-slice");
     const work = (try service.workspaceWork(a, sliced.task, sliced.work)).value;
     try std.testing.expect(work.outer_operation != null and work.cut == null);
-    try service.validateWorkspace(a, sliced.task);
-    try rejectForgedCut(service, a, work, .{ .premises = @splat(1), .reopens = 1 });
+    var facts: @TypeOf(service.*).CompilerFacts = .{ .allocator = service.allocator };
+    defer facts.deinit();
+    const checks = .{ .service = service, .scratch = a, .facts = &facts };
+    try validateCutHistory(checks, sliced.task);
+    try rejectForgedCut(checks, work, .{ .premises = @splat(1), .reopens = 1 });
+}
+
+fn validateCutHistory(checks: anytype, task: [16]u8) !void {
+    const service = checks.service;
+    const prior = service.compiler_facts;
+    service.compiler_facts = checks.facts;
+    defer service.compiler_facts = prior;
+    try service.validateWorkspace(checks.scratch, task);
 }
 
 fn rejectForgedCut(
-    service: anytype,
-    a: std.mem.Allocator,
+    checks: anytype,
     work: native.workspace.Work,
     cut: native.testing.state.CutRecord,
 ) !void {
-    var facts = try service.prepareWorkspaceValidation(work.task);
-    defer facts.deinit();
+    const service = checks.service;
+    const a = checks.scratch;
     const store = &service.namespace.store;
     try store.begin();
     defer store.rollback();
@@ -5465,7 +5475,7 @@ fn rejectForgedCut(
     });
     try std.testing.expectError(
         error.InvalidArchive,
-        service.validateWorkspaceRecordsPrepared(a, work.task, index.records.items, &facts),
+        service.validateWorkspaceRecordsPrepared(a, work.task, index.records.items, checks.facts),
     );
 }
 
@@ -5744,6 +5754,9 @@ fn suspendedPackagedCancel(fixture: anytype, comptime check: anytype) !void {
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
     const id = (try gcdWork(service, a, validated, "suspended-cancel")).id;
+    var facts: @TypeOf(service.*).CompilerFacts = .{ .allocator = service.allocator };
+    defer facts.deinit();
+    const checks = .{ .service = service, .scratch = a, .facts = &facts };
     try parkAtOuterOperation(service, a, task, id);
     const parked = (try service.workspaceWork(a, task, id)).value;
     const refusals = native.evaluator.refusals();
@@ -5759,7 +5772,7 @@ fn suspendedPackagedCancel(fixture: anytype, comptime check: anytype) !void {
         .{ .cancel = .{ .bytes = "policy revoked" } },
     );
     const abandoned = try expectHeldRefusalAbandoned(service, a, task, id, parked);
-    try service.validateWorkspace(a, task);
+    try validateCutHistory(checks, task);
     _ = try service.workspacePump(a, "suspended-cancel-turn", task, .{
         .expected = .{
             .work = try workspaceRef(a, .work, id),
@@ -5771,8 +5784,8 @@ fn suspendedPackagedCancel(fixture: anytype, comptime check: anytype) !void {
     const suspended = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expect(!suspended.terminal());
     try std.testing.expect(suspended.outer_operation != null);
-    try service.validateWorkspace(a, task);
-    try check(fixture, suspended);
+    try validateCutHistory(checks, task);
+    try check(checks, suspended);
 }
 
 fn completeSuspendedCancel(fixture: anytype, suspended: native.workspace.Work) !void {
@@ -5782,7 +5795,7 @@ fn completeSuspendedCancel(fixture: anytype, suspended: native.workspace.Work) !
     const ended = (try pumpFinished(service, a, task, suspended.id, 256)).work;
     try std.testing.expectEqual(.cancelled, ended.outcome_kind);
     try std.testing.expectEqual(1, native.evaluator.refusals().fired);
-    try service.validateWorkspace(a, task);
+    try validateCutHistory(fixture, task);
 }
 
 test "workspace commands replay an outer cut refused after fencing a suspended cancel" {
@@ -5846,9 +5859,9 @@ fn refuseOuterCut(
     try std.testing.expectEqual(fence and !transient, after.outer_operation == null);
     var cut = after.cut orelse return error.MissingCut;
     try std.testing.expect(cut.cancel);
-    try service.validateWorkspace(a, task);
+    try validateCutHistory(fixture, task);
     cut.cancel = false;
-    try rejectForgedCut(service, a, after, cut);
+    try rejectForgedCut(fixture, after, cut);
 }
 
 fn refusedCancelTurnHint(fixture: anytype) !void {
