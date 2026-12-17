@@ -253,17 +253,6 @@ pub const Store = struct {
         var self = try initReadOnly(a, database, namespace);
         errdefer self.deinit();
         try self.installDispatchCustody();
-        try database.exec(
-            \\CREATE TABLE IF NOT EXISTS returned_receipts(
-            \\ id TEXT PRIMARY KEY, request BLOB NOT NULL CHECK(length(request)=32),
-            \\ receipt BLOB NOT NULL REFERENCES objects(digest),
-            \\ task BLOB NOT NULL CHECK(length(task)=16),
-            \\ observation BLOB NOT NULL REFERENCES objects(digest)
-            \\) WITHOUT ROWID;
-            \\CREATE TRIGGER IF NOT EXISTS returned_observation_immutable BEFORE UPDATE ON objects
-            \\ WHEN EXISTS(SELECT 1 FROM returned_receipts WHERE observation=OLD.digest)
-            \\ BEGIN SELECT RAISE(ABORT,'retained observation is immutable'); END;
-        );
         if (create) {
             self.root_stages.known = true;
         } else try self.root_stages.load(&self);
@@ -301,6 +290,28 @@ pub const Store = struct {
         try self.database.exec(
             "CREATE TABLE IF NOT EXISTS unsealed_dispatches(" ++
                 "attempt BLOB PRIMARY KEY CHECK(length(attempt)=32)) WITHOUT ROWID",
+        );
+    }
+
+    pub fn hasReturnedReceipts(self: *Store) !bool {
+        return try self.scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema " ++
+                "WHERE type='table' AND name='returned_receipts')",
+        ) != 0;
+    }
+
+    pub fn installReturnedReceipts(self: *Store) !void {
+        try self.writing();
+        try self.database.exec(
+            \\CREATE TABLE IF NOT EXISTS returned_receipts(
+            \\ id TEXT PRIMARY KEY, request BLOB NOT NULL CHECK(length(request)=32),
+            \\ receipt BLOB NOT NULL REFERENCES objects(digest),
+            \\ task BLOB NOT NULL CHECK(length(task)=16),
+            \\ observation BLOB NOT NULL REFERENCES objects(digest)
+            \\) WITHOUT ROWID;
+            \\CREATE TRIGGER IF NOT EXISTS returned_observation_immutable BEFORE UPDATE ON objects
+            \\ WHEN EXISTS(SELECT 1 FROM returned_receipts WHERE observation=OLD.digest)
+            \\ BEGIN SELECT RAISE(ABORT,'retained observation is immutable'); END;
         );
     }
 
@@ -1424,7 +1435,7 @@ pub const Store = struct {
     ) !?[]u8 {
         const current = "SELECT request,receipt,task FROM operations WHERE id=?1";
         const prior = "SELECT request,receipt,task FROM returned_receipts WHERE id=?1";
-        var query = if (include_returned)
+        var query = if (include_returned and try self.hasReturnedReceipts())
             try self.database.prepare(current ++ " UNION ALL " ++ prior, &.{.{ .text = id }})
         else
             try self.database.prepare(current, &.{.{ .text = id }});
@@ -1438,6 +1449,7 @@ pub const Store = struct {
     }
 
     pub fn returnedObservation(self: *Store, a: std.mem.Allocator, id: []const u8) !?[]u8 {
+        if (!try self.hasReturnedReceipts()) return null;
         var query = try self.database.prepare(
             "SELECT observation FROM returned_receipts WHERE id=?",
             &.{.{ .text = id }},

@@ -508,13 +508,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const entry = try shared.getOrPut(self.allocator, key);
                 if (entry.found_existing) return error.InvalidArchive;
                 entry.value_ptr.* = row.body.digest;
-                var local = try db.database.prepare(
-                    "SELECT receipt FROM returned_receipts WHERE id=?",
-                    &.{.{ .text = key }},
-                );
-                defer local.deinit();
-                if (try local.step() == .row and !same(try local.bytes(0), &row.body.digest))
-                    return error.OperationConflict;
+            }
+            try db.installReturnedReceipts();
+            var returned = try db.database.prepare(
+                "SELECT id,receipt FROM returned_receipts",
+                &.{},
+            );
+            defer returned.deinit();
+            while (try returned.step() == .row) {
+                const digest = shared.get(try returned.bytes(0)) orelse continue;
+                if (!same(&digest, try returned.bytes(1))) return error.OperationConflict;
             }
             var query = try db.database.prepare(
                 "SELECT id,receipt FROM operations WHERE task=?",

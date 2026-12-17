@@ -1108,6 +1108,7 @@ test "native_certification. conflicting admissions leave the departed task intac
     const remote = try away.workspaceStart(a, id, task, work.program, &.{}, .{});
     const returning = try route.propose(1, 0, task, 2);
     const home = try route.at(0);
+    try std.testing.expect(!try home.namespace.store.hasReturnedReceipts());
     const head = home.namespace.store.head;
     try std.testing.expectError(error.OperationConflict, home.service.placementAccept(
         a,
@@ -1117,6 +1118,7 @@ test "native_certification. conflicting admissions leave the departed task intac
         returning.bundle,
     ));
     try std.testing.expectEqual(head, home.namespace.store.head);
+    try std.testing.expect(!try home.namespace.store.hasReturnedReceipts());
     const saved = (try home.service.operationLookup(a, id)).?.value;
     try std.testing.expectEqualDeep(local.receipt, saved);
     const original = &(try route.at(1)).service;

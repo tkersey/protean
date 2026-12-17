@@ -245,12 +245,7 @@ const Audit = struct {
         try self.returnedRoots();
     }
     fn returnedRoots(self: *Audit) !void {
-        var installed = try self.store.database.prepare(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='returned_receipts'",
-            &.{},
-        );
-        defer installed.deinit();
-        if (try installed.step() == .done) return;
+        if (!try self.store.hasReturnedReceipts()) return;
         var rows = try self.store.database.prepare(
             "SELECT task,request,receipt,observation FROM returned_receipts",
             &.{},
