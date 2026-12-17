@@ -285,13 +285,36 @@ pub const SendGate = struct {
         invoked: *bool,
         observed_hold: ?*std.Io.Event,
     ) !Acquisition {
-        std.debug.assert(sealed_at > 0 and send.gate == self);
-        const io = ctx.io;
+        std.debug.assert(send.gate == self);
+        try self.awaitSeal(ctx.io, sealed_at, observed_hold);
+        return call.receive(ctx, &self.handoff, send, invoked);
+    }
+
+    pub fn admitLookup(
+        self: *SendGate,
+        ctx: Context,
+        sealed_at: u64,
+        invoked: *bool,
+        observed_hold: ?*std.Io.Event,
+    ) !Context {
+        try self.awaitSeal(ctx.io, sealed_at, observed_hold);
+        std.debug.assert(!invoked.*);
+        invoked.* = true;
+        self.handoff.unlockShared(ctx.io);
+        return ctx;
+    }
+
+    fn awaitSeal(
+        self: *SendGate,
+        io: std.Io,
+        sealed_at: u64,
+        observed_hold: ?*std.Io.Event,
+    ) !void {
+        std.debug.assert(sealed_at > 0);
         while (true) { // tiger: event-loop
             try self.handoff.lockShared(io);
             const value = self.generation;
-            if (value != staged and value != fenced and value - 1 >= sealed_at)
-                return call.receive(ctx, &self.handoff, send, invoked);
+            if (value != staged and value != fenced and value - 1 >= sealed_at) return;
             if (value == staged) self.signal.store(.waiting, .release);
             self.handoff.unlockShared(io);
             if (value == fenced) return error.StorageUnavailable;

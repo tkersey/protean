@@ -46,7 +46,11 @@ pub const Input = struct {
     }
 };
 
-pub const Result = struct { finished: runner.Finished, thread_cpu: u64 };
+pub const Result = struct {
+    finished: runner.Finished,
+    thread_cpu: u64,
+    completed_at: std.Io.Timestamp,
+};
 
 const Phase = enum(u8) { running, finished };
 
@@ -66,6 +70,7 @@ pub fn Verifications(comptime Ticket: type) type {
             result: Result = .{
                 .finished = .{ .output = .{ .retry = .operational }, .child_cpu = 0 },
                 .thread_cpu = 0,
+                .completed_at = .zero,
             },
             phase: std.atomic.Value(Phase) = .init(.running),
             thread: ?jobs.Thread = null,
@@ -82,7 +87,11 @@ pub fn Verifications(comptime Ticket: type) type {
                     input.stalls,
                     &job.owner.stopping,
                 ) catch runner.Finished{ .output = .{ .retry = .operational }, .child_cpu = 0 };
-                job.result = .{ .finished = done, .thread_cpu = threadCpu(io) -| started };
+                job.result = .{
+                    .finished = done,
+                    .thread_cpu = threadCpu(io) -| started,
+                    .completed_at = std.Io.Clock.awake.now(io),
+                };
                 job.phase.store(.finished, .release);
                 job.owner.signal();
             }

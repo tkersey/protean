@@ -1411,7 +1411,7 @@ const Adaptive = struct { job: Job, right: Slice, closed: u64 };
 
 pub const Ticket = struct {
     setup: u64,
-    issued: u64,
+    issued: std.Io.Timestamp = .zero,
     run: union(enum) { probation: Job, adaptive: Adaptive, hold: HoldRun },
 };
 
@@ -2803,7 +2803,7 @@ pub const Owner = struct {
             return false;
         const launched = try self.verifier.start(.{
             .setup = 0,
-            .issued = self.now(),
+            .issued = std.Io.Clock.awake.now(self.io),
             .run = .{ .hold = pending },
         }, self.wholeInput(
             attempt.key,
@@ -2931,7 +2931,7 @@ pub const Owner = struct {
             .hold => |pending| try self.settleHold(
                 pending,
                 self.runCost(ticket.setup, result),
-                self.now() -| ticket.issued,
+                instantOf(ticket.issued.durationTo(result.completed_at).nanoseconds),
                 finished,
             ),
         }
@@ -3833,7 +3833,6 @@ pub const Owner = struct {
         try self.start(&selected);
         const launched = prepared.launch(.{
             .setup = 0,
-            .issued = self.now(),
             .run = .{ .probation = selected },
         }) orelse {
             replays.release(job.key);
@@ -4071,7 +4070,6 @@ pub const Owner = struct {
             .finished => |finished| finished,
             .ready => |*prepared| if (prepared.launch(.{
                 .setup = 0,
-                .issued = self.now(),
                 .run = .{ .adaptive = run },
             })) |launched| {
                 launched.ticket.setup = self.cpu() -| started;

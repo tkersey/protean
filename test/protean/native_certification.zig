@@ -8843,6 +8843,7 @@ test "native_certification. nine completed holds survive until each request sett
 
 fn finishRetry(held: *FairVerifier, task: [16]u8) !void {
     const owner = held.service.certifier.?;
+    const before = owner.now();
     VerifyHold.arm();
     defer VerifyHold.disarm();
     try pumpUntilVerifying(&held.service, std.testing.allocator);
@@ -8852,9 +8853,13 @@ fn finishRetry(held: *FairVerifier, task: [16]u8) !void {
     const job = owner.verifier.active()[index].?;
     try std.testing.expectEqual(task, job.ticket.run.hold.subject.task);
     job.result.finished.output = .{ .retry = .operational };
+    const finished = owner.now();
+    owner.frozen = finished + std.time.ns_per_s;
+    defer owner.frozen = null;
     try std.testing.expect(try held.service.serveVerifications());
     const stage = held.namespace.store.request_holds.stages.get(task) orelse
         return error.MissingHold;
+    try std.testing.expect(stage.wall > 0 and stage.wall <= finished - before);
     try std.testing.expectEqual(1, stage.run.failures);
     try std.testing.expect(!stage.run.live);
 }

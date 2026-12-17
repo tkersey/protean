@@ -189,14 +189,21 @@ pub const Worker = struct {
         const adapter = self.work.entry.declaration.recovery orelse
             return error.UnsupportedRecovery;
         const lookup = adapter.lookup orelse return error.UnsupportedRecovery;
+        const input = registry.RecoveryInput.fromReconciliation(
+            saved.value,
+            request.request_identity,
+            self.work.entry.declaration.inference,
+        );
+        const probe = try self.beforeHandoff();
         return .{
             .acquired = try lookup.acquire(
-                ctx,
-                registry.RecoveryInput.fromReconciliation(
-                    saved.value,
-                    request.request_identity,
-                    self.work.entry.declaration.inference,
+                try self.send_gate.admitLookup(
+                    ctx,
+                    self.work.sealed_at,
+                    &self.invoked,
+                    if (probe) |control| &control.held else null,
                 ),
+                input,
                 payload,
                 self.work.prepared,
             ),
@@ -246,19 +253,22 @@ pub const Worker = struct {
                 self.work.prepared orelse return error.InvalidPreparedRequest,
             ),
         };
-        if (self.work.recovery) |item| {
-            self.invoked = true;
+        if (self.work.recovery) |item|
             return self.lookupWork(ctx, request.value, payload, item.body);
-        }
         return self.original(ctx, payload);
     }
 
-    fn original(self: *Worker, ctx: registry.Context, payload: []const u8) !tasks.WorkResult {
+    fn beforeHandoff(self: *Worker) !?*SendProbe {
         const probe: ?*SendProbe = if (@import("builtin").is_test) self.send_probe else null;
         if (probe) |control| {
             control.before.set(self.io);
             try control.proceed.wait(self.io);
         }
+        return probe;
+    }
+
+    fn original(self: *Worker, ctx: registry.Context, payload: []const u8) !tasks.WorkResult {
+        const probe = try self.beforeHandoff();
         const send = try registry.OriginalCall.init(
             &self.work.entry.declaration,
             self.work.prepared,

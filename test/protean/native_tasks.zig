@@ -9080,6 +9080,7 @@ const ReceiptLookupHarness = struct {
     namespace_live: bool = false,
     service: native.tasks.Service(FairTypes) = undefined,
     service_live: bool = false,
+    lookup_probe: native.testing.Worker.SendProbe = .{},
     worker: ?*native.testing.Worker = null,
     original_work: native.tasks.Work = undefined,
 
@@ -10055,12 +10056,26 @@ const ReceiptLookupHarness = struct {
         );
         const fenced_work = (try h.service.pump(h.frame)).work;
         const sealed = h.namespace.store.head;
+        const worker = h.worker.?;
+        const probe = &h.lookup_probe;
+        worker.send_probe = probe;
+        h.original_work = fenced_work;
+        try worker.start(fenced_work, &h.service, null);
+        defer probe.proceed.set(h.io);
+        try probe.before.waitTimeout(h.io, SendHandoff.timeout);
         h.namespace.store.fence();
+        probe.proceed.set(h.io);
+        try awaitLookup(h.io, worker);
+        worker.send_probe = null;
+        defer expectCleanup(worker.release());
         try std.testing.expectError(
             error.StorageUnavailable,
             h.service.acquire(h.frame, fenced_work, "late evidence"),
         );
         try std.testing.expectEqualDeep(sealed, h.namespace.store.head);
+        try std.testing.expectEqual(2, h.fixture.calls.load(.acquire));
+        try std.testing.expect(!worker.invoked);
+        try std.testing.expectEqual(error.StorageUnavailable, worker.failure.?);
         try h.closeOwner();
         try h.openNamespace();
         try h.openService();
@@ -10078,7 +10093,9 @@ const ReceiptLookupHarness = struct {
             error.StaleOccurrence,
             h.service.acquire(h.frame, fenced_work, "late evidence"),
         );
-        try std.testing.expectEqual(2, h.fixture.calls.load(.acquire));
+        const available = try h.service.recoveryAvailability(h.frame, fenced.task);
+        try std.testing.expectEqual(fenced.attempt, available.?.attempt);
+        try std.testing.expectEqual(fenced.occurrence, available.?.occurrence);
     }
 
     fn invalidCaptureEvidence(h: *ReceiptLookupHarness, malformed_work: native.tasks.Work) ![]u8 {
