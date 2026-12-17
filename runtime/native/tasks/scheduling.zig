@@ -49,6 +49,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Records = @import("records.zig").Operations(Types, Self);
         const Root = @import("root_execution.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
+        const Realization = @import("workspace_realization.zig").Operations(Types, Self);
         const Recovery = @import("work_recovery.zig").Operations(Types, Self);
         const Worker = @import("worker_execution.zig").Operations(Types, Self);
         const Execution = @import("workspace_execution.zig").Operations(Types, Self);
@@ -185,7 +186,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // At most one bounded Kosmos quantum or one durable environmental
             // transition. The caller services its control channel between calls.
             try allowed(self);
-            if (!self.session_attached and self.serveRealizations(a)) return .progressed;
+            if (!self.session_attached and Realization.serveOneRealization(self, a))
+                return .progressed;
             const reaper = self.roots.reaper();
             if (!reaper.empty()) _ = reaper.reapOne() catch false;
             if (try pumpPlacement(self, a)) return .progressed;

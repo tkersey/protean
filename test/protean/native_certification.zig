@@ -7969,10 +7969,10 @@ fn awaitJob(job: *Switching.Job) !void {
     }
 }
 
-fn awaitQueued(service: *OwnerService) !void {
+fn awaitQueued(service: *OwnerService, count: usize) !void {
     const io = std.testing.io;
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 300_000;
-    while (service.realizations.queued() == 0) {
+    while (service.realizations.queued() < count) {
         if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline)
             return error.RealizationDidNotPublish;
         try io.sleep(.fromMilliseconds(1), .awake);
@@ -8048,7 +8048,7 @@ test "native_concurrency. a switch queued before session detach is delivered onc
             error.PreparationPending,
             realizeDeferred(service, a, issuer, id, command),
         );
-        try awaitQueued(service);
+        try awaitQueued(service, 1);
     }
     const job = try soleRealization(service);
     try std.testing.expectEqual(.progressed, try service.pump(a));
@@ -8060,6 +8060,53 @@ test "native_concurrency. a switch queued before session detach is delivered onc
     try std.testing.expectEqualDeep(first.receipt, again.receipt);
     const after = try fixture.work(agent.base);
     try std.testing.expectEqual(before.realization_revision + 1, after.realization_revision);
+}
+
+test "native_concurrency. each direct pump after detach commits one queued switch" {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const service = &fixture.service;
+    const agents = [_]Specialized{ try fixture.agent(0), try fixture.agent(1) };
+    const ids = [_][]const u8{ "approve-first", "approve-second" };
+    var commands: [agents.len]RealizeCommand = undefined;
+    {
+        var session = try native.Session(OwnerTypes).init(service);
+        defer expectCleanup(session.deinit());
+        for (agents, ids, &commands) |agent, id, *command| {
+            command.* = try realizeCommand(a, try fixture.work(agent.base), agent.runtime);
+            const issuer: native.workspace.Subject = .{ .task = agent.base.task };
+            try std.testing.expectError(
+                error.PreparationPending,
+                realizeDeferred(service, a, issuer, id, command.*),
+            );
+        }
+        try awaitQueued(service, agents.len);
+    }
+    for (1..agents.len + 1) |count| {
+        try std.testing.expectEqual(.progressed, try service.pump(a));
+        var changed: usize = 0;
+        for (agents, commands) |agent, command| {
+            const work = try fixture.work(agent.base);
+            if (work.realization_revision == command.realization_revision) continue;
+            try std.testing.expectEqual(
+                command.realization_revision + 1,
+                work.realization_revision,
+            );
+            changed += 1;
+        }
+        try std.testing.expectEqual(count, changed);
+        try std.testing.expectEqual(agents.len - count, service.realizations.queued());
+    }
+    for (service.realizations.jobs) |slot| if (slot) |job| try awaitJob(job);
+    for (agents, ids, commands) |agent, id, command| {
+        const first = try service.workspaceRealize(a, id, agent.base.task, command);
+        try std.testing.expect(!first.replayed);
+        const again = try service.workspaceRealize(a, id, agent.base.task, command);
+        try std.testing.expect(again.replayed);
+        try std.testing.expectEqualDeep(first.receipt, again.receipt);
+    }
 }
 
 test "native_concurrency. a held realization lets another subject run and switches once" {
@@ -8186,7 +8233,7 @@ fn shutdownRace(order: ShutdownOrder) !void {
         },
         .queued_first => {
             SwitchHold.released.store(true, .release);
-            try awaitQueued(service);
+            try awaitQueued(service, 1);
             service.realizations.close();
         },
     }
@@ -9438,7 +9485,7 @@ test "native_concurrency. failed allocation after the switch commit keeps the fi
         realizeDeferred(service, scratch, issuer, "approve-refused", command),
     );
     const job = try soleRealization(service);
-    try awaitQueued(service);
+    try awaitQueued(service, 1);
     const head = &service.namespace.store.head.generation;
     var refusal: AfterCommit = .{ .parent = scratch, .head = head, .committed = head.* };
     errdefer std.debug.print("allocations refused after the commit: {d}\n", .{refusal.refused});

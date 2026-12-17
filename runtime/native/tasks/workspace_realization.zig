@@ -851,12 +851,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn serveRealizations(self: *Self, a: std.mem.Allocator) bool {
             var served = false;
-            while (self.realizations.take()) |request| {
-                served = true;
-                const decision = decideSwitch(self, a, request.job, request.publication);
-                self.realizations.answer(request, decision);
-            }
+            while (serveOneRealization(self, a)) served = true;
             return served;
+        }
+        pub fn serveOneRealization(self: *Self, a: std.mem.Allocator) bool {
+            const request = self.realizations.take() orelse return false;
+            const decision = decideSwitch(self, a, request.job, request.publication);
+            self.realizations.answer(request, decision);
+            return true;
         }
         fn decideSwitch(
             self: *Self,
