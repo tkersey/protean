@@ -533,6 +533,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 job.resident = pending;
                 return null;
             };
+            errdefer job.reset(host);
             const finished = try sliceTurn(host, resident, a) orelse return null;
             defer self.allocator.free(finished.checkpoint.?.state);
             defer a.free(finished.outcome.encoded);

@@ -77,7 +77,13 @@ for a reply, notification, publication or export. In-process scheduling views
 can read the staged state. Discard derived views when the owning Store fences
 or its `validation_epoch` changes on rollback. One session may attach at a time. It must finish
 collecting its worker before `park` or `deinit`, and
-must be released before closing the service. `park` does not wait for
+must be released before closing the service. Before reporting idle, the session
+starts any newly queued preparations that fit its worker limit. Detaching
+releases preparation waiters. A subsequent direct `Service.pump` can finish the
+request on the owner and answer pending realization switches. A committed
+switch still delivers its original receipt once.
+
+`park` does not wait for
 certification replays; `verifying()` reports one still running. `deinit` waits
 for running replays and settles them. `stop()` kills and reaps running replays
 first and drops every unsettled verifier result: a probation or adaptive job is

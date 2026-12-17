@@ -1015,6 +1015,114 @@ fn inspectReturnedChild(
     try controller.placementApplyReport(a, child.task, id, report.value);
 }
 
+test "native_certification. returning controllers preserve home child replies across reopen" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const child = try startYieldingChild(&route, task, true);
+    try route.move(0, 1, task, 1);
+    const source = &(try route.at(0)).service;
+    const work = (try source.workspaceWork(a, task, child.work.?)).value;
+    const support = @import("workspace_test_support.zig");
+    const command: Wire.workspace.Command = .{ .work = .{ .park = .{
+        .work = try support.workspaceRef(a, .work, work.id),
+        .execution_revision = work.execution_revision,
+        .control_revision = work.control_revision,
+    } } };
+    const id = "home-park";
+    const original = try source.workspaceCommand(a, id, task, command);
+    try std.testing.expectEqual(.observed, original.disposition);
+    const admitted = (try source.operationLookup(a, id)).?.value;
+    const expected = try source.workspaceCommand(a, id, task, command);
+    const returning = try route.propose(1, 0, task, 2);
+    try route.moveChild(0, 2, child, 1, 3);
+    _ = try route.receive(1, 0, returning, 2);
+    route.close();
+    const home = try route.at(0);
+    const service = &home.service;
+    const head = home.namespace.store.head;
+    const current = (try service.workspaceWork(a, task, work.id)).value;
+    try std.testing.expectEqual(work.control_revision, current.control_revision);
+    try std.testing.expectEqualDeep(admitted, (try service.operationLookup(a, id)).?.value);
+    try std.testing.expectEqualDeep(expected, try service.workspaceCommand(a, id, task, command));
+    try std.testing.expectError(error.OperationConflict, service.workspaceControl(
+        a,
+        id,
+        task,
+        work.id,
+        work.execution_revision,
+        work.control_revision,
+        .advance,
+    ));
+    try std.testing.expectError(error.CustodyNotLocal, service.workspaceControl(
+        a,
+        "fresh-park",
+        task,
+        work.id,
+        work.execution_revision,
+        work.control_revision,
+        .park,
+    ));
+    try std.testing.expectEqual(head, home.namespace.store.head);
+    _ = try service.exportCheckpoint(a, task, try fixture.path("returned-controller"));
+    const db = &home.namespace.store;
+    try db.database.exec(
+        "DELETE FROM dependencies WHERE parent IN (SELECT receipt FROM returned_receipts)",
+    );
+    try std.testing.expect(try db.database.changes() > 0);
+    try std.testing.expectError(
+        error.CorruptState,
+        db.auditRetention(service.handlers, service.application.image_identity),
+    );
+    try std.testing.expect(db.fenced);
+}
+
+test "native_certification. conflicting admissions leave the departed task intact" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const child = try startYieldingChild(&route, task, true);
+    try route.move(0, 1, task, 1);
+    const source = &(try route.at(0)).service;
+    const work = (try source.workspaceWork(a, task, child.work.?)).value;
+    const id = "same-operation";
+    const local = try source.workspaceControl(
+        a,
+        id,
+        task,
+        work.id,
+        work.execution_revision,
+        work.control_revision,
+        .park,
+    );
+    try route.moveChild(0, 2, child, 1, 3);
+    const away = &(try route.at(1)).service;
+    const remote = try away.workspaceStart(a, id, task, work.program, &.{}, .{});
+    const returning = try route.propose(1, 0, task, 2);
+    const home = try route.at(0);
+    const head = home.namespace.store.head;
+    try std.testing.expectError(error.OperationConflict, home.service.placementAccept(
+        a,
+        "return",
+        Route.names[1],
+        returning.offer,
+        returning.bundle,
+    ));
+    try std.testing.expectEqual(head, home.namespace.store.head);
+    const saved = (try home.service.operationLookup(a, id)).?.value;
+    try std.testing.expectEqualDeep(local.receipt, saved);
+    const original = &(try route.at(1)).service;
+    try std.testing.expectEqualDeep(remote.receipt, (try original.operationLookup(a, id)).?.value);
+}
+
 test "native_certification. a returning controller reports the active home child" {
     var fixture: Fixture = undefined;
     try fixture.init(std.testing.allocator, &.{});

@@ -1400,7 +1400,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(text);
             return .{ .observation = try wp.page(a, text, request.page) };
         }
-        fn workspaceAdmissionObservation(
+        fn returnedWorkObservation(
+            self: *Self,
+            a: std.mem.Allocator,
+            admitted: Admission,
+        ) !?json.Value {
+            if (!admitted.replayed or self.workspace_replay != null or
+                admitted.receipt.workspace_kind != .work) return null;
+            const id = admitted.receipt.client_operation_id.bytes;
+            const key = try Records.operationKey(self, a, id);
+            const saved = try store(self).returnedObservation(a, &key) orelse return null;
+            defer a.free(saved);
+            return try json.parseInto(a, saved, .{
+                .bytes = saved.len,
+                .depth = saved.len,
+                .tokens = saved.len,
+                .members = saved.len,
+            });
+        }
+
+        pub fn workspaceAdmissionObservation(
             self: *Self,
             a: std.mem.Allocator,
             task_id: state.TaskId,
@@ -1408,6 +1427,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !json.Value {
             const receipt_value = admitted.receipt;
             if (!std.meta.eql(receipt_value.task, task_id)) return error.Denied;
+            if (try returnedWorkObservation(self, a, admitted)) |reply| return reply;
             const bytes = try store(self).object(
                 a,
                 receipt_value.workspace_observation orelse return error.CorruptState,

@@ -180,7 +180,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer store(self).rollback();
             const departure = try importNamespace(self, a, placement, &reader);
             defer if (departure) |prior| a.free(prior.executors);
-            if (departure) |prior| try replaceDepartedTask(store(self), prior.task);
+            if (departure) |prior|
+                try replaceDepartedTask(self, prior, reader.manifest.value.operations.items);
             try reader.acquire(store(self));
             var inspected = inspected: {
                 var arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -297,6 +298,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             _ = try @import("../retention.zig").verify(store(self), self.handlers);
         }
         const Departure = struct {
+            revision: u64,
             task: state.TaskId,
             decision: @import("../placement.zig").Signed(@import("../placement.zig").Decision),
             move: ?PlacementCustody.OutboundMove,
@@ -375,6 +377,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return .{
                 .task = intent.subject.task,
                 .decision = departed,
+                .revision = known[0].move.offer.value.intent.cut.control,
                 .executors = executors,
                 .move = try PlacementCustody.outboundMove(self, a, intent.subject.task, departed),
             };
@@ -492,7 +495,73 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return contracts.eql(current, intent.source);
         }
-        fn replaceDepartedTask(db: *storage.Store, task: state.TaskId) !void {
+        fn retainDepartedReceipts(
+            self: *Self,
+            prior: Departure,
+            incoming: []const state.ArchiveOperation,
+        ) !void {
+            const db = store(self);
+            var shared: std.StringHashMapUnmanaged(state.Digest) = .empty;
+            defer shared.deinit(self.allocator);
+            for (incoming) |row| {
+                const key = row.key.bytes;
+                const entry = try shared.getOrPut(self.allocator, key);
+                if (entry.found_existing) return error.InvalidArchive;
+                entry.value_ptr.* = row.body.digest;
+                var local = try db.database.prepare(
+                    "SELECT receipt FROM returned_receipts WHERE id=?",
+                    &.{.{ .text = key }},
+                );
+                defer local.deinit();
+                if (try local.step() == .row and !same(try local.bytes(0), &row.body.digest))
+                    return error.OperationConflict;
+            }
+            var query = try db.database.prepare(
+                "SELECT id,receipt FROM operations WHERE task=?",
+                &.{.{ .blob = &prior.task }},
+            );
+            defer query.deinit();
+            while (try query.step() == .row) {
+                const key = try query.bytes(0);
+                if (shared.get(key)) |digest| {
+                    if (!same(&digest, try query.bytes(1))) return error.OperationConflict;
+                    continue;
+                }
+                try retainWorkReply(self, prior, key);
+            }
+        }
+
+        fn retainWorkReply(self: *Self, prior: Departure, key: []const u8) !void {
+            const Commands = @import("workspace_commands.zig").Operations(Types, Self);
+            const db = store(self);
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const bytes = try db.savedReceipt(a, key) orelse return error.CorruptState;
+            const decoded = try contracts.decodeOwned(state.Receipt, a, bytes);
+            const saved = decoded.value;
+            if (saved.revision <= prior.revision or saved.method != .workspace or
+                saved.workspace_kind != .work) return error.InvalidArchive;
+            const observation = try Commands.workspaceAdmissionObservation(self, a, prior.task, .{
+                .receipt = saved,
+                .replayed = true,
+            });
+            const reply = try db.putObject(try json.canonical(a, observation));
+            try db.database.run(
+                "INSERT INTO returned_receipts SELECT id,request,receipt,task,? " ++
+                    "FROM operations WHERE id=?",
+                &.{ .{ .blob = &reply.digest }, .{ .text = key } },
+            );
+        }
+
+        fn replaceDepartedTask(
+            self: *Self,
+            prior: Departure,
+            incoming: []const state.ArchiveOperation,
+        ) !void {
+            const task = prior.task;
+            const db = store(self);
+            try retainDepartedReceipts(self, prior, incoming);
             const cert = @import("../certification.zig");
             try db.writing();
             try db.request_holds.retire(db.allocator, task, null);
@@ -508,9 +577,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }});
             try db.database.run("DELETE FROM tasks WHERE id=?", &.{.{ .blob = &task }});
             std.debug.assert(try db.database.changes() == 1);
-            try db.database.exec("DELETE FROM dependencies");
+            try db.database.exec(
+                \\WITH RECURSIVE retained(digest) AS (
+                \\ SELECT receipt FROM returned_receipts UNION
+                \\ SELECT d.child FROM dependencies d JOIN retained r ON d.parent=r.digest
+                \\) DELETE FROM dependencies WHERE parent NOT IN (SELECT digest FROM retained)
+            );
             try db.database.run(
                 "DELETE FROM objects WHERE digest NOT IN (" ++
+                    "SELECT receipt FROM returned_receipts UNION " ++
+                    "SELECT observation FROM returned_receipts UNION " ++
+                    "SELECT child FROM dependencies UNION " ++
                     "SELECT substr(body,?,32) FROM certification WHERE kind=? UNION " ++
                     "SELECT substr(body,?,32) FROM certification WHERE kind=?)",
                 &.{

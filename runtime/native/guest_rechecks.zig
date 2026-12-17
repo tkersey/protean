@@ -18,6 +18,12 @@ pub const Recheck = struct {
     checkpoint: state.Reference,
     outcome: state.Reference,
     resident: ?kosmos.Resident = null,
+
+    pub fn reset(self: *Recheck, host: *kosmos.Host) void {
+        if (self.resident) |resident| host.discardResident(resident) catch
+            @panic("invalid re-check resident");
+        self.resident = null;
+    }
 };
 
 const Refusal = struct { key: state.Digest, err: anyerror };
@@ -93,9 +99,7 @@ pub fn pass(self: *Self) void {
 }
 
 pub fn finish(self: *Self, a: std.mem.Allocator, host: *kosmos.Host, failure: ?anyerror) void {
-    const job = self.jobs.orderedRemove(self.cursor);
-    self.completed +%= 1;
-    if (self.cursor == self.jobs.items.len) self.cursor = 0;
+    const job = self.take();
     if (failure == null) {
         var pending = self.transfers.valueIterator();
         while (pending.next()) |progress| {
@@ -107,6 +111,33 @@ pub fn finish(self: *Self, a: std.mem.Allocator, host: *kosmos.Host, failure: ?a
         self.refusal_next = (self.refusal_next + 1) % capacity;
     };
     release(a, host, job);
+}
+
+fn take(self: *Self) Recheck {
+    const job = self.jobs.orderedRemove(self.cursor);
+    self.completed +%= 1;
+    if (self.cursor == self.jobs.items.len) self.cursor = 0;
+    return job;
+}
+
+const Pending = @import("tasks/types.zig").PlacementPending;
+
+pub fn drain(self: *Self, a: std.mem.Allocator, host: *kosmos.Host, pending: []const Pending) void {
+    for (pending) |item| {
+        if (item.kind == .move and self.transfers.contains(item.id)) break;
+    } else return self.clear(a, host);
+    for (0..self.jobs.items.len) |_| {
+        const key = self.next().?.key;
+        for (pending) |item| {
+            if (item.kind != .move) continue;
+            const progress = self.transfers.get(item.id) orelse continue;
+            if (progress.contains(key)) break;
+        } else {
+            release(a, host, self.take());
+            continue;
+        }
+        self.pass();
+    }
 }
 
 pub fn clear(self: *Self, a: std.mem.Allocator, host: *kosmos.Host) void {
@@ -125,8 +156,8 @@ pub fn deinit(self: *Self, a: std.mem.Allocator, host: *kosmos.Host) void {
 }
 
 fn release(a: std.mem.Allocator, host: *kosmos.Host, job: Recheck) void {
-    if (job.resident) |resident| host.discardResident(resident) catch
-        @panic("invalid re-check resident");
+    var owned = job;
+    owned.reset(host);
     host.releasePrepared(job.prepared) catch @panic("invalid re-check preparation");
     a.free(job.initial);
     a.free(job.control);

@@ -242,6 +242,34 @@ const Audit = struct {
     fn otherRoots(self: *Audit) !void {
         try self.eventRoots();
         try self.receiptRoots();
+        try self.returnedRoots();
+    }
+    fn returnedRoots(self: *Audit) !void {
+        var installed = try self.store.database.prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='returned_receipts'",
+            &.{},
+        );
+        defer installed.deinit();
+        if (try installed.step() == .done) return;
+        var rows = try self.store.database.prepare(
+            "SELECT task,request,receipt,observation FROM returned_receipts",
+            &.{},
+        );
+        defer rows.deinit();
+        while (try rows.step() == .row) {
+            const ref = try self.indexed(try rows.bytes(2));
+            const receipt = (try contracts.decodeOwned(
+                state.Receipt,
+                self.a,
+                try self.body(ref),
+            )).value;
+            if (receipt.method != .workspace or receipt.workspace_kind != .work or
+                !same(&receipt.task, try rows.bytes(0)) or
+                !same(&receipt.request_digest, try rows.bytes(1))) return error.CorruptState;
+            try self.value(state.Receipt, ref, receipt);
+            try state.visitWorkspaceReceipt(self.a, self.store, receipt, self);
+            _ = try self.indexed(try rows.bytes(3));
+        }
     }
     fn eventRoots(self: *Audit) !void {
         var rows = try self.store.database.prepare(

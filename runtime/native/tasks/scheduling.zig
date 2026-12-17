@@ -185,6 +185,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // At most one bounded Kosmos quantum or one durable environmental
             // transition. The caller services its control channel between calls.
             try allowed(self);
+            if (!self.session_attached and self.serveRealizations(a)) return .progressed;
             const reaper = self.roots.reaper();
             if (!reaper.empty()) _ = reaper.reapOne() catch false;
             if (try pumpPlacement(self, a)) return .progressed;

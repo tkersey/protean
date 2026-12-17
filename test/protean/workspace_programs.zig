@@ -7166,6 +7166,55 @@ fn shutdownStep(
     try loop.progress(frame.allocator(), start, mode);
 }
 
+fn recheckRecovery(
+    service: anytype,
+    application: *native.discovery.Application,
+    a: std.mem.Allocator,
+    subject: native.placement.Subject,
+    transfer: [32]u8,
+) !void {
+    const Validation = native.testing.workspace_guest_validation
+        .Operations(ContextTypes, @TypeOf(service.*));
+    const checks = &service.rechecks;
+    const queued = checks.jobs.items.len;
+    const before = checks.completed;
+    var empty: [0]u8 = .{};
+    var limited = std.heap.FixedBufferAllocator.init(&empty);
+    for (0..256) |_| {
+        const job = checks.next() orelse return error.MissingReplay;
+        if (job.resident == null) {
+            try std.testing.expect(try Validation.pumpRecheck(service, a));
+            continue;
+        }
+        const key = job.key;
+        const attempt = Validation.pumpRecheck(service, limited.allocator());
+        if (attempt) |_| continue else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        try std.testing.expectEqual(before, checks.completed);
+        try std.testing.expectEqual(queued, checks.jobs.items.len);
+        try std.testing.expectEqualDeep(key, checks.next().?.key);
+        try std.testing.expect(checks.next().?.resident == null);
+        try std.testing.expect(checks.refusal(key) == null);
+        break;
+    } else return error.PublicationNotReached;
+    const queue = &service.placement_pending;
+    try std.testing.expectEqual(0, queue.items.len);
+    try queue.append(service.allocator, .{
+        .id = transfer,
+        .subject = subject,
+        .kind = .move,
+        .waiting_at = before,
+    });
+    defer queue.clearRetainingCapacity();
+    for (0..256) |_| {
+        try shutdownStep(service, application, .cancel);
+        try std.testing.expectEqual(1, queue.items.len);
+        if (checks.completed != before) break;
+    } else return error.RecheckDidNotAdvance;
+    try std.testing.expectEqual(before + 1, checks.completed);
+    try std.testing.expectEqual(queued - 1, checks.jobs.items.len);
+    try std.testing.expect(checks.transfers.contains(transfer));
+}
+
 fn recheckFreeze(
     service: anytype,
     application: *native.discovery.Application,
@@ -7214,6 +7263,7 @@ fn recheckFreeze(
         error.PreparationPending,
         service.placementFreeze(a, subject, "destination", cut, transfer),
     );
+    try recheckRecovery(service, application, a, subject, transfer);
     for (0..256) |_| {
         if (service.rechecks.jobs.items.len == 0) break;
         _ = try service.pump(a);

@@ -544,7 +544,12 @@ pub const Preparations = struct {
     }
 
     pub fn advance(self: *Preparations) !bool {
-        var progressed = try self.collect();
+        const collected = try self.collect();
+        return try self.startQueued() or collected;
+    }
+
+    pub fn startQueued(self: *Preparations) !bool {
+        var progressed = false;
         while (self.queued.items.len != 0 and self.running.items.len < self.jobs_max) {
             try self.start();
             progressed = true;

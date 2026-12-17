@@ -8030,6 +8030,38 @@ const SwitchFixture = struct {
     }
 };
 
+test "native_concurrency. a switch queued before session detach is delivered once" {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const service = &fixture.service;
+    const agent = try fixture.agent(0);
+    const before = try fixture.work(agent.base);
+    const command = try realizeCommand(a, before, agent.runtime);
+    const issuer: native.workspace.Subject = .{ .task = agent.base.task };
+    const id = "approve-detached";
+    {
+        var session = try native.Session(OwnerTypes).init(service);
+        defer expectCleanup(session.deinit());
+        try std.testing.expectError(
+            error.PreparationPending,
+            realizeDeferred(service, a, issuer, id, command),
+        );
+        try awaitQueued(service);
+    }
+    const job = try soleRealization(service);
+    try std.testing.expectEqual(.progressed, try service.pump(a));
+    try awaitJob(job);
+    const first = try service.workspaceRealize(a, id, issuer.task, command);
+    try std.testing.expect(!first.replayed);
+    const again = try service.workspaceRealize(a, id, issuer.task, command);
+    try std.testing.expect(again.replayed);
+    try std.testing.expectEqualDeep(first.receipt, again.receipt);
+    const after = try fixture.work(agent.base);
+    try std.testing.expectEqual(before.realization_revision + 1, after.realization_revision);
+}
+
 test "native_concurrency. a held realization lets another subject run and switches once" {
     var fixture: SwitchFixture = undefined;
     try fixture.init();

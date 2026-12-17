@@ -253,6 +253,17 @@ pub const Store = struct {
         var self = try initReadOnly(a, database, namespace);
         errdefer self.deinit();
         try self.installDispatchCustody();
+        try database.exec(
+            \\CREATE TABLE IF NOT EXISTS returned_receipts(
+            \\ id TEXT PRIMARY KEY, request BLOB NOT NULL CHECK(length(request)=32),
+            \\ receipt BLOB NOT NULL REFERENCES objects(digest),
+            \\ task BLOB NOT NULL CHECK(length(task)=16),
+            \\ observation BLOB NOT NULL REFERENCES objects(digest)
+            \\) WITHOUT ROWID;
+            \\CREATE TRIGGER IF NOT EXISTS returned_observation_immutable BEFORE UPDATE ON objects
+            \\ WHEN EXISTS(SELECT 1 FROM returned_receipts WHERE observation=OLD.digest)
+            \\ BEGIN SELECT RAISE(ABORT,'retained observation is immutable'); END;
+        );
         if (create) {
             self.root_stages.known = true;
         } else try self.root_stages.load(&self);
@@ -1399,34 +1410,43 @@ pub const Store = struct {
     /// Idempotency precedes mutable task/question checks. The caller hashes the
     /// admitted typed operation (including method), excluding JSON-RPC id.
     pub fn receipt(self: *Store, a: std.mem.Allocator, id: []const u8, request: Digest) !?[]u8 {
-        var query = try self.database.prepare(
-            "SELECT request,receipt,task FROM operations WHERE id=?",
-            &.{.{ .text = id }},
-        );
-        defer query.deinit();
-        if (try query.step() == .done) return null;
-        if (!std.mem.eql(u8, try query.bytes(0), &request)) return error.OperationConflict;
-        return try self.checkedReceipt(
-            a,
-            try query.bytes(1),
-            try query.bytes(0),
-            try query.bytes(2),
-        );
+        return self.findReceipt(a, id, request, false);
     }
     pub fn savedReceipt(self: *Store, a: std.mem.Allocator, id: []const u8) !?[]u8 {
+        return self.findReceipt(a, id, null, false);
+    }
+    pub fn findReceipt(
+        self: *Store,
+        a: std.mem.Allocator,
+        id: []const u8,
+        request: ?Digest,
+        include_returned: bool,
+    ) !?[]u8 {
+        const current = "SELECT request,receipt,task FROM operations WHERE id=?1";
+        const prior = "SELECT request,receipt,task FROM returned_receipts WHERE id=?1";
+        var query = if (include_returned)
+            try self.database.prepare(current ++ " UNION ALL " ++ prior, &.{.{ .text = id }})
+        else
+            try self.database.prepare(current, &.{.{ .text = id }});
+        defer query.deinit();
+        if (try query.step() == .done) return null;
+        const saved = try query.bytes(0);
+        if (request) |expected| {
+            if (!std.mem.eql(u8, saved, &expected)) return error.OperationConflict;
+        }
+        return try self.checkedReceipt(a, try query.bytes(1), saved, try query.bytes(2));
+    }
+
+    pub fn returnedObservation(self: *Store, a: std.mem.Allocator, id: []const u8) !?[]u8 {
         var query = try self.database.prepare(
-            "SELECT request,receipt,task FROM operations WHERE id=?",
+            "SELECT observation FROM returned_receipts WHERE id=?",
             &.{.{ .text = id }},
         );
         defer query.deinit();
         if (try query.step() == .done) return null;
-        return try self.checkedReceipt(
-            a,
-            try query.bytes(1),
-            try query.bytes(0),
-            try query.bytes(2),
-        );
+        return try self.recordObject(a, try query.bytes(0));
     }
+
     fn checkedReceipt(
         self: *Store,
         a: std.mem.Allocator,

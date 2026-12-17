@@ -425,8 +425,10 @@ its other work, taking the queued re-checks in turn so that one that never ends
 does not hold up the rest. Until the replay passes, the placement answers
 `Overloaded` with `retry_same_operation_or_inspect`, and a source's move retries
 its destination. A replay that fails for a reason a retry could change, such as
-memory or capacity, is not kept: the retry queues it again. Host park and
-shutdown drop these re-checks. Packaged and built roots keep one-call turns.
+memory or capacity, restarts from its original inputs on retry. Cancel-mode
+shutdown retains the re-checks needed to drain pending moves until they settle
+or the host parks. Parking drops all outstanding re-checks. Packaged and built
+roots keep one-call turns.
 The existing build/run and realization permissions still apply. The policy
 participates in the frozen profile identity, while native trust is taken only
 from explicit current launch configuration. Reopening or importing profile bytes
@@ -701,7 +703,15 @@ and it retains no child custody. A return into a namespace that still holds a
 child of that task is refused as `ChildCustodyRetained` and preserves the
 departure: the home child and the returning archive advanced independently, and
 placement does not merge independently advancing task archives. Move that child
-first; finishing it does not undo that divergence. A task-level transfer freezes
+first. Finishing it does not undo that divergence.
+
+Home keeps the receipts and replies for child operations admitted after
+the controller froze. A lost-acknowledgement retry at home returns the original
+reply even after a controller return and restart. These local receipts grant
+no custody and stay outside the returning controller's archive. A return that
+would bind one operation key to two different receipts fails atomically.
+
+A task-level transfer freezes
 only settled occurrences, so its import requires them settled and recovers none.
 Acceptance retains the continuation without automatically resuming it; an
 explicit native resume or remote work command selects subsequent execution. The

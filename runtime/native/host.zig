@@ -1857,8 +1857,11 @@ pub fn HostLoop(comptime Types: type) type {
             if (self.connection.client) |client| {
                 const service = client.service;
                 const slot = self.worker.?;
-                if (self.shutdown_at != null)
-                    service.rechecks.clear(service.allocator, service.recordingHost());
+                if (self.shutdown_at != null) service.rechecks.drain(
+                    service.allocator,
+                    service.recordingHost(),
+                    if (mode == .cancel) service.placement_pending.items else &.{},
+                );
                 if (self.shutdown_at != null and mode == .cancel and !self.cancelled_owned) {
                     try service.cancelOwned(
                         frame,

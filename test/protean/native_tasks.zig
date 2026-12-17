@@ -6107,6 +6107,42 @@ fn awaitPreparationGate(io: std.Io) !void {
     }
 }
 
+test "direct pump delivers a cold render after public session detach" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssetsWith(ColdSection);
+    try fixture.initHandlersWith(.{
+        .identity = "cold-section",
+        .resource_role = "workspace",
+        .kind = .workspace,
+        .payload_schema = ColdSection.payload,
+        .resume_schema = ColdSection.replySchema,
+        .workspace = ColdSection.authorize,
+    });
+    try fixture.initOwner();
+    const a = fixture.frame;
+    const service = &fixture.service;
+    const root = (try service.submit(a, "detached-source", 0)).receipt.task;
+    {
+        var session = try native.Session(FairTypes).init(service);
+        defer expectCleanup(session.deinit());
+        for (0..8) |_| {
+            const step = try session.advance(a);
+            if (service.preparations.blocks(.{ .task = root })) {
+                try std.testing.expect(step != .idle);
+                break;
+            }
+        } else return error.NoPreparation;
+    }
+    for (0..16) |_| {
+        _ = try service.pump(a);
+        var task = try service.task(a, root);
+        defer task.deinit();
+        if (task.value.outcome_kind == .completed) return;
+    }
+    return error.NoRenderDelivery;
+}
+
 test "public session wakes from an idle wait when a source render finishes" {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();

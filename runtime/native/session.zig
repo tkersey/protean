@@ -72,6 +72,7 @@ pub fn Session(comptime Types: type) type {
             self.service.allocator.free(self.slots);
             self.service.realizations.attach(null);
             self.service.preparations.attach(null);
+            self.service.preparations.abandon();
             self.mailbox.deinit();
             self.service.session_attached = false;
             self.* = undefined;
@@ -164,8 +165,10 @@ pub fn Session(comptime Types: type) type {
                 if (!self.service.namespace.store.fenced) try self.barrier();
                 return err;
             };
-            if (progress != .progressed) try self.barrier();
-            const served = prepared or switched or verified;
+            if (progress == .progressed) return progress;
+            try self.barrier();
+            const started = try self.service.preparations.startQueued();
+            const served = prepared or switched or verified or started;
             return if (served and progress == .idle) .progressed else progress;
         }
 

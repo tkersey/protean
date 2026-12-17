@@ -65,7 +65,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !?contracts.Decoded(state.Receipt) {
             try allowed(self);
             const key = try Records.operationKey(self, a, id);
-            const bytes = (try store(self).savedReceipt(a, &key)) orelse return null;
+            const bytes = (try store(self).findReceipt(a, &key, null, true)) orelse return null;
             defer a.free(bytes);
             var receipt = try contracts.decodeOwned(state.Receipt, a, bytes);
             errdefer receipt.deinit();

@@ -63,7 +63,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try allowed(self);
             _ = try name(id);
             const key = try operationKey(self, a, id);
-            const bytes = (try store(self).receipt(a, &key, request)) orelse {
+            const bytes = (try store(self).findReceipt(
+                a,
+                &key,
+                request,
+                self.workspace_replay == null,
+            )) orelse {
                 if (self.workspace_replay != null) return error.InvalidArchive;
                 return null;
             };
