@@ -1702,6 +1702,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             command: Command,
         ) !?task_types.Admission {
             try staged.stage(self.certifier);
+            if (v == .abandons and turn != .root)
+                try discardRequest(self, turn.subject(task.id));
             try putRow(self, a, task, turn);
             switch (turn) {
                 .root => if (v == .abandons) try abandonedEvent(self, task),
@@ -1728,7 +1730,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return null;
         }
 
+        pub fn discardRequest(self: *Self, subject: workspace.Subject) !void {
+            try @import("request_stage.zig").discardStaged(self.namespace, self.certifier, .{
+                .task = subject.task,
+                .work = subject.work orelse subject.residual,
+            });
+        }
+
         fn abandonedEvent(self: *Self, task: *state.Task) !void {
+            try discardRequest(self, .{ .task = task.id });
             const kept: state.RootCut = .from(task.*);
             try Records.subjectPublicationEvent(
                 self,
@@ -1988,6 +1998,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (work.cut == null) {
                     const subject: workspace.Subject = .{ .task = value.id, .work = work.id };
                     try Lifecycle.discardSubject(self, subject);
+                    try discardRequest(self, subject);
                     try rows.retired.append(a, .{ .subject = subject, .blocked = false });
                 }
                 work.event_watermark = try std.math.add(u64, value.event_high, 1);
@@ -2094,6 +2105,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const turn: Turn = .{ .residual = row };
             const floor = if (v == .abandons) try abandonFloor(self, a, turn) else null;
             try apply(parent, turn, .reopen, v, next, false, floor);
+            if (v == .abandons) try discardRequest(self, turn.subject(parent.id));
             if (v.blocked()) |held| try blockedEvent(self, a, parent, held);
             try Controller.putResidual(self, row.*);
             try Residuals.residualProgressEvent(self, a, parent, row.*);

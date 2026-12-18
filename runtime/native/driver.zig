@@ -5119,6 +5119,28 @@ test "E4 driver settled attempt drains through callScoped and arm while advancin
     const cleared = try driver.copyAttempt(a);
     try std.testing.expect(cleared == .ok and cleared.ok == null);
     try std.testing.expect(driver.storage().attempt == .none);
+    _ = try (try driver.beginAdvance(.none, 256)).value();
+    try std.testing.expect(driver.advancing());
+    const armed = driver.storage().attempt.armed;
+    var runs: u32 = 0;
+    const semantic: FailingSite = .{ .err = error.InvalidInput, .runs = &runs };
+    kosmos_refusals = .{ .err = error.Busy, .site = .take, .times = 2 };
+    const advancing = try driver.call(FailingSite.run, .{semantic});
+    try std.testing.expectEqual(1, runs);
+    try std.testing.expect(advancing == .refused);
+    try std.testing.expectEqual(error.Busy, advancing.refused.cause());
+    try std.testing.expect(driver.storage().attempt.armed.settled);
+    const retry = try driver.arm() orelse return error.MissedSettledAttempt;
+    try std.testing.expectEqual(error.Busy, retry.cause());
+    try std.testing.expectEqual(2, kosmos_refusals.fired);
+    try std.testing.expect(driver.advancing());
+    try std.testing.expect(driver.storage().attempt.armed.settled);
+    try armDriver(driver);
+    const dropped = (driver.omission() orelse return error.NoOmission).dropped orelse
+        return error.NoDroppedAttempt;
+    try std.testing.expectEqual(armed.key, dropped.key);
+    try std.testing.expect(dropped.bytes != 0);
+    try std.testing.expect(!driver.attemptOpen());
 }
 
 test "E4 driver deferred adopt reports open slot and root realize rejects armed before rebase" {

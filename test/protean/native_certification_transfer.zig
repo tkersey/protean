@@ -2029,21 +2029,7 @@ fn selectedWork(
     _ = try base.drain(&source.service);
     var state = try owner.pairState(pair);
     try std.testing.expect(state.compared_publications > 0);
-    const more = certification.probation - state.compared_publications;
-    state.compared_publications += more;
-    state.publications += more;
-    state.ordinal += more;
-    state.mandatory += more;
-    state.agreements += more;
-    state.first32_publications_compared += more;
-    state.first32_end_ordinal = state.ordinal;
-    try source.namespace.store.begin();
-    try source.namespace.store.putCertification(
-        @backingInt(certification.Kind.pair),
-        std.mem.asBytes(&state.pair),
-        std.mem.asBytes(&state),
-    );
-    try source.namespace.commit("test.checked-workspace-pair");
+    try completeProbation(source, &state);
     owner.frozen = owner.now();
     const initial = try owner.adaptive(subject, pair, state.estimate, owner.now());
     try std.testing.expectEqual(null, initial);
@@ -2855,4 +2841,94 @@ pub fn checkSharedTransfer() !void {
 
 test "native_certification. transfer preserves shared coverage and independent equals" {
     try checkSharedTransfer();
+}
+
+fn eligibleRoot(site: *Site) !certification.Pair {
+    const owner = site.owner();
+    const guest = try owner.host.derive(site.service.roots.source().prepared, .core);
+    defer expectCleanup(owner.host.releasePrepared(guest));
+    const pair = (try Certification.planned(owner.host, guest)).?;
+    var state = try owner.pairState(pair);
+    try completeProbation(site, &state);
+    return pair;
+}
+
+fn completeProbation(site: *Site, state: *certification.PairState) !void {
+    const more = certification.probation - state.compared_publications;
+    state.compared_publications += more;
+    state.publications += more;
+    state.ordinal += more;
+    state.mandatory += more;
+    state.agreements += more;
+    state.first32_publications_compared += more;
+    state.first32_end_ordinal = state.ordinal;
+    try site.namespace.store.begin();
+    defer site.namespace.store.rollback();
+    try site.namespace.store.putCertification(
+        @backingInt(certification.Kind.pair),
+        std.mem.asBytes(&state.pair),
+        std.mem.asBytes(state),
+    );
+    try site.namespace.commit("test.checked-pair");
+}
+
+fn returnedSelection(legs: u8, warm: bool) !void {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const subject: certification.Subject = .{ .task = task };
+    const origin = try route.at(0);
+    const initial_owner = origin.owner();
+    const pair = try eligibleRoot(origin);
+    initial_owner.frozen = std.time.ns_per_s;
+    const first = try initial_owner.adaptive(subject, pair, 10, initial_owner.now());
+    try std.testing.expectEqual(null, first);
+    initial_owner.frozen = initial_owner.now() + 20 * std.time.ns_per_s;
+    const key = (try initial_owner.adaptive(subject, pair, 10, initial_owner.now())).?;
+    const reserve = (try initial_owner.ledger(task)).reserved;
+    try std.testing.expectEqual(10, reserve);
+    const data = try base.armedRecord(a, initial_owner, origin.service.roots.source(), key);
+    for (0..legs) |i| try route.move(i % 2, 1 - i % 2, task, @intCast(i + 1));
+    const home = try route.at(legs % 2);
+    if (legs % 2 != 0) try std.testing.expectEqual(pair, try eligibleRoot(home));
+    const owner = home.owner();
+    if (warm) {
+        owner.frozen = std.time.ns_per_s;
+        const unfunded = std.math.maxInt(u64);
+        try std.testing.expectEqual(null, try owner.adaptive(subject, pair, unfunded, owner.now()));
+    }
+    try std.testing.expectEqual(certification.Id.of(key), (try owner.selection(task)).?.key);
+    try std.testing.expectEqual(reserve, (try owner.ledger(task)).reserved);
+    try home.namespace.store.begin();
+    defer home.namespace.store.rollback();
+    try owner.settle(subject, 1, .{
+        .pair = pair,
+        .attempt = .{ .key = key, .pair = pair, .record = data },
+    }, home.service.roots.source(), null);
+    try home.namespace.commit("test.pending-selection");
+    const jobs = try owner.jobs(a);
+    const job = for (jobs) |job| {
+        if (job.key.issuer == key.issuer and job.key.sequence == key.sequence) break job;
+    } else return error.MissingSettledSelection;
+    try std.testing.expectEqual(.adaptive, job.obligation);
+    try std.testing.expectEqual(reserve, job.estimate);
+    const contender = std.mem.zeroes(certification.Pair);
+    owner.frozen = std.time.ns_per_s;
+    const initial = try owner.adaptive(.{ .task = task }, contender, 1, owner.now());
+    try std.testing.expectEqual(null, initial);
+    owner.frozen = owner.now() + std.time.ns_per_s;
+    _ = try owner.adaptive(.{ .task = task }, contender, 1, owner.now()) orelse
+        return error.ReturnedReservationBlocked;
+    const stream = try base.taskStream(&home.namespace, task, pair);
+    try std.testing.expectEqual(0, stream.totalServed());
+}
+
+test "native_certification. a returned pending selection yields before the first slice" {
+    try returnedSelection(2, false);
+    try returnedSelection(1, true);
+    try returnedSelection(0, false);
 }

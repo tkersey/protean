@@ -15347,3 +15347,393 @@ test "native_certification. independent clocks preserve only pre-activation jobs
 test "native_certification. a credited mixed fork stays readable after a later fixed use" {
     try mixedClocks(true, false, true);
 }
+
+const ForkHistory = enum {
+    straddled,
+    credited,
+    tagged_target,
+    displaced_target,
+    linked,
+    reverse,
+    interior,
+    nested,
+    coincident,
+
+    const Location = enum { root, work, both };
+    const Use = struct { revision: u64, where: Location, key: ?certification.Job = null };
+    const Publications = struct {
+        items: [6]Use = undefined,
+        len: usize = 0,
+
+        fn add(self: *Publications, revision: u64, where: Location, key: ?certification.Job) void {
+            self.items[self.len] = .{ .revision = revision, .where = where, .key = key };
+            self.len += 1;
+        }
+
+        fn check(self: *Publications, owner: *certification.Owner, job: certification.Job) !void {
+            var root: certification.Unchecked = .{};
+            var work: certification.Unchecked = .{};
+            var overlap: u64 = 0;
+            for (self.items[0..self.len]) |item| {
+                if (item.where != .work) root.add(item.revision);
+                if (item.where != .root) work.add(item.revision);
+                if (item.where == .both) overlap += 1;
+            }
+            const pair = job.pair.toPair();
+            const left = (try owner.exposure(.{ .task = job.task }, pair)).?;
+            const right = (try owner.exposure(.{ .task = job.task, .work = @splat(0) }, pair)).?;
+            const rows = [_]certification.Exposure{ left, right };
+            for (rows, [_]certification.Unchecked{ root, work }) |row, expected| {
+                try std.testing.expect(row.inherited <= row.unchecked);
+                try std.testing.expect(row.unchecked <= row.uses);
+                try std.testing.expectEqual(expected.count, row.unchecked);
+                try std.testing.expectEqual(expected.first, row.first);
+                try std.testing.expectEqual(expected.last, row.last);
+            }
+            const common = try certification.Owner.archiveOverlap(&owner.namespace.store, left);
+            try std.testing.expectEqual(overlap, common);
+        }
+
+        fn settle(self: *Publications, owner: *certification.Owner, agree: bool, back: bool) !void {
+            const first = for (self.items[0..self.len]) |item| {
+                if (item.key) |job| break job;
+            } else return error.MissingPublication;
+            for (self.items[0..self.len]) |item| {
+                const job = item.key orelse continue;
+                const shared = try owner.replayCopies(job) != null;
+                try std.testing.expectEqual(item.where == .both, shared);
+            }
+            try self.check(owner, first);
+            var i: usize = 0;
+            while (i < self.len) {
+                const index = if (back) self.len - i - 1 else i;
+                const item = &self.items[index];
+                if (item.key) |job| {
+                    try owner.releaseExposure(job, agree);
+                    item.key = null;
+                    if (agree) {
+                        self.len -= 1;
+                        const rest = self.items[index + 1 .. self.len + 1];
+                        std.mem.copyForwards(Use, self.items[index..self.len], rest);
+                    } else i += 1;
+                    try self.check(owner, first);
+                } else i += 1;
+            }
+        }
+    };
+
+    fn exercise(self: ForkHistory, agree: bool, back: bool) !void {
+        var held: VerifierFixture = undefined;
+        try held.init("fork-history");
+        defer held.deinit();
+        const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+        const owner = held.service.certifier.?;
+        try held.namespace.store.begin();
+        defer held.namespace.store.rollback();
+        var ledger: Publications = .{};
+        switch (self) {
+            .straddled, .credited => try self.changed(owner, task, &ledger),
+            .tagged_target, .displaced_target, .coincident => try self.shadow(owner, task, &ledger),
+            .linked, .reverse => try self.linkedCopy(owner, task, &ledger),
+            .interior, .nested => try self.overwritten(owner, task, &ledger),
+        }
+        try ledger.settle(owner, agree, back);
+    }
+
+    fn jobAt(task: [16]u8, revision: u64, work: bool) certification.Job {
+        var job = suffixJob(revision, revision, work);
+        job.task = task;
+        return job;
+    }
+
+    fn writeOld(owner: *certification.Owner, row: certification.Exposure) !void {
+        const old = row.task ++ row.work ++ std.mem.asBytes(&row.pair).*;
+        const kind = @backingInt(certification.Kind.exposure);
+        try owner.namespace.store.putCertification(kind, &old, std.mem.asBytes(&row));
+    }
+
+    fn changed(
+        self: ForkHistory,
+        owner: *certification.Owner,
+        task: [16]u8,
+        out: *Publications,
+    ) !void {
+        const retired = self == .credited;
+        const root = jobAt(task, if (retired) 3 else 1, false);
+        const child = jobAt(task, 2, true);
+        try recordForkRevision(owner, task, 3);
+        var window: certification.ExposureWindow = .{ .fixed = .{} };
+        if (retired) try retainForkJob(owner, &window, child);
+        try retainForkJob(owner, &window, root);
+        if (!retired) {
+            try retainForkJob(owner, &window, child);
+            window.fixed.add(3);
+            window.fixed.add(5);
+            out.add(3, .both, null);
+            out.add(5, .root, null);
+        } else out.add(1, .work, null);
+        out.add(root.revision, .both, root);
+        out.add(2, .work, child);
+        var row: certification.Exposure = .{
+            .task = task,
+            .pair = root.pair,
+            .first = 1,
+            .last = 3,
+            .uses = 3,
+            .unchecked = 3,
+            .inherited = 3,
+            .has_work = 1,
+        };
+        try writeTaggedFork(owner, row, null);
+        row.has_work = 0;
+        row.inherited = 0;
+        row.first = if (retired) 2 else 1;
+        row.last = if (retired) 3 else 5;
+        row.uses = if (retired) 3 else 4;
+        row.unchecked = if (retired) 2 else 4;
+        try writeTaggedFork(owner, row, window);
+    }
+
+    fn shadow(
+        self: ForkHistory,
+        owner: *certification.Owner,
+        task: [16]u8,
+        out: *Publications,
+    ) !void {
+        const local = jobAt(task, if (self == .coincident) 1 else 5, true);
+        var saved: certification.ExposureWindow = .{ .fixed = .{} };
+        try retainForkJob(owner, &saved, local);
+        var row: certification.Exposure = .{
+            .task = task,
+            .pair = local.pair,
+            .first = 1,
+            .last = 1,
+            .unchecked = 1,
+            .uses = 1,
+        };
+        out.add(1, .both, null);
+        out.add(local.revision, .work, local);
+        if (self == .displaced_target) {
+            const root = jobAt(task, 4, false);
+            const child = jobAt(task, 3, true);
+            var window: certification.ExposureWindow = .{ .fixed = .{} };
+            window.fixed.add(1);
+            window.fixed.add(2);
+            try retainForkJob(owner, &window, child);
+            try retainForkJob(owner, &window, root);
+            row.last = 4;
+            row.uses = 4;
+            row.unchecked = 4;
+            try writeTaggedFork(owner, row, window);
+            out.add(2, .both, null);
+            out.add(3, .work, child);
+            out.add(4, .both, root);
+        } else try writeOld(owner, row);
+        try recordForkRevision(owner, task, row.last);
+        row.has_work = 1;
+        row.inherited = row.unchecked;
+        try writeTaggedFork(owner, row, saved);
+    }
+
+    fn linkedCopy(
+        self: ForkHistory,
+        owner: *certification.Owner,
+        task: [16]u8,
+        out: *Publications,
+    ) !void {
+        const job = jobAt(task, 2, self == .reverse);
+        var window: certification.ExposureWindow = .{ .fixed = .{} };
+        window.fixed.add(1);
+        try retainForkJob(owner, &window, job);
+        var row: certification.Exposure = .{
+            .task = task,
+            .pair = job.pair,
+            .has_work = job.has_work,
+            .first = 1,
+            .last = 2,
+            .unchecked = 2,
+            .uses = 2,
+        };
+        try writeOld(owner, row);
+        try oldWindow(owner, job, window);
+        row.has_work = 1 - row.has_work;
+        row.inherited = 1;
+        try writeTaggedFork(owner, row, window);
+        out.add(1, .both, null);
+        out.add(2, .both, job);
+    }
+
+    fn overwritten(
+        self: ForkHistory,
+        owner: *certification.Owner,
+        task: [16]u8,
+        out: *Publications,
+    ) !void {
+        const job = jobAt(task, 9, true);
+        var window: certification.ExposureWindow = .{ .fixed = .{} };
+        window.fixed.add(5);
+        try retainForkJob(owner, &window, job);
+        try oldWindow(owner, job, window);
+        try recordForkRevision(owner, task, 5);
+        var row: certification.Exposure = .{
+            .task = task,
+            .pair = job.pair,
+            .has_work = 1,
+            .first = 5,
+            .last = 9,
+            .unchecked = 2,
+            .inherited = 2,
+            .uses = 2,
+            .suspect = 1,
+        };
+        try writeTaggedFork(owner, row, null);
+        row.has_work = 0;
+        row.inherited = 0;
+        row.uses = 3;
+        row.first = 7;
+        row.last = if (self == .interior) 8 else 11;
+        try writeTaggedFork(owner, row, null);
+        out.add(5, .both, null);
+        out.add(9, .work, job);
+        out.add(7, .root, null);
+        out.add(row.last, .root, null);
+    }
+};
+
+test "native_certification. inherited links survive fixed growth past activation" {
+    try ForkHistory.straddled.exercise(true, false);
+}
+
+test "native_certification. a credited prefix preserves other replay links" {
+    try ForkHistory.credited.exercise(true, false);
+}
+
+test "native_certification. an overwritten work keeps its own window beside a legacy root" {
+    try ForkHistory.tagged_target.exercise(true, false);
+    try ForkHistory.coincident.exercise(true, false);
+}
+
+test "native_certification. a displaced job and an overwritten work retain distinct releases" {
+    try ForkHistory.displaced_target.exercise(true, false);
+}
+
+test "native_certification. a linked sibling inherits fixed publications once" {
+    try ForkHistory.linked.exercise(true, false);
+    try ForkHistory.reverse.exercise(true, false);
+}
+
+test "native_certification. a later root may lie within earlier mixed clocks" {
+    try ForkHistory.interior.exercise(true, false);
+    try ForkHistory.nested.exercise(true, false);
+}
+
+fn holdCancellation(service: *OwnerService, a: std.mem.Allocator) !native.workspace.Work {
+    const owner = service.certifier.?;
+    const task = (try service.submit(a, "parent", .{ 25, 5 })).receipt.task;
+    var builder = horos.source.Builder.init(a);
+    defer builder.deinit();
+    const module = try workspace_sources.requestingDisposal(&builder);
+    const encoded = try native.source_records.encode(a, module);
+    const built = try service.workspaceCommand(a, "build-disposal", task, .{
+        .program = .{ .build = .{
+            .source = .{ .json_text = .{ .bytes = encoded } },
+            .source_kind = .source_records,
+            .exposures = .{ .items = &.{.{ .effect = 0, .class = .observation }} },
+        } },
+    });
+    const program = try workspace_support.nativeIdentity(built.program.?);
+    const started = try service.workspaceStart(a, "start", task, program, &.{}, .{});
+    const id = started.receipt.workspace.?;
+    const work = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.yielded, work.outcome_kind);
+    owner.hold = true;
+    owner.probe.verdict = incompleteComparison;
+    _ = try service.workspaceControl(
+        a,
+        "cancel",
+        task,
+        id,
+        work.execution_revision,
+        work.control_revision,
+        .{ .cancel = .{ .bytes = "cancel" } },
+    );
+    const held = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.certification_incomplete, held.blocker.?);
+    try std.testing.expect(held.cancellation != null and !held.cancellation_applied);
+    try std.testing.expectEqual(null, held.outer_operation);
+    try std.testing.expectEqual(work.execution_revision, held.execution_revision);
+    return held;
+}
+
+fn trackComparison(verdict: certification.Verdict) certification.Verdict {
+    return keepComparedKey(countComparison(verdict));
+}
+
+fn abandonedStage(failure: native.kosmos.Error) !void {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    const held = try holdCancellation(&service, a);
+    const stage = certification.request_stage;
+    const subject: certification.Subject = .{ .task = held.task, .work = held.id };
+    var prior = (try stage.load(a, &namespace.store, subject)).?;
+    defer prior.deinit();
+    const previous = prior.value.key.?;
+    const kind = @backingInt(certification.Kind.request_stage);
+    const rows = try namespace.store.certifications(a, kind);
+    try std.testing.expectEqual(1, rows.len);
+    evaluator.kosmos_refusals = .{ .err = failure, .site = .capsule, .times = 1 };
+    defer evaluator.kosmos_refusals = .{};
+    const reply = try service.workspaceCommand(a, "held-cut", held.task, .{
+        .work = .{ .request_cut = .{
+            .expected = .{
+                .work = try workspace_support.workspaceRef(a, .work, held.id),
+                .execution_revision = held.execution_revision,
+                .control_revision = held.control_revision,
+            },
+            .level = .guest_cut,
+        } },
+    });
+    try std.testing.expectEqual(.rejected, reply.disposition);
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    const refused = (try service.workspaceWork(a, held.task, held.id)).value;
+    try std.testing.expect(!refused.cut.?.cancel);
+    try std.testing.expectEqualDeep(rows, try namespace.store.certifications(a, kind));
+    try waitForWork(&service, refused);
+    _ = try service.workspaceControl(
+        a,
+        "advance",
+        held.task,
+        held.id,
+        refused.execution_revision,
+        refused.control_revision,
+        .advance,
+    );
+    const queued = (try service.workspaceWork(a, held.task, held.id)).value;
+    try std.testing.expectEqual(.queued, queued.schedule);
+    try std.testing.expectEqual(held.execution_revision + 1, queued.execution_revision);
+    try std.testing.expectEqual(0, (try namespace.store.certifications(a, kind)).len);
+    try certification.request_stage.requireParked(a, &namespace.store, held.task);
+    try service.validateWorkspace(a, held.task);
+    hold_comparisons = 0;
+    compared_key = null;
+    service.certifier.?.probe.verdict = trackComparison;
+    try pumpWork(&service, a, queued);
+    try std.testing.expect(!contracts.eql(previous, compared_key.?));
+    const completed = (try service.workspaceWork(a, held.task, held.id)).value;
+    try std.testing.expectEqual(1, hold_comparisons);
+    try std.testing.expect(completed.cancellation_applied);
+    try std.testing.expectEqual(.requested, completed.outcome_kind);
+    try std.testing.expectEqual(0, (try namespace.store.certifications(a, kind)).len);
+}
+
+test "native_certification. abandoning a refused cancellation retires its held request" {
+    try abandonedStage(error.Busy);
+}

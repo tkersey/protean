@@ -607,6 +607,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .request_stage,
                 .ledger,
                 .adaptive_selection,
+                .adaptive_arrival,
                 .adaptive_stream,
                 .adaptive_authority,
                 .unpaired,

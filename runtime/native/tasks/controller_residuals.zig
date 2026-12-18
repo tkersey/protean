@@ -538,7 +538,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const task_id = parent.id;
             const id = value.id;
             const execution = value.execution_revision;
-            const control = value.control_revision;
             try ensureOwnershipCapacity(self, task_id);
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             value.control_revision = try std.math.add(u64, value.control_revision, 1);
@@ -557,6 +556,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             try store(self).begin();
             defer store(self).rollback();
+            if (value.execution_revision != execution) try Refusals.discardRequest(self, subject);
             if (command == .dispose) try retainDisposition(self, a, rearmed.?, command.dispose);
             if (rearmed) |pending| try store(self).putRecord(
                 occurrence.Occurrence,
@@ -584,7 +584,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ),
                 .{ .residual = .{
                     .execution = execution,
-                    .control = control,
+                    .control = initial.control_revision,
                     .command = command,
                 } },
             );

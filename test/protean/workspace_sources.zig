@@ -113,14 +113,18 @@ pub fn retainedHandlers(b: *source.Builder, shallow: bool) !source.Module {
 }
 
 pub fn yieldingDisposal(b: *source.Builder) !source.Module {
-    return disposal(b, true);
+    return disposal(b, .after_yield);
 }
 
 pub fn yieldingCancellation(b: *source.Builder) !source.Module {
-    return disposal(b, false);
+    return disposal(b, .none);
 }
 
-fn disposal(b: *source.Builder, request: bool) !source.Module {
+pub fn requestingDisposal(b: *source.Builder) !source.Module {
+    return disposal(b, .immediate);
+}
+
+fn disposal(b: *source.Builder, request: enum { none, immediate, after_yield }) !source.Module {
     const unit = try b.scalar(void);
     const u = try b.scalar(u64);
     const info = try @import("horos").source.library.cleanup.exitInfo(b, unit);
@@ -138,16 +142,14 @@ fn disposal(b: *source.Builder, request: bool) !source.Module {
         .payload = try b.reference(b.parameter(cleanup, 0)),
     } });
     const finished = try b.term(.{ .yield_then = try b.pure(try b.constant(void, {})) });
-    try b.define(
-        cleanup,
-        try b.term(.{
-            .yield_then = if (request) try b.bind(
-                try b.variable(unit),
-                requested,
-                finished,
-            ) else try b.pure(try b.constant(void, {})),
-        }),
-    );
+    const action = switch (request) {
+        .none => try b.pure(try b.constant(void, {})),
+        .immediate, .after_yield => try b.bind(try b.variable(unit), requested, finished),
+    };
+    try b.define(cleanup, if (request == .immediate)
+        action
+    else
+        try b.term(.{ .yield_then = action }));
     const body_type = try b.schema(.{ .internal = .{ .computation = .{
         .parameters = &.{},
         .result = u,

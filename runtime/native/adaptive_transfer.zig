@@ -345,6 +345,11 @@ pub fn accepted(
                 !contracts.eql(transfer.transfer, value.transfer) or
                 !contracts.eql(value.ledger.task, task)) return error.InvalidTransfer;
             try value.validate();
+            if (value.pending) |choice| try owner.namespace.store.putCertification(
+                @backingInt(cert.Kind.adaptive_arrival),
+                &task,
+                std.mem.asBytes(&choice.key),
+            );
             return restore(owner, value);
         }
         if (transfer.subject.work == null) {
@@ -367,7 +372,13 @@ pub fn closeEscrow(
     if (try read(owner.allocator, store, intent.transfer)) |grant| {
         switch (disposition) {
             .restore => try restore(owner, grant),
-            .surrender => if (grant.selected) |replay| try owner.releaseExposure(replay.job, false),
+            .surrender => {
+                if (grant.selected) |replay| try owner.releaseExposure(replay.job, false);
+                if (grant.pending != null) try store.deleteCertification(
+                    @backingInt(cert.Kind.adaptive_arrival),
+                    &grant.ledger.task,
+                );
+            },
         }
     }
     try store.deleteCertification(@backingInt(cert.Kind.adaptive_transfer), &intent.transfer);
