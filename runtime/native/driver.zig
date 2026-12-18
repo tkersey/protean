@@ -414,7 +414,7 @@ const Carried = union(enum) {
         } };
     }
 };
-pub const Teardown = enum { retire, discard, close };
+pub const Teardown = enum { retire, discard, close, fenced_retire };
 const Ending = struct {
     teardown: Teardown,
     key: ?Certification.Key,
@@ -2276,7 +2276,8 @@ pub const Driver = opaque {
     pub fn retire(self: *Driver) !void {
         return self.end(.retire);
     }
-    pub fn end(self: *Driver, teardown: Teardown) !void {
+    pub fn end(self: *Driver, requested: Teardown) !void {
+        const teardown: Teardown = if (requested == .fenced_retire) .discard else requested;
         const owner = self.storage();
         switch (owner.life) {
             .ended => return error.InvalidState,
@@ -2343,6 +2344,7 @@ pub const Driver = opaque {
         if (comptime watching) teardown_faults.requested_teardown = teardown;
         try endFault(.teardown);
         switch (teardown) {
+            .fenced_retire => unreachable,
             .close => {
                 const before = self.retiring();
                 try owner.host().close(owner.resident);

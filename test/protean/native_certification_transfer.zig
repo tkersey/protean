@@ -2873,6 +2873,10 @@ fn completeProbation(site: *Site, state: *certification.PairState) !void {
 }
 
 fn returnedSelection(legs: u8, warm: bool) !void {
+    try movedSelection(legs, warm, false);
+}
+
+fn movedSelection(legs: u8, warm: bool, replace: bool) !void {
     var fixture: Fixture = undefined;
     try fixture.init(std.testing.allocator, &.{});
     defer fixture.deinit();
@@ -2888,10 +2892,10 @@ fn returnedSelection(legs: u8, warm: bool) !void {
     const first = try initial_owner.adaptive(subject, pair, 10, initial_owner.now());
     try std.testing.expectEqual(null, first);
     initial_owner.frozen = initial_owner.now() + 20 * std.time.ns_per_s;
-    const key = (try initial_owner.adaptive(subject, pair, 10, initial_owner.now())).?;
+    var key = (try initial_owner.adaptive(subject, pair, 10, initial_owner.now())).?;
     const reserve = (try initial_owner.ledger(task)).reserved;
     try std.testing.expectEqual(10, reserve);
-    const data = try base.armedRecord(a, initial_owner, origin.service.roots.source(), key);
+    var data = try base.armedRecord(a, initial_owner, origin.service.roots.source(), key);
     for (0..legs) |i| try route.move(i % 2, 1 - i % 2, task, @intCast(i + 1));
     const home = try route.at(legs % 2);
     if (legs % 2 != 0) try std.testing.expectEqual(pair, try eligibleRoot(home));
@@ -2903,6 +2907,15 @@ fn returnedSelection(legs: u8, warm: bool) !void {
     }
     try std.testing.expectEqual(certification.Id.of(key), (try owner.selection(task)).?.key);
     try std.testing.expectEqual(reserve, (try owner.ledger(task)).reserved);
+    if (replace) {
+        const previous = key;
+        key = for (0..8) |_| {
+            owner.frozen = owner.now() + 100 * std.time.ns_per_s;
+            if (try owner.adaptive(subject, pair, reserve, owner.now())) |next| break next;
+        } else return error.CarriedSelectionHeld;
+        try std.testing.expect(!Wire.eql(key, previous));
+        data = try base.armedRecord(a, owner, home.service.roots.source(), key);
+    }
     try home.namespace.store.begin();
     defer home.namespace.store.rollback();
     try owner.settle(subject, 1, .{
@@ -2916,6 +2929,8 @@ fn returnedSelection(legs: u8, warm: bool) !void {
     } else return error.MissingSettledSelection;
     try std.testing.expectEqual(.adaptive, job.obligation);
     try std.testing.expectEqual(reserve, job.estimate);
+    const charged = try base.taskStream(&home.namespace, task, pair);
+    try std.testing.expectEqual(reserve, charged.totalServed());
     const contender = std.mem.zeroes(certification.Pair);
     owner.frozen = std.time.ns_per_s;
     const initial = try owner.adaptive(.{ .task = task }, contender, 1, owner.now());
@@ -2931,4 +2946,9 @@ test "native_certification. a returned pending selection yields before the first
     try returnedSelection(2, false);
     try returnedSelection(1, true);
     try returnedSelection(0, false);
+}
+
+test "native_certification. a fresh selection settles after replacing a pending arrival" {
+    try movedSelection(1, false, true);
+    try movedSelection(1, true, true);
 }

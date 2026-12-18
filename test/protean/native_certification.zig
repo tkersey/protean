@@ -15358,6 +15358,11 @@ const ForkHistory = enum {
     interior,
     nested,
     coincident,
+    both_grew,
+    credited_growth,
+    later_key,
+    later_fixed,
+    retired_edges,
 
     const Location = enum { root, work, both };
     const Use = struct { revision: u64, where: Location, key: ?certification.Job = null };
@@ -15432,7 +15437,12 @@ const ForkHistory = enum {
         defer held.namespace.store.rollback();
         var ledger: Publications = .{};
         switch (self) {
-            .straddled, .credited => try self.changed(owner, task, &ledger),
+            .straddled,
+            .credited,
+            .both_grew,
+            .credited_growth,
+            => try self.changed(owner, task, &ledger),
+            .later_key, .later_fixed, .retired_edges => try self.replaced(owner, task, &ledger),
             .tagged_target, .displaced_target, .coincident => try self.shadow(owner, task, &ledger),
             .linked, .reverse => try self.linkedCopy(owner, task, &ledger),
             .interior, .nested => try self.overwritten(owner, task, &ledger),
@@ -15459,9 +15469,10 @@ const ForkHistory = enum {
         out: *Publications,
     ) !void {
         const retired = self == .credited;
+        const extra = self == .credited_growth;
         const root = jobAt(task, if (retired) 3 else 1, false);
         const child = jobAt(task, 2, true);
-        try recordForkRevision(owner, task, 3);
+        try recordForkRevision(owner, task, if (extra) 4 else 3);
         var window: certification.ExposureWindow = .{ .fixed = .{} };
         if (retired) try retainForkJob(owner, &window, child);
         try retainForkJob(owner, &window, root);
@@ -15484,13 +15495,70 @@ const ForkHistory = enum {
             .inherited = 3,
             .has_work = 1,
         };
+        if (extra) {
+            row.inherited += 1;
+            row.uses += 1;
+            row.unchecked += 1;
+            out.add(4, .work, null);
+        }
+        if (self == .both_grew or extra) {
+            row.last = 6;
+            row.uses += 1;
+            row.unchecked += 1;
+            out.add(6, .work, null);
+        }
         try writeTaggedFork(owner, row, null);
         row.has_work = 0;
         row.inherited = 0;
         row.first = if (retired) 2 else 1;
         row.last = if (retired) 3 else 5;
-        row.uses = if (retired) 3 else 4;
+        row.uses = if (retired) 3 else if (extra) 5 else 4;
         row.unchecked = if (retired) 2 else 4;
+        try writeTaggedFork(owner, row, window);
+    }
+
+    fn replaced(
+        self: ForkHistory,
+        owner: *certification.Owner,
+        task: [16]u8,
+        out: *Publications,
+    ) !void {
+        const retired = self == .retired_edges;
+        const cut: u64 = if (retired) 5 else 3;
+        const high: u64 = if (retired) 40 else 100;
+        const child = jobAt(task, high + 1, true);
+        const later = jobAt(task, cut + 2, false);
+        try recordForkRevision(owner, task, cut);
+        var window: certification.ExposureWindow = .{ .fixed = .{} };
+        try retainForkJob(owner, &window, child);
+        var row: certification.Exposure = .{
+            .task = task,
+            .pair = child.pair,
+            .has_work = 1,
+            .first = cut,
+            .last = high,
+            .unchecked = 2,
+            .inherited = 2,
+            .uses = 3,
+        };
+        try writeTaggedFork(owner, row, window);
+        out.add(cut, .work, null);
+        out.add(high, if (retired) .work else .both, null);
+        out.add(child.revision, .work, child);
+        window = .{ .fixed = .{} };
+        if (!retired) window.fixed.add(high);
+        if (self == .later_fixed) {
+            window.fixed.add(cut + 1);
+            out.add(cut + 1, .root, null);
+        }
+        try retainForkJob(owner, &window, later);
+        out.add(later.revision, .root, later);
+        row.has_work = 0;
+        row.inherited = 0;
+        row.first = if (self == .later_fixed) cut + 1 else later.revision;
+        row.last = if (retired) later.revision else high;
+        row.unchecked = window.fixed.count + 1;
+        row.uses = if (self == .later_fixed) 5 else 4;
         try writeTaggedFork(owner, row, window);
     }
 
@@ -15599,6 +15667,79 @@ const ForkHistory = enum {
         out.add(row.last, .root, null);
     }
 };
+
+fn saturatedCopy(reverse: bool, fixed: u64, pending: u64) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("saturated-fork");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    try held.namespace.store.begin();
+    defer held.namespace.store.rollback();
+    var window: certification.ExposureWindow = .{
+        .fixed = .{ .count = fixed, .first = 1, .last = 1 },
+    };
+    const first = ForkHistory.jobAt(task, 2, !reverse);
+    for (0..pending) |i| {
+        try retainForkJob(owner, &window, ForkHistory.jobAt(task, i + 2, !reverse));
+    }
+    const total = fixed +| pending;
+    var row: certification.Exposure = .{
+        .task = task,
+        .pair = first.pair,
+        .has_work = @intFromBool(reverse),
+        .first = 1,
+        .last = pending + 1,
+        .unchecked = total,
+        .uses = total,
+        .inherited = fixed,
+    };
+    try ForkHistory.writeOld(owner, row);
+    try oldWindow(owner, first, window);
+    row.has_work = 1 - row.has_work;
+    try writeTaggedFork(owner, row, window);
+    const pair = row.pair.toPair();
+    const before = (try owner.exposure(first.subject(), pair)).?;
+    try std.testing.expectEqual(total, before.uses);
+    try std.testing.expectEqual(total, before.unchecked);
+    try owner.releaseExposure(first, true);
+    const after = (try owner.exposure(first.subject(), pair)).?;
+    try std.testing.expectEqual(total, after.uses);
+    try std.testing.expectEqual(fixed +| (pending - 1), after.unchecked);
+    try std.testing.expectEqual(1, after.first);
+    try std.testing.expectEqual(if (pending == 1) @as(u64, 1) else pending + 1, after.last);
+}
+
+test "native_certification. shared publications survive saturated aggregate deduplication" {
+    const limit = std.math.maxInt(u64);
+    try saturatedCopy(true, limit, 1);
+    try saturatedCopy(false, limit - 1, 2);
+}
+
+test "native_certification. shared publications retain exact counts up to saturation" {
+    try saturatedCopy(true, 3, 1);
+    try saturatedCopy(false, std.math.maxInt(u64) - 2, 2);
+}
+
+test "native_certification. growth on both sides preserves inherited replay membership" {
+    try ForkHistory.both_grew.exercise(true, false);
+    try ForkHistory.both_grew.exercise(false, true);
+}
+
+test "native_certification. credited growth keeps independent replay links" {
+    try ForkHistory.credited_growth.exercise(true, true);
+    try ForkHistory.credited_growth.exercise(false, false);
+}
+
+test "native_certification. a newer key inside a mixed range stays on the root" {
+    try ForkHistory.later_key.exercise(true, true);
+    try ForkHistory.later_fixed.exercise(false, false);
+}
+
+test "native_certification. retired mixed endpoints exclude the next root key" {
+    try ForkHistory.retired_edges.exercise(true, false);
+    try ForkHistory.retired_edges.exercise(false, true);
+}
 
 test "native_certification. inherited links survive fixed growth past activation" {
     try ForkHistory.straddled.exercise(true, false);

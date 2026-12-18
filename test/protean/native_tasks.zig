@@ -13137,6 +13137,44 @@ fn expectHostFallbacks(
     try std.testing.expectEqualStrings(expected, try native.json.text(fallbacks));
 }
 
+fn fencedFallback(strict: bool, convert: bool, closing: bool) !void {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fairRealizationOwner(&fixture, .direct);
+    const witness = fixture.launch.witness();
+    witness.require(strict);
+    defer witness.require(false);
+    _ = try directYielder(&fixture, "fenced-fallback");
+    if (convert) try witness.convertUndeclared(fixture.service.active.?.driver.root);
+    fixture.namespace.fence();
+    const Lifecycle = native.testing.lifecycle.Operations(FairTypes, @TypeOf(fixture.service));
+    const result = if (closing)
+        Lifecycle.release(&fixture.service, fixture.frame, .close)
+    else
+        Lifecycle.retireAll(&fixture.service, fixture.frame);
+    if (strict and convert) {
+        try std.testing.expectError(error.UndeclaredRealizationFallback, result);
+        try std.testing.expect(fixture.service.active.?.driver.live());
+        try std.testing.expectEqual(0, witness.fallbacks());
+        return;
+    }
+    try result;
+    try std.testing.expectEqual(@as(u64, @intFromBool(convert)), witness.fallbacks());
+    try std.testing.expect(fixture.service.active == null);
+}
+
+test "undeclared core-only fallback: fenced retirement observes undeclared root conversion" {
+    try law(fencedFallback(true, true, false));
+}
+
+test "undeclared core-only fallback: fenced closing counts a root conversion exactly once" {
+    try law(fencedFallback(false, true, true));
+}
+
+test "undeclared core-only fallback: fenced retirement accepts a root still at home" {
+    try law(fencedFallback(true, false, false));
+}
+
 fn crossTaskFallback(strict: bool) !void {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();

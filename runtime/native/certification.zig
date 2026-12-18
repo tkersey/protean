@@ -2310,6 +2310,7 @@ pub const Owner = struct {
         switch (access) {
             .busy => return null,
             .exchange => |exchange| try self.surrenderJob(exchange),
+            .replace => try self.dropSelection(subject.task),
             .free => {},
         }
         var chosen = window.row;
@@ -2475,7 +2476,7 @@ pub const Owner = struct {
     }
 
     const Exchange = struct { job: Job, stream: Stream };
-    const Access = union(enum) { free, busy, exchange: Exchange };
+    const Access = union(enum) { free, busy, replace, exchange: Exchange };
 
     fn accessRight(
         self: *Owner,
@@ -2507,7 +2508,7 @@ pub const Owner = struct {
         }
         const choice = try self.selection(value.task) orelse return error.CorruptState;
         if (!contracts.eql(choice.key, value.outstanding)) return error.CorruptState;
-        return if (try self.live(value.task, choice)) .busy else .free;
+        return if (try self.live(value.task, choice)) .busy else .replace;
     }
 
     fn surrenderJob(self: *Owner, exchange: Exchange) !void {
@@ -3556,9 +3557,9 @@ pub const Owner = struct {
             for (&copy.pending) |*entry| {
                 if (entry.revision < prefix.first or entry.revision > prefix.last) entry.* = .{};
             }
-            const keys = copy.range().count;
-            if (keys > prefix.count) return error.CorruptState;
-            const remaining = prefix.count - keys;
+            const keyed = copy.range();
+            if (keyed.count > prefix.count) return error.CorruptState;
+            const remaining = prefix.count - keyed.count;
             const fixed = source.fixed;
             var shared: u64 = 0;
             if (remaining != 0 and fixed.count != 0 and
@@ -3568,6 +3569,12 @@ pub const Owner = struct {
                     @min(remaining, fixed.count)
                 else
                     @max(1, remaining -| retired);
+                var missing: u64 = 0;
+                if (fixed.first > prefix.first and
+                    (keyed.count == 0 or keyed.first > prefix.first)) missing += 1;
+                if (fixed.last < prefix.last and
+                    (keyed.count == 0 or keyed.last < prefix.last)) missing += 1;
+                shared = @min(shared, remaining -| missing);
                 if (shared > fixed.count) return error.CorruptState;
                 copy.fixed = .{
                     .count = shared,
@@ -3576,12 +3583,12 @@ pub const Owner = struct {
                 };
             }
             if (remaining > shared) {
-                const keyed = copy.range();
                 copy.fixed = prefix;
                 copy.fixed.count = remaining;
                 if (remaining == 1 and keyed.count != 0) {
-                    if (keyed.first > prefix.first) copy.fixed.last = prefix.first;
-                    if (keyed.last < prefix.last) copy.fixed.first = prefix.last;
+                    if (keyed.first > prefix.first) {
+                        copy.fixed.last = prefix.first;
+                    } else if (keyed.last < prefix.last) copy.fixed.first = prefix.last;
                 }
             }
             if (!contracts.eql(copy.range(), prefix)) return error.CorruptState;
@@ -3596,7 +3603,13 @@ pub const Owner = struct {
             legacy: bool,
         ) !LegacyCoverage {
             const window = try taggedWindow(store, root);
-            const carried = try inheritedWindow(window, copy.range(), root.uses -| root.unchecked);
+            var source = window;
+            if (try activationRevision(store, copy)) |cut| {
+                for (&source.pending) |*entry| {
+                    if (entry.revision > cut) entry.* = .{};
+                }
+            }
+            const carried = try inheritedWindow(source, copy.range(), root.uses -| root.unchecked);
             var shared = LegacyCoverage{
                 .rows = .{
                     .{ .value = root, .window = window },
@@ -3922,13 +3935,30 @@ pub const Owner = struct {
                 if (candidate.fixed.first > last) candidate.fixed = prior.fixed;
                 return inheritedWindow(candidate, fixed, root.uses -| root.unchecked);
             }
-            if (candidate.fixed.first < fixed.first or candidate.fixed.last > last)
+            var shared = candidate.fixed.count;
+            if (candidate.fixed.first < fixed.first or candidate.fixed.first > last) {
                 candidate.fixed = prior.fixed;
+                shared = prior.fixed.count;
+            } else if (candidate.fixed.last > last) {
+                const original = candidate.fixed;
+                candidate.fixed = .{};
+                const remaining = inherited -| candidate.range().count;
+                const minimum = remaining -| (root.uses -| root.unchecked);
+                shared = @max(1, prior.fixed.count, minimum);
+                if (activation != null and shared <= remaining and shared < original.count) {
+                    candidate.fixed = .{
+                        .count = remaining,
+                        .first = original.first,
+                        .last = if (remaining == 1) original.first else last,
+                    };
+                } else {
+                    candidate.fixed = prior.fixed;
+                    shared = prior.fixed.count;
+                }
+            }
             const range = candidate.range();
-            if (range.count != inherited) return fallback;
-            if (covers(fixed, range))
-                return .{ .window = candidate, .shared = candidate.fixed.count };
-            return fallback;
+            if (range.count != inherited or !covers(fixed, range)) return fallback;
+            return .{ .window = candidate, .shared = shared };
         }
 
         fn link(
@@ -4161,25 +4191,26 @@ pub const Owner = struct {
                 if (entry.key.empty()) continue;
                 if (try peer.contains(entry.key, entry.revision)) linked = true;
             }
+            var distinct: u64 = 0;
             for (row.window.pending) |entry| {
-                if (entry.key.empty() or !try window.contains(entry.key, entry.revision)) continue;
-                value.uses -= 1;
-                linked = true;
+                if (entry.key.empty()) continue;
+                if (try window.contains(entry.key, entry.revision)) {
+                    linked = true;
+                } else distinct += 1;
             }
             if (linked and local.inherited >= row.window.fixed.count and
                 covers(window.fixed, row.window.fixed))
             {
-                value.uses -= row.window.fixed.count;
                 row.window.fixed = .{};
                 value.inherited = 0;
             }
+            value.uses = local.uses +| distinct +| row.window.fixed.count;
             row.window.fixed.include(window.fixed);
             var common: u64 = 0;
             for (window.pending) |entry| {
                 if (entry.key.empty()) continue;
                 common += try track(store, value.*, &row.window, entry.key, entry.revision, peer);
             }
-            value.uses +|= local.uses;
             value.inherited +|= local.inherited;
             if (local.suspect != 0) {
                 value.suspect = local.suspect;
