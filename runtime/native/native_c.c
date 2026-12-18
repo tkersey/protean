@@ -65,7 +65,6 @@ void protean_native_signals_end(void) {
     signals_active = 0;
 }
 
-/* Only tests set refused, to make the platform's full-sync primitive fail. */
 #ifdef __APPLE__
 int protean_native_full_sync(int fd, int refused) {
     int flushed = -1;

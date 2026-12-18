@@ -27722,6 +27722,8 @@ const GuardRestartFence = struct {
     var owner: ?*native.certification.Owner = null;
     var pair: ?kosmos.Diagnostics.Certification.Pair = null;
     var fired = false;
+    var site: enum { none, advance, pump } = .none;
+    var transient = false;
 
     fn fence() anyerror!void {
         const current = owner orelse return;
@@ -27729,6 +27731,11 @@ const GuardRestartFence = struct {
         current.namespace.fences.committed.?.commit(target);
         current.probe.releasing = null;
         fired = true;
+        if (site != .none) native.evaluator.kosmosRefusals().* = .{
+            .site = if (site == .advance) .advance else .pump,
+            .err = if (transient) error.OutOfMemory else error.InvalidInput,
+            .times = 1,
+        };
     }
 };
 
@@ -27812,6 +27819,23 @@ fn verifyGuardedRestartFloor(
     try pumpQuantum(service, a, task, id, "gf-restart", 1048576);
     try std.testing.expect(GuardRestartFence.fired);
     const after = (try service.workspaceWork(a, task, id)).value;
+    if (GuardRestartFence.site != .none) {
+        try std.testing.expectEqual(1, native.evaluator.kosmosRefusals().fired);
+        try std.testing.expectEqual(null, after.guard.?.reference_operation);
+        try std.testing.expectEqual(before.guard.?.revision + 1, after.guard.?.revision);
+        try std.testing.expectEqual(before.execution_revision, after.execution_revision);
+        const candidate = before.guard.?.candidate_segment;
+        try std.testing.expectEqualDeep(candidate, after.guard.?.candidate_segment);
+        try std.testing.expect(after.floor.? >= prior_rev);
+        if (GuardRestartFence.transient) {
+            try std.testing.expectEqual(.transient, after.cut.?.class.?);
+            try std.testing.expectEqual(null, after.blocker);
+        } else {
+            try std.testing.expectEqual(.deterministic, after.cut.?.class.?);
+            try std.testing.expectEqual(.publication_refused, after.blocker.?);
+        }
+        return service.validateWorkspace(a, task);
+    }
     const ref_op = after.guard.?.reference_operation orelse return error.MissingReference;
     const cap_bytes = try service.namespace.store.object(a, ref_op.capsule, null);
     var cap = try contracts.decodeOwned(kosmos.Capsule.Envelope, a, cap_bytes);
@@ -27831,6 +27855,19 @@ fn verifyGuardedRestartFloor(
 }
 
 test "workspace commands guarded work raises floor from guard reference on fenced restart" {
+    try withContextOwner(guardedFencedRestartFloor);
+    try refusedGuardRestart(true, false);
+    try refusedGuardRestart(false, true);
+}
+
+fn refusedGuardRestart(advance: bool, transient: bool) !void {
+    GuardRestartFence.site = if (advance) .advance else .pump;
+    GuardRestartFence.transient = transient;
+    defer {
+        GuardRestartFence.site = .none;
+        GuardRestartFence.transient = false;
+        native.evaluator.kosmosRefusals().* = .{};
+    }
     try withContextOwner(guardedFencedRestartFloor);
 }
 

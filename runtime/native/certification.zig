@@ -414,6 +414,11 @@ pub const ExposureWindow = extern struct {
     fn append(self: *ExposureWindow, key: Id, revision: u64) !bool {
         if (key.empty()) return error.CorruptState;
         for (&self.pending) |*entry| {
+            if (!contracts.eql(entry.key, key)) continue;
+            if (entry.revision != revision) return error.CorruptState;
+            return true;
+        }
+        for (&self.pending) |*entry| {
             if (!entry.key.empty()) continue;
             entry.* = .{ .key = key, .revision = revision };
             return true;
@@ -422,13 +427,14 @@ pub const ExposureWindow = extern struct {
     }
 
     fn release(self: *ExposureWindow, job: Job) !bool {
+        var removed = false;
         for (&self.pending) |*entry| {
             if (!contracts.eql(entry.key, job.key)) continue;
             if (entry.revision != job.revision) return error.CorruptState;
             entry.* = .{};
-            return true;
+            removed = true;
         }
-        return false;
+        return removed;
     }
 
     fn active(self: *const ExposureWindow) bool {
@@ -3476,23 +3482,32 @@ pub const Owner = struct {
             return try split(store, value, window);
         }
 
+        fn priorRootSlots(value: Exposure) u64 {
+            if (value.has_work == 0 or value.inherited == 0) return 0;
+            if (value.uses == std.math.maxInt(u64)) return value.uses;
+            return value.inherited +| (value.uses -| value.unchecked);
+        }
+
+        fn restored(value: Exposure) Exposure {
+            var row = value;
+            row.inherited = @min(row.inherited, row.unchecked);
+            return row;
+        }
+
         fn split(store: *Store, value: Exposure, window: ExposureWindow) !?LegacyCoverage {
             var original = Row{ .value = value, .window = window };
             var copy = Row{ .value = value, .window = .{ .fixed = window.fixed } };
             copy.value.has_work = 1 - value.has_work;
-            const copied = value.inherited > window.fixed.count;
-            if (copied) original.value.inherited = window.fixed.count;
+            original.value.inherited = @min(value.inherited, window.fixed.count);
+            const possible = priorRootSlots(value);
             var assigned: u64 = 0;
-            for (&original.window.pending) |*entry| {
+            for (&original.window.pending, 0..) |*entry, slot| {
                 if (entry.key.empty()) continue;
-                if (copied) {
-                    try copy.window.track(entry.key, entry.revision);
-                    continue;
-                }
                 if (try recorded(store, value, entry.*)) |job| {
                     if (exposureMatches(value, job.subject())) continue;
                     if (exposureMatches(copy.value, job.subject())) {
                         try copy.window.track(entry.key, entry.revision);
+                        if (slot < possible) continue;
                         entry.* = .{};
                         assigned += 1;
                         continue;
@@ -3502,7 +3517,7 @@ pub const Owner = struct {
             }
             if (value.uses < assigned) return error.CorruptState;
             if (value.uses != std.math.maxInt(u64)) original.value.uses -= assigned;
-            if (!copied and value.inherited == 0 and original.value.uses == 1) {
+            if (value.inherited == 0 and original.value.uses == 1) {
                 copy.window.fixed = .{};
                 for (&copy.window.pending) |*slot| {
                     if (slot.key.empty()) continue;
@@ -3587,7 +3602,7 @@ pub const Owner = struct {
         const bytes = try store.certification(self.allocator, kind, &id) orelse return null;
         defer self.allocator.free(bytes);
         const value = try decode(Exposure, bytes);
-        return if (exposureMatches(value, subject)) value else null;
+        return if (exposureMatches(value, subject)) LegacyCoverage.restored(value) else null;
     }
 
     pub fn exposure(self: *Owner, subject: Subject, pair: Pair) !?Exposure {
@@ -3802,7 +3817,11 @@ pub const Owner = struct {
             if (std.mem.eql(u8, id, &old)) {
                 for (projected.rows) |row| try list.append(a, row.value);
             }
-        } else try list.append(a, value);
+        } else {
+            const old = legacyExposureId(value.subject(), pair);
+            const legacy = std.mem.eql(u8, id, &old);
+            try list.append(a, if (legacy) LegacyCoverage.restored(value) else value);
+        }
     }
 
     fn taskExposures(self: *Owner, task: state.TaskId, pending: ?Code) ![]Exposure {
@@ -4781,12 +4800,43 @@ pub const Owner = struct {
     }
 
     pub fn suspects(self: *Owner, a: std.mem.Allocator) ![]Exposure {
-        const rows = try self.namespace.store.certifications(a, @backingInt(Kind.suspect));
-        defer free(a, rows);
-        const list = try a.alloc(Exposure, rows.len);
-        errdefer a.free(list);
-        for (rows, list) |row, *value| value.* = try decode(Exposure, row);
-        return list;
+        var list: std.ArrayList(Exposure) = .empty;
+        errdefer list.deinit(a);
+        _ = try self.suspectRows(a, &list, std.math.maxInt(usize));
+        return list.toOwnedSlice(a);
+    }
+
+    fn suspectRows(
+        self: *Owner,
+        a: std.mem.Allocator,
+        samples: ?*std.ArrayList(Exposure),
+        limit: usize,
+    ) !u64 {
+        const store = &self.namespace.store;
+        var query = try store.database.prepare(
+            "SELECT id,body FROM certification WHERE kind=? ORDER BY id",
+            &.{.{ .integer = @backingInt(Kind.suspect) }},
+        );
+        defer query.deinit();
+        var total: u64 = 0;
+        while (try query.step() == .row) {
+            const value = try decode(Exposure, try query.bytes(1));
+            const pair = value.pair.toPair();
+            if (try LegacyCoverage.get(store, value.subject(), pair)) |shared| {
+                const old = legacyExposureId(value.subject(), pair);
+                const legacy = std.mem.eql(u8, try query.bytes(0), &old);
+                if (!legacy and shared.rows[0].value.suspect != 0) continue;
+                for (shared.rows) |row| {
+                    if (row.value.suspect == 0) continue;
+                    total += 1;
+                    if (samples) |list| if (list.items.len < limit) try list.append(a, row.value);
+                }
+            } else {
+                total += 1;
+                if (samples) |list| if (list.items.len < limit) try list.append(a, value);
+            }
+        }
+        return total;
     }
 
     pub fn suspected(self: *Owner, subject: Subject) !bool {
@@ -4885,14 +4935,8 @@ pub const Owner = struct {
         const total = result.publications +| result.base_publications;
         result.t_share_permille = if (total == 0) 0 else result.publications *| 1000 / total;
         try self.rights(&result);
-        var exposed = try store.certificationRows(@backingInt(Kind.suspect));
-        defer exposed.deinit();
-        while (try exposed.step() == .row) {
-            const value = try decode(Exposure, try exposed.bytes(0));
-            result.suspects += 1;
-            if (samples) |out| if (out.suspects.items.len < report_limit)
-                try out.suspects.append(a, value);
-        }
+        const list = if (samples) |out| &out.suspects else null;
+        result.suspects = try self.suspectRows(a, list, report_limit);
         return result;
     }
 

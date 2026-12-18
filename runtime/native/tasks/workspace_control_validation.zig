@@ -778,8 +778,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     }
                 }
 
+                fn clearedReference(ctx: *@This(), before: state.WorkPublication) !bool {
+                    var previous = before.guard orelse return false;
+                    const reference = previous.reference_operation orelse return false;
+                    const current = ctx.item.guard orelse return false;
+                    if (current.reference_operation != null or before.outer_operation != null or
+                        ctx.item.outer_operation != null) return false;
+                    previous.reference_operation = null;
+                    previous.revision = current.revision;
+                    if (!contracts.eql(previous, current)) return false;
+                    return Refusals.fencedOperation(ctx.self, reference);
+                }
+
                 fn held(ctx: *@This(), before: state.WorkPublication) !bool {
-                    if (ctx.guarded_progress) return false;
+                    if (ctx.guarded_progress) {
+                        if (ctx.actual.blocker != null and
+                            ctx.actual.blocker != .publication_refused) return false;
+                        if (!try ctx.clearedReference(before)) return false;
+                    }
                     if (ctx.actual.blocker == null or
                         (!state.Blocker.held(ctx.actual.blocker) and
                             ctx.actual.blocker == before.control.blocker))
