@@ -186,23 +186,33 @@ pub fn matchAttemptRecord(
     key: Certification.Key,
     pair: Certification.Pair,
 ) bool {
+    return recordBinding(record, key, pair) == .matched;
+}
+
+fn recordBinding(
+    record: []const u8,
+    key: Certification.Key,
+    pair: Certification.Pair,
+) enum { invalid, base, matched } {
     var reader: data.wire.Reader = .{ .input = record };
-    const contract_len = reader.natural() catch return false;
-    const contract = reader.take(contract_len) catch return false;
-    if (!std.mem.eql(u8, contract, "kosmos.certification/5")) return false;
-    const issuer = reader.fixed(u64) catch return false;
-    const sequence = reader.fixed(u64) catch return false;
-    if (issuer != key.issuer or sequence != key.sequence) return false;
-    const artifact = reader.take(32) catch return false;
-    if (!std.mem.eql(u8, artifact, &pair.artifact)) return false;
-    const has_pair = reader.natural() catch return false;
-    if (has_pair != 1) return false;
-    const pair_artifact = reader.take(32) catch return false;
-    const pair_compiler = reader.take(32) catch return false;
-    const pair_code = reader.take(32) catch return false;
-    return std.mem.eql(u8, pair_artifact, &pair.artifact) and
+    const contract_len = reader.natural() catch return .invalid;
+    const contract = reader.take(contract_len) catch return .invalid;
+    if (!std.mem.eql(u8, contract, "kosmos.certification/5")) return .invalid;
+    const issuer = reader.fixed(u64) catch return .invalid;
+    const sequence = reader.fixed(u64) catch return .invalid;
+    if (issuer != key.issuer or sequence != key.sequence) return .invalid;
+    const artifact = reader.take(32) catch return .invalid;
+    if (!std.mem.eql(u8, artifact, &pair.artifact)) return .invalid;
+    const has_pair = reader.natural() catch return .invalid;
+    if (has_pair == 0) return .base;
+    if (has_pair != 1) return .invalid;
+    const pair_artifact = reader.take(32) catch return .invalid;
+    const pair_compiler = reader.take(32) catch return .invalid;
+    const pair_code = reader.take(32) catch return .invalid;
+    if (std.mem.eql(u8, pair_artifact, &pair.artifact) and
         std.mem.eql(u8, pair_compiler, &pair.compiler) and
-        std.mem.eql(u8, pair_code, &pair.code);
+        std.mem.eql(u8, pair_code, &pair.code)) return .matched;
+    return .invalid;
 }
 
 pub const Attempt = struct {
@@ -343,6 +353,20 @@ const Armed = struct {
     slot: bool = false,
     contingent: bool = false,
     settled: bool = false,
+
+    fn capture(self: Armed, a: std.mem.Allocator, record: []u8) !?Attempt {
+        switch (recordBinding(record, self.key, self.pair)) {
+            .matched => return .{ .key = self.key, .pair = self.pair, .record = record },
+            .base => {
+                a.free(record);
+                return null;
+            },
+            .invalid => {
+                a.free(record);
+                return error.InvalidState;
+            },
+        }
+    }
 };
 pub const Unselected = struct { pair: Certification.Pair, reason: MissingCapture };
 pub const DropReport = struct {
@@ -1291,7 +1315,7 @@ pub const Driver = opaque {
             .refused => |refused| return .{ .refused = refused },
         };
         const armed = owner.attempt.armed;
-        return .{ .ok = .{ .key = armed.key, .pair = armed.pair, .record = record } };
+        return .{ .ok = try armed.capture(output, record) };
     }
     pub const Retained = struct {
         capsule: []const u8,
@@ -1699,12 +1723,12 @@ pub const Driver = opaque {
         var origin = resolved;
         const carried = owner.attempt.pair();
         const measured = owner.attempt == .dropped and owner.attempt.dropped.started;
-        const pair = if (carried == null or measured)
+        var pair = if (carried == null or measured)
             try self.executingPair(&origin)
         else
             carried;
         const settlement = if (Failure.of(origin.failure).settles())
-            try self.settle(pair, &origin)
+            try self.settle(&pair, &origin)
         else
             null;
         return .{
@@ -1728,12 +1752,12 @@ pub const Driver = opaque {
         const owner = self.storage();
         return Certification.executing(owner.host(), owner.resident);
     }
-    fn settle(self: *Driver, pair: ?Certification.Pair, origin: *kosmos.Resolved) !?Settlement {
+    fn settle(self: *Driver, pair: *?Certification.Pair, origin: *kosmos.Resolved) !?Settlement {
         const owner = self.storage();
         if (owner.owned == null) return null;
         switch (owner.attempt) {
             .none => {
-                const held = pair orelse return null;
+                const held = pair.* orelse return null;
                 return .{ .missing = .{ .pair = held, .reason = .evidence_unavailable } };
             },
             .handed => return null,
@@ -1743,7 +1767,7 @@ pub const Driver = opaque {
                     owner.attempt.dropped.held = false;
                 }
                 var omitted = owner.attempt.omission().?;
-                omitted.pair = pair orelse return null;
+                omitted.pair = pair.* orelse return null;
                 owner.attempt = .none;
                 return .{ .missing = omitted };
             },
@@ -1773,20 +1797,18 @@ pub const Driver = opaque {
                     };
                     return null;
                 };
-                owner.attempt = .none;
                 const bytes = record orelse {
-                    if (armed.slot)
-                        self.releaseSlot(armed.key)
-                    else
-                        try self.surrenderHeld(armed.pair, armed.key);
+                    try self.releaseUncaptured(armed);
                     return .{ .missing = .{ .pair = armed.pair, .reason = .evidence_unavailable } };
                 };
-                return .{ .captured = .{
-                    .key = armed.key,
-                    .pair = armed.pair,
-                    .record = bytes,
-                    .slot = armed.slot,
-                } };
+                var held = try armed.capture(owner.parent, bytes) orelse {
+                    try self.releaseUncaptured(armed);
+                    pair.* = null;
+                    return null;
+                };
+                owner.attempt = .none;
+                held.slot = armed.slot;
+                return .{ .captured = held };
             },
         }
     }
@@ -2102,6 +2124,13 @@ pub const Driver = opaque {
             return Certification.arm(successor.host(), successor.resident, held.key);
         try adoptCall(next, bytes);
     }
+    fn releaseUncaptured(self: *Driver, armed: Armed) !void {
+        self.storage().attempt = .none;
+        if (armed.slot)
+            self.releaseSlot(armed.key)
+        else
+            try self.surrenderHeld(armed.pair, armed.key);
+    }
     fn handed(self: *Driver, handover: ?kosmos.Evidence) !?Attempt {
         const owner = self.storage();
         const armed = switch (owner.attempt) {
@@ -2111,18 +2140,17 @@ pub const Driver = opaque {
                 return null;
             },
         };
-        const record = handover orelse {
-            owner.attempt = .none;
-            if (armed.slot)
-                self.releaseSlot(armed.key)
-            else
-                try self.surrenderHeld(armed.pair, armed.key);
+        const attempt = if (handover) |record| blk: {
+            std.debug.assert(contracts.eql(record.key, armed.key));
+            break :blk try armed.capture(owner.parent, record.record);
+        } else null;
+        if (attempt == null) {
+            try self.releaseUncaptured(armed);
             return null;
-        };
-        std.debug.assert(contracts.eql(record.key, armed.key));
+        }
         owner.attempt = .{ .handed = .{ .key = armed.key, .slot = armed.slot } };
         observeKey(armed.key, .hand);
-        return .{ .key = armed.key, .pair = armed.pair, .record = record.record };
+        return attempt;
     }
     fn certified(self: *Driver, handover: ?kosmos.Evidence) !?Certified {
         const owner = self.storage();
@@ -5144,4 +5172,72 @@ test "E4 driver deferred adopt reports open slot and root realize rejects armed 
         .publish = Reject.publish,
     }));
     try std.testing.expectEqual(.program, root.storage().origin);
+}
+
+test "a reference started before attachment never retains a plan as executed evidence" {
+    try baseCapture(.retain);
+}
+
+test "publishing the base reference never hands a planned pair to the certifier" {
+    try baseCapture(.publish);
+}
+
+test "refusing the base reference never settles a planned pair" {
+    try baseCapture(.refuse);
+}
+
+fn baseCapture(action: enum { retain, publish, refuse }) !void {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .direct);
+    defer launched.close() catch |err|
+        std.debug.panic("base close: {s}", .{@errorName(err)});
+    const program = launched.roots.storage().program;
+    const host = program.storage().host;
+    var capture: CountedCapture = .{};
+    const owned: Owned = .{
+        .certifier = capture.certifier(),
+        .subject = .{ .task = @splat(3) },
+        .revision = 1,
+    };
+    const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
+    const driver = try Driver.startReference(a, program, instance, .{ .certified = owned });
+    defer driver.destroy() catch |err|
+        std.debug.panic("base destroy: {s}", .{@errorName(err)});
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err|
+        std.debug.panic("base detach: {s}", .{@errorName(err)});
+    defer driver.discard() catch |err|
+        std.debug.panic("base discard: {s}", .{@errorName(err)});
+    try std.testing.expect(try driver.pairOf() != null);
+    if (action == .refuse) {
+        const outcome = try driver.publish(a, .{ .reply = "unexpected" }, 256);
+        try std.testing.expect(outcome == .refused);
+        try std.testing.expect(outcome.refused.settles());
+        defer if (outcome.refused.settlement) |held| {
+            if (held == .captured) a.free(held.captured.record);
+        };
+        try std.testing.expectEqual(null, outcome.refused.settlement);
+        try std.testing.expectEqual(null, outcome.refused.pair);
+    } else if (action == .publish) {
+        const published = try driver.drive(a, .none, 256);
+        defer a.free(published.outcome);
+        try std.testing.expectEqual(null, published.certified);
+    } else {
+        _ = try (try driver.beginAdvance(.none, 256)).value();
+        try std.testing.expect(!try driver.rewritten());
+        const saved = try (try driver.retainOperation(a, .{
+            .execution = @splat(1),
+            .custody = @splat(2),
+            .publication = null,
+        })).value();
+        defer saved.deinit(a);
+        if (saved.attempt()) |copy| {
+            try std.testing.expect(matchAttemptRecord(copy.record, copy.key, copy.pair));
+        }
+        try std.testing.expectEqual(null, saved.evidence);
+        return;
+    }
+    try std.testing.expectEqual(1, capture.surrendered);
+    try std.testing.expectEqual(1, capture.released);
 }

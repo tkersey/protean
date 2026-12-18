@@ -380,6 +380,14 @@ pub const Unchecked = extern struct {
         self.count +|= other.count;
     }
 
+    fn extendsRange(self: Unchecked, previous: Unchecked) bool {
+        if (previous.count == 0 or previous.first > previous.last) return false;
+        if (self.first > previous.first or self.last < previous.last) return false;
+        if (self.count <= previous.count) return false;
+        const added = self.count - previous.count;
+        return added >= 2 or self.first == previous.first or self.last == previous.last;
+    }
+
     pub fn add(self: *Unchecked, revision: u64) void {
         self.include(.{ .count = 1, .first = revision, .last = revision });
     }
@@ -3454,7 +3462,10 @@ pub const Owner = struct {
     ) !?Exposure {
         const suffix = @sizeOf(state.Digest) + @sizeOf(Code);
         if (id.len != task.len + suffix) return error.CorruptState;
+        const pending = window.range();
+        if (!window.active()) return error.CorruptState;
         var matched: ?Exposure = null;
+        var subsumed = false;
         var shadowed = false;
         for (0..2) |tag| {
             const key = task ++ [1]u8{@intCast(tag)} ++ id[task.len..][0..suffix].*;
@@ -3470,12 +3481,15 @@ pub const Owner = struct {
             if (try self.body(.exposure_window, &key, self.allocator)) |current| {
                 self.allocator.free(current);
                 shadowed = true;
-            } else if (contracts.eql(window.range(), value.range())) {
-                if (matched != null) return error.CorruptState;
+            } else if (contracts.eql(pending, value.range())) {
+                if (matched != null or subsumed) return error.CorruptState;
                 matched = value;
+            } else if (value.range().extendsRange(pending)) {
+                if (matched != null or subsumed) return error.CorruptState;
+                subsumed = true;
             }
         }
-        if (matched == null and !shadowed) return error.CorruptState;
+        if (matched == null and !shadowed and !subsumed) return error.CorruptState;
         return matched;
     }
 

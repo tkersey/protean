@@ -381,7 +381,8 @@ fn parkedRoot(a: std.mem.Allocator, store: *storage.Store, task: state.TaskId) !
         &.{.{ .blob = &task }},
     );
     defer query.deinit();
-    var child_revision: ?u64 = null;
+    const ChildBlock = @import("turn_verdict.zig").ChildBlock;
+    var child: ?ChildBlock = null;
     while (try query.step() == .row) {
         var row = try contracts.decodeBorrowed(state.Event, a, try query.bytes(0));
         defer row.deinit();
@@ -389,14 +390,17 @@ fn parkedRoot(a: std.mem.Allocator, store: *storage.Store, task: state.TaskId) !
         if (event.root_publication != null or event.kind == .resumed) return false;
         if (event.kind == .blocked) switch (try event.block(a)) {
             .root => return rootHeld(event.data.bytes),
-            .refusal => if (child_revision != event.revision) return false,
+            .refusal => {
+                const detail = storage.digest(event.data.bytes);
+                if (!ChildBlock.matches(child, event.revision, detail)) return false;
+            },
             .cleanup => |id| {
                 const body = try store.recordBytes(a, "controller_residual", id, task) orelse
                     return false;
                 a.free(body);
             },
         };
-        child_revision = event.childBlockRevision();
+        child = try ChildBlock.read(a, store, event.*);
     }
     return false;
 }

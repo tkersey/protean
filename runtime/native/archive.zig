@@ -1,6 +1,7 @@
 const std = @import("std");
 const contracts = @import("protean_contracts");
 const state = @import("state.zig");
+const ChildBlock = @import("tasks/turn_verdict.zig").ChildBlock;
 const occurrence = @import("occurrence.zig");
 const storage = @import("store.zig");
 const values = @import("values.zig");
@@ -908,7 +909,7 @@ const Inspection = struct {
     last_nonterminal_revision: u64 = 0,
     terminal: ?EventPosition = null,
     nonterminal_event: bool = false,
-    pending_refusal: bool = false,
+    pending_refusal: ?state.Digest = null,
     questions: RecordEvents,
     settlements: RecordEvents,
     event_next: u64,
@@ -1267,7 +1268,7 @@ const Inspection = struct {
     fn inspectEvents(self: *Inspection) !void {
         var root_history: state.RootHistory = .init(self.value);
         for (self.archive.events.items) |row| try self.inspectEvent(row, &root_history);
-        if (self.pending_refusal) try self.rootEvent();
+        if (self.pending_refusal != null) try self.rootEvent();
         if (self.event_next - 1 != self.value.event_high) return error.CorruptState;
         try root_history.finish(self.value);
     }
@@ -1333,9 +1334,10 @@ const Inspection = struct {
         self.nonterminal_event = true;
     }
     fn eventPosition(self: *Inspection, event: state.Event, position: EventPosition) !void {
-        if (self.pending_refusal) {
-            if (event.childBlockRevision() != self.event_revision) try self.rootEvent();
-            self.pending_refusal = false;
+        if (self.pending_refusal) |detail| {
+            const child = try ChildBlock.read(self.store.allocator, self.store, event);
+            if (!ChildBlock.matches(child, self.event_revision, detail)) try self.rootEvent();
+            self.pending_refusal = null;
         }
         switch (event.kind) {
             .completed, .failed, .cancelled => {
@@ -1353,7 +1355,7 @@ const Inspection = struct {
             => {},
             .blocked => switch (try event.block(self.store.allocator)) {
                 .root => try self.rootEvent(),
-                .refusal => self.pending_refusal = true,
+                .refusal => self.pending_refusal = storage.digest(event.data.bytes),
                 .cleanup => |id| {
                     if (record(self.archive, .controller_residual, id) == null)
                         return error.InvalidArchive;

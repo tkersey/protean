@@ -286,7 +286,11 @@ fn expectNormalized(expected: P.Result, actual: P.Result) !void {
 }
 
 fn start(program: data.activation.Program, value: Input) !kosmos_invocation.Outcome {
-    const bytes = try contracts.encodeOwned(Input, allocator, value);
+    return runModel(program, value);
+}
+
+fn runModel(program: data.activation.Program, value: anytype) !kosmos_invocation.Outcome {
+    const bytes = try contracts.encodeOwned(@TypeOf(value), allocator, value);
     defer allocator.free(bytes);
     const invocation_image_0 = try allocator.alloc(
         u8,
@@ -484,6 +488,65 @@ test "model responder rejects forged names variants ordinals and a later caller 
         var observed = try finish(P.Interpretation, compiled.program, parked, result(&.{item}));
         defer observed.deinit();
         try std.testing.expectEqual(expected, observed.value.rejected);
+    }
+}
+
+fn interpretCalls(
+    comptime T: type,
+    program: data.activation.Program,
+    items: []const P.OutputItem,
+    policy: model.Selection,
+) !contracts.Decoded(T) {
+    const Args = struct { result: P.Result, offered: [2]bool, policy: model.Selection };
+    var outcome = try runModel(program, Args{
+        .result = result(items),
+        .offered = .{ true, false },
+        .policy = policy,
+    });
+    defer outcome.deinit();
+    try std.testing.expect(outcome.record == .completed);
+    return contracts.decodeOwned(T, allocator, outcome.record.completed);
+}
+
+test "direct model interpreters enforce selection bounds and preserve an allowed empty batch" {
+    const items = [_]P.OutputItem{ call(.choose, 42), call(.choose, 73) };
+    inline for (.{ P.Interpretation, P.BatchInterpretation }) |T| {
+        var b = source.Builder.init(allocator);
+        defer b.deinit();
+        var registry = protean.admission.Registry.init(b.allocator());
+        defer registry.deinit();
+        const c = try protean.Context.init(&b, &registry);
+        const entry = if (T == P.Interpretation) try P.interpreter(c) else try P.interpretAll(c);
+        const module = try c.author.module(entry, try c.schema(void));
+        try protean.admission.verify(allocator, module, &registry);
+        var compiled = try horos.program.compile(allocator, module);
+        defer compiled.deinit();
+        if (T == P.Interpretation) {
+            var valid = try interpretCalls(T, compiled.program, items[0..1], single);
+            defer valid.deinit();
+            try std.testing.expectEqual(42, valid.value.accepted.choose.value);
+            var many = try interpretCalls(T, compiled.program, &items, single);
+            defer many.deinit();
+            try std.testing.expectEqual(.multiple_calls, many.value.rejected);
+            var policy = try interpretCalls(T, compiled.program, &items, batch);
+            defer policy.deinit();
+            try std.testing.expectEqual(.non_single_policy, policy.value.rejected);
+        } else {
+            var selection = batch;
+            selection.minimum_calls = 5;
+            var inverted = try interpretCalls(T, compiled.program, &items, selection);
+            defer inverted.deinit();
+            try std.testing.expectEqual(.invalid_selection, inverted.value.rejected);
+            selection.minimum_calls = 0;
+            selection.maximum_calls = 9;
+            var excess = try interpretCalls(T, compiled.program, &items, selection);
+            defer excess.deinit();
+            try std.testing.expectEqual(.invalid_selection, excess.value.rejected);
+            selection.maximum_calls = batch.maximum_calls;
+            var empty = try interpretCalls(T, compiled.program, &.{}, selection);
+            defer empty.deinit();
+            try std.testing.expectEqual(0, empty.value.accepted.len);
+        }
     }
 }
 

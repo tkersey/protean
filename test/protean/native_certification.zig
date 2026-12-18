@@ -3551,6 +3551,8 @@ fn blockAgain(
     var root = try ns.store.decodedTask(a, task);
     defer root.deinit();
     var value = root.value;
+    value.blocker = .denied;
+    value.schedule = .parked;
     value.revision += 1;
     value.event_high += 1;
     try ns.store.begin();
@@ -6777,11 +6779,26 @@ test "native_certification. a private staged workspace trace compares capsule by
 
 test "native_certification. a refused cut request preserves the staged work hold" {
     for ([_]native.kosmos.Error{ error.OutOfMemory, error.InvalidState }) |failure| {
-        try refusedHeldCut(failure);
+        try refusedHeldCut(failure, false);
+        try refusedHeldCut(failure, true);
     }
 }
 
-fn refusedHeldCut(failure: native.kosmos.Error) !void {
+fn holdParent(service: anytype, a: std.mem.Allocator, task: [16]u8) !void {
+    const prior = (try service.task(a, task)).value;
+    try certification.request_stage.save(service.certifier.?, .{ .task = task }, .{
+        .revision = prior.execution_revision,
+        .control = @splat(23),
+        .control_revision = prior.revision,
+    }, service.roots.source(), .{
+        .checkpoint = "held checkpoint",
+        .outcome = try a.dupe(u8, "held request"),
+        .certified = .{ .pair = any_pair, .attempt = null },
+    }, null);
+    try blockAgain(service.namespace, a, task, "CertificationIncomplete");
+}
+
+fn refusedHeldCut(failure: native.kosmos.Error, parent_held: bool) !void {
     var owned: Owned = undefined;
     try owned.init(std.testing.allocator);
     defer owned.deinit();
@@ -6794,8 +6811,10 @@ fn refusedHeldCut(failure: native.kosmos.Error) !void {
     var service = try owned.service(&namespace);
     defer expectCleanup(service.close(owned.parent));
     const kind = @backingInt(certification.Kind.request_stage);
+    if (parent_held) try holdParent(&service, a, held.task);
+    try certification.request_stage.requireParked(a, &namespace.store, held.task);
     const before = try namespace.store.certifications(a, kind);
-    try std.testing.expectEqual(1, before.len);
+    try std.testing.expectEqual(@as(usize, 1) + @intFromBool(parent_held), before.len);
     evaluator.kosmos_refusals = .{ .err = failure, .site = .capsule, .times = 1 };
     defer evaluator.kosmos_refusals = .{};
     const reply = try service.workspaceCommand(a, "held-cut", held.task, .{
@@ -6817,6 +6836,7 @@ fn refusedHeldCut(failure: native.kosmos.Error) !void {
     try std.testing.expectEqual(held.first.blocker, after.blocker);
     try std.testing.expectEqual(1, after.cut.?.refusals);
     try std.testing.expectEqualDeep(before, try namespace.store.certifications(a, kind));
+    try certification.request_stage.requireParked(a, &namespace.store, held.task);
     try service.validateWorkspace(a, held.task);
     const path = try std.fmt.allocPrint(a, "{s}.after", .{owned.path});
     _ = try service.exportCheckpoint(a, held.task, path);
@@ -12460,6 +12480,90 @@ test "native_certification. an incomplete legacy comparison keeps later jobs rel
     }
 }
 
+fn accumulateLegacyUses(
+    namespace: *native.Namespace,
+    exposure: certification.Exposure,
+    revisions: []const u64,
+) !void {
+    const tag: u8 = @intCast(exposure.has_work);
+    const id = exposure.task ++ [1]u8{tag} ++ exposure.work ++ std.mem.asBytes(&exposure.pair).*;
+    var value = exposure;
+    value.uses += 1;
+    for (revisions) |revision| {
+        value.uses += 1;
+        value.unchecked += 1;
+        value.first = @min(value.first, revision);
+        value.last = @max(value.last, revision);
+    }
+    try namespace.store.putCertification(
+        @backingInt(certification.Kind.exposure),
+        &id,
+        std.mem.asBytes(&value),
+    );
+}
+
+test "native_certification. later fixed uses subsume a stale legacy window without replay credit" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var ns = try native.Namespace.open(a, std.testing.io, try fixture.path("later-fixed"));
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const pair: certification.Pair = .{
+        .artifact = @splat(0x41),
+        .compiler = @splat(0x42),
+        .code = @splat(0x43),
+    };
+    const later = [_][]const u64{ &.{6}, &.{4}, &.{ 3, 7 } };
+    for (0..9) |i| {
+        const work: ?[32]u8 = switch (i % 3) {
+            0 => null,
+            1 => @splat(0),
+            else => @splat(17),
+        };
+        const task: [16]u8 = @splat(@intCast(i + 1));
+        const subject: certification.Subject = .{ .task = task, .work = work };
+        const job: certification.Job = .{
+            .key = .{ .issuer = 11, .sequence = i + 1 },
+            .pair = .of(pair),
+            .task = task,
+            .has_work = @intFromBool(work != null),
+            .work = work orelse @splat(0),
+            .image = @splat(0x71),
+            .ordinal = 1,
+            .revision = 4,
+            .obligation = .probation,
+            .outcome = .publication,
+            .estimate = 1,
+            .bytes = 1,
+        };
+        try seedLegacyExposureWindow(&ns, subject, pair, job, .tagged_exposure);
+        try ns.store.begin();
+        defer ns.store.rollback();
+        const revisions = later[i / 3];
+        try accumulateLegacyUses(&ns, (try owner.exposure(subject, pair)).?, revisions);
+        const prior = (try owner.exposure(subject, pair)).?;
+        try owner.releaseExposure(job, true);
+        try std.testing.expectEqual(null, try owner.replayCopies(job));
+        try std.testing.expectEqualDeep(prior, (try owner.exposure(subject, pair)).?);
+        try owner.activateController(task, @splat(18), work orelse @splat(19));
+        const copy: certification.Subject = .{
+            .task = task,
+            .work = if (work == null) @splat(18) else null,
+        };
+        var value = (try owner.exposure(copy, pair)).?;
+        try std.testing.expectEqual(prior.unchecked, value.unchecked);
+        try std.testing.expectEqual(prior.first, value.first);
+        try std.testing.expectEqual(prior.last, value.last);
+        try owner.inheritExposure(copy, pair, &value, .{}, job);
+        try owner.releaseExposure(job, true);
+        try std.testing.expectEqual(prior.unchecked, (try owner.exposure(copy, pair)).?.unchecked);
+    }
+}
+
 test "native_certification. replay distinguishes split windows with the same legacy key" {
     const a = std.testing.allocator;
     var fixture: IdentityFixture = undefined;
@@ -12520,6 +12624,8 @@ test "native_certification. replay distinguishes split windows with the same leg
         try namespace.store.begin();
         const kind = @backingInt(certification.Kind.exposure_window);
         try namespace.store.deleteCertification(kind, &collision);
+        try std.testing.expectError(error.CorruptState, owner.releaseExposure(job, true));
+        try accumulateLegacyUses(&namespace, (try owner.exposure(other, pair)).?, &.{6});
         try std.testing.expectError(error.CorruptState, owner.releaseExposure(job, true));
     }
 }

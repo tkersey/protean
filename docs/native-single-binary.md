@@ -539,6 +539,11 @@ and doubles the grant required for the same step. A kill at a CPU limit the
 worker inherited below its grant closes the job as incomplete with reason
 `capture`, since a doubled grant cannot raise that limit.
 
+The host must be able to wait for replay workers and account for their CPU
+time. When the host ignores `SIGCHLD` or sets `SA_NOCLDWAIT`, the runtime
+leaves that choice intact and reports an operational failure before launching a
+worker. Replays cannot run until the host can reap its children.
+
 A background mandatory comparison, for a probation or a request hold, replays
 the whole capture under a 600-second CPU limit and a wall-clock watchdog of four
 limits. One rule decides what follows each replay, from its outcome and the
@@ -814,9 +819,11 @@ the driver stays lost and keeps its key and resident, the end is retried, and
 the namespace is fenced while the resident remains. A refusal is recorded in
 the same commit that removes its key from the turn's row. If that commit fails,
 the namespace is fenced, and the turn re-runs and is refused again after a
-restart. Every non-transient refusal and a third transient try block the
-subject with blocker `publication_refused` and a `blocked` event carrying
-`error`, `class` and `count`. While a refused root turn or controller boot
+restart. A non-transient refusal or every third transient refusal emits a
+`blocked` event carrying `error`, `class` and `count`. The subject parks with
+`publication_refused` unless a work's `request_cut` preserves its certification
+hold. In that case the work keeps its blocker and the refusal belongs to the
+work, leaving any root hold intact. While a refused root turn or controller boot
 blocks the task, `task.status` returns `refusal` with `error`, `class`, `count`
 and `reason`. Under unchanged premises, while the turn's certified pair is not
 fenced, `task.resume` then fails with `PublicationRefused` (-32012, the same
@@ -824,22 +831,25 @@ fenced, `task.resume` then fails with `PublicationRefused` (-32012, the same
 the reopen that reaches the limit. Its recovery is `cancel_or_change_premises`,
 or `change_premises` when a cancel of that subject would be refused. A work or
 residual `advance` is rejected with `PublicationRefused`, and a later commit
-clears the blocker. Each resume of a root, residual, work or boot turn in
-flight, and each cancel of a root turn in flight, counts a reopen. The eighth
+clears the blocker. Each resume of a root, residual or work turn in flight,
+and each cancel of a root turn in flight, counts a reopen. A preparing boot
+starts counting resumes only once it carries a refusal. The eighth
 blocks it with class `unclassified`. A suspension resets the count only when
 its capsule advances beyond the turn's recorded position. The outer revision
 must increase. If the position names a capsule, the provenance must also
 match and the guest revision must not decrease. Replaying earlier slices
-after a restart keeps the count. A boot restarts from scratch, so every
-reopen counts until the boot ends. A cancel
+after a restart keeps the count. A refused boot restarts from scratch, so
+each subsequent reopen counts until the boot ends. A cancel
 ends a root, residual or work turn that carries a refusal, including the cancel
 the owner issues to a residual when its task is cancelled. Its attempt key is
 decided, its commit advances the turn's execution revision, and the
 cancellation runs from the last committed checkpoint. A cancel is refused when
 the refused turn is itself a cancel; an owner-issued cancel refused this way is
 recorded once, as a task transition that advances the task's revision, and not
-retried until the residual or its premises change. The turn's commit, reject or
-restart, or a cancel that ends it, clears the record. A refusal of task
+retried until the residual or its premises change. Committing or abandoning
+the turn clears its record, as does a cancel that ends it. A denial or restart
+that preserves the turn keeps its record. A change of premises or a fence can
+lift the refusal without ending the turn. A refusal of task
 admission or work start fails that request with the refusal's `error`, `class`
 and `reason`, and blocks no row. A controller boot retries transient refusals
 as above and fails its succession with the reason on any other refusal. A guest

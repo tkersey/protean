@@ -350,7 +350,64 @@ fn progressed(record: state.CutRecord, at: state.CutAt) state.CutRecord {
 }
 
 pub const Moment = enum { refusal, reopen };
-pub const Blocked = struct { @"error": state.CutName, class: state.CutClass, count: u32 };
+pub const Blocked = struct {
+    @"error": state.CutName,
+    class: state.CutClass,
+    count: u32,
+
+    fn detail(blocked: Blocked, a: std.mem.Allocator) ![]u8 {
+        const err_json = try json.canonical(a, json.string(try blocked.@"error".text()));
+        defer a.free(err_json);
+        return std.fmt.allocPrint(
+            a,
+            "{{\"error\":{s},\"class\":\"{s}\",\"count\":\"{d}\"}}",
+            .{ err_json, @tagName(blocked.class), blocked.count },
+        );
+    }
+};
+
+pub const ChildBlock = struct {
+    revision: u64,
+    detail: ?state.Digest = null,
+
+    pub fn matches(child: ?ChildBlock, blocked_revision: u64, detail: state.Digest) bool {
+        const value = child orelse return false;
+        if (value.revision != blocked_revision) return false;
+        return if (value.detail) |expected| contracts.eql(expected, detail) else true;
+    }
+
+    pub fn read(a: std.mem.Allocator, store: *storage.Store, event: state.Event) !?ChildBlock {
+        if (event.childBlockRevision()) |rev| return .{ .revision = rev };
+        if (event.kind != .workspace_progress or event.workspace_publications.items.len != 1 or
+            event.subject_publications.items.len != 0) return null;
+        const work = event.workspace_publications.items[0];
+        if (!state.Blocker.certification(work.control.blocker)) return null;
+        const ref = event.workspace_command orelse return null;
+        const bytes = try store.object(a, ref, null);
+        defer a.free(bytes);
+        var command = try contracts.decodeBorrowed(workspace.PublicationCommand, a, bytes);
+        defer command.deinit();
+        if (command.value != .request_cut) return null;
+        const expected = command.value.request_cut.expected;
+        const id = try @import("../workspace_projection.zig").identity(expected.work, .work);
+        if (!contracts.eql(id, work.work) or expected.control_revision != work.control_revision or
+            expected.execution_revision != work.execution_revision) return null;
+        const snapshot = try store.objectReference(work.observation, null);
+        const body = try store.object(a, snapshot, null);
+        defer a.free(body);
+        var observed = try contracts.decodeBorrowed(workspace.WorkObservation, a, body);
+        defer observed.deinit();
+        const row = &observed.value.work;
+        if (!contracts.eql(row.id, id) or !contracts.eql(row.task, event.task) or
+            row.blocker != work.control.blocker) return null;
+        const facts: Facts = .{ .cancelling = false, .cancel = false };
+        const verdict = Verdict.validate(row.cut, facts, .refusal);
+        const held = verdict.blocked() orelse return null;
+        const detail = try held.detail(a);
+        defer a.free(detail);
+        return .{ .revision = event.revision, .detail = storage.digest(detail) };
+    }
+};
 
 pub const Facts = struct {
     cancelling: bool,
@@ -2091,13 +2148,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value: *state.Task,
             blocked: Blocked,
         ) !void {
-            const err_json = try json.canonical(a, json.string(try blocked.@"error".text()));
-            defer a.free(err_json);
-            const body = try std.fmt.allocPrint(
-                a,
-                "{{\"error\":{s},\"class\":\"{s}\",\"count\":\"{d}\"}}",
-                .{ err_json, @tagName(blocked.class), blocked.count },
-            );
+            const body = try blocked.detail(a);
             defer a.free(body);
             try Records.event(self, value, .blocked, body);
         }
