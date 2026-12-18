@@ -1126,25 +1126,59 @@ pub const ArchiveExposure = struct {
     witness: ArchiveWitness,
 };
 pub const ArchiveStage = struct { work: ?Digest };
-pub const ArchiveCertification = struct {
+pub const ArchiveCertificationV4 = struct {
     hold: bool,
     stages: contracts.Vector(ArchiveStage, null),
     fences: contracts.Vector(ArchiveFence, null),
     exposures: contracts.Vector(ArchiveExposure, null),
 };
-pub const Archive = struct {
-    version: u32,
-    classification: enum { private },
-    profile: enum { offline_copy },
-    task: Reference,
-    build: Reference,
-    schemas: contracts.Vector(ArchiveSchema, null),
-    records: contracts.Vector(ArchiveRecord, null),
-    events: contracts.Vector(ArchiveEvent, null),
-    operations: contracts.Vector(ArchiveOperation, null),
-    objects: contracts.Vector(Reference, null),
-    certification: ArchiveCertification,
+pub const ArchiveOverlap = struct { pair: ArchivePair, count: u64 };
+pub const ArchiveCertification = struct {
+    hold: bool,
+    stages: contracts.Vector(ArchiveStage, null),
+    fences: contracts.Vector(ArchiveFence, null),
+    exposures: contracts.Vector(ArchiveExposure, null),
+    overlaps: contracts.Vector(ArchiveOverlap, null) = .{ .items = &.{} },
 };
+pub const Archive = ArchiveFormat(ArchiveCertification);
+pub const ArchiveV4 = ArchiveFormat(ArchiveCertificationV4);
+
+fn ArchiveFormat(comptime Certification: type) type {
+    return struct {
+        version: u32,
+        classification: enum { private },
+        profile: enum { offline_copy },
+        task: Reference,
+        build: Reference,
+        schemas: contracts.Vector(ArchiveSchema, null),
+        records: contracts.Vector(ArchiveRecord, null),
+        events: contracts.Vector(ArchiveEvent, null),
+        operations: contracts.Vector(ArchiveOperation, null),
+        objects: contracts.Vector(Reference, null),
+        certification: Certification,
+
+        pub fn convert(old: anytype) @This() {
+            return .{
+                .version = old.version,
+                .classification = .private,
+                .profile = .offline_copy,
+                .task = old.task,
+                .build = old.build,
+                .schemas = old.schemas,
+                .records = old.records,
+                .events = old.events,
+                .operations = old.operations,
+                .objects = old.objects,
+                .certification = .{
+                    .hold = old.certification.hold,
+                    .stages = old.certification.stages,
+                    .fences = old.certification.fences,
+                    .exposures = old.certification.exposures,
+                },
+            };
+        }
+    };
+}
 
 test "the reference visitor walks under-aligned slices in declared order" {
     const Held = struct {

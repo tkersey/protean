@@ -2799,3 +2799,60 @@ test "native_certification_transfer. chunked notice admission rejects forgery an
     defer parent.free(dst_fences);
     try std.testing.expectEqual(@as(usize, 0), dst_fences.len);
 }
+
+pub fn checkSharedTransfer() !void {
+    const a = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var task: [16]u8 = undefined;
+    var job: certification.Job = undefined;
+    const bundle = bundle: {
+        var source: Site = undefined;
+        try source.open(&fixture, "source", true);
+        defer source.close(&fixture);
+        task = try base.complete(&source.service, a, "exposed", base.text("plain"));
+        job = base.forkPublication(task, null);
+        try source.namespace.store.begin();
+        job.pair.code = @splat(1);
+        try base.seedShared(source.owner(), job, .shared_checked);
+        job.pair.code = @splat(2);
+        try base.seedShared(source.owner(), job, .separate_fixed);
+        job.pair.code = @splat(3);
+        try base.seedShared(source.owner(), job, .shared_fixed);
+        job.pair.code = @splat(4);
+        try base.seedShared(source.owner(), job, .shared_fixed);
+        var shared: certification.ExposureWindow = .{ .fixed = .{} };
+        try shared.track(job.key, 1);
+        job.key.sequence += 1;
+        try shared.track(job.key, 2);
+        const key = task ++ job.work ++ std.mem.asBytes(&job.pair).*;
+        try source.namespace.store.putCertification(
+            @backingInt(certification.Kind.exposure_window),
+            &key,
+            std.mem.asBytes(&shared),
+        );
+        try source.namespace.commit("test.shared");
+        break :bundle try exportTask(&fixture, &source, task, "overlap.bundle");
+    };
+    var destination: Site = undefined;
+    try destination.open(&fixture, "destination", false);
+    defer destination.close(&fixture);
+    try importTask(&fixture, &destination, bundle);
+    const owner = destination.owner();
+    const zero: certification.Subject = .{ .task = task, .work = @splat(0) };
+    try destination.namespace.store.begin();
+    defer destination.namespace.store.rollback();
+    try owner.activateController(task, @splat(0), @splat(16));
+    for ([_]u8{ 2, 1, 3, 4 }) |index| {
+        job.pair.code = @splat(index);
+        const value = (try owner.exposure(zero, job.pair.toPair())).?;
+        try std.testing.expectEqual(if (index == 2) @as(u64, 4) else 2, value.unchecked);
+        try std.testing.expectEqual(1, value.first);
+        try std.testing.expectEqual(2, value.last);
+    }
+}
+
+test "native_certification. transfer preserves shared coverage and independent equals" {
+    try checkSharedTransfer();
+}

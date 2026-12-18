@@ -260,12 +260,42 @@ pub fn matchReport(
 }
 /// Source-local retained export. It is never part of another transfer's
 /// archive: copied custody cannot acquire the source's publication obligation.
-pub const Snapshot = struct {
-    id: Digest,
-    task: state.TaskId,
-    work: ?Digest,
-    frozen: ?struct { intent: Intent, manifest: state.Archive },
-};
+pub const Snapshot = SnapshotFormat(state.Archive);
+
+fn SnapshotFormat(comptime Manifest: type) type {
+    return struct {
+        id: Digest,
+        task: state.TaskId,
+        work: ?Digest,
+        frozen: ?struct { intent: Intent, manifest: Manifest },
+    };
+}
+
+pub fn decodeSnapshot(a: std.mem.Allocator, bytes: []const u8) !contracts.Decoded(Snapshot) {
+    var result = contracts.decodeOwned(Snapshot, a, bytes) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        var old = try contracts.decodeOwned(SnapshotFormat(state.ArchiveV4), a, bytes);
+        errdefer old.deinit();
+        const frozen = old.value.frozen orelse return error.CorruptState;
+        if (frozen.manifest.version != 4) return error.CorruptState;
+        return .{ .arena = old.arena, .value = .{
+            .id = old.value.id,
+            .task = old.value.task,
+            .work = old.value.work,
+            .frozen = .{
+                .intent = frozen.intent,
+                .manifest = state.Archive.convert(frozen.manifest),
+            },
+        } };
+    };
+    errdefer result.deinit();
+    if (result.value.frozen) |held| switch (held.manifest.version) {
+        4 => if (held.manifest.certification.overlaps.items.len != 0) return error.CorruptState,
+        5 => {},
+        else => return error.CorruptState,
+    };
+    return result;
+}
 
 pub const Move = struct {
     id: Digest,
@@ -709,4 +739,57 @@ test "bilateral placement freezes across lost acceptance and binds namespace, cu
         error.InvalidTransfer,
         matchDecision(a, offer.value, try sign(Decision, a, destination_key, stale)),
     );
+}
+
+test "placement recovers a version four snapshot and rejects truncated version five" {
+    const a = std.testing.allocator;
+    const ref: state.Reference = .{ .digest = @splat(1), .bytes = 3 };
+    const site: Site = .{ .key = @splat(4), .namespace = @splat(5) };
+    const intent = placementIntent(site, .{ .key = @splat(6), .namespace = @splat(7) });
+    const Legacy = SnapshotFormat(state.ArchiveV4);
+    const old: Legacy = .{
+        .id = @splat(8),
+        .task = intent.subject.task,
+        .work = intent.subject.work,
+        .frozen = .{ .intent = intent, .manifest = .{
+            .version = 4,
+            .classification = .private,
+            .profile = .offline_copy,
+            .task = ref,
+            .build = ref,
+            .schemas = .{ .items = &.{} },
+            .records = .{ .items = &.{} },
+            .events = .{ .items = &.{} },
+            .operations = .{ .items = &.{} },
+            .objects = .{ .items = &.{ref} },
+            .certification = .{
+                .hold = true,
+                .stages = .{ .items = &.{} },
+                .fences = .{ .items = &.{} },
+                .exposures = .{ .items = &.{} },
+            },
+        } },
+    };
+    const bytes = try contracts.encodeOwned(Legacy, a, old);
+    defer a.free(bytes);
+    var recovered = try decodeSnapshot(a, bytes);
+    defer recovered.deinit();
+    const frozen = &recovered.value.frozen.?;
+    try std.testing.expectEqualDeep(intent, frozen.intent);
+    try std.testing.expectEqual(0, frozen.manifest.certification.overlaps.items.len);
+    const legacy = state.ArchiveV4.convert(frozen.manifest);
+    try std.testing.expectEqualDeep(old.frozen.?.manifest, legacy);
+    frozen.manifest.version = 5;
+    const pair: state.ArchivePair = .{
+        .artifact = @splat(1),
+        .compiler = @splat(2),
+        .code = @splat(3),
+    };
+    frozen.manifest.certification.overlaps.items = &.{.{ .pair = pair, .count = 2 }};
+    const encoded = try contracts.encodeOwned(Snapshot, a, recovered.value);
+    defer a.free(encoded);
+    var current = try decodeSnapshot(a, encoded);
+    defer current.deinit();
+    try std.testing.expectEqualDeep(recovered.value, current.value);
+    try std.testing.expectError(error.CorruptState, decodeSnapshot(a, encoded[0..bytes.len]));
 }

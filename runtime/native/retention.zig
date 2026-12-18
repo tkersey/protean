@@ -211,11 +211,12 @@ const Audit = struct {
             inline for (@typeInfo(storage.RecordKind).@"enum".field_names) |name| {
                 if (kind == @field(storage.RecordKind, name)) {
                     const T = storage.Record(name);
-                    var decoded = try contracts.decodeOwned(
-                        T,
-                        self.store.allocator,
-                        try self.body(ref),
-                    );
+                    const placement = @import("placement.zig");
+                    const bytes = try self.body(ref);
+                    var decoded = if (T == placement.Snapshot)
+                        try placement.decodeSnapshot(self.store.allocator, bytes)
+                    else
+                        try contracts.decodeOwned(T, self.store.allocator, bytes);
                     defer decoded.deinit();
                     const item = decoded.value;
                     const bound_task = if (T == state.Artifact)

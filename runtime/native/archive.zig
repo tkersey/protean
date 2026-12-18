@@ -219,14 +219,11 @@ pub const Reader = struct {
         errdefer a.free(prefix);
         try readAt(fd, 0, prefix);
         if (!same(prefix[0..32], &header)) return error.InvalidArchive;
-        const expected_schema = try values.schemaBytes(state.Archive, a);
-        defer a.free(expected_schema);
-        if (!same(prefix[32..][0..schema_len], expected_schema)) return error.NonPortable;
-        var manifest = contracts.decodeOwned(
-            state.Archive,
+        var manifest = try decodeManifest(
             a,
+            prefix[32..][0..schema_len],
             prefix[@as(usize, 32) + schema_len .. @intCast(manifest_end)],
-        ) catch |err| return if (err == error.OutOfMemory) err else error.InvalidArchive;
+        );
         errdefer manifest.deinit();
         const frame = try decodeGrant(a, prefix[@intCast(manifest_end)..]);
         const objects = try transportObjects(
@@ -341,6 +338,29 @@ fn grantSchema(a: std.mem.Allocator, format: Grant.Format) ![]u8 {
     };
 }
 
+fn decodeManifest(
+    a: std.mem.Allocator,
+    schema: []const u8,
+    bytes: []const u8,
+) !contracts.Decoded(state.Archive) {
+    inline for (.{ state.ArchiveV4, state.Archive }) |T| {
+        const expected = try values.schemaBytes(T, a);
+        defer a.free(expected);
+        if (same(schema, expected)) {
+            var decoded = contracts.decodeOwned(T, a, bytes) catch |err|
+                return if (err == error.OutOfMemory) err else error.InvalidArchive;
+            errdefer decoded.deinit();
+            if (T == state.Archive) {
+                if (decoded.value.version != 5) return error.NonPortable;
+                return decoded;
+            }
+            if (decoded.value.version != 4) return error.NonPortable;
+            return .{ .arena = decoded.arena, .value = state.Archive.convert(decoded.value) };
+        }
+    }
+    return error.NonPortable;
+}
+
 fn decodeGrant(a: std.mem.Allocator, wire: []const u8) !Frame {
     if (wire.len == 0) return .{};
     if (wire.len < 4) return error.InvalidArchive;
@@ -377,7 +397,7 @@ fn validateArchiveObjects(
     count: u32,
     body_len: u64,
 ) !void {
-    if (value.version != 4 or count != objects.len) return error.NonPortable;
+    if (count != objects.len) return error.NonPortable;
     var total: u64 = 0;
     for (value.objects.items, 0..) |ref, i| {
         if ((i != 0 and std.mem.order(
@@ -1535,6 +1555,7 @@ pub fn prepare(
     const definitions = try schemaSet(a, store.allocator);
     manifest.schemas.items = definitions.schemas;
     manifest.certification = try @import("certification_archive.zig").collect(a, store, task);
+    if (manifest.certification.overlaps.items.len != 0) manifest.version = 5;
     var inspected = try inspect(a, store, manifest, build);
     defer inspected.task.deinit();
     manifest.objects.items = inspected.objects;
@@ -1607,8 +1628,17 @@ fn writeManifest(
     defer arena.deinit();
     const temporary = arena.allocator();
     const definitions = try schemaSet(temporary, store.allocator);
-    const schema = try values.schemaBytes(state.Archive, temporary);
-    const encoded = try contracts.encodeOwned(state.Archive, temporary, manifest);
+    const legacy = manifest.version == 4;
+    if (legacy and manifest.certification.overlaps.items.len != 0) return error.InvalidArchive;
+    if (!legacy and manifest.version != 5) return error.NonPortable;
+    const schema = if (legacy)
+        try values.schemaBytes(state.ArchiveV4, temporary)
+    else
+        try values.schemaBytes(state.Archive, temporary);
+    const encoded = if (legacy)
+        try contracts.encodeOwned(state.ArchiveV4, temporary, state.ArchiveV4.convert(manifest))
+    else
+        try contracts.encodeOwned(state.Archive, temporary, manifest);
     const frame = try encodeGrant(temporary, grant);
     const objects = try transportObjects(temporary, manifest, grant);
     const header = try archiveHeader(objects, schema.len, encoded.len, frame.len);

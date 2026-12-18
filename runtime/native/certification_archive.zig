@@ -24,9 +24,12 @@ pub fn collect(
         try fenced.append(a, .{ .pair = pairOf(value.pair), .witness = witnessOf(value.witness) });
     }
     var exposures: std.ArrayList(state.ArchiveExposure) = .empty;
+    var overlaps: std.ArrayList(state.ArchiveOverlap) = .empty;
     var stored = try certification.Owner.storedExposures(a, store, task);
     defer stored.deinit(a);
     for (stored.items) |value| {
+        const count = try certification.Owner.archiveOverlap(store, value);
+        if (count != 0) try overlaps.append(a, .{ .pair = pairOf(value.pair), .count = count });
         try exposures.append(a, .{
             .work = if (value.has_work != 0) value.work else null,
             .pair = pairOf(value.pair),
@@ -44,6 +47,7 @@ pub fn collect(
         .stages = .{ .items = stages },
         .fences = .{ .items = try fenced.toOwnedSlice(a) },
         .exposures = .{ .items = try exposures.toOwnedSlice(a) },
+        .overlaps = .{ .items = try overlaps.toOwnedSlice(a) },
     };
 }
 
@@ -68,6 +72,13 @@ pub fn admitTransfer(
     if (grant) |g| if (g.remaining != null or g.links != null) {
         if (matched == 0 or matched - 1 != links.len) return error.InvalidTransfer;
     };
+    for (facts.overlaps.items, 0..) |shared, index| {
+        for (facts.overlaps.items[0..index]) |other| {
+            if (contracts.eql(other.pair, shared.pair)) return error.InvalidArchive;
+        }
+        const common = try commonFixed(task, facts, shared, grant, links);
+        try owner.inheritOverlap(task, codeOf(shared.pair), common);
+    }
     try fence(owner, facts.fences.items);
     if (facts.hold) try owner.adoptHold(task);
 }
@@ -155,6 +166,39 @@ fn adoption(
     if (g.links != null and (rest.first > rest.last or carried.inherited > rest.count or
         (rest.count == 0 and rest.last != 0))) return error.InvalidTransfer;
     return .{ .job = job, .rest = rest };
+}
+
+fn commonFixed(
+    task: state.TaskId,
+    facts: state.ArchiveCertification,
+    shared: state.ArchiveOverlap,
+    grant: ?Grant,
+    links: []const certification.ExposureLink,
+) !u64 {
+    if (shared.count == 0) return error.InvalidArchive;
+    var both = true;
+    var ranges: [2]certification.Unchecked = undefined;
+    for ([_]?state.Digest{ null, @splat(0) }, &ranges) |work, *range| {
+        for (facts.exposures.items) |row| {
+            if (!contracts.eql(work, row.work) or !contracts.eql(row.pair, shared.pair)) continue;
+            if (try adoption(task, row, grant, links)) |replay| {
+                range.* = replay.rest;
+            } else {
+                both = false;
+                range.* = .{ .count = row.unchecked, .first = row.first, .last = row.last };
+            }
+            break;
+        } else return error.InvalidArchive;
+    }
+    const fixed = shared.count - @intFromBool(both);
+    if (fixed == 0) return 0;
+    for (ranges, 0..) |row, i| {
+        const other = ranges[1 - i];
+        if (fixed > row.count or row.first > other.last) return error.InvalidArchive;
+        if (fixed == row.count and (row.first < other.first or row.last > other.last))
+            return error.InvalidArchive;
+    }
+    return fixed;
 }
 
 fn inherit(

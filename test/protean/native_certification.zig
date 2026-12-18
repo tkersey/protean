@@ -5433,7 +5433,7 @@ test "native_certification. sustained foreground load still certifies at the fai
     try std.testing.expect(served * cost <= elapsed / 1000 * certification.floor_permille + cost);
 }
 
-fn pingReport(
+fn requestPing(
     service: anytype,
     fixture: anytype,
     a: std.mem.Allocator,
@@ -5447,11 +5447,19 @@ fn pingReport(
         .client = &client,
         .initialized = true,
     };
-    const response = try connection.call(a, .{
+    return connection.call(a, .{
         .id = .{ .integer = 1 },
         .method = .ping,
         .params = native.json.object(),
     });
+}
+
+fn pingReport(
+    service: anytype,
+    fixture: anytype,
+    a: std.mem.Allocator,
+) !native.json.Value {
+    const response = try requestPing(service, fixture, a);
     const result = native.json.get(response, "result") orelse return error.MissingResult;
     return native.json.get(result, "certification") orelse error.MissingCertificationReport;
 }
@@ -13245,7 +13253,7 @@ const LegacyLayout = enum {
     }
 };
 
-fn forkPublication(task: [16]u8, work: ?[32]u8) certification.Job {
+pub fn forkPublication(task: [16]u8, work: ?[32]u8) certification.Job {
     const pair: certification.Pair = .{
         .artifact = @splat(0x51),
         .compiler = @splat(0x52),
@@ -13346,11 +13354,10 @@ fn evolveCoverage(modes: []const Evolution) !void {
     };
 }
 
-fn activateShared(
+pub fn seedShared(
     owner: *certification.Owner,
     job: certification.Job,
     mode: Evolution,
-    reverse: bool,
 ) !void {
     const task = job.task;
     const pair = job.pair.toPair();
@@ -13384,6 +13391,19 @@ fn activateShared(
             try owner.putExposure(root, pair, checked);
         }
     }
+}
+
+fn activateShared(
+    owner: *certification.Owner,
+    job: certification.Job,
+    mode: Evolution,
+    reverse: bool,
+) !void {
+    const task = job.task;
+    const pair = job.pair.toPair();
+    const root: certification.Subject = .{ .task = task };
+    const zero: certification.Subject = .{ .task = task, .work = @splat(0) };
+    try seedShared(owner, job, mode);
     if (reverse) {
         try owner.activateController(task, @splat(0), @splat(16));
     } else try owner.activateController(task, @splat(16), @splat(0));
@@ -14334,4 +14354,274 @@ fn installLegacySlot(owner: *certification.Owner, job: certification.Job) !void 
         std.mem.asBytes(&window),
     );
     try owner.namespace.commit("test.adaptive-legacy-slot");
+}
+
+fn suffixJob(sequence: u64, revision: u64, work: bool) certification.Job {
+    var job = forkPublication(@splat(81), null);
+    job.key.sequence = sequence;
+    job.ordinal = sequence;
+    job.revision = revision;
+    job.has_work = @intFromBool(work);
+    return job;
+}
+
+fn retainForkJob(
+    owner: *certification.Owner,
+    window: *certification.ExposureWindow,
+    job: certification.Job,
+) !void {
+    try keepPublication(owner, job);
+    try window.track(job.key, job.revision);
+}
+
+fn oldWindow(owner: *certification.Owner, saved: certification.ExposureWindow) !void {
+    const first = suffixJob(1, 1, false);
+    const old = first.task ++ first.work ++ std.mem.asBytes(&first.pair).*;
+    const kind = @backingInt(certification.Kind.exposure_window);
+    try owner.namespace.store.putCertification(kind, &old, std.mem.asBytes(&saved));
+}
+
+fn writeTaggedFork(
+    owner: *certification.Owner,
+    value: certification.Exposure,
+    window: ?certification.ExposureWindow,
+) !void {
+    const store = &owner.namespace.store;
+    const id = value.task ++ [1]u8{@intCast(value.has_work)} ++
+        value.work ++ std.mem.asBytes(&value.pair).*;
+    const exposure = @backingInt(certification.Kind.exposure);
+    try store.putCertification(exposure, &id, std.mem.asBytes(&value));
+    if (window) |w| {
+        const kind = @backingInt(certification.Kind.exposure_window);
+        try store.putCertification(kind, &id, std.mem.asBytes(&w));
+    }
+}
+
+const ForkSuffix = struct {
+    credited: bool,
+    pending: bool,
+    grew: bool,
+
+    fn write(self: ForkSuffix, owner: *certification.Owner) !void {
+        const first = suffixJob(1, 1, false);
+        var saved: certification.ExposureWindow = .{ .fixed = .{} };
+        try saved.track(first.key, 1);
+        if (!self.credited) try keepPublication(owner, first);
+        try oldWindow(owner, saved);
+        var window: certification.ExposureWindow = .{ .fixed = .{} };
+        window.fixed.add(1);
+        if (!self.credited) try retainForkJob(owner, &window, suffixJob(2, 3, false));
+        if (self.pending) {
+            try retainForkJob(owner, &window, suffixJob(3, 5, false));
+        } else window.fixed.add(5);
+        try writeTaggedFork(owner, .{
+            .task = first.task,
+            .pair = first.pair,
+            .uses = 4,
+            .unchecked = if (self.credited) 2 else 3,
+            .first = 1,
+            .last = 5,
+        }, if (self.credited and !self.pending) null else window);
+        var residual: certification.ExposureWindow = .{
+            .fixed = .{ .first = 1, .last = 3, .count = 2 },
+        };
+        if (self.grew) for (4..6) |revision| {
+            try retainForkJob(owner, &residual, suffixJob(revision, revision, true));
+        };
+        try writeTaggedFork(owner, .{
+            .task = first.task,
+            .has_work = 1,
+            .pair = first.pair,
+            .uses = if (self.grew) 5 else 3,
+            .unchecked = if (self.grew) 4 else 2,
+            .first = 1,
+            .last = if (self.grew) 5 else 3,
+            .inherited = 2,
+        }, if (self.grew) residual else null);
+    }
+
+    fn check(self: ForkSuffix, owner: *certification.Owner, agree: bool) !void {
+        const copied = suffixJob(2, 3, false);
+        const later = suffixJob(3, 5, false);
+        const task = copied.task;
+        const pair = copied.pair.toPair();
+        try self.write(owner);
+        if (self.pending) {
+            try std.testing.expectEqual(null, try owner.replayCopies(later));
+            try owner.releaseExposure(later, true);
+        }
+        if (!self.credited) {
+            const links = (try owner.replayCopies(copied)) orelse return error.LostCopiedJob;
+            const a = owner.allocator;
+            const bytes = try owner.namespace.store.object(a, links, null);
+            defer a.free(bytes);
+            var data = try contracts.decodeOwned(certification.ExposureLinks, a, bytes);
+            defer data.deinit();
+            try std.testing.expectEqual(1, data.value.items.len);
+            var rest: certification.Unchecked = .{};
+            rest.add(1);
+            if (self.grew) {
+                rest.add(4);
+                rest.add(5);
+            }
+            try std.testing.expectEqualDeep(rest, data.value.items[0].rest);
+            try owner.releaseExposure(copied, agree);
+        }
+        if (self.grew) for (4..6) |revision| {
+            const job = suffixJob(revision, revision, true);
+            try std.testing.expectEqual(null, try owner.replayCopies(job));
+            try owner.releaseExposure(job, true);
+        };
+        const value = (try owner.exposure(.{ .task = task, .work = @splat(0) }, pair)).?;
+        const keep = self.credited or !agree;
+        try std.testing.expectEqual(if (keep) @as(u64, 2) else 1, value.unchecked);
+        try std.testing.expectEqual(1, value.first);
+        try std.testing.expectEqual(if (keep) @as(u64, 3) else 1, value.last);
+        const root = (try owner.exposure(.{ .task = task }, pair)).?;
+        var expected: certification.Unchecked = .{};
+        expected.add(1);
+        if (!self.credited and !agree) expected.add(3);
+        if (!self.pending) expected.add(5);
+        try std.testing.expectEqual(expected.count, root.unchecked);
+        try std.testing.expectEqual(expected.last, root.last);
+    }
+};
+
+fn exerciseForkSuffix(credited: bool, pending: bool, grew: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("suffix");
+    defer held.deinit();
+    const suffix: ForkSuffix = .{ .credited = credited, .pending = pending, .grew = grew };
+    for ([_]bool{ true, false }) |agree| {
+        try held.namespace.store.begin();
+        defer held.namespace.store.rollback();
+        try suffix.check(held.service.certifier.?, agree);
+    }
+}
+
+test "native_certification. later fixed root use preserves the residual replay" {
+    try exerciseForkSuffix(false, false, false);
+    try exerciseForkSuffix(false, false, true);
+}
+
+test "native_certification. later root job stays separate from residual growth" {
+    try exerciseForkSuffix(false, true, false);
+    try exerciseForkSuffix(false, true, true);
+}
+
+test "native_certification. later job does not replace a credited fork use" {
+    try exerciseForkSuffix(true, true, false);
+    try exerciseForkSuffix(true, true, true);
+}
+
+test "native_certification. later fixed use does not replace a credited fork use" {
+    try exerciseForkSuffix(true, false, false);
+    try exerciseForkSuffix(true, false, true);
+}
+
+fn importedFork(live: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("inherited-root");
+    defer held.deinit();
+    const owner = held.service.certifier.?;
+    const carried = suffixJob(2, 2, false);
+    const later = suffixJob(4, 4, false);
+    const pair = carried.pair.toPair();
+    const root: certification.Subject = .{ .task = carried.task };
+    const zero: certification.Subject = .{ .task = carried.task, .work = @splat(0) };
+    try held.namespace.store.begin();
+    defer held.namespace.store.rollback();
+    var old: certification.ExposureWindow = .{ .fixed = .{} };
+    old.fixed.add(1);
+    try old.track(carried.key, 2);
+    if (live) try keepPublication(owner, carried);
+    try oldWindow(owner, old);
+    var window: certification.ExposureWindow = .{ .fixed = .{ .first = 1, .last = 2, .count = 2 } };
+    try retainForkJob(owner, &window, later);
+    try writeTaggedFork(owner, .{
+        .task = root.task,
+        .pair = carried.pair,
+        .uses = 4,
+        .unchecked = 3,
+        .first = 1,
+        .last = 4,
+        .inherited = 1,
+    }, window);
+    try writeTaggedFork(owner, .{
+        .task = root.task,
+        .has_work = 1,
+        .pair = carried.pair,
+        .uses = 2,
+        .unchecked = 2,
+        .first = 1,
+        .last = 2,
+        .inherited = 2,
+    }, null);
+    try std.testing.expectEqual(3, (try owner.exposure(root, pair)).?.unchecked);
+    try std.testing.expectEqual(null, try owner.replayCopies(later));
+    if (live) {
+        try std.testing.expect(try owner.replayCopies(carried) != null);
+        try owner.releaseExposure(carried, true);
+    }
+    try owner.releaseExposure(later, true);
+    for ([_]certification.Subject{ root, zero }) |subject| {
+        const value = (try owner.exposure(subject, pair)).?;
+        const remaining: u64 = if (live) 1 else 2;
+        try std.testing.expectEqual(remaining, value.unchecked);
+        try std.testing.expectEqual(1, value.first);
+        try std.testing.expectEqual(remaining, value.last);
+    }
+}
+
+test "native_certification. imported roots keep the original fork with and without a job" {
+    try importedFork(false);
+    try importedFork(true);
+}
+
+fn compactShared(work: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("shared-capacity");
+    defer held.deinit();
+    const owner = held.service.certifier.?;
+    const retired = suffixJob(1, 4, work);
+    const pair = retired.pair.toPair();
+    const zero: certification.Subject = .{ .task = retired.task, .work = @splat(0) };
+    const root: certification.Subject = .{ .task = retired.task };
+    const subject = if (work) zero else root;
+    try seedLegacyExposureWindow(&held.namespace, subject, pair, retired, .legacy);
+    try held.namespace.store.begin();
+    defer held.namespace.store.rollback();
+    try fillSplitWindow(owner, subject, pair, retired);
+    try owner.activateController(retired.task, @splat(0), @splat(16));
+    const got = (try owner.exposure(zero, pair)).?;
+    try std.testing.expectEqual(2, got.unchecked);
+    try std.testing.expectEqual(4, got.first);
+    try std.testing.expectEqual(5, got.last);
+}
+
+test "native_certification. compacting shared retired jobs preserves their overlap" {
+    try compactShared(false);
+    try compactShared(true);
+}
+
+fn checkPingFailure() !void {
+    var held: VerifierFixture = undefined;
+    try held.init("ping-failure");
+    defer held.deinit();
+    const a = held.fixture.arena.allocator();
+    _ = try pingReport(&held.service, &held.fixture, a);
+    const database = held.namespace.store.database;
+    try database.exec("CREATE TEMP TABLE certification(unavailable)");
+    const response = blk: {
+        defer expectCleanup(database.exec("DROP TABLE temp.certification"));
+        break :blk try requestPing(&held.service, &held.fixture, a);
+    };
+    try std.testing.expectEqual(1, native.json.get(response, "id").?.integer);
+    const fault = native.json.get(response, "error") orelse return error.MissingFault;
+    try std.testing.expectEqualStrings("StorageUnavailable", try reported(fault, "message"));
+    _ = try pingReport(&held.service, &held.fixture, a);
+}
+
+test "native_certification. ping reports an unavailable certification store and recovers" {
+    try checkPingFailure();
 }

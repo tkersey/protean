@@ -39,7 +39,7 @@ pub fn putCustody(store: *storage.Store, a: std.mem.Allocator, value: p.Custody)
     if (value.phase != .frozen) {
         if (try store.recordBytes(a, "placement_snapshot", value.id, value.task)) |bytes| {
             defer a.free(bytes);
-            var snapshot = try contracts.decodeOwned(p.Snapshot, a, bytes);
+            var snapshot = try p.decodeSnapshot(a, bytes);
             defer snapshot.deinit();
             if (snapshot.value.frozen != null) {
                 snapshot.value.frozen = null;

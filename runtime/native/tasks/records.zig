@@ -52,6 +52,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const bytes = (try store(self).recordBytes(a, kind, id, task_id)) orelse
                 return error.CorruptState;
             defer a.free(bytes);
+            const placement = @import("../placement.zig");
+            if (T == placement.Snapshot) return placement.decodeSnapshot(a, bytes);
             return contracts.decodeOwned(T, a, bytes);
         }
         pub fn replay(

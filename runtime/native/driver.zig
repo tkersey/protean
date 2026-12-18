@@ -3702,6 +3702,7 @@ test "a core turn of a direct program plans its capture on the core reference" {
 const CountedCapture = struct {
     surrendered: u32 = 0,
     released: u32 = 0,
+    released_key: ?Certification.Key = null,
     refusal: ?anyerror = null,
 
     fn certifier(self: *CountedCapture) Certifier {
@@ -3727,7 +3728,8 @@ const CountedCapture = struct {
         counted(context).surrendered += 1;
         if (counted(context).refusal) |err| return err;
     }
-    fn releaseKey(context: *anyopaque, _: Certification.Key) void {
+    fn releaseKey(context: *anyopaque, key: Certification.Key) void {
+        counted(context).released_key = key;
         counted(context).released += 1;
     }
 };
@@ -5034,6 +5036,8 @@ test "E2-15-F3 E2-13-F2 realize rejects armed capture and failed releases slot k
     });
     try std.testing.expectEqual(error.OutOfMemory, err);
     try std.testing.expectEqual(@as(usize, 0), capture.surrendered);
+    try std.testing.expectEqual(1, capture.released);
+    try std.testing.expectEqual(key, capture.released_key.?);
     try std.testing.expect(owner.program.census().prepared == 1);
 }
 

@@ -161,8 +161,15 @@ pub fn Connection(comptime Types: type) type {
             if (self.client) |client| try json.put(a, &result, "degraded_durability", .{
                 .bool = client.service.namespace.degradedDurability(),
             });
-            if (self.client) |client| if (client.service.certifier) |owner|
-                try json.put(a, &result, "certification", try certificationReport(a, owner));
+            if (self.client) |client| if (client.service.certifier) |owner| {
+                const report = certificationReport(a, owner) catch |err| return protocol.failure(
+                    a,
+                    request.id,
+                    failureKind(err),
+                    failureRecovery(failureKind(err)),
+                );
+                try json.put(a, &result, "certification", report);
+            };
             if (self.client) |client|
                 try json.put(a, &result, "scheduling", try schedulingReport(a, client.service));
             try json.put(a, &result, "realization_fallbacks", try self.realizationFallbacks(a));
