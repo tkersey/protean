@@ -383,6 +383,7 @@ pub const Unchecked = extern struct {
     fn extendsRange(self: Unchecked, previous: Unchecked) bool {
         if (previous.count == 0 or previous.first > previous.last) return false;
         if (self.first > previous.first or self.last < previous.last) return false;
+        if (self.count == std.math.maxInt(u64)) return true;
         if (self.count <= previous.count) return false;
         const added = self.count - previous.count;
         return added >= 2 or self.first == previous.first or self.last == previous.last;
@@ -403,13 +404,17 @@ pub const ExposureWindow = extern struct {
     pending: [probation + 1]Entry = @splat(.{}),
 
     pub fn track(self: *ExposureWindow, key: Id, revision: u64) !void {
+        if (!try self.append(key, revision)) return error.CorruptState;
+    }
+
+    fn append(self: *ExposureWindow, key: Id, revision: u64) !bool {
         if (key.empty()) return error.CorruptState;
         for (&self.pending) |*entry| {
             if (!entry.key.empty()) continue;
             entry.* = .{ .key = key, .revision = revision };
-            return;
+            return true;
         }
-        return error.CorruptState;
+        return false;
     }
 
     fn release(self: *ExposureWindow, job: Job) !bool {
@@ -3449,8 +3454,17 @@ pub const Owner = struct {
         const value = if (try self.body(.exposure, &legacy, self.allocator)) |body_bytes| blk: {
             defer self.allocator.free(body_bytes);
             break :blk try decode(Exposure, body_bytes);
-        } else try self.splitWindowOwner(subject.task, &legacy, window) orelse
-            return if (action == .retire) window else null;
+        } else blk: {
+            const owner = try self.splitWindowOwner(subject.task, &legacy, window) orelse
+                return if (action == .retire) window else null;
+            if (action == .retire and !exposureMatches(owner, subject)) {
+                const key = owner.task ++ [1]u8{@intCast(owner.has_work)} ++ owner.work ++
+                    std.mem.asBytes(&owner.pair).*;
+                try self.put(.exposure_window, &key, window);
+                return window;
+            }
+            break :blk owner;
+        };
         return if (exposureMatches(value, subject)) window else null;
     }
 
@@ -3479,18 +3493,57 @@ pub const Owner = struct {
             const expected = exposureId(subject, value.pair.toPair());
             if (value.has_work != tag or !contracts.eql(expected, key)) return error.CorruptState;
             if (try self.body(.exposure_window, &key, self.allocator)) |current| {
-                self.allocator.free(current);
+                defer self.allocator.free(current);
+                const fixed = (try decode(ExposureWindow, current)).fixed;
                 shadowed = true;
-            } else if (contracts.eql(pending, value.range())) {
-                if (matched != null or subsumed) return error.CorruptState;
+                if (contracts.eql(fixed, pending) or fixed.extendsRange(pending))
+                    subsumed = true;
+            } else if (contracts.eql(pending, value.range()) and
+                value.inherited <= window.fixed.count)
+            {
+                if (matched != null) return error.CorruptState;
                 matched = value;
             } else if (value.range().extendsRange(pending)) {
-                if (matched != null or subsumed) return error.CorruptState;
                 subsumed = true;
             }
         }
+        if (matched != null and subsumed) return error.CorruptState;
         if (matched == null and !shadowed and !subsumed) return error.CorruptState;
         return matched;
+    }
+
+    fn trackExposure(
+        self: *Owner,
+        subject: Subject,
+        pair: Pair,
+        window: *ExposureWindow,
+        key: Id,
+        revision: u64,
+    ) !void {
+        if (try window.append(key, revision)) return;
+        const authority = try self.budgetAuthority(subject.task);
+        const grant = if (authority.local()) null else try @import("adaptive_transfer.zig").read(
+            self.allocator,
+            &self.namespace.store,
+            authority.epoch,
+        );
+        for (&window.pending) |*entry| {
+            if (grant) |held| if (held.selected) |selected| {
+                if (contracts.eql(selected.job.key, entry.key)) continue;
+            };
+            const id = std.mem.asBytes(&entry.key);
+            if (try self.body(.job, id, self.allocator)) |bytes| {
+                defer self.allocator.free(bytes);
+                const job = try decode(Job, bytes);
+                if (!contracts.eql(entry.key, job.key) or !contracts.eql(job.task, subject.task) or
+                    !contracts.eql(job.pair, Code.of(pair)) or job.outcome != .publication or
+                    entry.revision != job.revision) return error.CorruptState;
+                continue;
+            }
+            window.fixed.add(entry.revision);
+            entry.* = .{};
+        }
+        try window.track(key, revision);
     }
 
     fn syncExposureWindow(
@@ -3532,7 +3585,9 @@ pub const Owner = struct {
         var window = (try self.exposureWindow(subject, pair)) orelse ExposureWindow{
             .fixed = value.range(),
         };
-        if (key) |selected| try window.track(selected, revision) else window.fixed.add(revision);
+        if (key) |selected| {
+            try self.trackExposure(subject, pair, &window, selected, revision);
+        } else window.fixed.add(revision);
         try self.syncExposureWindow(subject, pair, window);
         value.update(window.range());
         if (value.suspect == 0 and
@@ -3589,8 +3644,10 @@ pub const Owner = struct {
         var list: std.ArrayList(Exposure) = .empty;
         errdefer list.deinit(self.allocator);
         while (try query.step() == .row) {
+            const id = try query.bytes(1);
+            if (pending) |code| if (!std.mem.endsWith(u8, id, std.mem.asBytes(&code))) continue;
             const value = if (query.isNull(0))
-                try self.splitExposure(task, try query.bytes(1)) orelse continue
+                try self.splitExposure(task, id) orelse continue
             else
                 try decode(Exposure, try query.bytes(0));
             if (!contracts.eql(value.task, task)) return error.CorruptState;
@@ -3636,7 +3693,8 @@ pub const Owner = struct {
         };
         window.fixed.include(carried.fixed);
         for (carried.pending) |entry| {
-            if (!entry.key.empty()) try window.track(entry.key, entry.revision);
+            if (!entry.key.empty())
+                try self.trackExposure(to, pair, &window, entry.key, entry.revision);
         }
         value.uses +|= source.uses;
         value.inherited +|= carried.fixed.count;
@@ -3715,7 +3773,7 @@ pub const Owner = struct {
             .fixed = value.range(),
         };
         window.fixed.include(carried);
-        if (adopted) |job| try window.track(job.key, job.revision);
+        if (adopted) |job| try self.trackExposure(subject, pair, &window, job.key, job.revision);
         value.inherited +|= carried.count;
         value.update(window.range());
         try self.syncExposureWindow(subject, pair, window);

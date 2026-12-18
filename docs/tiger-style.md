@@ -110,7 +110,7 @@ bash tools/tiger-style.sh --all HEAD
 CI audits every tracked Zig file, including unchanged code, for pull requests,
 main pushes and manual runs. TigerStyle
 runs alongside runtime qualification and is required by the terminal `native`
-gate within the existing 600-second total budget.
+gate. The [CI qualification budgets](../.github/CI.md) apply to each stage.
 
 Whole-file checks reject
 lines over 100 columns, tabs, trailing whitespace, unresolved marker comments,

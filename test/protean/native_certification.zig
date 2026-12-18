@@ -12603,6 +12603,7 @@ test "native_certification. replay distinguishes split windows with the same leg
         sibling.key.issuer += 1;
         try seedLegacyExposureWindow(&namespace, split, pair, job, .tagged_exposure);
         try seedLegacyExposureWindow(&namespace, other, pair, sibling, .tagged);
+        try settleTaggedSibling(owner, split, other, job, sibling);
         try namespace.store.begin();
         defer namespace.store.rollback();
         const ref = (try owner.replayCopies(job)) orelse return error.MissingReplayCopy;
@@ -12628,6 +12629,28 @@ test "native_certification. replay distinguishes split windows with the same leg
         try accumulateLegacyUses(&namespace, (try owner.exposure(other, pair)).?, &.{6});
         try std.testing.expectError(error.CorruptState, owner.releaseExposure(job, true));
     }
+}
+
+fn settleTaggedSibling(
+    owner: *certification.Owner,
+    split: certification.Subject,
+    other: certification.Subject,
+    job: certification.Job,
+    first: certification.Job,
+) !void {
+    try owner.namespace.store.begin();
+    defer owner.namespace.store.rollback();
+    var second = first;
+    second.key.sequence += 10;
+    second.revision += 1;
+    try owner.releaseExposure(first, false);
+    try owner.releaseExposure(second, false);
+    try owner.releaseExposure(job, true);
+    const pair = job.pair.toPair();
+    const remaining = (try owner.exposure(split, pair)).?;
+    try std.testing.expectEqual(1, remaining.unchecked);
+    try std.testing.expectEqual(5, remaining.first);
+    try std.testing.expectEqual(2, (try owner.exposure(other, pair)).?.unchecked);
 }
 
 test "native_certification. putExposure migrates legacy exposure_window rows" {
@@ -12851,4 +12874,145 @@ test "native_certification. expose covers indirect pair under staged fence" {
     try owner.settle(sub, 1, certified, service.roots.source(), null);
     try namespace.commit("test.expose-under-staged-indirect-fence");
     try std.testing.expect(try owner.suspected(sub));
+}
+
+test "native_certification. split windows retain retired uses without exhausting live slots" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("split-zero"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const pair: certification.Pair = .{
+        .artifact = @splat(0x51),
+        .compiler = @splat(0x52),
+        .code = @splat(0x53),
+    };
+
+    for (0..3) |i| {
+        const task: [16]u8 = @splat(@intCast(i + 1));
+        const subject: certification.Subject = .{ .task = task, .work = switch (i) {
+            0 => null,
+            1 => @splat(0),
+            else => @splat(3),
+        } };
+        const job: certification.Job = .{
+            .key = .{ .issuer = 31, .sequence = i + 1 },
+            .pair = .of(pair),
+            .task = task,
+            .has_work = @intFromBool(subject.work != null),
+            .work = subject.work orelse @splat(0),
+            .image = @splat(0x71),
+            .ordinal = 1,
+            .revision = 4,
+            .obligation = .probation,
+            .outcome = .publication,
+            .estimate = 1,
+            .bytes = 1,
+        };
+
+        try seedLegacyExposureWindow(&namespace, subject, pair, job, .tagged_exposure);
+        try namespace.store.begin();
+        defer namespace.store.rollback();
+        try fillSplitWindow(owner, subject, pair, job);
+    }
+}
+
+fn fillSplitWindow(
+    owner: *certification.Owner,
+    subject: certification.Subject,
+    pair: certification.Pair,
+    retired: certification.Job,
+) !void {
+    var value = (try owner.exposure(subject, pair)).?;
+    var live = retired;
+    live.key.issuer += 1;
+    for (0..certification.probation) |index| {
+        live.key.sequence = index + 1;
+        live.revision = index + 6;
+        value.uses += 1;
+        try owner.inheritExposure(subject, pair, &value, .{}, live);
+        try owner.namespace.store.putCertification(
+            @backingInt(certification.Kind.job),
+            std.mem.asBytes(&live.key),
+            std.mem.asBytes(&live),
+        );
+    }
+    try std.testing.expectEqual(certification.probation + 2, value.unchecked);
+    try std.testing.expectEqual(value.uses, value.unchecked);
+    for (0..certification.probation) |index| {
+        live.key.sequence = index + 1;
+        live.revision = index + 6;
+        try owner.releaseExposure(live, true);
+    }
+    const after = (try owner.exposure(subject, pair)).?;
+    try std.testing.expectEqual(2, after.unchecked);
+    try std.testing.expectEqual(4, after.first);
+    try std.testing.expectEqual(5, after.last);
+    try std.testing.expectEqual(null, try owner.otherUnchecked(retired));
+}
+
+test "native_certification. fixed coverage competes with equal split window totals" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("split-zero"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const pair: certification.Pair = .{
+        .artifact = @splat(0x51),
+        .compiler = @splat(0x52),
+        .code = @splat(0x53),
+    };
+    for (0..2) |i| {
+        const task: [16]u8 = @splat(@intCast(i + 1));
+        const root: certification.Subject = .{ .task = task };
+        const zero: certification.Subject = .{ .task = task, .work = @splat(0) };
+        const split = if (i == 0) root else zero;
+        const other = if (i == 0) zero else root;
+        const job: certification.Job = .{
+            .key = .{ .issuer = 31, .sequence = i + 1 },
+            .pair = .of(pair),
+            .task = task,
+            .has_work = @intFromBool(split.work != null),
+            .work = split.work orelse @splat(0),
+            .image = @splat(0x71),
+            .ordinal = 1,
+            .revision = 4,
+            .obligation = .probation,
+            .outcome = .publication,
+            .estimate = 1,
+            .bytes = 1,
+        };
+
+        try seedLegacyExposureWindow(&namespace, split, pair, job, .tagged_exposure);
+        try namespace.store.begin();
+        defer namespace.store.rollback();
+        var old = (try owner.exposure(split, pair)).?;
+        const tag: u8 = @intFromBool(split.work != null);
+        const id = task ++ [1]u8{tag} ++ old.work ++ std.mem.asBytes(&job.pair).*;
+        var shadow: certification.ExposureWindow = .{
+            .fixed = .{ .count = 2, .first = 4, .last = 5 },
+        };
+        var fresh = job;
+        fresh.key.issuer += 2;
+        try shadow.track(fresh.key, 6);
+        try namespace.store.putCertification(
+            @backingInt(certification.Kind.exposure_window),
+            &id,
+            std.mem.asBytes(&shadow),
+        );
+        try accumulateLegacyUses(&namespace, old, &.{6});
+        old.has_work = @intFromBool(other.work != null);
+        try owner.putExposure(other, pair, old);
+        try std.testing.expectError(error.CorruptState, owner.replayCopies(job));
+        try std.testing.expectError(error.CorruptState, owner.releaseExposure(job, true));
+        try std.testing.expectEqual(2, (try owner.exposure(other, pair)).?.unchecked);
+    }
 }

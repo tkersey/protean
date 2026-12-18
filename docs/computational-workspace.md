@@ -650,9 +650,13 @@ closure, including code, constants, runtime metadata and observations.
 Optional `staging_limits` bounds aggregate incoming archive bytes and file count
 under the spool lock. Staging returns `Denied` when an offer exceeds a fixed
 limit. It returns `Overloaded` when other staged files occupy the space the
-offer needs. With quotas omitted, filesystem capacity sets the limit. Durable acceptance or refusal retires the staged archive and
-the source transport copy. Restart completes interrupted retirement from retained
-decisions, while undecided transfers preserve resumable bytes.
+offer needs. The source retries the same staging request once after 100 ms.
+If the peer is still overloaded, the move records the error for inspection
+and explicit retry or withdrawal. This leaves acceptance re-checks free to
+continue retrying after staging. With quotas omitted, filesystem capacity sets
+the limit. Durable acceptance or refusal retires the staged archive and the source
+transport copy. Restart completes interrupted retirement from retained decisions,
+while undecided transfers preserve resumable bytes.
 
 `placement.retry` continues a retained transfer. `placement.withdraw` cancels an
 unsent transfer locally or asks the destination for its signed decision. A lost

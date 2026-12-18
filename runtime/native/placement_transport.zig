@@ -528,7 +528,14 @@ pub const Connection = struct {
     pub fn request(self: *Connection, a: std.mem.Allocator, value: p.Request) !json.Value {
         var params = json.object();
         try json.put(a, &params, "request", try values.toJson(p.Request, a, value));
-        const result = try self.rpc(a, "placement", params);
+        const result = self.rpc(a, "placement", params) catch |err| retry: {
+            if (value != .stage or err != error.PeerBusy) return err;
+            try self.io.sleep(.fromMilliseconds(100), .awake);
+            break :retry self.rpc(a, "placement", params) catch |again| switch (again) {
+                error.PeerBusy => return error.Overloaded,
+                else => return again,
+            };
+        };
         if (value == .refuse) _ = self.staged.remove(value.refuse.offer.value.intent.transfer);
         return result;
     }
@@ -824,4 +831,61 @@ test "retained peer connection detects exit and finishRetaining preserves usable
     try std.testing.expect(observed_dead);
     slot.finishRetaining(false);
     try std.testing.expect(slot.connection == null);
+}
+
+test "placement retries a stalled stage but reports persistent pressure before acceptance" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var frame: [16384]u8 = undefined;
+    var wire: Connection = .{
+        .allocator = a,
+        .io = io,
+        .child = try @import("spawn.zig").child(io, .{
+            .argv = &.{"/bin/cat"},
+            .stdin = .pipe,
+            .stdout = .ignore,
+            .stderr = .inherit,
+        }),
+        .channel = .{ .argv = &.{}, .remote_name = "peer" },
+        .site = std.mem.zeroes(p.Site),
+        .frame = &frame,
+    };
+    defer _ = stopChild(&wire.child, io);
+    const offer = std.mem.zeroes(p.Signed(p.Offer));
+    const peer: state.Name = .{ .bytes = "source" };
+    const probe: p.Request = .{ .stage = .{
+        .peer = peer,
+        .offer = offer,
+        .offset = 0,
+        .bytes = .{ .bytes = "" },
+    } };
+    const replies =
+        \\{"id":"1","error":{"message":"Overloaded"}}
+        \\{"id":"2","error":{"message":"Overloaded"}}
+        \\{"id":"3","error":{"message":"Overloaded"}}
+        \\{"id":"4","result":"2"}
+        \\{"id":"5","error":{"message":"Overloaded"}}
+        \\{"id":"6","error":{"message":"Overloaded"}}
+        \\{"id":"7","error":{"message":"Denied"}}
+        \\{"id":"8","error":{"message":"Overloaded"}}
+        \\
+    ;
+    @memcpy(wire.input[0..replies.len], replies);
+    wire.end = replies.len;
+    try std.testing.expectError(error.Overloaded, wire.request(a, probe));
+    const offset = try values.fromJson(u64, a, try wire.request(a, probe));
+    try std.testing.expectEqual(2, offset);
+    var chunk = probe;
+    chunk.stage.offset = offset;
+    chunk.stage.bytes.bytes = "cd";
+    try std.testing.expectError(error.Overloaded, wire.request(a, chunk));
+    try std.testing.expectError(error.PeerRejected, wire.request(a, probe));
+    try std.testing.expectError(error.PeerBusy, wire.request(a, .{ .accept_staged = .{
+        .peer = peer,
+        .operation = .{ .bytes = "resume" },
+        .offer = offer,
+    } }));
+    try std.testing.expectEqual(8, wire.sequence);
 }

@@ -817,10 +817,11 @@ driver ended. It then surrenders a key the driver holds unless a committed row
 holds it, releases the program, and tears down the resident. If a step fails,
 the driver stays lost and keeps its key and resident, the end is retried, and
 the namespace is fenced while the resident remains. A refusal is recorded in
-the same commit that removes its key from the turn's row. If that commit fails,
-the namespace is fenced, and the turn re-runs and is refused again after a
-restart. A non-transient refusal or every third transient refusal emits a
-`blocked` event carrying `error`, `class` and `count`. The subject parks with
+the same commit that removes its key from the turn's row. If that commit fails
+with a settlement outstanding, the namespace is fenced. Restart restores the
+previous committed turn. A non-transient refusal blocks the subject, as does
+the third, sixth or eighth transient refusal. The `blocked` event carries
+`error`, `class` and `count`. The subject parks with
 `publication_refused` unless a work's `request_cut` preserves its certification
 hold. In that case the work keeps its blocker and the refusal belongs to the
 work, leaving any root hold intact. While a refused root turn or controller boot
