@@ -185,6 +185,56 @@ fn present(ctx: native.Context, input: u32) !native.json.Value {
 const CapturingIncrement = struct {
     var interpretations: usize = 0;
     var fault: ?HostFault = null;
+    var storage_probe: ?*StorageProbe = null;
+    const StorageProbe = struct {
+        owner: *native.Namespace,
+        ref: native.testing.state.Reference,
+        secondary: bool,
+        observed: bool = false,
+
+        fn run(self: *StorageProbe, ctx: native.registry.ProjectionContext) !void {
+            const store = &self.owner.store;
+            const limit = try store.database.blobLimit();
+            if (!self.secondary) try store.database.exec(
+                \\CREATE TEMP VIEW dependencies AS SELECT zeroblob(2048) AS parent_bytes,
+                \\2048 AS child_bytes, zeroblob(32) AS parent, zeroblob(32) AS child
+            );
+            try store.database.limitLength(1024);
+            const result = self.read(ctx);
+            try store.database.limitLength(@intCast(limit));
+            if (!self.secondary) try store.database.exec("DROP VIEW temp.dependencies");
+            return result;
+        }
+
+        fn read(self: *StorageProbe, ctx: native.registry.ProjectionContext) !void {
+            const store = &self.owner.store;
+            if (self.secondary) {
+                const bytes = ctx.object(self.ref, self.ref.bytes) catch |err| {
+                    if (err != error.Capacity) return err;
+                    const missing = ctx.objects.workspaceView(ctx.allocator, .{
+                        .kind = .view,
+                        .id = .{ .bytes = "" },
+                    }) catch |other| {
+                        if (other != error.InvalidReference) return other;
+                        self.observed = true;
+                        return err;
+                    };
+                    _ = missing;
+                    return error.ExpectedMissingView;
+                };
+                ctx.allocator.free(bytes);
+            } else {
+                const RefType = @TypeOf(self.ref);
+                const parent: RefType = .{ .digest = @splat(0), .bytes = 2048 };
+                store.checkDependencies(RefType, RefType, parent, parent) catch |err| {
+                    if (err != error.Capacity) return err;
+                    self.observed = true;
+                    return err;
+                };
+            }
+            return error.ExpectedStorageFailure;
+        }
+    };
     var dependency_pending = false;
     var exhausted = false;
     const HostFault = enum {
@@ -220,6 +270,7 @@ const CapturingIncrement = struct {
         defer value.deinit();
         if (value.value != 20) return .refused;
         if (exhausted) return error.OutOfMemory;
+        if (storage_probe) |probe| try probe.run(ctx);
         if (fault) |kind| try hostFault(ctx, kind);
         const replay = try ctx.allocator.alloc(u8, 2 * 1024 * 1024);
         @memset(replay, 'R');
@@ -2090,6 +2141,36 @@ const OwnerRecoveryFixture = struct {
         try std.testing.expect(!self.namespace.store.fenced);
     }
 
+    fn storageFailure(
+        self: *OwnerRecoveryFixture,
+        task: [16]u8,
+        occurrence_id: [32]u8,
+        secondary: bool,
+    ) !void {
+        const store = &self.namespace.store;
+        const ref = blk: {
+            try store.begin();
+            errdefer store.rollback();
+            const blob: [2048]u8 = @splat('x');
+            const object = try store.putObject(&blob);
+            try self.namespace.commit("test.storage-probe");
+            break :blk object;
+        };
+        var probe = CapturingIncrement.StorageProbe{
+            .owner = &self.namespace,
+            .ref = ref,
+            .secondary = secondary,
+        };
+        CapturingIncrement.storage_probe = &probe;
+        defer CapturingIncrement.storage_probe = null;
+        self.expectInterpretationError(task, occurrence_id, error.Capacity) catch |err| {
+            try std.testing.expect(probe.observed);
+            if (err == error.TestExpectedError) return error.StorageFaultParked;
+            return err;
+        };
+        try std.testing.expect(probe.observed);
+    }
+
     fn ownerFailuresPropagate(self: *OwnerRecoveryFixture) !void {
         const submitted = try self.service.submit(self.frame, "owner-failure-capture", 20);
         const task = submitted.receipt.task;
@@ -2108,6 +2189,8 @@ const OwnerRecoveryFixture = struct {
         defer CapturingIncrement.exhausted = false;
         try self.expectInterpretationError(task, work.occurrence, error.OutOfMemory);
         CapturingIncrement.exhausted = false;
+        for ([_]bool{ false, true }) |secondary|
+            try self.storageFailure(task, work.occurrence, secondary);
         const bytes = (try self.namespace.store.recordBytes(
             self.frame,
             "capture",
@@ -17130,7 +17213,30 @@ fn s6cRetrySnapshot(home: evaluator.Realization, failure: kosmos.Error) !void {
     try fixture.service.validateWorkspace(fixture.frame, saved.id);
 }
 
+fn suspendUnpairedDrop() !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const saved = try s6cCarried(&fixture, .unpaired_refusal, .core);
+    clearInjections();
+    fixture.service.roots.pace(1);
+    try s6bBeginSlices(&fixture, saved.id);
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    const active = fixture.service.active orelse return error.MissingRoot;
+    try std.testing.expect(active.advanced and active.root_control != null);
+    try fixture.service.park(fixture.frame);
+    const row = try rootRow(&fixture.namespace, fixture.frame, saved.id);
+    const pending = row.pending orelse return error.MissingPendingTurn;
+    const report = pending.omission orelse return error.MissingOmission;
+    const dropped = report.dropped orelse return error.MissingDroppedReport;
+    try std.testing.expectEqualDeep(saved.key.?, dropped.key);
+    try std.testing.expectEqual(saved.bytes.?, dropped.bytes);
+    try std.testing.expectEqual(0, (try s6cOmitted(&fixture, saved.id)).rows);
+    try fixture.service.validateWorkspace(fixture.frame, saved.id);
+}
+
 test "root cut refusal: L3 an unpaired publication has no dropped pair ordinal" {
+    try suspendUnpairedDrop();
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     defer clearInjections();

@@ -3498,11 +3498,12 @@ pub const Owner = struct {
                 copy.inherited == 0 or copy.inherited != copy.unchecked) return null;
             const id = exposureId(.{ .task = copy.task }, copy.pair.toPair());
             const root = try read(store, Exposure, .exposure, &id) orelse return null;
-            if (root.has_work != 0) return error.CorruptState;
-            var expected = root;
-            expected.has_work = 1;
-            expected.inherited = root.unchecked;
-            if (!contracts.eql(expected, copy)) return null;
+            if (root.has_work != 0 or !contracts.eql(root.task, copy.task) or
+                !contracts.eql(root.pair, copy.pair)) return error.CorruptState;
+            if (copy.uses > copy.unchecked and contracts.eql(saved.range(), copy.range()))
+                return null;
+            if (!contracts.eql(root.range(), copy.range()) and
+                !root.range().extendsRange(copy.range())) return null;
             for (saved.pending) |entry| {
                 if (entry.key.empty()) continue;
                 const job = try recorded(store, copy, entry) orelse continue;
@@ -3511,37 +3512,69 @@ pub const Owner = struct {
             return null;
         }
 
+        fn inheritedWindow(source: ExposureWindow, prefix: Unchecked) ExposureWindow {
+            if (contracts.eql(source.range(), prefix)) return source;
+            var candidate = ExposureWindow{ .fixed = .{}, .pending = source.pending };
+            for (&candidate.pending) |*entry| {
+                if (entry.revision < prefix.first or entry.revision > prefix.last) entry.* = .{};
+            }
+            const keys = candidate.range().count;
+            const retained = prefix.count -| keys;
+            if (retained != 0 and retained <= source.fixed.count) {
+                candidate.fixed = .{
+                    .count = retained,
+                    .first = source.fixed.first,
+                    .last = if (retained == 1)
+                        source.fixed.first
+                    else
+                        @min(prefix.last, source.fixed.last),
+                };
+            }
+            if (contracts.eql(candidate.range(), prefix)) return candidate;
+            return .{ .fixed = prefix };
+        }
+
         fn restoreTarget(
             store: *Store,
             root: Exposure,
             copy: Exposure,
             saved: ExposureWindow,
+            legacy: bool,
         ) !LegacyCoverage {
             const window = try taggedWindow(store, root);
+            const carried = inheritedWindow(window, copy.range());
             var shared = LegacyCoverage{
                 .rows = .{
                     .{ .value = root, .window = window },
-                    .{ .value = copy, .window = window },
+                    .{ .value = copy, .window = carried },
                 },
                 .promoted = true,
-                .common_fixed = window.fixed.count,
+                .common_fixed = carried.fixed.count,
             };
-            const target = &shared.rows[1];
-            target.value.uses +|= saved.range().count;
-            target.value.inherited = window.fixed.count;
-            target.window.fixed.include(saved.fixed);
-            for (saved.pending) |entry| {
-                if (entry.key.empty()) continue;
-                shared.common_fixed +|= try track(
-                    store,
-                    copy,
-                    &target.window,
-                    entry.key,
-                    entry.revision,
-                    &shared.rows[0].window,
-                );
+            shared.rows[1].value.inherited = carried.fixed.count;
+            if (legacy) shared.common_fixed +|= saved.fixed.count;
+            for (&shared.rows, 0..) |*row, index| {
+                if (index == 1 or legacy) {
+                    row.window.fixed.include(saved.fixed);
+                    row.value.uses +|= saved.fixed.count;
+                }
+                for (saved.pending) |entry| {
+                    if (entry.key.empty()) continue;
+                    if (try recorded(store, copy, entry)) |job| {
+                        if (!exposureMatches(row.value, job.subject())) continue;
+                    } else if (index == 0 and !legacy) continue;
+                    shared.common_fixed +|= try track(
+                        store,
+                        row.value,
+                        &row.window,
+                        entry.key,
+                        entry.revision,
+                        &shared.rows[1 - index].window,
+                    );
+                    row.value.uses +|= 1;
+                }
+                row.value.update(row.window.range());
             }
-            target.value.update(target.window.range());
             return shared;
         }
 
@@ -3574,6 +3607,7 @@ pub const Owner = struct {
                 self: Candidates,
                 store: *Store,
                 window: *const ExposureWindow,
+                intent: WindowIntent,
             ) !?Assignment {
                 const pending = window.range();
                 if (self.root) |root| if (self.inherited) |copy| {
@@ -3592,10 +3626,16 @@ pub const Owner = struct {
                         return null;
                     }
                     if (self.exact) |v| if (self.covering and v.has_work != value.has_work) {
+                        var disputed = false;
                         for (window.pending) |entry| {
                             if (entry.key.empty()) continue;
                             if (try recorded(store, value, entry) != null) break;
-                        } else return error.CorruptState;
+                            if (intent == .replay and contracts.eql(intent.replay, entry.key))
+                                disputed = true;
+                        } else {
+                            if (disputed) return error.CorruptState;
+                            return null;
+                        }
                     };
                     return .{ .owner = value };
                 }
@@ -3638,7 +3678,7 @@ pub const Owner = struct {
                     return error.CorruptState;
                 if (active != null and item != null) {
                     if (try replacedRoot(store, value, &window)) |root|
-                        return try restoreTarget(store, root, value, window);
+                        return try restoreTarget(store, root, value, window, false);
                 }
                 if (!contracts.eql(window.range(), value.range())) continue;
                 if (!try displaced(store, value, &window)) continue;
@@ -3665,7 +3705,7 @@ pub const Owner = struct {
             const match = try splitWindowOwner(store, subject.task, &old, saved, .project) orelse
                 return null;
             const value = match.owner;
-            if (match.replaced) return try restoreTarget(store, value, match.copy.?, saved);
+            if (match.replaced) return try restoreTarget(store, value, match.copy.?, saved, true);
             const checked = value.suspect == 0 and value.uses > value.unchecked;
             if (!checked and value.suspect == 0 and value.inherited == 0 and
                 (!sharedKey(subject) or !try displaced(store, value, &saved))) return null;
@@ -4095,12 +4135,14 @@ pub const Owner = struct {
         return if (exposureMatches(value, subject)) window else null;
     }
 
+    const WindowIntent = union(enum) { project, require, replay: Id };
+
     fn splitWindowOwner(
         store: *LegacyCoverage.Store,
         task: state.TaskId,
         id: []const u8,
         window: ExposureWindow,
-        intent: enum { project, require },
+        intent: WindowIntent,
     ) !?LegacyCoverage.Assignment {
         const suffix = @sizeOf(state.Digest) + @sizeOf(Code);
         if (id.len != task.len + suffix) return error.CorruptState;
@@ -4127,7 +4169,7 @@ pub const Owner = struct {
             if (contracts.eql(fixed, pending) or fixed.extendsRange(pending))
                 candidates.include(value, fixed, tagged != null or fixed.count != pending.count);
         }
-        return candidates.resolve(store, &window) catch |err| {
+        return candidates.resolve(store, &window, intent) catch |err| {
             if (err == error.CorruptState and intent == .project) return null;
             return err;
         };
@@ -4258,7 +4300,7 @@ pub const Owner = struct {
         try self.putExposure(subject, pair, value);
     }
 
-    fn splitExposure(self: *Owner, task: state.TaskId, id: []const u8) !?Exposure {
+    fn splitExposure(self: *Owner, task: state.TaskId, id: []const u8, key: Id) !?Exposure {
         const suffix = @sizeOf(state.Digest) + @sizeOf(Code);
         if (id.len == task.len + suffix) {
             const bytes = try self.body(.exposure_window, id, self.allocator) orelse
@@ -4266,7 +4308,8 @@ pub const Owner = struct {
             defer self.allocator.free(bytes);
             const window = try decode(ExposureWindow, bytes);
             const store = &self.namespace.store;
-            const assignment = try splitWindowOwner(store, task, id, window, .require) orelse
+            const intent: WindowIntent = .{ .replay = key };
+            const assignment = try splitWindowOwner(store, task, id, window, intent) orelse
                 return null;
             return assignment.owner;
         }
@@ -4320,7 +4363,8 @@ pub const Owner = struct {
         } else try list.append(a, value);
     }
 
-    fn taskExposures(self: *Owner, task: state.TaskId, pending: ?Code) ![]Exposure {
+    fn taskExposures(self: *Owner, task: state.TaskId, requested: ?*const Job) ![]Exposure {
+        const pending: ?Code = if (requested) |job| job.pair else null;
         const last = task ++ @as([1 + 32 + @sizeOf(Code)]u8, @splat(0xff));
         const index: Kind = if (pending == null) .exposure else .exposure_window;
         var query = try self.namespace.store.database.prepare(
@@ -4341,7 +4385,7 @@ pub const Owner = struct {
             const id = try query.bytes(1);
             if (pending) |code| if (!std.mem.endsWith(u8, id, std.mem.asBytes(&code))) continue;
             const value = if (query.isNull(0))
-                try self.splitExposure(task, id) orelse continue
+                try self.splitExposure(task, id, requested.?.key) orelse continue
             else
                 try decode(Exposure, try query.bytes(0));
             if (!contracts.eql(value.task, task)) return error.CorruptState;
@@ -4483,7 +4527,7 @@ pub const Owner = struct {
 
     pub fn replayCopies(self: *Owner, job: Job) !?state.Reference {
         if (job.outcome != .publication) return null;
-        const rows = try self.taskExposures(job.task, job.pair);
+        const rows = try self.taskExposures(job.task, &job);
         defer self.allocator.free(rows);
         var copies: std.ArrayList(ExposureLink) = .empty;
         defer copies.deinit(self.allocator);
@@ -4524,7 +4568,7 @@ pub const Owner = struct {
 
     pub fn releaseExposure(self: *Owner, job: Job, agreed: bool) !void {
         if (job.outcome != .publication) return;
-        const rows = try self.taskExposures(job.task, job.pair);
+        const rows = try self.taskExposures(job.task, &job);
         defer self.allocator.free(rows);
         const pair = job.pair.toPair();
         for (rows) |*value| {

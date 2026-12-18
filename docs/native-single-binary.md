@@ -827,8 +827,10 @@ included, retries from its last committed state, under that state's key when it
 holds one; a turn that has begun advancing re-runs at most the slice since its
 last suspend. `OutOfMemory` or `Capacity` while an attempt is open drops its
 evidence and retries the call once in process, before the first of those three
-tries. The dropped capture's key and size stay with the turn until its next
-publication or refusal records them. A retry that re-adopts the committed
+tries. The dropped capture's key and size survive suspension, including a
+restart without a pair. A paired publication or a refusal that settles the
+attempt records them. A base publication without a pair takes no pair ordinal
+and ends the turn without a report. A retry that re-adopts the committed
 record under the dropped key, or that runs under a new key because the dropped
 key was never committed, captures again what was dropped, and nothing is
 recorded. Every driver end (retire, discard, close or lose) first marks the

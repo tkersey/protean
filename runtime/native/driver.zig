@@ -2219,9 +2219,8 @@ pub const Driver = opaque {
         if (owner.life != .live) return error.InvalidState;
         std.debug.assert(owner.attempt == .none);
         if (saved.dropped == null or owner.owned == null) return;
-        const pair = (try self.pairOf()) orelse return;
         var carried = saved;
-        carried.pair = pair;
+        if (try self.pairOf()) |pair| carried.pair = pair;
         owner.attempt = .of(carried);
     }
     pub fn revise(self: *Driver, revision: u64) void {

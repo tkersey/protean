@@ -14661,7 +14661,9 @@ test "native_certification. the activation revision distinguishes identical fork
     }
 }
 
-fn displacedFork(tagged: bool, agree: bool) !void {
+const ForkGrowth = enum { none, root_check, target_check, root_fixed };
+
+fn displacedFork(tagged: bool, agree: bool, growth: ForkGrowth) !void {
     var held: VerifierFixture = undefined;
     try held.init("displaced");
     defer held.deinit();
@@ -14681,7 +14683,18 @@ fn displacedFork(tagged: bool, agree: bool) !void {
         .unchecked = 1,
         .uses = 1,
     };
-    try writeTaggedFork(owner, value, null);
+    var source = value;
+    switch (growth) {
+        .none => {},
+        .root_check => source.uses += 1,
+        .target_check => value.uses += 1,
+        .root_fixed => {
+            source.uses += 1;
+            source.unchecked += 1;
+            source.last = 6;
+        },
+    }
+    try writeTaggedFork(owner, source, null);
     value.has_work = 1;
     value.inherited = 1;
     if (!tagged) try oldWindow(owner, job, saved);
@@ -14709,13 +14722,143 @@ fn displacedFork(tagged: bool, agree: bool) !void {
 }
 
 test "native_certification. a replaced legacy target retains its publication" {
-    try displacedFork(false, true);
-    try displacedFork(false, false);
+    for (std.enums.values(ForkGrowth)) |growth| {
+        try displacedFork(false, true, growth);
+        try displacedFork(false, false, growth);
+    }
+    for ([_]bool{ false, true }) |fixed| {
+        for ([_]bool{ false, true }) |grew| {
+            try mixedDisplacement(fixed, true, grew);
+            try mixedDisplacement(fixed, false, grew);
+        }
+        try retiredPromotion(false, fixed);
+        try retiredPromotion(true, fixed);
+    }
 }
 
 test "native_certification. a replaced tagged target retains its publication" {
-    try displacedFork(true, true);
-    try displacedFork(true, false);
+    for (std.enums.values(ForkGrowth)) |growth| {
+        try displacedFork(true, true, growth);
+        try displacedFork(true, false, growth);
+    }
+}
+
+fn mixedDisplacement(fixed: bool, copied_first: bool, grew: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("mixed-displaced");
+    defer held.deinit();
+    const owner = held.service.certifier.?;
+    try held.namespace.store.begin();
+    defer held.namespace.store.rollback();
+    const child = suffixJob(1, 4, true);
+    const parent = suffixJob(2, 5, false);
+    const shared = suffixJob(3, 6, false);
+    const pair = child.pair.toPair();
+    const root: certification.Subject = .{ .task = child.task };
+    const zero: certification.Subject = .{ .task = child.task, .work = @splat(0) };
+    var saved: certification.ExposureWindow = .{ .fixed = .{} };
+    try retainForkJob(owner, &saved, child);
+    if (fixed) saved.fixed.add(1) else try retainForkJob(owner, &saved, parent);
+    try oldWindow(owner, child, saved);
+    var current: certification.ExposureWindow = .{ .fixed = .{} };
+    try retainForkJob(owner, &current, shared);
+    var value: certification.Exposure = .{
+        .task = child.task,
+        .pair = child.pair,
+        .first = 6,
+        .last = 6,
+        .unchecked = 1,
+        .uses = 1,
+    };
+    if (grew) {
+        value.uses = 2;
+        value.unchecked = 2;
+        value.first = 2;
+        current.fixed.add(2);
+    }
+    var origin = value;
+    if (grew) {
+        current.fixed.add(7);
+        origin.uses += 1;
+        origin.unchecked += 1;
+        origin.last = 7;
+    }
+    try writeTaggedFork(owner, origin, current);
+    value.has_work = 1;
+    value.inherited = value.unchecked;
+    try writeTaggedFork(owner, value, null);
+    const links = try owner.replayCopies(shared);
+    if (grew and links == null) return error.MissingCopiedPrefix;
+    const before = (try owner.exposure(root, pair)).?;
+    try std.testing.expectEqual(if (grew) @as(u64, 4) else 2, before.unchecked);
+    const earliest: u64 = if (fixed) 1 else if (grew) 2 else 5;
+    try std.testing.expectEqual(earliest, before.first);
+    const target = (try owner.exposure(zero, pair)).?;
+    const count = value.unchecked + 1 + @as(u64, @intFromBool(fixed));
+    try std.testing.expectEqual(count, target.unchecked);
+    try std.testing.expect(links != null);
+    try std.testing.expectEqual(null, try owner.replayCopies(child));
+    if (!fixed) try std.testing.expectEqual(null, try owner.replayCopies(parent));
+    if (copied_first) try owner.releaseExposure(shared, true);
+    try owner.releaseExposure(child, true);
+    if (!fixed) try owner.releaseExposure(parent, true);
+    if (!copied_first) try owner.releaseExposure(shared, true);
+    for ([_]certification.Subject{ root, zero }) |subject| {
+        const remaining = (try owner.exposure(subject, pair)).?;
+        const retained: u64 = if (!grew) 0 else if (subject.work == null) 2 else 1;
+        try std.testing.expectEqual(retained + @intFromBool(fixed), remaining.unchecked);
+        if (remaining.unchecked == 0) continue;
+        try std.testing.expectEqual(earliest, remaining.first);
+        const last: u64 = if (!grew) 1 else if (subject.work == null) 7 else 2;
+        try std.testing.expectEqual(last, remaining.last);
+    }
+}
+
+fn retiredPromotion(work: bool, fixed: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("retired-promotion");
+    defer held.deinit();
+    const owner = held.service.certifier.?;
+    try held.namespace.store.begin();
+    defer held.namespace.store.rollback();
+    const first = suffixJob(1, 1, work);
+    const next = suffixJob(2, 3, work);
+    const pair = first.pair.toPair();
+    var saved: certification.ExposureWindow = .{ .fixed = .{} };
+    try saved.track(first.key, 1);
+    try oldWindow(owner, first, saved);
+    var current: certification.ExposureWindow = .{ .fixed = .{} };
+    current.fixed.add(1);
+    if (!fixed) try retainForkJob(owner, &current, next);
+    var value: certification.Exposure = .{
+        .task = first.task,
+        .pair = first.pair,
+        .has_work = first.has_work,
+        .first = 1,
+        .last = 3,
+        .unchecked = 2,
+        .uses = 3,
+    };
+    try writeTaggedFork(owner, value, if (fixed) null else current);
+    value.has_work = @intFromBool(!work);
+    value.last = 1;
+    value.unchecked = 1;
+    value.uses = 1;
+    try writeTaggedFork(owner, value, null);
+    if (fixed) {
+        try owner.activateController(first.task, @splat(7), @splat(8));
+    } else {
+        try std.testing.expectEqual(null, try owner.replayCopies(next));
+        try owner.releaseExposure(next, true);
+    }
+    for ([_]?[32]u8{ null, @splat(0) }) |digest| {
+        const subject: certification.Subject = .{ .task = first.task, .work = digest };
+        const remaining = (try owner.exposure(subject, pair)).?;
+        const grew = fixed and (digest != null) == work;
+        try std.testing.expectEqual(if (grew) @as(u64, 2) else 1, remaining.unchecked);
+        try std.testing.expectEqual(1, remaining.first);
+        try std.testing.expectEqual(if (grew) @as(u64, 3) else 1, remaining.last);
+    }
 }
 
 fn importedFork(live: bool) !void {

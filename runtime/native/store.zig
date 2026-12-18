@@ -226,6 +226,7 @@ pub const Store = struct {
     data_version: u64 = 0,
     sealed_generation: ?u64 = null,
     projecting: bool = false,
+    projection_failures: u8 = 0,
     root_stages: request_stage.Roots = .{},
     request_holds: @import("certification.zig").RequestHolds = .{},
     job_totals: ?@import("certification.zig").JobTotals = null,
@@ -894,14 +895,28 @@ pub const Store = struct {
             return error.StaleConsumer;
     }
 
-    pub fn projectionFailed(source: ?*anyopaque, err: anyerror) bool {
-        const pointer = source orelse return false;
+    fn projectionBit(err: anyerror) u8 {
+        return switch (err) {
+            error.Capacity => 1,
+            error.Busy => 2,
+            error.Closed => 4,
+            error.Constraint => 8,
+            error.AlreadyOpen => 16,
+            error.RecoveryRequired => 32,
+            else => 0,
+        };
+    }
+
+    pub fn projectionError(source: ?*anyopaque, err: anyerror) anyerror {
+        const bit = projectionBit(err);
+        if (bit == 0) return err;
+        const pointer = source orelse return error.InvalidCapture;
         const scope: *const ProjectionScope = @ptrCast(@alignCast(pointer));
-        return (scope.failure orelse return false) == err;
+        if (scope.store.projection_failures & bit == 0) return error.InvalidCapture;
+        return err;
     }
 
     const ProjectionScope = struct {
-        failure: ?anyerror = null,
         store: *Store,
         epoch: u64,
         opened: bool,
@@ -909,7 +924,7 @@ pub const Store = struct {
         binding: @import("registry.zig").ProjectionBinding,
 
         fn failed(scope: *ProjectionScope, err: anyerror) anyerror {
-            scope.failure = err;
+            scope.store.projection_failures |= projectionBit(err);
             return err;
         }
 
@@ -925,6 +940,7 @@ pub const Store = struct {
                 "SELECT generation FROM meta WHERE singleton=1",
             ) != self.head.generation) return self.corrupt();
             try self.checkIntegrity();
+            self.projection_failures = 0;
             self.projecting = true;
             return .{
                 .store = self,
@@ -1085,7 +1101,10 @@ pub const Store = struct {
                 @compileError("context dependencies cannot contain host observer evidence");
             }
         }{ .store = self, .parent = parent };
-        try state.visitReferencesAs(T, Ref, value, &sink);
+        state.visitReferencesAs(T, Ref, value, &sink) catch |err| {
+            if (self.projecting) self.projection_failures |= projectionBit(err);
+            return err;
+        };
     }
 
     pub fn installAttemptIndex(self: *Store) !void {

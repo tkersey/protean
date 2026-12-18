@@ -1116,20 +1116,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             this.response,
                         ) catch |err| {
                             if (mode == .archive) return err;
-                            switch (err) {
-                                error.Capacity,
-                                error.Busy,
-                                error.Closed,
-                                error.Constraint,
-                                error.AlreadyOpen,
-                                error.RecoveryRequired,
-                                => if (!storage.Store.projectionFailed(
-                                    context.objects.native_scope,
-                                    err,
-                                )) return error.InvalidCapture,
-                                else => {},
-                            }
-                            return err;
+                            return storage.Store.projectionError(context.objects.native_scope, err);
                         };
                     }
                 }{
