@@ -13245,6 +13245,334 @@ const LegacyLayout = enum {
     }
 };
 
+fn forkPublication(task: [16]u8, work: ?[32]u8) certification.Job {
+    const pair: certification.Pair = .{
+        .artifact = @splat(0x51),
+        .compiler = @splat(0x52),
+        .code = @splat(0x53),
+    };
+    return .{
+        .key = .{ .issuer = 9 + @as(u64, task[0]), .sequence = 1 },
+        .pair = .of(pair),
+        .task = task,
+        .has_work = @intFromBool(work != null),
+        .work = work orelse @splat(0),
+        .image = @splat(0x71),
+        .ordinal = 1,
+        .revision = 4,
+        .obligation = .probation,
+        .outcome = .publication,
+        .estimate = 1,
+        .bytes = 1,
+    };
+}
+
+const Evolution = enum {
+    independent,
+    independent_later,
+    disposed_later,
+    unpromoted,
+    unpromoted_fixed,
+    residual_later,
+    residual_earlier,
+    root_later,
+    root_first,
+    root_extended,
+    root_credited,
+    shared_fixed,
+    shared_checked,
+    separate_fixed,
+
+    fn independentUse(self: Evolution) bool {
+        return self == .independent or self == .independent_later;
+    }
+
+    fn rootGrew(self: Evolution) bool {
+        return self == .root_first or self == .root_later or self == .root_extended;
+    }
+
+    fn residualGrew(self: Evolution) bool {
+        return self == .residual_earlier or self == .residual_later;
+    }
+};
+
+test "native_certification. independent marked siblings keep distinct publications" {
+    try evolveCoverage(&.{ .independent, .independent_later });
+}
+
+test "native_certification. a retired job cannot clear a longer independent sibling" {
+    try evolveCoverage(&.{.disposed_later});
+}
+
+test "native_certification. an inherited window links before root promotion" {
+    try evolveCoverage(&.{ .unpromoted_fixed, .unpromoted });
+}
+
+test "native_certification. an inherited window survives later residual use" {
+    try evolveCoverage(&.{ .residual_later, .residual_earlier });
+}
+
+test "native_certification. a residual inherits both generations of pending jobs" {
+    try evolveCoverage(&.{ .root_later, .root_first, .root_extended, .root_credited });
+}
+
+test "native_certification. fixed overlap survives materialization before activation" {
+    try evolveCoverage(&.{ .shared_checked, .shared_fixed, .separate_fixed });
+}
+
+fn evolveCoverage(modes: []const Evolution) !void {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var ns = try native.Namespace.open(a, std.testing.io, try fixture.path("evolve"));
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    var index: u8 = 0;
+    for (modes) |mode| for ([_]bool{ true, false }) |agreed| {
+        index += 1;
+        var job = forkPublication(@splat(index), null);
+        job.revision = if (mode == .unpromoted_fixed) 2 else 1;
+        try ns.store.begin();
+        defer ns.store.rollback();
+        switch (mode) {
+            .shared_fixed, .shared_checked, .separate_fixed => {
+                try activateShared(owner, job, mode, agreed);
+            },
+            else => try settleEvolution(owner, job, mode, agreed),
+        }
+    };
+}
+
+fn activateShared(
+    owner: *certification.Owner,
+    job: certification.Job,
+    mode: Evolution,
+    reverse: bool,
+) !void {
+    const task = job.task;
+    const pair = job.pair.toPair();
+    const root: certification.Subject = .{ .task = task };
+    const zero: certification.Subject = .{ .task = task, .work = @splat(0) };
+    var value: certification.Exposure = .{
+        .task = task,
+        .pair = job.pair,
+        .uses = 2,
+        .unchecked = 2,
+        .first = 1,
+        .last = 2,
+    };
+    if (mode == .separate_fixed) {
+        value.uses += 1;
+        try owner.putExposure(root, pair, value);
+        value.uses -= 1;
+        value.has_work = 1;
+        value.inherited = 2;
+        try owner.putExposure(zero, pair, value);
+    } else {
+        const key = task ++ value.work ++ std.mem.asBytes(&job.pair).*;
+        try owner.namespace.store.putCertification(
+            @backingInt(certification.Kind.exposure),
+            &key,
+            std.mem.asBytes(&value),
+        );
+        if (mode == .shared_checked) {
+            var checked = (try owner.exposure(root, pair)).?;
+            checked.uses += 1;
+            try owner.putExposure(root, pair, checked);
+        }
+    }
+    if (reverse) {
+        try owner.activateController(task, @splat(0), @splat(16));
+    } else try owner.activateController(task, @splat(16), @splat(0));
+    const got = (try owner.exposure(if (reverse) zero else root, pair)).?;
+    try std.testing.expectEqual(@as(u64, if (mode == .separate_fixed) 4 else 2), got.unchecked);
+    try std.testing.expectEqual(1, got.first);
+    try std.testing.expectEqual(2, got.last);
+}
+
+fn settleEvolution(
+    owner: *certification.Owner,
+    job: certification.Job,
+    mode: Evolution,
+    agreed: bool,
+) !void {
+    const independent = mode.independentUse();
+    const retired = mode == .disposed_later;
+    const root: certification.Subject = .{ .task = job.task };
+    const zero: certification.Subject = .{ .task = job.task, .work = @splat(0) };
+    const pair = job.pair.toPair();
+    var next = job;
+    next.key.sequence += 1;
+    next.revision += 1;
+    next.ordinal += 1;
+    try writeEvolution(owner, job, next, mode);
+    const copies = try owner.replayCopies(job);
+    try std.testing.expectEqual(!independent and !retired, copies != null);
+    if (copies != null) try expectLinkedRest(owner, job, mode);
+    if (mode.rootGrew()) try std.testing.expect((try owner.replayCopies(next)) != null);
+    if (mode == .root_later) try owner.releaseExposure(next, agreed);
+    try owner.releaseExposure(job, agreed);
+    if (mode == .root_first or mode == .root_extended) {
+        try std.testing.expect((try owner.replayCopies(next)) != null);
+        try owner.releaseExposure(next, agreed);
+    }
+    if (mode == .root_extended) {
+        const last = laterJob(next);
+        try std.testing.expectEqual(null, try owner.replayCopies(last));
+        const held = (try owner.exposure(root, pair)).?;
+        try std.testing.expectEqual(4, held.last);
+        try owner.releaseExposure(last, true);
+    }
+    const own = (try owner.exposure(root, pair)).?;
+    const other = (try owner.exposure(zero, pair)).?;
+    const remain: u64 = if (agreed and !retired) 0 else if (mode.rootGrew()) 2 else 1;
+    const fixed: u64 = @intFromBool(mode == .unpromoted_fixed);
+    try std.testing.expectEqual(remain + fixed, own.unchecked);
+    const separate: u64 = if (mode == .independent) 1 else 2;
+    const extra: u64 = @intFromBool(mode.residualGrew() or mode == .root_credited);
+    const count = if (independent or retired) separate else remain + fixed + extra;
+    try std.testing.expectEqual(count, other.unchecked);
+    try std.testing.expect(other.inherited <= other.unchecked);
+    if (agreed and mode.residualGrew()) {
+        const last: u64 = if (mode == .residual_earlier) 7 else 3;
+        try std.testing.expectEqual(last, other.first);
+        try std.testing.expectEqual(last, other.last);
+    }
+    if (agreed and fixed != 0) {
+        try std.testing.expectEqual(1, other.first);
+        try std.testing.expectEqual(1, other.last);
+    }
+    if (independent) try std.testing.expectEqual(1, other.suspect);
+    if (!agreed and !independent and !retired) {
+        try owner.activateController(job.task, @splat(18), @splat(0));
+        try std.testing.expectEqual(count, (try owner.exposure(root, pair)).?.unchecked);
+    }
+}
+
+fn expectLinkedRest(owner: *certification.Owner, job: certification.Job, mode: Evolution) !void {
+    const a = owner.allocator;
+    const ref = (try owner.replayCopies(job)) orelse return error.MissingReplayCopy;
+    const bytes = try owner.namespace.store.object(a, ref, null);
+    defer a.free(bytes);
+    var links = try protean.contracts.decodeOwned(certification.ExposureLinks, a, bytes);
+    defer links.deinit();
+    try std.testing.expectEqual(1, links.value.items.len);
+    const link = links.value.items[0];
+    try std.testing.expectEqualDeep(@as([32]u8, @splat(0)), link.work.?);
+    var expected: certification.Unchecked = .{};
+    if (mode.rootGrew()) expected.add(2);
+    if (mode == .unpromoted_fixed) expected.add(1);
+    if (mode == .residual_earlier) expected.add(7);
+    if (mode == .residual_later or mode == .root_credited) expected.add(3);
+    try std.testing.expectEqualDeep(expected, link.rest);
+}
+
+fn laterJob(job: certification.Job) certification.Job {
+    var later = job;
+    later.key.sequence += 1;
+    later.revision = 4;
+    later.ordinal += 1;
+    return later;
+}
+
+fn writeEvolution(
+    owner: *certification.Owner,
+    job: certification.Job,
+    next: certification.Job,
+    mode: Evolution,
+) !void {
+    const store = &owner.namespace.store;
+    const old = job.task ++ job.work ++ std.mem.asBytes(&job.pair).*;
+    const root = job.task ++ [1]u8{0} ++ job.work ++ std.mem.asBytes(&job.pair).*;
+    const window = @backingInt(certification.Kind.exposure_window);
+    var saved: certification.ExposureWindow = .{ .fixed = .{} };
+    if (mode == .unpromoted_fixed) saved.fixed.add(1);
+    try saved.track(job.key, job.revision);
+    try store.putCertification(window, &old, std.mem.asBytes(&saved));
+    if (mode != .disposed_later) try keepPublication(owner, job);
+    var value: certification.Exposure = .{
+        .task = job.task,
+        .pair = job.pair,
+        .uses = job.revision,
+        .unchecked = job.revision,
+        .first = 1,
+        .last = job.revision,
+    };
+    const unpromoted = mode == .unpromoted or mode == .unpromoted_fixed;
+    if (mode.independentUse()) {
+        try promoteFork(owner, &old, value, .fenced);
+        value.has_work = 1;
+        if (mode == .independent_later) value.uses = 2;
+        value.unchecked = value.uses;
+        value.last = value.uses;
+        return promoteFork(owner, &old, value, .fenced);
+    }
+    if (!unpromoted) value.uses += 1;
+    if (mode == .residual_earlier) value.uses += 1;
+    if (mode.rootGrew()) {
+        try keepPublication(owner, next);
+        var later: certification.ExposureWindow = .{ .fixed = .{} };
+        later.fixed.add(1);
+        try later.track(next.key, next.revision);
+        if (mode == .root_extended) {
+            const last = laterJob(next);
+            try keepPublication(owner, last);
+            try later.track(last.key, last.revision);
+        }
+        try store.putCertification(window, &root, std.mem.asBytes(&later));
+        value.uses += 1;
+        value.unchecked += 1;
+        value.last = next.revision;
+    }
+    try writeSiblings(owner, value, mode, unpromoted);
+}
+
+fn writeSiblings(
+    owner: *certification.Owner,
+    before: certification.Exposure,
+    mode: Evolution,
+    unpromoted: bool,
+) !void {
+    const store = &owner.namespace.store;
+    const old = before.task ++ before.work ++ std.mem.asBytes(&before.pair).*;
+    const root = before.task ++ [1]u8{0} ++ before.work ++ std.mem.asBytes(&before.pair).*;
+    const zero = before.task ++ [1]u8{1} ++ before.work ++ std.mem.asBytes(&before.pair).*;
+    const exposure = @backingInt(certification.Kind.exposure);
+    const key: []const u8 = if (unpromoted) &old else &root;
+    var current = before;
+    if (mode == .root_extended) {
+        current.uses += 1;
+        current.unchecked += 1;
+        current.last = 4;
+    }
+    if (mode == .root_credited) current.uses += 1;
+    try store.putCertification(exposure, key, std.mem.asBytes(&current));
+    var value = before;
+    if (mode == .root_credited) {
+        value.uses += 1;
+        value.unchecked += 1;
+        value.last = 3;
+    }
+    value.has_work = 1;
+    value.inherited = value.unchecked;
+    if (mode == .disposed_later) {
+        value.inherited = 0;
+        value.uses = 2;
+        value.unchecked = 2;
+        value.last = 2;
+    }
+    if (mode.residualGrew()) {
+        if (mode == .residual_earlier) value.uses -= 1;
+        value.uses += 1;
+        value.unchecked += 1;
+        value.last = if (mode == .residual_earlier) 7 else 3;
+    }
+    try store.putCertification(exposure, &zero, std.mem.asBytes(&value));
+}
+
 fn legacyWorkTags(
     owner: *certification.Owner,
     task: [16]u8,
@@ -13258,25 +13586,8 @@ fn legacyWorkTags(
         certification.Subject{ .task = task, .work = @splat(17) }
     else if (reverse) zero else root;
     const other = if (reverse) root else zero;
-    const pair: certification.Pair = .{
-        .artifact = @splat(0x51),
-        .compiler = @splat(0x52),
-        .code = @splat(0x53),
-    };
-    const job: certification.Job = .{
-        .key = .{ .issuer = 9 + @as(u64, task[0]), .sequence = 1 },
-        .pair = .of(pair),
-        .task = task,
-        .has_work = @intFromBool(first.work != null),
-        .work = first.work orelse @splat(0),
-        .image = @splat(0x71),
-        .ordinal = 1,
-        .revision = 4,
-        .obligation = .probation,
-        .outcome = .publication,
-        .estimate = 1,
-        .bytes = 1,
-    };
+    const job = forkPublication(task, first.work);
+    const pair = job.pair.toPair();
     try seedLegacyExposureWindow(owner.namespace, first, pair, job, .legacy);
     const store = &owner.namespace.store;
     try store.begin();

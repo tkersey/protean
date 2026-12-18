@@ -611,6 +611,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .adaptive_authority,
                 .unpaired,
                 .exposure_window,
+                .exposure_overlap,
             };
             for (scoped) |kind| {
                 try db.database.run(
