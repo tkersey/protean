@@ -13044,6 +13044,8 @@ const LegacyLayout = enum {
     between,
     rejoined,
     settled,
+    reused,
+    reused_incomplete,
     ping,
 };
 
@@ -13148,6 +13150,8 @@ fn checkLegacyResidual(
     var prior = (try owner.exposure(root, pair)).?;
     prior.has_work = 1;
     prior.inherited = if (mode == .residual or mode == .rejoined) 2 else 1;
+    if (mode == .reused or mode == .reused_incomplete)
+        return checkReusedSlot(owner, first, prior, mode == .reused);
     if (mode == .settled) {
         prior.uses = 1;
         prior.unchecked = 0;
@@ -13270,4 +13274,45 @@ fn checkLegacyPing(owner: *certification.Owner, job: certification.Job) !void {
         }
         if (pass == 0) try owner.putExposure(job.subject(), pair, prior);
     }
+}
+
+fn checkReusedSlot(
+    owner: *certification.Owner,
+    first: certification.Job,
+    fork: certification.Exposure,
+    agreed: bool,
+) !void {
+    const store = &owner.namespace.store;
+    var next = first;
+    next.key.sequence += 1;
+    next.ordinal += 1;
+    next.has_work = 1;
+    next.revision = 5;
+    const id = next.task ++ next.work ++ std.mem.asBytes(&next.pair).*;
+    var value = fork;
+    value.unchecked = 1;
+    value.first = next.revision;
+    var window: certification.ExposureWindow = .{ .fixed = .{} };
+    try window.track(next.key, next.revision);
+    try store.putCertification(
+        @backingInt(certification.Kind.exposure),
+        &id,
+        std.mem.asBytes(&value),
+    );
+    try store.putCertification(
+        @backingInt(certification.Kind.exposure_window),
+        &id,
+        std.mem.asBytes(&window),
+    );
+    try store.putCertification(
+        @backingInt(certification.Kind.job),
+        std.mem.asBytes(&next.key),
+        std.mem.asBytes(&next),
+    );
+    try std.testing.expectEqual(null, try owner.replayCopies(next));
+    try owner.releaseExposure(next, agreed);
+    const row = (try owner.exposure(next.subject(), next.pair.toPair())).?;
+    try std.testing.expectEqual(2, row.uses);
+    try std.testing.expectEqual(@as(u64, @intFromBool(!agreed)), row.unchecked);
+    try std.testing.expectEqual(0, row.inherited);
 }
