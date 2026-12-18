@@ -2315,7 +2315,12 @@ test "native_certification. moved work forfeits on deterministic refusal at unch
     try std.testing.expect(try owner.adaptive(.{ .task = task }, any_pair, 1, owner.now()) != null);
 }
 
-const DeferredCase = enum { start, request };
+const StageRetry = struct {
+    sliced: bool,
+    count: u8,
+};
+
+const DeferredCase = union(enum) { start, request, staged: StageRetry };
 
 fn deferredWork(fixture: *base.DeferredQuestion, case: DeferredCase) ![32]u8 {
     if (case == .start) {
@@ -2326,6 +2331,16 @@ fn deferredWork(fixture: *base.DeferredQuestion, case: DeferredCase) ![32]u8 {
     }
     const requested = try fixture.start("start-request");
     try base.expectPublishedAt(try fixture.work(requested), 1);
+    if (case == .staged) {
+        const owner = fixture.service.certifier.?;
+        owner.hold = true;
+        owner.probe.verdict = incompleteStaged;
+        const held = try fixture.advance(requested, "held-request");
+        try std.testing.expectEqual(.certification_incomplete, held.blocker.?);
+        const a = fixture.arena.allocator();
+        try certification.request_stage.requireParked(a, &fixture.namespace.store, fixture.task);
+        return requested;
+    }
     base.release_failures = 1;
     try base.expectDeferredAt(try fixture.advance(requested, "deferred-request"), 1);
     return requested;
@@ -2344,7 +2359,7 @@ fn moveDeferred(case: DeferredCase) !void {
     };
     try fixture.launch();
     const id = try deferredWork(&fixture, case);
-    try fixture.expectSettled();
+    if (case != .staged) try fixture.expectSettled();
     var placed: Placed = undefined;
     try placed.configure(&fixture, target, fixture.task);
     const subject: p.Subject = .{ .task = fixture.task, .work = id };
@@ -2361,6 +2376,7 @@ fn moveDeferred(case: DeferredCase) !void {
     const decision = try destination.placementAccept(a, "accept", "source", offered, bundle);
     try std.testing.expectEqual(.accepted, decision.value.verdict);
     const before = (try destination.workspaceWork(a, fixture.task, id)).value;
+    if (case == .staged) return retryUnavailable(&destination, a, before, case.staged);
     try base.expectDeferredAt(before, 1);
     _ = try destination.workspaceControl(
         a,
@@ -2375,6 +2391,51 @@ fn moveDeferred(case: DeferredCase) !void {
     const kind = @backingInt(certification.Kind.request_stage);
     const rows = try namespace.store.certifications(a, kind);
     try std.testing.expectEqual(@as(usize, 0), rows.len);
+}
+
+test "native_certification. moved unavailable stage stays held after repeated refusals" {
+    for ([_]bool{ false, true }) |sliced|
+        try moveDeferred(.{ .staged = .{ .sliced = sliced, .count = 3 } });
+}
+
+fn retryUnavailable(
+    service: anytype,
+    a: std.mem.Allocator,
+    before: native.workspace.Work,
+    retry: StageRetry,
+) !void {
+    const store = &service.namespace.store;
+    const subject: certification.Subject = .{ .task = before.task, .work = before.id };
+    const stage = certification.request_stage;
+    try std.testing.expectError(error.PrivateStageUnavailable, stage.load(a, store, subject));
+    if (retry.sliced) try base.pumpOneSlice(service, a, before, "suspend");
+    var work = (try service.workspaceWork(a, before.task, before.id)).value;
+    try std.testing.expectEqual(retry.sliced, work.outer_operation != null);
+    const pending = work.outer_operation;
+    const failures = native.evaluator.kosmosRefusals();
+    defer failures.* = .{};
+    for (0..retry.count) |i| {
+        failures.* = .{ .err = error.Busy, .site = .pump, .times = 1 };
+        try base.pumpWork(service, a, work);
+        try std.testing.expectEqual(1, failures.fired);
+        work = (try service.workspaceWork(a, before.task, before.id)).value;
+        try std.testing.expectEqual(i + 1, work.cut.?.refusals);
+        try std.testing.expectEqualDeep(pending, work.outer_operation);
+    }
+    if (retry.count == 3) try std.testing.expectEqual(.publication_refused, work.blocker.?);
+    const prior = work.cut;
+    failures.* = .{};
+    try base.pumpWork(service, a, work);
+    const held = (try service.workspaceWork(a, before.task, before.id)).value;
+    try std.testing.expectEqual(before.execution_revision, held.execution_revision);
+    try std.testing.expectEqualDeep(prior, held.cut);
+    try service.validateWorkspace(a, held.task);
+    try std.testing.expectEqual(null, held.current_occurrence);
+    try std.testing.expectEqual(null, held.outer_operation);
+    try std.testing.expectEqual(.parked, held.schedule);
+    try std.testing.expectEqual(.certification_incomplete, held.blocker.?);
+    try stage.requireParked(a, store, held.task);
+    try std.testing.expectError(error.PrivateStageUnavailable, stage.load(a, store, subject));
 }
 
 test "native_certification. moved deferred unstaged work publishes on its next advance" {

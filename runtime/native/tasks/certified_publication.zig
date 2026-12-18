@@ -307,7 +307,10 @@ fn prepare(
         if (existing) try stage.discard(service.namespace, service.certifier, subject);
         return .absent;
     }
-    if (missing) return .{ .hold = basis.blocker orelse .certification_incomplete };
+    if (missing) return .{ .hold = if (state.Blocker.certification(basis.blocker))
+        basis.blocker.?
+    else
+        .certification_incomplete };
     var staged = cut.recovered != null or stale;
     if (service.certifier) |owner| if (!basis.foundation) {
         if (cut.recovered) |saved| {

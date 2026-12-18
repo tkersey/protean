@@ -21,10 +21,12 @@ zig build protean -Doptimize=safe \
 
 This command runs the packaged core on the compiled tier. To build with the
 same ahead-of-time core selection as the CI product, generate the roots from
-the pinned Kosmos source and pass them to the build.
+the pinned Kosmos source in a fresh directory. The build uses every root in
+that directory, including any left by previous versions.
 
 ```sh
-ahead=$(node tools/native/ahead_roots.mjs .protean-native/inputs/kosmos .protean-native/ahead-roots)
+roots=$(mktemp -d .protean-native/ahead-roots.XXXXXXXX) &&
+ahead=$(node tools/native/ahead_roots.mjs .protean-native/inputs/kosmos "$roots") &&
 zig build protean -Doptimize=safe -Dahead="$ahead" \
   -Dsqlite-source=.protean-native/inputs/sqlite
 ```
@@ -372,8 +374,8 @@ the fence rows, then decides coverage on a fresh Kosmos host that takes the
 namespace's stored fences in store order, so every unchecked exposure those
 fences cover, imported or local, becomes suspect with the witness of the first
 fence that covers it, whether or not its own pair's row is fenced. An import
-writes only the store. Apart from its own mismatch verdicts, a service's live
-Kosmos host takes fences only from committed rows. An import that rolls back leaves every live
+writes only the store. A service's live Kosmos host takes fences only from
+committed rows. An import that rolls back leaves every live
 host's fence decisions unchanged, and services that share a namespace decide
 from the same stored set. The CI product includes Kosmos's packaged core
 in its `-Dahead` roots. Selecting `-Doptimize=safe` alone leaves the core on
@@ -538,11 +540,13 @@ right through retries. Probation jobs keep their existing service priority.
 
 Before running one recorded step, the owner
 seals the worker epoch, slice number, fuel, and full nanosecond charge. The worker
-executes in a fresh instance of the native executable with equal soft and hard
-process CPU limits. The first grant reserves 1.5 seconds. The owner keeps one
+executes in a fresh instance of the native executable. Its soft process CPU
+limit rounds the CPU grant up to whole seconds. Its hard limit is at most one
+second higher. Neither limit exceeds the corresponding inherited limit.
+The first grant reserves 1.5 seconds. The owner keeps one
 second for kernel accounting granularity, deducts measured setup CPU, and arms
 the worker's profiling timer with the remaining execution allowance rounded down
-to microseconds. The hard CPU limit rounds that allowance up to whole seconds.
+to microseconds.
 Exhaustion retains the preceding cursor
 and doubles the grant required for the same step. A kill at a CPU limit the
 worker inherited below its grant closes the job as incomplete with reason

@@ -4193,7 +4193,11 @@ fn waitForWork(service: *OwnerService, work: native.workspace.Work) !void {
     }
 }
 
-fn pumpWork(service: *OwnerService, scratch: std.mem.Allocator, work: native.workspace.Work) !void {
+pub fn pumpWork(
+    service: *OwnerService,
+    scratch: std.mem.Allocator,
+    work: native.workspace.Work,
+) !void {
     try waitForWork(service, work);
     try pumpWorkNow(service, scratch, work);
 }
@@ -11710,7 +11714,7 @@ test "native_certification. T-m6 a fenced work's restart floors its first new ca
     try fencedWorkRestart(true, false);
 }
 
-fn pumpOneSlice(
+pub fn pumpOneSlice(
     service: *OwnerService,
     scratch: std.mem.Allocator,
     work: native.workspace.Work,
@@ -13062,11 +13066,12 @@ test "native_certification. legacy key preserves evidence across both work tags"
     defer expectCleanup(ns.close());
     var service = try fixture.open(&ns, false);
     defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
     const layouts = std.enums.values(LegacyLayout);
     for (layouts, 0..) |layout, i| {
-        try legacyWorkTags(service.certifier.?, @splat(@intCast(i * 2 + 1)), false, layout);
+        try legacyWorkTags(owner, @splat(@intCast(i * 2 + 1)), false, layout, .original);
         if (layout == .fixed or layout == .mixed or layout == .single or layout == .ping)
-            try legacyWorkTags(service.certifier.?, @splat(@intCast(i * 2 + 2)), true, layout);
+            try legacyWorkTags(owner, @splat(@intCast(i * 2 + 2)), true, layout, .original);
     }
     try warm(&service, a, certification.probation);
     _ = try drain(&service);
@@ -13074,6 +13079,29 @@ test "native_certification. legacy key preserves evidence across both work tags"
         for ([_]bool{ false, true }) |incomplete|
             try settleLegacyJob(&service, work, incomplete, true);
     }
+}
+
+const ForkWriter = enum { original, checked, fenced };
+
+test "native_certification. promoted fork metadata keeps the old replay window" {
+    const layouts = [_]LegacyLayout{ .residual, .between, .fixed_after, .incomplete };
+    try promotedForks(&.{ .checked, .fenced }, &layouts);
+}
+
+fn promotedForks(writers: []const ForkWriter, modes: []const LegacyLayout) !void {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var ns = try native.Namespace.open(a, std.testing.io, try fixture.path("promoted-fork"));
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, false);
+    defer expectCleanup(service.close(a));
+    var index: u8 = 0;
+    for (writers) |writer| for (modes) |mode| {
+        index += 1;
+        try legacyWorkTags(service.certifier.?, @splat(index), false, mode, writer);
+    };
 }
 
 const LegacyLayout = enum {
@@ -13096,6 +13124,7 @@ fn legacyWorkTags(
     task: [16]u8,
     reverse: bool,
     mode: LegacyLayout,
+    writer: ForkWriter,
 ) !void {
     const root: certification.Subject = .{ .task = task };
     const zero: certification.Subject = .{ .task = task, .work = @splat(0) };
@@ -13127,7 +13156,7 @@ fn legacyWorkTags(
     switch (mode) {
         .ping => return checkLegacyPing(owner, job),
         .fixed, .mixed, .single => {},
-        else => return checkLegacyResidual(owner, job, mode),
+        else => return checkLegacyResidual(owner, job, mode, writer),
     }
     if (mode == .fixed) {
         const id = task ++ job.work ++ std.mem.asBytes(&job.pair).*;
@@ -13179,10 +13208,49 @@ fn checkLegacyJobs(owner: *certification.Owner, first: certification.Job, mixed:
     try owner.releaseExposure(second, true);
 }
 
+fn promoteFork(
+    owner: *certification.Owner,
+    old: []const u8,
+    exposure: certification.Exposure,
+    writer: ForkWriter,
+) !void {
+    const store = &owner.namespace.store;
+    var value = exposure;
+    const id = value.task ++ [1]u8{1} ++ value.work ++ std.mem.asBytes(&value.pair).*;
+    if (writer == .checked) {
+        value.uses += 1;
+    } else {
+        value.suspect = 1;
+        value.witness = .{ .issuer = 7, .sequence = 1, .step = 1, .field = 2 };
+        const suspect = @backingInt(certification.Kind.suspect);
+        try store.putCertification(suspect, &id, std.mem.asBytes(&value));
+    }
+    const kind = @backingInt(certification.Kind.exposure);
+    try store.putCertification(kind, &id, std.mem.asBytes(&value));
+    try store.deleteCertification(kind, old);
+}
+
+fn expectForkRows(owner: *certification.Owner, task: [16]u8, writer: ForkWriter) !void {
+    const a = owner.allocator;
+    var rows = try certification.Owner.storedExposures(a, &owner.namespace.store, task);
+    defer rows.deinit(a);
+    try std.testing.expectEqual(2, rows.items.len);
+    try std.testing.expect(rows.items[0].has_work != rows.items[1].has_work);
+    for ([_]?native.testing.state.Digest{ null, @splat(0) }) |work|
+        try std.testing.expectEqual(writer == .fenced, try owner.suspected(.{
+            .task = task,
+            .work = work,
+        }));
+    const suspects = try owner.suspects(a);
+    defer a.free(suspects);
+    try std.testing.expectEqual(@as(usize, if (writer == .fenced) 2 else 0), suspects.len);
+}
+
 fn checkLegacyResidual(
     owner: *certification.Owner,
     first: certification.Job,
     mode: LegacyLayout,
+    writer: ForkWriter,
 ) !void {
     const pair = first.pair.toPair();
     const root = first.subject();
@@ -13220,6 +13288,7 @@ fn checkLegacyResidual(
         std.mem.asBytes(&first.key),
         std.mem.asBytes(&first),
     );
+    if (writer != .original) try promoteFork(owner, &id, prior, writer);
     if (mode == .fixed_after or mode == .incomplete) {
         var window: certification.ExposureWindow = .{ .fixed = .{} };
         try window.track(first.key, first.revision);
@@ -13243,7 +13312,9 @@ fn checkLegacyResidual(
         try std.testing.expectEqual(mode != .between, copies != null);
     }
     if (mode == .rejoined) try owner.activateController(first.task, @splat(2), @splat(0));
+    if (writer != .original) try expectForkRows(owner, first.task, writer);
     try checkLegacyAgreement(owner, first, residual, mode);
+    if (writer != .original) try expectForkRows(owner, first.task, writer);
 }
 
 fn checkLegacyAgreement(
