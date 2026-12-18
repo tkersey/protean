@@ -24,9 +24,9 @@ pub fn collect(
         try fenced.append(a, .{ .pair = pairOf(value.pair), .witness = witnessOf(value.witness) });
     }
     var exposures: std.ArrayList(state.ArchiveExposure) = .empty;
-    for (try rows(a, store, .exposure)) |row| {
-        const value = try decode(Exposure, row);
-        if (!contracts.eql(value.task, task)) continue;
+    var stored = try certification.Owner.storedExposures(a, store, task);
+    defer stored.deinit(a);
+    for (stored.items) |value| {
         try exposures.append(a, .{
             .work = if (value.has_work != 0) value.work else null,
             .pair = pairOf(value.pair),

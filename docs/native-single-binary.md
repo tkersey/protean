@@ -379,6 +379,15 @@ from the same stored set. The CI product includes Kosmos's packaged core
 in its `-Dahead` roots. Selecting `-Doptimize=safe` alone leaves the core on
 the compiled tier.
 
+A task root and a work with an all-zero digest have separate exposure keys.
+Older keys omitted the presence bit and could accumulate uses for both
+subjects. The stored tag alone cannot identify every contributor. A retained
+job or transfer identifies its publication by key and revision. An inherited
+copy keeps the same replay link. Where the old counts leave ownership
+ambiguous, both subjects retain coverage of the unresolved range. This can
+hold both subjects when a fence arrives. It does not establish that both
+published each revision. Subsequent uses have distinct keys.
+
 ### Export promoted runtimes
 
 An operator can export the busiest eligible runtimes from a deployment's namespace:

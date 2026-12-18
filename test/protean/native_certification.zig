@@ -13016,3 +13016,145 @@ test "native_certification. fixed coverage competes with equal split window tota
         try std.testing.expectEqual(2, (try owner.exposure(other, pair)).?.unchecked);
     }
 }
+
+test "native_certification. legacy key preserves evidence across both work tags" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var ns = try native.Namespace.open(a, std.testing.io, try fixture.path("old-tags"));
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, false);
+    defer expectCleanup(service.close(a));
+    const layouts = [_]LegacyLayout{ .fixed, .mixed, .single, .residual };
+    for (layouts, 0..) |layout, i| {
+        try legacyWorkTags(service.certifier.?, @splat(@intCast(i * 2 + 1)), false, layout);
+        if (layout != .residual)
+            try legacyWorkTags(service.certifier.?, @splat(@intCast(i * 2 + 2)), true, layout);
+    }
+}
+
+const LegacyLayout = enum { fixed, mixed, single, residual };
+
+fn legacyWorkTags(
+    owner: *certification.Owner,
+    task: [16]u8,
+    reverse: bool,
+    mode: LegacyLayout,
+) !void {
+    const root: certification.Subject = .{ .task = task };
+    const zero: certification.Subject = .{ .task = task, .work = @splat(0) };
+    const first = if (reverse) zero else root;
+    const other = if (reverse) root else zero;
+    const pair: certification.Pair = .{
+        .artifact = @splat(0x51),
+        .compiler = @splat(0x52),
+        .code = @splat(0x53),
+    };
+    const job: certification.Job = .{
+        .key = .{ .issuer = 9 + @as(u64, task[0]), .sequence = 1 },
+        .pair = .of(pair),
+        .task = task,
+        .has_work = @intFromBool(reverse),
+        .work = @splat(0),
+        .image = @splat(0x71),
+        .ordinal = 1,
+        .revision = 4,
+        .obligation = .probation,
+        .outcome = .publication,
+        .estimate = 1,
+        .bytes = 1,
+    };
+    try seedLegacyExposureWindow(owner.namespace, first, pair, job, .legacy);
+    const store = &owner.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    if (mode == .residual) return checkLegacyResidual(owner, job);
+    if (mode == .fixed) {
+        const id = task ++ job.work ++ std.mem.asBytes(&job.pair).*;
+        try store.deleteCertification(@backingInt(certification.Kind.exposure_window), &id);
+    } else {
+        try checkLegacyJobs(owner, job, mode == .mixed);
+    }
+    try owner.importFence(pair, .{ .issuer = 7, .sequence = 1, .step = 1, .field = 2 });
+    try std.testing.expect(try owner.suspected(first));
+    try std.testing.expectEqual(mode == .fixed, try owner.suspected(other));
+    const left = (try owner.exposure(first, pair)).?;
+    try std.testing.expectEqual(@as(u64, if (mode == .fixed) 2 else 1), left.unchecked);
+    try std.testing.expectEqual(4, left.first);
+    try std.testing.expectEqual(@as(u64, if (mode == .fixed) 5 else 4), left.last);
+    if (mode == .fixed) {
+        const inherited = (try owner.exposure(other, pair)).?;
+        try std.testing.expectEqual(2, inherited.unchecked);
+        try std.testing.expectEqual(2, inherited.inherited);
+        try std.testing.expectEqualDeep(left.witness, inherited.witness);
+    }
+    store.rollback();
+    const restored = (try owner.exposure(first, pair)).?;
+    try std.testing.expectEqual(2, restored.unchecked);
+    try std.testing.expect(!try owner.suspected(first));
+    try std.testing.expect(!try owner.suspected(other));
+}
+
+fn checkLegacyJobs(owner: *certification.Owner, first: certification.Job, mixed: bool) !void {
+    var second = first;
+    if (mixed) second.has_work = 1 - first.has_work;
+    second.key.sequence += 10;
+    second.revision += 1;
+    second.ordinal += 1;
+    for ([_]certification.Job{ first, second }) |job| {
+        try owner.namespace.store.putCertification(
+            @backingInt(certification.Kind.job),
+            std.mem.asBytes(&job.key),
+            std.mem.asBytes(&job),
+        );
+    }
+    try std.testing.expectEqual(null, try owner.replayCopies(second));
+    const rest = try owner.otherUnchecked(second);
+    if (mixed) {
+        try std.testing.expectEqual(null, rest);
+        const boot = second.subject().work orelse @as([32]u8, @splat(3));
+        try owner.activateController(first.task, @splat(2), boot);
+        try std.testing.expect(try owner.replayCopies(second) != null);
+    } else try std.testing.expectEqual(1, rest.?.count);
+    try owner.releaseExposure(second, true);
+}
+
+fn checkLegacyResidual(owner: *certification.Owner, first: certification.Job) !void {
+    const pair = first.pair.toPair();
+    const root = first.subject();
+    const residual: certification.Subject = .{ .task = first.task, .work = @splat(0) };
+    const id = first.task ++ first.work ++ std.mem.asBytes(&first.pair).*;
+    const store = &owner.namespace.store;
+    var prior = (try owner.exposure(root, pair)).?;
+    prior.has_work = 1;
+    prior.inherited = prior.unchecked;
+    try store.putCertification(
+        @backingInt(certification.Kind.exposure),
+        &id,
+        std.mem.asBytes(&prior),
+    );
+    var second = first;
+    second.key.sequence += 10;
+    second.revision += 1;
+    second.ordinal += 1;
+    for ([_]certification.Job{ first, second }) |job| {
+        try store.putCertification(
+            @backingInt(certification.Kind.job),
+            std.mem.asBytes(&job.key),
+            std.mem.asBytes(&job),
+        );
+    }
+    const rest = try owner.otherUnchecked(first) orelse return error.MissingReplayCopy;
+    try std.testing.expectEqual(1, rest.count);
+    try std.testing.expectEqual(5, rest.first);
+    try std.testing.expect(try owner.replayCopies(first) != null);
+    try owner.releaseExposure(first, true);
+    for ([_]certification.Subject{ root, residual }) |subject| {
+        const row = (try owner.exposure(subject, pair)) orelse return error.MissingReplayCopy;
+        try std.testing.expectEqual(1, row.unchecked);
+        try std.testing.expectEqual(5, row.first);
+        try std.testing.expectEqual(5, row.last);
+        try std.testing.expect(row.inherited <= row.unchecked);
+    }
+}
