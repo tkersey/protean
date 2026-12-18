@@ -2755,7 +2755,10 @@ pub const Root = opaque {
         return self.storage().driver.failed(value);
     }
     pub fn carryDropped(self: *Root, saved: Omission) !void {
-        return self.storage().driver.carryDropped(saved);
+        const owner = self.storage();
+        if (saved.dropped != null and try owner.driver.realization() != .core)
+            try self.prepareCoreRequest();
+        return owner.driver.carryDropped(saved);
     }
     pub fn custodyKey(self: *Root) ?Certification.Key {
         return self.storage().driver.custodyKey();

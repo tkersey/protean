@@ -405,6 +405,11 @@ fn writeGeneration(
     return file;
 }
 
+fn entryKind(dir: Dir, io: std.Io, entry: Dir.Entry) !std.Io.File.Kind {
+    if (entry.kind != .unknown) return entry.kind;
+    return (try dir.statFile(io, entry.name, .{ .follow_symlinks = false })).kind;
+}
+
 fn verifyAndPersist(
     owner: *cert.Owner,
     generation: Dir,
@@ -415,8 +420,9 @@ fn verifyAndPersist(
     var children = generation.iterate();
     var count: usize = 0;
     while (try children.next(io)) |entry| {
-        if (!(entry.kind == .directory and std.mem.eql(u8, entry.name, "roots")) and
-            !(entry.kind == .file and std.mem.eql(u8, entry.name, "manifest.json")))
+        const kind = try entryKind(generation, io, entry);
+        if (!(kind == .directory and std.mem.eql(u8, entry.name, "roots")) and
+            !(kind == .file and std.mem.eql(u8, entry.name, "manifest.json")))
             return error.GenerationMismatch;
         count += 1;
     }
@@ -438,8 +444,8 @@ fn verifyAndPersist(
     var items = roots.iterate();
     var seen: usize = 0;
     while (try items.next(io)) |entry| {
-        if (entry.kind != .file or entry.name.len != 68 or
-            !std.mem.endsWith(u8, entry.name, ".kar")) return error.GenerationMismatch;
+        if (entry.name.len != 68 or !std.mem.endsWith(u8, entry.name, ".kar") or
+            try entryKind(roots, io, entry) != .file) return error.GenerationMismatch;
         const name = entry.name[0..64];
         for (names) |expected| {
             if (std.mem.eql(u8, name, expected)) break;

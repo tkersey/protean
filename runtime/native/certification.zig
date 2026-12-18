@@ -3477,14 +3477,48 @@ pub const Owner = struct {
             return job;
         }
 
-        fn forkWindowCandidate(store: *Store, value: Exposure) !bool {
-            if (value.has_work != 1 or value.inherited == 0 or
-                !std.mem.allEqual(u8, &value.work, 0)) return false;
-            const root = exposureId(.{ .task = value.task }, value.pair.toPair());
-            const other = try read(store, Exposure, .exposure, &root) orelse return true;
-            return !contracts.eql(other.range(), value.range()) or
-                try read(store, ExposureWindow, .exposure_window, &root) != null;
-        }
+        const Candidates = struct {
+            exact: ?Exposure = null,
+            covering: ?Exposure = null,
+            promoted: ?Exposure = null,
+            competing: bool = false,
+            conflicting: bool = false,
+            shadowed: bool = false,
+
+            fn include(self: *Candidates, value: Exposure, folded: bool) void {
+                if (folded) {
+                    self.covering = value;
+                } else {
+                    if (self.exact != null) self.competing = true;
+                    self.exact = value;
+                }
+                if (value.suspect == 0 and value.uses == value.unchecked) return;
+                if (self.promoted != null) self.conflicting = true;
+                self.promoted = value;
+            }
+
+            fn resolve(
+                self: Candidates,
+                store: *Store,
+                window: *const ExposureWindow,
+            ) !?Exposure {
+                if (self.promoted) |value| {
+                    if (!self.conflicting) {
+                        for (window.pending) |entry| {
+                            if (entry.key.empty()) continue;
+                            const job = try recorded(store, value, entry) orelse continue;
+                            if (contracts.eql(value.range(), window.range()) or
+                                !exposureMatches(value, job.subject())) return value;
+                        }
+                    }
+                }
+                if (self.competing or (self.exact != null and self.covering != null))
+                    return error.CorruptState;
+                if (self.exact == null and !self.shadowed and self.covering == null)
+                    return error.CorruptState;
+                return self.exact;
+            }
+        };
 
         fn displaced(store: *Store, value: Exposure, window: *const ExposureWindow) !bool {
             if (value.has_work == 1 and value.inherited > window.fixed.count) return true;
@@ -3508,9 +3542,11 @@ pub const Owner = struct {
             for ([_]?state.Digest{ null, @splat(0) }) |item| {
                 const subject: Subject = .{ .task = task, .work = item };
                 const id = exposureId(subject, pair);
-                const window = try read(store, ExposureWindow, .exposure_window, &id) orelse
-                    continue;
+                const active = try read(store, ExposureWindow, .exposure_window, &id);
+                if (active == null and item == null) continue;
                 const value = try read(store, Exposure, .exposure, &id) orelse continue;
+                if (active == null and value.inherited <= value.unchecked) continue;
+                const window = active orelse ExposureWindow{ .fixed = value.range() };
                 if (!exposureMatches(value, subject) or !contracts.eql(value.pair, Code.of(pair)))
                     return error.CorruptState;
                 if (!contracts.eql(window.range(), value.range())) continue;
@@ -3532,8 +3568,47 @@ pub const Owner = struct {
             const checked = value.suspect == 0 and value.uses > value.unchecked;
             if (!checked and value.suspect == 0 and value.inherited == 0 and
                 !try displaced(store, value, &window)) return null;
-            var shared = try split(store, value, window, checked) orelse return null;
+            var shared = if (contracts.eql(value.range(), window.range()))
+                try split(store, value, window, checked) orelse return null
+            else
+                try foldedWindow(store, value, window, checked);
             shared.promoted = true;
+            return shared;
+        }
+
+        fn foldedWindow(
+            store: *Store,
+            current: Exposure,
+            old: ExposureWindow,
+            checked: bool,
+        ) !LegacyCoverage {
+            const id = exposureId(current.subject(), current.pair.toPair());
+            var later = try read(store, ExposureWindow, .exposure_window, &id) orelse
+                ExposureWindow{ .fixed = current.range() };
+            const prior = old.range();
+            if (!contracts.eql(later.range(), current.range())) return error.CorruptState;
+            var value = current;
+            value.uses -|= current.unchecked -| prior.count;
+            value.update(prior);
+            var shared = try split(store, value, old, checked) orelse return error.CorruptState;
+            const row = &shared.rows[0];
+            const remaining = row.window.range();
+            const added = later.fixed.count -| prior.count;
+            if (added == 0) {
+                later.fixed = remaining;
+            } else if (added == 1 and
+                (later.fixed.first < prior.first or later.fixed.last > prior.last))
+            {
+                const next = if (later.fixed.first < prior.first)
+                    later.fixed.first
+                else
+                    later.fixed.last;
+                later.fixed = remaining;
+                later.fixed.add(next);
+            } else later.fixed.count = remaining.count +| added;
+            row.window = later;
+            row.value.uses +|= current.unchecked -| prior.count;
+            row.value.update(later.range());
             return shared;
         }
 
@@ -3754,9 +3829,7 @@ pub const Owner = struct {
         if (id.len != task.len + suffix) return error.CorruptState;
         const pending = window.range();
         if (!window.active()) return error.CorruptState;
-        var matched: ?Exposure = null;
-        var subsumed = false;
-        var shadowed = false;
+        var candidates: LegacyCoverage.Candidates = .{};
         for (0..2) |tag| {
             const key = task ++ [1]u8{@intCast(tag)} ++ id[task.len..][0..suffix].*;
             const value = try LegacyCoverage.read(store, Exposure, .exposure, &key) orelse
@@ -3768,25 +3841,15 @@ pub const Owner = struct {
             const expected = exposureId(subject, value.pair.toPair());
             if (value.has_work != tag or !contracts.eql(expected, key)) return error.CorruptState;
             const tagged = try LegacyCoverage.read(store, ExposureWindow, .exposure_window, &key);
-            if (tagged) |current| {
-                const fixed = current.fixed;
-                shadowed = true;
-                if (contracts.eql(fixed, pending) or fixed.extendsRange(pending))
-                    subsumed = true;
-            } else if (contracts.eql(pending, value.range()) and
-                (value.inherited <= window.fixed.count or
-                    try LegacyCoverage.forkWindowCandidate(store, value)))
-            {
-                if (matched != null)
-                    return if (intent == .project) null else error.CorruptState;
-                matched = value;
-            } else if (value.range().extendsRange(pending)) {
-                subsumed = true;
-            }
+            if (tagged != null) candidates.shadowed = true;
+            const fixed = if (tagged) |current| current.fixed else value.range();
+            if (contracts.eql(fixed, pending) or fixed.extendsRange(pending))
+                candidates.include(value, tagged != null or fixed.count != pending.count);
         }
-        if ((matched != null and subsumed) or (matched == null and !shadowed and !subsumed))
-            return if (intent == .project) null else error.CorruptState;
-        return matched;
+        return candidates.resolve(store, &window) catch |err| {
+            if (err == error.CorruptState and intent == .project) return null;
+            return err;
+        };
     }
 
     fn syncExposureWindow(

@@ -14658,16 +14658,7 @@ test "root cut refusal: a stored refusal record holds no pointers" {
     try std.testing.expect(comptime pointerFree(@FieldType(native.workspace.Work, "cut")));
 }
 
-fn legacyReopenTranscript(
-    a: std.mem.Allocator,
-    home: evaluator.Realization,
-) anyerror!RealizationTranscript {
-    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
-    defer fixture.deinit();
-    try legacyOwner(&fixture);
-    try RealizationTranscript.install(a, &fixture.service, fixture.launch.witness());
-    const id = try legacyPark(&fixture);
-    const observer = fixture.launch.witness().observer();
+fn reopenOnHome(fixture: *ControllerMicroprogressFixture, home: evaluator.Realization) !void {
     try fixture.service.close(fixture.frame);
     fixture.service_live = false;
     try fixture.launch.select(fixture.a, fixture.application.image, &fixture.profile, home);
@@ -14681,6 +14672,20 @@ fn legacyReopenTranscript(
         fixture.profile,
     );
     fixture.service_live = true;
+    try std.testing.expectEqual(home, fixture.launch.witness().realization());
+}
+
+fn legacyReopenTranscript(
+    a: std.mem.Allocator,
+    home: evaluator.Realization,
+) anyerror!RealizationTranscript {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    try legacyOwner(&fixture);
+    try RealizationTranscript.install(a, &fixture.service, fixture.launch.witness());
+    const id = try legacyPark(&fixture);
+    const observer = fixture.launch.witness().observer();
+    try reopenOnHome(&fixture, home);
     const witness = fixture.launch.witness();
     witness.observe(observer);
     try finishLegacy(&fixture.service, witness, fixture.frame, id, home);
@@ -16949,7 +16954,11 @@ const S6cDropped = struct {
     pair: ?native.certification.Pair = null,
 };
 
-fn s6cCarried(fixture: *ControllerMicroprogressFixture, case: S6cDrop) !S6cDropped {
+fn s6cCarried(
+    fixture: *ControllerMicroprogressFixture,
+    case: S6cDrop,
+    home: evaluator.Realization,
+) !S6cDropped {
     try legacyOwner(fixture);
     fixture.submitted = try fixture.service.submit(fixture.frame, "legacy-operation", 10);
     const id = fixture.submitted.receipt.task;
@@ -16977,6 +16986,7 @@ fn s6cCarried(fixture: *ControllerMicroprogressFixture, case: S6cDrop) !S6cDropp
         try fixture.namespace.commit("test.s6c-pair-change");
         if (fenced) try fencePair(fixture, row.pending.?.omission.?.pair);
     }
+    if (home != .core) try reopenOnHome(fixture, home);
     if (case == .restart) try restartOwner(fixture);
     if (case == .unpaired_refusal) {
         const support = @import("workspace_test_support.zig");
@@ -17031,7 +17041,7 @@ fn s6cCheckUnpairedRefusal(
     try fixture.service.validateWorkspace(fixture.frame, id);
 }
 
-fn s6cDropCase(case: S6cDrop) !void {
+fn s6cDropCase(case: S6cDrop, home: evaluator.Realization) !void {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     defer clearInjections();
@@ -17053,7 +17063,7 @@ fn s6cDropCase(case: S6cDrop) !void {
         .fenced_paired_publish,
         .fenced_paired_refusal,
         .fenced_paired_transient,
-        => try s6cCarried(&fixture, case),
+        => try s6cCarried(&fixture, case, home),
     };
     const id = dropped.id;
     const held: ?HeldAttempt = switch (case) {
@@ -17099,9 +17109,18 @@ fn s6cDropCase(case: S6cDrop) !void {
         try std.testing.expectEqual(bytes, omitted.bytes);
 }
 
+test "root cut refusal: L3 a dropped report survives fenced recovery away from the core" {
+    for ([_]evaluator.Realization{ .direct, .lockstep }) |home| {
+        try s6cDropCase(.fenced_paired_publish, home);
+        try s6cDropCase(.fenced_paired_refusal, home);
+        try s6cDropCase(.fenced_paired_transient, home);
+        try s6cDropCase(.slot_report, home);
+    }
+}
+
 test "root cut refusal: L3 a dropped capture is reported exactly once" {
     var failed: u32 = 0;
-    for (std.enums.values(S6cDrop)) |case| s6cDropCase(case) catch |err| {
+    for (std.enums.values(S6cDrop)) |case| s6cDropCase(case, .core) catch |err| {
         const name = if (case == .pair_change) "T-B15 pair_change" else @tagName(case);
         std.debug.print("L3 cell {s}: {s}\n", .{ name, @errorName(err) });
         if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);

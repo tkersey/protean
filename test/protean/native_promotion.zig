@@ -472,7 +472,8 @@ test "native_promotion. the returned roots path opens every exported entry" {
     var entries = roots.iterate();
     const expected = std.fmt.bytesToHex(artifact, .lower) ++ ".kar";
     const entry = (try entries.next(io)) orelse return error.MissingRoot;
-    try std.testing.expectEqual(.file, entry.kind);
+    const info = try roots.statFile(io, entry.name, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(.file, info.kind);
     try std.testing.expectEqualStrings(expected, entry.name);
     try std.testing.expect(try entries.next(io) == null);
     const bytes = try read(site.a, roots, expected);
@@ -629,7 +630,25 @@ fn checkRestoredGeneration(site: *Site, dir: std.Io.Dir, root: []const u8) !prom
     return error.MissingWatermarkCommit;
 }
 
+fn untypedEntries(
+    context: ?*anyopaque,
+    reader: *std.Io.Dir.Reader,
+    entries: []std.Io.Dir.Entry,
+) std.Io.Dir.Reader.Error!usize {
+    const count = try io.vtable.dirRead(context, reader, entries);
+    for (entries[0..count]) |*entry| entry.kind = .unknown;
+    return count;
+}
+
+test "native_promotion. replay resolves unreported directory entry types without following links" {
+    try replayGeneration(true);
+}
+
 test "native_promotion. replay requires the pending manifest and precisely its intact roots" {
+    try replayGeneration(false);
+}
+
+fn replayGeneration(untyped: bool) !void {
     var fixture: base.IdentityFixture = undefined;
     try fixture.init(std.testing.allocator, &.{});
     defer fixture.deinit();
@@ -638,6 +657,11 @@ test "native_promotion. replay requires the pending manifest and precisely its i
     defer site.close();
     const artifact = try seedCrash(&site);
     try std.testing.expectError(error.Crash, site.run(.renamed));
+    const original = site.owner().io;
+    var table = original.vtable.*;
+    if (untyped) table.dirRead = untypedEntries;
+    site.owner().io.vtable = &table;
+    defer site.owner().io = original;
     const manifest = (try site.get(.pending_manifest, cert.ExportState.id)).?;
     const id = std.fmt.bytesToHex(native.testing.digest(manifest), .lower);
     const path = try std.fs.path.join(site.a, &.{ site.directory, &id });
@@ -654,6 +678,11 @@ test "native_promotion. replay requires the pending manifest and precisely its i
     try expectPendingMismatch(&site, manifest);
     try dir.deleteFile(io, root);
     try expectPendingMismatch(&site, manifest);
+    const target = try fixture.path("valid");
+    try cwd().writeFile(io, .{ .sub_path = target, .data = "recoverable" });
+    try dir.symLink(io, target, root, .{});
+    try expectPendingMismatch(&site, manifest);
+    try dir.deleteFile(io, root);
     try dir.writeFile(io, .{ .sub_path = root, .data = "recoverable" });
     const repaired = try checkRestoredGeneration(&site, dir, root);
     try std.testing.expectEqualStrings(&id, repaired.generation.?);

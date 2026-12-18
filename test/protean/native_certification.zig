@@ -13069,6 +13069,7 @@ test "native_certification. legacy key preserves evidence across both work tags"
     const owner = service.certifier.?;
     const layouts = std.enums.values(LegacyLayout);
     for (layouts, 0..) |layout, i| {
+        if (layout.promotedOnly()) continue;
         try legacyWorkTags(owner, @splat(@intCast(i * 2 + 1)), false, layout, .original);
         if (layout == .fixed or layout == .mixed or layout == .single or layout == .ping)
             try legacyWorkTags(owner, @splat(@intCast(i * 2 + 2)), true, layout, .original);
@@ -13092,6 +13093,22 @@ const ForkWriter = enum {
         return self == .fenced or self == .moved_fenced;
     }
 };
+
+test "native_certification. settled fork promotion keeps archive counts valid" {
+    try promotedForks(&.{.checked}, &.{.settled});
+}
+
+test "native_certification. independent fixed intervals survive a reused fork slot" {
+    try promotedForks(&.{ .checked, .moved_checked }, &.{ .prior_equal, .prior_extends });
+}
+
+test "native_certification. promotion preserves replay across independent fixed intervals" {
+    try promotedForks(&.{ .checked, .fenced }, &.{ .equal, .extends });
+}
+
+test "native_certification. folded windows retain displaced publications" {
+    try promotedForks(&.{.checked}, &.{ .folded, .folded_incomplete, .folded_active });
+}
 
 test "native_certification. root writes preserve a promoted single pending slot" {
     const layouts = [_]LegacyLayout{
@@ -13130,7 +13147,7 @@ fn promotedForks(writers: []const ForkWriter, modes: []const LegacyLayout) !void
     for (writers) |writer| for (modes) |mode| {
         index += 1;
         try legacyWorkTags(service.certifier.?, @splat(index), false, mode, writer);
-        if (mode == .mixed or mode == .single) {
+        if (mode == .mixed or mode == .single or mode.promotedOnly()) {
             index += 1;
             try legacyWorkTags(service.certifier.?, @splat(index), true, mode, writer);
         }
@@ -13155,6 +13172,28 @@ const LegacyLayout = enum {
     unchecked_root,
     unrecorded,
     ping,
+    prior_equal,
+    prior_extends,
+    equal,
+    extends,
+    folded,
+    folded_incomplete,
+    folded_active,
+
+    fn reusesSlot(self: LegacyLayout) bool {
+        return switch (self) {
+            .reused, .reused_incomplete, .prior_root, .prior_fixed => true,
+            .prior_equal, .prior_extends, .checked_root, .unchecked_root => true,
+            else => false,
+        };
+    }
+
+    fn promotedOnly(self: LegacyLayout) bool {
+        return switch (self) {
+            .equal, .extends, .folded, .folded_incomplete, .folded_active => true,
+            else => false,
+        };
+    }
 };
 
 fn legacyWorkTags(
@@ -13191,6 +13230,7 @@ fn legacyWorkTags(
     const store = &owner.namespace.store;
     try store.begin();
     defer store.rollback();
+    if (mode.promotedOnly()) return checkOverlap(owner, job, other, mode, writer);
     switch (mode) {
         .ping => return checkLegacyPing(owner, job),
         .unrecorded => return checkUnrecorded(owner, job, other, writer),
@@ -13222,6 +13262,108 @@ fn legacyWorkTags(
     try std.testing.expectEqual(2, restored.unchecked);
     try std.testing.expect(!try owner.suspected(first));
     try std.testing.expect(!try owner.suspected(other));
+}
+
+fn checkOverlap(
+    owner: *certification.Owner,
+    first: certification.Job,
+    other: certification.Subject,
+    mode: LegacyLayout,
+    writer: ForkWriter,
+) !void {
+    const store = &owner.namespace.store;
+    const id = first.task ++ first.work ++ std.mem.asBytes(&first.pair).*;
+    const independent = mode == .equal or mode == .extends;
+    var job = first;
+    job.revision = if (independent) 1 else 2;
+    if (!independent) job.has_work = 1 - first.has_work;
+    var old: certification.Exposure = .{
+        .task = first.task,
+        .has_work = first.has_work,
+        .pair = first.pair,
+        .uses = job.revision,
+        .unchecked = job.revision,
+        .first = 1,
+        .last = job.revision,
+    };
+    var window: certification.ExposureWindow = .{ .fixed = .{} };
+    if (!independent) window.fixed.add(1);
+    try window.track(job.key, job.revision);
+    try store.putCertification(
+        @backingInt(certification.Kind.job),
+        std.mem.asBytes(&job.key),
+        std.mem.asBytes(&job),
+    );
+    try store.putCertification(
+        @backingInt(certification.Kind.exposure_window),
+        &id,
+        std.mem.asBytes(&window),
+    );
+    try promoteFork(owner, &id, old, writer);
+    if (!independent) return checkFolded(owner, old, job, mode);
+    old.has_work = 1 - first.has_work;
+    if (mode == .extends) {
+        old.uses = 2;
+        old.unchecked = 2;
+        old.last = 2;
+    }
+    const tag = [1]u8{@intCast(old.has_work)};
+    const key = old.task ++ tag ++ old.work ++ std.mem.asBytes(&old.pair).*;
+    const kind = @backingInt(certification.Kind.exposure);
+    try store.putCertification(kind, &key, std.mem.asBytes(&old));
+    try std.testing.expectEqual(null, try owner.replayCopies(job));
+    try owner.releaseExposure(job, true);
+    const pair = first.pair.toPair();
+    try std.testing.expectEqualDeep(old, (try owner.exposure(other, pair)).?);
+    try std.testing.expectEqual(0, (try owner.exposure(first.subject(), pair)).?.unchecked);
+}
+
+fn checkFolded(
+    owner: *certification.Owner,
+    old: certification.Exposure,
+    job: certification.Job,
+    mode: LegacyLayout,
+) !void {
+    const store = &owner.namespace.store;
+    const pair = job.pair.toPair();
+    const later: certification.Subject = .{
+        .task = old.task,
+        .work = if (old.has_work == 0) null else old.work,
+    };
+    try accumulateLegacyUses(owner.namespace, old, &.{10});
+    if (mode == .folded_active) {
+        var window: certification.ExposureWindow = .{
+            .fixed = .{ .first = 1, .last = 2, .count = 2 },
+        };
+        var fresh = job;
+        fresh.has_work = old.has_work;
+        fresh.key.sequence += 1;
+        fresh.revision = 10;
+        fresh.ordinal += 1;
+        try window.track(fresh.key, fresh.revision);
+        const tag = [1]u8{@intCast(old.has_work)};
+        const key = old.task ++ tag ++ old.work ++ std.mem.asBytes(&old.pair).*;
+        try store.putCertification(
+            @backingInt(certification.Kind.exposure_window),
+            &key,
+            std.mem.asBytes(&window),
+        );
+    }
+    const row = try owner.exposure(job.subject(), pair) orelse return error.MissingPublisher;
+    try std.testing.expectEqual(1, row.unchecked);
+    try std.testing.expectEqual(2, row.first);
+    const agreed = mode != .folded_incomplete;
+    try owner.releaseExposure(job, agreed);
+    const settled = (try owner.exposure(job.subject(), pair)).?;
+    try std.testing.expectEqual(@as(u64, @intFromBool(!agreed)), settled.unchecked);
+    const kept = (try owner.exposure(later, pair)).?;
+    try std.testing.expectEqual(2, kept.unchecked);
+    try std.testing.expectEqual(3, kept.uses);
+    try std.testing.expectEqual(1, kept.first);
+    try std.testing.expectEqual(10, kept.last);
+    try owner.importFence(pair, .{ .issuer = 7, .sequence = 1, .step = 1, .field = 2 });
+    try std.testing.expectEqual(!agreed, try owner.suspected(job.subject()));
+    try std.testing.expect(try owner.suspected(later));
 }
 
 fn checkUnrecorded(
@@ -13361,12 +13503,7 @@ fn checkLegacyResidual(
     var prior = (try owner.exposure(root, pair)).?;
     prior.has_work = 1;
     prior.inherited = if (mode == .residual or mode == .rejoined) 2 else 1;
-    switch (mode) {
-        .reused, .reused_incomplete, .prior_root, .prior_fixed, .checked_root, .unchecked_root => {
-            return checkReusedSlot(owner, first, prior, mode, writer);
-        },
-        else => {},
-    }
+    if (mode.reusesSlot()) return checkReusedSlot(owner, first, prior, mode, writer);
     if (mode == .settled) {
         prior.uses = 1;
         prior.unchecked = 0;
@@ -13379,7 +13516,10 @@ fn checkLegacyResidual(
         &id,
         std.mem.asBytes(&prior),
     );
-    if (mode == .settled) return expectSettledFork(owner, first.task);
+    if (mode == .settled) {
+        if (writer != .original) try promoteFork(owner, &id, prior, writer);
+        return expectSettledFork(owner, first.task, if (writer == .original) 1 else 2);
+    }
     try store.putCertification(
         @backingInt(certification.Kind.job),
         std.mem.asBytes(&first.key),
@@ -13416,12 +13556,12 @@ fn checkLegacyResidual(
     if (writer != .original) try expectForkRows(owner, first.task, writer);
 }
 
-fn expectSettledFork(owner: *certification.Owner, task: [16]u8) !void {
+fn expectSettledFork(owner: *certification.Owner, task: [16]u8, uses: u64) !void {
     const store = &owner.namespace.store;
     var rows = try certification.Owner.storedExposures(owner.allocator, store, task);
     defer rows.deinit(owner.allocator);
     try std.testing.expectEqual(1, rows.items.len);
-    try std.testing.expectEqual(1, rows.items[0].uses);
+    try std.testing.expectEqual(uses, rows.items[0].uses);
     try std.testing.expectEqual(0, rows.items[0].unchecked);
     try std.testing.expectEqual(0, rows.items[0].inherited);
 }
@@ -13555,11 +13695,12 @@ fn rootBeforeAgreement(
     const pair = first.pair.toPair();
     var value: certification.Exposure = .{ .task = first.task, .pair = first.pair, .uses = 1 };
     switch (mode) {
-        .prior_root, .prior_fixed => {
-            if (mode == .prior_fixed) {
-                value.first = 6;
-                value.last = 6;
-                value.unchecked = 1;
+        .prior_root, .prior_fixed, .prior_equal, .prior_extends => {
+            if (mode != .prior_root) {
+                value.first = if (mode == .prior_fixed) 6 else 5;
+                value.last = if (mode == .prior_equal) 5 else 6;
+                value.unchecked = value.last - value.first + 1;
+                value.uses = value.unchecked;
             }
             const id = value.task ++ [1]u8{0} ++ value.work ++ std.mem.asBytes(&value.pair).*;
             try owner.namespace.store.putCertification(
