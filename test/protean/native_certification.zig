@@ -15216,3 +15216,134 @@ test "native_certification. a displaced copy keeps live keys after credit and gr
     try (CreditedFork{}).exercise(true);
     try (CreditedFork{ .suffix = &.{} }).exercise(false);
 }
+
+fn movedMixedWindow(keyed: bool, grew: bool, agree: bool, high: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("moved-mixed");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    try held.namespace.store.begin();
+    defer held.namespace.store.rollback();
+    const revision: u64 = if (high) 100 else 2;
+    var first = suffixJob(1, 1, false);
+    var child = suffixJob(2, revision, true);
+    var later = suffixJob(3, 3, false);
+    var own = suffixJob(4, 4, true);
+    for ([_]*certification.Job{ &first, &child, &later, &own }) |job| job.task = task;
+    if (high) try recordForkRevision(owner, task, 1);
+    const pair = first.pair.toPair();
+    var source: certification.ExposureWindow = .{ .fixed = .{} };
+    try retainForkJob(owner, &source, first);
+    try retainForkJob(owner, &source, child);
+    if (keyed) try retainForkJob(owner, &source, later) else source.fixed.add(3);
+    try writeTaggedFork(owner, .{
+        .task = first.task,
+        .pair = first.pair,
+        .uses = 3,
+        .unchecked = 3,
+        .first = 1,
+        .last = @max(3, revision),
+    }, source);
+    var target: certification.ExposureWindow = .{
+        .fixed = .{ .count = 2, .first = 1, .last = revision },
+    };
+    if (grew) try retainForkJob(owner, &target, own);
+    const count: u64 = if (grew) 3 else 2;
+    try writeTaggedFork(owner, .{
+        .task = first.task,
+        .pair = first.pair,
+        .has_work = 1,
+        .uses = count,
+        .unchecked = count,
+        .first = 1,
+        .last = if (grew) @max(4, revision) else revision,
+        .inherited = 2,
+    }, if (grew) target else null);
+    try std.testing.expect(try owner.replayCopies(first) != null);
+    try std.testing.expectEqual(null, try owner.replayCopies(child));
+    if (keyed) try std.testing.expectEqual(null, try owner.replayCopies(later));
+    try owner.releaseExposure(first, agree);
+    try owner.releaseExposure(child, true);
+    const root = (try owner.exposure(first.subject(), pair)).?;
+    const copy = (try owner.exposure(child.subject(), pair)).?;
+    try std.testing.expectEqual(2 - @as(u64, @intFromBool(agree)), root.unchecked);
+    try std.testing.expectEqual(3, root.last);
+    try std.testing.expectEqual(count - 1 - @intFromBool(agree), copy.unchecked);
+    if (grew) try std.testing.expectEqual(4, copy.last);
+    try std.testing.expectEqual(@intFromBool(!agree), try certification.Owner.archiveOverlap(
+        &held.namespace.store,
+        root,
+    ));
+}
+
+test "native_certification. a moved mixed window retains the fork and excludes later uses" {
+    try movedMixedWindow(true, false, true, false);
+    try movedMixedWindow(false, true, false, false);
+    try movedMixedWindow(true, false, true, true);
+}
+
+fn mixedClocks(credited: bool, grew: bool, agree: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("mixed-clocks");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    try held.namespace.store.begin();
+    defer held.namespace.store.rollback();
+    var child = suffixJob(1, 100, true);
+    var root = suffixJob(2, 3, false);
+    var later = suffixJob(3, 5, false);
+    var own = suffixJob(4, 4, true);
+    for ([_]*certification.Job{ &child, &root, &later, &own }) |job| job.task = task;
+    const pair = root.pair.toPair();
+    var prior: certification.ExposureWindow = .{ .fixed = .{} };
+    try retainForkJob(owner, &prior, child);
+    try oldWindow(owner, child, prior);
+    try recordForkRevision(owner, root.task, 3);
+    var source: certification.ExposureWindow = .{ .fixed = .{} };
+    source.fixed.add(100);
+    if (credited) source.fixed.add(4) else try retainForkJob(owner, &source, root);
+    if (grew) try retainForkJob(owner, &source, later);
+    try writeTaggedFork(owner, .{
+        .task = root.task,
+        .pair = root.pair,
+        .uses = @as(u64, 4) + @intFromBool(credited) + @intFromBool(grew),
+        .unchecked = if (grew) 3 else 2,
+        .first = if (credited) 4 else 3,
+        .last = 100,
+    }, if (grew or !credited) source else null);
+    var copy: certification.ExposureWindow = .{ .fixed = .{ .count = 2, .first = 3, .last = 100 } };
+    if (grew) try retainForkJob(owner, &copy, own);
+    try writeTaggedFork(owner, .{
+        .task = root.task,
+        .pair = root.pair,
+        .has_work = 1,
+        .uses = if (grew) 5 else 4,
+        .unchecked = if (grew) 3 else 2,
+        .inherited = 2,
+        .first = 3,
+        .last = 100,
+    }, if (grew) copy else null);
+    const before = (try owner.exposure(root.subject(), pair)).?;
+    try std.testing.expectEqual(@as(u64, 1) + @intFromBool(grew), before.unchecked);
+    if (grew) try std.testing.expectEqual(null, try owner.replayCopies(later));
+    if (!credited) {
+        try std.testing.expect(try owner.replayCopies(root) != null);
+        try owner.releaseExposure(root, true);
+    }
+    try owner.releaseExposure(child, agree);
+    const after = (try owner.exposure(child.subject(), pair)).?;
+    const left: u64 = @intFromBool(credited);
+    try std.testing.expectEqual(left + @intFromBool(grew) + @intFromBool(!agree), after.unchecked);
+    if (credited) try std.testing.expectEqual(3, after.first);
+    if (!agree) try std.testing.expectEqual(100, after.last);
+}
+
+test "native_certification. independent clocks preserve only pre-activation jobs" {
+    try mixedClocks(false, true, true);
+}
+
+test "native_certification. a credited mixed fork stays readable after a later fixed use" {
+    try mixedClocks(true, false, true);
+}
