@@ -254,8 +254,11 @@ realization: in base steps to the cut, then published. Base-step slicing,
 outer-capsule suspension of an unfinished operation and the eight-turn resident
 burst apply only to such pumped turns. An outer capsule saved earlier (park,
 eviction, export or placement of an unfinished operation) finishes on the core;
-the root returns home at the first step of its next requested turn. Archive
-import and placement re-observe every application root on the reference engine,
+the root returns home at the first step of its next fresh turn. A retry with
+a certification attempt already in progress or a dropped report still to
+account for continues the original turn. The root keeps that obligation
+until it is resolved, including across abort and recovery.
+Archive import and placement re-observe every application root on the reference engine,
 the packaged semantic core, whatever realization the importing service selected.
 Allocation failure there remains `OutOfMemory`. Every root resident is checked
 when it retires, whether it is replaced by another task, parked, closed or
@@ -266,7 +269,7 @@ and each declaration first checks for a conversion no episode declared; a root
 that has left its realization for the core outside such an episode fails test
 builds with `UndeclaredRealizationFallback`, and product services count it in
 `realization_fallbacks`. Either way the root returns home
-from its current state at the first step of its next requested turn. The count
+from its current state at the first step of its next fresh turn. The count
 is product-observable: `initialize` reports it when the connection starts and
 `ping` reports its current value, both as a decimal string, or `null` when the
 launch has no state directory. A declared episode ends as soon as the root first
@@ -450,10 +453,13 @@ toward the next export. Two exporters sharing a destination take turns writing
 it. An operator receiving `Busy` can retry the pending export after the other
 writer finishes. Earlier generations remain available for builds.
 
-A promoted build points `-Dahead` at one generation's `roots`. Each derived
-runtime carries the task program used for its own-program proof. Captured
-turns stay in the deployment. A promoted build is for that operator's own
-deployment, whose 32 clean comparisons provide the probation evidence.
+A promoted build points `-Dahead` at one generation's `roots`. That directory
+replaces the set of ahead-of-time roots. It omits the packaged core, which
+stays on the compiled tier in this build. The CI product selects the packaged
+core separately. Each derived runtime carries the task program used for its
+own-program proof. Captured turns stay in the deployment. A promoted build
+is for that operator's own deployment, whose 32 clean comparisons provide
+the probation evidence.
 
 A held request is staged under the control revision of the turn that produced
 it: the task revision for a root or a controller boot, and the control revision
@@ -1025,8 +1031,9 @@ reproduce required Linux CI through Rosetta, QEMU, or an emulated local containe
 Cross-compilation and local emulation do not substitute for the Linux CI result.
 Preserve execution tracing, user/mount/PID isolation, every required assertion,
 the 600-second limit for each local qualification lane, and CI's 900-second
-build and 600-second run stages. The lane that builds the AOT promotion proof
-may run 5,400 seconds so the proof can finish.
+ordinary build stage and 600-second run stage. The LLVM product build has
+a separate 1,500-second limit. The AOT promotion proof has 5,400 seconds
+to build and 600 seconds to run.
 
 `check-protean` checks reusable authoring, compile-time rejections, and independent
 wire fixtures. `check-native` checks native owners plus the adaptive and HTTPS
