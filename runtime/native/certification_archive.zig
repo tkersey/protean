@@ -83,16 +83,145 @@ pub fn admitTransfer(
     if (facts.hold) try owner.adoptHold(task);
 }
 
-pub fn fenceView(
-    owner: *const certification.Owner,
-    carried: []const state.ArchiveFence,
-) !certification.FenceView {
-    if (carried.len == 0) return .{};
-    const view = try certification.FenceView.init(owner);
-    errdefer view.deinit();
-    for (carried) |sent| try view.add(codeOf(sent.pair).toPair());
-    return view;
-}
+const CompilerExchange = struct {
+    const builtin = @import("builtin");
+    writer: state.Digest,
+    ahead_writer: state.Digest,
+    ahead_reader: state.Digest,
+
+    const reader = @import("compiler_local").digest;
+
+    fn init(writer: state.Digest) ?CompilerExchange {
+        if (contracts.eql(writer, reader)) return null;
+        return .{
+            .writer = writer,
+            .ahead_writer = ahead(writer),
+            .ahead_reader = ahead(reader),
+        };
+    }
+
+    fn ahead(tier: state.Digest) state.Digest {
+        var hash = @import("protean_content").Sha256.init(.{});
+        for ([_][]const u8{
+            "kosmos.base-compiler/2",
+            &tier,
+            "A",
+            builtin.zig_version_string,
+            @tagName(builtin.mode),
+        }) |field| {
+            var len: [8]u8 = undefined;
+            std.mem.writeInt(u64, &len, field.len, .little);
+            hash.update(&len);
+            hash.update(field);
+        }
+        return hash.finalResult();
+    }
+
+    fn translate(self: *const CompilerExchange, compiler: state.Digest) state.Digest {
+        if (contracts.eql(compiler, self.writer)) return reader;
+        if (contracts.eql(compiler, reader)) return self.writer;
+        if (contracts.eql(compiler, self.ahead_writer)) return self.ahead_reader;
+        if (contracts.eql(compiler, self.ahead_reader)) return self.ahead_writer;
+        return compiler;
+    }
+};
+
+const RecordedView = struct {
+    host: certification.FenceView = .{},
+    exchange: ?CompilerExchange = null,
+
+    fn local(self: *const RecordedView, pair: certification.Pair) certification.Pair {
+        const exchange = self.exchange orelse return pair;
+        var mapped = pair;
+        mapped.compiler = exchange.translate(pair.compiler);
+        return mapped;
+    }
+};
+
+pub const ReplayFences = struct {
+    allocator: std.mem.Allocator,
+    owner: *certification.Owner,
+    carried: ?[]const state.ArchiveFence = null,
+    recording: ?state.Reference = null,
+    stored: ?[]state.ArchiveFence = null,
+    current: ?Target = null,
+    views: std.EnumArray(Target, ?RecordedView) = .initFill(null),
+
+    const Target = enum {
+        local,
+        macos,
+        linux,
+
+        fn digest(self: Target) state.Digest {
+            return switch (self) {
+                .local => @import("compiler_local").digest,
+                .macos => @import("compiler_macos").digest,
+                .linux => @import("compiler_linux").digest,
+            };
+        }
+
+        fn parse(target: []const u8) !Target {
+            var parts = std.mem.splitScalar(u8, target, '-');
+            const arch = parts.next() orelse return error.InvalidArchive;
+            const system = parts.next() orelse return error.InvalidArchive;
+            const abi = parts.next() orelse return error.InvalidArchive;
+            if (parts.next() != null) return error.InvalidArchive;
+            var os = std.mem.splitScalar(u8, system, '.');
+            const tag = os.first();
+            if (std.mem.eql(u8, arch, "aarch64") and std.mem.eql(u8, tag, "macos") and
+                std.mem.eql(u8, abi, "none")) return .macos;
+            if (std.mem.eql(u8, arch, "x86_64") and std.mem.eql(u8, tag, "linux") and
+                std.mem.eql(u8, abi, "musl")) return .linux;
+            return error.InvalidArchive;
+        }
+    };
+
+    pub fn deinit(self: *ReplayFences) void {
+        for (&self.views.values) |*item| if (item.*) |*view| view.host.deinit();
+        if (self.stored) |rows_value| self.allocator.free(rows_value);
+    }
+
+    pub fn select(self: *ReplayFences, build: ?state.Reference) void {
+        self.recording = build;
+        self.current = null;
+    }
+
+    fn targetOf(self: *ReplayFences, reference: state.Reference) !Target {
+        const json = @import("json.zig");
+        const a = self.allocator;
+        const bytes = try self.owner.namespace.store.object(a, reference, null);
+        defer a.free(bytes);
+        var build = try json.parseAsset(a, bytes, bytes.len);
+        defer build.deinit();
+        const target = json.get(build.value, "target") orelse return .local;
+        return Target.parse(json.text(target) catch return error.InvalidArchive);
+    }
+
+    fn viewOf(self: *ReplayFences, target: Target) !RecordedView {
+        const carried = self.carried orelse blk: {
+            if (self.stored == null) self.stored = try fences(self.allocator, self.owner);
+            break :blk self.stored.?;
+        };
+        if (carried.len == 0) return .{};
+        const view: RecordedView = .{
+            .host = try certification.FenceView.init(self.owner),
+            .exchange = CompilerExchange.init(target.digest()),
+        };
+        errdefer view.host.deinit();
+        for (carried) |sent| try view.host.add(view.local(codeOf(sent.pair).toPair()));
+        return view;
+    }
+
+    pub fn fenced(self: *ReplayFences, pair: certification.Pair) !bool {
+        const reference = self.recording orelse return self.owner.fenced(pair);
+        if (self.current == null) self.current = try self.targetOf(reference);
+        const target = self.current.?;
+        const slot = self.views.getPtr(target);
+        if (slot.* == null) slot.* = try self.viewOf(target);
+        const view = &slot.*.?;
+        return view.host.fenced(view.local(pair));
+    }
+};
 
 pub fn fence(owner: *certification.Owner, carried: []const state.ArchiveFence) !void {
     const notice = try owner.allocator.alloc(certification.Owner.Notice, carried.len);

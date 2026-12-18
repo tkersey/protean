@@ -10813,13 +10813,125 @@ test "native_certification. a refused client cut lifts once its pair is fenced" 
     try refusedClientCut(.lifted);
 }
 
-const ClientCutEnd = enum { answered, cancelled, lifted };
+const LiftTransfer = struct {
+    const mac = "a377dc4ac846197c7c1d0dbcee3645a180e18b142b976bceb1800c8f804c6a64";
+    const linux = "f6a11d017b3355b71176c5b8bd085112d1c2ea4d54cef468817b4f486c9fedf9";
+    const darwin = @import("builtin").os.tag == .macos;
+
+    fn fences(
+        a: std.mem.Allocator,
+        original: native.testing.state.ArchiveFence,
+        writer_full: bool,
+    ) ![]native.testing.state.ArchiveFence {
+        const builtin = @import("builtin");
+        const list = try a.alloc(native.testing.state.ArchiveFence, 65);
+        for (list, 1..) |*entry, i| {
+            entry.* = original;
+            entry.pair.artifact[0] ^= @intCast(i);
+        }
+        const tier = if (darwin == writer_full) mac else linux;
+        _ = try std.fmt.hexToBytes(&list[63].pair.compiler, tier);
+        list[64] = list[63];
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        for ([_][]const u8{
+            "kosmos.base-compiler/2",
+            &list[63].pair.compiler,
+            "A",
+            builtin.zig_version_string,
+            @tagName(builtin.mode),
+        }) |field| {
+            var len: [8]u8 = undefined;
+            std.mem.writeInt(u64, &len, field.len, .little);
+            hash.update(&len);
+            hash.update(field);
+        }
+        list[64].pair.compiler = hash.finalResult();
+        return list;
+    }
+
+    fn write(
+        owned: *Owned,
+        source: *native.Namespace,
+        task: [16]u8,
+        writer_full: bool,
+    ) !void {
+        const archive = native.testing.archive;
+        var arena = std.heap.ArenaAllocator.init(owned.parent);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const target = if (darwin) "x86_64-linux-musl" else "aarch64-macos-none";
+        const build = try std.fmt.allocPrint(a, "{{\"target\":\"{s}\",{s}", .{
+            target, owned.manifest[1..],
+        });
+        var manifest = try archive.prepare(a, &source.store, task, build);
+        const carried = &manifest.certification.fences;
+        try std.testing.expectEqual(1, carried.items.len);
+        carried.items = try fences(a, carried.items[0], writer_full);
+        const path = try std.fmt.allocPrint(a, "{s}.other", .{owned.path});
+        _ = try archive.writePrepared(
+            a,
+            std.testing.io,
+            &source.store,
+            manifest,
+            null,
+            build,
+            path,
+            source,
+        );
+    }
+
+    fn check(owned: *Owned, task: [16]u8, writer_full: bool) !void {
+        var arena = std.heap.ArenaAllocator.init(owned.parent);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const path = try std.fmt.allocPrint(a, "{s}.other", .{owned.path});
+        const again = try std.fmt.allocPrint(a, "{s}.reexport", .{owned.path});
+        {
+            const local = try std.fmt.allocPrint(a, "{s}.receiver", .{owned.path});
+            var destination = try native.Namespace.open(owned.parent, std.testing.io, local);
+            defer expectCleanup(destination.close());
+            var imported = try owned.service(&destination);
+            defer expectCleanup(imported.close(owned.parent));
+            imported.profile.runtime_identity = @splat(43);
+            const result = imported.importCheckpoint(a, "relocated-lift", path);
+            if (!writer_full) return std.testing.expectError(error.InvalidArchive, result);
+            _ = try result;
+            try imported.validateWorkspace(a, task);
+            _ = try imported.exportCheckpoint(a, task, again);
+        }
+        const next = try std.fmt.allocPrint(a, "{s}.next", .{owned.path});
+        var restored = try native.Namespace.open(owned.parent, std.testing.io, next);
+        defer expectCleanup(restored.close());
+        var second = try owned.service(&restored);
+        defer expectCleanup(second.close(owned.parent));
+        second.profile.runtime_identity = @splat(44);
+        _ = try second.importCheckpoint(a, "reimport-lift", again);
+        try second.validateWorkspace(a, task);
+    }
+};
+
+test "native_certification. a recorded lift survives saturation only on the writer" {
+    try refusedClientCut(.writer_full);
+}
+
+test "native_certification. receiver saturation cannot justify an unrecorded lift" {
+    try refusedClientCut(.receiver_full);
+}
+
+const ClientCutEnd = enum { answered, cancelled, lifted, writer_full, receiver_full };
 
 fn refusedClientCut(end: ClientCutEnd) !void {
     const parent = std.testing.allocator;
     var owned: Owned = undefined;
     try owned.init(parent);
     defer owned.deinit();
+    const task = try writeClientCut(&owned, end);
+    if (end == .writer_full or end == .receiver_full)
+        try LiftTransfer.check(&owned, task, end == .writer_full);
+}
+
+fn writeClientCut(owned: *Owned, end: ClientCutEnd) ![16]u8 {
+    const parent = owned.parent;
     var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
     defer expectCleanup(namespace.close());
     var service = try owned.service(&namespace);
@@ -10827,7 +10939,7 @@ fn refusedClientCut(end: ClientCutEnd) !void {
     var arena = std.heap.ArenaAllocator.init(parent);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const parked = try parkWorkspaceTurn(&service, &owned);
+    const parked = try parkWorkspaceTurn(&service, owned);
     const held = try parkedWork(&service, scratch, parked);
     const key = attemptKey(parked.attempt);
     const owner = service.certifier.?;
@@ -10856,10 +10968,15 @@ fn refusedClientCut(end: ClientCutEnd) !void {
         .answered => {},
         .cancelled => {
             const stop: native.workspace.Command = .{ .cancel = .{ .bytes = "stop" } };
-            try controlRefusedWork(&service, &owned, scratch, parked, false, stop, false);
+            try controlRefusedWork(&service, owned, scratch, parked, false, stop, false);
         },
-        .lifted => try liftRefusedWork(&service, &owned, scratch, parked),
+        .lifted, .writer_full, .receiver_full => {
+            try liftRefusedWork(&service, owned, scratch, parked);
+            if (end != .lifted)
+                try LiftTransfer.write(owned, &namespace, parked.task, end == .writer_full);
+        },
     }
+    return parked.task;
 }
 
 fn liftRefusedWork(
@@ -14555,7 +14672,7 @@ fn recordForkRevision(owner: *certification.Owner, task: [16]u8, revision: u64) 
         .execution_revision = revision,
     };
     var current = initial;
-    current.execution_revision = 7;
+    current.execution_revision = @max(7, revision);
     try store.createRecord(
         State.ControllerResidual,
         "controller_residual",
@@ -14588,7 +14705,7 @@ fn recordForkRevision(owner: *certification.Owner, task: [16]u8, revision: u64) 
     try store.putEvent(.{
         .task = task,
         .seq = change.activation_event.?,
-        .revision = 10,
+        .revision = @max(10, revision + 1),
         .kind = .controller,
         .data = .{ .bytes = "{\"operation\":\"" ++ "01010101010101010101010101010101" ++
             "01010101010101010101010101010101" ++
@@ -15363,6 +15480,17 @@ const ForkHistory = enum {
     later_key,
     later_fixed,
     retired_edges,
+    partial_edge,
+    mixed_peak,
+    moved_peak,
+    displaced_peak,
+    empty_after_credit,
+    new_target_use,
+    fenced_copy,
+    orphan_root,
+    grown_prefix,
+    checked_copy,
+    tagged_copy,
 
     const Location = enum { root, work, both };
     const Use = struct { revision: u64, where: Location, key: ?certification.Job = null };
@@ -15427,6 +15555,149 @@ const ForkHistory = enum {
         }
     };
 
+    const Writer = struct {
+        owner: *certification.Owner,
+        task: [16]u8,
+        ledger: *Publications,
+        root: certification.ExposureWindow = .{ .fixed = .{} },
+        work: certification.ExposureWindow = .{ .fixed = .{} },
+        legacy: certification.ExposureWindow = .{ .fixed = .{} },
+
+        fn keep(
+            self: *Writer,
+            window: *certification.ExposureWindow,
+            revision: u64,
+            work: bool,
+            where: Location,
+        ) !void {
+            const job = jobAt(self.task, revision, work);
+            try retainForkJob(self.owner, window, job);
+            self.ledger.add(revision, where, job);
+        }
+
+        fn write(
+            self: *Writer,
+            cut: u64,
+            source: certification.Exposure,
+            copy: certification.Exposure,
+        ) !void {
+            try recordForkRevision(self.owner, self.task, cut);
+            const first = self.ledger.items[0].key.?;
+            if (active(self.legacy)) try oldWindow(self.owner, first, self.legacy);
+            try writeTaggedFork(self.owner, source, if (active(self.root)) self.root else null);
+            try writeTaggedFork(self.owner, copy, if (active(self.work)) self.work else null);
+        }
+
+        fn active(window: certification.ExposureWindow) bool {
+            for (window.pending) |entry| if (entry.revision != 0) return true;
+            return false;
+        }
+
+        fn row(
+            self: *Writer,
+            work: bool,
+            uses: u64,
+            revisions: []const u64,
+        ) certification.Exposure {
+            var range: certification.Unchecked = .{};
+            for (revisions) |revision| range.add(revision);
+            return .{
+                .task = self.task,
+                .pair = jobAt(self.task, 1, false).pair,
+                .has_work = @intFromBool(work),
+                .uses = uses,
+                .unchecked = range.count,
+                .inherited = if (work) range.count else 0,
+                .first = range.first,
+                .last = range.last,
+            };
+        }
+
+        fn mixed(self: *Writer, mode: ForkHistory) !void {
+            if (mode == .partial_edge) {
+                try self.keep(&self.root, 40, true, .work);
+                try self.keep(&self.root, 7, false, .root);
+                try self.keep(&self.work, 41, true, .work);
+                self.ledger.add(5, .work, null);
+                return self.write(
+                    5,
+                    self.row(false, 4, &.{ 7, 40 }),
+                    self.row(true, 3, &.{ 5, 40 }),
+                );
+            }
+            const moved = mode == .moved_peak;
+            const displaced = mode == .displaced_peak;
+            const high: u64 = if (moved) 9 else 10;
+            const first: u64 = if (moved) 1 else 3;
+            if (displaced) try self.keep(&self.root, 8, true, .work);
+            try self.keep(&self.root, first, false, .both);
+            if (moved) try self.keep(&self.root, 2, true, .work);
+            self.root.fixed.add(high);
+            self.ledger.add(high, .both, null);
+            if (mode == .empty_after_credit or mode == .new_target_use) {
+                const empty = mode == .empty_after_credit;
+                if (!empty) {
+                    try self.keep(&self.work, 11, true, .work);
+                    try self.keep(&self.work, 12, true, .work);
+                }
+                var copy = self.row(true, if (empty) 3 else 4, if (empty) &.{} else &.{ 11, 12 });
+                copy.inherited = 2;
+                return self.write(3, self.row(false, 3, &.{ 3, 10 }), copy);
+            }
+            if (!moved) try self.keep(&self.work, 11, true, .work);
+            self.root.fixed.add(5);
+            self.ledger.add(5, .root, null);
+            const prefix = if (moved)
+                self.row(true, 3, &.{ 1, 2, 9 })
+            else if (displaced)
+                self.row(true, 4, &.{ 3, 8, 10 })
+            else
+                self.row(true, 3, &.{ 3, 10 });
+            const source = if (moved)
+                self.row(false, 4, &.{ 1, 2, 5, 9 })
+            else if (displaced)
+                self.row(false, 5, &.{ 3, 5, 8, 10 })
+            else
+                self.row(false, 4, &.{ 3, 5, 10 });
+            try self.write(3, source, prefix);
+        }
+
+        fn orphan(self: *Writer, mode: ForkHistory) !void {
+            if (mode == .fenced_copy) {
+                try self.keep(&self.work, 1, false, .both);
+                try self.keep(&self.work, 3, true, .work);
+                try self.keep(&self.root, 5, false, .root);
+                var source = self.row(false, 2, &.{5});
+                var copy = self.row(true, 2, &.{ 1, 3 });
+                source.suspect = 1;
+                copy.suspect = 1;
+                return self.write(1, source, copy);
+            }
+            if (mode == .orphan_root) {
+                try self.keep(&self.legacy, 1, false, .root);
+                self.ledger.add(11, .both, null);
+                return self.write(11, self.row(false, 1, &.{11}), self.row(true, 1, &.{11}));
+            }
+            if (mode == .grown_prefix) {
+                try self.keep(&self.legacy, 3, false, .both);
+                self.ledger.add(5, .both, null);
+                self.ledger.add(6, .root, null);
+                const source = self.row(false, 4, &.{ 3, 5, 6 });
+                return self.write(5, source, self.row(true, 3, &.{ 3, 5 }));
+            }
+            const short = mode == .checked_copy;
+            const fixed: []const u64 = if (short) &.{5} else &.{ 1, 2 };
+            for (fixed) |revision| self.legacy.fixed.add(revision);
+            try self.keep(&self.legacy, if (short) 7 else 3, false, .both);
+            try self.keep(&self.work, if (short) 9 else 1, true, .work);
+            for (fixed) |revision| self.ledger.add(revision, .both, null);
+            const copied: []const u64 = if (short) &.{ 5, 7 } else &.{ 1, 2, 3 };
+            const source = self.row(false, copied.len + 1, copied);
+            const copy = self.row(true, copied.len + 1, copied);
+            try self.write(if (short) 7 else 4, source, copy);
+        }
+    };
+
     fn exercise(self: ForkHistory, agree: bool, back: bool) !void {
         var held: VerifierFixture = undefined;
         try held.init("fork-history");
@@ -15436,7 +15707,21 @@ const ForkHistory = enum {
         try held.namespace.store.begin();
         defer held.namespace.store.rollback();
         var ledger: Publications = .{};
+        var writer = Writer{ .owner = owner, .task = task, .ledger = &ledger };
         switch (self) {
+            .partial_edge,
+            .mixed_peak,
+            .moved_peak,
+            .displaced_peak,
+            .empty_after_credit,
+            .new_target_use,
+            => try writer.mixed(self),
+            .fenced_copy,
+            .orphan_root,
+            .grown_prefix,
+            .checked_copy,
+            .tagged_copy,
+            => try writer.orphan(self),
             .straddled,
             .credited,
             .both_grew,
@@ -15667,6 +15952,50 @@ const ForkHistory = enum {
         out.add(row.last, .root, null);
     }
 };
+
+test "native_certification. a work key outlives the root credit on the copied endpoint" {
+    try ForkHistory.partial_edge.exercise(true, false);
+}
+
+test "native_certification. a later fixed root cannot replace an inherited high endpoint" {
+    try ForkHistory.mixed_peak.exercise(true, false);
+}
+
+test "native_certification. a moved mixed key preserves the high fixed overlap" {
+    try ForkHistory.moved_peak.exercise(true, false);
+}
+
+test "native_certification. a displaced work and its own later key preserve the fixed overlap" {
+    try ForkHistory.displaced_peak.exercise(true, false);
+}
+
+test "native_certification. a work credit leaves the inherited prefix intact" {
+    try ForkHistory.empty_after_credit.exercise(true, false);
+}
+
+test "native_certification. a later work use leaves the inherited prefix intact" {
+    try ForkHistory.new_target_use.exercise(true, false);
+}
+
+test "native_certification. a fenced fork keeps each original replay link" {
+    try ForkHistory.fenced_copy.exercise(true, false);
+}
+
+test "native_certification. a root job survives replacement of the legacy work header" {
+    try ForkHistory.orphan_root.exercise(true, false);
+}
+
+test "native_certification. a peeled root key preserves fixed growth before and after activation" {
+    try ForkHistory.grown_prefix.exercise(true, false);
+}
+
+test "native_certification. a checked promotion and a tagged work preserve the pending root" {
+    try ForkHistory.checked_copy.exercise(true, false);
+}
+
+test "native_certification. a work window survives a checked root with multiple fixed uses" {
+    try ForkHistory.tagged_copy.exercise(true, false);
+}
 
 fn saturatedCopy(reverse: bool, fixed: u64, pending: u64) !void {
     var held: VerifierFixture = undefined;

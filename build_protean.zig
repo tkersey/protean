@@ -215,6 +215,7 @@ const BuildGraph = struct {
         s.hostEnvironment();
         s.nativeTargetModules();
         s.nativeEnvironmentSetup();
+        s.replayCompilers();
         s.workspaceGeneral();
         s.workspaceRuntime();
         s.workspacePeers();
@@ -889,6 +890,34 @@ const BuildGraph = struct {
                 .{ .name = "protean_contracts", .module = s.native_contracts },
             },
         });
+    }
+
+    fn replayCompilers(s: *BuildGraph) void {
+        const mac = s.replayCompiler(.aarch64, .macos, .none);
+        const linux = s.replayCompiler(.x86_64, .linux, .musl);
+        const host = s.host_environment.module;
+        for ([_]*std.Build.Module{ host, s.public_environment }) |module| {
+            const package = if (module == host) s.kosmos else s.native_kosmos;
+            module.addImport("compiler_local", package.import_table.get("compiler_options").?);
+            module.addImport("compiler_macos", mac);
+            module.addImport("compiler_linux", linux);
+            if (host == s.public_environment) break;
+        }
+    }
+
+    fn replayCompiler(
+        s: *BuildGraph,
+        arch: std.Target.Cpu.Arch,
+        os: std.Target.Os.Tag,
+        abi: std.Target.Abi,
+    ) *std.Build.Module {
+        for ([_]*std.Build.Module{ s.native_kosmos, s.kosmos }) |package| {
+            const target = package.resolved_target.?.result;
+            if (target.cpu.arch == arch and target.os.tag == os and target.abi == abi)
+                return package.import_table.get("compiler_options").?;
+        }
+        const target = s.b.resolveTargetQuery(.{ .cpu_arch = arch, .os_tag = os, .abi = abi });
+        return s.kosmosDependency(target).module("kosmos").import_table.get("compiler_options").?;
     }
 
     fn nativeEnvironmentSetup(s: *BuildGraph) void {

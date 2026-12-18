@@ -93,7 +93,7 @@ pub fn Service(comptime Types: type) type {
         placement_peers: @import("placement_transport.zig").Peers = .{},
         placement_notices: @import("placement_transport.zig").NoticeBuffers = .{},
         rechecks: @import("guest_rechecks.zig") = .{},
-        carried_fences: ?certification.FenceView = null,
+        carried_fences: ?*@import("certification_archive.zig").ReplayFences = null,
         checked_workspace_programs: std.AutoHashMapUnmanaged(state.Digest, u64) = .empty,
         checked_workspace_runtimes: std.AutoHashMapUnmanaged(CompilerFact, u64) = .empty,
         runtime_cache: RuntimeCaches = .{},

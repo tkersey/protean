@@ -158,6 +158,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 residuals: *std.AutoHashMap(state.Digest, state.ResidualPublication),
                 cuts: *std.AutoHashMap(state.Digest, Published),
                 executable: ?state.Digest = null,
+                origins: []const state.Origin = &.{},
+                latest_build: ?state.Reference = null,
                 initial_root_checkpoint: ?state.Digest = null,
                 root_cancelled: bool = false,
 
@@ -168,8 +170,47 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     validation.executable = executable;
                 }
 
+                fn earlier(_: void, left: state.Origin, right: state.Origin) bool {
+                    return left.source_revision < right.source_revision;
+                }
+
+                fn recordings(validation: *@This()) ![]state.Origin {
+                    var all: std.ArrayList(state.Origin) = .empty;
+                    errdefer all.deinit(validation.a);
+                    for (validation.records) |row| {
+                        if (row.kind != .origin) continue;
+                        var saved = try record(
+                            validation.service,
+                            state.Origin,
+                            validation.a,
+                            "origin",
+                            row.id,
+                            validation.parent.id,
+                        );
+                        defer saved.deinit();
+                        const origin = saved.value;
+                        if (!same(&origin.id, &row.id) or
+                            !same(&origin.task, &validation.parent.id))
+                            return error.InvalidArchive;
+                        if (origin.source_revision >= validation.parent.revision)
+                            return error.InvalidArchive;
+                        try all.append(validation.a, origin);
+                    }
+                    std.mem.sort(state.Origin, all.items, {}, earlier);
+                    return all.toOwnedSlice(validation.a);
+                }
+
+                fn recording(validation: *@This()) void {
+                    const view = validation.service.carried_fences orelse return;
+                    view.select(if (validation.origins.len != 0)
+                        validation.origins[0].build
+                    else
+                        validation.latest_build);
+                }
+
                 fn imported(validation: *@This(), item: state.Event) !void {
-                    if (validation.executable == null) return;
+                    if (validation.origins.len == 0) return error.InvalidArchive;
+                    const origin = validation.origins[0];
                     const bytes = item.data.bytes;
                     var parsed = try json.parseAsset(validation.a, bytes, bytes.len);
                     defer parsed.deinit();
@@ -180,20 +221,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     var id: state.Digest = undefined;
                     if (hex.len != 2 * id.len) return error.InvalidArchive;
                     _ = std.fmt.hexToBytes(&id, hex) catch return error.InvalidArchive;
-                    try requireArchiveRecord(validation.records, .origin, id);
-                    var origin = try record(
-                        validation.service,
-                        state.Origin,
-                        validation.a,
-                        "origin",
-                        id,
-                        validation.parent.id,
-                    );
-                    defer origin.deinit();
-                    if (item.revision == 0 or origin.value.source_revision != item.revision - 1)
-                        return error.InvalidArchive;
-                    try validation.recorded(origin.value.native_identity);
+                    if (!same(&origin.id, &id) or item.revision == 0 or
+                        origin.source_revision != item.revision - 1) return error.InvalidArchive;
+                    try validation.recorded(origin.native_identity);
                     validation.executable = null;
+                    validation.origins = validation.origins[1..];
+                    validation.recording();
                 }
                 fn admitReceipts(validation: *@This()) !void {
                     var operations = try store(validation.service).database.prepare(
@@ -222,6 +255,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     }
                 }
                 fn events(validation: *@This()) !void {
+                    const self = validation.service;
+                    const all = try validation.recordings();
+                    defer validation.a.free(all);
+                    validation.origins = all;
+                    const latest = self.carried_fences;
+                    var local: @import("../certification_archive.zig").ReplayFences = undefined;
+                    if (latest) |view| {
+                        validation.latest_build = view.recording;
+                    } else if (all.len != 0) {
+                        if (self.certifier) |owner| {
+                            local = .{ .allocator = validation.a, .owner = owner };
+                            self.carried_fences = &local;
+                        }
+                    }
+                    defer {
+                        if (latest) |view| {
+                            view.select(validation.latest_build);
+                        } else if (self.carried_fences != null) local.deinit();
+                        self.carried_fences = latest;
+                    }
+                    var first = true;
                     var query = try store(validation.service).database.prepare(
                         "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
                             "ERE e.task=? ORDER BY e.seq",
@@ -235,8 +289,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             try query.bytes(0),
                         );
                         defer saved.deinit();
+                        if (first) {
+                            if (validation.parent.event_floor > 1) {
+                                const revision = saved.value.revision;
+                                while (validation.origins.len != 0 and
+                                    validation.origins[0].source_revision + 1 < revision)
+                                    validation.origins = validation.origins[1..];
+                            }
+                            validation.recording();
+                            first = false;
+                        }
                         try validation.event(saved.value);
                     }
+                    if (!first and validation.origins.len != 0) return error.InvalidArchive;
                     try validation.recorded(validation.parent.runtime_identity);
                 }
                 fn validateCommand(
