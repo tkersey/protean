@@ -684,7 +684,10 @@ pub fn pendingPair(turn: ?state.OuterOperation) ?state.CutPair {
             .compiler = attempt.compiler,
             .code = attempt.code,
         };
-    if (held.omission) |omitted| return pairOf(omitted.pair);
+    if (held.omission) |omitted| {
+        if (omitted.dropped != null and omitted.reason == .unpaired_drop) return null;
+        return pairOf(omitted.pair);
+    }
     return held.pair;
 }
 

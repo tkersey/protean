@@ -222,7 +222,12 @@ pub const Attempt = struct {
     slot: bool = false,
 };
 pub const Source = struct { prepared: kosmos.Prepared, image: kosmos.Capsule.Reference };
-pub const MissingCapture = enum { no_program_slot, key_lease_unavailable, evidence_unavailable };
+pub const MissingCapture = enum {
+    no_program_slot,
+    key_lease_unavailable,
+    evidence_unavailable,
+    unpaired_drop,
+};
 pub const Dropped = struct { key: Certification.Key, bytes: u64 };
 pub const Omission = struct {
     pair: Certification.Pair,
@@ -2211,7 +2216,7 @@ pub const Driver = opaque {
             !contracts.eql(described.artifact, missing.pair.artifact))
         {
             return null;
-        }
+        } else missing.reason = .unpaired_drop;
         return missing;
     }
     pub fn carryDropped(self: *Driver, saved: Omission) !void {

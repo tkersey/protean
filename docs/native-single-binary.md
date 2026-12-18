@@ -339,12 +339,17 @@ delivery status.
 A capture adapter returns CaptureVerdict.accepted with its projection or
 CaptureVerdict.refused for a semantic refusal of the frozen bytes. On refusal
 the owner records the refused attempt. A pending cancellation can then dispose
-that attempt and the raw bytes remain retained. Adapter errors, unavailable
-context, stale consumers, and invalid projected reply schemas park the original
-capture for retry. Allocation, storage, corrupt-state, missing-artifact,
-incompatible-profile and invalid-state failures are not parked, whether the
-owner or the adapter raises them: they propagate and leave the capture for the
-next pump. A refused cleanup remains with its controller residual.
+that attempt and the raw bytes remain retained. Unavailable context, stale
+consumers, invalid projected reply schemas and adapter errors normally park
+the original capture for retry. If the adapter returns `Busy`, `Capacity`,
+`Closed`, `Constraint`, `AlreadyOpen` or `RecoveryRequired`, the error propagates
+only when the owner's store reported the same error during that projection.
+For example, a local `Busy` parks the capture even if the store reported
+`Capacity`. If the store also reported `Busy`, the returned `Busy` propagates.
+`OutOfMemory`, `StorageUnavailable`, `CorruptState`, `MissingArtifact`,
+`IncompatibleProfile` and `InvalidState` always propagate from either the owner
+or the adapter. Propagated failures leave the capture for the next pump.
+A refused cleanup remains with its controller residual.
 The operator can issue task.dispose with the task, residual, current execution
 and control revisions, occurrence, attempt, client operation ID and an encoded
 reply in the leaf's resume schema. The owner records this operator-supplied

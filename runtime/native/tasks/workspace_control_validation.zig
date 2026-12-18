@@ -452,11 +452,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     defer resumed.deinit();
                     const current = resumed.value.work.outer_operation orelse
                         return error.InvalidArchive;
-                    const blocked = turn_verdict.pendingPair(previous);
                     if (!contracts.eql(current.capsule, ctx.item.outer_operation.?) or
                         !contracts.eql(current.control, previous.control) or
-                        contracts.eql(blocked, turn_verdict.pendingPair(current)) or
                         current.guest_quantum != previous.guest_quantum)
+                        return error.InvalidArchive;
+                    const blocked = turn_verdict.pendingPair(previous);
+                    if (contracts.eql(blocked, turn_verdict.pendingPair(current)))
+                        return error.InvalidArchive;
+                    const saved = previous.omission orelse return;
+                    if (saved.dropped == null) return;
+                    const carried = current.omission orelse return error.InvalidArchive;
+                    if (!contracts.eql(carried.dropped, saved.dropped)) return error.InvalidArchive;
+                    if (carried.reason == .unpaired_drop and
+                        !contracts.eql(carried.pair, saved.pair))
                         return error.InvalidArchive;
                 }
 

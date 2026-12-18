@@ -28241,3 +28241,72 @@ fn autoCleanupHonorsThirdAttemptTransientBlock(fixture: anytype) !void {
 test "T-m6 automatic cleanup does not bypass third-attempt transient refusal block" {
     try withContextOwner(autoCleanupHonorsThirdAttemptTransientBlock);
 }
+
+test "workspace commands a fenced work restart preserves the dropped report after a guest cut" {
+    try withContextOwner(droppedWorkRestart);
+}
+
+fn droppedWorkRestart(fixture: anytype) !void {
+    try replayWorkRestart(fixture, true, true, true, true);
+}
+
+fn replayWorkRestart(fixture: anytype, advance: bool, drop: bool, fence: bool, cold: bool) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile = profile;
+    }
+    try service.completeWork(a, owned.held, .not_sent);
+    const task = owned.validated.task;
+    var facts: @TypeOf(service.*).CompilerFacts = .{ .allocator = service.allocator };
+    defer facts.deinit();
+    const checks = .{ .service = service, .scratch = a, .facts = &facts };
+    const spinning = try spinProgram(service, a, owned.validated);
+    const input = try contracts.encodeOwned(u64, a, 1);
+    const seed = try service.workspaceStart(a, "spin-report", task, spinning.program, input, .{});
+    const id = seed.receipt.workspace.?;
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, @TypeOf(service.*));
+    if (advance) {
+        _ = try explicitPumps(service, a, task, id, turnFinished);
+    } else if (service.active != null) try Lifecycle.endActive(service, .discard);
+    try parkAtOuterOperation(service, a, task, id);
+    const armed = (try service.workspaceWork(a, task, id)).value.outer_operation.?.attempt orelse
+        return error.MissingAttempt;
+    if (drop) {
+        const fault = native.evaluator.kosmosRefusals();
+        defer fault.* = .{};
+        fault.* = .{ .site = .copy, .err = error.OutOfMemory, .times = 1 };
+        try pumpQuantum(service, a, task, id, "drop-report", 1);
+        try std.testing.expectEqual(1, fault.fired);
+    }
+    const prior = (try service.workspaceWork(a, task, id)).value.outer_operation.?;
+    const bytes = try service.namespace.store.object(a, prior.capsule, null);
+    var cap = try contracts.decodeOwned(kosmos.Capsule.Envelope, a, bytes);
+    defer cap.deinit();
+    try std.testing.expectEqual(advance, cap.value.record.guest_revision > 0);
+    try std.testing.expectEqual(drop, prior.omission != null);
+    try validateCutHistory(checks, task);
+    if (fence) {
+        const prepared = (try service.active.?.driver.work.source()).prepared;
+        try support.requireUnpairedReference(service, prepared);
+    }
+    if (cold) try Lifecycle.endActive(service, .discard);
+    try pumpQuantum(service, a, task, id, "after-report", 1);
+    const current = (try service.workspaceWork(a, task, id)).value.outer_operation.?;
+    try std.testing.expectEqual(prior.control, current.control);
+    try std.testing.expectEqual(prior.guest_quantum, current.guest_quantum);
+    if (drop) {
+        const report = (current.omission orelse return error.LostOmission).dropped orelse
+            return error.LostDroppedKey;
+        try std.testing.expectEqual(armed.issuer, report.key.issuer);
+        try std.testing.expectEqual(armed.sequence, report.key.sequence);
+        try std.testing.expectEqualDeep(prior.omission.?.dropped, current.omission.?.dropped);
+        try std.testing.expectEqualDeep(prior.omission.?.pair, current.omission.?.pair);
+    }
+    try validateCutHistory(checks, task);
+    const Refusals = native.testing.turn_verdict.Operations(ContextTypes, @TypeOf(service.*));
+    try std.testing.expect(!try Refusals.fencedOperation(service, current));
+}
