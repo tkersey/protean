@@ -609,8 +609,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (ctx.item.control_revision != before.control_revision or
                             (selection.level == .guest_cut and before.outer_operation != null) or
                             !contracts.eql(ctx.item.runtime_capsule, before.runtime_capsule) or
-                            !contracts.eql(ctx.item.guard, before.guard) or
-                            !try ctx.held(before) or ctx.cut_rule != .refused)
+                            !contracts.eql(ctx.item.guard, before.guard))
+                            return error.InvalidArchive;
+                        if (state.Blocker.certification(before.control.blocker)) {
+                            const same_outer =
+                                contracts.eql(ctx.item.outer_operation, before.outer_operation);
+                            if (ctx.actual.blocker != before.control.blocker or
+                                (!same_outer and !try ctx.clearedOuter(before)))
+                                return error.InvalidArchive;
+                            ctx.cut_rule = .refused;
+                        } else if (!try ctx.held(before) or ctx.cut_rule != .refused)
                             return error.InvalidArchive;
                         if (ctx.actual.blocker != .publication_refused and
                             ctx.actual.schedule != before.control.schedule)
@@ -923,9 +931,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     }
                     switch (ctx.cut_rule) {
                         .reopened => return,
-                        .refused => if (after) |record| if (try ctx.refusal(prior, record) and
-                            ctx.blocks(record, .refusal) ==
-                                (ctx.actual.blocker == .publication_refused)) return,
+                        .refused => if (after) |record| {
+                            if (!try ctx.refusal(prior, record)) return error.InvalidArchive;
+                            if (ctx.requestedCut() and
+                                state.Blocker.certification(before.control.blocker)) return;
+                            if (ctx.blocks(record, .refusal) ==
+                                (ctx.actual.blocker == .publication_refused)) return;
+                        },
                         .carried => {},
                     }
                     const current = pendingCapsule(ctx.item);

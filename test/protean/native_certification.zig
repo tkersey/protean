@@ -6775,6 +6775,53 @@ test "native_certification. a private staged workspace trace compares capsule by
     try std.testing.expect(!matchesStagedTrace(saved, candidate, &recovered));
 }
 
+test "native_certification. a refused cut request preserves the staged work hold" {
+    for ([_]native.kosmos.Error{ error.OutOfMemory, error.InvalidState }) |failure| {
+        try refusedHeldCut(failure);
+    }
+}
+
+fn refusedHeldCut(failure: native.kosmos.Error) !void {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const held = try exportHeldArchive(&owned, a, .incomplete);
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    const kind = @backingInt(certification.Kind.request_stage);
+    const before = try namespace.store.certifications(a, kind);
+    try std.testing.expectEqual(1, before.len);
+    evaluator.kosmos_refusals = .{ .err = failure, .site = .capsule, .times = 1 };
+    defer evaluator.kosmos_refusals = .{};
+    const reply = try service.workspaceCommand(a, "held-cut", held.task, .{
+        .work = .{ .request_cut = .{
+            .expected = .{
+                .work = try workspace_support.workspaceRef(a, .work, held.work),
+                .execution_revision = held.first.execution_revision,
+                .control_revision = held.first.control_revision,
+            },
+            .level = .guest_cut,
+        } },
+    });
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    try std.testing.expectEqual(.rejected, reply.disposition);
+    const after = (try service.workspaceWork(a, held.task, held.work)).value;
+    try std.testing.expectEqual(held.first.control_revision, after.control_revision);
+    try std.testing.expectEqual(held.first.execution_revision, after.execution_revision);
+    try std.testing.expectEqual(.parked, after.schedule);
+    try std.testing.expectEqual(held.first.blocker, after.blocker);
+    try std.testing.expectEqual(1, after.cut.?.refusals);
+    try std.testing.expectEqualDeep(before, try namespace.store.certifications(a, kind));
+    try service.validateWorkspace(a, held.task);
+    const path = try std.fmt.allocPrint(a, "{s}.after", .{owned.path});
+    _ = try service.exportCheckpoint(a, held.task, path);
+}
+
 test "native_certification. an advanced incomplete workspace request takes its own hold" {
     var owned: Owned = undefined;
     try owned.init(std.testing.allocator);
@@ -9352,6 +9399,31 @@ test "native_certification. capture spool storage is anonymous before its first 
     try std.testing.expect(c.fcntl(fd, c.F_GETFD) & c.FD_CLOEXEC != 0);
 }
 
+test "native_certification. auto-reaped workers are refused before launch" {
+    const c = native.testing.native_c;
+    const posix = std.posix;
+    for ([_]bool{ false, true }) |ignore| {
+        var policy = std.mem.zeroes(posix.Sigaction);
+        policy.handler.handler = if (ignore) posix.SIG.IGN else null;
+        policy.flags = if (ignore) 0 else posix.SA.NOCLDWAIT;
+        var prior: posix.Sigaction = undefined;
+        posix.sigaction(.CHLD, &policy, &prior);
+        defer posix.sigaction(.CHLD, &prior, null);
+        posix.sigaction(.CHLD, null, &policy);
+        var child: c.struct_protean_replay_child = undefined;
+        if (c.protean_replay_launch(std.time.us_per_s, 4, &child) == 0) {
+            _ = c.close(child.channel);
+            var cost: u64 = 0;
+            _ = c.protean_replay_wait(child, &cost);
+            return error.UnmeasurableWorker;
+        }
+        var current: posix.Sigaction = undefined;
+        posix.sigaction(.CHLD, null, &current);
+        try std.testing.expectEqual(policy.handler.handler, current.handler.handler);
+        try std.testing.expectEqual(policy.flags, current.flags);
+    }
+}
+
 test "native_certification. interrupt, hang-up and termination signals stop a replay worker" {
     const c = native.testing.native_c;
     for ([_]std.c.SIG{ .INT, .HUP, .TERM }) |signal| {
@@ -10125,7 +10197,7 @@ fn runProbation(
     const owner = service.certifier.?;
     const ticket: certification.Ticket = .{
         .setup = 0,
-        .issued = owner.now(),
+        .issued = std.Io.Clock.awake.now(owner.io),
         .run = .{ .probation = job },
     };
     _ = (try owner.verifier.start(ticket, input)) orelse return error.VerifierUnavailable;
@@ -10239,15 +10311,19 @@ const FullVerifier = struct {
 fn occupyVerifier(owner: *certification.Owner) !void {
     for (0..verification_testing.jobs_max) |index| {
         const key: certification.Key = .{ .issuer = 1, .sequence = index + 1 };
-        const ticket: certification.Ticket = .{ .setup = 0, .issued = owner.now(), .run = .{
-            .hold = .{
-                .subject = .{ .task = @splat(@intCast(0xc0 + index)) },
-                .key = key,
-                .pair = peerPair(@intCast(index)),
-                .record = @splat(0),
-                .binding = .{ .digest = @splat(0), .revision = 0 },
+        const ticket: certification.Ticket = .{
+            .setup = 0,
+            .issued = std.Io.Clock.awake.now(owner.io),
+            .run = .{
+                .hold = .{
+                    .subject = .{ .task = @splat(@intCast(0xc0 + index)) },
+                    .key = key,
+                    .pair = peerPair(@intCast(index)),
+                    .record = @splat(0),
+                    .binding = .{ .digest = @splat(0), .revision = 0 },
+                },
             },
-        } };
+        };
         const input: verification_testing.Input = .{
             .replay = .{
                 .key = key,
@@ -12282,7 +12358,7 @@ fn seedLegacyExposureWindow(
     subject: certification.Subject,
     pair: certification.Pair,
     job: certification.Job,
-    split: bool,
+    layout: enum { legacy, tagged_window, tagged_exposure, tagged },
 ) !void {
     const code: certification.Code = .of(pair);
     const work_bytes: [32]u8 = subject.work orelse @splat(0);
@@ -12309,12 +12385,12 @@ fn seedLegacyExposureWindow(
     try namespace.store.begin();
     try namespace.store.putCertification(
         @backingInt(certification.Kind.exposure),
-        &legacy_id,
+        if (layout == .tagged_exposure or layout == .tagged) &tagged else &legacy_id,
         std.mem.asBytes(&exposed),
     );
     try namespace.store.putCertification(
         @backingInt(certification.Kind.exposure_window),
-        if (split) &tagged else &legacy_id,
+        if (layout == .tagged_window or layout == .tagged) &tagged else &legacy_id,
         std.mem.asBytes(&window),
     );
     try namespace.commit("test.legacy-exposure-window");
@@ -12335,17 +12411,22 @@ test "native_certification. an incomplete legacy comparison keeps later jobs rel
         .compiler = @splat(0x42),
         .code = @splat(0x43),
     };
-    for (0..4) |i| {
+    for (0..12) |i| {
+        const work: ?[32]u8 = switch (i % 3) {
+            0 => null,
+            1 => @splat(0),
+            else => @splat(17),
+        };
         const subject: certification.Subject = .{
             .task = @splat(@intCast(i + 1)),
-            .work = if (i % 2 == 0) null else @as([32]u8, @splat(0)),
+            .work = work,
         };
         var job: certification.Job = .{
             .key = .{ .issuer = 11, .sequence = i + 1 },
             .pair = .of(pair),
             .task = subject.task,
             .has_work = @intFromBool(subject.work != null),
-            .work = @splat(0),
+            .work = work orelse @splat(0),
             .image = @splat(0x71),
             .ordinal = 1,
             .revision = 4,
@@ -12354,7 +12435,12 @@ test "native_certification. an incomplete legacy comparison keeps later jobs rel
             .estimate = 1,
             .bytes = 1,
         };
-        try seedLegacyExposureWindow(&namespace, subject, pair, job, i >= 2);
+        try seedLegacyExposureWindow(&namespace, subject, pair, job, switch (i / 3) {
+            0 => .legacy,
+            1 => .tagged_window,
+            2 => .tagged_exposure,
+            else => .tagged,
+        });
         try namespace.store.begin();
         defer namespace.store.rollback();
         try owner.releaseExposure(job, false);
@@ -12371,6 +12457,70 @@ test "native_certification. an incomplete legacy comparison keeps later jobs rel
         try std.testing.expectEqual(4, value.first);
         try std.testing.expectEqual(4, value.last);
         try std.testing.expectEqual(null, try owner.otherUnchecked(job));
+    }
+}
+
+test "native_certification. replay distinguishes split windows with the same legacy key" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("split-zero"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const pair: certification.Pair = .{
+        .artifact = @splat(0x51),
+        .compiler = @splat(0x52),
+        .code = @splat(0x53),
+    };
+    for (0..2) |i| {
+        const task: [16]u8 = @splat(@intCast(i + 1));
+        const root: certification.Subject = .{ .task = task };
+        const zero: certification.Subject = .{ .task = task, .work = @splat(0) };
+        const split = if (i == 0) root else zero;
+        const other = if (i == 0) zero else root;
+        const job: certification.Job = .{
+            .key = .{ .issuer = 31, .sequence = i + 1 },
+            .pair = .of(pair),
+            .task = task,
+            .has_work = 1,
+            .work = @splat(3),
+            .image = @splat(0x71),
+            .ordinal = 1,
+            .revision = 4,
+            .obligation = .probation,
+            .outcome = .publication,
+            .estimate = 1,
+            .bytes = 1,
+        };
+        var sibling = job;
+        sibling.key.issuer += 1;
+        try seedLegacyExposureWindow(&namespace, split, pair, job, .tagged_exposure);
+        try seedLegacyExposureWindow(&namespace, other, pair, sibling, .tagged);
+        try namespace.store.begin();
+        defer namespace.store.rollback();
+        const ref = (try owner.replayCopies(job)) orelse return error.MissingReplayCopy;
+        const bytes = try namespace.store.object(a, ref, null);
+        defer a.free(bytes);
+        var links = try protean.contracts.decodeOwned(certification.ExposureLinks, a, bytes);
+        defer links.deinit();
+        try std.testing.expectEqual(1, links.value.items.len);
+        try std.testing.expectEqualDeep(split.work, links.value.items[0].work);
+        try std.testing.expectEqual(1, links.value.items[0].rest.count);
+        try std.testing.expectEqual(5, links.value.items[0].rest.first);
+        try owner.releaseExposure(job, true);
+        try std.testing.expectEqual(1, (try owner.exposure(split, pair)).?.unchecked);
+        try std.testing.expectEqual(2, (try owner.exposure(other, pair)).?.unchecked);
+        namespace.store.rollback();
+        const tag: u8 = @intFromBool(other.work != null);
+        const collision = task ++ [1]u8{tag} ++ @as([32]u8, @splat(0)) ++
+            std.mem.asBytes(&job.pair).*;
+        try namespace.store.begin();
+        const kind = @backingInt(certification.Kind.exposure_window);
+        try namespace.store.deleteCertification(kind, &collision);
+        try std.testing.expectError(error.CorruptState, owner.releaseExposure(job, true));
     }
 }
 
@@ -12413,8 +12563,8 @@ test "native_certification. putExposure migrates legacy exposure_window rows" {
     var job2 = job1;
     job2.key.sequence = 2;
     job2.pair = .of(pair2);
-    try seedLegacyExposureWindow(&namespace, sub, pair1, job1, false);
-    try seedLegacyExposureWindow(&namespace, sub, pair2, job2, false);
+    try seedLegacyExposureWindow(&namespace, sub, pair1, job1, .legacy);
+    try seedLegacyExposureWindow(&namespace, sub, pair2, job2, .legacy);
     try namespace.store.begin();
     var checked = (try owner.exposure(sub, pair1)).?;
     checked.uses +|= 1;

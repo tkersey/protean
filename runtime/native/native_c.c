@@ -536,6 +536,9 @@ static int protean_replay_resume(pid_t pid, const struct protean_replay_image *i
 
 int protean_replay_launch(uint64_t cpu_us, uint64_t watchdog, struct protean_replay_child *child) {
     if (cpu_us == 0) return -1;
+    struct sigaction disposition;
+    if (sigaction(SIGCHLD, NULL, &disposition) != 0 || disposition.sa_handler == SIG_IGN ||
+        (disposition.sa_flags & SA_NOCLDWAIT) != 0) return -1;
     uint64_t seconds = 1 + (cpu_us - 1) / 1000000;
     struct rlimit current_limit;
     if (getrlimit(RLIMIT_CPU, &current_limit) != 0) return -1;

@@ -691,7 +691,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .withdraw_requested = saved.value.withdraw_requested,
             };
         }
-        fn requireMove(
+        pub fn requireMove(
             move: @import("../placement.zig").Move,
             subject: @import("../placement.zig").Subject,
             signed: @import("../placement.zig").Signed(@import("../placement.zig").Decision),

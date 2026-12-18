@@ -304,8 +304,9 @@ observer through the witness their launch returned.
 
 `tools/check_kosmos_calls.sh` allows `Driver.outerRevision` to read the
 resident revision under a Kosmos lease. The read allocates no memory. A
-refusal uses it after the failed call returns, and a root changing evaluators
-uses it to carry the current revision into its replacement driver.
+refusal uses it after the failed call returns. A root changing evaluators
+passes the turn's checkpoint floor to its replacement driver. For a ready
+driver this is the stored floor. An advancing driver reads the resident revision.
 
 The other calls permitted outside the driver's refusal wrapper have specific
 owners and timing.

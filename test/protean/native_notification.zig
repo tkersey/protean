@@ -282,7 +282,10 @@ fn notificationCustody(initial: Environment, child: bool) !void {
     try placementGateTrace(&owner, destination_env, subject);
     try replacedGatePlacement(&owner, destination_env, subject);
     try abortQueuedPlacement(&owner, destination_env, subject);
-    if (child) try joinPlacementDecision(&owner, destination_env, subject);
+    if (child) {
+        try joinPlacementDecision(&owner, destination_env, subject, false);
+        try joinPlacementDecision(&owner, destination_env, subject, true);
+    }
     try notificationTransfers(&owner, destination_env, subject);
 }
 
@@ -396,12 +399,16 @@ fn joinPlacementDecision(
     owner: *NotificationHistoryOwner,
     destination: Environment,
     subject: native.placement.Subject,
+    refreeze: bool,
 ) !void {
     const service = &owner.service;
     const a = owner.env.frame;
-    const exposed = try service.submit(a, "independent", .{ .inspect = {} });
+    const label = if (refreeze) "other-independent" else "independent";
+    const exposed = try service.submit(a, label, .{ .inspect = {} });
     const task = exposed.receipt.task;
-    try queuePlacement(owner.env, service, subject, "live-move", "live-transfer");
+    const move = if (refreeze) "other-move" else "live-move";
+    const transfer = if (refreeze) "other-transfer" else "live-transfer";
+    try queuePlacement(owner.env, service, subject, move, transfer);
     try std.testing.expectEqual(.progressed, try service.pump(a));
     const running = service.placement_job orelse return error.MissingJob;
     const frozen = (try service.placementStatus(a, subject)).?;
@@ -420,10 +427,12 @@ fn joinPlacementDecision(
     job.future.await(job.io);
     try std.testing.expect(job.finished.load(.acquire));
     try std.testing.expect(job.received == null);
-    job.received = try receivedNotice(owner, destination, task, intent.destination);
+    job.received = try receivedNotice(owner, destination, task, intent.destination, refreeze);
     job.result = .{ .decision = refusal };
     try std.testing.expect(!try service.certifier.?.suspected(.{ .task = task }));
-    try service.placementApplyDecision(a, subject, refusal);
+    if (refreeze) {
+        try joinAfterRefreeze(owner, subject, refusal);
+    } else try service.placementApplyDecision(a, subject, refusal);
     try service.placementWithdraw(a, subject.task, running.id);
     try std.testing.expect(service.placement_job == null);
     try std.testing.expectEqual(0, service.placement_pending.items.len);
@@ -435,15 +444,36 @@ fn joinPlacementDecision(
     try std.testing.expectEqualDeep(refusal, saved.value.decision.?);
 }
 
+fn joinAfterRefreeze(
+    owner: *NotificationHistoryOwner,
+    subject: native.placement.Subject,
+    refusal: native.placement.Signed(native.placement.Decision),
+) !void {
+    const a = owner.env.frame;
+    var peer = try openService(owner.env, &owner.namespace);
+    defer support.cleanup("service", peer.close(a));
+    try peer.placementApplyDecision(a, subject, refusal);
+    const cut = try peer.placementCut(a, subject);
+    const next: [32]u8 = @splat(79);
+    _ = try peer.placementFreeze(a, subject, "destination", cut, next);
+    const frozen = (try peer.placementStatus(a, subject)).?;
+    try std.testing.expect(owner.service.placement_job != null);
+    try std.testing.expectEqual(.progressed, try owner.service.pump(a));
+    try std.testing.expect(owner.service.placement_job == null);
+    try std.testing.expectEqualDeep(frozen, (try peer.placementStatus(a, subject)).?);
+    try peer.placementAbortUnsent(a, subject, next);
+}
+
 fn receivedNotice(
     owner: *NotificationHistoryOwner,
     destination: Environment,
     task: [16]u8,
     site: native.placement.Site,
+    refreeze: bool,
 ) ![]u8 {
     const p = native.placement;
     const pair: native.certification.Pair = .{
-        .artifact = @splat(73),
+        .artifact = @splat(if (refreeze) 74 else 73),
         .compiler = @splat(63),
         .code = @splat(66),
     };

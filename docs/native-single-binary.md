@@ -24,8 +24,8 @@ same ahead-of-time core selection as the CI product, generate the roots from
 the pinned Kosmos source and pass them to the build.
 
 ```sh
-node tools/native/ahead_roots.mjs .protean-native/inputs/kosmos .protean-native/ahead-roots
-zig build protean -Doptimize=safe -Dahead=.protean-native/ahead-roots \
+ahead=$(node tools/native/ahead_roots.mjs .protean-native/inputs/kosmos .protean-native/ahead-roots)
+zig build protean -Doptimize=safe -Dahead="$ahead" \
   -Dsqlite-source=.protean-native/inputs/sqlite
 ```
 

@@ -3425,11 +3425,58 @@ pub const Owner = struct {
             defer self.allocator.free(bytes);
             return try decode(ExposureWindow, bytes);
         }
-        if (try self.legacyExposure(subject, pair) == null) return null;
+        return self.legacyWindow(subject, pair, .read);
+    }
+
+    fn legacyWindow(
+        self: *Owner,
+        subject: Subject,
+        pair: Pair,
+        action: enum { read, retire },
+    ) !?ExposureWindow {
         const legacy = legacyExposureId(subject, pair);
         const bytes = try self.body(.exposure_window, &legacy, self.allocator) orelse return null;
         defer self.allocator.free(bytes);
-        return try decode(ExposureWindow, bytes);
+        const window = try decode(ExposureWindow, bytes);
+        const value = if (try self.body(.exposure, &legacy, self.allocator)) |body_bytes| blk: {
+            defer self.allocator.free(body_bytes);
+            break :blk try decode(Exposure, body_bytes);
+        } else try self.splitWindowOwner(subject.task, &legacy, window) orelse
+            return if (action == .retire) window else null;
+        return if (exposureMatches(value, subject)) window else null;
+    }
+
+    fn splitWindowOwner(
+        self: *Owner,
+        task: state.TaskId,
+        id: []const u8,
+        window: ExposureWindow,
+    ) !?Exposure {
+        const suffix = @sizeOf(state.Digest) + @sizeOf(Code);
+        if (id.len != task.len + suffix) return error.CorruptState;
+        var matched: ?Exposure = null;
+        var shadowed = false;
+        for (0..2) |tag| {
+            const key = task ++ [1]u8{@intCast(tag)} ++ id[task.len..][0..suffix].*;
+            const bytes = try self.body(.exposure, &key, self.allocator) orelse continue;
+            defer self.allocator.free(bytes);
+            const value = try decode(Exposure, bytes);
+            const subject: Subject = .{
+                .task = value.task,
+                .work = if (value.has_work == 0) null else value.work,
+            };
+            const expected = exposureId(subject, value.pair.toPair());
+            if (value.has_work != tag or !contracts.eql(expected, key)) return error.CorruptState;
+            if (try self.body(.exposure_window, &key, self.allocator)) |current| {
+                self.allocator.free(current);
+                shadowed = true;
+            } else if (contracts.eql(window.range(), value.range())) {
+                if (matched != null) return error.CorruptState;
+                matched = value;
+            }
+        }
+        if (matched == null and !shadowed) return error.CorruptState;
+        return matched;
     }
 
     fn syncExposureWindow(
@@ -3439,10 +3486,11 @@ pub const Owner = struct {
         window: ExposureWindow,
     ) !void {
         const id = exposureId(subject, pair);
+        const migrate = try self.legacyWindow(subject, pair, .retire) != null;
         if (window.active()) {
             try self.put(.exposure_window, &id, window);
         } else try self.namespace.store.deleteCertification(@backingInt(Kind.exposure_window), &id);
-        if (try self.legacyExposure(subject, pair) != null) {
+        if (migrate) {
             const legacy = legacyExposureId(subject, pair);
             try self.namespace.store.deleteCertification(
                 @backingInt(Kind.exposure_window),
@@ -3487,8 +3535,14 @@ pub const Owner = struct {
         try self.putExposure(subject, pair, value);
     }
 
-    fn splitExposure(self: *Owner, task: state.TaskId, id: []const u8) !Exposure {
+    fn splitExposure(self: *Owner, task: state.TaskId, id: []const u8) !?Exposure {
         const suffix = @sizeOf(state.Digest) + @sizeOf(Code);
+        if (id.len == task.len + suffix) {
+            const bytes = try self.body(.exposure_window, id, self.allocator) orelse
+                return error.CorruptState;
+            defer self.allocator.free(bytes);
+            return self.splitWindowOwner(task, id, try decode(ExposureWindow, bytes));
+        }
         if (id.len != task.len + 1 + suffix) return error.CorruptState;
         const legacy = task ++ id[task.len + 1 ..][0..suffix].*;
         const bytes = try self.body(.exposure, &legacy, self.allocator) orelse
@@ -3522,7 +3576,7 @@ pub const Owner = struct {
         errdefer list.deinit(self.allocator);
         while (try query.step() == .row) {
             const value = if (query.isNull(0))
-                try self.splitExposure(task, try query.bytes(1))
+                try self.splitExposure(task, try query.bytes(1)) orelse continue
             else
                 try decode(Exposure, try query.bytes(0));
             if (!contracts.eql(value.task, task)) return error.CorruptState;

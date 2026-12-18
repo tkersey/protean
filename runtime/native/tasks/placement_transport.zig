@@ -829,6 +829,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .decision => |decision| {
                     if (!contracts.eql(decision.value.transfer, running.id))
                         return error.InvalidTransfer;
+                    var move = try record(
+                        self,
+                        p.Move,
+                        a,
+                        "placement_move",
+                        running.id,
+                        running.subject.task,
+                    );
+                    defer move.deinit();
+                    try PlacementCustody.requireMove(move.value, running.subject, decision);
+                    if (move.value.decision != null)
+                        return retirePlacementFiles(self, a, decision);
                     try self.placementApplyDecision(a, running.subject, decision);
                 },
                 .report => |bytes| {

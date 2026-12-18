@@ -498,15 +498,14 @@ pub fn apply(
             row.blocker = .publication_refused;
             row.schedule = .parked;
         },
-        .work => |row| if (blocks) {
-            row.blocker = .publication_refused;
-            row.schedule = .parked;
-        } else if (moment == .refusal) {
-            if (preserve_schedule) {
-                if (state.Blocker.held(row.blocker)) row.blocker = null;
-            } else {
-                row.blocker = null;
-                row.schedule = .queued;
+        .work => |row| {
+            if (preserve_schedule and state.Blocker.certification(row.blocker)) return;
+            if (blocks) {
+                row.blocker = .publication_refused;
+                row.schedule = .parked;
+            } else if (moment == .refusal) {
+                if (!preserve_schedule or row.blocker == .publication_refused) row.blocker = null;
+                if (!preserve_schedule) row.schedule = .queued;
             }
         },
     }
