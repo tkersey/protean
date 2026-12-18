@@ -3486,7 +3486,64 @@ pub const Owner = struct {
         const Assignment = struct {
             owner: Exposure,
             copy: ?Exposure = null,
+            replaced: bool = false,
         };
+
+        fn replacedRoot(
+            store: *Store,
+            copy: Exposure,
+            saved: *const ExposureWindow,
+        ) !?Exposure {
+            if (copy.has_work != 1 or !sharedKey(copy.subject()) or
+                copy.inherited == 0 or copy.inherited != copy.unchecked) return null;
+            const id = exposureId(.{ .task = copy.task }, copy.pair.toPair());
+            const root = try read(store, Exposure, .exposure, &id) orelse return null;
+            if (root.has_work != 0) return error.CorruptState;
+            var expected = root;
+            expected.has_work = 1;
+            expected.inherited = root.unchecked;
+            if (!contracts.eql(expected, copy)) return null;
+            for (saved.pending) |entry| {
+                if (entry.key.empty()) continue;
+                const job = try recorded(store, copy, entry) orelse continue;
+                if (exposureMatches(copy, job.subject())) return root;
+            }
+            return null;
+        }
+
+        fn restoreTarget(
+            store: *Store,
+            root: Exposure,
+            copy: Exposure,
+            saved: ExposureWindow,
+        ) !LegacyCoverage {
+            const window = try taggedWindow(store, root);
+            var shared = LegacyCoverage{
+                .rows = .{
+                    .{ .value = root, .window = window },
+                    .{ .value = copy, .window = window },
+                },
+                .promoted = true,
+                .common_fixed = window.fixed.count,
+            };
+            const target = &shared.rows[1];
+            target.value.uses +|= saved.range().count;
+            target.value.inherited = window.fixed.count;
+            target.window.fixed.include(saved.fixed);
+            for (saved.pending) |entry| {
+                if (entry.key.empty()) continue;
+                shared.common_fixed +|= try track(
+                    store,
+                    copy,
+                    &target.window,
+                    entry.key,
+                    entry.revision,
+                    &shared.rows[0].window,
+                );
+            }
+            target.value.update(target.window.range());
+            return shared;
+        }
 
         const Candidates = struct {
             exact: ?Exposure = null,
@@ -3579,6 +3636,10 @@ pub const Owner = struct {
                 const window = active orelse ExposureWindow{ .fixed = value.range() };
                 if (!exposureMatches(value, subject) or !contracts.eql(value.pair, Code.of(pair)))
                     return error.CorruptState;
+                if (active != null and item != null) {
+                    if (try replacedRoot(store, value, &window)) |root|
+                        return try restoreTarget(store, root, value, window);
+                }
                 if (!contracts.eql(window.range(), value.range())) continue;
                 if (!try displaced(store, value, &window)) continue;
                 var shared = try split(store, value, window, false) orelse continue;
@@ -3604,6 +3665,7 @@ pub const Owner = struct {
             const match = try splitWindowOwner(store, subject.task, &old, saved, .project) orelse
                 return null;
             const value = match.owner;
+            if (match.replaced) return try restoreTarget(store, value, match.copy.?, saved);
             const checked = value.suspect == 0 and value.uses > value.unchecked;
             if (!checked and value.suspect == 0 and value.inherited == 0 and
                 (!sharedKey(subject) or !try displaced(store, value, &saved))) return null;
@@ -3632,18 +3694,80 @@ pub const Owner = struct {
             return shared;
         }
 
+        fn activationRevision(store: *Store, copy: Exposure) !?u64 {
+            var arena = std.heap.ArenaAllocator.init(store.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const current = (try parkRecord(
+                state.ControllerResidual,
+                "controller_residual",
+                store,
+                a,
+                copy.work,
+                copy.task,
+            ) orelse return null).value;
+            if (!exposureMatches(copy, .{ .task = current.task, .work = current.id }))
+                return error.CorruptState;
+            const change = (try parkRecord(
+                state.ControllerSuccession,
+                "controller_succession",
+                store,
+                a,
+                current.succession,
+                copy.task,
+            ) orelse return null).value;
+            if (change.phase != .activated or !contracts.eql(change.id, current.succession) or
+                !contracts.eql(change.task, copy.task) or
+                !contracts.eql(change.residual, copy.work))
+                return error.CorruptState;
+            const seq = change.activation_event orelse return null;
+            if (seq == 0) return error.CorruptState;
+            const events = try store.eventsAfter(a, copy.task, seq - 1, 1);
+            if (events.len == 0) return null;
+            const event = (try contracts.decodeOwned(state.Event, a, events[0])).value;
+            if (event.seq != seq) return null;
+            if (event.kind != .controller or !contracts.eql(event.task, copy.task))
+                return error.CorruptState;
+            for (event.subject_publications.items) |publication| {
+                const item = publication.residualOf() orelse continue;
+                if (!contracts.eql(item.value.id, copy.work)) continue;
+                if (!contracts.eql(item.value.task, copy.task) or
+                    !contracts.eql(item.value.succession, change.id) or
+                    item.value.control_revision != 1 or item.cut != null or
+                    item.value.execution_revision > current.execution_revision)
+                    return error.CorruptState;
+                return item.value.execution_revision;
+            }
+            return null;
+        }
+
         fn copiedWindow(
             self: *const LegacyCoverage,
-            fixed: Unchecked,
-            inherited: u64,
+            store: *Store,
+            later: ExposureWindow,
+            copy: Exposure,
             prior: ExposureWindow,
-        ) ExposureWindow {
+        ) !ExposureWindow {
+            const inherited = copy.inherited;
             if (inherited == prior.range().count) return prior;
+            const fixed = later.fixed;
+            const extra = fixed.count -| inherited;
+            var last = fixed.last -| extra;
+            if (extra != 0) {
+                const root = self.rows[0].value;
+                if (try activationRevision(store, copy)) |cut| {
+                    last = @min(last, cut);
+                } else if (root.uses -| root.unchecked > 1 and copy.uses -| copy.unchecked > 1)
+                    return prior;
+            }
+            for (later.pending) |entry| {
+                if (!entry.key.empty()) last = @min(last, entry.revision -| 1);
+            }
             var candidate = self.rows[0].window;
             for (&candidate.pending) |*entry| {
-                if (entry.revision < fixed.first or entry.revision > fixed.last) entry.* = .{};
+                if (entry.revision < fixed.first or entry.revision > last) entry.* = .{};
             }
-            if (candidate.fixed.first < fixed.first or candidate.fixed.last > fixed.last)
+            if (candidate.fixed.first < fixed.first or candidate.fixed.last > last)
                 candidate.fixed = prior.fixed;
             const range = candidate.range();
             if (range.count != inherited) return prior;
@@ -3658,7 +3782,7 @@ pub const Owner = struct {
             prior: ExposureWindow,
         ) !void {
             const later = try taggedWindow(store, copy);
-            const window = self.copiedWindow(later.fixed, copy.inherited, prior);
+            const window = try self.copiedWindow(store, later, copy, prior);
             const inherited = window.range();
             if (copy.inherited < inherited.count or
                 (!contracts.eql(later.fixed, inherited) and !later.fixed.extendsRange(inherited)))
@@ -3994,6 +4118,10 @@ pub const Owner = struct {
             const expected = exposureId(subject, value.pair.toPair());
             if (value.has_work != tag or !contracts.eql(expected, key)) return error.CorruptState;
             const tagged = try LegacyCoverage.read(store, ExposureWindow, .exposure_window, &key);
+            if (tag == 1 and tagged == null) {
+                if (try LegacyCoverage.replacedRoot(store, value, &window)) |root|
+                    return .{ .owner = root, .copy = value, .replaced = true };
+            }
             if (tagged != null) candidates.shadowed = true;
             const fixed = if (tagged) |current| current.fixed else value.range();
             if (contracts.eql(fixed, pending) or fixed.extendsRange(pending))

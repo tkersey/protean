@@ -447,6 +447,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
                 fn initialPublication(ctx: *@This()) !void {
                     if (ctx.event_value.kind != .controller or
+                        ctx.item.cut != null or
                         ctx.command != null or
                         ctx.value.execution_revision == 0 or
                         ctx.value.control_revision != 1 or

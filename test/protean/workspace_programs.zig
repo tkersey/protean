@@ -22546,6 +22546,56 @@ fn reconstructionOperatorReopen(fixture: anytype, frame: std.mem.Allocator) !voi
     }
 }
 
+fn checkInitialResidual(fixture: anytype, a: std.mem.Allocator, task: anytype, seq: u64) !void {
+    const State = native.testing.state;
+    const store = &fixture.namespace.store;
+    const events = try store.eventsAfter(a, task.id, seq - 1, 1);
+    try std.testing.expectEqual(1, events.len);
+    var event = (try contracts.decodeOwned(State.Event, a, events[0])).value;
+    try std.testing.expectEqual(.controller, event.kind);
+    try std.testing.expectEqual(seq, event.seq);
+    const items = try a.dupe(State.SubjectPublication, event.subject_publications.items);
+    event.subject_publications.items = items;
+    for (items) |*item| {
+        if (item.* != .residual) continue;
+        try std.testing.expectEqual(null, item.residual.cut);
+        const id = item.residual.value.id;
+        const kind = "controller_residual";
+        const Residual = State.ControllerResidual;
+        var row = try reconstructionRecord(Residual, fixture, a, kind, id);
+        try std.testing.expectEqual(null, row.cut);
+        const turns = native.testing.turn_verdict;
+        const executable = task.runtime_identity;
+        const base: State.CutRecord = .{
+            .premises = turns.premises(task, .{ .residual = &row }, executable),
+            .executable = executable,
+        };
+        const cut = turns.refused(base, .{
+            .origin = .{ .kosmos = .{ .err = error.Limit, .reason = "limit" } },
+        }, true);
+        try fixture.service.validateWorkspace(a, task.id);
+        for ([_]State.CutRecord{ cut, turns.reopened(base, null) }) |forged| {
+            try store.begin();
+            defer store.rollback();
+            row.cut = forged;
+            item.residual.cut = forged;
+            try store.putTurnRecord(Residual, kind, id, task.id, row);
+            const changed = try store.putObject(try contracts.encodeOwned(State.Event, a, event));
+            try store.database.run("UPDATE events SET body=? WHERE task=? AND seq=?", &.{
+                .{ .blob = &changed.digest },
+                .{ .blob = &task.id },
+                .{ .integer = @intCast(seq) },
+            });
+            try std.testing.expectError(
+                error.InvalidArchive,
+                fixture.service.validateWorkspace(a, task.id),
+            );
+        }
+        return fixture.service.validateWorkspace(a, task.id);
+    }
+    return error.MissingInitialResidual;
+}
+
 fn reconstructionEpochIdentity(fixture: anytype, frame: std.mem.Allocator, current: anytype) !void {
     fixture.progress.epochs = @intCast(current.value.controller_epoch);
     try std.testing.expect(fixture.progress.epochs <= 2);
@@ -22569,6 +22619,8 @@ fn reconstructionEpochIdentity(fixture: anytype, frame: std.mem.Allocator, curre
         binding.program,
     );
     try std.testing.expectEqualDeep(fixture.task, current.value.id);
+    if (fixture.scenario == .residual_refused and fixture.progress.epochs == 1)
+        try checkInitialResidual(fixture, frame, current.value, binding.activated_at);
     try std.testing.expectEqualDeep(fixture.initial.*.value.input, current.value.input);
     try std.testing.expectEqualDeep(fixture.initial.*.value.image, current.value.image);
     if (fixture.process) |p| if (fixture.progress.epochs == 1 and std.mem.eql(

@@ -597,6 +597,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         std.heap.ArenaAllocator.init(validation.service.allocator);
                     defer interpretation_arena.deinit();
                     const result = switch (try interpretProjection(
+                        .archive,
                         validation.service,
                         interpretation_arena.allocator(),
                         validation.value,

@@ -588,6 +588,14 @@ pub const Store = struct {
         reference: contracts.workspace.Ref,
     ) !?contracts.Decoded(@import("workspace_state.zig").View) {
         const scope = try projectionScope(source) orelse return null;
+        return readBoundView(scope, a, reference) catch |err| return scope.failed(err);
+    }
+
+    fn readBoundView(
+        scope: *ProjectionScope,
+        a: std.mem.Allocator,
+        reference: contracts.workspace.Ref,
+    ) !?contracts.Decoded(@import("workspace_state.zig").View) {
         const w = @import("workspace_state.zig");
         const id = try @import("workspace_projection.zig").identity(reference, .view);
         const key = try w.custodyId(a, scope.binding.task, id);
@@ -703,6 +711,14 @@ pub const Store = struct {
         saved: @import("workspace_state.zig").ReplyObservation,
     ) !void {
         const scope = try projectionScope(source) orelse return error.ProjectionUnavailable;
+        return requireBoundConsumer(scope, a, saved) catch |err| return scope.failed(err);
+    }
+
+    fn requireBoundConsumer(
+        scope: *ProjectionScope,
+        a: std.mem.Allocator,
+        saved: @import("workspace_state.zig").ReplyObservation,
+    ) !void {
         const w = @import("workspace_state.zig");
         if (!std.meta.eql(saved.task, scope.binding.task) or saved.evidence != .read or
             saved.evidence.read != .consumer) return error.InvalidConsumer;
@@ -878,12 +894,24 @@ pub const Store = struct {
             return error.StaleConsumer;
     }
 
+    pub fn projectionFailed(source: ?*anyopaque, err: anyerror) bool {
+        const pointer = source orelse return false;
+        const scope: *const ProjectionScope = @ptrCast(@alignCast(pointer));
+        return (scope.failure orelse return false) == err;
+    }
+
     const ProjectionScope = struct {
+        failure: ?anyerror = null,
         store: *Store,
         epoch: u64,
         opened: bool,
         borrowed: bool,
         binding: @import("registry.zig").ProjectionBinding,
+
+        fn failed(scope: *ProjectionScope, err: anyerror) anyerror {
+            scope.failure = err;
+            return err;
+        }
 
         fn open(self: *Store, binding: @import("registry.zig").ProjectionBinding) !ProjectionScope {
             if (self.projecting) return error.Busy;
@@ -918,7 +946,8 @@ pub const Store = struct {
                 scope.store.fenced or
                 scope.epoch != scope.store.integrity_epoch)
                 return error.InvalidState;
-            const bytes = try scope.store.object(a, ref, limit);
+            if (ref.bytes > limit) return error.Capacity;
+            const bytes = scope.store.object(a, ref, limit) catch |err| return scope.failed(err);
             scope.store.context_cache.object_reads +|= 1;
             scope.store.context_cache.object_bytes +|= bytes.len;
             return bytes;

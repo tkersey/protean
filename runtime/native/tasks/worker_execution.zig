@@ -1085,6 +1085,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
         }
         pub fn interpretProjection(
+            comptime mode: enum { live, archive },
             self: *Self,
             a: std.mem.Allocator,
             value: state.Task,
@@ -1113,7 +1114,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             this.payload,
                             this.prepared,
                             this.response,
-                        );
+                        ) catch |err| {
+                            if (mode == .archive) return err;
+                            switch (err) {
+                                error.Capacity,
+                                error.Busy,
+                                error.Closed,
+                                error.Constraint,
+                                error.AlreadyOpen,
+                                error.RecoveryRequired,
+                                => if (!storage.Store.projectionFailed(
+                                    context.objects.native_scope,
+                                    err,
+                                )) return error.InvalidCapture,
+                                else => {},
+                            }
+                            return err;
+                        };
                     }
                 }{
                     .adapter = adapter,
@@ -1270,6 +1287,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             const adapter = entry.declaration.capture orelse return error.IncompatibleProfile;
             const verdict = interpretProjection(
+                .live,
                 self,
                 arena,
                 initial,
@@ -1288,7 +1306,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             const schema = try data.schema.decode(arena, entry.resume_schema);
             data.schema.validateValue(arena, schema.descriptor, result.reply) catch |err|
-                return parkedInterpretation(err);
+                return if (err == error.OutOfMemory) err else .parked;
             return .{ .accepted = .{
                 .raw = raw,
                 .entry = entry,

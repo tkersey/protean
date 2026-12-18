@@ -187,7 +187,16 @@ const CapturingIncrement = struct {
     var fault: ?HostFault = null;
     var dependency_pending = false;
     var exhausted = false;
-    const HostFault = enum { allocation, read, independent, schema, dependencies };
+    const HostFault = enum {
+        allocation,
+        read,
+        independent,
+        schema,
+        dependencies,
+        json_limit,
+        read_limit,
+        adapter_busy,
+    };
     fn prepare(ctx: native.registry.ProjectionContext, payload: []const u8) ![]u8 {
         var value = try protean.contracts.decodeOwned(u32, ctx.allocator, payload);
         defer value.deinit();
@@ -226,9 +235,17 @@ const CapturingIncrement = struct {
     fn hostFault(
         ctx: native.registry.ProjectionContext,
         kind: HostFault,
-    ) error{InvalidCapture}!void {
+    ) !void {
         switch (kind) {
             .schema, .dependencies => return,
+            .json_limit => {
+                var parsed = try native.json.parse(ctx.allocator, "[0]", .{ .bytes = 2 });
+                parsed.deinit();
+            },
+            .read_limit => {
+                _ = try ctx.object(.{ .digest = @splat(0), .bytes = 2 }, 1);
+            },
+            .adapter_busy => return error.Busy,
             .independent => {
                 var failing = std.heap.FixedBufferAllocator.init(&.{});
                 _ = failing.allocator().alloc(u8, 2 * 1024 * 1024) catch
@@ -298,7 +315,6 @@ const ArchiveFactChange = enum {
 fn omitArchiveFact(
     a: std.mem.Allocator,
     io: std.Io,
-    shape: anytype,
     task: anytype,
     source: []const u8,
     destination: []const u8,
@@ -309,10 +325,11 @@ fn omitArchiveFact(
     const manifest_length = std.mem.readInt(u32, bytes[12..16], .little);
     const start = 32 + schema_length;
     const decoded = try protean.contracts.decodeOwned(
-        @TypeOf(shape),
+        native.testing.state.ArchiveV4,
         a,
         bytes[start..][0..manifest_length],
     );
+    try std.testing.expectEqual(4, decoded.value.version);
     var archive = decoded.value;
     const Reference = @TypeOf(archive.task);
     const Blob = struct { reference: Reference, bytes: []const u8 };
@@ -599,7 +616,6 @@ fn writeArchive(
 fn omitIncrementEvidence(
     a: std.mem.Allocator,
     io: std.Io,
-    shape: anytype,
     source: []const u8,
     destination: []const u8,
 ) !void {
@@ -608,11 +624,12 @@ fn omitIncrementEvidence(
     const manifest_length = std.mem.readInt(u32, bytes[12..16], .little);
     const start = 32 + schema_length;
     var decoded = try protean.contracts.decodeOwned(
-        @TypeOf(shape),
+        native.testing.state.ArchiveV4,
         a,
         bytes[start..][0..manifest_length],
     );
     defer decoded.deinit();
+    try std.testing.expectEqual(4, decoded.value.version);
     var archive = decoded.value;
     var removed: std.ArrayList([32]u8) = .empty;
     for ([_][]const u8{ "increment:20", "raw-response:21" }) |raw| {
@@ -677,11 +694,7 @@ fn checkCaptureImport(
     const invalid = try std.fmt.allocPrint(frame, "{s}/{s}-omitted.bundle", .{ directory, label });
     const target = try std.fmt.allocPrint(frame, "{s}/{s}-import", .{ directory, label });
     _ = try service.exportCheckpoint(frame, task_id, valid);
-    const shape = try namespace.store.archiveIndex(frame, task_id, .{
-        .digest = @splat(0),
-        .bytes = 0,
-    });
-    try omitIncrementEvidence(frame, io, shape, valid, invalid);
+    try omitIncrementEvidence(frame, io, valid, invalid);
     try service.close(frame);
     service_live.* = false;
     try namespace.close();
@@ -1724,15 +1737,9 @@ const OwnerRecoveryFixture = struct {
             "{s}/not-consumed-omitted.bundle",
             .{self.path_buffer[0..self.length]},
         );
-        const cancelled_shape = try self.namespace.store.archiveIndex(
-            self.frame,
-            self.no_send.receipt.task,
-            .{ .digest = @splat(0), .bytes = 0 },
-        );
         try omitArchiveFact(
             self.frame,
             self.io,
-            cancelled_shape,
             self.cancelled.value,
             self.cancelled_archive,
             self.omitted_message,
@@ -3619,7 +3626,6 @@ fn checkCleanupArchiveFact(
         frame,
         io,
         service,
-        namespace,
         task.value,
         directory,
         id,
@@ -3659,7 +3665,6 @@ fn cleanupArchiveVariants(
     frame: std.mem.Allocator,
     io: std.Io,
     service: *native.tasks.Service(CleanupTypes),
-    namespace: *native.Namespace,
     original: anytype,
     directory: []const u8,
     id: [16]u8,
@@ -3669,11 +3674,9 @@ fn cleanupArchiveVariants(
     const valid = try std.fmt.allocPrint(frame, "{s}/{s}-valid.bundle", .{ directory, label });
     const invalid = try std.fmt.allocPrint(frame, "{s}/{s}-omitted.bundle", .{ directory, label });
     _ = try service.exportCheckpoint(frame, id, valid);
-    const shape = try namespace.store.archiveIndex(frame, id, .{ .digest = @splat(0), .bytes = 0 });
     try omitArchiveFact(
         frame,
         io,
-        shape,
         original,
         valid,
         invalid,
@@ -3686,7 +3689,6 @@ fn cleanupArchiveVariants(
     if (pending) try omitArchiveFact(
         frame,
         io,
-        shape,
         original,
         valid,
         changed_reason,
@@ -3700,7 +3702,6 @@ fn cleanupArchiveVariants(
     if (terminal_control) try terminalCleanupVariants(
         frame,
         io,
-        shape,
         original,
         valid,
         erased_terminal,
@@ -3719,7 +3720,6 @@ fn cleanupArchiveVariants(
 fn terminalCleanupVariants(
     frame: std.mem.Allocator,
     io: std.Io,
-    shape: anytype,
     original: anytype,
     valid: []const u8,
     erased_terminal: []const u8,
@@ -3728,7 +3728,6 @@ fn terminalCleanupVariants(
     try omitArchiveFact(
         frame,
         io,
-        shape,
         original,
         valid,
         erased_terminal,
@@ -3737,7 +3736,6 @@ fn terminalCleanupVariants(
     try omitArchiveFact(
         frame,
         io,
-        shape,
         original,
         valid,
         changed_reason,
@@ -4180,12 +4178,6 @@ fn appliedCleanupArchive(
         owner.directory,
     });
     _ = try owner.service.exportCheckpoint(owner.frame, id, archive_path);
-    var manifest_digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(owner.config.assets.manifest, &manifest_digest, .{});
-    const shape = try owner.namespace.store.archiveIndex(owner.frame, id, .{
-        .digest = manifest_digest,
-        .bytes = owner.config.assets.manifest.len,
-    });
     var forged_archives: [2][]const u8 = undefined;
     for ([_]ArchiveFactChange{
         .checkpoint_cancellation_reason,
@@ -4198,7 +4190,6 @@ fn appliedCleanupArchive(
         try omitArchiveFact(
             owner.frame,
             owner.io,
-            shape,
             cleaning,
             archive_path,
             forged_path.*,
