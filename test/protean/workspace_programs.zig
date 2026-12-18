@@ -17877,6 +17877,12 @@ test "WORK-C07 cancellation retires a held controller boot without resume" {
 
 test "WORK-C07 a controller boot's transient refusals back off and never fail the host" {
     try reconstructionContinuity(null, .boot_refused);
+    try s6cScenarioFenceCell(.{
+        .subject = .boot,
+        .class = .kosmos_transient,
+        .failure = .record,
+        .capsule = true,
+    });
 }
 
 test "WORK-C07 a controller boot's deterministic refusal fails its succession with the reason" {
@@ -22281,14 +22287,25 @@ fn reconstructionResponse(
             .reason = .{ .bytes = "Change the executable evidence traversal" },
         };
         if (fixture.progress.calls == 0) {
-            if (fixture.scenario == .operator and fixture.process == null) {
-                const code = try support.packagedRuntime(fixture.service.roots, frame);
+            if (s6cCapsule() or (fixture.scenario == .operator and fixture.process == null)) {
+                const code = if (s6cCapsule())
+                    try kosmos.Compiler.compile(frame, null, .{ .hooks = .{
+                        .control = true,
+                        .storage = s6c_scenario_fence.?.storage,
+                    } })
+                else
+                    try support.packagedRuntime(fixture.service.roots, frame);
+                const identity = if (s6cCapsule())
+                    native.testing.digest(code)
+                else
+                    try support.packagedRoot(fixture.service.roots);
+                if (s6cCapsule()) s6c_scenario_fence.?.approved[0] = identity;
                 const selection = try fixture.service.workspaceInstallRoot(
                     frame,
                     fixture.task,
                     try nativeIdentity(adoption.successor),
                     code,
-                    try support.packagedRoot(fixture.service.roots),
+                    identity,
                 );
                 adoption.successor = try workspaceRef(fixture.scratch, .runtime, selection.digest);
             }
@@ -23379,11 +23396,13 @@ fn reconstructionSourceOwner(registry: anytype) !void {
         application.image_identity,
     );
     var approved = [_][32]u8{@splat(0)};
-    if (scenario == .operator and environment.process.* == null) profile.semantic_construction = .{
-        .roots = &approved,
-        .checkers = &.{kosmos.Compiler.checker_identity},
-        .guard = false,
-    };
+    if (s6cCapsule() or (scenario == .operator and environment.process.* == null)) {
+        profile.semantic_construction = .{
+            .roots = if (s6cCapsule()) &s6c_scenario_fence.?.approved else &approved,
+            .checkers = &.{kosmos.Compiler.checker_identity},
+            .guard = false,
+        };
+    }
     try reconstructionNamespaceOwner(.{
         .approved = &approved,
         .original_source = &original_source,
@@ -26916,6 +26935,9 @@ const S6cScenarioFence = struct {
     cancelling: bool = false,
     reached: bool = false,
     reference_ready: bool = false,
+    capsule: bool = false,
+    storage: bool = false,
+    approved: [1][32]u8 = .{@splat(0)},
 
     fn settles(self: S6cScenarioFence) bool {
         return self.class == .kosmos_deterministic or self.class == .owner_certified;
@@ -26940,12 +26962,21 @@ const S6cScenarioFence = struct {
 
 var s6c_scenario_fence: ?S6cScenarioFence = null;
 
+fn s6cCapsule() bool {
+    const cell = s6c_scenario_fence orelse return false;
+    return cell.capsule;
+}
+
 fn s6cFenceStep(fixture: anytype, frame: std.mem.Allocator, subject: anytype) !void {
     const service = fixture.service;
     const owner = service.certifier.?;
     s6c_record = .{ .owner = owner, .before = (try owner.statistics(frame)).refusals };
     const cell = s6c_scenario_fence.?;
     s6cInjectFence(cell.class, cell.failure);
+    if (cell.capsule) {
+        owner.hold = true;
+        native.evaluator.kosmosRefusals().site = .capsule;
+    }
     service.namespace.store.observe_transition = s6cFailRecord;
     defer service.namespace.store.observe_transition = null;
     for (0..4096) |_| {

@@ -4578,6 +4578,7 @@ pub const Owner = struct {
                 const credit = value.closed == closed;
                 const compared: Compared = .{ .verdict = verdict, .cost = job.spent };
                 try self.dispose(&pair, job.*, compared, credit);
+                try store.deleteCertification(@backingInt(Kind.job), id);
                 value.outstanding = .{};
                 value.reserved = 0;
             },
@@ -4631,7 +4632,7 @@ pub const Owner = struct {
                     runner.maximum_charge,
             },
             .verdict => {
-                for ([_]Kind{ .job, .evidence, .adaptive_cursor, .adaptive_slice }) |kind|
+                for ([_]Kind{ .evidence, .adaptive_cursor, .adaptive_slice }) |kind|
                     try store.deleteCertification(@backingInt(kind), id);
             },
         }

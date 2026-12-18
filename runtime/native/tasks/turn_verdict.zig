@@ -1592,6 +1592,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.namespace.fence();
                 return err;
             };
+            std.debug.assert(!value.settles() and value.settlement == null);
+            errdefer self.scheduling.refusal_epoch +%= 1;
             return (try refuse(self, a, task, turn, value, false, .none, .{}, 0)).step;
         }
 

@@ -2195,6 +2195,16 @@ pub fn selectSteps(
     subject: certification.Subject,
     credit: u64,
 ) !certification.Key {
+    return selectStepsAt(namespace, service, subject, credit, 1);
+}
+
+fn selectStepsAt(
+    namespace: *native.Namespace,
+    service: anytype,
+    subject: certification.Subject,
+    credit: u64,
+    revision: u64,
+) !certification.Key {
     var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
@@ -2210,7 +2220,7 @@ pub fn selectSteps(
     const record = try armedRecord(a, owner, source, key);
     try namespace.store.begin();
     defer namespace.store.rollback();
-    try owner.settle(subject, 1, .{
+    try owner.settle(subject, revision, .{
         .pair = pair,
         .attempt = .{ .key = key, .pair = pair, .record = record },
     }, source, null);
@@ -5838,7 +5848,9 @@ fn finishFencedReference(
     return error.ReferenceDidNotFinish;
 }
 
-fn fencedGuardedRequest(phase: *[]const u8) !void {
+const GuardCheck = enum { fence, agreement, mismatch, incomplete };
+
+fn fencedGuardedRequest(phase: *[]const u8, check: GuardCheck) !void {
     const parent = std.testing.allocator;
     var owned: Owned = undefined;
     try owned.init(parent);
@@ -5864,6 +5876,30 @@ fn fencedGuardedRequest(phase: *[]const u8) !void {
         .compiler = attempt.compiler,
         .code = attempt.code,
     };
+    if (check != .fence) {
+        owner.hold = true;
+        if (check == .mismatch) owner.probe.verdict = mismatched;
+        if (check == .incomplete) owner.probe.verdict = incompleteComparison;
+        const held = try finishFencedReference(&service, a, started, suspended);
+        phase.* = "guarded hold";
+        if (check == .agreement) {
+            try std.testing.expectEqual(suspended.execution_revision + 1, held.execution_revision);
+            try std.testing.expect(held.current_occurrence != null);
+        } else {
+            try std.testing.expectEqual(suspended.execution_revision, held.execution_revision);
+            try std.testing.expectEqual(.parked, held.schedule);
+            if (check == .mismatch) {
+                try std.testing.expectEqual(.certification_mismatch, held.blocker.?);
+            } else {
+                try std.testing.expectEqual(.certification_incomplete, held.blocker.?);
+            }
+            try std.testing.expectEqual(guard.revision + 1, held.guard.?.revision);
+            try std.testing.expectEqual(null, held.guard.?.reference_operation);
+        }
+        try std.testing.expect(!namespace.store.fenced);
+        phase.* = "held validation";
+        return service.validateWorkspace(a, started.task);
+    }
     try namespace.store.begin();
     try owner.importFence(pair, .{});
     try namespace.commit("certification.test-guard-fence");
@@ -5887,7 +5923,7 @@ fn fencedGuardedRequest(phase: *[]const u8) !void {
 
 test "native_certification. a fenced guarded request compares its stored segment again" {
     var phase: []const u8 = "setup";
-    fencedGuardedRequest(&phase) catch |err| {
+    for (std.enums.values(GuardCheck)) |check| fencedGuardedRequest(&phase, check) catch |err| {
         std.debug.print("fenced guarded request: {s}: {s}\n", .{ phase, @errorName(err) });
         return err;
     };
@@ -13032,6 +13068,12 @@ test "native_certification. legacy key preserves evidence across both work tags"
         if (layout == .fixed or layout == .mixed or layout == .single or layout == .ping)
             try legacyWorkTags(service.certifier.?, @splat(@intCast(i * 2 + 2)), true, layout);
     }
+    try warm(&service, a, certification.probation);
+    _ = try drain(&service);
+    for ([_]bool{ false, true }) |work| {
+        for ([_]bool{ false, true }) |incomplete|
+            try settleLegacyJob(&service, work, incomplete, true);
+    }
 }
 
 const LegacyLayout = enum {
@@ -13315,4 +13357,70 @@ fn checkReusedSlot(
     try std.testing.expectEqual(2, row.uses);
     try std.testing.expectEqual(@as(u64, @intFromBool(!agreed)), row.unchecked);
     try std.testing.expectEqual(0, row.inherited);
+}
+
+fn settleLegacyJob(service: anytype, work: bool, incomplete: bool, legacy: bool) !void {
+    const owner = service.certifier.?;
+    const ns = service.namespace;
+    const root = certification.Subject{ .task = @splat(0x41 + @as(u8, @intFromBool(work)) +
+        @as(u8, @intFromBool(incomplete)) * 2) };
+    const zero = certification.Subject{ .task = root.task, .work = @splat(0) };
+    const subject = if (work) zero else root;
+    const other = if (work) root else zero;
+    _ = try selectStepsAt(ns, service, subject, slice_charge, if (work) 5 else 1);
+    const job = try onlyJob(owner);
+    const pair = job.pair.toPair();
+    if (legacy) try installLegacySlot(owner, job);
+    const before = (try owner.exposure(subject, pair)).?;
+    const sibling = try owner.exposure(other, pair);
+    try std.testing.expectEqual(1, before.unchecked);
+    try std.testing.expectEqual(job.revision, before.first);
+    if (work or !legacy) {
+        try std.testing.expectEqual(null, sibling);
+    } else {
+        try std.testing.expectEqual(1, sibling.?.uses);
+        try std.testing.expectEqual(0, sibling.?.unchecked);
+    }
+    if (incomplete) owner.probe.slice_verdict = incompleteComparison;
+    defer owner.probe.slice_verdict = null;
+    const agreements = (try owner.pairState(pair)).agreements;
+    for (0..64) |_| {
+        if (!try fundSlice(owner)) break;
+        try std.testing.expect(try fundedCertify(service));
+    } else return error.ReplayDidNotFinish;
+    const confirmed = (try owner.pairState(pair)).agreements;
+    try std.testing.expectEqual(agreements + @intFromBool(!incomplete), confirmed);
+    const after = (try owner.exposure(subject, pair)).?;
+    try std.testing.expectEqual(before.uses, after.uses);
+    try std.testing.expectEqual(@as(u64, @intFromBool(incomplete)), after.unchecked);
+    try std.testing.expectEqual(if (incomplete) job.revision else 0, after.first);
+    try std.testing.expectEqual(after.first, after.last);
+    try std.testing.expectEqualDeep(sibling, try owner.exposure(other, pair));
+}
+
+fn installLegacySlot(owner: *certification.Owner, job: certification.Job) !void {
+    const store = &owner.namespace.store;
+    const id = job.task ++ job.work ++ std.mem.asBytes(&job.pair).*;
+    const current = job.task ++ [1]u8{@intCast(job.has_work)} ++ id[job.task.len..].*;
+    var row = (try owner.exposure(job.subject(), job.pair.toPair())).?;
+    row.has_work = 1;
+    row.inherited = job.has_work;
+    row.uses = 2;
+    var window: certification.ExposureWindow = .{ .fixed = .{} };
+    try window.track(job.key, job.revision);
+    try store.begin();
+    defer store.rollback();
+    for ([_]certification.Kind{ .exposure, .exposure_window }) |kind|
+        try store.deleteCertification(@backingInt(kind), &current);
+    try store.putCertification(
+        @backingInt(certification.Kind.exposure),
+        &id,
+        std.mem.asBytes(&row),
+    );
+    try store.putCertification(
+        @backingInt(certification.Kind.exposure_window),
+        &id,
+        std.mem.asBytes(&window),
+    );
+    try owner.namespace.commit("test.adaptive-legacy-slot");
 }

@@ -408,14 +408,6 @@ const Carried = union(enum) {
             .bytes = dropped.bytes,
         } };
     }
-    fn pair(self: Carried) ?Certification.Pair {
-        return switch (self) {
-            .armed => |held| held.pair,
-            .unselected => |held| held.pair,
-            .dropped => |held| held.pair,
-            .none, .handed => null,
-        };
-    }
 };
 pub const Teardown = enum { retire, discard, close };
 const Ending = struct {
@@ -1721,12 +1713,10 @@ pub const Driver = opaque {
     fn refusal(self: *Driver, resolved: kosmos.Resolved) !Refused {
         const owner = self.storage();
         var origin = resolved;
-        const carried = owner.attempt.pair();
-        const measured = owner.attempt == .dropped and owner.attempt.dropped.started;
-        var pair = if (carried == null or measured)
-            try self.executingPair(&origin)
-        else
-            carried;
+        var pair = switch (owner.attempt) {
+            .armed => |armed| @as(?Certification.Pair, armed.pair),
+            else => try self.executingPair(&origin),
+        };
         const settlement = if (Failure.of(origin.failure).settles())
             try self.settle(&pair, &origin)
         else
@@ -1799,7 +1789,9 @@ pub const Driver = opaque {
                 };
                 const bytes = record orelse {
                     try self.releaseUncaptured(armed);
-                    return .{ .missing = .{ .pair = armed.pair, .reason = .evidence_unavailable } };
+                    pair.* = try self.executingPair(origin);
+                    const executed = pair.* orelse return null;
+                    return .{ .missing = .{ .pair = executed, .reason = .evidence_unavailable } };
                 };
                 var held = try armed.capture(owner.parent, bytes) orelse {
                     try self.releaseUncaptured(armed);
@@ -1858,9 +1850,10 @@ pub const Driver = opaque {
         const owner = self.storage();
         if (owner.life != .live or !self.advancing()) return null;
         if (owner.deferred) |held| return held.pair;
-        if (owner.attempt == .dropped and owner.attempt.dropped.started)
-            return (try self.description()).pair;
-        return owner.attempt.pair();
+        return switch (owner.attempt) {
+            .none, .handed => null,
+            .armed, .unselected, .dropped => (try self.description()).pair,
+        };
     }
     pub fn sliced(self: *Driver) bool {
         return slicedRoot(self.storage().producer);
@@ -2211,13 +2204,13 @@ pub const Driver = opaque {
     }
     fn retentionOmission(self: *Driver) !?Omission {
         var missing = self.omission() orelse return null;
-        if (missing.dropped != null) {
-            const described = try self.description();
-            if (described.pair) |pair| {
-                missing.pair = pair;
-            } else if (!contracts.eql(described.artifact, missing.pair.artifact)) {
-                return null;
-            }
+        const described = try self.description();
+        if (described.pair) |pair| {
+            missing.pair = pair;
+        } else if (missing.dropped == null or
+            !contracts.eql(described.artifact, missing.pair.artifact))
+        {
+            return null;
         }
         return missing;
     }
@@ -5175,18 +5168,40 @@ test "E4 driver deferred adopt reports open slot and root realize rejects armed 
 }
 
 test "a reference started before attachment never retains a plan as executed evidence" {
-    try baseCapture(.retain);
+    for ([_]BaseSelection{ .selected, .skipped, .omitted }) |selection| {
+        try baseCapture(selection, .retain);
+    }
 }
 
 test "publishing the base reference never hands a planned pair to the certifier" {
-    try baseCapture(.publish);
+    for ([_]BaseSelection{ .selected, .skipped, .omitted }) |selection| {
+        try baseCapture(selection, .publish);
+    }
 }
 
 test "refusing the base reference never settles a planned pair" {
-    try baseCapture(.refuse);
+    for ([_]BaseSelection{ .selected, .skipped, .omitted }) |selection| {
+        try baseCapture(selection, .refuse);
+    }
 }
 
-fn baseCapture(action: enum { retain, publish, refuse }) !void {
+test "refusals before the first gate cannot settle a forecast for base execution" {
+    try baseCapture(.selected, .drop);
+    try baseCapture(.selected, .empty);
+}
+
+const BaseSelection = enum {
+    selected,
+    skipped,
+    omitted,
+
+    fn omit(_: *anyopaque, _: Subject, _: Certification.Pair, _: Source) anyerror!CaptureSelection {
+        return .{ .omitted = .no_program_slot };
+    }
+};
+const BaseAction = enum { retain, publish, refuse, drop, empty };
+
+fn baseCapture(selection: BaseSelection, action: BaseAction) !void {
     const a = std.testing.allocator;
     const image = try yieldingImage();
     const launched = try launch(a, .of(&image), .direct);
@@ -5195,8 +5210,14 @@ fn baseCapture(action: enum { retain, publish, refuse }) !void {
     const program = launched.roots.storage().program;
     const host = program.storage().host;
     var capture: CountedCapture = .{};
+    var certifier = capture.certifier();
+    switch (selection) {
+        .selected => {},
+        .skipped => certifier.select = SkippedCapture.select,
+        .omitted => certifier.select = BaseSelection.omit,
+    }
     const owned: Owned = .{
-        .certifier = capture.certifier(),
+        .certifier = certifier,
         .subject = .{ .task = @splat(3) },
         .revision = 1,
     };
@@ -5210,13 +5231,17 @@ fn baseCapture(action: enum { retain, publish, refuse }) !void {
     defer driver.discard() catch |err|
         std.debug.panic("base discard: {s}", .{@errorName(err)});
     try std.testing.expect(try driver.pairOf() != null);
-    if (action == .refuse) {
+    if (action == .refuse or action == .drop or action == .empty) {
+        defer kosmos_refusals = .{};
+        if (action == .drop) kosmos_refusals = .{ .err = error.Capacity, .times = 2 };
+        if (action == .empty) kosmos_refusals = .{ .err = error.InvalidInput, .times = 1 };
         const outcome = try driver.publish(a, .{ .reply = "unexpected" }, 256);
         try std.testing.expect(outcome == .refused);
         try std.testing.expect(outcome.refused.settles());
         defer if (outcome.refused.settlement) |held| {
             if (held == .captured) a.free(held.captured.record);
         };
+        try std.testing.expectEqual(0, kosmos_refusals.times);
         try std.testing.expectEqual(null, outcome.refused.settlement);
         try std.testing.expectEqual(null, outcome.refused.pair);
     } else if (action == .publish) {
@@ -5238,6 +5263,7 @@ fn baseCapture(action: enum { retain, publish, refuse }) !void {
         try std.testing.expectEqual(null, saved.evidence);
         return;
     }
-    try std.testing.expectEqual(1, capture.surrendered);
-    try std.testing.expectEqual(1, capture.released);
+    const keys: u32 = @intFromBool(selection == .selected);
+    try std.testing.expectEqual(keys, capture.surrendered);
+    try std.testing.expectEqual(keys, capture.released);
 }

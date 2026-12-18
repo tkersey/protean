@@ -787,15 +787,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     previous.reference_operation = null;
                     previous.revision = current.revision;
                     if (!contracts.eql(previous, current)) return false;
+                    if (state.Blocker.certificationDecided(ctx.actual.blocker)) return true;
+                    if (ctx.actual.blocker != null and
+                        ctx.actual.blocker != .publication_refused) return false;
                     return Refusals.fencedOperation(ctx.self, reference);
                 }
 
                 fn held(ctx: *@This(), before: state.WorkPublication) !bool {
-                    if (ctx.guarded_progress) {
-                        if (ctx.actual.blocker != null and
-                            ctx.actual.blocker != .publication_refused) return false;
-                        if (!try ctx.clearedReference(before)) return false;
-                    }
+                    if (ctx.guarded_progress and !try ctx.clearedReference(before)) return false;
                     if (ctx.actual.blocker == null or
                         (!state.Blocker.held(ctx.actual.blocker) and
                             ctx.actual.blocker == before.control.blocker))
