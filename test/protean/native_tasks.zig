@@ -17109,6 +17109,49 @@ fn s6cDropCase(case: S6cDrop, home: evaluator.Realization) !void {
         try std.testing.expectEqual(bytes, omitted.bytes);
 }
 
+test "root cut refusal: L3 a restart snapshot failure leaves the dropped turn retryable" {
+    for ([_]evaluator.Realization{ .direct, .lockstep }) |home|
+        try s6cRetrySnapshot(home, error.OutOfMemory);
+}
+
+fn s6cRetrySnapshot(home: evaluator.Realization, failure: kosmos.Error) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const saved = try s6cCarried(&fixture, .fenced_paired_publish, home);
+    const before = try rootRow(&fixture.namespace, fixture.frame, saved.id);
+    evaluator.kosmos_refusals = .{ .err = failure, .times = 1, .site = .snapshot };
+    try std.testing.expectError(failure, fixture.service.pump(fixture.frame));
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    clearInjections();
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    const retained = try rootRow(&fixture.namespace, fixture.frame, saved.id);
+    try std.testing.expectEqualDeep(before.pending, retained.pending);
+    try std.testing.expectEqual(0, (try s6cOmitted(&fixture, saved.id)).rows);
+    const settled = try settleRefusal(&fixture, saved.id);
+    try std.testing.expectEqual(1, settled.execution_revision);
+    const report = try s6cOmitted(&fixture, saved.id);
+    try std.testing.expectEqual(1, report.rows);
+    try std.testing.expectEqual(.publication, report.outcome.?);
+    try std.testing.expectEqualDeep(saved.key, report.key);
+    try std.testing.expectEqualDeep(saved.pair, report.pair);
+    try std.testing.expectEqual(saved.bytes, report.bytes);
+    try fixture.service.validateWorkspace(fixture.frame, saved.id);
+}
+
+test "root cut refusal: L3 an unpaired publication has no dropped pair ordinal" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const saved = try s6cCarried(&fixture, .unpaired_refusal, .core);
+    try std.testing.expectEqual(0, evaluator.kosmos_refusals.fired);
+    clearInjections();
+    const settled = try settleRefusal(&fixture, saved.id);
+    try std.testing.expectEqual(1, settled.execution_revision);
+    try std.testing.expectEqual(0, (try s6cOmitted(&fixture, saved.id)).rows);
+    try fixture.service.validateWorkspace(fixture.frame, saved.id);
+}
+
 test "root cut refusal: L3 a dropped report survives fenced recovery away from the core" {
     for ([_]evaluator.Realization{ .direct, .lockstep }) |home| {
         try s6cDropCase(.fenced_paired_publish, home);

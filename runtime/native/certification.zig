@@ -3431,6 +3431,7 @@ pub const Owner = struct {
         rows: [2]Row,
         single: bool = false,
         promoted: bool = false,
+        common_fixed: u64 = 0,
 
         fn owns(self: *const LegacyCoverage, id: []const u8) bool {
             const value = self.rows[0].value;
@@ -3477,22 +3478,32 @@ pub const Owner = struct {
             return job;
         }
 
+        const Assignment = struct {
+            owner: Exposure,
+            copy: ?Exposure = null,
+        };
+
         const Candidates = struct {
             exact: ?Exposure = null,
-            covering: ?Exposure = null,
-            promoted: ?Exposure = null,
-            competing: bool = false,
-            conflicting: bool = false,
+            covering: bool = false,
             shadowed: bool = false,
+            competing: bool = false,
+            promoted: ?Exposure = null,
+            conflicting: bool = false,
+            root: ?Exposure = null,
+            inherited: ?Exposure = null,
 
-            fn include(self: *Candidates, value: Exposure, folded: bool) void {
+            fn include(self: *Candidates, value: Exposure, fixed: Unchecked, folded: bool) void {
                 if (folded) {
-                    self.covering = value;
+                    self.covering = true;
                 } else {
                     if (self.exact != null) self.competing = true;
                     self.exact = value;
                 }
+                if (value.has_work != 0 and value.inherited == fixed.count)
+                    self.inherited = value;
                 if (value.suspect == 0 and value.uses == value.unchecked) return;
+                if (value.has_work == 0 and value.inherited == 0) self.root = value;
                 if (self.promoted != null) self.conflicting = true;
                 self.promoted = value;
             }
@@ -3501,22 +3512,26 @@ pub const Owner = struct {
                 self: Candidates,
                 store: *Store,
                 window: *const ExposureWindow,
-            ) !?Exposure {
+            ) !?Assignment {
+                const pending = window.range();
+                if (self.root) |root| if (self.inherited) |copy| {
+                    if (copy.inherited == pending.count) return .{ .owner = root, .copy = copy };
+                };
+                if (self.conflicting) return error.CorruptState;
                 if (self.promoted) |value| {
-                    if (!self.conflicting) {
+                    if (self.exact != null and self.covering) {
                         for (window.pending) |entry| {
                             if (entry.key.empty()) continue;
-                            const job = try recorded(store, value, entry) orelse continue;
-                            if (contracts.eql(value.range(), window.range()) or
-                                !exposureMatches(value, job.subject())) return value;
-                        }
+                            if (try recorded(store, value, entry) != null) break;
+                        } else return error.CorruptState;
                     }
+                    return .{ .owner = value };
                 }
-                if (self.competing or (self.exact != null and self.covering != null))
+                if (self.competing or (self.exact != null and self.covering))
                     return error.CorruptState;
-                if (self.exact == null and !self.shadowed and self.covering == null)
-                    return error.CorruptState;
-                return self.exact;
+                if (self.exact) |value| return .{ .owner = value };
+                if (!self.shadowed and !self.covering) return error.CorruptState;
+                return null;
             }
         };
 
@@ -3558,58 +3573,79 @@ pub const Owner = struct {
             return null;
         }
 
-        fn promotedWindow(store: *Store, task: state.TaskId, pair: Pair) !?LegacyCoverage {
-            const old = legacyExposureId(.{ .task = task }, pair);
-            const window = try read(store, ExposureWindow, .exposure_window, &old) orelse
-                return relocated(store, task, pair);
-            if (!window.active()) return null;
-            const value = try splitWindowOwner(store, task, &old, window, .project) orelse
+        fn sharedKey(subject: Subject) bool {
+            const digest = subject.work orelse return true;
+            return std.mem.allEqual(u8, &digest, 0);
+        }
+
+        fn promotedWindow(
+            store: *Store,
+            subject: Subject,
+            pair: Pair,
+            saved: ExposureWindow,
+        ) !?LegacyCoverage {
+            const old = legacyExposureId(subject, pair);
+            if (!saved.active()) return null;
+            const match = try splitWindowOwner(store, subject.task, &old, saved, .project) orelse
                 return null;
+            const value = match.owner;
             const checked = value.suspect == 0 and value.uses > value.unchecked;
             if (!checked and value.suspect == 0 and value.inherited == 0 and
-                !try displaced(store, value, &window)) return null;
-            var shared = if (contracts.eql(value.range(), window.range()))
-                try split(store, value, window, checked) orelse return null
-            else
-                try foldedWindow(store, value, window, checked);
+                (!sharedKey(subject) or !try displaced(store, value, &saved))) return null;
+            const prior = saved.range();
+            var window = saved;
+            if (checked or value.suspect != 0) for (&window.pending) |*entry| {
+                if (entry.key.empty() or try recorded(store, value, entry.*) != null) continue;
+                window.fixed.add(entry.revision);
+                entry.* = .{};
+            };
+            const added = value.unchecked -| prior.count;
+            var original = value;
+            if (original.uses != std.math.maxInt(u64)) original.uses -|= added;
+            original.update(prior);
+            var shared = LegacyCoverage{
+                .rows = .{ .{ .value = original, .window = window }, undefined },
+                .single = true,
+            };
+            if (match.copy) |copy| {
+                shared.rows[1] = .{ .value = copy, .window = window };
+                try unfold(store, &shared.rows[1], copy, prior);
+                shared.single = false;
+                shared.common_fixed = window.fixed.count;
+            } else if (sharedKey(subject)) {
+                shared = try split(store, original, window, checked) orelse shared;
+            }
+            shared.rows[0].value.uses +|= added;
+            try unfold(store, &shared.rows[0], value, prior);
             shared.promoted = true;
             return shared;
         }
 
-        fn foldedWindow(
-            store: *Store,
-            current: Exposure,
-            old: ExposureWindow,
-            checked: bool,
-        ) !LegacyCoverage {
+        fn unfold(store: *Store, row: *Row, current: Exposure, prior: Unchecked) !void {
             const id = exposureId(current.subject(), current.pair.toPair());
-            var later = try read(store, ExposureWindow, .exposure_window, &id) orelse
+            const later = try read(store, ExposureWindow, .exposure_window, &id) orelse
                 ExposureWindow{ .fixed = current.range() };
-            const prior = old.range();
             if (!contracts.eql(later.range(), current.range())) return error.CorruptState;
-            var value = current;
-            value.uses -|= current.unchecked -| prior.count;
-            value.update(prior);
-            var shared = try split(store, value, old, checked) orelse return error.CorruptState;
-            const row = &shared.rows[0];
-            const remaining = row.window.range();
+            row.value.inherited = @min(current.inherited, row.window.fixed.count);
             const added = later.fixed.count -| prior.count;
-            if (added == 0) {
-                later.fixed = remaining;
-            } else if (added == 1 and
+            if (added == 1 and
                 (later.fixed.first < prior.first or later.fixed.last > prior.last))
             {
                 const next = if (later.fixed.first < prior.first)
                     later.fixed.first
                 else
                     later.fixed.last;
-                later.fixed = remaining;
-                later.fixed.add(next);
-            } else later.fixed.count = remaining.count +| added;
-            row.window = later;
-            row.value.uses +|= current.unchecked -| prior.count;
-            row.value.update(later.range());
-            return shared;
+                row.window.fixed.add(next);
+            } else if (added != 0) {
+                const total = row.window.fixed.count +| added;
+                row.window.fixed = later.fixed;
+                row.window.fixed.count = total;
+            }
+            for (later.pending) |entry| {
+                if (!entry.key.empty())
+                    try track(store, current, &row.window, entry.key, entry.revision);
+            }
+            row.value.update(row.window.range());
         }
 
         fn get(store: *Store, subject: Subject, pair: Pair) !?LegacyCoverage {
@@ -3619,10 +3655,16 @@ pub const Owner = struct {
         }
 
         fn resolveCoverage(store: *Store, subject: Subject, pair: Pair) !?LegacyCoverage {
-            if (subject.work) |digest| if (!std.mem.allEqual(u8, &digest, 0)) return null;
             const old = legacyExposureId(subject, pair);
-            const value = try read(store, Exposure, .exposure, &old) orelse
-                return promotedWindow(store, subject.task, pair);
+            const legacy = try read(store, Exposure, .exposure, &old);
+            if (legacy == null) {
+                if (try read(store, ExposureWindow, .exposure_window, &old)) |saved|
+                    return promotedWindow(store, subject, pair, saved);
+                if (!sharedKey(subject)) return null;
+                return relocated(store, subject.task, pair);
+            }
+            if (!sharedKey(subject)) return null;
+            const value = legacy.?;
             if (value.has_work > 1 or !std.mem.allEqual(u8, &value.work, 0) or
                 !contracts.eql(value.task, subject.task) or
                 !contracts.eql(value.pair, Code.of(pair)))
@@ -3692,8 +3734,9 @@ pub const Owner = struct {
             }
             copy.value.inherited = copy.window.fixed.count;
             copy.value.uses = copy.value.unchecked;
+            const common = copy.window.fixed.count;
             try mergeTagged(store, &copy);
-            return .{ .rows = .{ original, copy } };
+            return .{ .rows = .{ original, copy }, .common_fixed = common };
         }
 
         fn track(
@@ -3738,9 +3781,14 @@ pub const Owner = struct {
             return self.rows[@intFromBool(!exposureMatches(self.rows[0].value, subject))];
         }
 
-        fn migrate(owner: *Owner, subject: Subject, pair: Pair) !void {
+        fn migrate(owner: *Owner, subject: Subject, pair: Pair, incoming: ?Exposure) !void {
             const store = &owner.namespace.store;
             const shared = try resolveCoverage(store, subject, pair) orelse return;
+            if (incoming) |value| {
+                if (shared.promoted and !shared.single and
+                    exposureMatches(shared.rows[1].value, subject) and
+                    value.inherited < shared.rows[1].value.inherited) return;
+            }
             for (shared.entries()) |row| {
                 const id = exposureId(row.value.subject(), pair);
                 try owner.put(.exposure, &id, row.value);
@@ -3805,8 +3853,9 @@ pub const Owner = struct {
         } else blk: {
             const store = &self.namespace.store;
             const match = try splitWindowOwner(store, subject.task, &legacy, window, .require);
-            const owner = match orelse
+            const assignment = match orelse
                 return if (action == .retire) window else null;
+            const owner = assignment.owner;
             if (action == .retire and !exposureMatches(owner, subject)) {
                 const key = owner.task ++ [1]u8{@intCast(owner.has_work)} ++ owner.work ++
                     std.mem.asBytes(&owner.pair).*;
@@ -3824,7 +3873,7 @@ pub const Owner = struct {
         id: []const u8,
         window: ExposureWindow,
         intent: enum { project, require },
-    ) !?Exposure {
+    ) !?LegacyCoverage.Assignment {
         const suffix = @sizeOf(state.Digest) + @sizeOf(Code);
         if (id.len != task.len + suffix) return error.CorruptState;
         const pending = window.range();
@@ -3844,7 +3893,7 @@ pub const Owner = struct {
             if (tagged != null) candidates.shadowed = true;
             const fixed = if (tagged) |current| current.fixed else value.range();
             if (contracts.eql(fixed, pending) or fixed.extendsRange(pending))
-                candidates.include(value, tagged != null or fixed.count != pending.count);
+                candidates.include(value, fixed, tagged != null or fixed.count != pending.count);
         }
         return candidates.resolve(store, &window) catch |err| {
             if (err == error.CorruptState and intent == .project) return null;
@@ -3858,7 +3907,7 @@ pub const Owner = struct {
         pair: Pair,
         window: ExposureWindow,
     ) !void {
-        try LegacyCoverage.migrate(self, subject, pair);
+        try LegacyCoverage.migrate(self, subject, pair, null);
         if (try self.legacyExposure(subject, pair)) |prior|
             try self.storeExposure(subject, pair, prior);
         const id = exposureId(subject, pair);
@@ -3920,7 +3969,10 @@ pub const Owner = struct {
                 return error.CorruptState;
             defer self.allocator.free(bytes);
             const window = try decode(ExposureWindow, bytes);
-            return splitWindowOwner(&self.namespace.store, task, id, window, .require);
+            const store = &self.namespace.store;
+            const assignment = try splitWindowOwner(store, task, id, window, .require) orelse
+                return null;
+            return assignment.owner;
         }
         if (id.len != task.len + 1 + suffix) return error.CorruptState;
         const legacy = task ++ id[task.len + 1 ..][0..suffix].*;
@@ -4001,10 +4053,15 @@ pub const Owner = struct {
             if (pending) |code| {
                 if (!contracts.eql(value.pair, code)) continue;
                 if (try LegacyCoverage.get(store, value.subject(), code.toPair())) |projected| {
-                    if (!shared) for (projected.entries()) |row| {
+                    if (LegacyCoverage.sharedKey(value.subject())) {
+                        if (shared) continue;
+                        shared = true;
+                    } else if (id.len != task.len + @sizeOf(state.Digest) + @sizeOf(Code)) {
+                        continue;
+                    }
+                    for (projected.entries()) |row| {
                         if (row.window.active()) try list.append(self.allocator, row.value);
-                    };
-                    shared = true;
+                    }
                 } else if (value.unchecked != 0 or value.suspect != 0) {
                     try list.append(self.allocator, value);
                 }
@@ -4048,7 +4105,15 @@ pub const Owner = struct {
         var window = (try self.exposureWindow(to, pair)) orelse ExposureWindow{
             .fixed = value.range(),
         };
-        window.fixed.include(carried.fixed);
+        var added = carried.fixed;
+        if (LegacyCoverage.sharedKey(from) and LegacyCoverage.sharedKey(to) and
+            !contracts.eql(from.work, to.work))
+        {
+            if (try LegacyCoverage.get(&self.namespace.store, from, pair)) |shared| {
+                if (added.count != std.math.maxInt(u64)) added.count -= shared.common_fixed;
+            }
+        }
+        window.fixed.include(added);
         for (carried.pending) |entry| {
             if (!entry.key.empty())
                 try LegacyCoverage.track(
@@ -4060,7 +4125,7 @@ pub const Owner = struct {
                 );
         }
         value.uses +|= source.uses;
-        value.inherited +|= carried.fixed.count;
+        value.inherited +|= added.count;
         if (source.suspect != 0 and value.suspect == 0) {
             value.suspect = source.suspect;
             value.witness = source.witness;
@@ -4071,7 +4136,7 @@ pub const Owner = struct {
     }
 
     pub fn putExposure(self: *Owner, subject: Subject, pair: Pair, value: Exposure) !void {
-        try LegacyCoverage.migrate(self, subject, pair);
+        try LegacyCoverage.migrate(self, subject, pair, value);
         try self.storeExposure(subject, pair, value);
     }
 

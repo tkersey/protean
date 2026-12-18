@@ -13069,7 +13069,7 @@ test "native_certification. legacy key preserves evidence across both work tags"
     const owner = service.certifier.?;
     const layouts = std.enums.values(LegacyLayout);
     for (layouts, 0..) |layout, i| {
-        if (layout.promotedOnly()) continue;
+        if (layout.promotedOnly() or layout.orphaned()) continue;
         try legacyWorkTags(owner, @splat(@intCast(i * 2 + 1)), false, layout, .original);
         if (layout == .fixed or layout == .mixed or layout == .single or layout == .ping)
             try legacyWorkTags(owner, @splat(@intCast(i * 2 + 2)), true, layout, .original);
@@ -13104,6 +13104,24 @@ test "native_certification. independent fixed intervals survive a reused fork sl
 
 test "native_certification. promotion preserves replay across independent fixed intervals" {
     try promotedForks(&.{ .checked, .fenced }, &.{ .equal, .extends });
+}
+
+test "native_certification. retained own jobs survive a later publication in either order" {
+    try promotedForks(&.{.checked}, &.{ .own_pending, .ordinary_pending, .mixed_pending });
+}
+
+test "native_certification. a folded inherited job clears only its linked revision" {
+    try promotedForks(&.{.checked}, &.{ .copied_fixed, .copied_pending, .copied_incomplete });
+}
+
+test "native_certification. an orphan preserves ambiguous coverage across later uses" {
+    try promotedForks(&.{.checked}, &.{ .shared_fixed, .shared_active });
+    try promotedForks(&.{.checked}, &.{ .shared_retired, .retired_fixed });
+}
+
+test "native_certification. equal orphan ranges distinguish copies from independent uses" {
+    try promotedForks(&.{.checked}, &.{ .equal_copy, .disposed_copy, .disposed_independent });
+    try promotedForks(&.{.fenced}, &.{ .equal_copy, .equal_fixed });
 }
 
 test "native_certification. folded windows retain displaced publications" {
@@ -13147,7 +13165,10 @@ fn promotedForks(writers: []const ForkWriter, modes: []const LegacyLayout) !void
     for (writers) |writer| for (modes) |mode| {
         index += 1;
         try legacyWorkTags(service.certifier.?, @splat(index), false, mode, writer);
-        if (mode == .mixed or mode == .single or mode.promotedOnly()) {
+        if (mode == .mixed or mode == .single or mode.promotedOnly() or
+            mode == .own_pending or mode == .mixed_pending or mode == .shared_fixed or
+            mode == .shared_active or mode.retired())
+        {
             index += 1;
             try legacyWorkTags(service.certifier.?, @splat(index), true, mode, writer);
         }
@@ -13179,6 +13200,34 @@ const LegacyLayout = enum {
     folded,
     folded_incomplete,
     folded_active,
+    own_pending,
+    ordinary_pending,
+    mixed_pending,
+    copied_fixed,
+    copied_pending,
+    copied_incomplete,
+    shared_fixed,
+    shared_active,
+    shared_retired,
+    retired_fixed,
+    equal_copy,
+    equal_fixed,
+    disposed_copy,
+    disposed_independent,
+
+    fn retired(self: LegacyLayout) bool {
+        return self == .shared_retired or self == .retired_fixed;
+    }
+
+    fn orphaned(self: LegacyLayout) bool {
+        return switch (self) {
+            .own_pending, .ordinary_pending, .mixed_pending, .copied_fixed => true,
+            .copied_pending, .copied_incomplete, .shared_fixed, .shared_active => true,
+            .shared_retired, .retired_fixed, .equal_copy, .equal_fixed => true,
+            .disposed_copy, .disposed_independent => true,
+            else => false,
+        };
+    }
 
     fn reusesSlot(self: LegacyLayout) bool {
         return switch (self) {
@@ -13205,7 +13254,9 @@ fn legacyWorkTags(
 ) !void {
     const root: certification.Subject = .{ .task = task };
     const zero: certification.Subject = .{ .task = task, .work = @splat(0) };
-    const first = if (reverse) zero else root;
+    const first = if (mode == .ordinary_pending)
+        certification.Subject{ .task = task, .work = @splat(17) }
+    else if (reverse) zero else root;
     const other = if (reverse) root else zero;
     const pair: certification.Pair = .{
         .artifact = @splat(0x51),
@@ -13216,8 +13267,8 @@ fn legacyWorkTags(
         .key = .{ .issuer = 9 + @as(u64, task[0]), .sequence = 1 },
         .pair = .of(pair),
         .task = task,
-        .has_work = @intFromBool(reverse),
-        .work = @splat(0),
+        .has_work = @intFromBool(first.work != null),
+        .work = first.work orelse @splat(0),
         .image = @splat(0x71),
         .ordinal = 1,
         .revision = 4,
@@ -13230,6 +13281,7 @@ fn legacyWorkTags(
     const store = &owner.namespace.store;
     try store.begin();
     defer store.rollback();
+    if (mode.orphaned()) return orphanHistory(owner, job, mode, writer);
     if (mode.promotedOnly()) return checkOverlap(owner, job, other, mode, writer);
     switch (mode) {
         .ping => return checkLegacyPing(owner, job),
@@ -13262,6 +13314,193 @@ fn legacyWorkTags(
     try std.testing.expectEqual(2, restored.unchecked);
     try std.testing.expect(!try owner.suspected(first));
     try std.testing.expect(!try owner.suspected(other));
+}
+
+fn keepPublication(owner: *certification.Owner, job: certification.Job) !void {
+    try owner.namespace.store.putCertification(
+        @backingInt(certification.Kind.job),
+        std.mem.asBytes(&job.key),
+        std.mem.asBytes(&job),
+    );
+}
+
+fn orphanHistory(
+    owner: *certification.Owner,
+    first: certification.Job,
+    mode: LegacyLayout,
+    writer: ForkWriter,
+) !void {
+    var job = first;
+    job.revision = switch (mode) {
+        .copied_fixed, .copied_pending, .copied_incomplete => 4,
+        .shared_retired, .retired_fixed => 4,
+        .equal_fixed => 2,
+        .shared_fixed, .shared_active => 5,
+        else => 1,
+    };
+    const shared = mode == .shared_fixed or mode == .shared_active;
+    const retired = mode.retired();
+    const disposed = mode == .disposed_copy or mode == .disposed_independent;
+    const inherited = mode == .copied_fixed or mode == .copied_pending or
+        mode == .copied_incomplete;
+    const mixed = mode == .mixed_pending;
+    const id = job.task ++ job.work ++ std.mem.asBytes(&job.pair).*;
+    var window: certification.ExposureWindow = .{ .fixed = .{} };
+    if (shared or mode == .equal_fixed) window.fixed.add(1);
+    if (shared) window.fixed.add(3);
+    try window.track(job.key, job.revision);
+    if (!retired and !disposed) try keepPublication(owner, job);
+    var second = job;
+    second.revision += 1;
+    second.ordinal += 1;
+    second.key.sequence += 1;
+    second.has_work = 1 - job.has_work;
+    if (retired or mixed) try window.track(second.key, second.revision);
+    if (mixed) try keepPublication(owner, second);
+    const store = &owner.namespace.store;
+    try store.putCertification(
+        @backingInt(certification.Kind.exposure_window),
+        &id,
+        std.mem.asBytes(&window),
+    );
+    const count: u64 = window.fixed.count + 1 + @as(u64, @intFromBool(mixed or retired));
+    const old: certification.Exposure = .{
+        .task = job.task,
+        .has_work = if (inherited) 1 else job.has_work,
+        .work = job.work,
+        .pair = job.pair,
+        .uses = count,
+        .unchecked = count,
+        .first = if (window.fixed.count != 0) 1 else job.revision,
+        .last = if (mixed or retired) second.revision else job.revision,
+        .inherited = @intFromBool(inherited),
+    };
+    try promoteFork(owner, &id, old, writer);
+    if (disposed or mode == .equal_copy or mode == .equal_fixed)
+        return equalOrphan(owner, old, job, mode, writer);
+    try laterPublication(owner, old, job, second, mode);
+}
+
+fn equalOrphan(
+    owner: *certification.Owner,
+    old: certification.Exposure,
+    job: certification.Job,
+    mode: LegacyLayout,
+    writer: ForkWriter,
+) !void {
+    const id = job.task ++ job.work ++ std.mem.asBytes(&job.pair).*;
+    var twin = old;
+    twin.has_work = 1;
+    const copied = mode != .disposed_independent;
+    twin.inherited = if (copied) old.unchecked else 0;
+    if (writer == .fenced) {
+        try promoteFork(owner, &id, twin, writer);
+    } else {
+        const key = job.task ++ [1]u8{1} ++ job.work ++ std.mem.asBytes(&job.pair).*;
+        try owner.namespace.store.putCertification(
+            @backingInt(certification.Kind.exposure),
+            &key,
+            std.mem.asBytes(&twin),
+        );
+    }
+    const live = mode == .equal_copy or mode == .equal_fixed;
+    try std.testing.expectEqual(live, (try owner.replayCopies(job)) != null);
+    try owner.releaseExposure(job, true);
+    for ([_]?[32]u8{ null, @splat(0) }) |work| {
+        const subject: certification.Subject = .{ .task = job.task, .work = work };
+        const value = (try owner.exposure(subject, job.pair.toPair())).?;
+        try std.testing.expectEqual(old.unchecked - @intFromBool(live), value.unchecked);
+        if (mode == .equal_fixed) {
+            try std.testing.expectEqual(1, value.first);
+            try std.testing.expectEqual(1, value.last);
+        }
+        try std.testing.expect(value.inherited <= value.unchecked);
+        try std.testing.expectEqual(@as(u64, @intFromBool(writer == .fenced)), value.suspect);
+    }
+}
+
+fn laterPublication(
+    owner: *certification.Owner,
+    old: certification.Exposure,
+    job: certification.Job,
+    second: certification.Job,
+    mode: LegacyLayout,
+) !void {
+    const retired = mode.retired();
+    const shared = retired or mode == .shared_fixed or mode == .shared_active;
+    const mixed = mode == .mixed_pending;
+    const copied = old.inherited != 0;
+    const active = mode != .shared_fixed and mode != .copied_fixed and mode != .retired_fixed;
+    const agreed = mode != .copied_incomplete;
+    const pair = job.pair.toPair();
+    var next = job;
+    next.key.sequence += 2;
+    next.ordinal += 2;
+    next.has_work = old.has_work;
+    next.revision = if (copied or mixed) 10 else if (shared) 7 else 3;
+    try accumulateLegacyUses(owner.namespace, old, &.{next.revision});
+    if (active) try trackLaterPublication(owner, old, next);
+    const earlier = active and job.has_work != 0;
+    if (earlier) try owner.releaseExposure(next, true);
+    if (mixed) try owner.releaseExposure(second, true);
+    if (shared) {
+        const sibling = try owner.exposure(second.subject(), pair) orelse
+            return error.MissingAmbiguousCoverage;
+        try std.testing.expectEqual(2, sibling.unchecked);
+        try std.testing.expectEqual(old.first, sibling.first);
+        try std.testing.expectEqual(if (retired) @as(u64, 5) else 3, sibling.last);
+    }
+    try std.testing.expectEqual(copied, (try owner.replayCopies(job)) != null);
+    if (!earlier and !copied and !retired) {
+        const rest = try owner.otherUnchecked(job) orelse return error.MissingOwnReplay;
+        try std.testing.expectEqual(next.revision, rest.last);
+        try std.testing.expectEqual(@as(u64, if (shared) 3 else 1), rest.count);
+    }
+    try owner.releaseExposure(job, agreed);
+    if (active and !earlier) try owner.releaseExposure(next, true);
+    const remaining: u64 = @as(u64, @intFromBool(!active)) + @intFromBool(!agreed);
+    const kept = (try owner.exposure(next.subject(), pair)).?;
+    try std.testing.expectEqual(remaining + @as(u64, if (shared) 2 else 0), kept.unchecked);
+    try std.testing.expect(kept.inherited <= kept.unchecked);
+    if (copied) {
+        const root = (try owner.exposure(job.subject(), pair)).?;
+        try std.testing.expectEqual(@as(u64, @intFromBool(!agreed)), root.unchecked);
+        if (remaining == 1)
+            try std.testing.expectEqual(if (active) job.revision else 10, kept.first);
+    }
+    if (mixed) {
+        const other = (try owner.exposure(second.subject(), pair)).?;
+        try std.testing.expectEqual(0, other.unchecked);
+    }
+    if (shared) {
+        try owner.importFence(pair, .{ .issuer = 7, .sequence = 1, .step = 1, .field = 2 });
+        const sibling = (try owner.exposure(second.subject(), pair)).?;
+        try std.testing.expectEqual(1, sibling.suspect);
+        try std.testing.expectEqual(2, sibling.unchecked);
+        try std.testing.expectEqual(old.first, sibling.first);
+        try std.testing.expectEqual(if (retired) @as(u64, 5) else 3, sibling.last);
+    }
+}
+
+fn trackLaterPublication(
+    owner: *certification.Owner,
+    old: certification.Exposure,
+    next: certification.Job,
+) !void {
+    var later: certification.ExposureWindow = .{ .fixed = .{
+        .first = old.first,
+        .last = old.last,
+        .count = old.unchecked,
+    } };
+    try later.track(next.key, next.revision);
+    try keepPublication(owner, next);
+    const tag = [1]u8{@intCast(old.has_work)};
+    const key = old.task ++ tag ++ old.work ++ std.mem.asBytes(&old.pair).*;
+    try owner.namespace.store.putCertification(
+        @backingInt(certification.Kind.exposure_window),
+        &key,
+        std.mem.asBytes(&later),
+    );
 }
 
 fn checkOverlap(

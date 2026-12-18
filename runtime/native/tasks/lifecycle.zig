@@ -518,6 +518,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .realization_revision = value.realization_revision,
                 .driver = .{ .root = root },
             });
+            errdefer endActive(self, .discard) catch self.namespace.fence();
             if (dropped != null and fenced) try root.carryDropped(operation.omission.?);
             try root.begin(.{ .control = control.value, .quantum = operation.guest_quantum });
             self.active.?.root_control = root_control;
