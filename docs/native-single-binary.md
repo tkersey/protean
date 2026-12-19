@@ -1057,15 +1057,16 @@ construction/reuse, and independently altered archives. No paid model calls run.
 Required verification is the essential set run by `zig build qualify`. It
 includes TigerStyle, `check-protean` and `check-native-https`, the packaged
 product's smoke and placement checks, and the direct x86-64 product on Linux. An
-independent downstream build must match the product's identity. The realization
-groups run the native owner, adaptive and crash-recovery suites with
-`-Dtest-realization=direct` and `lockstep`, and the product's placement check
-launched on `direct`. CI builds each product and test executable once in its
-build stage and runs the downloaded builds in its run stage; see
-[CI](../.github/CI.md). On the core default,
-`check-native`, `check-native-owner`, the workspace suites,
-`check-workspace-semantics` and `check-recurrence-driver` remain diagnostics.
-They do not gate a candidate.
+independent downstream build must match the product's identity. Hosted core lanes run
+the complete native task-owner and general workspace suites. The direct and
+lockstep groups run realization-specific owner laws and certification plus
+crash recovery. The placement check also launches the product on direct.
+CI builds each product and test executable once in its build stage and runs
+the downloaded builds in its run stage. See [CI](../.github/CI.md).
+
+On core, the adaptive, projection and support owner suites and crash recovery
+remain local diagnostics, as do `check-workspace-semantics` and
+`check-recurrence-driver`.
 
 `check-native-recovery-crash`, included in `check-native`, kills the owner process
 at 16 original-acquisition and receipt-lookup boundaries. Two fresh processes

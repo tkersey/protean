@@ -549,9 +549,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.rechecks.deinit(self.allocator, self.recordingHost());
             self.runtime_cache.release(self.recordingHost());
             if (self.certifier) |owner| {
+                defer {
+                    self.allocator.destroy(owner);
+                    self.certifier = null;
+                }
                 try owner.deinit();
-                self.allocator.destroy(owner);
-                self.certifier = null;
             }
             if (self.owns_roots) try self.roots.close();
             self.runnable.deinit(self.allocator);

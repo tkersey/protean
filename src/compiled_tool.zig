@@ -159,7 +159,7 @@ fn linkInternal(
         .arena = linked.arena,
         .program = linked.program,
         .flow = linked.flow,
-        .hints = &.{},
+        .hints = linked.image().hints,
     };
 }
 

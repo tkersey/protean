@@ -18,6 +18,7 @@ const WorkspaceAdmission = task_types.WorkspaceAdmission;
 const name = task_types.name;
 const operation = task_types.operation;
 const same = task_types.same;
+const CutKey = struct { kind: state.RecordKind, id: state.Digest };
 const Published = struct { cut: state.CutRecord, execution: u64 = 0 };
 
 fn eventSubjectId(
@@ -115,7 +116,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer replies.deinit();
             var residuals: std.AutoHashMap(state.Digest, state.ResidualPublication) = .init(a);
             defer residuals.deinit();
-            var cuts: std.AutoHashMap(state.Digest, Published) = .init(a);
+            var cuts: std.AutoHashMap(CutKey, Published) = .init(a);
             defer cuts.deinit();
             var validation: PublicationValidation = .{
                 .service = self,
@@ -156,7 +157,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 admissions: *std.AutoHashMap(u64, WorkspaceAdmission),
                 replies: *std.AutoHashMap(state.Digest, void),
                 residuals: *std.AutoHashMap(state.Digest, state.ResidualPublication),
-                cuts: *std.AutoHashMap(state.Digest, Published),
+                cuts: *std.AutoHashMap(CutKey, Published),
                 executable: ?state.Digest = null,
                 origins: []const state.Origin = &.{},
                 latest_build: ?state.Reference = null,
@@ -448,7 +449,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     command: ?workspace.PublicationCommand,
                     item: state.CutPublication,
                 ) !void {
-                    try requireArchiveRecord(validation.records, .controller_succession, item.id);
+                    const key: CutKey = .{ .kind = .controller_succession, .id = item.id };
+                    try requireArchiveRecord(validation.records, key.kind, key.id);
                     if (!same(event_value.data.bytes, succession_cut)) return error.InvalidArchive;
                     const a = validation.a;
                     const bytes = try store(validation.service).object(a, item.observation, null);
@@ -459,7 +461,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         !contracts.eql(row.task, validation.parent.id)) return error.InvalidArchive;
                     const after = row.cut orelse return error.InvalidArchive;
                     try validation.recorded(after.executable);
-                    const last = if (validation.cuts.get(item.id)) |held| held.cut else null;
+                    const last = if (validation.cuts.get(key)) |held| held.cut else null;
                     _ = try Refusals.cutPublished(
                         validation.service,
                         a,
@@ -470,7 +472,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         try lifts(command),
                         null,
                     );
-                    try validation.cuts.put(item.id, .{ .cut = after });
+                    try validation.cuts.put(key, .{ .cut = after });
                 }
                 fn rootCheckpoint(validation: *@This(), seq: u64) !state.Digest {
                     if (validation.root_history.cut) |held| return held.checkpoint;
@@ -505,7 +507,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     command: ?workspace.PublicationCommand,
                     item: state.CutPublication,
                 ) !void {
-                    try requireArchiveRecord(validation.records, .root_operation, item.id);
+                    const key: CutKey = .{ .kind = .root_operation, .id = item.id };
+                    try requireArchiveRecord(validation.records, key.kind, key.id);
                     if (!same(event_value.data.bytes, root_cut)) return error.InvalidArchive;
                     const a = validation.a;
                     const bytes = try store(validation.service).object(a, item.observation, null);
@@ -528,7 +531,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     at.controller_runtime = runtime.runtime;
                     at.realization_revision = runtime.realization_revision;
                     const turn: turn_verdict.Turn = .{ .root = row };
-                    const last = lastCut(validation.cuts.get(item.id), row.execution_revision);
+                    const last = lastCut(validation.cuts.get(key), row.execution_revision);
                     const moment =
                         try Refusals.cutAdmitted(service, a, at, turn, last, after, lift);
                     if (moment == .refusal and row.pending == null and parent.event_floor == 1 and
@@ -543,7 +546,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     }
                     const published: Published =
                         .{ .cut = after, .execution = row.execution_revision };
-                    try validation.cuts.put(item.id, published);
+                    try validation.cuts.put(key, published);
                 }
                 fn lastCut(published: ?Published, execution: u64) ?state.CutRecord {
                     const held = published orelse return null;
@@ -704,7 +707,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 validation.parent.id,
                             );
                             defer succession.deinit();
-                            const published = validation.cuts.get(row.id);
+                            const key: CutKey = .{ .kind = row.kind, .id = row.id };
+                            const published = validation.cuts.get(key);
                             const last = if (published) |held| held.cut else null;
                             if (!contracts.eql(succession.value.cut, last))
                                 return error.InvalidArchive;
@@ -720,7 +724,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             );
                             defer root.deinit();
                             const value = &root.value;
-                            const published = validation.cuts.get(row.id);
+                            const key: CutKey = .{ .kind = row.kind, .id = row.id };
+                            const published = validation.cuts.get(key);
                             const last = lastCut(published, value.execution_revision);
                             const parent = validation.parent;
                             const turn: turn_verdict.Turn = .{ .root = value };

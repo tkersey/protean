@@ -152,7 +152,7 @@ pub fn clear(self: *Self, a: std.mem.Allocator, host: *kosmos.Host) void {
 
 pub fn deinit(self: *Self, a: std.mem.Allocator, host: *kosmos.Host) void {
     self.clear(a, host);
-    self.jobs.deinit(a);
+    self.jobs.clearAndFree(a);
 }
 
 fn release(a: std.mem.Allocator, host: *kosmos.Host, job: Recheck) void {

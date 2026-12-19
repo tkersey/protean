@@ -23,9 +23,10 @@ replaced a single limit of 600 seconds on the whole workflow. The independent
 downstream build compiles the LLVM product a second time, and that compile took
 330 seconds on the fastest hosted CPU and more than its 480-second limit on the
 slowest, so the workflow failed whenever the slowest runner took the
-downstream lane. Each job also has its own timeout, 15 minutes for a build and
-10 minutes for a run. The qualification runner enforces a separate deadline
-of 900 seconds for a build and 600 seconds for a run.
+downstream lane. Run jobs time out after 10 minutes, with a separate 600-second
+deadline in the qualification runner. Build jobs default to a 15-minute timeout
+and a 900-second runner deadline. The native and promotion builds have longer
+budgets, listed below.
 
 On 2026-12-05 the owner gave the promotion-proof build its own budget, 5,400
 seconds, and, once the product compile alone proved longer than the build

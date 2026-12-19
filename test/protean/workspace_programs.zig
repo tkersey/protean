@@ -20570,6 +20570,7 @@ fn reconstructionExecution(fixture: anytype) !bool {
         if (try reconstructionInvalidOffer(fixture, frame, &current)) return true;
         if (try reconstructionBootHold(fixture, frame, &current)) return true;
         if (try reconstructionBootResume(fixture, frame, &current)) return true;
+        if (try ControllerCutReplay.beforePump(fixture, frame, &current)) continue;
         if (try s6cBootCell(fixture, frame, &current)) return true;
         if (try s6eBootCell(fixture, frame, &current)) return true;
         if (try reconstructionBootRefused(fixture, frame, &current)) return true;
@@ -20579,6 +20580,7 @@ fn reconstructionExecution(fixture: anytype) !bool {
         if (try reconstructionEpochAdvance(fixture, frame, &current)) return true;
         if (try reconstructionTerminalCleanup(fixture, frame, &current)) break;
         const step = try reconstructionPump(fixture, frame, &current);
+        ControllerCutReplay.afterPump(fixture);
         if (fixture.progress.residual_refused) return true;
         if (step != .work) continue;
         const work = step.work;
@@ -22985,7 +22987,7 @@ fn reconstructionOperatorCommand(
         "adoption",
         try native.values.toJson(contracts.workspace.Adoption, fixture.scratch, command),
     );
-    const adoption_result = try client.call(fixture.scratch, .@"task.adopt", params);
+    const adoption_result = try ControllerCutReplay.adopt(fixture, &client, params);
     try std.testing.expect(!adoption_result.object.get("replayed").?.bool);
     return params;
 }
@@ -29287,4 +29289,97 @@ test "workspace commands release guard dependencies on a failed attempt write" {
             try workspaceRetention(fixture, .{ .guarded = true });
         }
     }.run);
+}
+
+const ControllerCutReplay = struct {
+    const Order = enum { root_only, boot_then_root, root_then_boot };
+    const busy: S6cFault = .{ .err = error.Busy, .drops = false, .expect = .transient };
+    const boot: S6cCell = .{ .subject = .boot, .site = .publish, .fault = busy };
+    const root: S6cCell = .{ .subject = .root, .site = .advance, .fault = busy };
+
+    var order: ?Order = null;
+    var shared: bool = false;
+    var next_id: ?[32]u8 = null;
+
+    fn draw(userdata: ?*anyopaque, bytes: []u8) std.Io.RandomSecureError!void {
+        if (next_id) |id| {
+            if (bytes.len == id.len) {
+                @memcpy(bytes, &id);
+                next_id = null;
+                return;
+            }
+        }
+        return std.testing.io.vtable.randomSecure(userdata, bytes);
+    }
+
+    fn adopt(fixture: anytype, client: anytype, params: native.json.Value) !native.json.Value {
+        const a = fixture.scratch;
+        if (order == null) return client.call(a, .@"task.adopt", params);
+        var id = native.testing.state.controllerExecutionIdentity(fixture.task);
+        if (!shared) id[0] ^= 1;
+        next_id = id;
+        defer next_id = null;
+        const service = fixture.service;
+        const io = service.io;
+        var table = io.vtable.*;
+        table.randomSecure = draw;
+        service.io.vtable = &table;
+        defer service.io = io;
+        const result = try client.call(a, .@"task.adopt", params);
+        var task = try service.task(a, fixture.task);
+        defer task.deinit();
+        try std.testing.expectEqual(id, task.value.controller_succession.?);
+        return result;
+    }
+
+    fn beforePump(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
+        const selected = order orelse return false;
+        if (s6c_cell != null) return false;
+        if (selected == .boot_then_root and current.value.controller_succession != null) {
+            s6c_cell = boot;
+            defer s6c_cell = null;
+            return s6cBootCell(fixture, frame, current);
+        }
+        if (current.value.controller_epoch != 1) return false;
+        const row = try reconstructionRecord(
+            native.testing.state.ControllerSuccession,
+            fixture,
+            frame,
+            "controller_succession",
+            fixture.progress.first_succession.?,
+        );
+        try std.testing.expectEqual(.activated, row.phase);
+        try std.testing.expectEqual(selected == .boot_then_root, row.cut != null);
+        try fixture.service.validateWorkspace(frame, fixture.task);
+        s6c_cell = root;
+        return false;
+    }
+
+    fn afterPump(fixture: anytype) void {
+        if (order != .root_then_boot or !fixture.progress.residual_refused) return;
+        fixture.progress.residual_refused = false;
+        if (runnableUntil(fixture.service, fixture.task)) |until| until.* = 0;
+        s6c_cell = boot;
+    }
+
+    fn run(selected: Order, shared_id: bool) !void {
+        order = selected;
+        defer order = null;
+        shared = shared_id;
+        s6c_cell = if (selected == .root_then_boot) root else null;
+        defer s6c_cell = null;
+        defer native.evaluator.kosmosRefusals().* = .{};
+        try reconstructionContinuity(null, .operator);
+        const last = s6c_cell orelse return error.MissingCut;
+        try std.testing.expect(last.reached);
+        const expected: S6cSubject = if (selected == .root_then_boot) .boot else .root;
+        try std.testing.expectEqual(expected, last.subject);
+    }
+};
+
+test "workspace commands replay controller cuts by record kind and id" {
+    for ([_]ControllerCutReplay.Order{ .root_only, .boot_then_root, .root_then_boot }) |order| {
+        try ControllerCutReplay.run(order, false);
+        try ControllerCutReplay.run(order, true);
+    }
 }

@@ -179,8 +179,7 @@ fn emitProgram(comptime definition: type, a: std.mem.Allocator, compilation: Com
         .objective = compilation.objective,
     } });
     defer compiled.deinit();
-    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.image()));
-    _ = try horos.data.program_image.encode(a, compiled.image(), image);
+    const image = try compiled.encode(a);
     return .{ .image = image };
 }
 
@@ -225,7 +224,7 @@ pub fn write(comptime definition: type, comptime types: type, init: std.process.
         .program_sha256 = try digest(a, image),
         .program_identity = try a.dupe(
             u8,
-            &std.fmt.bytesToHex(try horos.data.program_image.identity(a, compiled.image()), .lower),
+            &std.fmt.bytesToHex(compiled.identity, .lower),
         ),
         .client_mapping = json_schema.client_mapping,
         .input = try schema(types.Input, a, types.input_schema_id),

@@ -5036,6 +5036,15 @@ const Owned = struct {
     }
 
     pub fn service(self: *Owned, namespace: *native.Namespace) !OwnerService {
+        const roots = try self.launches.core(self.parent, self.application.image);
+        return self.serviceRoots(namespace, roots);
+    }
+
+    fn serviceRoots(
+        self: *Owned,
+        namespace: *native.Namespace,
+        roots: ?*evaluator.Roots,
+    ) !OwnerService {
         return OwnerService.init(
             self.parent,
             std.testing.io,
@@ -5049,7 +5058,7 @@ const Owned = struct {
                 .bytes = "certification-profile",
                 .authority = .{ .grants = &.{}, .principal = "test", .tenant = "test" },
                 .certification_hold = false,
-                .roots = try self.launches.core(self.parent, self.application.image),
+                .roots = roots,
             },
         );
     }
@@ -14656,6 +14665,15 @@ test "native_certification. later fixed use does not replace a credited fork use
 }
 
 fn recordForkRevision(owner: *certification.Owner, task: [16]u8, revision: u64) !void {
+    return recordForkClocks(owner, task, revision, @max(7, revision));
+}
+
+fn recordForkClocks(
+    owner: *certification.Owner,
+    task: [16]u8,
+    revision: u64,
+    residual: u64,
+) !void {
     const State = native.testing.state;
     const store = &owner.namespace.store;
     const object = try store.putObject("fork");
@@ -14672,7 +14690,7 @@ fn recordForkRevision(owner: *certification.Owner, task: [16]u8, revision: u64) 
         .execution_revision = revision,
     };
     var current = initial;
-    current.execution_revision = @max(7, revision);
+    current.execution_revision = residual;
     try store.createRecord(
         State.ControllerResidual,
         "controller_residual",
@@ -17195,4 +17213,302 @@ test "native_certification. recovered root publication keeps the first covering 
     try recoveredWitness(false, false, true, false);
     try recoveredWitness(false, true, false, true);
     try recoveredWitness(true, false, false, true);
+}
+
+const CloseFailure = enum { none, reserve, settlement };
+
+const CloseAllocators = struct {
+    service: std.testing.FailingAllocator = .init(std.testing.allocator, .{}),
+    storage: std.testing.FailingAllocator = .init(std.testing.allocator, .{}),
+
+    threadlocal var pending: *CloseAllocators = undefined;
+
+    fn exhaust(a: *std.testing.FailingAllocator) void {
+        a.has_induced_failure = false;
+        a.fail_index = a.alloc_index;
+    }
+
+    fn restore(self: *CloseAllocators) void {
+        self.service.fail_index = std.math.maxInt(usize);
+        self.storage.fail_index = std.math.maxInt(usize);
+    }
+
+    fn select(_: *@FieldType(native.Namespace, "store"), transition: []const u8) !void {
+        if (!std.mem.eql(u8, transition, "certification.selection")) return;
+        exhaust(&pending.service);
+        exhaust(&pending.storage);
+    }
+
+    fn hold(
+        self: *CloseAllocators,
+        service: *OwnerService,
+        owned: *Owned,
+        scratch: std.mem.Allocator,
+    ) !certification.Key {
+        const owner = service.certifier.?;
+        const namespace = service.namespace;
+        const started = try warmAdaptiveWork(service, owned, scratch);
+        for (0..32) |_| {
+            owner.frozen = owner.now() + 1000 * slice_charge;
+            const work = try s6cWork(service, scratch, started);
+            try std.testing.expectEqual(0, namespace.refusals.entries.capacity);
+            pending = self;
+            namespace.store.observe_transition = select;
+            const result = s6cPumpQuantum(service, scratch, work, 1);
+            namespace.store.observe_transition = null;
+            self.restore();
+            if (!self.service.has_induced_failure) {
+                try result;
+                const held = try s6cWork(service, scratch, started);
+                try std.testing.expect(!held.terminal());
+                if (held.outer_operation != null)
+                    try s6cPumpQuantum(service, scratch, held, 1048576);
+                _ = try drain(service);
+                continue;
+            }
+            try std.testing.expectError(error.OutOfMemory, result);
+            try std.testing.expect(self.storage.has_induced_failure);
+            try std.testing.expect(!namespace.store.fenced);
+            const chosen = try owner.selection(started.task) orelse return error.MissingSelection;
+            try std.testing.expectEqual(started.work, chosen.work);
+            const key = chosen.key.toKey();
+            const active = service.active orelse return error.MissingResident;
+            try std.testing.expect(active.turn == null and active.root_control == null);
+            try std.testing.expectEqual(key, active.driver.work.custodyKey().?);
+            try std.testing.expect(namespace.custody.contains(.{ key.issuer, key.sequence }));
+            try std.testing.expectEqual(0, namespace.refusals.count);
+            return key;
+        }
+        return error.NoAdaptiveSelection;
+    }
+};
+
+fn retainCloseRecheck(service: *OwnerService, scratch: std.mem.Allocator) !void {
+    const a = service.allocator;
+    const active = service.active.?;
+    const work = try s6cWork(service, scratch, .{
+        .task = active.task,
+        .work = active.subject.work,
+    });
+    var program = try service.workspaceProgram(scratch, work.task, work.program);
+    defer program.deinit();
+    try service.rechecks.jobs.ensureUnusedCapacity(a, 1);
+    const executable = try service.prepareStoredProgram(scratch, program.value.description.image);
+    errdefer expectCleanup(service.recordingHost().releasePrepared(executable.prepared));
+    const initial = try service.namespace.store.object(a, work.input, null);
+    errdefer a.free(initial);
+    service.rechecks.jobs.appendAssumeCapacity(.{
+        .key = work.id,
+        .prepared = executable.prepared,
+        .producer = executable.producer,
+        .restore = false,
+        .initial = initial,
+        .control = try contracts.encodeOwned(horos.data.invocation.Control, a, .none),
+        .quantum = 256,
+        .guest_work = work.guest_work,
+        .checkpoint = work.checkpoint,
+        .outcome = work.outcome,
+    });
+}
+
+fn closeAfterSelection(supplied: bool, retain_job: bool, failure: CloseFailure) !void {
+    var allocators: CloseAllocators = .{};
+    var owned: Owned = undefined;
+    try owned.init(allocators.service.allocator());
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var namespace = try native.Namespace.open(
+        allocators.storage.allocator(),
+        std.testing.io,
+        owned.path,
+    );
+    defer expectCleanup(namespace.close());
+    var service = if (supplied)
+        try owned.service(&namespace)
+    else
+        try owned.serviceRoots(&namespace, null);
+    const key = setup: {
+        errdefer expectCleanup(service.close(scratch));
+        try std.testing.expectEqual(!supplied, service.owns_roots);
+        const held = try allocators.hold(&service, &owned, scratch);
+        if (retain_job) try retainCloseRecheck(&service, scratch);
+        try std.testing.expectEqual(1, namespace.fences.borrowers.count());
+        break :setup held;
+    };
+    KeyEvents.start();
+    defer KeyEvents.stop();
+    if (failure != .none) {
+        const fault = if (failure == .reserve) &allocators.storage else &allocators.service;
+        CloseAllocators.exhaust(fault);
+        const result = service.close(scratch);
+        allocators.restore();
+        try std.testing.expectError(error.OutOfMemory, result);
+        try std.testing.expect(fault.has_induced_failure);
+        try std.testing.expect(namespace.store.fenced);
+        if (failure == .reserve) {
+            try std.testing.expectEqual(0, KeyEvents.entries.items.len);
+            try std.testing.expectEqual(1, namespace.fences.borrowers.count());
+            try std.testing.expect(service.certifier != null);
+        } else {
+            try KeyEvents.expect(&.{.surrender});
+            try std.testing.expectEqual(0, namespace.fences.borrowers.count());
+            if (service.certifier != null) return error.RetainedReleasedCertifier;
+            try std.testing.expectEqual(0, service.rechecks.jobs.capacity);
+            try std.testing.expectEqual(0, service.rechecks.jobs.items.len);
+        }
+    }
+    try service.close(scratch);
+    try KeyEvents.expect(&.{.surrender});
+    try std.testing.expectEqual(key, KeyEvents.entries.items[0].key);
+    try std.testing.expectEqual(0, namespace.fences.borrowers.count());
+    try std.testing.expectEqual(0, namespace.refusals.count);
+    try std.testing.expect(namespace.refusals.owners == null);
+    try std.testing.expect(!namespace.custody.contains(.{ key.issuer, key.sequence }));
+    try std.testing.expectEqual(failure != .none, namespace.store.fenced);
+}
+
+test "native_certification. close retries after surrender fails before or during settlement" {
+    try closeAfterSelection(true, false, .none);
+    try closeAfterSelection(false, true, .reserve);
+    try closeAfterSelection(true, true, .settlement);
+    try closeAfterSelection(false, false, .settlement);
+}
+
+fn rootAt(owner: *certification.Owner, task: [16]u8, epoch: u64, revision: u64) !void {
+    const store = &owner.namespace.store;
+    var held = try store.decodedTask(std.testing.allocator, task);
+    defer held.deinit();
+    var parent = held.value;
+    parent.controller_epoch = epoch;
+    parent.execution_revision = revision;
+    parent.revision += 1;
+    try store.putTask(parent, held.value.revision);
+}
+
+fn zeroWorkAt(owner: *certification.Owner, task: [16]u8, revision: u64) !void {
+    const store = &owner.namespace.store;
+    const ref = try store.putObject("work");
+    const work: native.workspace.Work = .{
+        .task = task,
+        .id = @splat(0),
+        .program = @splat(1),
+        .input = ref,
+        .checkpoint = ref,
+        .outcome = ref,
+        .outcome_kind = .requested,
+        .execution_revision = revision,
+        .control_revision = 1,
+        .schedule = .parked,
+        .event_watermark = 1,
+        .policy = .{},
+    };
+    try store.createRecord(native.workspace.Work, "workspace_work", work.id, task, work);
+}
+
+const ClockCase = enum { crowded, distinct, later, imported };
+
+fn workspaceClocks(mode: ClockCase, work: bool, keyed: bool, agree: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("workspace-clocks");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const job = ForkHistory.jobAt(task, 2, work);
+    const pair = job.pair.toPair();
+    const peer = ForkHistory.jobAt(task, 1, !work).subject();
+    const later = mode == .later or mode == .distinct;
+    const last: u64 = if (later) 3 else 1;
+    const high: u64 = if (mode == .later) 2 else 3;
+    try rootAt(owner, task, 0, if (!work) high else 3);
+    try zeroWorkAt(owner, task, if (work) high else 3);
+    if (mode == .imported) try recordForkImport(owner, task);
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    var row = writer.row(work, if (keyed) 3 else 2, &.{ 1, last });
+    row.inherited = 0;
+    row.suspect = 1;
+    row.witness = .{ .issuer = 2, .sequence = 3, .field = 1, .step = 1 };
+    var window: certification.ExposureWindow = .{
+        .fixed = .{ .count = 2, .first = 1, .last = last },
+    };
+    if (keyed) {
+        try retainForkJob(owner, &window, job);
+        row.unchecked += 1;
+        row.last = @max(last, job.revision);
+    }
+    try owner.putExposure(job.subject(), pair, row);
+    if (keyed) try writeTaggedFork(owner, row, window);
+    const mixed = mode == .crowded or mode == .later;
+    try std.testing.expectEqual(mixed, try owner.suspected(peer));
+    if (!mixed) {
+        try std.testing.expect(try owner.exposure(peer, pair) == null);
+        return;
+    }
+    ledger.add(1, .both, null);
+    ledger.add(last, .both, null);
+    if (keyed) ledger.add(job.revision, if (work) .work else .root, job);
+    try ledger.check(owner, job);
+    const recovered = (try owner.exposure(peer, pair)).?;
+    try std.testing.expectEqualDeep(row.witness, recovered.witness);
+    try owner.putExposure(peer, pair, recovered);
+    if (keyed) try ledger.settle(owner, agree, false);
+    try ledger.check(owner, job);
+}
+
+test "native_certification. a promoted fixed range must fit its workspace or root clock" {
+    for ([_]bool{ false, true }) |work| {
+        try workspaceClocks(.distinct, work, false, true);
+        try workspaceClocks(.imported, work, true, true);
+        try workspaceClocks(.crowded, work, false, true);
+        try workspaceClocks(.crowded, work, true, false);
+        try workspaceClocks(.later, work, true, true);
+    }
+}
+
+fn residualClocks(advanced: bool, extra: bool, checked: bool, migrate_work: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("residual-clocks");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try rootAt(owner, task, 1, 7);
+    try recordForkClocks(owner, task, 3, if (advanced) 6 else 3);
+    if (extra) try zeroWorkAt(owner, task, 7);
+    const job = ForkHistory.jobAt(task, 6, true);
+    const pair = job.pair.toPair();
+    const parent: certification.Subject = .{ .task = task };
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    var row = writer.row(true, if (checked) 4 else 2, &.{6});
+    row.suspect = 1;
+    row.witness = .{ .issuer = 2, .sequence = 3, .field = 1, .step = 1 };
+    try owner.putExposure(job.subject(), pair, row);
+    const mixed = !advanced and !extra;
+    try std.testing.expectEqual(mixed, try owner.suspected(parent));
+    if (!mixed) {
+        try std.testing.expect(try owner.exposure(parent, pair) == null);
+        return;
+    }
+    ledger.add(6, .both, null);
+    try ledger.check(owner, job);
+    const root = (try owner.exposure(parent, pair)).?;
+    try std.testing.expectEqualDeep(row.witness, root.witness);
+    const subject = if (migrate_work) job.subject() else parent;
+    try owner.putExposure(subject, pair, (try owner.exposure(subject, pair)).?);
+    try ledger.check(owner, job);
+}
+
+test "native_certification. post-activation fixed coverage outlives a stationary residual" {
+    try residualClocks(true, false, false, false);
+    try residualClocks(false, true, false, false);
+    try residualClocks(false, false, false, true);
+    try residualClocks(false, false, true, false);
 }
