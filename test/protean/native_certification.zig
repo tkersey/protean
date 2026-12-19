@@ -15582,8 +15582,9 @@ const ForkHistory = enum {
             copy: certification.Exposure,
         ) !void {
             try recordForkRevision(self.owner, self.task, cut);
-            const first = self.ledger.items[0].key.?;
-            if (active(self.legacy)) try oldWindow(self.owner, first, self.legacy);
+            if (active(self.legacy)) {
+                try oldWindow(self.owner, jobAt(self.task, 1, false), self.legacy);
+            }
             try writeTaggedFork(self.owner, source, if (active(self.root)) self.root else null);
             try writeTaggedFork(self.owner, copy, if (active(self.work)) self.work else null);
         }
@@ -16206,4 +16207,101 @@ fn abandonedStage(failure: native.kosmos.Error) !void {
 
 test "native_certification. abandoning a refused cancellation retires its held request" {
     try abandonedStage(error.Busy);
+}
+
+fn rewrittenFork(keyed: bool, retained: bool, agree: bool, reverse: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("rewritten-fork");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    try held.namespace.store.begin();
+    defer held.namespace.store.rollback();
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    if (retained) try writer.keep(&writer.work, 2, true, .work);
+    if (keyed) {
+        try writer.keep(&writer.root, 3, false, .both);
+    } else {
+        writer.root.fixed.add(3);
+        ledger.add(3, .both, null);
+    }
+    if (retained) try writer.keep(&writer.work, 4, true, .work);
+    try writer.keep(&writer.root, 5, false, .root);
+    var copy = writer.row(true, if (retained) 2 else 1, if (retained) &.{ 2, 4 } else &.{});
+    copy.inherited = 1;
+    try writer.write(3, writer.row(false, 2, &.{ 3, 5 }), copy);
+    try ledger.settle(owner, agree, reverse);
+}
+
+test "native_certification. later root publications preserve overwritten activation links" {
+    try rewrittenFork(true, true, true, false);
+    try rewrittenFork(true, false, false, true);
+}
+
+test "native_certification. a credited target retains the earlier fixed root publication" {
+    try rewrittenFork(false, false, true, false);
+    try rewrittenFork(false, true, false, true);
+}
+
+fn reciprocalFork(zero: bool, pending: bool, agree: bool, coincident: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("reciprocal-fork");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    try held.namespace.store.begin();
+    defer held.namespace.store.rollback();
+    const work: [32]u8 = @splat(if (zero) 0 else 17);
+    var job = ForkHistory.jobAt(task, if (coincident) 1 else 2, true);
+    job.work = work;
+    const root = certification.Subject{ .task = task };
+    const pair = job.pair.toPair();
+    var row = certification.Exposure{
+        .task = task,
+        .pair = job.pair,
+        .uses = 1,
+        .unchecked = 1,
+        .first = 1,
+        .last = 1,
+    };
+    try writeTaggedFork(owner, row, null);
+    row.has_work = 1;
+    row.work = work;
+    row.first = job.revision;
+    row.last = job.revision;
+    var window = certification.ExposureWindow{ .fixed = .{} };
+    if (pending) try retainForkJob(owner, &window, job);
+    try writeTaggedFork(owner, row, if (pending) window else null);
+    try owner.activateController(task, work, work);
+    for ([_]certification.Subject{ root, job.subject() }) |subject| {
+        const value = (try owner.exposure(subject, pair)).?;
+        try std.testing.expectEqual(2, value.uses);
+        try std.testing.expectEqual(2, value.unchecked);
+        try std.testing.expectEqual(1, value.first);
+        try std.testing.expectEqual(job.revision, value.last);
+        const keyed = pending and subject.work == null;
+        try std.testing.expectEqual(@intFromBool(!keyed), value.inherited);
+    }
+    if (pending) {
+        try std.testing.expect(try owner.replayCopies(job) != null);
+        try owner.releaseExposure(job, agree);
+    }
+    const left = (try owner.exposure(root, pair)).?;
+    const right = (try owner.exposure(job.subject(), pair)).?;
+    const expected: u64 = if (pending and agree) 1 else 2;
+    try std.testing.expectEqual(expected, left.unchecked);
+    try std.testing.expectEqual(expected, right.unchecked);
+    const common = try certification.Owner.archiveOverlap(&owner.namespace.store, left);
+    try std.testing.expectEqual(if (zero) expected else 0, common);
+}
+
+test "native_certification. one digest for boot and residual preserves the original windows" {
+    try reciprocalFork(false, true, true, false);
+    try reciprocalFork(false, false, false, true);
+}
+
+test "native_certification. reciprocal zero subjects retain distinct fixed uses and overlap" {
+    try reciprocalFork(true, false, false, false);
+    try reciprocalFork(true, true, false, true);
 }

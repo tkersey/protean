@@ -44,6 +44,7 @@ sed -i.bak 's/if (std.meta.eql(x, 1)) //' runtime/native/new.zig
 sed -i.bak '/explains b/d' runtime/native/new.zig
 rm runtime/native/new.zig.bak
 git commit --quiet -am raiser
+git config diff.noprefix true
 status=0
 bash "$check" HEAD~2 HEAD > report 2>&1 || status=$?
 expected='runtime/native/new.zig:5: added PublicationRefused raiser: return error.PublicationRefused;
@@ -103,6 +104,9 @@ printf 'fn w(row: anytype) void {\n    row.cut = null;\n}\n' > runtime/native/ta
 printf 'fn v(row: anytype) void {\n    row.cut = null;\n}\n' > runtime/native/tasks/a_validation.zig
 git add -A
 git commit --quiet -m writers
+git config diff.noprefix false
+git config diff.dstPrefix destination/
+git config diff.srcPrefix source/
 status=0
 bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
 expected='runtime/native/tasks/writes.zig:4: added refusal writer: row.cut = null;

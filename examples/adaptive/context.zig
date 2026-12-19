@@ -579,7 +579,7 @@ fn prepare(ctx: native.registry.ProjectionContext, bytes: []const u8) ![]u8 {
     return (try renderPreparation(ctx, bytes)).bytes;
 }
 
-const RenderedPreparation = struct { bytes: []u8, unavailable: ?anyerror };
+const RenderedPreparation = struct { bytes: []u8, retry: ?anyerror };
 
 fn renderPreparation(
     ctx: native.registry.ProjectionContext,
@@ -587,16 +587,16 @@ fn renderPreparation(
 ) !RenderedPreparation {
     var input = try contracts.decodeOwned(t.Preparation, ctx.allocator, bytes);
     defer input.deinit();
-    var unavailable: ?anyerror = null;
+    var retry: ?anyerror = null;
     const product = evaluate(ctx, input.value) catch |err| product: {
         const rejected = try preparationRejection(input.value, err);
-        if (rejected.result == .projection_rejected and
-            rejected.result.projection_rejected.code == .unavailable) unavailable = err;
+        if (err == error.Capacity or (rejected.result == .projection_rejected and
+            rejected.result.projection_rejected.code == .unavailable)) retry = err;
         break :product rejected;
     };
     return .{
         .bytes = try contracts.encodeOwned(Product, ctx.allocator, product),
-        .unavailable = unavailable,
+        .retry = retry,
     };
 }
 
@@ -664,7 +664,7 @@ fn interpret(
     const rendered = try renderPreparation(ctx, request);
     defer ctx.allocator.free(rendered.bytes);
     if (!equal(rendered.bytes, prepared))
-        return if (rendered.unavailable) |failure| failure else .refused;
+        return if (rendered.retry) |failure| failure else .refused;
     var product = try contracts.decodeOwned(Product, ctx.allocator, prepared);
     defer product.deinit();
     const objects = try ctx.allocator.alloc(

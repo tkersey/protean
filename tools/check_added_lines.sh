@@ -9,7 +9,7 @@ fi
 base=$(git rev-parse --verify "$1^{tree}")
 head=$(git rev-parse --verify "$2^{commit}")
 
-git diff -U0 --no-color --no-ext-diff --no-renames "$base" "$head" -- '*.zig' | awk '
+git diff --default-prefix -U0 --no-color --no-ext-diff --no-renames "$base" "$head" -- '*.zig' | awk '
     function trim(text) {
         sub(/^[ \t]+/, "", text)
         sub(/[ \t]+$/, "", text)

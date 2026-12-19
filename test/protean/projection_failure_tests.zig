@@ -196,6 +196,46 @@ const MissingView = struct {
         return self.original.prepare(ctx, bytes);
     }
 
+    const Limited = struct {
+        original: native.registry.ReadView,
+        reads: usize = 0,
+
+        fn read(source: *anyopaque, a: std.mem.Allocator, ref: ns.Reference, limit: usize) ![]u8 {
+            const probe: *Limited = @ptrCast(@alignCast(source));
+            const fault = active orelse return error.MissingFaultFixture;
+            const db = fault.fixture.namespace.store.database;
+            const saved = try db.blobLimit();
+            try db.limitLength(1);
+            defer cleanup("restore SQLite capacity", db.limitLength(@intCast(saved)));
+            probe.reads += 1;
+            return probe.original.object(a, ref, limit);
+        }
+    };
+
+    fn capacity(
+        self: *MissingView,
+        ctx: native.registry.ProjectionContext,
+        request: []const u8,
+        ready: []const u8,
+        capture: []const u8,
+    ) !void {
+        var probe = Limited{ .original = ctx.objects };
+        var limited = ctx;
+        limited.objects.source = &probe;
+        limited.objects.read_object = Limited.read;
+        try std.testing.expectError(
+            error.Capacity,
+            self.original.interpret(limited, request, ready, capture),
+        );
+        try std.testing.expect(probe.reads != 0);
+        try std.testing.expect((try self.original.interpret(
+            ctx,
+            request,
+            ready,
+            capture,
+        )) == .accepted);
+    }
+
     fn interpret(
         ctx: native.registry.ProjectionContext,
         request: []const u8,
@@ -204,9 +244,7 @@ const MissingView = struct {
     ) !native.registry.CaptureVerdict {
         const self = active orelse return error.MissingFaultFixture;
         const ready = try self.original.prepare(ctx, request);
-        const hidden = try self.hide(ctx, request);
-        defer if (hidden) self.restore();
-        if (hidden and !std.mem.eql(u8, ready, prepared)) {
+        if (!std.mem.eql(u8, ready, prepared)) {
             const f = self.fixture;
             const acquisition = try self.original.acquire(.{
                 .allocator = ctx.allocator,
@@ -217,12 +255,18 @@ const MissingView = struct {
                 .environment = f.profile.environment,
                 .checks = f.service.workChecks(),
             }, ready);
+            try self.capacity(ctx, request, ready, acquisition.captured);
+            try std.testing.expect(try self.hide(ctx, request));
+            defer self.restore();
             try std.testing.expectError(
                 error.ProjectionUnavailable,
                 self.original.interpret(ctx, request, ready, acquisition.captured),
             );
             self.unavailable_captures += 1;
+            return self.original.interpret(ctx, request, prepared, captured);
         }
+        const hidden = try self.hide(ctx, request);
+        defer if (hidden) self.restore();
         return self.original.interpret(ctx, request, prepared, captured);
     }
 
