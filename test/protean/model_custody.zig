@@ -212,8 +212,8 @@ test "observed model result preserves normalized provenance and typed recovery d
     var compiled = try horos.program.compile(allocator, module);
     defer compiled.deinit();
     const value: Input = .{ .request = template(&.{}, single), .offered = .{ true, false } };
-    try expectTemplateRequest(compiled.program, value);
-    var parked = try start(compiled.program, value);
+    try expectTemplateRequest(compiled.image(), value);
+    var parked = try start(compiled.image(), value);
     defer parked.deinit();
     try expectRequest(parked, value);
     const success = result(&.{
@@ -221,7 +221,7 @@ test "observed model result preserves normalized provenance and typed recovery d
         call(.choose, 42),
         .{ .message = .{ .role = .assistant, .content = .{ .bytes = "Keep this observation." } } },
     });
-    var observed = try finish(Observation, compiled.program, parked, success);
+    var observed = try finish(Observation, compiled.image(), parked, success);
     defer observed.deinit();
     try std.testing.expectEqual(42, observed.value.interpretation.accepted.choose.value);
     try expectNormalized(success, observed.value.normalized.result);
@@ -245,14 +245,14 @@ test "observed model result preserves normalized provenance and typed recovery d
         .{ .reply = .{ .unsupported_response = .invalid_utf8 }, .rejection = .unsupported },
     };
     for (cases) |case| {
-        var rejected = try finish(Observation, compiled.program, parked, case.reply);
+        var rejected = try finish(Observation, compiled.image(), parked, case.reply);
         defer rejected.deinit();
         try std.testing.expectEqual(case.rejection, rejected.value.interpretation.rejected);
         try expectNormalized(case.reply, rejected.value.normalized.result);
     }
 }
 
-fn expectTemplateRequest(program: data.activation.Program, compact: Input) !void {
+fn expectTemplateRequest(program: data.program_image.Image, compact: Input) !void {
     var full = compact;
     full.request.invocation.tools = P.allDeclarations();
     var complete = try start(program, full);
@@ -284,15 +284,11 @@ fn expectNormalized(expected: P.Result, actual: P.Result) !void {
     try std.testing.expectEqualSlices(u8, expected_bytes, actual_bytes);
 }
 
-fn start(program: data.activation.Program, value: Input) !kosmos.invocation.Outcome {
+fn start(program: data.program_image.Image, value: Input) !kosmos.invocation.Outcome {
     const bytes = try contracts.encodeOwned(Input, allocator, value);
     defer allocator.free(bytes);
-    const invocation_image_0 = try allocator.alloc(
-        u8,
-        try horos.data.program_image.encodedLength(program),
-    );
+    const invocation_image_0 = try horos.data.program_image.encodeAlloc(allocator, program);
     defer allocator.free(invocation_image_0);
-    _ = try horos.data.program_image.encode(allocator, program, invocation_image_0);
     return kosmos.invocation.invoke(allocator, .{
         .image = invocation_image_0,
         .instance = .{ .initial_args = bytes },
@@ -349,7 +345,7 @@ fn result(items: []const P.OutputItem) P.Result {
 
 fn resumeResult(
     comptime Result: type,
-    program: data.activation.Program,
+    program: data.program_image.Image,
     parked: kosmos.invocation.Outcome,
     reply: Result,
 ) !kosmos.invocation.Outcome {
@@ -377,12 +373,8 @@ fn resumeResult(
     const bytes = try allocator.alloc(u8, length);
     defer allocator.free(bytes);
     _ = try data.invocation.encode(data.invocation.Result, allocator, bound, bytes);
-    const invocation_image_1 = try allocator.alloc(
-        u8,
-        try horos.data.program_image.encodedLength(program),
-    );
+    const invocation_image_1 = try horos.data.program_image.encodeAlloc(allocator, program);
     defer allocator.free(invocation_image_1);
-    _ = try horos.data.program_image.encode(allocator, program, invocation_image_1);
     return kosmos.invocation.invoke(allocator, .{
         .image = invocation_image_1,
         .instance = .{ .state = parked.record.requested.state.? },
@@ -392,7 +384,7 @@ fn resumeResult(
 
 fn finish(
     comptime T: type,
-    program: data.activation.Program,
+    program: data.program_image.Image,
     parked: kosmos.invocation.Outcome,
     reply: P.Result,
 ) !contracts.Decoded(T) {
@@ -418,12 +410,8 @@ test "model responder derives held offers and preserves the complete semantic re
         const value: Input = .{ .request = template(&forged, single), .offered = offered };
         const bytes = try contracts.encodeOwned(Input, allocator, value);
         defer allocator.free(bytes);
-        const invocation_image_2 = try allocator.alloc(
-            u8,
-            try horos.data.program_image.encodedLength(compiled.program),
-        );
+        const invocation_image_2 = try compiled.encode(allocator);
         defer allocator.free(invocation_image_2);
-        _ = try horos.data.program_image.encode(allocator, compiled.program, invocation_image_2);
         var parked = try kosmos.invocation.invoke(allocator, .{
             .image = invocation_image_2,
             .instance = .{ .initial_args = bytes },
@@ -433,7 +421,7 @@ test "model responder derives held offers and preserves the complete semantic re
         @memset(bytes, 0xa5);
         try expectRequest(parked, value);
         const answer = call(if (offered[0]) .choose else .other, 42);
-        var observed = try finish(P.Interpretation, compiled.program, parked, result(&.{answer}));
+        var observed = try finish(P.Interpretation, compiled.image(), parked, result(&.{answer}));
         defer observed.deinit();
         try std.testing.expectEqual(42, if (offered[0])
             observed.value.accepted.choose.value
@@ -451,9 +439,9 @@ test "dynamic normalization bounds preserve reply-schema compatibility before mo
                 "maximum_output_items",    "maximum_call_id_bytes",     "maximum_name_bytes",
                 "maximum_arguments_bytes", "maximum_result_text_bytes",
             }) |field| {
-                try checkNormalizationField(compiled.program, field);
+                try checkNormalizationField(compiled.image(), field);
             }
-            try checkIndependentLimits(compiled.program);
+            try checkIndependentLimits(compiled.image());
         }
     }
 }
@@ -465,7 +453,7 @@ test "model responder rejects forged names variants ordinals and a later caller 
         .request = template(P.allDeclarations().items, single),
         .offered = .{ true, false },
     };
-    var parked = try start(compiled.program, value);
+    var parked = try start(compiled.image(), value);
     defer parked.deinit();
     try expectRequest(parked, value);
     value.offered = .{ false, true };
@@ -480,7 +468,7 @@ test "model responder rejects forged names variants ordinals and a later caller 
     cases[3] = call(.other, 42);
     cases[4].function_call.decoded_action = .{ .invalid = .integer_range };
     for (cases, failures) |item, expected| {
-        var observed = try finish(P.Interpretation, compiled.program, parked, result(&.{item}));
+        var observed = try finish(P.Interpretation, compiled.image(), parked, result(&.{item}));
         defer observed.deinit();
         try std.testing.expectEqual(expected, observed.value.rejected);
     }
@@ -496,10 +484,10 @@ test "batch responder retains ordered candidates and enforces captured call poli
         call(.other, 73),
     };
     const value: Input = .{ .request = template(&.{}, batch), .offered = .{ true, true } };
-    var parked = try start(compiled.program, value);
+    var parked = try start(compiled.image(), value);
     defer parked.deinit();
     try expectRequest(parked, value);
-    var accepted = try finish(P.BatchInterpretation, compiled.program, parked, result(&items));
+    var accepted = try finish(P.BatchInterpretation, compiled.image(), parked, result(&items));
     defer accepted.deinit();
     try std.testing.expectEqual(2, accepted.value.accepted.len);
     try std.testing.expectEqual(42, accepted.value.accepted[0].choose.value);
@@ -515,10 +503,10 @@ test "batch responder retains ordered candidates and enforces captured call poli
     for (policies, reasons) |policy, reason| {
         var changed = value;
         changed.request.invocation.selection = policy;
-        var pending = try start(compiled.program, changed);
+        var pending = try start(compiled.image(), changed);
         defer pending.deinit();
         try expectRequest(pending, changed);
-        var observed = try finish(P.BatchInterpretation, compiled.program, pending, result(&items));
+        var observed = try finish(P.BatchInterpretation, compiled.image(), pending, result(&items));
         defer observed.deinit();
         try std.testing.expectEqual(reason, observed.value.rejected);
     }
@@ -572,26 +560,22 @@ test "two scoped model calls retain separate offered sets and post answer contin
     };
     const bytes = try contracts.encodeOwned(PairInput, allocator, input);
     defer allocator.free(bytes);
-    const invocation_image_3 = try allocator.alloc(
-        u8,
-        try horos.data.program_image.encodedLength(compiled.program),
-    );
+    const invocation_image_3 = try compiled.encode(allocator);
     defer allocator.free(invocation_image_3);
-    _ = try horos.data.program_image.encode(allocator, compiled.program, invocation_image_3);
     var first = try kosmos.invocation.invoke(allocator, .{
         .image = invocation_image_3,
         .instance = .{ .initial_args = bytes },
     });
     defer first.deinit();
     try expectRequest(first, input.first);
-    var second = try resumeResult(P.Result, compiled.program, first, result(&.{call(.choose, 42)}));
+    var second = try resumeResult(P.Result, compiled.image(), first, result(&.{call(.choose, 42)}));
     defer second.deinit();
     try expectRequest(second, input.second);
-    var observed = try finish(PairResult, compiled.program, second, result(&.{call(.other, 73)}));
+    var observed = try finish(PairResult, compiled.image(), second, result(&.{call(.other, 73)}));
     defer observed.deinit();
     try std.testing.expectEqual(42, observed.value.first.accepted.choose.value);
     try std.testing.expectEqual(73, observed.value.second.accepted.other.value);
-    var stale = try finish(PairResult, compiled.program, second, result(&.{call(.choose, 42)}));
+    var stale = try finish(PairResult, compiled.image(), second, result(&.{call(.choose, 42)}));
     defer stale.deinit();
     try std.testing.expectEqual(42, stale.value.first.accepted.choose.value);
     try std.testing.expectEqual(.unoffered, stale.value.second.rejected);
@@ -677,12 +661,8 @@ test "model responder executes indexes 31 32 and 63 while an unoffered declarati
         .offered = offered,
     });
     defer allocator.free(bytes);
-    const invocation_image_4 = try allocator.alloc(
-        u8,
-        try horos.data.program_image.encodedLength(compiled.program),
-    );
+    const invocation_image_4 = try compiled.encode(allocator);
     defer allocator.free(invocation_image_4);
-    _ = try horos.data.program_image.encode(allocator, compiled.program, invocation_image_4);
     var parked = try kosmos.invocation.invoke(allocator, .{
         .image = invocation_image_4,
         .instance = .{ .initial_args = bytes },
@@ -691,7 +671,7 @@ test "model responder executes indexes 31 32 and 63 while an unoffered declarati
     try std.testing.expect(parked.record == .requested);
     try expectManyRequest(Q, parked);
     inline for (.{ 31, 32, 63, 0 }) |index| {
-        var outcome = try resumeResult(Q.AdaptiveResult, compiled.program, parked, .{
+        var outcome = try resumeResult(Q.AdaptiveResult, compiled.image(), parked, .{
             .result = manyReply(Q, index),
             .replay = null,
             .replay_status = .complete,
@@ -718,15 +698,15 @@ test "adaptive responder keeps definitions separate from original call authority
     var compiled = try compileResponder(P, false, true);
     defer compiled.deinit();
     var input = adaptiveAuthorityInput();
-    var parked = try start(compiled.program, input);
+    var parked = try start(compiled.image(), input);
     defer parked.deinit();
     try std.testing.expect(parked.record == .requested);
     try expectAdaptivePayload(input, parked);
-    try expectAdaptiveAnswers(compiled.program, parked);
-    try expectAdaptiveReplay(compiled.program, parked);
+    try expectAdaptiveAnswers(compiled.image(), parked);
+    try expectAdaptiveReplay(compiled.image(), parked);
     // An offered action without a materialized definition fails before I/O.
     input.request.materialized = .{ false, true };
-    var rejected = try start(compiled.program, input);
+    var rejected = try start(compiled.image(), input);
     defer rejected.deinit();
     try std.testing.expect(rejected.record == .failed);
 }
@@ -760,7 +740,7 @@ test "adaptive model identity cannot bypass the protected responder" {
     }
 }
 
-fn checkNormalizationField(program: data.activation.Program, comptime field: []const u8) !void {
+fn checkNormalizationField(program: data.program_image.Image, comptime field: []const u8) !void {
     var value: Input = .{
         .request = template(&.{}, single),
         .offered = .{ true, false },
@@ -794,7 +774,7 @@ fn checkNormalizationField(program: data.activation.Program, comptime field: []c
     try std.testing.expect(finished.record == .completed);
 }
 
-fn checkIndependentLimits(program: data.activation.Program) !void {
+fn checkIndependentLimits(program: data.program_image.Image) !void {
     const exact_input: Input = .{ .request = template(&.{}, single), .offered = .{ true, false } };
     var exact = try start(program, exact_input);
     defer exact.deinit();
@@ -903,7 +883,7 @@ fn expectAdaptivePayload(input: Input, parked: kosmos.invocation.Outcome) !void 
 }
 
 fn expectAdaptiveAnswers(
-    program: data.activation.Program,
+    program: data.program_image.Image,
     parked: kosmos.invocation.Outcome,
 ) !void {
     inline for (.{ .choose, .other }) |answer| {
@@ -932,7 +912,7 @@ fn expectAdaptiveAnswers(
 }
 
 fn expectAdaptiveReplay(
-    program: data.activation.Program,
+    program: data.program_image.Image,
     parked: kosmos.invocation.Outcome,
 ) !void {
     const reference: model.AdaptiveContextReference = .{

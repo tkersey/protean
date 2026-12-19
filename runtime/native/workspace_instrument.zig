@@ -67,8 +67,8 @@ pub fn build(a: std.mem.Allocator, kind: Kind) !construction.Built {
             }),
         );
         defer compiled.deinit();
-        const image = try output.alloc(u8, try data.program_image.encodedLength(compiled.program));
-        _ = try compiled.encode(a, image);
+        const image = try output.alloc(u8, try data.program_image.encodedLength(compiled.image()));
+        _ = try data.program_image.encode(a, compiled.image(), image);
         const interface = try construction.interfaceOf(output, compiled.program);
         return .{ .arena = arena, .image = image, .interface = interface };
     };

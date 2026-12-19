@@ -127,10 +127,14 @@ pub fn compileObserved(
         return error.TypeMismatch;
     try admission.verify(allocator, module, &registry);
     options.stage(.horos_compile);
+    var lowering = options.horos_options;
+    if (lowering.hints == null) lowering.hints = context.author.hints();
+    if (lowering.hints == null)
+        lowering.hints = try builder.recordedHints(module.entry, module.failure);
     const compiled = if (registry.compiled_imports.items.len == 0)
-        try source.lowerObserved(allocator, module, options.horos_options)
+        try source.lowerObserved(allocator, module, lowering)
     else
-        try @import("compiled_tool.zig").link(allocator, module, &registry, options.horos_options);
+        try @import("compiled_tool.zig").link(allocator, module, &registry, lowering);
     options.stage(.complete);
     return compiled;
 }

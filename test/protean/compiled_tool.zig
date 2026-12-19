@@ -105,6 +105,7 @@ const Tool = struct {
 const Application = struct {
     var mutate = false;
     var speculate = false;
+    var hinted = false;
     pub fn emit(c: protean.Context) !source.Module {
         const tool = try c.catalogs.tool("inspect");
         const b = c.builder;
@@ -112,10 +113,9 @@ const Application = struct {
         const main = try b.declare(&.{tool.payload}, tool.result, b.functions.items[
             @intCast(function)
         ].effects, &.{});
-        try b.define(
-            main,
-            try protean.tools.perform(c, tool, try b.reference(b.parameter(main, 0))),
-        );
+        const argument = try b.reference(b.parameter(main, 0));
+        if (hinted) try b.hint(argument, .context);
+        try b.define(main, try protean.tools.perform(c, tool, argument));
         if (speculate) try c.registry.speculate(
             function,
             b.functions.items[@intCast(function)].effects,
@@ -194,12 +194,19 @@ test "compiled local tool links owned object bytes through normal Protean compil
         "fixture/compiled-read",
         compiled.program.effects[0].identity,
     );
-    const encoded = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    const encoded = try compiled.encode(a);
     defer a.free(encoded);
-    _ = try compiled.encode(a, encoded);
     var admitted = try data.program_image.decode(a, encoded);
     defer admitted.deinit();
     try std.testing.expectEqual(2, admitted.program.functions.len);
+}
+
+test "compiled tool linking rejects hinted source before BMO1 can lose the hints" {
+    Tool.bytes = try object(false);
+    defer a.free(Tool.bytes);
+    Application.hinted = true;
+    defer Application.hinted = false;
+    try std.testing.expectError(error.InvalidSource, protean.compile(a, System));
 }
 
 test "compiled imports cannot hide external operations rename meanings or grant authority" {
@@ -242,9 +249,8 @@ test "an external compiled requirement cannot bind an internal declaration" {
 fn allocationFailure(allocator: std.mem.Allocator) !void {
     var compiled = try protean.compile(allocator, System);
     defer compiled.deinit();
-    const bytes = try allocator.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    const bytes = try compiled.encode(allocator);
     defer allocator.free(bytes);
-    _ = try compiled.encode(allocator, bytes);
 }
 test "compiled tool construction releases all partial object and link owners" {
     Tool.bytes = try object(false);
@@ -278,8 +284,8 @@ test "compiled tool final link forwards semantic contract and deterministic limi
     try std.testing.expectEqual(data.closed_compilation.Outcome.work_limit, stats.outcome);
     try std.testing.expect(coalescing.outcome != .not_run);
     try std.testing.expectEqual(
-        try data.program_image.identity(a, structural.program),
-        try data.program_image.identity(a, limited.program),
+        try data.program_image.identity(a, structural.image()),
+        try data.program_image.identity(a, limited.image()),
     );
     var semantic = try protean.compileObserved(a, System, .{ .horos_options = .{
         .contract = .semantic,
@@ -326,7 +332,7 @@ test "compiled tool final link preserves valid profiles and rejects stale identi
         .work_limit = 0,
     } } });
     defer original.deinit();
-    var collector = try data.optimization_profile.Collector.init(a, original.program);
+    var collector = try data.optimization_profile.Collector.init(a, original.image());
     defer collector.deinit();
     var profile = try collector.snapshot(a);
     defer profile.deinit();
@@ -343,8 +349,8 @@ test "compiled tool final link preserves valid profiles and rejects stale identi
     } });
     defer ordinary.deinit();
     try std.testing.expectEqual(
-        try data.program_image.identity(a, ordinary.program),
-        try data.program_image.identity(a, compiled.program),
+        try data.program_image.identity(a, ordinary.image()),
+        try data.program_image.identity(a, compiled.image()),
     );
     profile.record.image_identity[0] ^= 1;
     try std.testing.expectError(
@@ -408,4 +414,42 @@ test "tool metadata and dispatch share one declaration without granting commit" 
         error.ProtectedToolRequiresCheckedOwner,
         protean.tools.perform(c, altered, try b.constant(u64, 0)),
     );
+}
+
+test "Protean compilation keeps typed Horos hints in the admitted image" {
+    const Hinted = struct {
+        pub fn emit(context: protean.Context) !source.Module {
+            const c = context.author;
+            const integer = try c.schema(u64);
+            const unit = try c.schema(void);
+            const entry = try c.function("entry", .{ .x = integer }, integer, .{});
+            const body = try c.body(entry);
+            const value = try horos.library.stage.context(body, try body.parameter("x"));
+            try c.define(entry, try body.ret(value));
+            return c.module(entry, unit);
+        }
+    };
+    const HintedSystem = protean.system(.{
+        .InitialArgs = u64,
+        .Result = u64,
+        .Failure = void,
+        .application = Hinted,
+    });
+    var compiled = try protean.compile(a, HintedSystem);
+    defer compiled.deinit();
+    const bytes = try compiled.encode(a);
+    defer a.free(bytes);
+    const admitted = try data.program_image.Admitted.decode(a, bytes);
+    defer admitted.deinit();
+    try std.testing.expectEqual(1, admitted.image().hints.len);
+    try std.testing.expectEqual(data.binding_time.Kind.context, admitted.image().hints[0].kind);
+    const identity = try data.program_image.identity(a, compiled.image());
+    try std.testing.expectEqual(identity, admitted.identity());
+    const plain = try data.program_image.identity(a, .unhinted(compiled.program));
+    try std.testing.expect(!std.meta.eql(plain, admitted.identity()));
+    try std.testing.expectError(error.InvalidCorrespondence, protean.compileObserved(
+        a,
+        HintedSystem,
+        .{ .horos_options = .{ .contract = .semantic } },
+    ));
 }

@@ -4516,9 +4516,8 @@ test "CTX-01 snapshot materialization retains omitted source for a broader evide
         }),
     );
     defer compiled.deinit();
-    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    const image = try compiled.encode(a);
     defer a.free(image);
-    _ = try compiled.encode(a, image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
     var application: native.discovery.Application = .{
@@ -6271,9 +6270,8 @@ const AuthoredWaitFixture = struct {
     document_live: bool = false,
     input_live: bool = false,
     fn initImage(self: *AuthoredWaitFixture, compiled: anytype) !void {
-        self.image = try self.a.alloc(u8, try data.program_image.encodedLength(compiled.program));
+        self.image = try compiled.encode(self.a);
         self.image_live = true;
-        _ = try compiled.encode(self.a, self.image);
         self.admitted = try data.program_image.Admitted.decode(self.a, self.image);
         self.admitted_live = true;
         self.application = .{
@@ -7864,9 +7862,8 @@ test "OWN-02 OWN-05 OWN-10 typed answers preserve occurrence and root message in
         }),
     );
     defer compiled.deinit();
-    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    const image = try compiled.encode(a);
     defer a.free(image);
-    _ = try compiled.encode(a, image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
     var application: native.discovery.Application = .{
@@ -10838,9 +10835,8 @@ fn collectionService(
 }
 
 fn collectionImage(a: anytype, io: anytype, meter: anytype, compiled: anytype) !void {
-    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    const image = try compiled.encode(a);
     defer a.free(image);
-    _ = try compiled.encode(a, image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
     var application: native.discovery.Application = .{
@@ -12342,9 +12338,8 @@ test "WORK-14 workspace reads settle inside root cancellation cleanup" {
         }),
     );
     defer compiled.deinit();
-    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    const image = try compiled.encode(a);
     defer a.free(image);
-    _ = try compiled.encode(a, image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
     var application: native.discovery.Application = .{

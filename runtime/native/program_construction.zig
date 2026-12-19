@@ -602,8 +602,8 @@ fn retainBuilt(
     diagnostic.phase = .interface;
     const interface = try interfaceOf(output, compiled.program);
     const ports = try buildPorts(output, module, compiled.program, generated);
-    const image = try output.alloc(u8, try data.program_image.encodedLength(compiled.program));
-    _ = try compiled.encode(a, image);
+    const image = try output.alloc(u8, try data.program_image.encodedLength(compiled.image()));
+    _ = try data.program_image.encode(a, compiled.image(), image);
     try canceled(cancellation);
     diagnostic.phase = .complete;
     const descriptor = if (controller_generated) |g| try g.describe(

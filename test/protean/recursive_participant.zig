@@ -653,12 +653,8 @@ pub fn nativeExecution(comptime kosmos: type) !void {
         Application.consumer_bytes = consumer;
         var compiled = try protean.compile(allocator, System);
         defer compiled.deinit();
-        const image = try allocator.alloc(
-            u8,
-            try data.program_image.encodedLength(compiled.program),
-        );
+        const image = try compiled.encode(allocator);
         defer allocator.free(image);
-        _ = try compiled.encode(allocator, image);
         var prepared = try kosmos.Prepared.init(allocator, image);
         defer prepared.deinit();
         const uninterrupted = try runExecution(kosmos, allocator, &prepared, repeated, false);
