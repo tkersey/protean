@@ -3846,6 +3846,7 @@ pub const Owner = struct {
             store: *Store,
             value: Exposure,
             window: *const ExposureWindow,
+            location: enum { legacy, tagged },
         ) !?ExposureWindow {
             if (value.has_work == 1 and value.inherited > window.fixed.count) return window.*;
             const other: Subject = .{
@@ -3857,8 +3858,9 @@ pub const Owner = struct {
             var missing = ExposureWindow{ .fixed = .{} };
             for (window.pending) |entry| {
                 if (entry.key.empty()) continue;
-                const job = try recorded(store, value, entry) orelse continue;
-                if (!contracts.eql(job.subject().work, other.work)) continue;
+                if (try recorded(store, value, entry)) |job| {
+                    if (!contracts.eql(job.subject().work, other.work)) continue;
+                } else if (location == .legacy or value.uses < 2) continue;
                 if (origin) |kept| if (try kept.contains(entry.key, entry.revision)) continue;
                 try missing.track(entry.key, entry.revision);
             }
@@ -3929,17 +3931,33 @@ pub const Owner = struct {
             return false;
         }
 
-        fn retiredPrefix(shared: *LegacyCoverage, cut: u64) void {
+        fn otherClock(store: *Store, task: state.TaskId) !bool {
+            var query = try store.database.prepare(
+                "SELECT 1 FROM records WHERE task=? AND id=zeroblob(32) AND " ++
+                    "kind IN ('workspace_work','controller_succession') LIMIT 1",
+                &.{.{ .blob = &task }},
+            );
+            defer query.deinit();
+            return try query.step() == .row;
+        }
+
+        fn retiredPrefix(
+            shared: *LegacyCoverage,
+            store: *Store,
+            cut: u64,
+            missing: bool,
+        ) !?LegacyCoverage {
             const root = &shared.rows[0];
             const copy = &shared.rows[1];
             var fixed = copy.window.fixed;
             copy.value.inherited = @min(copy.value.inherited, fixed.count);
-            if (fixed.count == 0 or fixed.first > cut) return;
+            if (fixed.count == 0 or fixed.first > cut) return if (missing) null else shared.*;
             if (fixed.last > cut) {
-                const retired = copy.value.uses -| copy.value.unchecked;
-                const surviving = @max(1, copy.value.inherited -| retired);
-                fixed.count = @min(surviving, fixed.count -| 1);
-                if (fixed.count == 0) return;
+                fixed.count = @min(copy.value.inherited, fixed.count - 1);
+                const span = (cut - fixed.first) +| 1;
+                if (fixed.count > span and !try otherClock(store, copy.value.task))
+                    fixed.count = span;
+                if (fixed.count == 0) return if (missing) null else shared.*;
                 fixed.last = if (fixed.count == 1) fixed.first else cut;
             } else fixed.count = copy.value.inherited;
             root.window.fixed.include(fixed);
@@ -3947,6 +3965,12 @@ pub const Owner = struct {
             root.value.inherited +|= fixed.count;
             root.value.update(root.window.range());
             shared.common_fixed = fixed.count;
+            if (missing) {
+                root.value.suspect = copy.value.suspect;
+                root.value.witness = copy.value.witness;
+                std.mem.swap(Row, root, copy);
+            }
+            return shared.*;
         }
 
         fn prefixWindow(
@@ -3988,7 +4012,8 @@ pub const Owner = struct {
                 !contracts.eql(copy.range(), window.range())) return null;
             const subject: Subject = .{ .task = copy.task };
             const id = exposureId(subject, copy.pair.toPair());
-            const root = try read(store, Exposure, .exposure, &id) orelse return null;
+            const stored = try read(store, Exposure, .exposure, &id);
+            const root = stored orelse Exposure{ .task = copy.task, .pair = copy.pair };
             if (!exposureMatches(root, subject) or !contracts.eql(root.pair, copy.pair))
                 return error.CorruptState;
             const boundary = try activationBoundary(store, copy) orelse return null;
@@ -4022,8 +4047,7 @@ pub const Owner = struct {
             if (keyed.count == 0 and (root.uses < copy.inherited or
                 source.fixed.count == 0 or source.fixed.first > cut))
             {
-                shared.retiredPrefix(cut);
-                return shared;
+                return shared.retiredPrefix(store, cut, stored == null);
             }
             if (window.fixed.count >= copy.inherited and covers(window.fixed, keyed) and
                 keyed.count != 0)
@@ -4063,7 +4087,7 @@ pub const Owner = struct {
                         return try restoreTarget(store, root, value, window, false);
                 }
                 if (!contracts.eql(window.range(), value.range())) continue;
-                const prior = try displaced(store, value, &window) orelse continue;
+                const prior = try displaced(store, value, &window, .tagged) orelse continue;
                 if (try movedFork(store, value, window, prior)) |shared| return shared;
                 var shared = try split(store, value, window, false) orelse continue;
                 shared.promoted = true;
@@ -4091,7 +4115,8 @@ pub const Owner = struct {
             if (match.replaced) return try restoreTarget(store, value, match.copy.?, saved, true);
             const checked = value.suspect == 0 and value.uses > value.unchecked;
             if (!checked and value.suspect == 0 and value.inherited == 0 and
-                (!sharedKey(subject) or try displaced(store, value, &saved) == null)) return null;
+                (!sharedKey(subject) or try displaced(store, value, &saved, .legacy) == null))
+                return null;
             const prior = saved.range();
             var window = saved;
             if (checked or value.suspect != 0) for (&window.pending) |*entry| {
@@ -4519,6 +4544,12 @@ pub const Owner = struct {
             try owner.put(.exposure_overlap, &key, common);
         }
 
+        fn preserveOverlap(owner: *Owner, subject: Subject, code: Code) !void {
+            if (!sharedKey(subject)) return;
+            if (try savedOverlap(&owner.namespace.store, subject.task, code) == null)
+                try remember(owner, subject.task, code, 0);
+        }
+
         fn migrate(owner: *Owner, subject: Subject, pair: Pair, incoming: ?Exposure) !void {
             const store = &owner.namespace.store;
             const shared = try resolveCoverage(store, subject, pair) orelse return;
@@ -4733,6 +4764,7 @@ pub const Owner = struct {
             try self.put(.exposure_window, &id, window);
         } else try self.namespace.store.deleteCertification(@backingInt(Kind.exposure_window), &id);
         if (migrate) {
+            try LegacyCoverage.preserveOverlap(self, subject, .of(pair));
             const legacy = legacyExposureId(subject, pair);
             try self.namespace.store.deleteCertification(
                 @backingInt(Kind.exposure_window),
@@ -5072,11 +5104,8 @@ pub const Owner = struct {
             try self.trackExposure(value.*, &window, job.key, job.revision);
         value.inherited +|= carried.count;
         try self.storeWindowedExposure(value, window);
-        if (subject.work != null and LegacyCoverage.sharedKey(subject)) {
-            const store = &self.namespace.store;
-            const common = try LegacyCoverage.overlap(store, subject.task, value.pair);
-            try LegacyCoverage.remember(self, subject.task, value.pair, common);
-        }
+        if (subject.work != null or adopted != null)
+            try LegacyCoverage.preserveOverlap(self, subject, value.pair);
     }
 
     pub fn releaseExposure(self: *Owner, job: Job, agreed: bool) !void {

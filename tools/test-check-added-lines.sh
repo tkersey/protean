@@ -161,16 +161,20 @@ printf '%s\n' 'row.cut = null;' 'const a = 1;' 'const a2 = 1;' '// kept when mov
 printf 'row.cut = null;\n' > 'runtime/native/quoted"name.zig'
 git add .gitattributes runtime
 git commit --quiet -m attributes
-status=0
-(cd test && bash "$check" HEAD~1 HEAD) > report 2>&1 || status=$?
 expected='runtime/native/old.zig:1: added refusal writer: row.cut = null;
 runtime/native/old.zig:5: added refusal writer: row.cut = next;
 runtime/native/quoted\"name.zig:1: added refusal writer: row.cut = null;
 3 added lines break the added-lines rules.'
-if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
-    printf 'check_added_lines.sh missed paths or lines under diff settings (status %s):\n' "$status" >&2
-    cat report >&2
-    exit 1
-fi
+for setting in GIT_LITERAL_PATHSPECS=1 GIT_NOGLOB_PATHSPECS=1 GIT_GLOB_PATHSPECS=1 \
+    GIT_ICASE_PATHSPECS=1 GIT_DIFF_OPTS=-u9 GIT_DIFF_OPTS=; do
+    status=0
+    (cd test && env "$setting" bash "$check" HEAD~1 HEAD) > report 2>&1 || status=$?
+    if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+        printf 'check_added_lines.sh missed paths or lines under %s (status %s):\n' \
+            "$setting" "$status" >&2
+        cat report >&2
+        exit 1
+    fi
+done
 
 printf 'check_added_lines.sh rejects added comments, std.meta.eql calls, stray raisers and refusal writers per file.\n'

@@ -1792,10 +1792,25 @@ pub const Store = struct {
         if (comptime !turnRecord(kind)) @compileError("only turn rows have a writer");
         return self.replaceRecord(T, kind, id, task, value);
     }
-    fn encodeRecord(self: *Store, comptime T: type, value: T) ![]u8 {
+    fn retainRecord(
+        self: *Store,
+        comptime T: type,
+        id: Digest,
+        task: state.TaskId,
+        value: T,
+    ) !state.Reference {
+        if (T == state.ControllerSuccession or T == state.ControllerResidual or
+            T == @import("workspace_state.zig").Work)
+            try request_stage.preserveLegacy(self, task, id);
         const placement = @import("placement.zig");
-        if (T == placement.Snapshot) return placement.encodeSnapshot(self.allocator, value);
-        return contracts.encodeOwned(T, self.allocator, value);
+        const body = if (T == placement.Snapshot)
+            try placement.encodeSnapshot(self.allocator, value)
+        else
+            try contracts.encodeOwned(T, self.allocator, value);
+        defer self.allocator.free(body);
+        const ref = try self.putObject(body);
+        try self.retainValue(T, ref, value);
+        return ref;
     }
     fn replaceRecord(
         self: *Store,
@@ -1807,10 +1822,7 @@ pub const Store = struct {
     ) !void {
         try self.writing();
         errdefer self.rollback();
-        const body = try self.encodeRecord(T, value);
-        defer self.allocator.free(body);
-        const ref = try self.putObject(body);
-        try self.retainValue(T, ref, value);
+        const ref = try self.retainRecord(T, id, task, value);
         try self.database.run("UPDATE records SET body=? WHERE kind=? AND id=? AND task=?", &.{ .{
             .blob = &ref.digest,
         }, .{ .text = kind }, .{ .blob = &id }, .{ .blob = &task } });
@@ -1827,13 +1839,7 @@ pub const Store = struct {
         if (T != Record(kind)) @compileError("native record type/kind mismatch");
         try self.writing();
         errdefer self.rollback();
-        if (T == state.ControllerSuccession or T == state.ControllerResidual or
-            T == @import("workspace_state.zig").Work)
-            try request_stage.preserveLegacy(self, task, id);
-        const body = try self.encodeRecord(T, value);
-        defer self.allocator.free(body);
-        const ref = try self.putObject(body);
-        try self.retainValue(T, ref, value);
+        const ref = try self.retainRecord(T, id, task, value);
         try self.database.run(
             "INSERT INTO records VALUES(?,?,?,?)",
             &.{ .{ .text = kind }, .{ .blob = &id }, .{ .blob = &task }, .{ .blob = &ref.digest } },
@@ -1871,9 +1877,11 @@ pub const Store = struct {
     ) !void {
         if (kind == @backingInt(@import("certification.zig").Kind.request_stage)) {
             try self.writing();
-            const publisher = try request_stage.publisherOf(self, id, body);
-            try self.request_holds.retire(self.allocator, publisher, body);
-            if (publisher.child == null) try self.root_stages.put(self, publisher.task);
+            var publishers = try request_stage.publishersOf(self, id, body);
+            while (publishers.next()) |publisher| {
+                try self.request_holds.retire(self.allocator, publisher, body);
+                if (publisher.child == null) try self.root_stages.put(self, publisher.task);
+            }
         }
         return self.putCertificationRow(kind, id, body);
     }
@@ -1893,14 +1901,16 @@ pub const Store = struct {
     pub inline fn deleteCertification(self: *Store, kind: u8, id: []const u8) !void {
         if (kind == @backingInt(@import("certification.zig").Kind.request_stage)) {
             try self.writing();
-            const raw = if (id.len == 48)
+            const raw: ?[]u8 = if (id.len == 48)
                 try self.certification(self.allocator, kind, id) orelse return
             else
                 null;
             defer if (raw) |bytes| self.allocator.free(bytes);
-            const publisher = try request_stage.publisherOf(self, id, raw orelse &.{});
-            try self.request_holds.retire(self.allocator, publisher, null);
-            if (publisher.child == null) self.root_stages.remove(self, publisher.task);
+            var publishers = try request_stage.publishersOf(self, id, raw orelse &.{});
+            while (publishers.next()) |publisher| {
+                try self.request_holds.retire(self.allocator, publisher, null);
+                if (publisher.child == null) self.root_stages.remove(self, publisher.task);
+            }
         }
         try self.deleteCertificationRow(kind, id);
     }

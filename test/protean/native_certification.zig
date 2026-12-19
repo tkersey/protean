@@ -8967,7 +8967,7 @@ fn finishRetry(held: *FairVerifier, task: [16]u8) !void {
     owner.verifier.join();
     const index = owner.verifier.completed() orelse return error.MissingResult;
     const job = owner.verifier.active()[index].?;
-    try std.testing.expectEqual(task, job.ticket.run.hold.subject.task);
+    try std.testing.expectEqual(task, job.ticket.run.hold.publisher.task);
     job.result.finished.output = .{ .retry = .operational };
     const finished = owner.now();
     owner.frozen = finished + std.time.ns_per_s;
@@ -10384,7 +10384,7 @@ fn occupyVerifier(owner: *certification.Owner) !void {
             .issued = std.Io.Clock.awake.now(owner.io),
             .run = .{
                 .hold = .{
-                    .subject = .{ .task = @splat(@intCast(0xc0 + index)) },
+                    .publisher = .{ .task = @splat(@intCast(0xc0 + index)) },
                     .key = key,
                     .pair = peerPair(@intCast(index)),
                     .record = @splat(0),
@@ -16458,6 +16458,112 @@ test "native_certification. a checked boot receives pending root coverage" {
 test "native_certification. a checked root contributes no uses back to the boot" {
     try checkedActivation(false, true, false, true);
     try checkedActivation(true, true, true, false);
+}
+
+fn migratedPrefix(later: bool, two: bool, checked: bool, tail: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("migrated-prefix");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    try recordForkRevision(owner, task, 5);
+    if (two) ledger.add(4, .both, null);
+    ledger.add(5, .both, null);
+    const prefix: u64 = ledger.len;
+    const retired = !two and checked and tail;
+    const inherited = prefix + @intFromBool(retired);
+    const uses = prefix + @as(u64, @intFromBool(checked)) + 1 + @intFromBool(retired);
+    if (tail) ledger.add(6, .work, null);
+    if (retired) ledger.add(7, .work, null);
+    const all = [_]u64{ 4, 5, 6, 7 };
+    const end: usize = if (retired) 4 else if (tail) 3 else 2;
+    var copy = writer.row(true, uses, all[@intFromBool(!two)..end]);
+    copy.inherited = inherited;
+    try writeTaggedFork(owner, copy, null);
+    if (later) {
+        ledger.add(7, .root, null);
+        try writeTaggedFork(owner, writer.row(false, 1, &.{7}), null);
+    }
+    const job = ForkHistory.jobAt(task, 7, false);
+    const pair = job.pair.toPair();
+    try std.testing.expect(try owner.exposure(job.subject(), pair) != null);
+    try ledger.check(owner, job);
+    try owner.importFence(pair, .{ .issuer = 7, .sequence = 1, .step = 1, .field = 2 });
+    try std.testing.expect(try owner.suspected(job.subject()));
+    try std.testing.expect(try owner.suspected(.{ .task = task, .work = @splat(0) }));
+    try ledger.check(owner, job);
+}
+
+test "native_certification. a migrated residual restores an absent fixed root through a fence" {
+    try migratedPrefix(false, false, false, true);
+    try migratedPrefix(false, true, true, false);
+}
+
+test "native_certification. prior agreements do not retire fixed uses at activation" {
+    try migratedPrefix(true, true, true, true);
+    try migratedPrefix(true, true, false, true);
+    try migratedPrefix(true, false, true, true);
+}
+
+fn migratedJob(work: bool, live: bool, independent: bool, agree: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("migrated-job");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    const first = ForkHistory.jobAt(task, 2, work);
+    const other = ForkHistory.jobAt(task, 2, !work);
+    const subject = first.subject();
+    const pair = first.pair.toPair();
+    if (live) {
+        try writer.keep(&writer.root, 2, work, if (work) .work else .root);
+    } else {
+        try writer.root.track(other.key, 2);
+        ledger.add(2, .both, null);
+    }
+    try writer.keep(&writer.root, 3, work, if (work) .work else .root);
+    var tagged = writer.row(work, 3, &.{ 2, 3 });
+    tagged.inherited = 0;
+    try writeTaggedFork(owner, tagged, writer.root);
+    if (independent) {
+        const id = task ++ std.mem.asBytes(&first.pair).*;
+        const zero: u64 = 0;
+        const kind = @backingInt(certification.Kind.exposure_overlap);
+        try store.putCertification(kind, &id, std.mem.asBytes(&zero));
+    }
+    const shared = !live and !independent;
+    const peer = try owner.exposure(other.subject(), pair);
+    try std.testing.expectEqual(shared, peer != null);
+    if (shared) {
+        try ledger.settle(owner, agree, false);
+    } else {
+        try std.testing.expectEqual(2, (try owner.exposure(subject, pair)).?.unchecked);
+        try std.testing.expectEqual(null, try owner.replayCopies(ForkHistory.jobAt(task, 3, work)));
+    }
+    try owner.importFence(pair, .{ .issuer = 7, .sequence = 1, .step = 1, .field = 2 });
+    try std.testing.expect(try owner.suspected(subject));
+    try std.testing.expectEqual(shared, try owner.suspected(other.subject()));
+    if (shared) try ledger.check(owner, first);
+}
+
+test "native_certification. a migrated job without its record still covers the other subject" {
+    try migratedJob(false, false, false, true);
+    try migratedJob(true, false, false, false);
+}
+
+test "native_certification. explicit overlap and live jobs keep tagged windows independent" {
+    try migratedJob(false, false, true, true);
+    try migratedJob(true, true, false, true);
 }
 
 const FixedHistory = enum { linked, folded, overwritten, credited, retired };

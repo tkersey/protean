@@ -16405,6 +16405,30 @@ const S6bWalk = struct {
     }
 };
 
+fn checkRefusalText(
+    walk: *S6bWalk,
+    last: S6bWalk.Cut,
+    moved: S6bWalk.Cut,
+    after: S6bWalk.Cut,
+    text_bytes: []const u8,
+    valid: bool,
+) !void {
+    var prior = last;
+    var carried = moved;
+    var published = after;
+    prior.reason = .of(text_bytes);
+    carried.reason = prior.reason;
+    published.reason = prior.reason;
+    if (valid) {
+        try walk.carried(prior, carried);
+        try std.testing.expectEqual(.refusal, (try walk.admitted(last, published, false)).?);
+        try std.testing.expectEqualStrings(text_bytes, try published.reason.text());
+    } else {
+        try std.testing.expectError(error.InvalidArchive, walk.admitted(last, published, false));
+        try std.testing.expectError(error.InvalidArchive, walk.carried(prior, carried));
+    }
+}
+
 test "T-m6 root a refusal after dropped progress keeps the progressed at and passes the walk" {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
@@ -16429,6 +16453,11 @@ test "T-m6 root a refusal after dropped progress keeps the progressed at and pas
     try std.testing.expect(contracts.eql(after.at, moved.at));
     try std.testing.expectEqual(.refusal, (try walk.admitted(last, after, false)).?);
     try walk.carried(last, moved);
+    try checkRefusalText(&walk, last, moved, after, "retry \u{2026}", true);
+    try checkRefusalText(&walk, last, moved, after, "\xff", false);
+    var truncated: [64]u8 = @splat('a');
+    truncated[63] = 0xc2;
+    try checkRefusalText(&walk, last, moved, after, &truncated, false);
     var stamped = after;
     stamped.at = try walk.at(lives.after.capsule);
     try std.testing.expectError(error.InvalidArchive, walk.admitted(last, stamped, false));

@@ -1652,12 +1652,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (evidence == .refusal_rejected) {
                 const refusal = evidence.refusal_rejected.refusal;
                 const err_name = try refusal.@"error".text();
-                const detail = try refusal.reason.text();
+                _ = try refusal.reason.text();
                 const is_refused = same(failure.code.bytes, "PublicationRefused");
                 if (failure.stage != .operation or !is_refused or
-                    err_name.len == 0 or refusal.count == 0 or
-                    !std.unicode.utf8ValidateSlice(err_name) or
-                    !std.unicode.utf8ValidateSlice(detail))
+                    err_name.len == 0 or refusal.count == 0)
                     return error.InvalidArchive;
                 return workspaceRefusalRejection(a, failure.code.bytes, refusal);
             }

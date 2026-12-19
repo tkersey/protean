@@ -20758,6 +20758,273 @@ fn expectLegacyController(
     try std.testing.expectEqualSlices(u8, original, (try controllerStage(a, store, publisher)).?);
 }
 
+const LegacyStages = struct {
+    const state = native.testing.state;
+    const Stage = native.certification.RequestStage;
+    const Residual = state.ControllerResidual;
+    const Work = native.workspace.Work;
+    const task: [16]u8 = @splat(1);
+    const id: [32]u8 = @splat(2);
+    const legacy = task ++ id;
+    const kind = @backingInt(native.certification.Kind.request_stage);
+    const subject: native.certification.Subject = .{ .task = task, .work = id };
+    const work = StagePublisher.of(subject, .work);
+    const residual = StagePublisher.of(subject, .residual);
+    const key: native.certification.Id = .{ .issuer = 7, .sequence = 11 };
+
+    fn seed(store: anytype, image: state.Reference) !void {
+        var parent = std.mem.zeroes(state.Task);
+        parent.id = task;
+        parent.revision = 1;
+        parent.profile = image;
+        parent.image = image;
+        parent.input = image;
+        parent.checkpoint = image;
+        parent.outcome = image;
+        try store.putTask(parent, null);
+        const program = try native.workspace.custodyId(store.allocator, task, image.digest);
+        try store.createRecord(native.workspace.Program, "workspace_program", program, task, .{
+            .id = program,
+            .task = task,
+            .artifact = image,
+            .description = .{
+                .source = image,
+                .source_kind = .source_records,
+                .construction_contract = .{ .bytes = "legacy" },
+                .authoring_identity = @splat(3),
+                .image = image,
+                .input_schema = image,
+                .result_schema = image,
+                .failure_schema = image,
+            },
+        });
+        try store.createRecord(state.ControllerBinding, "controller_binding", id, task, .{
+            .id = id,
+            .task = task,
+            .epoch = 1,
+            .program = image.digest,
+            .image = image,
+            .program_identity = @splat(3),
+            .predecessor = null,
+        });
+    }
+
+    fn expectMarkers(a: std.mem.Allocator, store: anytype, held: [2]bool) !void {
+        for ([_]StagePublisher{ work, residual }, held) |publisher, expected| {
+            const loaded = RequestStages.loadFor(a, store, publisher);
+            if (expected) {
+                try std.testing.expectError(error.PrivateStageUnavailable, loaded);
+            } else try std.testing.expectEqual(null, try loaded);
+        }
+    }
+
+    fn markers(
+        a: std.mem.Allocator,
+        ns: *native.Namespace,
+        listed: bool,
+        held: [2]bool,
+        work_first: bool,
+    ) !void {
+        const store = &ns.store;
+        const carried = state.ArchiveStage{ .work = id };
+        const count = @as(usize, @intFromBool(held[0])) + @intFromBool(held[1]);
+        if (count == 0) {
+            if (listed) return std.testing.expectError(
+                error.InvalidArchive,
+                RequestStages.importParked(a, store, task, &.{carried}, &.{}),
+            );
+            return std.testing.expectError(
+                error.CorruptState,
+                store.putCertification(kind, &legacy, &.{}),
+            );
+        }
+        if (listed) {
+            try RequestStages.importParked(a, store, task, &.{carried}, &.{});
+        } else {
+            try store.putCertification(kind, &legacy, &.{});
+        }
+        try ns.commit("test.legacy-markers");
+        try expectMarkers(a, store, held);
+        const saved = try RequestStages.archiveStages(a, store, task);
+        try std.testing.expectEqual(0, saved.stages.len);
+        try std.testing.expectEqual(count, saved.publishers.len);
+        try store.begin();
+        const first = if (work_first) work else residual;
+        const second = if (work_first) residual else work;
+        try RequestStages.consumeFor(store, first);
+        try expectMarkers(a, store, .{ held[0] and !work_first, held[1] and work_first });
+        try RequestStages.consumeFor(store, second);
+        try expectMarkers(a, store, .{ false, false });
+        try RequestStages.importParked(a, store, task, &.{}, saved.publishers);
+        try expectMarkers(a, store, held);
+        try std.testing.expectError(error.InvalidArchive, RequestStages.importParked(
+            a,
+            store,
+            task,
+            &.{carried},
+            saved.publishers,
+        ));
+        try std.testing.expectError(error.InvalidArchive, RequestStages.importParked(
+            a,
+            store,
+            task,
+            &.{ carried, carried },
+            &.{},
+        ));
+        store.rollback();
+        try expectMarkers(a, store, held);
+        if (!listed) {
+            const address = try a.dupe(u8, &legacy);
+            try std.testing.expectEqual(0, (try store.certification(a, kind, address)).?.len);
+            try store.begin();
+            try store.deleteCertification(kind, address);
+            try expectMarkers(a, store, .{ false, false });
+        }
+    }
+
+    fn payload(
+        a: std.mem.Allocator,
+        ns: *native.Namespace,
+        w: Work,
+        r: Residual,
+        work_first: bool,
+    ) !void {
+        const store = &ns.store;
+        const raw = try contracts.encodeOwned(Stage, a, .{
+            .task = task,
+            .work = id,
+            .revision = 1,
+            .control = @splat(4),
+            .control_revision = 3,
+            .image = w.program,
+            .checkpoint = .{ .bytes = "checkpoint" },
+            .outcome = .{ .bytes = "outcome" },
+            .trace = null,
+            .outer = null,
+            .guest_work = 1,
+            .segment = null,
+            .pair = .of(inherited_pair),
+            .key = key,
+            .record = .{ .bytes = "record" },
+        });
+        const from_work = w.control_revision == 2;
+        if (from_work == (r.control_revision == 3)) {
+            return std.testing.expectError(
+                error.CorruptState,
+                store.putCertification(kind, &legacy, raw),
+            );
+        }
+        const owner = if (from_work) work else residual;
+        const other = if (from_work) residual else work;
+        try store.putCertification(kind, &legacy, raw);
+        try ns.commit("test.legacy-payload");
+        try std.testing.expectEqualSlices(u8, raw, (try controllerStage(a, store, owner)).?);
+        try store.begin();
+        if (work_first) {
+            var next = w;
+            next.control_revision += 1;
+            next.schedule = .parked;
+            try store.putTurnRecord(Work, "workspace_work", id, task, next);
+        } else {
+            var next = r;
+            next.control_revision += 1;
+            next.schedule = .parked;
+            try store.putTurnRecord(Residual, "controller_residual", id, task, next);
+        }
+        if (work_first != from_work) try std.testing.expectError(
+            error.CorruptState,
+            RequestStages.publisherOf(store, &legacy, raw),
+        );
+        try std.testing.expectEqualSlices(u8, raw, (try controllerStage(a, store, owner)).?);
+        try std.testing.expectEqual(null, try controllerStage(a, store, other));
+        try RequestStages.consumeSettled(store, other, key);
+        var saved = (try RequestStages.loadFor(a, store, owner)).?;
+        defer saved.deinit();
+        try std.testing.expectEqual(key, saved.value.key.?);
+        try RequestStages.consumeSettled(store, owner, key);
+        try std.testing.expectEqual(null, try controllerStage(a, store, owner));
+        store.rollback();
+        try std.testing.expectEqualSlices(u8, raw, (try store.certification(a, kind, &legacy)).?);
+    }
+};
+
+fn legacyPublisherProbe(
+    mode: enum { listed, stored, payload },
+    work_eligible: bool,
+    residual_eligible: bool,
+    work_first: bool,
+) !void {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var path_buffer: [4096]u8 = undefined;
+    const length = try temp.dir.realPath(std.testing.io, &path_buffer);
+    const path = try std.fmt.allocPrint(scratch, "{s}/state", .{path_buffer[0..length]});
+    var ns = try native.Namespace.open(a, std.testing.io, path);
+    defer support.expectCleanup(ns.close());
+    const store = &ns.store;
+    try store.begin();
+    defer store.rollback();
+    const Cases = LegacyStages;
+    const image = try store.putObject("image");
+    try Cases.seed(store, image);
+    const hold_work = mode != .payload and work_eligible;
+    const hold_residual = mode != .payload and residual_eligible;
+    const w = Cases.Work{
+        .id = Cases.id,
+        .task = Cases.task,
+        .program = image.digest,
+        .input = image,
+        .checkpoint = image,
+        .outcome = image,
+        .outcome_kind = .progressed,
+        .execution_revision = 1,
+        .control_revision = if (work_eligible) 2 else 1,
+        .schedule = if (hold_work) .parked else .queued,
+        .blocker = if (hold_work) .certification_incomplete else null,
+        .policy = .{},
+        .event_watermark = 1,
+    };
+    const r = Cases.Residual{
+        .id = Cases.id,
+        .task = Cases.task,
+        .controller = Cases.id,
+        .succession = @splat(5),
+        .initial_checkpoint = image,
+        .checkpoint = image,
+        .outcome = image,
+        .outcome_kind = .progressed,
+        .current_occurrence = null,
+        .execution_revision = 1,
+        .control_revision = if (residual_eligible) 3 else 2,
+        .schedule = if (hold_residual) .parked else .queued,
+        .blocker = if (hold_residual) .certification_suspect else null,
+    };
+    try store.createRecord(Cases.Work, "workspace_work", w.id, w.task, w);
+    try store.createRecord(Cases.Residual, "controller_residual", r.id, r.task, r);
+    if (mode == .payload) return Cases.payload(scratch, &ns, w, r, work_first);
+    try Cases.markers(scratch, &ns, mode == .listed, .{ hold_work, hold_residual }, work_first);
+}
+
+test "WORK-C07 legacy markers preserve exactly the held publishers across an alias" {
+    try legacyPublisherProbe(.listed, true, true, false);
+    try legacyPublisherProbe(.stored, true, true, true);
+    try legacyPublisherProbe(.listed, true, false, false);
+    try legacyPublisherProbe(.stored, false, true, true);
+    try legacyPublisherProbe(.listed, false, false, true);
+    try legacyPublisherProbe(.stored, false, false, false);
+}
+
+test "WORK-C07 legacy payload keeps its sole publisher across equal-ID control changes" {
+    try legacyPublisherProbe(.payload, false, true, true);
+    try legacyPublisherProbe(.payload, true, false, false);
+    try legacyPublisherProbe(.payload, true, true, true);
+    try legacyPublisherProbe(.payload, false, false, false);
+}
+
 const BootResume = struct {
     var phase: enum { idle, held, resumed } = .idle;
     var task: ?[16]u8 = null;

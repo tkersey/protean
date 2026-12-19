@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export LC_ALL=C
+unset GIT_LITERAL_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_GLOB_PATHSPECS GIT_ICASE_PATHSPECS
+unset GIT_DIFF_OPTS
 
 if [[ $# != 2 ]]; then
     printf 'Usage: bash tools/check_added_lines.sh BASE HEAD\n' >&2

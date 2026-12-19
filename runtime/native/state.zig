@@ -240,7 +240,9 @@ pub const CutName = struct {
     }
     pub fn text(self: *const CutName) error{InvalidArchive}![]const u8 {
         if (self.len > self.bytes.len) return error.InvalidArchive;
-        return self.bytes[0..self.len];
+        const bytes = self.bytes[0..self.len];
+        if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidArchive;
+        return bytes;
     }
 };
 pub const CutPair = struct { artifact: Digest, compiler: Digest, code: Digest };
