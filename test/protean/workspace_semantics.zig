@@ -54,8 +54,7 @@ fn exportCapsule(a: std.mem.Allocator, output: *std.Io.Writer) !void {
     defer builder.deinit();
     var compiled = try horos.source.lower(a, try horos.source.examples.cloned(&builder));
     defer compiled.deinit();
-    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.program));
-    _ = try compiled.encode(a, image);
+    const image = try compiled.encode(a);
     var prepared = try kosmos.Prepared.init(a, image);
     defer prepared.deinit();
     var original = try kosmos.Session.start(a, &prepared, &.{});
@@ -223,8 +222,7 @@ fn emitFixture(
     // image; an independent source cannot merely share an expected answer.
     var compiled = try horos.source.lowerObserved(a, interpreted, .{ .contract = .structural });
     defer compiled.deinit();
-    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.program));
-    _ = try compiled.encode(a, image);
+    const image = try compiled.encode(a);
     if (!std.mem.eql(u8, built.image, image)) return error.SourceImageMismatch;
     var document = try fixtureDocument(a, transport, interpreted, image, compile_ns);
     try native.json.put(

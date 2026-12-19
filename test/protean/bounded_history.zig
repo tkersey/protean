@@ -160,9 +160,8 @@ const Driver = struct {
         const a = std.testing.allocator;
         var compiled = try protean.compile(a, System);
         defer compiled.deinit();
-        const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.program));
+        const image = try compiled.encode(a);
         errdefer a.free(image);
-        _ = try compiled.encode(a, image);
         const args = try protean.contracts.encodeOwned(Input, a, input);
         defer a.free(args);
         return .{

@@ -49,14 +49,13 @@ fn input(items: []const P.OutputItem) Inputs {
 
 fn execute(
     comptime T: type,
-    program: horos.data.activation.Program,
+    program: horos.data.program_image.Image,
     value: Inputs,
 ) !contracts.Decoded(T) {
     const bytes = try contracts.encodeOwned(Inputs, allocator, value);
     defer allocator.free(bytes);
-    const image = try allocator.alloc(u8, try horos.data.program_image.encodedLength(program));
+    const image = try horos.data.program_image.encodeAlloc(allocator, program);
     defer allocator.free(image);
-    _ = try horos.data.program_image.encode(allocator, program, image);
     var outcome = try kosmos.invocation.invoke(allocator, .{
         .image = image,
         .instance = .{ .initial_args = bytes },
@@ -67,7 +66,7 @@ fn execute(
 }
 
 fn expectRejected(
-    program: horos.data.activation.Program,
+    program: horos.data.program_image.Image,
     value: Inputs,
     expected: P.InterpretationFailure,
 ) !void {
@@ -94,7 +93,7 @@ test "actual Kosmos preserves every admitted call and enforces current call poli
         .{ .message = .{ .role = .assistant, .content = .{ .bytes = "a note" } } },
         item(73),
     };
-    var observed = try execute(P.BatchInterpretation, compiled.program, input(&items));
+    var observed = try execute(P.BatchInterpretation, compiled.image(), input(&items));
     defer observed.deinit();
     try std.testing.expectEqual(2, observed.value.accepted.len);
     try std.testing.expectEqual(42, observed.value.accepted[0].choose.value);
@@ -102,19 +101,19 @@ test "actual Kosmos preserves every admitted call and enforces current call poli
 
     var changed = input(&items);
     changed.policy.parallel_calls = false;
-    try expectRejected(compiled.program, changed, .parallel_disallowed);
+    try expectRejected(compiled.image(), changed, .parallel_disallowed);
     changed.policy = .{ .minimum_calls = 1, .maximum_calls = 1, .parallel_calls = true };
-    try expectRejected(compiled.program, changed, .multiple_calls);
+    try expectRejected(compiled.image(), changed, .multiple_calls);
     changed = input(&items);
     changed.policy.minimum_calls = 3;
-    try expectRejected(compiled.program, changed, .missing_answer);
+    try expectRejected(compiled.image(), changed, .missing_answer);
     changed.policy.minimum_calls = 5;
-    try expectRejected(compiled.program, changed, .invalid_selection);
+    try expectRejected(compiled.image(), changed, .invalid_selection);
     changed.policy = .{ .minimum_calls = 0, .maximum_calls = 9, .parallel_calls = true };
-    try expectRejected(compiled.program, changed, .invalid_selection);
+    try expectRejected(compiled.image(), changed, .invalid_selection);
     var empty = input(&.{});
     empty.policy.minimum_calls = 0;
-    var empty_result = try execute(P.BatchInterpretation, compiled.program, empty);
+    var empty_result = try execute(P.BatchInterpretation, compiled.image(), empty);
     defer empty_result.deinit();
     try std.testing.expectEqual(0, empty_result.value.accepted.len);
 }
@@ -133,19 +132,19 @@ test "actual Kosmos rejects forged declaration association variants and offer cu
     defer compiled.deinit();
     var items = [_]P.OutputItem{item(42)};
     items[0].function_call.name.bytes = "other";
-    try expectRejected(compiled.program, input(&items), .declaration_mismatch);
+    try expectRejected(compiled.image(), input(&items), .declaration_mismatch);
     items[0] = item(42);
     items[0].function_call.tool_ordinal_claim = 1;
-    try expectRejected(compiled.program, input(&items), .declaration_mismatch);
+    try expectRejected(compiled.image(), input(&items), .declaration_mismatch);
     items[0] = item(42);
     items[0].function_call.decoded_action.decoded = .{ .other = .{ .value = 42 } };
-    try expectRejected(compiled.program, input(&items), .declaration_mismatch);
+    try expectRejected(compiled.image(), input(&items), .declaration_mismatch);
     items[0] = item(42);
     var unoffered = input(&items);
     unoffered.offered[0] = false;
-    try expectRejected(compiled.program, unoffered, .unoffered);
+    try expectRejected(compiled.image(), unoffered, .unoffered);
     items[0].function_call.decoded_action = .{ .invalid = .integer_range };
-    try expectRejected(compiled.program, input(&items), .invalid_arguments);
+    try expectRejected(compiled.image(), input(&items), .invalid_arguments);
     inline for (.{
         .{ P.Result{ .refusal = .{ .bytes = "declined" } }, P.InterpretationFailure.refusal },
         .{ P.Result{ .transport_failure = .interrupted }, P.InterpretationFailure.transport },
@@ -164,7 +163,7 @@ test "actual Kosmos rejects forged declaration association variants and offer cu
     }) |case| {
         var failed = input(&.{});
         failed.result = case[0];
-        try expectRejected(compiled.program, failed, case[1]);
+        try expectRejected(compiled.image(), failed, case[1]);
     }
 }
 
@@ -183,15 +182,15 @@ test "single answer convenience rejects multiple calls instead of choosing one" 
     const items = [_]P.OutputItem{ item(42), item(73) };
     var value = input(items[0..1]);
     value.policy = .{ .minimum_calls = 1, .maximum_calls = 1, .parallel_calls = false };
-    var valid = try execute(P.Interpretation, compiled.program, value);
+    var valid = try execute(P.Interpretation, compiled.image(), value);
     defer valid.deinit();
     try std.testing.expectEqual(42, valid.value.accepted.choose.value);
     value.result.output.items.items = &items;
-    var many = try execute(P.Interpretation, compiled.program, value);
+    var many = try execute(P.Interpretation, compiled.image(), value);
     defer many.deinit();
     try std.testing.expectEqual(.multiple_calls, many.value.rejected);
     value.policy = batch_policy;
-    var policy = try execute(P.Interpretation, compiled.program, value);
+    var policy = try execute(P.Interpretation, compiled.image(), value);
     defer policy.deinit();
     try std.testing.expectEqual(.non_single_policy, policy.value.rejected);
 }

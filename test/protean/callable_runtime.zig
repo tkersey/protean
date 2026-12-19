@@ -30,9 +30,9 @@ test "static-code callable preserves actual Kosmos observations and branch work"
         defer selected.deinit();
         var raw_stats: kosmos.Statistics = .{};
         var selected_stats: kosmos.Statistics = .{};
-        var before = try observe(allocator, raw.program, &raw_stats);
+        var before = try observe(allocator, raw.image(), &raw_stats);
         defer before.deinit();
-        var after = try observe(allocator, selected.program, &selected_stats);
+        var after = try observe(allocator, selected.image(), &selected_stats);
         defer after.deinit();
         try std.testing.expect(before.record == .completed);
         try std.testing.expect(after.record == .completed);
@@ -59,8 +59,8 @@ test "static-code callable preserves actual Kosmos observations and branch work"
         std.debug.print("callable installs={d} original_bytes={d} selected_bytes={d} " ++
             "functions={d} schemas={d} transitions={d} templates={d} branches={d}\n", .{
             count,
-            try horos.data.program_image.encodedLength(raw.program),
-            try horos.data.program_image.encodedLength(selected.program),
+            try horos.data.program_image.encodedLength(raw.image()),
+            try horos.data.program_image.encodedLength(selected.image()),
             selected.program.functions.len,
             selected.program.schemas.len,
             selected_stats.transitions,
@@ -72,12 +72,11 @@ test "static-code callable preserves actual Kosmos observations and branch work"
 
 fn observe(
     allocator: std.mem.Allocator,
-    program: anytype,
+    program: horos.data.program_image.Image,
     statistics: *kosmos.Statistics,
 ) !kosmos.invocation.Outcome {
-    const image = try allocator.alloc(u8, try horos.data.program_image.encodedLength(program));
+    const image = try horos.data.program_image.encodeAlloc(allocator, program);
     defer allocator.free(image);
-    _ = try horos.data.program_image.encode(allocator, program, image);
     var session = try kosmos.Session.initImage(allocator, image, &.{});
     defer session.deinit();
     session.setStatistics(statistics);

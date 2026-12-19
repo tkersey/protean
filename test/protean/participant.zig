@@ -182,9 +182,8 @@ test "compiled participant uses the actual checked model responder through norma
         "agent.model.invoke.v13",
         compiled.program.effects[0].identity,
     );
-    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.program));
+    const image = try compiled.encode(a);
     defer a.free(image);
-    _ = try compiled.encode(a, image);
     var decoded = try data.program_image.decode(a, image);
     defer decoded.deinit();
 }

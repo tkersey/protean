@@ -224,9 +224,7 @@ pub fn build(
     }, .{});
     defer linked.deinit();
     const interface = try interfaceOf(a, linked.program);
-    const length = try data.program_image.encodedLength(linked.program);
-    const bytes = try a.alloc(u8, length);
-    _ = try linked.encode(a, bytes);
+    const bytes = try linked.encode(a);
     const image_copy = try output.dupe(u8, bytes);
     errdefer output.free(image_copy);
     const input_copy = try output.dupe(u8, interface.input.bytes);

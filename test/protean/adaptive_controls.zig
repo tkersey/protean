@@ -70,13 +70,7 @@ fn controlImage(comptime P: type, allocator: std.mem.Allocator) ![]u8 {
     try protean.admission.verify(allocator, module, &registry);
     var compiled = try horos.program.compile(allocator, module);
     defer compiled.deinit();
-    const image = try allocator.alloc(
-        u8,
-        try horos.data.program_image.encodedLength(compiled.program),
-    );
-    errdefer allocator.free(image);
-    _ = try horos.data.program_image.encode(allocator, compiled.program, image);
-    return image;
+    return compiled.encode(allocator);
 }
 
 fn inferenceProfile() model.AdaptiveInferenceProfile {

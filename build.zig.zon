@@ -1,11 +1,11 @@
 .{
     .name = .protean,
-    .version = "9.2.0",
+    .version = "9.3.0",
     .dependencies = .{
         .horos = .{
             .lazy = true,
-            .url = "git+https://github.com/tkersey/horos#c4a5650bfd4cc829c6c6127ad3c8f541ddb21d86",
-            .hash = "horos-8.1.0-flclaFUyWwCl9i01zOWnYBP9dkda_CL0XC7trjnM4E_O",
+            .url = "git+https://github.com/tkersey/horos#bbcadda6cecf6de48e99dfd6bfa48e9947816c22",
+            .hash = "horos-8.2.0-flclaMYGXQCWh25K5DMVZoQ0-LV8e6wx2ROCdoJnakLa",
         },
     },
     .minimum_zig_version = "0.17.1",
