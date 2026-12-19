@@ -835,17 +835,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (same_cut or !try ctx.refusal(prior, after) or
                         ctx.blocks(after, .refusal)) return false;
                     ctx.cut_rule = .refused;
-                    if (ctx.actual.blocker == null and
-                        (before.control.blocker == null or
-                            state.Blocker.held(before.control.blocker) or
-                            ctx.actual.schedule == .queued))
-                    {
-                        ctx.expected.blocker = null;
-                        ctx.expected.schedule = if (ctx.actual.schedule == before.control.schedule)
-                            before.control.schedule
-                        else
-                            .queued;
-                    }
+                    const command = if (ctx.command) |issued| std.meta.activeTag(issued) else null;
+                    const legacy_pump = command == .pump and ctx.actual.schedule == .queued and
+                        !contracts.eql(after.executable, ctx.self.profile.runtime_identity);
+                    turn_verdict.retryWork(&ctx.expected, if (legacy_pump) null else command);
                     return true;
                 }
 

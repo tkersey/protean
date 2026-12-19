@@ -5506,6 +5506,8 @@ fn forgeLastCut(
             try store.acquiredObject(a, item.observation, null),
         )).value;
         snapshot.work.cut = cut;
+        snapshot.work.schedule = work.schedule;
+        snapshot.work.blocker = work.blocker;
         const rewritten = try store.putObject(
             try contracts.encodeOwned(native.workspace.WorkObservation, a, snapshot),
         );
@@ -5517,6 +5519,7 @@ fn forgeLastCut(
             work.id,
             work.event_watermark,
             rewritten,
+            &snapshot.work,
         );
         var forged = work;
         forged.cut = cut;
@@ -18002,6 +18005,7 @@ fn replaceWorkPublicationEvent(
     work_id: [32]u8,
     watermark: u64,
     snapshot: native.testing.state.Reference,
+    control: ?*const native.workspace.Work,
 ) !void {
     var events = try store.database.prepare(
         "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WHE" ++
@@ -18021,6 +18025,10 @@ fn replaceWorkPublicationEvent(
     );
     for (publications) |*item| if (std.meta.eql(item.work, work_id)) {
         item.observation = snapshot.digest;
+        if (control) |work| {
+            item.control.schedule = work.schedule;
+            item.control.blocker = work.blocker;
+        }
     };
     event_value.workspace_publications.items = publications;
     const event_ref = try store.putObject(
@@ -18076,6 +18084,7 @@ fn rewriteWorkInputs(
             work_id,
             observation.work.event_watermark,
             snapshot,
+            null,
         );
         changed += 1;
     }
@@ -18126,6 +18135,7 @@ fn rewriteCancellationCheckpoint(
             child.id,
             observation.work.event_watermark,
             snapshot,
+            null,
         );
         changed += 1;
     }
@@ -26065,14 +26075,13 @@ test "T-N3 cancellation uses the current refused turn on execution and replay" {
 }
 
 fn forgedEarlierCut(
-    service: anytype,
-    a: std.mem.Allocator,
+    checks: anytype,
     earlier: native.workspace.Work,
     cut: native.testing.state.CutRecord,
     current: native.workspace.Work,
 ) !void {
-    var facts = try service.prepareWorkspaceValidation(current.task);
-    defer facts.deinit();
+    const service = checks.service;
+    const a = checks.scratch;
     const store = &service.namespace.store;
     try store.begin();
     defer store.rollback();
@@ -26085,7 +26094,8 @@ fn forgedEarlierCut(
         .digest = manifest,
         .bytes = service.assets.manifest.len,
     });
-    return service.validateWorkspaceRecordsPrepared(a, current.task, index.records.items, &facts);
+    const records = index.records.items;
+    return service.validateWorkspaceRecordsPrepared(a, current.task, records, checks.facts);
 }
 
 fn liftedAt(service: anytype, a: std.mem.Allocator, task: [16]u8, id: [32]u8) !u64 {
@@ -26144,37 +26154,39 @@ fn fencedLift(fixture: anytype) !void {
     const finished = try pumpFinished(service, a, task, id, 1048576);
     try std.testing.expectEqual(.completed, finished.work.outcome_kind);
     try std.testing.expectEqual(1, refusals.fired);
-    try service.validateWorkspace(a, task);
+    var facts = try service.prepareWorkspaceValidation(task);
+    defer facts.deinit();
+    const checks = .{ .service = service, .scratch = a, .facts = &facts };
+    try validateCutHistory(checks, task);
     const current = (try service.workspaceWork(a, task, id)).value;
     var lifted = refused;
     lifted.event_watermark = try liftedAt(service, a, task, id);
     try std.testing.expect(lifted.event_watermark > refused.event_watermark);
-    const executable = record.executable;
-    try std.testing.expectEqual(service.profile.runtime_identity, executable);
+    try std.testing.expectEqual(service.profile.runtime_identity, record.executable);
     const recomputed: native.testing.state.CutRecord = .{
         .premises = record.premises,
-        .executable = executable,
+        .executable = record.executable,
         .at = record.at,
     };
-    try forgedEarlierCut(service, a, lifted, recomputed, current);
+    try std.testing.expectEqual(.publication_refused, lifted.blocker.?);
+    try std.testing.expectError(
+        error.InvalidArchive,
+        forgedEarlierCut(checks, lifted, recomputed, current),
+    );
+    lifted.blocker = null;
+    try forgedEarlierCut(checks, lifted, recomputed, current);
     var forged = recomputed;
     forged.premises = @splat(9);
-    try std.testing.expectError(
-        error.InvalidArchive,
-        forgedEarlierCut(service, a, lifted, forged, current),
-    );
+    const forged_result = forgedEarlierCut(checks, lifted, forged, current);
+    try std.testing.expectError(error.InvalidArchive, forged_result);
     var elsewhere = recomputed;
     elsewhere.executable = @splat(9);
-    try std.testing.expectError(
-        error.InvalidArchive,
-        forgedEarlierCut(service, a, lifted, elsewhere, current),
-    );
+    const elsewhere_result = forgedEarlierCut(checks, lifted, elsewhere, current);
+    try std.testing.expectError(error.InvalidArchive, elsewhere_result);
     var unfenced = record;
     unfenced.pair = .{ .artifact = @splat(5), .compiler = held.compiler, .code = held.code };
-    try std.testing.expectError(
-        error.InvalidArchive,
-        forgedEarlierCut(service, a, refused, unfenced, current),
-    );
+    const unfenced_result = forgedEarlierCut(checks, refused, unfenced, current);
+    try std.testing.expectError(error.InvalidArchive, unfenced_result);
 }
 
 test "T-B19 a bare lift is admitted only when its pair is fenced or its premises changed" {
@@ -26292,13 +26304,16 @@ fn blockedAbandonForged(fixture: anytype) !void {
     try std.testing.expectEqual(refused.execution_revision + 1, ended.execution_revision);
     try std.testing.expectEqual(null, ended.outer_operation);
     try std.testing.expectEqual(null, ended.cut);
-    try service.validateWorkspace(a, task);
-    try forgedEarlierCut(service, a, refused, refused.cut.?, ended);
+    var facts = try service.prepareWorkspaceValidation(task);
+    defer facts.deinit();
+    const checks = .{ .service = service, .scratch = a, .facts = &facts };
+    try validateCutHistory(checks, task);
+    try forgedEarlierCut(checks, refused, refused.cut.?, ended);
     var blocking = refused.cut.?;
     blocking.cancel = true;
     try std.testing.expectError(
         error.InvalidArchive,
-        forgedEarlierCut(service, a, refused, blocking, ended),
+        forgedEarlierCut(checks, refused, blocking, ended),
     );
 }
 
@@ -28946,6 +28961,7 @@ const BoundedPumpRetry = struct {
     quantum: u64 = 1,
     grant: enum { explicit, owner, advance, start } = .explicit,
     site: S6cSite = .pump,
+    check: enum { retry, schedule, resume_limit } = .retry,
 
     fn issue(
         scenario: BoundedPumpRetry,
@@ -28973,6 +28989,42 @@ const BoundedPumpRetry = struct {
         });
     }
 
+    fn checkSchedule(
+        scenario: BoundedPumpRetry,
+        service: anytype,
+        a: std.mem.Allocator,
+        refused: native.workspace.Work,
+    ) !void {
+        const parked = scenario.grant == .explicit;
+        try std.testing.expectEqual(parked, refused.schedule == .parked);
+        var facts = try service.prepareWorkspaceValidation(refused.task);
+        defer facts.deinit();
+        const checks = .{ .service = service, .scratch = a, .facts = &facts };
+        try validateCutHistory(checks, refused.task);
+        var other = refused;
+        other.schedule = if (parked) .queued else .parked;
+        try rejectForgedCut(checks, other, refused.cut.?);
+    }
+
+    fn checkResumeWait(
+        service: anytype,
+        a: std.mem.Allocator,
+        refused: native.workspace.Work,
+    ) !void {
+        const task = refused.task;
+        const subject: native.workspace.Subject = .{ .task = task, .work = refused.id };
+        for (1..9) |count| {
+            const parent = (try service.task(a, task)).value;
+            const op = try std.fmt.allocPrint(a, "wait-reopen-{d}", .{count});
+            _ = try service.resumeTask(a, op, task, parent.revision);
+            const work = (try service.workspaceWork(a, task, refused.id)).value;
+            try std.testing.expectEqual(count, work.cut.?.reopens);
+            try std.testing.expectEqual(count == 8, work.blocker == .publication_refused);
+            try std.testing.expectEqual(count < 8, service.runnableWaits(subject));
+        }
+        try std.testing.expectEqual(null, service.runnable.find(subject, 0));
+    }
+
     fn exercise(
         scenario: BoundedPumpRetry,
         service: anytype,
@@ -28997,6 +29049,11 @@ const BoundedPumpRetry = struct {
         try std.testing.expectEqual(before.execution_revision, refused.execution_revision);
         try std.testing.expect(contracts.eql(before.outer_operation, refused.outer_operation));
         try holdWorkRetry(service, refused);
+        switch (scenario.check) {
+            .retry => {},
+            .schedule => return scenario.checkSchedule(service, a, refused),
+            .resume_limit => return checkResumeWait(service, a, refused),
+        }
         const replay = try scenario.issue(service, a, before, name);
         try std.testing.expect(replay.replayed and contracts.eql(admitted.receipt, replay.receipt));
         try std.testing.expectError(error.Overloaded, scenario.issue(service, a, refused, early));
@@ -29083,6 +29140,25 @@ test "workspace commands a transient bounded pump preserves its continuation gra
                 .{ .grant = .owner },
                 .{ .grant = .start, .authored = true },
             });
+        }
+    }.run);
+}
+
+test "workspace commands replay checks the refused continuation grant" {
+    try withContextOwner(struct {
+        fn run(fixture: anytype) !void {
+            try boundedPumpRetry(fixture, &.{
+                .{ .check = .schedule },
+                .{ .check = .schedule, .grant = .advance, .suspended = true },
+            });
+        }
+    }.run);
+}
+
+test "workspace commands resume retires the blocked retry deadline" {
+    try withContextOwner(struct {
+        fn run(fixture: anytype) !void {
+            try boundedPumpRetry(fixture, &.{.{ .check = .resume_limit }});
         }
     }.run);
 }

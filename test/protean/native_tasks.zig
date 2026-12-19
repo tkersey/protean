@@ -17397,21 +17397,30 @@ fn s6cDropCase(case: S6cDrop, home: evaluator.Realization) !void {
 
 const SavedDrop = enum { foreign, unpaired };
 
+fn s6cSavedDrop(
+    fixture: *ControllerMicroprogressFixture,
+    saved: SavedDrop,
+) !native.testing.state.RootOperation {
+    var row = try s6cParkDrop(fixture);
+    const omission = &row.pending.?.omission.?;
+    switch (saved) {
+        .foreign => omission.pair.compiler = @splat(0x5c),
+        .unpaired => omission.reason = .unpaired_drop,
+    }
+    try s6cSaveDrop(fixture, row);
+    return row;
+}
+
 fn s6cGateRestart(home: evaluator.Realization, saved: SavedDrop, discard: bool) !void {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     defer clearInjections();
-    var row = try s6cParkDrop(&fixture);
+    const row = try s6cSavedDrop(&fixture, saved);
     const id = row.task;
     const frame = fixture.frame;
     const service = &fixture.service;
     const omission = &row.pending.?.omission.?;
     const dropped = omission.dropped.?;
-    switch (saved) {
-        .foreign => omission.pair.compiler = @splat(0x5c),
-        .unpaired => omission.reason = .unpaired_drop,
-    }
-    try s6cSaveDrop(&fixture, row);
     if (home != .core) try reopenOnHome(&fixture, home);
     try resumeParked(service, frame, id);
     var walk: S6bWalk = try .of(&fixture, id);
@@ -17558,6 +17567,51 @@ test "root cut refusal: L3 a dropped report survives fenced recovery away from t
         try s6cDropCase(.fenced_paired_refusal, home);
         try s6cDropCase(.fenced_paired_transient, home);
         try s6cDropCase(.slot_report, home);
+    }
+}
+
+fn s6cRefusalSettlement(saved: SavedDrop, paired: bool, restart: bool, cause: evaluator.Cut) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const row = try s6cSavedDrop(&fixture, saved);
+    const id = row.task;
+    const dropped = row.pending.?.omission.?.dropped.?;
+    if (restart) try restartOwner(&fixture);
+    const service = &fixture.service;
+    if (!paired) {
+        const support = @import("workspace_test_support.zig");
+        try support.requireUnpairedReference(service, service.roots.source().prepared);
+    }
+    try resumeParked(service, fixture.frame, id);
+    const resumed = try rootRow(&fixture.namespace, fixture.frame, id);
+    try std.testing.expectEqualDeep(S6bWalk.turns.pendingPair(row.pending), resumed.cut.?.pair);
+    evaluator.refusals = .{ .cause = cause, .times = 1 };
+    const blocked = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    try std.testing.expectEqual(1, evaluator.refusals.fired);
+    const after = try rootRow(&fixture.namespace, fixture.frame, id);
+    const pending = after.pending orelse return error.MissingPendingTurn;
+    const reported = try s6cOmitted(&fixture, id);
+    if (paired) {
+        try std.testing.expectEqual(1, reported.rows);
+        try std.testing.expectEqual(.refusal, reported.outcome.?);
+        try std.testing.expectEqualDeep(dropped.key, reported.key.?);
+        try std.testing.expectEqual(dropped.bytes, reported.bytes);
+        try std.testing.expectEqual(null, pending.omission);
+    } else {
+        try std.testing.expectEqualDeep(resumed.cut.?.pair, after.cut.?.pair);
+        try std.testing.expectEqual(0, reported.rows);
+        const kept = pending.omission orelse return error.MissingOmission;
+        try std.testing.expectEqualDeep(dropped, kept.dropped orelse return error.MissingDrop);
+    }
+    try service.validateWorkspace(fixture.frame, id);
+}
+
+test "root cut refusal: L3 a dropped report follows current settlement" {
+    for (std.enums.values(SavedDrop)) |saved| {
+        try s6cRefusalSettlement(saved, false, false, .oversize);
+        try s6cRefusalSettlement(saved, true, false, .oversize);
     }
 }
 

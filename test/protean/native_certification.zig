@@ -16910,3 +16910,111 @@ test "native_certification. later fixed uses stay separate from an inherited com
     try migratedActivation(true, true, false, true);
     try migratedActivation(false, true, true, false);
 }
+
+const PrefixRoot = enum { absent, checked, marked };
+
+fn checkPrefixWitness(
+    owner: *certification.Owner,
+    root: certification.Exposure,
+    copy: certification.Exposure,
+) !void {
+    const a = owner.allocator;
+    const pair = copy.pair.toPair();
+    const parent: certification.Subject = .{ .task = copy.task };
+    const work: certification.Subject = .{ .task = copy.task, .work = copy.work };
+    try std.testing.expectEqual(root.suspect != 0, try owner.suspected(parent));
+    try std.testing.expect(try owner.suspected(work));
+    const stored = try owner.exposure(parent, pair);
+    if (root.uses == 0) {
+        try std.testing.expectEqual(null, stored);
+    } else {
+        try std.testing.expectEqualDeep(root, stored.?);
+        const common = try certification.Owner.archiveOverlap(&owner.namespace.store, stored.?);
+        try std.testing.expectEqual(root.inherited, common);
+    }
+    try std.testing.expectEqualDeep(copy, (try owner.exposure(work, pair)).?);
+    const suspects = try owner.suspects(a);
+    defer a.free(suspects);
+    try std.testing.expectEqual(1 + root.suspect, suspects.len);
+    try std.testing.expectEqual(suspects.len, (try owner.statistics(a)).suspects);
+    if (suspects.len == 2) try std.testing.expect(suspects[0].has_work != suspects[1].has_work);
+    for (suspects) |row|
+        try std.testing.expectEqualDeep(if (row.has_work == 0) root else copy, row);
+}
+
+fn prefixWitness(prior: PrefixRoot, revision: u64, migrate_work: bool) !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    const path = try fixture.path("prefix-witness");
+    var root: certification.Exposure = undefined;
+    var copy: certification.Exposure = undefined;
+    {
+        var namespace = try native.Namespace.open(a, io, path);
+        defer expectCleanup(namespace.close());
+        var service = try fixture.open(&namespace, false);
+        defer expectCleanup(service.close(a));
+        const task = try submit(&service, a, "fork", text("fork"));
+        const owner = service.certifier.?;
+        const job = ForkHistory.jobAt(task, revision, true);
+        const pair = job.pair.toPair();
+        const parent: certification.Subject = .{ .task = task };
+        root = .{ .task = task, .pair = job.pair, .uses = @intFromBool(prior != .absent) };
+        if (prior == .marked) {
+            root.first = 4;
+            root.last = 4;
+            root.unchecked = 1;
+            root.suspect = 1;
+            root.witness = .{ .issuer = 2, .sequence = 1, .step = 1, .field = 1 };
+        }
+        copy = .{
+            .task = task,
+            .pair = job.pair,
+            .has_work = 1,
+            .uses = 1,
+            .first = revision,
+            .last = revision,
+            .unchecked = 1,
+            .inherited = 1,
+            .suspect = 1,
+            .witness = .{ .issuer = 7, .sequence = 2, .step = 1, .field = 2 },
+        };
+        try namespace.store.begin();
+        defer namespace.store.rollback();
+        if (prior != .absent) try owner.putExposure(parent, pair, root);
+        try owner.putExposure(job.subject(), pair, copy);
+        try owner.importFence(pair, copy.witness);
+        try recordForkRevision(owner, task, 2);
+        if (revision <= 2) {
+            root.uses += 1;
+            root.unchecked += 1;
+            root.inherited = 1;
+            root.first = revision;
+            if (prior != .marked) {
+                root.last = revision;
+                root.suspect = 1;
+                root.witness = copy.witness;
+            }
+        }
+        try checkPrefixWitness(owner, root, copy);
+        const subject = if (migrate_work or root.uses == 0) job.subject() else parent;
+        try owner.putExposure(subject, pair, (try owner.exposure(subject, pair)).?);
+        try namespace.commit("test.prefix-migration");
+    }
+    var namespace = try native.Namespace.openExisting(a, io, path);
+    defer expectCleanup(namespace.close());
+    const roots = try fixture.launches.core(a, fixture.application.image);
+    const host = native.kosmos.recordingHost(roots.host());
+    var owner = try certification.Owner.init(a, &namespace, host, io, false);
+    defer expectCleanup(owner.deinit());
+    try checkPrefixWitness(&owner, root, copy);
+}
+
+test "native_certification. retired coverage keeps the original fence witness across migration" {
+    try prefixWitness(.checked, 2, false);
+    try prefixWitness(.checked, 3, true);
+    try prefixWitness(.absent, 1, true);
+    try prefixWitness(.marked, 2, true);
+}

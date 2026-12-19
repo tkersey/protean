@@ -3979,7 +3979,7 @@ pub const Owner = struct {
                 );
             }
             root.value.update(root.window.range());
-            if (missing) {
+            if (missing or (root.value.suspect == 0 and copy.value.suspect != 0)) {
                 root.value.suspect = copy.value.suspect;
                 root.value.witness = copy.value.witness;
                 std.mem.swap(Row, root, copy);
