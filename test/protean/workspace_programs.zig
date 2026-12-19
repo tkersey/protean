@@ -4879,6 +4879,7 @@ fn heldFencedSwitch(fixture: anytype) !void {
         try service.io.sleep(.fromMilliseconds(1), .awake);
     stage = "fence";
     try service.namespace.store.begin();
+    errdefer service.namespace.store.rollback();
     try service.certifier.?.importFence(pair, .{});
     try service.namespace.commit("workspace.test-fence");
     SwitchGate.released.store(true, .release);
@@ -5832,6 +5833,7 @@ fn refuseOuterCut(
     try std.testing.expect(command.value == .cancel);
     if (fence) {
         try service.namespace.store.begin();
+        errdefer service.namespace.store.rollback();
         try service.certifier.?.importFence(.{
             .artifact = attempt.artifact,
             .compiler = attempt.compiler,
@@ -6729,8 +6731,13 @@ const Authored = struct {
 fn authoredFixture(fixture: anytype) !Authored {
     const service = fixture.service;
     const authored = try authoredRoot(service, fixture.scratch);
+    const profile = service.profile;
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
+    errdefer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
     const live = try prepareWorkerValidation(fixture);
     for (0..64) |_| {
         const step = try service.pump(fixture.scratch);
@@ -23264,6 +23271,7 @@ fn reconstructionResidualHold(fixture: anytype, a: std.mem.Allocator) !bool {
         return error.MissingPredecessorExposure;
     try std.testing.expectEqual(@as(u64, 1), carried.inherited);
     try fixture.namespace.store.begin();
+    errdefer fixture.namespace.store.rollback();
     try owner.importFence(inherited_pair, .{});
     try fixture.namespace.commit("certification.test-residual-fence");
     try std.testing.expect(try owner.suspected(subject));
@@ -26153,6 +26161,7 @@ fn fencedLift(fixture: anytype) !void {
     const record = refused.cut.?;
     const held = record.pair.?;
     try service.namespace.store.begin();
+    errdefer service.namespace.store.rollback();
     try service.certifier.?.importFence(.{
         .artifact = held.artifact,
         .compiler = held.compiler,
@@ -26229,6 +26238,7 @@ fn importLift(fixture: anytype, saturate: bool) !void {
     const refused = try pumpRefused(service, a, task, id);
     const held = refused.cut.?.pair.?;
     try service.namespace.store.begin();
+    errdefer service.namespace.store.rollback();
     const pair: native.certification.Pair = .{
         .artifact = held.artifact,
         .compiler = held.compiler,
@@ -28789,6 +28799,7 @@ fn workLiftHistory(fixture: anytype, changes: []const LiftMismatch) !void {
     try std.testing.expectEqual(.parked, blocked.schedule);
     const pair = blocked.cut.?.pair orelse return error.MissingCutPair;
     try service.namespace.store.begin();
+    errdefer service.namespace.store.rollback();
     try service.certifier.?.importFence(.{
         .artifact = pair.artifact,
         .compiler = pair.compiler,

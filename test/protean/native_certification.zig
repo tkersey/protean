@@ -8538,14 +8538,22 @@ pub const VerifyHold = struct {
     var entered: std.atomic.Value(u32) = .init(0);
 
     fn hold(_: native.testing.verification.Point) void {
+        pause();
+    }
+
+    fn pause() void {
         if (entered.fetchAdd(1, .acq_rel) != 0) return;
         const io = std.testing.io;
         while (!released.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch return;
     }
 
-    pub fn arm() void {
+    fn reset() void {
         entered.store(0, .release);
         released.store(false, .release);
+    }
+
+    pub fn arm() void {
+        reset();
         native.testing.verification.gate = hold;
     }
 
@@ -8786,10 +8794,12 @@ const SliceRun = struct {
 
     fn issue(self: *SliceRun) !void {
         const owner = self.held.service.certifier.?;
+        owner.probe.completed_cursor = false;
         const job = try onlyJob(owner);
         const grant = try owner.slice(job);
         const balance = try owner.ledger(job.task);
         owner.frozen = owner.now() + 10 * (grant.nanoseconds -| balance.available());
+        defer owner.probe.setup = 0;
         try std.testing.expect(try self.held.service.certify());
     }
 
@@ -8799,59 +8809,94 @@ const SliceRun = struct {
         defer std.testing.allocator.free(jobs);
         return jobs.len == 0;
     }
+
+    fn heldOrFinished(self: *SliceRun) !bool {
+        const owner = self.held.service.certifier.?;
+        const io = std.testing.io;
+        const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 300_000;
+        while (owner.verifier.running()) {
+            if (VerifyHold.entered.load(.acquire) != 0) return true;
+            if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline)
+                return error.VerifierDidNotFinish;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return false;
+    }
+
+    fn closeHeld(self: *SliceRun, mismatch: bool, before_child: bool) !void {
+        const owner = self.held.service.certifier.?;
+        const pair = self.job.pair.toPair();
+        const before = try owner.pairState(pair);
+        const issued = try onlyJob(owner);
+        const right = try owner.slice(issued);
+        try std.testing.expect(owner.verifier.running());
+        try std.testing.expectEqual(.running, issued.phase);
+        try std.testing.expectEqual(self.job.key, issued.key);
+        try std.testing.expect(issued.charged != 0);
+        const store = &self.held.namespace.store;
+        try store.begin();
+        errdefer store.rollback();
+        try owner.close(self.job.task);
+        try self.held.namespace.commit("test.close-during-replay");
+        const closed = try owner.ledger(self.job.task);
+        try std.testing.expect(closed.closed != 0);
+        try std.testing.expectEqual(issued.key, closed.outstanding);
+        if (mismatch) owner.probe.slice_verdict = mismatched;
+        defer owner.probe.slice_verdict = null;
+        VerifyHold.release();
+        const done = try self.settled();
+        const after = try owner.pairState(pair);
+        const balance = try owner.ledger(self.job.task);
+        try std.testing.expectEqual(before.agreements, after.agreements);
+        try std.testing.expectEqual(before.incomplete, after.incomplete);
+        try std.testing.expectEqual(closed.lost, balance.lost);
+        try std.testing.expectEqual(@intFromBool(mismatch), after.fenced);
+        const fences = try owner.fences(std.testing.allocator);
+        defer std.testing.allocator.free(fences);
+        try std.testing.expectEqual(@as(usize, @intFromBool(mismatch)), fences.len);
+        if (done) return std.testing.expect(balance.outstanding.empty());
+        try std.testing.expect(before_child and !owner.probe.completed_cursor);
+        try std.testing.expectEqual(issued.key, balance.outstanding);
+        const pending = try onlyJob(owner);
+        try std.testing.expectEqual(issued.key, pending.key);
+        try std.testing.expectEqual(.pending, pending.phase);
+        try std.testing.expectEqual(0, pending.charged);
+        const retry = try owner.slice(pending);
+        try std.testing.expectEqual(right.authorized_cursor, retry.authorized_cursor);
+        try std.testing.expectEqual(right.cursor_bytes, retry.cursor_bytes);
+        try std.testing.expect(retry.nanoseconds >= right.nanoseconds);
+        try std.testing.expect(retry.stalls >= right.stalls);
+    }
 };
 
-fn slicesToVerdict() !usize {
-    var run: SliceRun = undefined;
-    try run.init("slice-count");
-    defer run.deinit();
-    for (1..64) |count| {
-        try run.issue();
-        if (try run.settled()) return count;
-    }
-    return error.ReplayDidNotFinish;
-}
-
-fn closeDuringLastSlice(name: []const u8, count: usize, mismatch: bool) !void {
+fn closeDuringReplay(name: []const u8, mismatch: bool, prior: ?usize) !usize {
     var run: SliceRun = undefined;
     try run.init(name);
     defer run.deinit();
     const owner = run.held.service.certifier.?;
-    for (1..count) |_| {
-        try run.issue();
-        try std.testing.expect(!try run.settled());
-    }
-    const pair = run.job.pair.toPair();
-    const before = try owner.pairState(pair);
-    VerifyHold.arm();
+    if (prior == null) owner.verifier.before_agreement = VerifyHold.pause;
+    if (prior == null and !mismatch) owner.probe.setup = 500 * std.time.ns_per_ms;
+    VerifyHold.reset();
     defer VerifyHold.disarm();
-    try run.issue();
-    try VerifyHold.reached();
-    const store = &run.held.namespace.store;
-    try store.begin();
-    try owner.close(run.job.task);
-    try run.held.namespace.commit("test.close-during-replay");
-    const closed = try owner.ledger(run.job.task);
-    try std.testing.expect(closed.closed != 0);
-    if (mismatch) owner.probe.slice_verdict = mismatched;
-    defer owner.probe.slice_verdict = null;
-    VerifyHold.release();
-    try std.testing.expect(try run.settled());
-    const after = try owner.pairState(pair);
-    const balance = try owner.ledger(run.job.task);
-    try std.testing.expectEqual(before.agreements, after.agreements);
-    try std.testing.expectEqual(closed.lost, balance.lost);
-    try std.testing.expect(balance.outstanding.empty());
-    try std.testing.expectEqual(@intFromBool(mismatch), after.fenced);
-    const fences = try owner.fences(std.testing.allocator);
-    defer std.testing.allocator.free(fences);
-    try std.testing.expectEqual(@as(usize, @intFromBool(mismatch)), fences.len);
+    var cursors: usize = 0;
+    for (1..64) |_| {
+        if (prior == cursors) VerifyHold.arm();
+        try run.issue();
+        if (try run.heldOrFinished()) {
+            try run.closeHeld(mismatch, prior != null);
+            return cursors;
+        }
+        try std.testing.expect(!try run.settled());
+        if (owner.probe.completed_cursor) cursors += 1;
+    }
+    return error.ReplayDidNotFinish;
 }
 
 test "native_certification. a close during a held adaptive replay credits nothing and fences" {
-    const count = try slicesToVerdict();
-    try closeDuringLastSlice("close-agreement", count, false);
-    try closeDuringLastSlice("close-mismatch", count, true);
+    const steps = try closeDuringReplay("close-agreement", false, null);
+    try std.testing.expect(steps > 0);
+    try std.testing.expectEqual(steps, try closeDuringReplay("close-mismatch", true, null));
+    try std.testing.expectEqual(steps, try closeDuringReplay("slice-count", false, steps));
 }
 
 const FairVerifier = struct {
@@ -17511,4 +17556,180 @@ test "native_certification. post-activation fixed coverage outlives a stationary
     try residualClocks(false, true, false, false);
     try residualClocks(false, false, false, true);
     try residualClocks(false, false, true, false);
+}
+
+fn reopenCoverage(owner: *certification.Owner) !void {
+    var restored = try certification.Owner.init(
+        owner.allocator,
+        owner.namespace,
+        owner.host,
+        owner.io,
+        owner.hold,
+    );
+    try restored.deinit();
+}
+
+fn advanceZero(
+    comptime T: type,
+    comptime kind: []const u8,
+    owner: *certification.Owner,
+    task: [16]u8,
+    revision: u64,
+) !void {
+    const a = owner.allocator;
+    const store = &owner.namespace.store;
+    const bytes = (try store.recordBytes(a, kind, @splat(0), task)).?;
+    defer a.free(bytes);
+    var current = try contracts.decodeOwned(T, a, bytes);
+    defer current.deinit();
+    current.value.execution_revision = revision;
+    try store.putTurnRecord(T, kind, @splat(0), task, current.value);
+}
+
+const ClockHistory = enum { distinct, crowded, unfenced, credited, single };
+
+fn inspectClocks(
+    owner: *certification.Owner,
+    row: certification.Exposure,
+    shared: bool,
+) !void {
+    const store = &owner.namespace.store;
+    try store.beginReadOnly();
+    defer store.rollback();
+    var rows = try certification.Owner.storedExposures(owner.allocator, store, row.task);
+    defer rows.deinit(owner.allocator);
+    var subjects = [_]bool{ false, false };
+    for (rows.items) |value| {
+        if (!contracts.eql(row.pair, value.pair)) continue;
+        try std.testing.expectEqualDeep(row.work, value.work);
+        try std.testing.expect(value.has_work <= 1 and !subjects[value.has_work]);
+        subjects[value.has_work] = true;
+        try std.testing.expectEqual(row.unchecked, value.unchecked);
+        try std.testing.expectEqual(row.first, value.first);
+        try std.testing.expectEqual(row.last, value.last);
+        try std.testing.expectEqualDeep(row.witness, value.witness);
+        try std.testing.expectEqual(row.suspect, value.suspect);
+        if (value.has_work == 0) {
+            const common = try certification.Owner.archiveOverlap(store, value);
+            try std.testing.expectEqual(if (shared) row.unchecked else 0, common);
+        }
+    }
+    try std.testing.expect(subjects[row.has_work]);
+    try std.testing.expectEqual(shared, subjects[1 - row.has_work]);
+}
+
+fn settledClocks(mode: ClockHistory, work: bool, activate: bool, inspect: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("settled-clocks");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    const job = ForkHistory.jobAt(task, 2, work);
+    const pair = job.pair.toPair();
+    const peer = ForkHistory.jobAt(task, 1, !work).subject();
+    const fixed: []const u64 = switch (mode) {
+        .distinct, .unfenced => &.{ 2, 5, 3 },
+        .crowded => &.{ 1, 1 },
+        .credited => &.{ 4, 5 },
+        .single => &.{5},
+    };
+    const high: u64 = if (mode == .distinct) 5 else 3;
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    const credited = mode == .credited or mode == .single;
+    var row = writer.row(work, fixed.len + @as(u64, @intFromBool(credited)), fixed);
+    row.inherited = 0;
+    if (mode != .unfenced) {
+        row.suspect = 1;
+        row.witness = .{ .issuer = 2, .sequence = 3, .field = 1, .step = 1 };
+    }
+    try store.begin();
+    defer store.rollback();
+    try rootAt(owner, task, 0, if (work) 5 else high);
+    try zeroWorkAt(owner, task, if (work) high else 5);
+    try owner.putExposure(job.subject(), pair, row);
+    try held.namespace.commit("test.legacy-clocks");
+    if (inspect) try inspectClocks(owner, row, mode != .distinct);
+    try reopenCoverage(owner);
+    const head = store.head;
+    try reopenCoverage(owner);
+    try std.testing.expectEqualDeep(head, store.head);
+    try store.begin();
+    if (mode == .distinct) {
+        try std.testing.expect(try owner.exposure(peer, pair) == null);
+        return;
+    }
+    for (fixed) |revision| ledger.add(revision, .both, null);
+    if (activate) {
+        try owner.activateController(task, @splat(7), @splat(8));
+        try rootAt(owner, task, 1, 6);
+    } else if (mode == .unfenced) {
+        const used: certification.Certified = .{ .pair = pair, .attempt = null };
+        try owner.settle(job.subject(), 4, used, held.service.roots.source(), null);
+        ledger.add(4, if (work) .work else .root, null);
+    } else if (work) {
+        try advanceZero(native.workspace.Work, "workspace_work", owner, task, 5);
+    } else try rootAt(owner, task, 0, 5);
+    if (mode == .unfenced) try owner.importFence(pair, .{ .issuer = 1, .sequence = 7 });
+    try std.testing.expect(try owner.suspected(peer));
+    try ledger.check(owner, job);
+}
+
+test "native_certification. mixed coverage survives activation before any peer write" {
+    for ([_]bool{ false, true }) |work| {
+        try settledClocks(.crowded, work, true, false);
+        try settledClocks(.distinct, work, false, true);
+    }
+}
+
+test "native_certification. an unfenced mixed prefix survives export and another use" {
+    for ([_]bool{ false, true }) |work| {
+        try settledClocks(.unfenced, work, false, false);
+        try settledClocks(.unfenced, work, true, true);
+    }
+}
+
+test "native_certification. a checked first use can leave only later peer revisions" {
+    for ([_]bool{ false, true }) |work| {
+        try settledClocks(.credited, work, false, true);
+        try settledClocks(.single, work, true, false);
+    }
+}
+
+fn settledResidual(extended: bool, inspect: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("settled-residual");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try rootAt(owner, task, 1, 7);
+    try recordForkClocks(owner, task, 3, 3);
+    const job = ForkHistory.jobAt(task, 6, true);
+    const pair = job.pair.toPair();
+    const parent: certification.Subject = .{ .task = task };
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    const fixed: []const u64 = if (extended) &.{ 2, 3, 6 } else &.{6};
+    var row = writer.row(true, fixed.len + 1, fixed);
+    row.inherited = 1;
+    row.suspect = 1;
+    row.witness = .{ .issuer = 2, .sequence = 3, .field = 1, .step = 1 };
+    try owner.putExposure(job.subject(), pair, row);
+    try held.namespace.commit("test.legacy-residual");
+    for (fixed) |revision| ledger.add(revision, .both, null);
+    if (inspect) try ledger.check(owner, job);
+    try reopenCoverage(owner);
+    try store.begin();
+    try advanceZero(native.testing.state.ControllerResidual, "controller_residual", owner, task, 6);
+    try std.testing.expect(try owner.suspected(parent));
+    try ledger.check(owner, job);
+}
+
+test "native_certification. advancing a residual preserves the earlier shared range" {
+    try settledResidual(false, false);
+    try settledResidual(true, true);
 }

@@ -87,6 +87,10 @@ pub fn Verifications(comptime Ticket: type) type {
                     input.stalls,
                     &job.owner.stopping,
                 ) catch runner.Finished{ .output = .{ .retry = .operational }, .child_cpu = 0 };
+                if (builtin.is_test and done.output == .verdict) {
+                    if (done.output.verdict == .agreement)
+                        if (job.owner.before_agreement) |hold| hold();
+                }
                 job.result = .{
                     .finished = done,
                     .thread_cpu = threadCpu(io) -| started,
@@ -116,6 +120,8 @@ pub fn Verifications(comptime Ticket: type) type {
         stopping: std.atomic.Value(bool) = .init(false),
         jobs: [jobs_max]?*Job = @splat(null),
         refused_until: i64 = 0,
+        before_agreement: if (builtin.is_test) ?*const fn () void else void =
+            if (builtin.is_test) null else {},
         fail_prepare: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
 
         pub fn init(io: std.Io) Self {

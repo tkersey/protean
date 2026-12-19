@@ -1569,6 +1569,7 @@ pub const Owner = struct {
         try self.importPolicies();
         _ = try AttemptKeys.highWater(namespace);
         _ = try self.runnableJobs();
+        try LegacyCoverage.restore(&self);
         try namespace.fences.acquire(namespace, host);
         return self;
     }
@@ -3956,7 +3957,8 @@ pub const Owner = struct {
         fn mixedWorkspace(store: *Store, value: Exposure, fixed: Unchecked) !bool {
             if (value.inherited != 0 or fixed.count == 0 or fixed.first > fixed.last) return false;
             const crowded = fixed.count > (fixed.last - fixed.first) +| 1;
-            if (!crowded and value.suspect == 0) return false;
+            const writing = store.transaction and !store.read_only;
+            if (!crowded and value.suspect == 0 and writing) return false;
             const Work = @import("workspace_state.zig").Work;
             var workspace = try parkRecord(
                 Work,
@@ -3971,8 +3973,11 @@ pub const Owner = struct {
                 !std.mem.allEqual(u8, &workspace.value.id, 0)) return error.CorruptState;
             const root = try rootClock(store, value.task, 0) orelse return false;
             const other = workspace.value.execution_revision;
-            if (fixed.last > @max(root, other) or fixed.first > @min(root, other)) return false;
-            if (!crowded and fixed.last <= (if (value.has_work == 0) root else other)) return false;
+            if (fixed.last > @max(root, other)) return false;
+            if (fixed.first > @min(root, other) and (crowded or value.uses <= fixed.count))
+                return false;
+            const tagged = if (value.has_work == 0) root else other;
+            if (!crowded and fixed.last <= tagged) return false;
             var query = try store.database.prepare(
                 "SELECT 1 FROM records WHERE task=? AND id=zeroblob(32) AND " ++
                     "kind IN ('controller_residual','controller_succession') LIMIT 1",
@@ -4664,6 +4669,39 @@ pub const Owner = struct {
                 try remember(owner, subject.task, code, 0);
         }
 
+        fn restore(owner: *Owner) !void {
+            const store = &owner.namespace.store;
+            var pending: std.ArrayList(LegacyCoverage) = .empty;
+            defer pending.deinit(owner.allocator);
+            {
+                var query = try store.database.prepare(
+                    "SELECT DISTINCT task FROM records WHERE id=zeroblob(32) AND " ++
+                        "kind IN ('workspace_work','controller_residual')",
+                    &.{},
+                );
+                defer query.deinit();
+                while (try query.step() == .row) {
+                    const bytes = try query.bytes(0);
+                    if (bytes.len != 16) return error.CorruptState;
+                    const task = bytes[0..16].*;
+                    const rows = try owner.taskExposures(task, null);
+                    defer owner.allocator.free(rows);
+                    for (rows) |value| {
+                        if (value.has_work != 0) continue;
+                        const pair = value.pair.toPair();
+                        const shared = try resolveCoverage(store, value.subject(), pair) orelse
+                            continue;
+                        if (!shared.single) try pending.append(owner.allocator, shared);
+                    }
+                }
+            }
+            if (pending.items.len == 0) return;
+            try store.begin();
+            defer store.rollback();
+            for (pending.items) |*shared| try shared.persist(owner);
+            try owner.namespace.commit("certification.restore-coverage");
+        }
+
         fn migrate(owner: *Owner, subject: Subject, pair: Pair, incoming: ?Exposure) !void {
             const store = &owner.namespace.store;
             const shared = try resolveCoverage(store, subject, pair) orelse return;
@@ -4672,6 +4710,14 @@ pub const Owner = struct {
                     exposureMatches(shared.rows[1].value, subject) and
                     value.inherited < shared.rows[1].value.inherited) return;
             }
+            try shared.persist(owner);
+        }
+
+        fn persist(shared: *const LegacyCoverage, owner: *Owner) !void {
+            const store = &owner.namespace.store;
+            const value = shared.rows[0].value;
+            const subject = value.subject();
+            const pair = value.pair.toPair();
             for (shared.entries()) |row| {
                 const id = exposureId(row.value.subject(), pair);
                 try owner.put(.exposure, &id, row.value);

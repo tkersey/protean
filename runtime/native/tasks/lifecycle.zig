@@ -78,6 +78,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const Realizations = @import("../realization.zig").Realizations;
             self.realizations = try Realizations.create(a, io, roots.reaper());
             errdefer self.realizations.destroy(a);
+            _ = try store(&self).auditRetention(handlers, application.image_identity);
             const certifier = try a.create(certification.Owner);
             errdefer a.destroy(certifier);
             certifier.* = try .init(
@@ -91,7 +92,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try certifier.registerResident(roots.source());
             self.certifier = certifier;
             try io.randomSecure(&self.owner_epoch);
-            _ = try store(&self).auditRetention(handlers, application.image_identity);
             try recover(&self, a, null);
             try recoverWorkspace(&self, a);
             try recoverControllerResiduals(&self, a, null);
