@@ -24538,6 +24538,7 @@ fn reconstructionForgeResidualPublication(
                 event.subject_publications.items,
             );
             for (publications) |*subject| {
+                if (subject.* != .residual) continue;
                 const publication = &subject.residual;
                 if (!std.meta.eql(publication.value.id, residual.id)) continue;
                 publication.value = later;
@@ -24580,7 +24581,9 @@ fn reconstructionRejectCleanupTime(fixture: anytype, residual: anytype) !void {
             forged.subject_publications.items,
         );
         forged.subject_publications.items = publications;
+        var replaced = false;
         for (publications) |*subject| {
+            if (subject.* != .residual) continue;
             const publication = &subject.residual;
             if (!std.meta.eql(publication.value.id, residual.id)) continue;
             try std.testing.expectEqualDeep(
@@ -24588,7 +24591,9 @@ fn reconstructionRejectCleanupTime(fixture: anytype, residual: anytype) !void {
                 replacement.occurrence.?.id,
             );
             publication.* = replacement;
+            replaced = true;
         }
+        try std.testing.expect(replaced);
         try fixture.namespace.store.begin();
         defer fixture.namespace.store.rollback();
         const rewritten = try fixture.namespace.store.putObject(
@@ -25270,6 +25275,7 @@ fn reconstructionCapturedPublications(
 ) !bool {
     var replaced = false;
     for (publications) |*subject| {
+        if (subject.* != .residual) continue;
         const publication = &subject.residual;
         if (!std.meta.eql(publication.value.id, id)) continue;
         const pending_occurrence = publication.occurrence orelse continue;
@@ -27076,11 +27082,13 @@ fn forgeSuccessionLift(
     while (try events.step() == .row) {
         var event = (try contracts.decodeOwned(State.Event, a, try events.bytes(1))).value;
         if (event.kind != .cut or event.workspace_command == null) continue;
+        const items = event.subject_publications.items;
+        if (items.len != 1 or items[0] != .succession or
+            !contracts.eql(items[0].succession.id, row.id)) continue;
         var forged = row;
         forged.cut = cut;
         const Succession = State.ControllerSuccession;
         const snapshot = try store.putObject(try contracts.encodeOwned(Succession, a, forged));
-        const items = event.subject_publications.items;
         const publications = try a.dupe(State.SubjectPublication, items);
         publications[0].succession.observation = snapshot;
         event.subject_publications.items = publications;
@@ -28744,6 +28752,12 @@ test "T-m6 cancelling parked work request_cut counts refusal and preserves sched
 }
 
 fn liftClearsWorkBlockerAndValidates(fixture: anytype) !void {
+    try workLiftHistory(fixture, &.{ .watermark, .schedule, .task });
+}
+
+const LiftMismatch = enum { watermark, schedule, task };
+
+fn workLiftHistory(fixture: anytype, changes: []const LiftMismatch) !void {
     const a = fixture.scratch;
     const service = fixture.service;
     const profile = service.profile;
@@ -28790,7 +28804,57 @@ fn liftClearsWorkBlockerAndValidates(fixture: anytype) !void {
     const after = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expectEqual(null, after.blocker);
     try std.testing.expectEqual(.parked, after.schedule);
-    try service.validateWorkspace(a, task);
+    try std.testing.expectEqual(blocked.execution_revision, after.execution_revision);
+    var lifted = blocked;
+    lifted.event_watermark = try liftedAt(service, a, task, id);
+    try std.testing.expect(blocked.event_watermark < lifted.event_watermark);
+    try std.testing.expect(lifted.event_watermark < after.event_watermark);
+    var facts = try service.prepareWorkspaceValidation(task);
+    defer facts.deinit();
+    const checks = .{ .service = service, .scratch = a, .facts = &facts };
+    try validateCutHistory(checks, task);
+    for (changes) |change| try rejectLiftMismatch(checks, lifted, change);
+}
+
+fn rejectLiftMismatch(checks: anytype, lifted: native.workspace.Work, change: LiftMismatch) !void {
+    const service = checks.service;
+    const a = checks.scratch;
+    const store = &service.namespace.store;
+    var item = try publicationAt(service, a, lifted);
+    try store.begin();
+    defer store.rollback();
+    switch (change) {
+        .schedule => {
+            try std.testing.expectEqual(.parked, item.control.schedule);
+            item.control.schedule = .queued;
+        },
+        .watermark, .task => {
+            const Observation = native.workspace.WorkObservation;
+            const bytes = try store.acquiredObject(a, item.observation, null);
+            defer a.free(bytes);
+            var observed = try contracts.decodeOwned(Observation, a, bytes);
+            defer observed.deinit();
+            const work = &observed.value.work;
+            try std.testing.expectEqual(lifted.event_watermark, work.event_watermark);
+            try std.testing.expectEqual(lifted.task, work.task);
+            if (change == .watermark) work.event_watermark -= 1 else work.task[0] ^= 1;
+            const rewritten = try store.putObject(try contracts.encodeOwned(
+                Observation,
+                a,
+                observed.value,
+            ));
+            item.observation = rewritten.digest;
+        },
+    }
+    try replacePublicationAt(service, a, lifted, item);
+    const index = try store.archiveIndex(a, lifted.task, .{
+        .digest = native.testing.digest(service.assets.manifest),
+        .bytes = service.assets.manifest.len,
+    });
+    try std.testing.expectError(
+        error.InvalidArchive,
+        service.validateWorkspaceRecordsPrepared(a, lifted.task, index.records.items, checks.facts),
+    );
 }
 
 test "T-m6 lift clears publication_refused blocker on work and validates archive" {

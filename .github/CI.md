@@ -24,8 +24,8 @@ downstream build compiles the LLVM product a second time, and that compile took
 330 seconds on the fastest hosted CPU and more than its 480-second limit on the
 slowest, so the workflow failed whenever the slowest runner took the
 downstream lane. Each job also has its own timeout, 15 minutes for a build and
-10 minutes for a run, and each `zig build qualify` its own deadline, 900
-seconds in a build job and 600 seconds in a run job.
+10 minutes for a run. The qualification runner enforces a separate deadline
+of 900 seconds for a build and 600 seconds for a run.
 
 On 2026-12-05 the owner gave the promotion-proof build its own budget, 5,400
 seconds, and, once the product compile alone proved longer than the build
@@ -68,11 +68,14 @@ exact Zig 0.17.1 and safe optimization.
 The [TigerStyle gate](../docs/tiger-style.md) runs alongside the qualification
 lanes. It checks every tracked Zig file at the exact committed PR head, main
 push head, or manual-run head, including unchanged code. It runs the pinned
-auditor's tests and launcher integration probes, then `tools/check-python-types.sh`.
+auditor's tests and launcher integration probes, tests the added-lines check,
+runs `tools/check_added_lines.sh` against the base and head, then runs
+`tools/check-python-types.sh`.
 
-Every build and run job runs `zig build qualify` with its lane's groups against
-a private checkout of the commit, the same command and groups as local
-qualification. A group that builds an output for other groups (`product`,
+Each build job runs `zig build qualify` with its lane's groups in a private
+checkout of the commit. Run jobs invoke the Node qualification runner directly
+on the downloaded builds. Both use the same groups as local qualification.
+A group that builds an output for other groups (`product`,
 `concurrency-tests`, `owner-tasks-tests`, `workspace-general-tests`, `ahead-tests`,
 `promotion-tests`, `direct-product`, `laws-tests`,
 `realization-direct-tests` and `realization-lockstep-tests`) installs it into a directory of its own.
@@ -106,9 +109,8 @@ fetches both packages, so the saved set is complete. No compiler cache or
 attempt the gate accepts every run job uses the builds of that attempt.
 `--prebuilt` also refuses outputs that `--build-only` did not finish for the
 same commit.
-Run jobs invoke the Node qualification runner directly on the downloaded builds.
-It checks their commit and enforces the same test selection and time budget.
-Starting the runner requires no Zig package downloads.
+The Node runner checks the commit and enforces the same test selection and
+time budget without downloading Zig packages.
 
 | Lane | Build job | Run job | Checks |
 | --- | --- | --- | --- |

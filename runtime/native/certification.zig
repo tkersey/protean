@@ -3738,6 +3738,7 @@ pub const Owner = struct {
             };
             shared.rows[1].value.inherited = carried.window.fixed.count;
             try shared.restoreWindow(store, saved, legacy);
+            if (shared.rows[0].value.unchecked > root.unchecked) shared.restoreWitness(false);
             return shared;
         }
 
@@ -3979,12 +3980,17 @@ pub const Owner = struct {
                 );
             }
             root.value.update(root.window.range());
-            if (missing or (root.value.suspect == 0 and copy.value.suspect != 0)) {
-                root.value.suspect = copy.value.suspect;
-                root.value.witness = copy.value.witness;
-                std.mem.swap(Row, root, copy);
-            }
+            shared.restoreWitness(missing);
             return shared.*;
+        }
+
+        fn restoreWitness(shared: *LegacyCoverage, missing: bool) void {
+            const root = &shared.rows[0];
+            const copy = &shared.rows[1];
+            if (!missing and (root.value.suspect != 0 or copy.value.suspect == 0)) return;
+            root.value.suspect = copy.value.suspect;
+            root.value.witness = copy.value.witness;
+            std.mem.swap(Row, root, copy);
         }
 
         fn prefixWindow(
@@ -4022,6 +4028,20 @@ pub const Owner = struct {
             return @min(inherited, source.count, copy.count);
         }
 
+        fn importedPrefix(
+            shared: *LegacyCoverage,
+            store: *Store,
+            cut: u64,
+            missing: bool,
+        ) !?LegacyCoverage {
+            const root = shared.rows[0].value;
+            const fixed = shared.rows[1].window.fixed;
+            if (fixed.count == 0 or fixed.first > cut or root.uses != root.unchecked or
+                root.uses == std.math.maxInt(u64) or (root.unchecked != 0 and root.first <= cut) or
+                try otherClock(store, root.task)) return null;
+            return shared.retiredPrefix(store, cut, missing, .{ .fixed = .{} });
+        }
+
         fn overwrittenPrefix(
             store: *Store,
             copy: Exposure,
@@ -4036,7 +4056,6 @@ pub const Owner = struct {
             if (!exposureMatches(root, subject) or !contracts.eql(root.pair, copy.pair))
                 return error.CorruptState;
             const boundary = try activationBoundary(store, copy) orelse return null;
-            if (try importedSince(store, copy.task, boundary.task)) return null;
             const cut = boundary.execution;
             const source = try taggedWindow(store, root);
             var shared = LegacyCoverage{
@@ -4046,6 +4065,8 @@ pub const Owner = struct {
                 },
                 .promoted = true,
             };
+            if (try importedSince(store, copy.task, boundary.task))
+                return shared.importedPrefix(store, cut, stored == null);
             var carried = ExposureWindow{ .fixed = .{} };
             for (window.pending) |entry| {
                 if (entry.key.empty()) continue;
@@ -4315,6 +4336,16 @@ pub const Owner = struct {
             self.common_fixed = carried.shared;
             try self.unfold(store, 1, copy, inherited, later);
             if (replaced) try self.restoreWindow(store, target, false);
+        }
+
+        fn projectedWindow(
+            projection: *const ?LegacyCoverage,
+            subject: Subject,
+        ) ?ExposureWindow {
+            const shared = &(projection.* orelse return null);
+            for (shared.entries()) |row|
+                if (exposureMatches(row.value, subject)) return row.window;
+            return null;
         }
 
         fn targetWindow(store: *Store, current: Exposure) !ExposureWindow {
@@ -4708,22 +4739,22 @@ pub const Owner = struct {
         if (root.has_work != 0 or root.unchecked == 0) return 0;
         const pair = root.pair.toPair();
         const zero: Subject = .{ .task = root.task, .work = @splat(0) };
-        var common: u64 = 0;
-        var left: ExposureWindow = undefined;
-        var right: ExposureWindow = undefined;
-        if (try LegacyCoverage.get(store, root.subject(), pair)) |shared| {
-            if (shared.single) return 0;
-            common = shared.common_fixed;
-            left = shared.select(root.subject()).window;
-            right = shared.select(zero).window;
-        } else {
-            common = try LegacyCoverage.overlap(store, root.task, root.pair);
+        const projection = try LegacyCoverage.resolveCoverage(store, root.subject(), pair);
+        var common = if (projection) |*shared|
+            shared.common_fixed
+        else
+            try LegacyCoverage.overlap(store, root.task, root.pair);
+        const pending_work = LegacyCoverage.projectedWindow(&projection, zero);
+        var right = pending_work orelse blk: {
             const id = exposureId(zero, pair);
             const peer = try LegacyCoverage.read(store, Exposure, .exposure, &id) orelse
                 return if (common == 0) 0 else error.CorruptState;
-            left = try LegacyCoverage.taggedWindow(store, root);
-            right = try LegacyCoverage.taggedWindow(store, peer);
-        }
+            if (!exposureMatches(peer, zero) or !contracts.eql(peer.pair, root.pair))
+                return error.CorruptState;
+            break :blk try LegacyCoverage.taggedWindow(store, peer);
+        };
+        const left = LegacyCoverage.projectedWindow(&projection, root.subject()) orelse
+            try LegacyCoverage.taggedWindow(store, root);
         if (common > left.fixed.count or common > right.fixed.count) return error.CorruptState;
         for (left.pending) |entry| {
             if (!entry.key.empty() and try right.remove(entry)) common +|= 1;

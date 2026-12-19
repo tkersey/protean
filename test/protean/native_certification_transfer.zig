@@ -2818,6 +2818,12 @@ pub fn checkSharedTransfer() !void {
             &key,
             std.mem.asBytes(&shared),
         );
+        for ([_]u8{ 5, 6, 7 }) |index| {
+            job.pair.code = @splat(index);
+            job.has_work = @intFromBool(index == 6);
+            job.key.sequence = index;
+            try base.seedSingleFork(source.owner(), job, index == 7);
+        }
         try source.namespace.commit("test.shared");
         break :bundle try exportTask(&fixture, &source, task, "overlap.bundle");
     };
@@ -2836,6 +2842,13 @@ pub fn checkSharedTransfer() !void {
         try std.testing.expectEqual(if (index == 2) @as(u64, 4) else 2, value.unchecked);
         try std.testing.expectEqual(1, value.first);
         try std.testing.expectEqual(2, value.last);
+    }
+    for ([_]u8{ 5, 6, 7 }) |index| {
+        job.pair.code = @splat(index);
+        const value = (try owner.exposure(zero, job.pair.toPair())).?;
+        try std.testing.expectEqual(if (index == 7) @as(u64, 2) else 1, value.unchecked);
+        try std.testing.expectEqual(job.revision, value.first);
+        try std.testing.expectEqual(job.revision, value.last);
     }
 }
 

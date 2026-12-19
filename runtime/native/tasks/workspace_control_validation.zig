@@ -54,12 +54,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             prefix: *@import("../workspace_observers.zig").PublicationPrefix,
             histories: *Observers.ObserverHistories,
         ) !?state.Digest {
+            var saved = try decodeObservation(self, a, item.observation);
+            defer saved.deinit();
+            const observed = &saved.value;
+            const published = Access.publicationOf(observed.*, item.observation);
+            if (!contracts.eql(observed.work.task, parent.id) or
+                observed.work.event_watermark != event_value.seq or
+                !try Access.samePublication(a, item, published))
+                return error.InvalidArchive;
             var validation = WorkspaceControlValidation{
                 .self = self,
                 .a = a,
                 .parent = parent,
                 .event_value = event_value,
                 .item = item,
+                .observed = observed,
                 .prior = prior,
                 .command = command,
                 .admission = admission,
@@ -78,6 +87,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try validation.run();
             return validation.executable;
         }
+        fn decodeObservation(
+            self: *Self,
+            a: std.mem.Allocator,
+            digest: state.Digest,
+        ) !contracts.Decoded(workspace.WorkObservation) {
+            const bytes = try store(self).acquiredObject(a, digest, null);
+            defer a.free(bytes);
+            var saved = try contracts.decodeOwned(workspace.WorkObservation, a, bytes);
+            errdefer saved.deinit();
+            if (saved.value.work.cut) |*cut| try cut.validateNames();
+            return saved;
+        }
         const WorkspaceControlValidation = workspaceControlValidationType();
         fn workspaceControlValidationType() type {
             return struct {
@@ -86,6 +107,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 parent: state.Task,
                 event_value: state.Event,
                 item: state.WorkPublication,
+                observed: *workspace.WorkObservation,
                 prior: ?state.WorkPublication,
                 command: ?workspace.PublicationCommand,
                 admission: ?WorkspaceAdmission,
@@ -132,9 +154,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     } else if (ctx.actual.schedule == .parked) false else return false;
                     var prior = try ctx.observation(before);
                     defer prior.deinit();
-                    var after = try ctx.observation(ctx.item);
-                    defer after.deinit();
-                    var carried = after.value;
+                    var carried = ctx.observed.*;
                     if (stopping) {
                         const observer = prior.value.work.observer orelse return false;
                         if (carried.work.observer == null or !carried.work.observer.?.stopped)
@@ -220,19 +240,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.item.execution_revision != before.execution_revision or
                         ctx.item.control_revision != before.control_revision)
                         return error.InvalidArchive;
-                    var after = try ctx.observation(ctx.item);
-                    defer after.deinit();
                     var prior = try ctx.observation(before);
                     defer prior.deinit();
-                    const record = after.value.work.cut orelse return error.InvalidArchive;
-                    var unlifted = after.value;
+                    const record = ctx.observed.work.cut orelse return error.InvalidArchive;
+                    var unlifted = ctx.observed.*;
                     unlifted.work.cut = prior.value.work.cut;
                     unlifted.work.event_watermark = prior.value.work.event_watermark;
                     if (prior.value.work.blocker == .publication_refused and
-                        after.value.work.blocker == null)
+                        ctx.observed.work.blocker == null)
                         unlifted.work.blocker = .publication_refused;
                     if (!contracts.eql(unlifted, prior.value)) return error.InvalidArchive;
-                    const turn: turn_verdict.Turn = .{ .work = &after.value.work };
+                    const turn: turn_verdict.Turn = .{ .work = &ctx.observed.work };
                     const prior_cut = prior.value.work.cut;
                     try Refusals.liftAdmitted(ctx.self, ctx.parent, turn, prior_cut, record);
                     ctx.executable = record.executable;
@@ -257,7 +275,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const record = try ctx.cutOf(before);
                     if (record == null or record.?.class == null)
                         return !unknown and try ctx.pendingNonCancel(before) and
-                            try ctx.cancelAbandoned(before, control);
+                            ctx.cancelAbandoned(before, control);
                     const can_cancel = !before.control.cancellation_applied and
                         (turn_verdict.deliveryCanCancel(before.control.delivery) or
                             (unknown and before.control.delivery == .unknown));
@@ -267,7 +285,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return false;
                     if (ctx.item.outer_operation != null or
                         ctx.actual.blocker == .observation_blocked) return false;
-                    if (!try ctx.cancelAbandoned(before, control)) return error.InvalidArchive;
+                    if (!ctx.cancelAbandoned(before, control)) return error.InvalidArchive;
                     return true;
                 }
                 fn pendingNonCancel(ctx: *@This(), before: state.WorkPublication) !bool {
@@ -285,12 +303,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ctx: *@This(),
                     before: state.WorkPublication,
                     control: @FieldType(workspace.PublicationCommand, "control"),
-                ) !bool {
+                ) bool {
                     if (control.execution != before.execution_revision or
                         control.control != before.control_revision or
                         ctx.item.outer_operation != null or
                         ctx.item.control_revision != before.control_revision +| 1 or
-                        !try ctx.abandonKeeps(before)) return false;
+                        !ctx.abandonKeeps(before)) return false;
                     var expected = before.control;
                     if (expected.cancellation == null)
                         expected.cancellation = switch (control.command) {
@@ -323,14 +341,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         turn_verdict.deliveryCanCancel(before.control.delivery);
                     if (!cancelling or ctx.item.outer_operation != null or
                         ctx.item.control_revision != before.control_revision +| bump or
-                        !try ctx.abandonKeeps(before)) return false;
+                        !ctx.abandonKeeps(before)) return false;
                     var expected = before.control;
                     expected.blocker = null;
                     expected.schedule = .queued;
                     return contracts.eql(expected, ctx.item.control);
                 }
 
-                fn abandonKeeps(ctx: *@This(), before: state.WorkPublication) !bool {
+                fn abandonKeeps(ctx: *@This(), before: state.WorkPublication) bool {
                     return ctx.item.execution_revision == before.execution_revision +| 1 and
                         contracts.eql(ctx.item.checkpoint, before.checkpoint) and
                         ctx.item.guest_work == before.guest_work and
@@ -341,7 +359,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.item.realization_revision == before.realization_revision and
                         ctx.item.runtime_capsule == null and
                         ctx.item.runtime_trace == before.runtime_trace and
-                        try ctx.cutOf(ctx.item) == null;
+                        ctx.observed.work.cut == null;
                 }
 
                 fn runtimeProgress(ctx: *@This()) !void {
@@ -418,7 +436,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 fn clearedOuter(ctx: *@This(), before: state.WorkPublication) !bool {
                     if (ctx.item.outer_operation != null or
                         before.outer_operation == null) return false;
-                    const after = try ctx.cutOf(ctx.item) orelse return false;
+                    const after = ctx.observed.work.cut orelse return false;
                     const prior = try ctx.cutOf(before);
                     const changed = !contracts.eql(@as(?state.CutRecord, after), prior);
                     var original = try ctx.observation(before);
@@ -448,9 +466,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (!contracts.eql(previous.capsule, before.outer_operation.?) or
                         !try Refusals.fencedOperation(ctx.self, previous))
                         return error.InvalidArchive;
-                    var resumed = try ctx.observation(ctx.item);
-                    defer resumed.deinit();
-                    const current = resumed.value.work.outer_operation orelse
+                    const current = ctx.observed.work.outer_operation orelse
                         return error.InvalidArchive;
                     if (!contracts.eql(current.capsule, ctx.item.outer_operation.?) or
                         !contracts.eql(current.control, previous.control) or
@@ -829,7 +845,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (ctx.execution_changed or ctx.actual.delivery != before.control.delivery or
                         !same_turn)
                         return false;
-                    const after = try ctx.cutOf(ctx.item) orelse return false;
+                    const after = ctx.observed.work.cut orelse return false;
                     const prior = try ctx.cutOf(before);
                     const same_cut = contracts.eql(@as(?state.CutRecord, after), prior);
                     if (same_cut or !try ctx.refusal(prior, after) or
@@ -857,11 +873,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return try turn_verdict.pendingCancel(store(ctx.self), ctx.a, turn);
                 }
 
-                fn refusedCancel(
-                    ctx: *@This(),
-                    observed: workspace.WorkObservation,
-                    prior: ?state.CutRecord,
-                ) !bool {
+                fn refusedCancel(ctx: *@This(), prior: ?state.CutRecord) !bool {
                     if (ctx.requestedCut()) {
                         if (try ctx.priorCancel()) |cancel| return cancel;
                         const previous = prior orelse return false;
@@ -879,7 +891,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     }
                     if (ctx.actual.delivery != .unknown)
                         return turn_verdict.deliveryCanCancel(ctx.actual.delivery);
-                    const pending = observed.occurrence orelse return error.InvalidArchive;
+                    const pending = ctx.observed.occurrence orelse return error.InvalidArchive;
                     if (pending.state != .unknown) return error.InvalidArchive;
                     if (ctx.command) |issued| {
                         if (issued != .control or issued.control.command != .cancel_unknown)
@@ -891,7 +903,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     _ = Execution.unknownCancellationEvent(
                         ctx.self,
                         ctx.a,
-                        observed.work,
+                        ctx.observed.work,
                         pending.id,
                         pending.state.unknown.id,
                         ctx.event_value.seq,
@@ -903,12 +915,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
 
                 fn refusal(ctx: *@This(), prior: ?state.CutRecord, after: state.CutRecord) !bool {
-                    var decoded = try ctx.observation(ctx.item);
-                    defer decoded.deinit();
-                    var work = decoded.value.work;
+                    var work = ctx.observed.work;
                     if (ctx.requestedCut()) work.guard = null;
                     const turn: turn_verdict.Turn = .{ .work = &work };
-                    const cancel = try ctx.refusedCancel(decoded.value, prior);
+                    const cancel = try ctx.refusedCancel(prior);
                     if (!ctx.requestedCut() and cancel and !after.cancel) return false;
                     const moment = Refusals.cutPublished(
                         ctx.self,
@@ -927,7 +937,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
 
                 fn cutTransition(ctx: *@This()) !void {
-                    const after = try ctx.cutOf(ctx.item);
+                    const after = ctx.observed.work.cut;
                     const before = ctx.prior orelse {
                         if (after != null) return error.InvalidArchive;
                         return;
@@ -979,9 +989,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.actual.delivery != before.control.delivery or
                         !contracts.eql(ctx.item.outer_operation, before.outer_operation))
                         return error.InvalidArchive;
-                    var decoded = try ctx.observation(ctx.item);
-                    defer decoded.deinit();
-                    const work = &decoded.value.work;
+                    const work = &ctx.observed.work;
                     const after = work.cut orelse return error.InvalidArchive;
                     var original = try ctx.observation(before);
                     defer original.deinit();
@@ -1030,13 +1038,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ctx: *@This(),
                     publication: state.WorkPublication,
                 ) !contracts.Decoded(workspace.WorkObservation) {
-                    const bytes =
-                        try store(ctx.self).acquiredObject(ctx.a, publication.observation, null);
-                    defer ctx.a.free(bytes);
-                    var saved = try contracts.decodeOwned(workspace.WorkObservation, ctx.a, bytes);
-                    errdefer saved.deinit();
-                    if (saved.value.work.cut) |*cut| try cut.validateNames();
-                    return saved;
+                    return decodeObservation(ctx.self, ctx.a, publication.observation);
                 }
 
                 fn equalObservation(ctx: *@This()) !void {

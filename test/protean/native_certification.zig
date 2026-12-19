@@ -16306,6 +16306,20 @@ test "native_certification. reciprocal zero subjects retain distinct fixed uses 
     try reciprocalFork(true, true, false, true);
 }
 
+fn recordForkImport(owner: *certification.Owner, task: [16]u8) !void {
+    const store = &owner.namespace.store;
+    const State = native.testing.state;
+    const origin = State.Origin{
+        .id = @splat(21),
+        .task = task,
+        .build = try store.putObject("previous build"),
+        .native_identity = @splat(22),
+        .source_revision = 10,
+        .transfer = @splat(23),
+    };
+    try store.createRecord(State.Origin, "origin", origin.id, task, origin);
+}
+
 const ActivationTail = enum { waiting, credited, folded, transferred };
 
 fn activationTail(mode: ActivationTail, grew: bool, agree: bool, reverse: bool) !void {
@@ -16335,16 +16349,7 @@ fn activationTail(mode: ActivationTail, grew: bool, agree: bool, reverse: bool) 
     };
     if (transferred) {
         ledger.add(3, .work, null);
-        const State = native.testing.state;
-        const origin = State.Origin{
-            .id = @splat(21),
-            .task = task,
-            .build = try store.putObject("previous build"),
-            .native_identity = @splat(22),
-            .source_revision = 10,
-            .transfer = @splat(23),
-        };
-        try store.createRecord(State.Origin, "origin", origin.id, task, origin);
+        try recordForkImport(owner, task);
     }
     var copy = writer.row(true, 2, revisions);
     copy.inherited = if (transferred) 2 else 1;
@@ -17017,4 +17022,177 @@ test "native_certification. retired coverage keeps the original fence witness ac
     try prefixWitness(.checked, 3, true);
     try prefixWitness(.absent, 1, true);
     try prefixWitness(.marked, 2, true);
+}
+
+const ImportedRoot = enum { absent, later, credited, recorded };
+
+fn importedPrefix(prior: ImportedRoot, cut: u64, tail: bool, migrate_work: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("imported-prefix");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    const job = ForkHistory.jobAt(task, 4, true);
+    const pair = job.pair.toPair();
+    const parent: certification.Subject = .{ .task = task };
+    const revisions: []const u64 = if (tail) &.{ 3, 4, 6 } else &.{ 3, 4 };
+    const copy = writer.row(true, revisions.len, revisions);
+    try writeTaggedFork(owner, copy, null);
+    const restored = cut >= 3 and (prior == .absent or prior == .later);
+    for (revisions) |rev| ledger.add(rev, if (restored and rev <= cut) .both else .work, null);
+    if (prior == .later or prior == .credited) {
+        ledger.add(7, .root, null);
+        const uses: u64 = if (prior == .later) 1 else 3;
+        try writeTaggedFork(owner, writer.row(false, uses, &.{7}), null);
+    }
+    if (prior == .recorded) {
+        const key = task ++ std.mem.asBytes(&job.pair).*;
+        const kind = @backingInt(certification.Kind.exposure_overlap);
+        try store.putCertification(kind, &key, std.mem.asBytes(&@as(u64, 0)));
+    }
+    try recordForkImport(owner, task);
+    try recordForkRevision(owner, task, cut);
+    const has_root = restored or prior == .later or prior == .credited;
+    try std.testing.expectEqual(has_root, try owner.exposure(parent, pair) != null);
+    if (has_root) try ledger.check(owner, job);
+    const witness: certification.Witness = .{ .issuer = 4, .sequence = 2, .step = 1, .field = 1 };
+    try owner.importFence(pair, witness);
+    try std.testing.expectEqual(has_root, try owner.suspected(parent));
+    try std.testing.expect(try owner.suspected(job.subject()));
+    const subject = if (migrate_work or !has_root) job.subject() else parent;
+    try owner.putExposure(subject, pair, (try owner.exposure(subject, pair)).?);
+    try std.testing.expectEqual(has_root, try owner.exposure(parent, pair) != null);
+    if (has_root) {
+        try ledger.check(owner, job);
+        try std.testing.expectEqualDeep(witness, (try owner.exposure(parent, pair)).?.witness);
+    }
+}
+
+test "native_certification. imported fixed coverage restores only missing root uses" {
+    try importedPrefix(.absent, 4, false, true);
+    try importedPrefix(.later, 4, true, false);
+    try importedPrefix(.credited, 4, false, false);
+    try importedPrefix(.recorded, 4, false, true);
+    try importedPrefix(.absent, 2, false, true);
+}
+
+pub fn seedSingleFork(
+    owner: *certification.Owner,
+    job: certification.Job,
+    separate: bool,
+) !void {
+    var row: certification.Exposure = .{
+        .task = job.task,
+        .pair = job.pair,
+        .has_work = job.has_work,
+        .uses = 1,
+        .unchecked = 1,
+        .first = job.revision,
+        .last = job.revision,
+    };
+    var window: certification.ExposureWindow = .{ .fixed = .{} };
+    try retainForkJob(owner, &window, job);
+    try ForkHistory.writeOld(owner, row);
+    try oldWindow(owner, job, window);
+    row.has_work = 1 - job.has_work;
+    if (separate) {
+        var other = job;
+        other.has_work = row.has_work;
+        other.key.sequence += 1;
+        window = .{ .fixed = .{} };
+        try retainForkJob(owner, &window, other);
+    }
+    try writeTaggedFork(owner, row, window);
+}
+
+fn singleFork(work: bool, separate: bool, agree: bool, migrate: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("single-fork");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    try held.namespace.store.begin();
+    defer held.namespace.store.rollback();
+    const job = ForkHistory.jobAt(task, 4, work);
+    try seedSingleFork(owner, job, separate);
+    var ledger: ForkHistory.Publications = .{};
+    if (separate) {
+        var other = job;
+        other.has_work = 1 - job.has_work;
+        other.key.sequence += 1;
+        ledger.add(4, if (work) .work else .root, job);
+        ledger.add(4, if (work) .root else .work, other);
+    } else ledger.add(4, .both, job);
+    if (migrate) {
+        const subject = job.subject();
+        const pair = job.pair.toPair();
+        try owner.putExposure(subject, pair, (try owner.exposure(subject, pair)).?);
+    }
+    try ledger.settle(owner, agree, work);
+}
+
+test "native_certification. a single legacy window shares keys with its tagged peer" {
+    try singleFork(false, false, true, false);
+    try singleFork(true, false, false, false);
+    try singleFork(false, true, false, false);
+    try singleFork(true, true, true, true);
+}
+
+fn recoveredWitness(work: bool, marked: bool, agree: bool, migrate_work: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("recovered-witness");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    try held.namespace.store.begin();
+    defer held.namespace.store.rollback();
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    const job = ForkHistory.jobAt(task, 1, work);
+    const pair = job.pair.toPair();
+    const parent: certification.Subject = .{ .task = task };
+    const zero: certification.Subject = .{ .task = task, .work = @splat(0) };
+    var root = writer.row(false, 1, &.{});
+    var copy = writer.row(true, 1, &.{11});
+    if (marked) {
+        root.suspect = 1;
+        root.witness = .{ .issuer = 1, .sequence = 1, .step = 1, .field = 2 };
+    }
+    try owner.putExposure(parent, pair, root);
+    try owner.putExposure(zero, pair, copy);
+    copy.witness = .{ .issuer = 2, .sequence = 2, .step = 1, .field = 1 };
+    try owner.importFence(pair, copy.witness);
+    copy.suspect = 1;
+    try writer.keep(&writer.legacy, 1, work, if (work) .work else .root);
+    try oldWindow(owner, job, writer.legacy);
+    try recordForkRevision(owner, task, 11);
+    ledger.add(11, .work, null);
+    if (work) {
+        copy.uses += 1;
+        copy.first = 1;
+        copy.unchecked += 1;
+    } else {
+        root.uses += 1;
+        root.first = 1;
+        root.last = 1;
+        root.unchecked = 1;
+        root.suspect = 1;
+        if (!marked) root.witness = copy.witness;
+    }
+    try checkPrefixWitness(owner, root, copy);
+    const subject = if (migrate_work) zero else parent;
+    try owner.putExposure(subject, pair, (try owner.exposure(subject, pair)).?);
+    try checkPrefixWitness(owner, root, copy);
+    try ledger.settle(owner, agree, false);
+}
+
+test "native_certification. recovered root publication keeps the first covering witness" {
+    try recoveredWitness(false, false, true, false);
+    try recoveredWitness(false, true, false, true);
+    try recoveredWitness(true, false, false, true);
 }
