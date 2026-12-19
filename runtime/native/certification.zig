@@ -3954,7 +3954,35 @@ pub const Owner = struct {
             return parent.value.execution_revision;
         }
 
-        fn mixedWorkspace(store: *Store, value: Exposure, fixed: Unchecked) !bool {
+        fn fitsPublisher(
+            store: *Store,
+            value: Exposure,
+            window: *const ExposureWindow,
+            clock: u64,
+        ) !bool {
+            const fixed = window.fixed;
+            const capacity = if (value.has_work == 0) clock +| 1 else clock;
+            if (value.uses > capacity or fixed.first < value.has_work) return false;
+            var available_slots = (fixed.last - fixed.first) +| 1;
+            for (&window.pending) |entry| {
+                if (entry.key.empty()) continue;
+                if (entry.revision < fixed.first or entry.revision > fixed.last) continue;
+                const job = try recorded(store, value, entry) orelse continue;
+                if (!exposureMatches(value, job.subject())) continue;
+                if (entry.revision == fixed.first or entry.revision == fixed.last) return false;
+                available_slots -|= 1;
+            }
+            return fixed.count <= available_slots;
+        }
+
+        fn reachesPeer(fixed: Unchecked, root_peer: bool, clock: u64) bool {
+            if (root_peer or fixed.first > 0) return fixed.first <= clock;
+            if (fixed.last == 0 or clock == 0) return false;
+            return fixed.last <= clock or fixed.count > 2;
+        }
+
+        fn mixedWorkspace(store: *Store, value: Exposure, window: *const ExposureWindow) !bool {
+            const fixed = window.fixed;
             if (value.inherited != 0 or fixed.count == 0 or fixed.first > fixed.last) return false;
             const crowded = fixed.count > (fixed.last - fixed.first) +| 1;
             const writing = store.transaction and !store.read_only;
@@ -3977,7 +4005,11 @@ pub const Owner = struct {
             if (fixed.first > @min(root, other) and (crowded or value.uses <= fixed.count))
                 return false;
             const tagged = if (value.has_work == 0) root else other;
-            if (!crowded and fixed.last <= tagged) return false;
+            if (!crowded and fixed.last <= tagged) {
+                const peer = if (value.has_work == 0) other else root;
+                if (writing or !reachesPeer(fixed, value.has_work != 0, peer)) return false;
+                if (try fitsPublisher(store, value, window, tagged)) return false;
+            }
             var query = try store.database.prepare(
                 "SELECT 1 FROM records WHERE task=? AND id=zeroblob(32) AND " ++
                     "kind IN ('controller_residual','controller_succession') LIMIT 1",
@@ -4169,7 +4201,38 @@ pub const Owner = struct {
             return shared;
         }
 
+        fn copiedBoot(store: *Store, root: Row, boot: Row) !bool {
+            if (boot.value.uses != 1 or boot.value.inherited != 0 or boot.window.active())
+                return false;
+            const fixed = root.window.fixed;
+            const revision = boot.window.fixed.first;
+            if (boot.window.fixed.count != 1 or fixed.count == 0 or
+                revision < fixed.first or revision > fixed.last) return false;
+            const task = root.value.task;
+            var change = try parkRecord(
+                state.ControllerSuccession,
+                "controller_succession",
+                store,
+                store.allocator,
+                @splat(0),
+                task,
+            ) orelse return false;
+            defer change.deinit();
+            if (change.value.phase != .activated or change.value.activated_epoch != 1)
+                return false;
+            const clock = try rootClock(store, task, 1) orelse return false;
+            if (root.value.inherited == 0 and revision <= clock) return false;
+            var query = try store.database.prepare(
+                "SELECT 1 FROM records WHERE task=? AND id=zeroblob(32) AND " ++
+                    "kind IN ('workspace_work','controller_residual') LIMIT 1",
+                &.{.{ .blob = &task }},
+            );
+            defer query.deinit();
+            return try query.step() != .row;
+        }
+
         fn relocated(store: *Store, task: state.TaskId, pair: Pair) !?LegacyCoverage {
+            var root_row: ?Row = null;
             for ([_]?state.Digest{ null, @splat(0) }) |item| {
                 const subject: Subject = .{ .task = task, .work = item };
                 const id = exposureId(subject, pair);
@@ -4179,19 +4242,30 @@ pub const Owner = struct {
                 if (!exposureMatches(value, subject) or !contracts.eql(value.pair, Code.of(pair)))
                     return error.CorruptState;
                 if (try overwrittenPrefix(store, value, window)) |shared| return shared;
-                if (contracts.eql(window.range(), value.range()) and
-                    try mixedWorkspace(store, value, window.fixed))
-                {
+                const consistent = contracts.eql(window.range(), value.range());
+                if (consistent and try mixedWorkspace(store, value, &window)) {
                     var mixed = try split(store, value, window, false) orelse return null;
                     mixed.promoted = true;
                     return mixed;
+                }
+                if (consistent) {
+                    const row = Row{ .value = value, .window = window };
+                    if (item == null) {
+                        root_row = row;
+                    } else if (root_row) |root| {
+                        if (try copiedBoot(store, root, row)) return .{
+                            .rows = .{ root, row },
+                            .promoted = true,
+                            .common_fixed = 1,
+                        };
+                    }
                 }
                 if (active == null and value.inherited <= value.unchecked) continue;
                 if (active != null and item != null) {
                     if (try replacedRoot(store, value, &window, false)) |root|
                         return try restoreTarget(store, root, value, window, false);
                 }
-                if (!contracts.eql(window.range(), value.range())) continue;
+                if (!consistent) continue;
                 const prior = try displaced(store, value, &window, .tagged) orelse continue;
                 if (try movedFork(store, value, window, prior)) |shared| return shared;
                 var shared = try split(store, value, window, false) orelse continue;
@@ -4676,7 +4750,7 @@ pub const Owner = struct {
             {
                 var query = try store.database.prepare(
                     "SELECT DISTINCT task FROM records WHERE id=zeroblob(32) AND " ++
-                        "kind IN ('workspace_work','controller_residual')",
+                        "kind IN ('workspace_work','controller_residual','controller_succession')",
                     &.{},
                 );
                 defer query.deinit();
