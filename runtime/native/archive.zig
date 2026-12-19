@@ -1,17 +1,19 @@
-//! Environmental archives. Canonical Kosmos objects and ordinary Protean
-//! records travel as data; namespace locks, grants and subscriptions do not.
 const std = @import("std");
 const contracts = @import("protean_contracts");
 const state = @import("state.zig");
+const ChildBlock = @import("tasks/turn_verdict.zig").ChildBlock;
 const occurrence = @import("occurrence.zig");
 const storage = @import("store.zig");
 const values = @import("values.zig");
 const json = @import("json.zig");
 const namespace = @import("namespace.zig");
 const c = @import("native_c");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 
 const magic = "AGNX0001";
+const placement_magic = "AGNX0002";
+pub const Grant = @import("adaptive_transfer.zig").Grant;
+const placement = @import("placement.zig");
 const temporary_prefix = ".protean-archive-";
 const temporary_length = temporary_prefix.len + 32;
 pub const Exported = struct { sha256: state.Digest, bytes: u64 };
@@ -93,6 +95,7 @@ fn parent(a: std.mem.Allocator, path: []const u8) !struct { fd: c_int, name: [:0
 
 const Output = struct {
     allocator: std.mem.Allocator,
+    space: *namespace.Namespace,
     directory: c_int,
     fd: c_int,
     name: [:0]u8,
@@ -100,21 +103,18 @@ const Output = struct {
     hash: Sha256,
     bytes: u64 = 0,
 
-    fn open(a: std.mem.Allocator, io: std.Io, path: []const u8, state_directory: c_int) !Output {
+    fn open(
+        a: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        space: *namespace.Namespace,
+    ) !Output {
         const location = try parent(a, path);
         errdefer {
             _ = c.close(location.fd);
             a.free(location.name);
         }
-        var source: c.struct_protean_native_stat = undefined;
-        var destination: c.struct_protean_native_stat = undefined;
-        if (c.protean_native_fstat(state_directory, &source) != 0 or c.protean_native_fstat(
-            location.fd,
-            &destination,
-        ) != 0) return error.StorageUnavailable;
-        if (source.st_dev == destination.st_dev and
-            source.st_ino == destination.st_ino)
-            return error.UnsafeStatePath;
+        if (try namespace.contains(space.directory, location.fd)) return error.UnsafeStatePath;
         var random: [16]u8 = undefined;
         try io.randomSecure(&random);
         var temporary: [temporary_length:0]u8 = undefined;
@@ -133,6 +133,7 @@ const Output = struct {
         if (fd < 0) return error.StorageUnavailable;
         return .{
             .allocator = a,
+            .space = space,
             .directory = location.fd,
             .fd = fd,
             .name = location.name,
@@ -159,15 +160,14 @@ const Output = struct {
         self.bytes = next;
     }
     fn finish(self: *Output) !Exported {
-        if (c.fsync(self.fd) != 0) return error.StorageUnavailable;
+        try self.space.persist(self.fd);
         // Atomic, no-replace publication on the same filesystem. A crash may
         // retain the private temporary hard link, not a partial final archive.
         if (c.linkat(self.directory, &self.temporary, self.directory, self.name.ptr, 0) != 0)
             return if (std.c.errno(-1) == .EXIST) error.AlreadyExists else error.StorageUnavailable;
-        if (c.fsync(self.directory) != 0) return error.StorageUnavailable;
-        if (c.unlinkat(self.directory, &self.temporary, 0) != 0 or
-            c.fsync(self.directory) != 0)
-            return error.StorageUnavailable;
+        try self.space.persistWith(self.directory, self.fd);
+        if (c.unlinkat(self.directory, &self.temporary, 0) != 0) return error.StorageUnavailable;
+        try self.space.persistWith(self.directory, self.fd);
         var digest: state.Digest = undefined;
         self.hash.final(&digest);
         return .{ .sha256 = digest, .bytes = self.bytes };
@@ -179,6 +179,9 @@ pub const Reader = struct {
     fd: c_int,
     prefix: []u8,
     manifest: contracts.Decoded(state.Archive),
+    grant: ?Grant,
+    disclosure: ?state.Reference,
+    objects: []const state.Reference,
     identity: state.Digest,
     bytes: u64,
 
@@ -199,16 +202,15 @@ pub const Reader = struct {
         if (length < 32) return error.InvalidArchive;
         var header: [32]u8 = undefined;
         try readAt(fd, 0, &header);
-        if (!same(header[0..8], magic) or std.mem.readInt(
-            u32,
-            header[20..24],
-            .little,
-        ) != 0) return error.InvalidArchive;
+        const grant_len = std.mem.readInt(u32, header[20..24], .little);
+        if (!same(header[0..8], if (grant_len == 0) magic else placement_magic))
+            return error.InvalidArchive;
         const schema_len = std.mem.readInt(u32, header[8..12], .little);
         const manifest_len = std.mem.readInt(u32, header[12..16], .little);
         const count = std.mem.readInt(u32, header[16..20], .little);
         const body_len = std.mem.readInt(u64, header[24..32], .little);
-        const prefix_len = @as(u64, 32) + schema_len + manifest_len;
+        const manifest_end = @as(u64, 32) + schema_len + manifest_len;
+        const prefix_len = manifest_end + grant_len;
         if (prefix_len > length or body_len != length - prefix_len) return error.InvalidArchive;
         const prefix = try a.alloc(
             u8,
@@ -217,25 +219,43 @@ pub const Reader = struct {
         errdefer a.free(prefix);
         try readAt(fd, 0, prefix);
         if (!same(prefix[0..32], &header)) return error.InvalidArchive;
-        const expected_schema = try values.schemaBytes(state.Archive, a);
-        defer a.free(expected_schema);
-        if (!same(prefix[32 .. 32 + schema_len], expected_schema)) return error.NonPortable;
-        var manifest = contracts.decodeOwned(
-            state.Archive,
+        var manifest = try decodeManifest(
             a,
-            prefix[32 + schema_len ..],
-        ) catch |err| return if (err == error.OutOfMemory) err else error.InvalidArchive;
+            prefix[32..][0..schema_len],
+            prefix[@as(usize, 32) + schema_len .. @intCast(manifest_end)],
+        );
         errdefer manifest.deinit();
-        try validateArchiveObjects(manifest.value, count, body_len);
+        const frame = try decodeGrant(a, prefix[@intCast(manifest_end)..]);
+        const objects = try transportObjects(
+            manifest.arena.allocator(),
+            manifest.value,
+            frame.grant,
+        );
+        try validateArchiveObjects(manifest.value, objects, count, body_len);
         const identity = try archiveDigest(fd, prefix, length);
         return .{
             .allocator = a,
             .fd = fd,
             .prefix = prefix,
             .manifest = manifest,
+            .grant = frame.grant,
+            .disclosure = frame.ref,
+            .objects = objects,
             .identity = identity,
             .bytes = length,
         };
+    }
+    pub fn disclose(
+        self: *Reader,
+        a: std.mem.Allocator,
+        peer: placement.Peer,
+        subject: placement.Subject,
+    ) !void {
+        const ref = self.disclosure orelse
+            return peer.disclose(peer.context, subject, self.objects);
+        const references = try std.mem.concat(a, state.Reference, &.{ self.objects, &.{ref} });
+        defer a.free(references);
+        try peer.disclose(peer.context, subject, references);
     }
     pub fn deinit(self: *Reader) void {
         self.manifest.deinit();
@@ -252,7 +272,7 @@ pub const Reader = struct {
     ) ![]u8 {
         if (limit != null and wanted.bytes > limit.?) return error.Capacity;
         var offset: u64 = self.prefix.len;
-        for (self.manifest.value.objects.items) |reference| {
+        for (self.objects) |reference| {
             if (same(&reference.digest, &wanted.digest)) {
                 if (reference.bytes != wanted.bytes) return error.InvalidArchive;
                 const bytes = try a.alloc(u8, @intCast(reference.bytes));
@@ -283,7 +303,7 @@ pub const Reader = struct {
                 this.offset += bytes.len;
             }
         }{ .fd = self.fd, .offset = prefix.len, .hash = &hash };
-        for (self.manifest.value.objects.items) |ref| store.acquireObject(
+        for (self.objects) |ref| store.acquireObject(
             ref,
             &source,
         ) catch |err| return if (err == error.InvalidObject) error.InvalidArchive else err;
@@ -295,8 +315,106 @@ pub const Reader = struct {
     }
 };
 
-fn validateArchiveObjects(value: state.Archive, count: u32, body_len: u64) !void {
-    if (value.version != 2 or count != value.objects.items.len) return error.NonPortable;
+fn transportObjects(
+    a: std.mem.Allocator,
+    manifest: state.Archive,
+    grant: ?Grant,
+) ![]const state.Reference {
+    const present = manifest.objects.items;
+    const carried = grant orelse return present;
+    var buffer: [5]state.Reference = undefined;
+    const extra = try carried.references(present, &buffer);
+    return std.mem.concat(a, state.Reference, &.{ present, extra });
+}
+
+const Frame = struct { grant: ?Grant = null, ref: ?state.Reference = null };
+
+fn grantSchema(a: std.mem.Allocator, format: Grant.Format) ![]u8 {
+    return switch (format) {
+        .settled => values.schemaBytes(Grant.Settled, a),
+        .pending => values.schemaBytes(Grant.Pending, a),
+        .bounded => values.schemaBytes(Grant.Bounded, a),
+        .linked => values.schemaBytes(Grant, a),
+    };
+}
+
+const manifest_formats = .{ state.ArchiveV4, state.ArchiveV5, state.Archive };
+
+fn decodeManifest(
+    a: std.mem.Allocator,
+    schema: []const u8,
+    bytes: []const u8,
+) !contracts.Decoded(state.Archive) {
+    inline for (manifest_formats) |T| {
+        const expected = try values.schemaBytes(T, a);
+        defer a.free(expected);
+        if (same(schema, expected)) {
+            var decoded = contracts.decodeOwned(T, a, bytes) catch |err|
+                return if (err == error.OutOfMemory) err else error.InvalidArchive;
+            errdefer decoded.deinit();
+            if (decoded.value.version != T.wire_version) return error.NonPortable;
+            const value = try state.Archive.convert(decoded.value);
+            if (!value.certification.validFor(value.version)) return error.InvalidArchive;
+            return .{ .arena = decoded.arena, .value = value };
+        }
+    }
+    return error.NonPortable;
+}
+
+const EncodedManifest = struct { schema: []const u8, bytes: []const u8 };
+
+fn encodeManifest(a: std.mem.Allocator, manifest: state.Archive) !EncodedManifest {
+    inline for (manifest_formats) |T| {
+        if (manifest.version == T.wire_version) {
+            if (!manifest.certification.validFor(manifest.version)) return error.InvalidArchive;
+            const schema = try values.schemaBytes(T, a);
+            errdefer a.free(schema);
+            return .{
+                .schema = schema,
+                .bytes = try contracts.encodeOwned(T, a, try T.convert(manifest)),
+            };
+        }
+    }
+    return error.NonPortable;
+}
+
+fn decodeGrant(a: std.mem.Allocator, wire: []const u8) !Frame {
+    if (wire.len == 0) return .{};
+    if (wire.len < 4) return error.InvalidArchive;
+    const length = std.mem.readInt(u32, wire[0..4], .little);
+    if (length > wire.len - 4) return error.InvalidArchive;
+    const schema = wire[4..][0..length];
+    const format = for (std.enums.values(Grant.Format)) |candidate| {
+        const current = try grantSchema(a, candidate);
+        defer a.free(current);
+        if (same(schema, current)) break candidate;
+    } else return error.NonPortable;
+    const payload = wire[4..][length..];
+    const grant = Grant.decode(a, payload) catch |err|
+        return if (err == error.OutOfMemory) err else error.InvalidArchive;
+    if (format != grant.format()) return error.InvalidArchive;
+    return .{
+        .grant = grant,
+        .ref = .{ .digest = storage.digest(payload), .bytes = payload.len },
+    };
+}
+
+fn encodeGrant(a: std.mem.Allocator, grant: ?Grant) ![]const u8 {
+    const value = grant orelse return "";
+    const schema = try grantSchema(a, value.format());
+    const payload = try value.encode(a);
+    var size: [4]u8 = undefined;
+    std.mem.writeInt(u32, &size, @intCast(schema.len), .little);
+    return std.mem.concat(a, u8, &.{ &size, schema, payload });
+}
+
+fn validateArchiveObjects(
+    value: state.Archive,
+    objects: []const state.Reference,
+    count: u32,
+    body_len: u64,
+) !void {
+    if (count != objects.len) return error.NonPortable;
     var total: u64 = 0;
     for (value.objects.items, 0..) |ref, i| {
         if ((i != 0 and std.mem.order(
@@ -304,8 +422,8 @@ fn validateArchiveObjects(value: state.Archive, count: u32, body_len: u64) !void
             &value.objects.items[i - 1].digest,
             &ref.digest,
         ) != .lt)) return error.InvalidArchive;
-        total = try std.math.add(u64, total, ref.bytes);
     }
+    for (objects) |ref| total = try std.math.add(u64, total, ref.bytes);
     if (total != body_len) return error.InvalidArchive;
 }
 
@@ -356,7 +474,7 @@ const Collector = struct {
         self.bytes = try std.math.add(u64, self.bytes, ref.bytes);
     }
     fn visit(self: *Collector, comptime T: type, value: T) !void {
-        try state.visitReferences(T, value, self);
+        try state.visitReferences(self.allocator, T, value, self);
     }
     pub fn typed(self: *Collector, comptime T: type, ref: state.Reference, value: T) !void {
         try self.add(ref);
@@ -407,6 +525,7 @@ fn admissionMethod(kind: state.EventType) ?state.Method {
         .preparation_rejected,
         .controller,
         .execution,
+        .cut,
         .input_required,
         .message_consumed,
         .message_not_consumed,
@@ -487,9 +606,14 @@ const EventFacts = struct {
             .accepted,
             .cancellation_requested,
             .resumed,
+            .cut,
             => return null,
             .execution => {
-                if (self.admission != null) return error.InvalidArchive;
+                const admitted = self.admission orelse return null;
+                const publication = self.event.root_publication orelse return error.InvalidArchive;
+                if (admitted.method != .cancel or
+                    !contracts.eql(publication.before, publication.after))
+                    return error.InvalidArchive;
                 return null;
             },
             // These may precede later progress and have no retained receipt or
@@ -822,6 +946,7 @@ const Inspection = struct {
     last_nonterminal_revision: u64 = 0,
     terminal: ?EventPosition = null,
     nonterminal_event: bool = false,
+    pending_refusal: ?state.Digest = null,
     questions: RecordEvents,
     settlements: RecordEvents,
     event_next: u64,
@@ -925,7 +1050,7 @@ const Inspection = struct {
                 );
             }
         } else if (comptime same(kind, "capture")) {
-            if ((item.disposition == .complete) != (item.response != null) or
+            if (item.disposition.hasResponse() != (item.response != null) or
                 (item.projection != null and
                     item.disposition != .complete))
                 return error.CorruptState;
@@ -967,6 +1092,10 @@ const Inspection = struct {
             )) return error.InvalidArchive;
     }
     fn placementControl(self: *Inspection, item: storage.Record("placement_control")) !void {
+        try @import("kosmos").Report.validate(
+            if (item.last_error) |failure| failure.bytes else null,
+            item.last_error_reason != null,
+        );
         const p = @import("placement.zig");
         try p.verify(p.Control, self.a, item.control, item.control.value.controller);
         if (!std.meta.eql(item.id, p.controlId(item.control.value)) or !std.meta.eql(
@@ -979,6 +1108,10 @@ const Inspection = struct {
         }
     }
     fn placementMove(self: *Inspection, item: storage.Record("placement_move")) !void {
+        try @import("kosmos").Report.validate(
+            if (item.last_error) |failure| failure.bytes else null,
+            item.last_error_reason != null,
+        );
         const p = @import("placement.zig");
         const action_bytes = try self.store.object(self.a, item.action, null);
         defer self.a.free(action_bytes);
@@ -1172,6 +1305,7 @@ const Inspection = struct {
     fn inspectEvents(self: *Inspection) !void {
         var root_history: state.RootHistory = .init(self.value);
         for (self.archive.events.items) |row| try self.inspectEvent(row, &root_history);
+        if (self.pending_refusal != null) try self.rootEvent();
         if (self.event_next - 1 != self.value.event_high) return error.CorruptState;
         try root_history.finish(self.value);
     }
@@ -1232,7 +1366,16 @@ const Inspection = struct {
         self.event_next += 1;
         self.event_revision = row.revision;
     }
+    fn rootEvent(self: *Inspection) !void {
+        if (self.terminal != null) return error.InvalidArchive;
+        self.nonterminal_event = true;
+    }
     fn eventPosition(self: *Inspection, event: state.Event, position: EventPosition) !void {
+        if (self.pending_refusal) |detail| {
+            const child = try ChildBlock.read(self.store.allocator, self.store, event);
+            if (!ChildBlock.matches(child, self.event_revision, detail)) try self.rootEvent();
+            self.pending_refusal = null;
+        }
         switch (event.kind) {
             .completed, .failed, .cancelled => {
                 if (self.terminal != null or
@@ -1247,6 +1390,14 @@ const Inspection = struct {
             .workspace,
             .workspace_progress,
             => {},
+            .blocked => switch (try event.block(self.store.allocator)) {
+                .root => try self.rootEvent(),
+                .refusal => self.pending_refusal = storage.digest(event.data.bytes),
+                .cleanup => |id| {
+                    if (record(self.archive, .controller_residual, id) == null)
+                        return error.InvalidArchive;
+                },
+            },
             .reconciled, .workspace_read, .preparation, .preparation_rejected => {
                 const occurrence_id = try self.eventOccurrence(event);
                 const occurrence_ref = record(
@@ -1260,15 +1411,10 @@ const Inspection = struct {
                     try self.store.object(self.a, occurrence_ref, null),
                 );
                 defer pending.deinit();
-                if (pending.value.work == null and pending.value.residual == null) {
-                    if (self.terminal != null) return error.InvalidArchive;
-                    self.nonterminal_event = true;
-                }
+                if (pending.value.work == null and pending.value.residual == null)
+                    try self.rootEvent();
             },
-            else => {
-                if (self.terminal != null) return error.InvalidArchive;
-                self.nonterminal_event = true;
-            },
+            else => try self.rootEvent(),
         }
     }
     fn eventOccurrence(self: *Inspection, event: state.Event) !state.Digest {
@@ -1425,6 +1571,8 @@ pub fn prepare(
     });
     const definitions = try schemaSet(a, store.allocator);
     manifest.schemas.items = definitions.schemas;
+    manifest.certification = try @import("certification_archive.zig").collect(a, store, task);
+    manifest.version = manifest.certification.requiredVersion();
     var inspected = try inspect(a, store, manifest, build);
     defer inspected.task.deinit();
     manifest.objects.items = inspected.objects;
@@ -1446,12 +1594,12 @@ pub fn write(
     task: state.TaskId,
     build: []const u8,
     path: []const u8,
-    state_directory: c_int,
+    space: *namespace.Namespace,
 ) !Exported {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const manifest = try prepare(arena.allocator(), store, task, build);
-    return writeManifest(a, io, store, manifest, build, path, state_directory, false);
+    return writeManifest(a, io, store, manifest, null, build, path, space, false);
 }
 
 fn sameReferences(left: []const state.Reference, right: []const state.Reference) bool {
@@ -1465,9 +1613,10 @@ pub fn writePrepared(
     io: std.Io,
     store: *storage.Store,
     manifest: state.Archive,
+    grant: ?Grant,
     build: []const u8,
     path: []const u8,
-    state_directory: c_int,
+    space: *namespace.Namespace,
 ) !Exported {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -1478,7 +1627,7 @@ pub fn writePrepared(
         manifest.build.digest,
     ) or build.len != manifest.build.bytes or
         !sameReferences(inspected.objects, manifest.objects.items)) return error.InvalidArchive;
-    return writeManifest(a, io, store, manifest, build, path, state_directory, true);
+    return writeManifest(a, io, store, manifest, grant, build, path, space, true);
 }
 
 fn writeManifest(
@@ -1486,32 +1635,47 @@ fn writeManifest(
     io: std.Io,
     store: *storage.Store,
     manifest: state.Archive,
+    grant: ?Grant,
     build: []const u8,
     path: []const u8,
-    state_directory: c_int,
+    space: *namespace.Namespace,
     replay: bool,
 ) !Exported {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const temporary = arena.allocator();
     const definitions = try schemaSet(temporary, store.allocator);
-    const schema = try values.schemaBytes(state.Archive, temporary);
-    const encoded = try contracts.encodeOwned(state.Archive, temporary, manifest);
-    const header = try archiveHeader(manifest, schema.len, encoded.len);
-    var output = try Output.open(a, io, path, state_directory);
+    const encoded = try encodeManifest(temporary, manifest);
+    const frame = try encodeGrant(temporary, grant);
+    const objects = try transportObjects(temporary, manifest, grant);
+    const header = try archiveHeader(objects, encoded.schema.len, encoded.bytes.len, frame.len);
+    var output = try Output.open(a, io, path, space);
     defer output.deinit();
     try output.write(&header);
-    try output.write(schema);
-    try output.write(encoded);
+    try output.write(encoded.schema);
+    try output.write(encoded.bytes);
+    try output.write(frame);
     try writeArchiveObjects(a, store, manifest, build, definitions, &output);
+    for (objects[manifest.objects.items.len..]) |ref| try store.writeObject(ref, &output);
     return finishArchive(a, path, &output, replay);
 }
 
-fn archiveHeader(manifest: state.Archive, schema_len: usize, encoded_len: usize) ![32]u8 {
+fn archiveHeader(
+    objects: []const state.Reference,
+    schema_len: usize,
+    encoded_len: usize,
+    grant_len: usize,
+) ![32]u8 {
     var total: u64 = 0;
-    for (manifest.objects.items) |ref| total = try std.math.add(u64, total, ref.bytes);
+    for (objects) |ref| total = try std.math.add(u64, total, ref.bytes);
     var header: [32]u8 = @splat(0);
-    @memcpy(header[0..8], magic);
+    @memcpy(header[0..8], if (grant_len == 0) magic else placement_magic);
+    std.mem.writeInt(
+        u32,
+        header[20..24],
+        std.math.cast(u32, grant_len) orelse return error.Capacity,
+        .little,
+    );
     std.mem.writeInt(
         u32,
         header[8..12],
@@ -1527,7 +1691,7 @@ fn archiveHeader(manifest: state.Archive, schema_len: usize, encoded_len: usize)
     std.mem.writeInt(
         u32,
         header[16..20],
-        std.math.cast(u32, manifest.objects.items.len) orelse return error.Capacity,
+        std.math.cast(u32, objects.len) orelse return error.Capacity,
         .little,
     );
     std.mem.writeInt(u64, header[24..32], total, .little);
@@ -1581,9 +1745,77 @@ fn finishArchive(a: std.mem.Allocator, path: []const u8, output: *Output, replay
         ) or retained.bytes != output.bytes) return error.InvalidTransfer;
         // The interrupted writer may have linked before syncing the directory.
         // The offer can become durable only after both retained bytes and name.
-        if (c.fsync(retained.fd) != 0 or
-            c.fsync(output.directory) != 0)
-            return error.StorageUnavailable;
+        try output.space.persist(retained.fd);
+        try output.space.persistWith(output.directory, retained.fd);
         return .{ .sha256 = expected, .bytes = output.bytes };
     };
+}
+
+test "archive preserves stages and overlaps and requires version six for explicit publishers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ref: state.Reference = .{ .digest = @splat(1), .bytes = 3 };
+    var manifest: state.Archive = .{
+        .version = 4,
+        .classification = .private,
+        .profile = .offline_copy,
+        .task = ref,
+        .build = ref,
+        .schemas = .{ .items = &.{} },
+        .records = .{ .items = &.{} },
+        .events = .{ .items = &.{} },
+        .operations = .{ .items = &.{} },
+        .objects = .{ .items = &.{ref} },
+        .certification = .{
+            .hold = true,
+            .stages = .{ .items = &.{ .{ .work = null }, .{ .work = @splat(9) } } },
+            .fences = .{ .items = &.{} },
+            .exposures = .{ .items = &.{} },
+        },
+    };
+    const facts = &manifest.certification;
+    try std.testing.expectEqual(4, facts.requiredVersion());
+    _ = try expectManifest(state.ArchiveV4, a, manifest);
+    manifest.version = 5;
+    _ = try expectManifest(state.ArchiveV5, a, manifest);
+    facts.overlaps.items = &.{.{
+        .pair = .{ .artifact = @splat(1), .compiler = @splat(2), .code = @splat(3) },
+        .count = 2,
+    }};
+    try std.testing.expectEqual(5, facts.requiredVersion());
+    _ = try expectManifest(state.ArchiveV5, a, manifest);
+    try std.testing.expectError(error.InvalidArchive, state.ArchiveV4.convert(manifest));
+    manifest.version = 6;
+    try std.testing.expectError(error.InvalidArchive, encodeManifest(a, manifest));
+    facts.publishers.items = &.{
+        .{ .work = @splat(0), .role = .work },
+        .{ .work = @splat(0), .role = .residual },
+    };
+    const encoded = try expectManifest(state.Archive, a, manifest);
+    const malformed = try a.dupe(u8, encoded.bytes);
+    @memset(malformed[malformed.len - 4 ..], 0xff);
+    try std.testing.expectError(error.InvalidArchive, decodeManifest(a, encoded.schema, malformed));
+    for ([_]u32{ 4, 5 }) |version| {
+        manifest.version = version;
+        try std.testing.expectError(error.InvalidArchive, encodeManifest(a, manifest));
+        const wrong = try contracts.encodeOwned(state.Archive, a, manifest);
+        try std.testing.expectError(error.NonPortable, decodeManifest(a, encoded.schema, wrong));
+    }
+}
+
+fn expectManifest(
+    comptime T: type,
+    a: std.mem.Allocator,
+    manifest: state.Archive,
+) !EncodedManifest {
+    const encoded = try encodeManifest(a, manifest);
+    try std.testing.expectEqualSlices(u8, try values.schemaBytes(T, a), encoded.schema);
+    var exact = try contracts.decodeOwned(T, a, encoded.bytes);
+    defer exact.deinit();
+    try std.testing.expectEqualDeep(manifest, try state.Archive.convert(exact.value));
+    var restored = try decodeManifest(a, encoded.schema, encoded.bytes);
+    defer restored.deinit();
+    try std.testing.expectEqualDeep(manifest, restored.value);
+    return encoded;
 }

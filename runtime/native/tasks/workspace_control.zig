@@ -1,4 +1,6 @@
 const std = @import("std");
+const contracts = @import("protean_contracts");
+const evaluator = @import("protean_evaluator");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const workspace = @import("../workspace_state.zig");
@@ -9,6 +11,7 @@ const operation = task_types.operation;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const compatible = Controller.compatible;
         const delegatedControl = Access.delegatedControl;
         const observerAdvanceAllowed = Observers.observerAdvanceAllowed;
@@ -39,12 +42,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             initial: workspace.Work,
             reason: state.Reason,
-            operation_id: []const u8,
-            request: state.Digest,
-            command: workspace.PublicationCommand,
+            issued: Refusals.Command,
         ) !?Admission {
-            if (reason.bytes.len > 256 or !std.unicode.utf8ValidateSlice(reason.bytes))
-                return error.InvalidParams;
+            try task_types.validReason(reason);
             const observation_waiting = waiting: {
                 observerAdvanceAllowed(self, a, initial) catch |err| switch (err) {
                     error.ObservationBlocked => break :waiting true,
@@ -55,6 +55,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!observation_waiting) return null;
             var value = initial;
             if (value.cancellation == null) value.cancellation = reason;
+            value.floor = try Refusals.floorGuard(self, a, value.floor, value.guard);
             value.guard = null;
             value.schedule = .queued;
             value.blocker = .observation_blocked;
@@ -68,18 +69,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self,
                 a,
                 parent,
-                operation_id,
-                request,
+                issued.operation_id,
+                issued.request,
                 value.id,
                 .work,
                 try snapshotRecord(self, workspace.Work, a, "workspace_work", value.id, value.task),
-                command,
+                issued.command,
             );
-            if (self.work) |*active| if (std.meta.eql(active.subject_work, value.id) and
-                std.meta.eql(active.task, value.task))
-            {
+            if (self.attempts.find(.{ .task = value.task, .work = value.id })) |active|
                 active.cancel_requested = true;
-            };
             return admitted;
         }
         fn workspaceCancelPending(
@@ -96,6 +94,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (pending.state == .dispatching or pending.state == .unknown or
                 pending.state == .captured)
             {
+                if (pending.state == .captured and value.blocker == .publication_refused)
+                    value.blocker = null;
                 value.schedule = switch (pending.state) {
                     .captured => .queued,
                     .dispatching => .active,
@@ -124,11 +124,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ),
                     publication_command,
                 );
-                if (self.work) |*active| if (std.meta.eql(active.subject_work, value.id) and
-                    std.meta.eql(active.task, value.task))
-                {
+                if (self.attempts.find(.{ .task = value.task, .work = value.id })) |active|
                     active.cancel_requested = true;
-                };
                 return admitted;
             }
             return null;
@@ -144,9 +141,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             publication_command: workspace.PublicationCommand,
         ) !Admission {
             var value = initial;
+            value.floor = try Refusals.floorGuard(self, a, value.floor, value.guard);
             value.guard = null;
-            if (reason.bytes.len > 256 or !std.unicode.utf8ValidateSlice(reason.bytes))
-                return error.InvalidParams;
+            try task_types.validReason(reason);
             if (value.cancellation == null) value.cancellation = reason;
             value.control_revision = try std.math.add(u64, value.control_revision, 1);
             if (value.current_occurrence) |id| {
@@ -170,7 +167,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         null,
                     );
                     defer a.free(reply);
-                    return workspaceAdvance(
+                    return try workspaceAdvance(
                         self,
                         a,
                         parent,
@@ -179,10 +176,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         operation_id,
                         request,
                         publication_command,
-                    );
+                    ) orelse error.InvalidState;
                 }
             }
-            return workspaceAdvance(
+            return try workspaceAdvance(
                 self,
                 a,
                 parent,
@@ -191,7 +188,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_id,
                 request,
                 publication_command,
-            );
+            ) orelse error.InvalidState;
         }
         fn workspaceAdvanceControl(
             self: *Self,
@@ -222,7 +219,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     null,
                 );
                 defer a.free(reply);
-                return workspaceAdvance(
+                return try workspaceAdvance(
                     self,
                     a,
                     parent,
@@ -231,9 +228,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     operation_id,
                     request,
                     publication_command,
-                );
+                ) orelse error.InvalidState;
             }
-            return workspaceAdvance(
+            return try workspaceAdvance(
                 self,
                 a,
                 parent,
@@ -242,7 +239,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_id,
                 request,
                 publication_command,
-            );
+            ) orelse error.InvalidState;
         }
         fn workspaceDelegateControl(
             self: *Self,
@@ -298,7 +295,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .delegate => |policy| {
                     rearmed = try workspaceDelegateControl(self, a, &value, policy);
                 },
-                .advance, .cancel => unreachable,
+                .advance, .cancel, .cancel_unknown => unreachable,
             }
             try store(self).begin();
             defer store(self).rollback();
@@ -323,46 +320,60 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             return admitted;
         }
+        fn cancelFirst(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            value: *workspace.Work,
+            reason: state.Reason,
+            issued: Refusals.Command,
+        ) !?Admission {
+            const cancelled =
+                try workspaceObservationCancellation(self, a, parent, value.*, reason, issued);
+            if (cancelled) |admitted| return admitted;
+            if (try Refusals.cancelVerdict(self, a, parent, value) == .abandons)
+                return try Refusals.abandonWork(self, a, parent, value.*, reason, issued);
+            if (value.outer_operation == null) return null;
+            try task_types.validReason(reason);
+            if (value.cancellation == null) value.cancellation = reason;
+            value.control_revision = try std.math.add(u64, value.control_revision, 1);
+            return null;
+        }
         fn workspaceControlAdmitted(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
             initial: workspace.Work,
             command: workspace.Command,
+            verdict: @import("turn_verdict.zig").Verdict,
             operation_id: []const u8,
             request: state.Digest,
             publication_command: workspace.PublicationCommand,
         ) !Admission {
             var value = initial;
-            if (command == .cancel) if (try workspaceObservationCancellation(
-                self,
-                a,
-                parent,
-                value,
-                command.cancel,
-                operation_id,
-                request,
-                publication_command,
-            )) |admitted| return admitted;
-            if (value.outer_operation != null and (command == .advance or command == .cancel)) {
-                if (command == .cancel) {
-                    if (command.cancel.bytes.len > 256 or !std.unicode.utf8ValidateSlice(
-                        command.cancel.bytes,
-                    )) return error.InvalidParams;
-                    if (value.cancellation == null) value.cancellation = command.cancel;
-                    value.control_revision = try std.math.add(u64, value.control_revision, 1);
-                }
-                return workspacePumpWork(
+            const issued: Refusals.Command = .{
+                .operation_id = operation_id,
+                .request = request,
+                .command = publication_command,
+            };
+            if (command == .cancel)
+                if (try cancelFirst(self, a, parent, &value, command.cancel, issued)) |admitted|
+                    return admitted;
+            if (command == .advance and verdict == .abandons) {
+                try observerAdvanceAllowed(self, a, value);
+                return Refusals.abandonWork(self, a, parent, value, value.cancellation.?, issued);
+            }
+            if (value.outer_operation != null and (command == .advance or command == .cancel))
+                return try workspacePumpWork(
                     self,
                     a,
                     parent,
                     value,
-                    65536,
+                    evaluator.turn_slice,
                     operation_id,
                     request,
                     publication_command,
-                );
-            }
+                ) orelse error.InvalidState;
             if (command == .cancel) return workspaceCancelControl(
                 self,
                 a,
@@ -392,6 +403,75 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 request,
                 publication_command,
             );
+        }
+        fn cancelUnknownChild(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            verdict: @import("turn_verdict.zig").Verdict,
+            operation_id: []const u8,
+            request: state.Digest,
+            command: workspace.PublicationCommand,
+        ) !Admission {
+            const disposition = command.control.command.cancel_unknown;
+            if (!contracts.eql(initial.current_occurrence, disposition.occurrence) or
+                initial.outer_operation != null) return error.StaleOccurrence;
+            const reason = disposition.reason;
+            if (reason.bytes.len > 256 or !std.unicode.utf8ValidateSlice(reason.bytes))
+                return error.InvalidParams;
+            if (verdict == .abandons) {
+                var pending = try record(
+                    self,
+                    occurrence.Occurrence,
+                    a,
+                    "occurrence",
+                    disposition.occurrence,
+                    initial.task,
+                );
+                defer pending.deinit();
+                if (pending.value.state != .unknown or
+                    !contracts.eql(pending.value.state.unknown.id, disposition.attempt))
+                    return error.StaleOccurrence;
+                try observerAdvanceAllowed(self, a, initial);
+                return Refusals.abandonWork(self, a, parent, initial, reason, .{
+                    .operation_id = operation_id,
+                    .request = request,
+                    .command = command,
+                });
+            }
+            var child = initial;
+            child.floor = try Refusals.floorGuard(self, a, child.floor, child.guard);
+            child.guard = null;
+            if (child.cancellation == null) child.cancellation = reason;
+            child.control_revision = try std.math.add(u64, child.control_revision, 1);
+            return try workspaceAdvance(
+                self,
+                a,
+                parent,
+                child,
+                .{ .cancel = .{ .text = child.cancellation.?.bytes } },
+                operation_id,
+                request,
+                command,
+            ) orelse error.InvalidState;
+        }
+        fn admitControl(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: *state.Task,
+            value: *workspace.Work,
+            command: workspace.Command,
+        ) !@import("turn_verdict.zig").Verdict {
+            if (command == .park) return .runs;
+            const cancel = command == .cancel or command == .cancel_unknown;
+            const verdict = try Refusals.admit(self, a, parent, .{ .work = value }, .{
+                .cancel_command = cancel,
+                .cancel_unknown = command == .cancel_unknown,
+            });
+            if (command == .advance or (cancel and verdict != .abandons))
+                try Refusals.requireWorkReady(self, value);
+            return verdict;
         }
         pub fn workspaceControl(
             self: *Self,
@@ -423,23 +503,40 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try requireCustody(self, a, task_id, work_id);
             var saved = try self.workspaceWork(a, task_id, work_id);
             defer saved.deinit();
-            const value = saved.value;
+            var value = saved.value;
             if (value.execution_revision != expected_execution or
-                value.control_revision != expected_control)
-                return error.StaleRevision;
-            if (value.terminal()) return error.InvalidState;
+                value.control_revision != expected_control) return error.StaleRevision;
+            if (value.terminal()) {
+                if (command == .cancel_unknown) return error.TerminalTask;
+                return error.InvalidState;
+            }
+            const verdict = try admitControl(self, a, &parent.value, &value, command);
+            if (command == .cancel_unknown) return cancelUnknownChild(
+                self,
+                a,
+                parent.value,
+                value,
+                verdict,
+                operation_id,
+                request,
+                publication_command,
+            );
             if (command != .park and command != .cancel and
                 workspaceParentStopped(self, parent.value)) return error.InvalidState;
-            return workspaceControlAdmitted(
+            const admitted = try workspaceControlAdmitted(
                 self,
                 a,
                 parent.value,
                 value,
                 command,
+                verdict,
                 operation_id,
                 request,
                 publication_command,
             );
+            if (command == .cancel)
+                self.preparations.cancelWait(.{ .task = task_id, .work = work_id });
+            return admitted;
         }
         pub fn parkWorkspaceOnClose(
             self: *Self,

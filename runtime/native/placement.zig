@@ -4,7 +4,7 @@
 const std = @import("std");
 const contracts = @import("protean_contracts");
 const state = @import("state.zig");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 const Ed25519 = @import("crypto.zig").Ed25519;
 pub const Digest = state.Digest;
 pub const Site = struct { key: [32]u8, namespace: Digest };
@@ -37,6 +37,10 @@ pub const Peer = struct {
     /// owns classification and policy; generated values cannot supply this
     /// function or bypass it with claimed labels.
     disclose: *const fn (*anyopaque, Subject, []const state.Reference) anyerror!void,
+
+    pub fn admitArchive(self: *const Peer, bytes: u64) !void {
+        if (self.archive_limit) |limit| if (bytes > limit) return error.ArchiveLimitExceeded;
+    }
 };
 pub const Compatibility = struct {
     base: Digest,
@@ -115,6 +119,10 @@ pub const Control = struct {
     cleanup_request: ?u64 = null,
     parent_stopped: bool = false,
 };
+pub const ObservedAttempt = union(enum) {
+    none,
+    open: struct { issuer: u64, sequence: u64 },
+};
 /// Signed lifecycle facts from the current executor. These are observations;
 /// they carry no local continuation, value reference, or environmental grant.
 pub const WorkState = struct {
@@ -127,6 +135,7 @@ pub const WorkState = struct {
     explicitly_parked: bool = false,
     park_complete: bool = false,
     observer_active: bool = false,
+    observed_attempt: ?ObservedAttempt = null,
 
     pub fn parkSettled(self: WorkState) bool {
         return !self.observer_active and self.cancellation == null and
@@ -147,8 +156,22 @@ pub const ControlRecord = struct {
     route: contracts.Vector(Succession, null) = .{ .items = &.{} },
     report: ?Signed(Report) = null,
     last_error: ?state.Name = null,
+    last_error_reason: ?contracts.Utf8 = null,
 };
 pub const Hello = struct { site: Site, native_build: Digest, challenge: Digest };
+pub const notice_chunk_bytes: usize = 32768;
+pub const inline_notice_fences_max: usize = 256;
+pub const Notice = struct { site: Site, fences: contracts.Vector(state.ArchiveFence, null) };
+pub const NoticeTransfer = struct { site: Site, digest: Digest, bytes: u64 };
+pub const NoticeStageReply = union(enum) {
+    staged: u64,
+    notice: Signed(Notice),
+    transfer: Signed(NoticeTransfer),
+};
+pub const PreparedNotice = struct {
+    notice: Signed(Notice),
+    transfer: ?Signed(NoticeTransfer) = null,
+};
 pub const Action = struct {
     id: Digest,
     task: state.TaskId,
@@ -237,12 +260,60 @@ pub fn matchReport(
 }
 /// Source-local retained export. It is never part of another transfer's
 /// archive: copied custody cannot acquire the source's publication obligation.
-pub const Snapshot = struct {
-    id: Digest,
-    task: state.TaskId,
-    work: ?Digest,
-    frozen: ?struct { intent: Intent, manifest: state.Archive },
-};
+pub const Snapshot = SnapshotFormat(state.Archive);
+
+fn SnapshotFormat(comptime Manifest: type) type {
+    return struct {
+        id: Digest,
+        task: state.TaskId,
+        work: ?Digest,
+        frozen: ?struct { intent: Intent, manifest: Manifest },
+
+        fn convert(old: anytype) !@This() {
+            return .{
+                .id = old.id,
+                .task = old.task,
+                .work = old.work,
+                .frozen = if (old.frozen) |held| .{
+                    .intent = held.intent,
+                    .manifest = try Manifest.convert(held.manifest),
+                } else null,
+            };
+        }
+    };
+}
+
+pub fn encodeSnapshot(a: std.mem.Allocator, value: Snapshot) ![]u8 {
+    if (value.frozen) |held| {
+        const manifest = held.manifest;
+        if (!manifest.certification.validFor(manifest.version)) return error.CorruptState;
+        if (manifest.version < 6) {
+            const Prior = SnapshotFormat(state.ArchiveV5);
+            return contracts.encodeOwned(Prior, a, try Prior.convert(value));
+        }
+    }
+    return contracts.encodeOwned(Snapshot, a, value);
+}
+
+pub fn decodeSnapshot(a: std.mem.Allocator, bytes: []const u8) !contracts.Decoded(Snapshot) {
+    inline for (.{ state.ArchiveV5, state.Archive, state.ArchiveV4 }) |Manifest| {
+        if (contracts.decodeOwned(SnapshotFormat(Manifest), a, bytes)) |decoded| {
+            var stored = decoded;
+            errdefer stored.deinit();
+            const value = try Snapshot.convert(stored.value);
+            if (value.frozen) |held| {
+                const manifest = held.manifest;
+                const prior = Manifest == state.ArchiveV5 and manifest.version == 4;
+                if (!prior and manifest.version != Manifest.wire_version) return error.CorruptState;
+                if (!manifest.certification.validFor(manifest.version)) return error.CorruptState;
+            }
+            return .{ .arena = stored.arena, .value = value };
+        } else |err| {
+            if (err == error.OutOfMemory or Manifest == state.ArchiveV4) return err;
+        }
+    }
+    return error.CorruptState;
+}
 
 pub const Move = struct {
     id: Digest,
@@ -256,6 +327,14 @@ pub const Move = struct {
     withdraw_requested: bool = false,
     cancelled: bool = false,
     last_error: ?state.Name = null,
+    last_error_reason: ?contracts.Utf8 = null,
+
+    pub fn matchesOrigin(self: Move, intent: Intent) bool {
+        return contracts.eql(self.id, intent.transfer) and
+            contracts.eql(self.owner, intent.source) and
+            contracts.eql(self.subject, intent.subject) and
+            self.request.custody_epoch == intent.epoch;
+    }
 };
 /// Native stdio requests. Paths and signed peer messages never enter the
 /// authored guest or the model's placement action schema.
@@ -305,6 +384,17 @@ pub const Request = union(enum) {
     },
     follow_controller_proof: struct { offer: Signed(Offer), decision: Signed(Decision) },
     follow_controller_behavior: Signed(Behavior),
+    notice: Signed(Notice),
+    notice_stage: struct {
+        transfer: Signed(NoticeTransfer),
+        offset: u64,
+        bytes: contracts.Bytes(notice_chunk_bytes),
+    },
+    notice_chunk: struct {
+        site: Site,
+        digest: Digest,
+        offset: u64,
+    },
 };
 pub fn Signed(comptime T: type) type {
     return struct { value: T, signature: [64]u8 };
@@ -315,6 +405,8 @@ fn domain(comptime T: type) []const u8 {
     if (T == Control) return "protean-placement/1/control\x00";
     if (T == Report) return "protean-placement/1/report\x00";
     if (T == Hello) return "protean-placement/1/hello\x00";
+    if (T == Notice) return "protean-placement/1/notice\x00";
+    if (T == NoticeTransfer) return "protean-placement/1/notice-transfer\x00";
     if (T == Action) return "protean-placement/1/action\x00";
     if (T == Behavior) return "protean-placement/1/behavior\x00";
     @compileError("not a signed placement message");
@@ -323,9 +415,37 @@ fn signerOf(comptime T: type, value: T) Site {
     if (T == Offer) return value.intent.source;
     if (T == Decision) return value.destination;
     if (T == Control) return value.controller;
-    if (T == Hello) return value.site;
+    if (T == Hello or T == Notice or T == NoticeTransfer) return value.site;
     if (T == Action or T == Behavior) return value.owner;
     return value.executor;
+}
+pub fn noticeFitsInline(notice: Notice) bool {
+    return notice.fences.items.len <= inline_notice_fences_max;
+}
+pub fn noticePayloadDigest(bytes: []const u8) Digest {
+    var hash = Sha256.init(.{});
+    hash.update("protean-placement/1/notice-payload\x00");
+    hash.update(bytes);
+    return hash.finalResult();
+}
+pub fn prepareNotice(
+    a: std.mem.Allocator,
+    key: Ed25519.KeyPair,
+    site: Site,
+    fences: []const state.ArchiveFence,
+) !PreparedNotice {
+    const signed = try sign(Notice, a, key, .{ .site = site, .fences = .{ .items = fences } });
+    if (noticeFitsInline(signed.value)) return .{ .notice = signed };
+    const encoded = try contracts.encodeOwned(Signed(Notice), a, signed);
+    defer a.free(encoded);
+    return .{
+        .notice = signed,
+        .transfer = try sign(NoticeTransfer, a, key, .{
+            .site = site,
+            .digest = noticePayloadDigest(encoded),
+            .bytes = encoded.len,
+        }),
+    };
 }
 pub fn operationId(site: Site, task: state.TaskId, operation_name: []const u8, kind: enum {
     action,
@@ -419,6 +539,16 @@ pub const Custody = struct {
             .work = subject.work,
             .owner = site,
             .phase = .local,
+        };
+    }
+    pub fn succession(self: Custody) !?Succession {
+        const signed = self.decision orelse return null;
+        if (signed.value.verdict != .accepted) return null;
+        return .{
+            .id = signed.value.transfer,
+            .task = self.task,
+            .offer = self.offer orelse return error.InvalidTransfer,
+            .decision = signed,
         };
     }
     pub fn requireLocal(self: Custody, site: Site) !void {
@@ -627,4 +757,103 @@ test "bilateral placement freezes across lost acceptance and binds namespace, cu
         error.InvalidTransfer,
         matchDecision(a, offer.value, try sign(Decision, a, destination_key, stale)),
     );
+}
+
+test "placement recovers a version four snapshot and rejects truncated version five" {
+    const a = std.testing.allocator;
+    const ref: state.Reference = .{ .digest = @splat(1), .bytes = 3 };
+    const site: Site = .{ .key = @splat(4), .namespace = @splat(5) };
+    const intent = placementIntent(site, .{ .key = @splat(6), .namespace = @splat(7) });
+    const Legacy = SnapshotFormat(state.ArchiveV4);
+    const old: Legacy = .{
+        .id = @splat(8),
+        .task = intent.subject.task,
+        .work = intent.subject.work,
+        .frozen = .{ .intent = intent, .manifest = .{
+            .version = 4,
+            .classification = .private,
+            .profile = .offline_copy,
+            .task = ref,
+            .build = ref,
+            .schemas = .{ .items = &.{} },
+            .records = .{ .items = &.{} },
+            .events = .{ .items = &.{} },
+            .operations = .{ .items = &.{} },
+            .objects = .{ .items = &.{ref} },
+            .certification = .{
+                .hold = true,
+                .stages = .{ .items = &.{} },
+                .fences = .{ .items = &.{} },
+                .exposures = .{ .items = &.{} },
+            },
+        } },
+    };
+    const bytes = try contracts.encodeOwned(Legacy, a, old);
+    defer a.free(bytes);
+    var recovered = try decodeSnapshot(a, bytes);
+    defer recovered.deinit();
+    const frozen = &recovered.value.frozen.?;
+    try std.testing.expectEqualDeep(intent, frozen.intent);
+    try std.testing.expectEqual(0, frozen.manifest.certification.overlaps.items.len);
+    const legacy = try state.ArchiveV4.convert(frozen.manifest);
+    try std.testing.expectEqualDeep(old.frozen.?.manifest, legacy);
+    try expectPriorSnapshot(recovered.value);
+    frozen.manifest.version = 5;
+    const pair: state.ArchivePair = .{
+        .artifact = @splat(1),
+        .compiler = @splat(2),
+        .code = @splat(3),
+    };
+    frozen.manifest.certification.overlaps.items = &.{.{ .pair = pair, .count = 2 }};
+    try expectPriorSnapshot(recovered.value);
+    const encoded = try encodeSnapshot(a, recovered.value);
+    defer a.free(encoded);
+    var current = try decodeSnapshot(a, encoded);
+    defer current.deinit();
+    try std.testing.expectEqualDeep(recovered.value, current.value);
+    try std.testing.expectError(error.CorruptState, decodeSnapshot(a, encoded[0..bytes.len]));
+    try expectPublisherSnapshot(recovered.value, bytes.len, encoded.len);
+}
+
+fn expectPriorSnapshot(snapshot: Snapshot) !void {
+    const a = std.testing.allocator;
+    const Prior = SnapshotFormat(state.ArchiveV5);
+    const expected = try contracts.encodeOwned(Prior, a, try Prior.convert(snapshot));
+    defer a.free(expected);
+    const bytes = try encodeSnapshot(a, snapshot);
+    defer a.free(bytes);
+    try std.testing.expectEqualSlices(u8, expected, bytes);
+    var restored = try decodeSnapshot(a, expected);
+    defer restored.deinit();
+    try std.testing.expectEqualDeep(snapshot, restored.value);
+    const padded = try contracts.encodeOwned(Snapshot, a, snapshot);
+    defer a.free(padded);
+    try std.testing.expectError(error.CorruptState, decodeSnapshot(a, padded));
+}
+
+fn expectPublisherSnapshot(snapshot: Snapshot, v4_len: usize, v5_len: usize) !void {
+    const a = std.testing.allocator;
+    var current = snapshot;
+    const manifest = &current.frozen.?.manifest;
+    manifest.certification.publishers.items = &.{
+        .{ .work = @splat(0), .role = .work },
+        .{ .work = @splat(0), .role = .boot },
+        .{ .work = @splat(0), .role = .residual },
+    };
+    try std.testing.expectError(error.InvalidArchive, state.ArchiveV5.convert(manifest.*));
+    try std.testing.expectError(error.CorruptState, encodeSnapshot(a, current));
+    manifest.version = manifest.certification.requiredVersion();
+    try std.testing.expectEqual(6, manifest.version);
+    const bytes = try encodeSnapshot(a, current);
+    defer a.free(bytes);
+    var restored = try decodeSnapshot(a, bytes);
+    defer restored.deinit();
+    try std.testing.expectEqualDeep(current, restored.value);
+    try std.testing.expectError(error.CorruptState, decodeSnapshot(a, bytes[0..v4_len]));
+    try std.testing.expectError(error.CorruptState, decodeSnapshot(a, bytes[0..v5_len]));
+    manifest.certification.hold = false;
+    try std.testing.expectError(error.CorruptState, encodeSnapshot(a, current));
+    const unheld = try contracts.encodeOwned(Snapshot, a, current);
+    defer a.free(unheld);
+    try std.testing.expectError(error.CorruptState, decodeSnapshot(a, unheld));
 }

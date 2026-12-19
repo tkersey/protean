@@ -201,6 +201,77 @@ fn unionFromJson(comptime T: type, a: std.mem.Allocator, value: json.Value) Erro
     return error.InvalidParams;
 }
 
+pub inline fn jsonLength(comptime T: type, value: T) std.Io.Writer.Error!usize {
+    @setEvalBranchQuota(100_000);
+    if (comptime schemas.isText(T)) return quotedLength(value.bytes);
+    if (comptime contracts.native.wrapped(T)) {
+        if (T.protean_value_kind == .bytes)
+            return std.base64.url_safe_no_pad.Encoder.calcSize(value.bytes.len) + 2;
+        if (T.protean_value_kind == .vector) return listLength(T.Child, value.items);
+    }
+    return switch (@typeInfo(T)) {
+        .void => 2,
+        .bool => if (value) 4 else 5,
+        .int => |info| std.fmt.count("{d}", .{value}) + if (info.bits == 64) 2 else 0,
+        .@"enum" => quotedLength(@tagName(value)),
+        .optional => |info| if (value) |child|
+            try jsonLength(info.child, child) + if (comptime schemas.taggedOptional(T)) 23 else 0
+        else
+            4,
+        .array => |info| listLength(info.child, &value),
+        .@"struct" => |info| fields: {
+            var total: usize = 2 + (info.field_names.len -| 1);
+            inline for (info.field_names, info.field_types) |name, Field|
+                total += try quotedLength(name) + 1 + try jsonLength(Field, @field(value, name));
+            break :fields total;
+        },
+        .@"union" => switch (value) {
+            inline else => |payload, tag| 17 + try quotedLength(@tagName(tag)) +
+                try jsonLength(@TypeOf(payload), payload),
+        },
+        else => @compileError("unsupported native client contract: " ++ @typeName(T)),
+    };
+}
+fn quotedLength(bytes: []const u8) std.Io.Writer.Error!usize {
+    var buffer: [64]u8 = undefined;
+    var counter = std.Io.Writer.Discarding.init(&buffer);
+    try std.json.Stringify.value(bytes, .{}, &counter.writer);
+    return @intCast(counter.fullCount());
+}
+fn listLength(comptime Child: type, items: []const Child) std.Io.Writer.Error!usize {
+    var total: usize = 2 + (items.len -| 1);
+    for (items) |child| total += try jsonLength(Child, child);
+    return total;
+}
+
+test "client JSON length matches the canonical projection" {
+    const a = std.testing.allocator;
+    const Shape = union(enum) { none: void, some: u64 };
+    const Value = struct {
+        text: contracts.Text(64),
+        bytes: contracts.Bytes(64),
+        list: contracts.Vector(i32, 4),
+        flag: bool,
+        shape: Shape,
+        maybe: ?u16,
+        fixed: [2]Shape,
+    };
+    const value: Value = .{
+        .text = .{ .bytes = "a\"\u{0}\u{e9}" },
+        .bytes = .{ .bytes = "\x00\xff\x10" },
+        .list = .{ .items = &.{ -1, 20 } },
+        .flag = false,
+        .shape = .{ .some = 1 << 40 },
+        .maybe = 7,
+        .fixed = .{ .none, .{ .some = 3 } },
+    };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const projected = try toJson(Value, arena.allocator(), value);
+    const bytes = try json.canonicalBounded(arena.allocator(), projected, 1 << 20);
+    try std.testing.expectEqual(bytes.len, try jsonLength(Value, value));
+}
+
 fn optionalToJson(
     comptime T: type,
     a: std.mem.Allocator,

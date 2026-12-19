@@ -27,6 +27,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             @import("controller_succession.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
         pub fn activateController(
             self: *Self,
@@ -130,7 +131,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.controller_epoch = epoch;
             value.controller_interaction = null;
             value.controller_succession = null;
-            value.controller_runtime = null;
             value.realization_revision = 0;
             value.checkpoint = boot.checkpoint;
             value.outcome = boot.outcome;
@@ -216,6 +216,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.id,
                 records.binding,
             );
+            if (self.certifier) |owner|
+                try owner.activateController(value.id, records.residual.id, initial.id);
             try store(self).createRecord(
                 state.ControllerResidual,
                 "controller_residual",
@@ -309,9 +311,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = value.execution_revision,
                 .pending = null,
             });
-            try subjectPublicationEvent(self, value, .controller, event_data, &.{}, &.{
-                try residualPublication(self, a, records.residual),
-            }, null, null, .{ .before = .from(parent), .after = .from(value.*) });
+            try subjectPublicationEvent(self, value, .controller, event_data, &.{}, &.{.{
+                .residual = try residualPublication(self, a, records.residual),
+            }}, null, null, .{ .before = .from(parent), .after = .from(value.*) });
             try persistScheduled(
                 self,
                 a,
@@ -349,21 +351,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             defer a.free(event_data);
             try self.runnable.ensureUnusedCapacity(self.allocator, 2);
+            const retained_epoch = self.scheduling.retained_epoch;
             try retire(self, a);
+            var latest = parent;
+            try Refusals.syncParent(self, a, &latest, retained_epoch);
             var value = try activatedControllerTask(
-                parent,
+                latest,
                 initial.boot.?,
                 binding_id,
                 occurrence_id,
                 epoch,
             );
+            value.controller_runtime = try Controller.successionRuntime(self, a, initial);
             var operation_value = initial;
             operation_value.phase = .activated;
             operation_value.activated_epoch = epoch;
             operation_value.activation_event = try std.math.add(u64, value.event_high, 1);
             operation_value.residual = residual_id;
             const records = controllerActivationRecords(
-                parent,
+                latest,
                 initial,
                 program,
                 old,
@@ -376,7 +382,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return commitControllerActivation(
                 self,
                 a,
-                parent,
+                latest,
                 &value,
                 initial,
                 operation_value,

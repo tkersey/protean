@@ -81,6 +81,10 @@ test "research replacement preserves authored human-answer call pairs" {
 test "owned adaptive projection reuses checked ancestry in one integrity epoch" {
     try Fixture(CurrentProfile).scaling(true);
 }
+test "model preparation and capture share one render and revoke staged results on rollback" {
+    const Scenario = Fixture(CurrentProfile);
+    try Scenario.withScaling(true, Scenario.checkModelRender);
+}
 
 fn Fixture(comptime P: type) type {
     return struct {
@@ -398,12 +402,19 @@ fn Fixture(comptime P: type) type {
                 .tenant = ctx.tenant,
                 .profile = ctx.profile,
                 .application = @splat(8),
+                .controller = ctx.controller,
             }, struct {
                 payload: []const u8,
                 pub fn run(this: @This(), view: native.registry.ProjectionContext) ![]u8 {
                     return Adapter.prepare(view, this.payload);
                 }
             }{ .payload = payload });
+        }
+        fn accepted(verdict: native.registry.CaptureVerdict) !native.registry.Projection {
+            return switch (verdict) {
+                .accepted => |projection| projection,
+                .refused => error.InvalidCapture,
+            };
         }
         fn interpret(
             ns: ?*native.Namespace,
@@ -412,7 +423,9 @@ fn Fixture(comptime P: type) type {
             prepared: []const u8,
             raw: []const u8,
         ) !native.registry.Projection {
-            const owner = ns orelse return Adapter.interpret(ctx, payload, prepared, raw);
+            const owner = ns orelse return accepted(
+                try Adapter.interpret(ctx, payload, prepared, raw),
+            );
             var handlers = try native.Registry.init(ctx.allocator, &.{Adapter.declaration()});
             defer handlers.deinit();
             return owner.store.project(native.registry.Projection, ctx.allocator, handlers, .{
@@ -420,6 +433,7 @@ fn Fixture(comptime P: type) type {
                 .tenant = ctx.tenant,
                 .profile = ctx.profile,
                 .application = @splat(8),
+                .controller = ctx.controller,
             }, struct {
                 payload: []const u8,
                 prepared: []const u8,
@@ -428,12 +442,14 @@ fn Fixture(comptime P: type) type {
                     this: @This(),
                     view: native.registry.ProjectionContext,
                 ) !native.registry.Projection {
-                    return Adapter.interpret(view, this.payload, this.prepared, this.raw);
+                    return accepted(
+                        try Adapter.interpret(view, this.payload, this.prepared, this.raw),
+                    );
                 }
             }{ .payload = payload, .prepared = prepared, .raw = raw });
         }
 
-        pub fn scaling(comptime owned: bool) !void {
+        fn withScaling(comptime owned: bool, comptime run: fn (*Scaling) anyerror!void) !void {
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();
             const a = arena.allocator();
@@ -461,22 +477,85 @@ fn Fixture(comptime P: type) type {
             try state.initialize();
             try state.checkInitial();
             state.retained_objects = objects.items.items.len;
+            try run(&state);
+        }
+        pub fn scaling(comptime owned: bool) !void {
+            try withScaling(owned, runScaling);
+        }
+        fn runScaling(state: *Scaling) !void {
             for (0..128) |turn| {
                 var step = std.heap.ArenaAllocator.init(std.testing.allocator);
                 defer step.deinit();
-                var current: ScalingTurn = .{ .state = &state, .turn = turn, .ctx = state.ctx };
+                var current: ScalingTurn = .{ .state = state, .turn = turn, .ctx = state.ctx };
                 current.ctx.allocator = step.allocator();
                 try current.prepareCapture();
                 try current.project();
                 try current.checkRoot();
                 try current.publish();
                 try current.advanceRequest();
-                if (owned and turn == 2) try current.allocationFailure();
+                if (state.ns != null and turn == 2) try current.allocationFailure();
                 if (std.mem.indexOfScalar(usize, &Scaling.points, turn + 1)) |point|
                     try current.measure(point);
-                if (owned and turn == 127) try current.ownedRejections();
-                if (turn == 127 and !owned) try current.unownedRejections();
+                if (state.ns != null and turn == 127) try current.ownedRejections();
+                if (turn == 127 and state.ns == null) try current.unownedRejections();
             }
+        }
+
+        fn checkModelRender(state: *Scaling) !void {
+            var first: ScalingTurn = .{ .state = state, .turn = 0, .ctx = state.ctx };
+            try first.prepareCapture();
+            try first.project();
+            try first.publish();
+            try first.advanceRequest();
+
+            const ns = state.ns.?;
+            const memo = &ns.store.projection_cache;
+            const hits = memo.hits;
+            const misses = memo.misses;
+            var turn: ScalingTurn = .{ .state = state, .turn = 1, .ctx = state.ctx };
+            try turn.prepareCapture();
+            const cold = try prepare(null, turn.ctx, turn.encoded);
+            const expected = try turn.interpretCapture(null);
+            try std.testing.expectEqualSlices(u8, cold, turn.prepared);
+            for (0..2) |_| try std.testing.expectEqualSlices(
+                u8,
+                cold,
+                try prepare(ns, turn.ctx, turn.encoded),
+            );
+            try std.testing.expectEqualDeep(expected, try turn.interpretCapture(ns));
+            try std.testing.expectEqual(misses + 1, memo.misses);
+            try std.testing.expectEqual(hits + 3, memo.hits);
+            try std.testing.expectEqual(1, memo.entries.count());
+            try std.testing.expect(memo.retained_bytes >= cold.len);
+
+            ns.store.invalidateIntegrity();
+            try std.testing.expectEqual(0, memo.retained_bytes);
+            try std.testing.expectEqual(0, memo.entries.count());
+            try ns.store.begin();
+            defer ns.store.rollback();
+            const staged_misses = memo.misses;
+            const staged_hits = memo.hits;
+            try std.testing.expectEqualDeep(expected, try turn.interpretCapture(ns));
+            var staged = turn.ctx;
+            staged.controller = .{
+                .overlay = try ns.store.putObject("{\"user\":1,\"control\":0}"),
+                .binding = @splat(2),
+                .program = @splat(3),
+                .epoch = 1,
+            };
+            const first_overlay = try prepare(ns, staged, turn.encoded);
+            staged.controller.?.overlay = try ns.store.putObject("{\"user\":2,\"control\":0}");
+            const second_overlay = try prepare(ns, staged, turn.encoded);
+            try std.testing.expect(!std.mem.eql(u8, first_overlay, second_overlay));
+            try std.testing.expectEqual(first_overlay.len, second_overlay.len);
+            try std.testing.expectEqual(staged_misses, memo.misses);
+            try std.testing.expectEqual(staged_hits, memo.hits);
+            try std.testing.expectEqual(0, memo.entries.count());
+            try std.testing.expectEqual(0, memo.retained_bytes);
+            ns.store.rollback();
+            try std.testing.expectError(error.MissingArtifact, prepare(ns, staged, turn.encoded));
+            try std.testing.expectEqualSlices(u8, cold, try prepare(ns, turn.ctx, turn.encoded));
+            try std.testing.expectEqualDeep(expected, try turn.interpretCapture(ns));
         }
         const Scaling = struct {
             a: std.mem.Allocator,
@@ -597,6 +676,12 @@ fn Fixture(comptime P: type) type {
             raw: []const u8 = undefined,
             call_id: []const u8 = undefined,
             projection: native.registry.Projection = undefined,
+            fn interpretCapture(
+                self: *ScalingTurn,
+                ns: ?*native.Namespace,
+            ) !native.registry.Projection {
+                return interpret(ns, self.ctx, self.encoded, self.prepared, self.raw);
+            }
             fn prepareCapture(self: *ScalingTurn) !void {
                 self.encoded = try contracts.encodeOwned(
                     P.AdaptiveRequest,
@@ -635,13 +720,7 @@ fn Fixture(comptime P: type) type {
                     owner.store.context_cache.ancestry_bytes
                 else
                     0;
-                self.projection = try interpret(
-                    self.state.ns,
-                    self.ctx,
-                    self.encoded,
-                    self.prepared,
-                    self.raw,
-                );
+                self.projection = try self.interpretCapture(self.state.ns);
                 try checkDependencies(self.ctx.allocator, self.projection);
                 // Interpretation derives the prepared body and retained history once.
                 // The predecessor made two catalog reads and two ancestry traversals.
@@ -796,7 +875,13 @@ fn Fixture(comptime P: type) type {
                         }
                         try owner.commit("cold validation handoff");
                     }
-                    _ = try prepare(self.state.ns, self.ctx, next);
+                    var sibling = self.state.request;
+                    sibling.selection.control_revision += 1;
+                    _ = try prepare(
+                        self.state.ns,
+                        self.ctx,
+                        try contracts.encodeOwned(P.AdaptiveRequest, self.ctx.allocator, sibling),
+                    );
                     owner.store.context_cache.ancestry_bytes = 0;
                     owner.store.context_cache.history_bytes = 0;
                     owner.store.context_cache.hits = 0;
@@ -822,6 +907,16 @@ fn Fixture(comptime P: type) type {
                     try std.testing.expectEqual(2 + self.turn, cache.object_reads);
                     try std.testing.expectEqual(
                         self.state.catalog.bytes + self.state.history_bytes,
+                        cache.object_bytes,
+                    );
+                    const memo_hits = owner.store.projection_cache.hits;
+                    const read_bytes = cache.object_bytes;
+                    const warm = try prepare(self.state.ns, self.ctx, next);
+                    try std.testing.expectEqualSlices(u8, measured, warm);
+                    try std.testing.expectEqual(memo_hits + 1, owner.store.projection_cache.hits);
+                    try std.testing.expectEqual(self.state.history_bytes, cache.history_bytes);
+                    try std.testing.expectEqual(
+                        read_bytes + self.state.catalog.bytes,
                         cache.object_bytes,
                     );
                     std.debug.print(
@@ -1156,7 +1251,7 @@ fn Fixture(comptime P: type) type {
                         previous.generation + 1,
                         owner.store.head.generation,
                     );
-                    try directory.deleteTree(std.testing.io, "owned/seal.next");
+                    try directory.deleteFile(std.testing.io, "owned/seal.link");
                 } else try std.testing.expectEqualDeep(previous, owner.store.head);
                 try owner.close();
                 owner.* = try native.Namespace.open(
@@ -1217,10 +1312,12 @@ fn Fixture(comptime P: type) type {
                     \\CREATE TEMP TABLE context_child(parent INTEGER REFERENCES context_parent(id) DEFERRABLE INITIALLY DEFERRED);
                     \\CREATE TEMP TRIGGER context_commit_failure AFTER UPDATE ON meta BEGIN INSERT INTO context_child VALUES(1); END;
                 );
-            } else if (fault == .seal) try directory.createDir(
+            } else if (fault == .seal) try directory.hardLink(
+                "owned/seal",
+                directory,
+                "owned/seal.link",
                 std.testing.io,
-                "owned/seal.next",
-                .default_dir,
+                .{},
             );
         }
 
@@ -1462,7 +1559,7 @@ fn checkPublishedHistory(
     try reader.validate(published.root, plan, catalog);
     const unchanged = try History.publish(
         ctx,
-        loaded,
+        loaded.prefix(),
         false,
         loaded.items,
         loaded.origins.items,
@@ -1496,7 +1593,7 @@ fn checkRevisedHistory(
     )).value;
     const revised = try History.publish(
         ctx,
-        loaded,
+        loaded.prefix(),
         false,
         loaded.items,
         loaded.origins.items,
@@ -1514,7 +1611,7 @@ fn checkRevisedHistory(
     try revised_history.origins.append(a, .{ .watermark = 0 });
     const appended = try History.publish(
         ctx,
-        revised_history,
+        revised_history.prefix(),
         true,
         revised_history.items,
         revised_history.origins.items,
@@ -2038,6 +2135,10 @@ fn PreservationFixture(comptime P: type) type {
                 .tenant = "fixture",
                 .inference = true,
             };
+            const checks = try native.kosmos.Checks.create(
+                native.evaluator.check_capacities,
+            );
+            defer checks.release();
             const acquisition_context: native.Context = .{
                 .allocator = self.a,
                 .io = std.testing.io,
@@ -2045,6 +2146,7 @@ fn PreservationFixture(comptime P: type) type {
                 .task_id = "fixture",
                 .profile = self.profile_bytes,
                 .environment = null,
+                .checks = checks,
             };
             const denied_update = try Adapter.acquire(
                 acquisition_context,

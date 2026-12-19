@@ -163,7 +163,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, request: Request, cancelled: Cancel
         secureZero(u8, error_bytes);
         a.free(error_bytes);
     }
-    var child = std.process.spawn(io, .{
+    var child = @import("spawn.zig").child(io, .{
         .argv = request.argv,
         .environ_map = &environment,
         .cwd = .{ .path = "/" },

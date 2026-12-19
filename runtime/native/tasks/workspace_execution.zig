@@ -4,23 +4,27 @@ const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
 const kosmos = @import("kosmos");
+const cuts = @import("certified_publication.zig");
 const workspace = @import("../workspace_state.zig");
 const instrument = @import("../workspace_instrument.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
 const task_types = @import("types.zig");
 const Admission = task_types.Admission;
+const Stepped = task_types.Stepped;
 const GuardOperation = task_types.GuardOperation;
 const SelectedRuntime = task_types.SelectedRuntime;
 const Step = task_types.Step;
 const Work = task_types.Work;
 const operation = task_types.operation;
 const same = task_types.same;
+const turn_verdict = @import("turn_verdict.zig");
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
+        const agreedGuard = Guards.agreedGuard;
         const blockControllerRequest = Succession.blockControllerRequest;
         const blockedOccurrence = Root.blockedOccurrence;
         const capsuleDependencies = Realization.capsuleDependencies;
@@ -64,6 +68,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Succession = @import("controller_succession.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const Root = @import("root_execution.zig").Operations(Types, Self);
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
@@ -84,20 +89,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             value: workspace.Work,
-            trace: kosmos.RuntimeInstrumentation.Output,
-        ) !workspace.RuntimeTrace {
-            const driver = self.active.?.driver;
-            const capsule =
-                try driver.publishCapsule(a, .outer_execution, runtimeProvenance(value));
-            defer capsule.deinit();
-            const code = try driver.runtimeBytes(a);
+            trace: kosmos.Instrumentation.Output,
+            outer: ?@import("request_stage.zig").Outer,
+        ) !evaluator.Outcome(workspace.RuntimeTrace) {
+            const driver = self.active.?.driver.work;
+            const bytes = if (outer) |saved| saved.bytes else switch (try driver.publishCapsule(
+                a,
+                .outer_execution,
+                runtimeProvenance(value),
+            )) {
+                .ok => |receipt| receipt.capsule,
+                .refused => |why| return .{ .refused = why },
+            };
+            defer if (outer == null) a.free(bytes);
+            const code = switch (try driver.runtimeBytes(a)) {
+                .ok => |held| held,
+                .refused => |why| return .{ .refused = why },
+            };
             defer a.free(code);
             _ = try store(self).putObject(code);
-            return .{
+            return .{ .ok = .{
                 .output = trace,
-                .capsule = try store(self).putObject(capsule.bytes()),
-                .dependencies = .{ .items = try capsuleDependencies(a, capsule.bytes()) },
-            };
+                .capsule = try store(self).putObject(bytes),
+                .dependencies = .{ .items = try capsuleDependencies(a, bytes) },
+            } };
         }
         fn workspacePublishRequestedPort(
             self: *Self,
@@ -155,16 +170,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             value: *workspace.Work,
             pending: anytype,
+            request: data.invocation.Request,
         ) !void {
-            var request = try data.invocation.decode(data.invocation.Request, a, pending.request);
-            defer request.deinit();
             var id: state.Digest = undefined;
             try self.io.randomSecure(&id);
             const next: occurrence.Occurrence = .{
                 .id = id,
                 .task = value.task,
                 .work = value.id,
-                .request = request.value.request_identity,
+                .request = request.request_identity,
                 .request_object = try store(self).putObject(pending.request),
             };
             try store(self).createRecord(occurrence.Occurrence, "occurrence", id, value.task, next);
@@ -176,7 +190,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.outcome_kind = .requested;
             var program = try self.workspaceProgram(a, value.task, value.program);
             defer program.deinit();
-            try workspacePublishRequestedPort(self, a, value, program.value, request.value, next);
+            try workspacePublishRequestedPort(self, a, value, program.value, request, next);
             try store(self).createRecord(
                 workspace.ExecutionRoute,
                 "execution_route",
@@ -187,7 +201,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .task = value.task,
                     .work = value.id,
                     .image = program.value.description.image,
-                    .program_identity = request.value.binding.program_identity,
+                    .program_identity = request.binding.program_identity,
                     .port = value.current_port,
                     .delegation = value.delegation,
                 },
@@ -197,26 +211,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             value: *workspace.Work,
-            publication: evaluator.Driver.Publication,
-        ) !void {
+            released: cuts.Released,
+        ) !?evaluator.Driver.Refused {
+            const publication = released.publication;
             value.guest_work = publication.guest_work;
-            if (value.blocker == .observation_blocked) value.blocker = null;
+            if (value.blocker == .observation_blocked or state.Blocker.held(value.blocker))
+                value.blocker = null;
             value.runtime_capsule = null;
             value.runtime_trace = null;
-            value.outer_operation = null;
+            turn_verdict.endOuter(value, null);
             value.runtime_dependencies = .{ .items = &.{} };
-            var outcome =
-                try data.invocation.decode(data.invocation.Outcome, a, publication.outcome);
-            defer outcome.deinit();
+            const outcome = released.outcome();
             value.checkpoint = try store(self).putObject(publication.checkpoint);
             if (publication.trace) |trace| {
-                value.runtime_trace = workspaceTracePublication(self, a, value.*, trace) catch
-                    return error.InstrumentationPublicationBlocked;
+                const published =
+                    try workspaceTracePublication(self, a, value.*, trace, released.outer);
+                switch (published) {
+                    .ok => |saved| value.runtime_trace = saved,
+                    .refused => |why| return why,
+                }
             }
             errdefer if (value.runtime_trace) |trace| a.free(trace.dependencies.items);
             value.outcome = try store(self).putObject(publication.outcome);
             value.schedule = .parked;
-            switch (outcome.value) {
+            switch (outcome) {
                 .progressed => value.outcome_kind = .progressed,
                 .yielded => value.outcome_kind = .yielded,
                 .completed => |bytes| {
@@ -236,9 +254,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     value.outcome_kind = .cancelled;
                 },
                 .requested => |pending| {
-                    try workspaceRequestedPublication(self, a, value, pending);
+                    const decoded = released.decided.request.?.value;
+                    try workspaceRequestedPublication(self, a, value, pending, decoded);
                 },
-                .needs_capacity => return error.Capacity,
+                .needs_capacity => unreachable,
             }
             // No unbound external request is dispatched. A run policy grants
             // continued computation, never the authority to invent an answer.
@@ -250,6 +269,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 GuestValidation.retainGuestSegmentProof(
                     guestSegmentKey(guestSegmentFact(segment, value.*)),
                 );
+            return null;
+        }
+        fn openRestoredControl(
+            self: *Self,
+            a: std.mem.Allocator,
+            ref: state.Reference,
+        ) !contracts.Decoded(data.invocation.Control) {
+            const bytes = try store(self).object(a, ref, null);
+            defer a.free(bytes);
+            return contracts.decodeOwned(data.invocation.Control, a, bytes);
         }
         fn workspaceRestoreCapsule(
             self: *Self,
@@ -257,7 +286,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value: workspace.Work,
             pending: anytype,
             image: storage.Content,
-            runtime: anytype,
+            runtime: kosmos.RuntimeArtifact,
         ) !*evaluator.Driver {
             try validatePublishedCapsuleTrace(
                 self,
@@ -268,6 +297,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 null,
                 pending,
             );
+            const revision = try std.math.add(u64, value.execution_revision, 1);
+            if (try Refusals.fencedOperation(self, pending)) {
+                const checkpoint = try store(self).object(a, value.checkpoint, null);
+                defer a.free(checkpoint);
+                const floor = try Refusals.floorOf(self, a, value.floor, pending);
+                return evaluator.Driver.openFloored(
+                    self.allocator,
+                    self.roots.host(),
+                    image,
+                    .{ .state = checkpoint },
+                    runtime,
+                    self.execution(.{ .task = value.task, .work = value.id }, revision),
+                    floor orelse 0,
+                );
+            }
             const bytes = try store(self).object(a, pending.capsule, null);
             defer a.free(bytes);
             const Owner = struct {
@@ -275,38 +319,51 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 reference: state.Reference,
                 fn claim(
                     context: *anyopaque,
-                    ref: kosmos.RuntimeCapsule.Reference,
-                    record_value: kosmos.RuntimeCapsule.Record,
-                    _: kosmos.RuntimeCapsule.Reference,
-                ) !void {
+                    ref: kosmos.Capsule.Reference,
+                    record_value: kosmos.Capsule.Record,
+                    _: kosmos.Capsule.Reference,
+                ) kosmos.Capsule.ClaimError!void {
                     const owner: *@This() = @ptrCast(@alignCast(context));
                     if (!std.meta.eql(ref.digest, owner.reference.digest) or
                         ref.bytes != owner.reference.bytes or
                         !std.meta.eql(
                             record_value.provenance,
                             runtimeProvenance(owner.work),
-                        )) return error.InvalidArchive;
+                        )) return error.UnauthorizedCapsule;
                 }
             };
             // The task's immutable publication and current exclusive native
             // namespace ownership authorize this one resident installation.
             var owner: Owner = .{ .work = value, .reference = pending.capsule };
-            return evaluator.Driver.openCapsule(
+            var control = try openRestoredControl(self, a, pending.control);
+            defer control.deinit();
+            const attempt = try Lifecycle.openAttempt(self, a, pending.attempt);
+            defer if (attempt) |held| a.free(held.record);
+            const driver = try evaluator.Driver.openCapsule(
                 self.allocator,
+                self.roots.host(),
                 image,
                 runtime,
                 bytes,
-                .{
-                    .context = &owner,
-                    .claim = Owner.claim,
-                },
+                .{ .context = &owner, .claim = Owner.claim },
+                attempt,
+                pending.omission,
+                self.execution(.{ .task = value.task, .work = value.id }, revision),
             );
+            driver.bindSegmentOrigin(
+                .{ .digest = value.checkpoint.digest, .bytes = value.checkpoint.bytes },
+                control.value,
+                pending.guest_quantum,
+            );
+            return driver;
         }
         pub fn workspaceResident(
             self: *Self,
             a: std.mem.Allocator,
             value: workspace.Work,
         ) !*evaluator.Driver {
+            try Lifecycle.dropTurn(self, .{ .task = value.task, .work = value.id });
+            try Lifecycle.focus(self, a, .{ .task = value.task, .work = value.id });
             if (self.active) |active| {
                 if (std.meta.eql(active.task, value.task) and active.subject == .work and
                     std.meta.eql(active.subject.work, value.id) and
@@ -318,9 +375,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             ?state.Reference,
                             pending.capsule,
                         ) else null,
-                    )) return active.driver;
+                    )) return active.driver.work;
                 try retire(self, a);
             }
+            const revision = try std.math.add(u64, value.execution_revision, 1);
             var artifact = try self.workspaceProgram(a, value.task, value.program);
             defer artifact.deinit();
             const image =
@@ -328,7 +386,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(image.bytes);
             const checkpoint = try store(self).object(a, value.checkpoint, null);
             defer a.free(checkpoint);
-            var selected: ?SelectedRuntime = if (value.runtime) |ref| try workspaceRuntime(
+            var selected: ?SelectedRuntime = if (value.runtime) |ref| try Programs.workspaceRuntime(
                 self,
                 a,
                 value.task,
@@ -336,33 +394,36 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.program,
             ) else null;
             defer if (selected) |*item| item.deinit();
-            if (selected) |item| if (!std.meta.eql(value.runtime.?, item.record.value.artifact))
-                return error.InvalidRuntime;
-            var packaged = try self.program.retainRuntime();
-            defer packaged.deinit();
-            const driver = if (value.outer_operation) |pending| restored: {
-                break :restored try workspaceRestoreCapsule(
-                    self,
-                    a,
-                    value,
-                    pending,
+            if (selected) |item| if (!contracts.eql(
+                value.runtime.?,
+                try workspace.runtimeSelection(a, item.record.value),
+            )) return error.InvalidRuntime;
+            const host = self.recordingHost();
+            const packaged = try self.roots.retainRuntime();
+            defer task_types.releaseRuntime(host, packaged);
+            const runtime = if (selected) |item| item.admitted else packaged;
+            const driver = if (value.outer_operation) |pending|
+                try workspaceRestoreCapsule(self, a, value, pending, image, runtime)
+            else
+                try evaluator.Driver.openFloored(
+                    self.allocator,
+                    host.package(),
                     image,
-                    if (selected) |*item| &item.admitted else &packaged,
+                    .{ .state = checkpoint },
+                    runtime,
+                    self.execution(.{ .task = value.task, .work = value.id }, revision),
+                    value.floor orelse 0,
                 );
-            } else try evaluator.Driver.openSelected(
-                self.allocator,
-                image,
-                .{ .state = checkpoint },
-                if (selected) |*item| &item.admitted else &packaged,
-            );
-            self.active = .{
+            Lifecycle.install(self, .{
                 .task = value.task,
                 .subject = .{ .work = value.id },
                 .execution_revision = value.execution_revision,
                 .realization_revision = value.realization_revision,
                 .outer_operation = if (value.outer_operation) |pending| pending.capsule else null,
-                .driver = driver,
-            };
+                .driver = .{ .work = driver },
+            });
+            if (value.outer_operation) |pending| if (!driver.advancing())
+                if (pending.omission) |saved| try driver.carryDropped(saved);
             return driver;
         }
         fn workspaceResultValue(
@@ -798,6 +859,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             return .progressed;
         }
+        fn workspaceCancel(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            value: workspace.Work,
+        ) !Step {
+            _ = try workspaceAdvance(
+                self,
+                a,
+                parent,
+                value,
+                .{ .cancel = .{ .text = value.cancellation.?.bytes } },
+                null,
+                @splat(0),
+                null,
+            );
+            return .progressed;
+        }
         fn pumpWorkspaceDelivery(
             self: *Self,
             a: std.mem.Allocator,
@@ -805,8 +884,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value: workspace.Work,
             pending: occurrence.Occurrence,
         ) !?Step {
-            if (pending.state == .captured)
-                return try interpretCapture(self, a, parent, pending);
+            if (pending.state == .captured) return try interpretCapture(self, a, parent, pending);
+            if (pending.state == .refused) return try blockedOccurrence(
+                self,
+                a,
+                parent,
+                pending,
+                .unavailable_environment,
+            );
             if (pending.state == .ready and value.trial != null)
                 return try settleControllerTrial(self, a, parent, value, pending);
             if (pending.state == .ready and value.delegation != null) {
@@ -830,19 +915,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer pending.deinit();
             if (value.cancellation != null and !value.cancellation_applied and
                 (pending.value.state == .ready or pending.value.state == .awaiting or
-                    pending.value.state == .not_sent))
+                    pending.value.state == .not_sent or pending.value.state == .refused))
+                return workspaceCancel(self, a, parent, value);
+            if (value.cancellation != null and !value.cancellation_applied and
+                pending.value.state == .unknown)
             {
-                _ = try workspaceAdvance(
+                if (unknownCancellationEvent(
                     self,
                     a,
-                    parent,
                     value,
-                    .{ .cancel = .{ .text = value.cancellation.?.bytes } },
+                    id,
+                    pending.value.state.unknown.id,
                     null,
-                    @splat(0),
-                    null,
-                );
-                return .progressed;
+                )) |_| {
+                    return workspaceCancel(self, a, parent, value);
+                } else |err| switch (err) {
+                    error.StaleOccurrence => {},
+                    else => return err,
+                }
             }
             if (try pumpWorkspaceDelivery(
                 self,
@@ -869,6 +959,40 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 null,
             );
             return .progressed;
+        }
+        fn pumpWorkCut(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: *state.Task,
+            work: *workspace.Work,
+            subject: workspace.Subject,
+        ) !?Step {
+            if (work.cut == null) return null;
+            const turn: turn_verdict.Turn = .{ .work = work };
+            const pending = turn.pending();
+            const turn_cancel = if (pending) |held|
+                try turn_verdict.pendingCancel(store(self), a, held)
+            else
+                null;
+            const cut = try Refusals.scope(self, a, parent, turn, .{ .turn_cancel = turn_cancel });
+            return switch (turn_verdict.Verdict.plan(cut, .reopen)) {
+                .blocks => blk: {
+                    subjectRemove(self, subject);
+                    break :blk .progressed;
+                },
+                .abandons => if (try flushAdvanceAllowed(self, a, work.*)) blk: {
+                    _ = try Refusals.abandonWork(
+                        self,
+                        a,
+                        parent.*,
+                        work.*,
+                        work.cancellation.?,
+                        .{},
+                    );
+                    break :blk .progressed;
+                } else .idle,
+                .runs, .retries => null,
+            };
         }
         pub fn pumpWorkspace(
             self: *Self,
@@ -907,13 +1031,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 subjectRemove(self, subject);
                 return .progressed;
             }
+            if (try pumpWorkCut(self, a, &parent.value, &saved.value, subject)) |step| return step;
+            if (try continueTurn(self, a, parent.value, saved.value)) return .progressed;
             if (saved.value.outer_operation != null) {
                 _ = try workspacePumpWork(
                     self,
                     a,
                     parent.value,
                     saved.value,
-                    65536,
+                    evaluator.turn_slice,
                     null,
                     @splat(0),
                     null,
@@ -978,8 +1104,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var work = try runtimeWork(self, a, task_id, command.expected);
             defer work.deinit();
             if (work.value.terminal()) return error.InvalidState;
+            const verdict =
+                try Refusals.admit(self, a, &parent.value, .{ .work = &work.value }, .{});
+            try Refusals.requireWorkReady(self, &work.value);
             if (workspaceParentStopped(self, parent.value) and
                 work.value.cancellation == null) return error.InvalidState;
+            if (verdict == .abandons) {
+                try observerAdvanceAllowed(self, a, work.value);
+                return Refusals.abandonWork(
+                    self,
+                    a,
+                    parent.value,
+                    work.value,
+                    work.value.cancellation.?,
+                    .{
+                        .operation_id = operation_id,
+                        .request = request,
+                        .command = .{ .pump = command },
+                    },
+                );
+            }
             if (try queueControllerTrial(
                 self,
                 a,
@@ -992,7 +1136,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
             )) |admitted| return admitted;
             work.value.control_revision = try std.math.add(u64, work.value.control_revision, 1);
-            return workspacePumpWork(
+            return try workspacePumpWork(
                 self,
                 a,
                 parent.value,
@@ -1001,7 +1145,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_id,
                 request,
                 .{ .pump = command },
-            );
+            ) orelse error.InvalidState;
         }
         pub fn trialControlReady(value: workspace.ControlObservation) bool {
             return value.trial and
@@ -1086,7 +1230,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     } else if (control.* != .cancel or
                         (occurrence_value.value.state != .ready and
                             occurrence_value.value.state != .awaiting and
-                            occurrence_value.value.state != .not_sent))
+                            occurrence_value.value.state != .not_sent and
+                            occurrence_value.value.state != .refused))
                         return error.WaitingInput;
                 }
                 break :blk @as(
@@ -1109,47 +1254,82 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             control_bytes: ?[]const u8,
             guest_quantum: u64,
             elapsed: u64,
-            operation_id: ?[]const u8,
-            request: state.Digest,
-            command: ?workspace.PublicationCommand,
-        ) !Admission {
-            const capsule = try driver.retainCapsule(runtimeProvenance(initial));
-            const code = try driver.runtimeBytes(a);
-            defer a.free(code);
+            issued: GuardOperation,
+        ) !Suspended {
+            const provenance = runtimeProvenance(initial);
+            const retained = switch (try driver.retainOperation(self.allocator, provenance)) {
+                .ok => |image| image,
+                .refused => |why| return .{ .refused = why },
+            };
+            defer retained.deinit(self.allocator);
+            const capsule = retained.capsule;
+            const attempt = retained.attempt();
             try store(self).begin();
             defer store(self).rollback();
-            _ = try store(self).putObject(code);
+            _ = try store(self).putObject(retained.code);
+            const reference = try store(self).putObject(capsule);
+            const dependencies = try capsuleDependencies(a, capsule);
+            defer a.free(dependencies);
             var value = initial;
             value.outer_operation = .{
-                .capsule = try store(self).putObject(capsule),
-                .dependencies = .{ .items = try capsuleDependencies(a, capsule) },
-                .control = if (initial.outer_operation) |pending|
-                    pending.control
+                .capsule = reference,
+                .dependencies = .{ .items = dependencies },
+                .control = if (control_bytes) |bytes|
+                    try store(self).putObject(bytes)
                 else
-                    try store(self).putObject(control_bytes.?),
+                    initial.outer_operation.?.control,
                 .guest_quantum = guest_quantum,
+                .attempt = if (attempt) |held| try self.certifier.?.retain(held) else null,
+                .omission = retained.omission(),
             };
-            defer a.free(value.outer_operation.?.dependencies.items);
             value.runtime_capsule = null;
             value.runtime_dependencies = .{ .items = &.{} };
             value.native_publication_nanoseconds +|= elapsed;
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
-            value.schedule = if (value.cancellation != null or
-                value.policy.continuation == .owner_scheduled) .queued else .parked;
+            value.schedule = suspendedSchedule(value, driver.sliced(), issued.command);
+            value.floor = null;
+            try Refusals.progressTurn(self, a, .{ .work = &value }, reference, capsule);
             try writeWorkspaceWork(self, &value, .replace);
             const admitted = try workspaceCommit(
                 self,
                 a,
                 parent,
-                operation_id,
-                request,
+                issued.operation_id,
+                issued.request,
                 value.id,
                 .work,
                 try snapshotRecord(self, workspace.Work, a, "workspace_work", value.id, value.task),
-                command,
+                issued.command,
             );
+            driver.slotCommitted(attempt != null);
             self.active.?.outer_operation = value.outer_operation.?.capsule;
-            return admitted;
+            return .{ .admitted = admitted };
+        }
+        pub fn suspendedSchedule(
+            value: workspace.Work,
+            sliced: bool,
+            command: ?workspace.PublicationCommand,
+        ) state.Schedule {
+            const pumped = if (command) |issued| issued == .pump else false;
+            return if (value.cancellation != null or
+                value.policy.continuation == .owner_scheduled or
+                (sliced and !pumped)) .queued else .parked;
+        }
+        pub fn refuseWork(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: workspace.Work,
+            refused: evaluator.Driver.Refused,
+            control: data.invocation.Control,
+            operation_value: GuardOperation,
+        ) !Stepped {
+            const subject: workspace.Subject = .{ .task = initial.task, .work = initial.id };
+            return (try Refusals.refuseCut(self, a, subject, refused, control == .cancel, .{
+                .operation_id = operation_value.operation_id,
+                .request = operation_value.request,
+                .command = operation_value.command,
+                .work = initial,
+            })).admitted;
         }
         fn workspacePumpDriver(
             self: *Self,
@@ -1162,21 +1342,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             guest_quantum: u64,
             base_quantum: u64,
             native_started: anytype,
-            operation_value: GuardOperation,
-        ) !Admission {
-            errdefer store(self).fence();
-            var progress = try driver.pump(base_quantum);
-            defer progress.deinit();
-            const elapsed = std.math.cast(
-                u64,
-                @max(0, std.Io.Clock.awake.now(self.io).nanoseconds - native_started.nanoseconds),
-            ) orelse std.math.maxInt(u64);
-            if (progress == .event and progress.event.value == .cut) {
+            issued: GuardOperation,
+        ) !Stepped {
+            const fallback = Refusals.guardPublication(self);
+            errdefer fallback.failed();
+            const progress = switch (try driver.pump(base_quantum)) {
+                .ok => |value| value,
+                .refused => |why| return refuseWork(self, a, initial, why, control, issued),
+            };
+            const elapsed = task_types.elapsedSince(self.io, native_started);
+            if (progress == .cut) {
                 // The operation already applied its control. Publish the cut
                 // with a read-only zero-quantum observation, never another reply.
-                var publication = try driver.drive(a, .none, 0);
+                var publication = switch (try driver.publish(a, .none, 0)) {
+                    .published => |value| value,
+                    .refused => |why| return refuseWork(self, a, initial, why, control, issued),
+                };
                 defer a.free(publication.outcome);
-                publication.guest_work = progress.event.value.cut.guest_work;
+                publication.guest_work = progress.cut.guest_work;
                 return workspaceFinish(
                     self,
                     a,
@@ -1185,13 +1368,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     control,
                     publication,
                     elapsed,
-                    operation_value.operation_id,
-                    operation_value.request,
-                    operation_value.command,
+                    issued.operation_id,
+                    issued.request,
+                    issued.command,
                 );
             }
             if (progress != .suspended) return error.InvalidRuntimeProgress;
-            return workspaceSuspendPump(
+            if (issued.command == null and !issued.replaced_outer and
+                driver.sliced() and self.residents.holds())
+            {
+                const Control = data.invocation.Control;
+                self.active.?.turn = .{
+                    .control = try contracts.encodeOwned(Control, self.allocator, control),
+                    .quantum = guest_quantum,
+                    .elapsed = elapsed,
+                };
+                return null;
+            }
+            const suspended = try workspaceSuspendPump(
                 self,
                 a,
                 parent,
@@ -1200,10 +1394,149 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 control_bytes,
                 guest_quantum,
                 elapsed,
-                operation_value.operation_id,
-                operation_value.request,
-                operation_value.command,
+                issued,
             );
+            return switch (suspended) {
+                .admitted => |admitted| admitted,
+                .refused => |why| refuseWork(self, a, initial, why, control, issued),
+            };
+        }
+        const Suspended = union(enum) { admitted: Admission, refused: evaluator.Driver.Refused };
+        fn continueTurn(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+        ) !bool {
+            const subject: workspace.Subject = .{ .task = initial.task, .work = initial.id };
+            const index = self.residents.owner(subject);
+            const cached =
+                if (index) |at| self.residents.entries[at].active.turn != null else false;
+            const active = if (self.active) |value| value.turn != null and
+                task_types.owns(value, subject) else false;
+            if (!cached and !active) return false;
+            if (initial.cancellation == null)
+                try requireRuntimePolicy(self, a, initial.task, initial.runtime);
+            observerAdvanceAllowed(self, a, initial) catch |err| switch (err) {
+                error.ObservationBlocked => {
+                    try Lifecycle.dropTurn(self, subject);
+                    return err;
+                },
+                else => return err,
+            };
+            try self.runnable.ensureUnusedCapacity(self.allocator, 1);
+            const epoch = self.scheduling.retained_epoch;
+            try Lifecycle.focus(self, a, subject);
+            if (self.active == null) return false;
+            var latest = parent;
+            try Refusals.syncParent(self, a, &latest, epoch);
+            const turn = self.active.?.turn.?;
+            var control = try contracts.decodeOwned(data.invocation.Control, a, turn.control);
+            defer control.deinit();
+            self.active.?.turn = null;
+            var consumed = false;
+            defer if (consumed) self.allocator.free(turn.control);
+            errdefer if (!consumed) {
+                if (self.active) |*current| if (task_types.owns(current.*, subject) and
+                    current.turn == null)
+                {
+                    current.turn = turn;
+                } else self.allocator.free(turn.control) else self.allocator.free(turn.control);
+            };
+            var started = std.Io.Clock.awake.now(self.io);
+            started.nanoseconds -= turn.elapsed;
+            _ = try workspacePumpDriver(
+                self,
+                a,
+                latest,
+                initial,
+                self.active.?.driver.work,
+                control.value,
+                turn.control,
+                turn.quantum,
+                evaluator.turn_slice,
+                started,
+                .{ .operation_id = null, .request = @splat(0), .command = null },
+            );
+            consumed = true;
+            return true;
+        }
+        pub fn flushTurns(self: *Self, a: std.mem.Allocator, scope: ?*state.Task) !void {
+            const id = if (scope) |target| target.id else null;
+            for (0..task_types.resident_capacity + 2) |_| {
+                const subject = heldTurn(self, id) orelse return;
+                if (store(self).fenced or
+                    !try hasLocalCustody(self, a, subject.task, subject.work))
+                {
+                    try Lifecycle.dropTurn(self, subject);
+                    continue;
+                }
+                try Lifecycle.focus(self, a, subject);
+                if (self.active == null) continue;
+                var parent = try self.task(a, subject.task);
+                defer parent.deinit();
+                if (scope) |target| {
+                    if (parent.value.revision != target.revision) return error.StaleRevision;
+                }
+                var saved = try self.workspaceWork(a, subject.task, subject.work.?);
+                defer saved.deinit();
+                if (!try flushAdvanceAllowed(self, a, saved.value)) {
+                    try Lifecycle.dropTurn(self, subject);
+                    continue;
+                }
+                const turn = self.active.?.turn.?;
+                var control = try contracts.decodeOwned(data.invocation.Control, a, turn.control);
+                defer control.deinit();
+                self.active.?.turn = null;
+                var consumed = false;
+                defer if (consumed) self.allocator.free(turn.control);
+                errdefer if (!consumed) {
+                    if (self.active) |*active| if (task_types.owns(active.*, subject) and
+                        active.turn == null)
+                    {
+                        active.turn = turn;
+                    } else self.allocator.free(turn.control) else self.allocator.free(turn.control);
+                };
+                const suspended = try workspaceSuspendPump(
+                    self,
+                    a,
+                    parent.value,
+                    saved.value,
+                    self.active.?.driver.work,
+                    turn.control,
+                    turn.quantum,
+                    turn.elapsed,
+                    .{ .operation_id = null, .request = @splat(0), .command = null },
+                );
+                if (suspended == .refused) {
+                    const cancel = control.value == .cancel;
+                    const command: Refusals.Command = .{ .work = saved.value };
+                    const refused = suspended.refused;
+                    _ = try Refusals.refuseCut(self, a, subject, refused, cancel, command);
+                    consumed = true;
+                    if (scope != null) return error.StaleRevision;
+                } else consumed = true;
+                if (scope) |target| try Refusals.refreshParent(self, a, target);
+            }
+            return error.CorruptState;
+        }
+        fn flushAdvanceAllowed(self: *Self, a: std.mem.Allocator, value: workspace.Work) !bool {
+            observerAdvanceAllowed(self, a, value) catch |err| switch (err) {
+                error.ObservationBlocked => return false,
+                else => return err,
+            };
+            return true;
+        }
+        fn heldTurn(self: *Self, id: ?state.TaskId) ?workspace.Subject {
+            if (self.active) |active| if (active.turn != null and
+                (id == null or same(&active.task, &id.?)))
+                return .{ .task = active.task, .work = active.subject.work };
+            for (self.residents.entries[0..self.residents.count]) |entry| {
+                const held_active = entry.active;
+                if (held_active.turn != null and (id == null or same(&held_active.task, &id.?)))
+                    return .{ .task = held_active.task, .work = held_active.subject.work };
+            }
+            return null;
         }
         pub fn workspacePumpWork(
             self: *Self,
@@ -1214,16 +1547,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_id: ?[]const u8,
             request: state.Digest,
             command: ?workspace.PublicationCommand,
-        ) !Admission {
+        ) !Stepped {
+            return workspacePumpWorkIn(self, a, parent, initial, base_quantum, .{
+                .operation_id = operation_id,
+                .request = request,
+                .command = command,
+            });
+        }
+        fn workspacePumpWorkIn(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            base_quantum: u64,
+            issued: GuardOperation,
+        ) !Stepped {
             if (initial.cancellation == null)
                 try requireRuntimePolicy(self, a, initial.task, initial.runtime);
             try requireCustody(self, a, initial.task, initial.id);
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             var control = workspaceContinuation(initial);
-            var decoded: ?contracts.Decoded(data.invocation.Control) = null;
-            defer if (decoded) |*value| value.deinit();
-            var control_bytes: ?[]u8 = null;
-            defer if (control_bytes) |bytes| a.free(bytes);
             var reply_bytes: ?[]u8 = null;
             defer if (reply_bytes) |bytes| a.free(bytes);
             const native_started = std.Io.Clock.awake.now(self.io);
@@ -1239,21 +1582,116 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     control,
                     try observerGuestQuantum(self, a, initial),
                     base_quantum,
-                    operation_id,
-                    request,
-                    command,
+                    issued,
                 );
+            const epoch = self.scheduling.retained_epoch;
             const driver = try workspaceResident(self, a, initial);
+            var latest = parent;
+            try Refusals.syncParent(self, a, &latest, epoch);
+            if (issued.dropped) |saved| if (!driver.advancing()) try driver.carryDropped(saved);
+            return workspaceTurn(
+                self,
+                a,
+                latest,
+                initial,
+                driver,
+                control,
+                guest_quantum,
+                base_quantum,
+                native_started,
+                issued,
+            );
+        }
+        fn abandonPendingOuter(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            driver: *evaluator.Driver,
+            pending: workspace.OuterOperation,
+            control: data.invocation.Control,
+            base_quantum: u64,
+            issued: GuardOperation,
+        ) !?Stepped {
+            var row = initial;
+            const scoped = try Refusals.current(self, a, parent, .{ .work = &row }, .{
+                .turn_cancel = control == .cancel,
+                .in_flight = pending.guest_quantum != 0 and driver.sliced(),
+            });
+            if (turn_verdict.Verdict.plan(scoped, .reopen) != .abandons) return null;
+            if (initial.cut == null) {
+                try Lifecycle.discardSubject(self, .{ .task = parent.id, .work = initial.id });
+                var restarted = initial;
+                const floor = try Refusals.floorOf(self, a, initial.floor, pending);
+                turn_verdict.endOuter(&restarted, floor);
+                var next = issued;
+                next.replaced_outer = true;
+                return try workspacePumpWorkIn(self, a, parent, restarted, base_quantum, next);
+            }
+            var current = try self.workspaceWork(a, initial.task, initial.id);
+            defer current.deinit();
+            return try Refusals.abandonWork(
+                self,
+                a,
+                parent,
+                current.value,
+                initial.cancellation.?,
+                .{
+                    .operation_id = issued.operation_id,
+                    .request = issued.request,
+                    .command = issued.command,
+                },
+            );
+        }
+        fn workspaceTurn(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            driver: *evaluator.Driver,
+            explicit: data.invocation.Control,
+            guest_quantum: u64,
+            base_quantum: u64,
+            native_started: anytype,
+            issued: GuardOperation,
+        ) !Stepped {
+            var control = explicit;
+            var decoded: ?contracts.Decoded(data.invocation.Control) = null;
+            defer if (decoded) |*value| value.deinit();
+            var control_bytes: ?[]u8 = null;
+            defer if (control_bytes) |bytes| a.free(bytes);
             if (initial.outer_operation) |pending| {
                 const bytes = try store(self).object(a, pending.control, null);
                 defer a.free(bytes);
                 decoded = try contracts.decodeOwned(data.invocation.Control, a, bytes);
                 control = decoded.?.value;
+                if (try abandonPendingOuter(
+                    self,
+                    a,
+                    parent,
+                    initial,
+                    driver,
+                    pending,
+                    control,
+                    base_quantum,
+                    issued,
+                )) |abandoned| return abandoned;
             } else {
                 control_bytes = try contracts.encodeOwned(data.invocation.Control, a, control);
-                _ = try workspaceConsumed(self, a, initial, control);
-                try driver.beginAdvance(control, guest_quantum);
+                const command = issued.command;
+                _ = try workspaceConsumed(self, a, parent, initial, control, command);
             }
+            const quantum = if (initial.outer_operation) |pending|
+                pending.guest_quantum
+            else
+                guest_quantum;
+            var next = issued;
+            if (initial.outer_operation != null and !driver.advancing())
+                next.replaced_outer = true;
+            if (!driver.advancing()) switch (try driver.beginAdvance(control, quantum)) {
+                .ok => {},
+                .refused => |why| return refuseWork(self, a, initial, why, control, next),
+            };
             return workspacePumpDriver(
                 self,
                 a,
@@ -1265,18 +1703,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 guest_quantum,
                 base_quantum,
                 native_started,
-                .{
-                    .operation_id = operation_id,
-                    .request = request,
-                    .command = command,
-                },
+                next,
             );
         }
         pub fn workspaceConsumed(
             self: *Self,
             a: std.mem.Allocator,
+            parent: state.Task,
             work: workspace.Work,
             control: data.invocation.Control,
+            command: ?workspace.PublicationCommand,
         ) !?occurrence.Occurrence {
             if (control == .cancel or control == .reply) if (work.current_occurrence) |id| {
                 var pending =
@@ -1290,13 +1726,81 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .work = work.id,
                         .request = pending.value.request,
                     },
-                    if (control == .cancel) .cancel else .{
+                    if (control == .cancel) blk: {
+                        if (pending.value.state == .unknown and !unknownIssued(command))
+                            break :blk .{ .cancel_unknown = .{
+                                .id = pending.value.state.unknown.id,
+                                .publication = try unknownCancellationEvent(
+                                    self,
+                                    a,
+                                    work,
+                                    id,
+                                    pending.value.state.unknown.id,
+                                    null,
+                                ),
+                            } };
+                        const issued = command orelse break :blk .cancel;
+                        if (issued != .control or issued.control.command != .cancel_unknown)
+                            break :blk .cancel;
+                        const selected = issued.control.command.cancel_unknown;
+                        if (!contracts.eql(id, selected.occurrence)) return error.StaleOccurrence;
+                        break :blk .{ .cancel_unknown = .{
+                            .id = selected.attempt,
+                            .publication = try std.math.add(u64, parent.event_high, 1),
+                        } };
+                    } else .{
                         .reply = storage.digest(control.reply),
                     },
                     work.cancellation != null,
                 );
             };
             return null;
+        }
+        fn unknownIssued(command: ?workspace.PublicationCommand) bool {
+            const issued = command orelse return false;
+            return issued == .control and issued.control.command == .cancel_unknown;
+        }
+        pub fn unknownCancellationEvent(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: workspace.Work,
+            occurrence_id: state.Digest,
+            attempt: ?state.Digest,
+            before_seq: ?u64,
+        ) !u64 {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            var query = try store(self).database.prepare(
+                "SELECT e.seq,o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
+                    "ERE e.task=? ORDER BY e.seq DESC",
+                &.{.{ .blob = &work.task }},
+            );
+            defer query.deinit();
+            while (try query.step() == .row) {
+                const seq = std.math.cast(u64, try query.integer(0)) orelse
+                    return error.CorruptState;
+                if (before_seq) |limit| if (seq >= limit) continue;
+                _ = arena.reset(.retain_capacity);
+                const event_value =
+                    try contracts.decodeOwned(state.Event, arena.allocator(), try query.bytes(1));
+                const ref = event_value.value.workspace_command orelse continue;
+                if (event_value.value.workspace_publications.items.len != 1 or
+                    !contracts.eql(event_value.value.workspace_publications.items[0].work, work.id))
+                    continue;
+                const issued = try contracts.decodeOwned(
+                    workspace.PublicationCommand,
+                    arena.allocator(),
+                    try store(self).object(arena.allocator(), ref, null),
+                );
+                if (!unknownIssued(issued.value)) continue;
+                const selected = issued.value.control.command.cancel_unknown;
+                if (!contracts.eql(selected.occurrence, occurrence_id))
+                    return error.StaleOccurrence;
+                if (attempt) |wanted|
+                    if (!contracts.eql(selected.attempt, wanted)) return error.StaleOccurrence;
+                return seq;
+            }
+            return error.StaleOccurrence;
         }
         pub fn workspaceAdvance(
             self: *Self,
@@ -1307,7 +1811,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_id: ?[]const u8,
             request: state.Digest,
             command: ?workspace.PublicationCommand,
-        ) !Admission {
+        ) !Stepped {
+            return workspaceAdvanceIn(self, a, parent, initial, control, .{
+                .operation_id = operation_id,
+                .request = request,
+                .command = command,
+            });
+        }
+        fn workspaceAdvanceIn(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            control: data.invocation.Control,
+            issued: GuardOperation,
+        ) !Stepped {
             if (initial.cancellation == null)
                 try requireRuntimePolicy(self, a, initial.task, initial.runtime);
             try requireCustody(self, a, initial.task, initial.id);
@@ -1320,41 +1838,59 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     initial,
                     control,
                     try observerGuestQuantum(self, a, initial),
-                    65536,
-                    operation_id,
-                    request,
-                    command,
+                    evaluator.turn_slice,
+                    issued,
                 );
-            if (initial.outer_operation != null) return workspacePumpWork(
+            if (initial.outer_operation != null) return workspacePumpWorkIn(
                 self,
                 a,
                 parent,
                 initial,
-                65536,
-                operation_id,
-                request,
-                command,
+                evaluator.turn_slice,
+                issued,
             );
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
+            const epoch = self.scheduling.retained_epoch;
             const driver = try workspaceResident(self, a, initial);
-            _ = try workspaceConsumed(self, a, initial, control);
-            const native_started = std.Io.Clock.awake.now(self.io);
-            const publication = try driver.drive(
+            var latest = parent;
+            try Refusals.syncParent(self, a, &latest, epoch);
+            if (issued.dropped) |saved| if (!driver.advancing()) try driver.carryDropped(saved);
+            if (driver.sliced()) return workspaceTurn(
+                self,
                 a,
+                latest,
+                initial,
+                driver,
                 control,
-                if (control == .reply and initial.cancellation != null and
-                    !initial.cancellation_applied) 0 else try observerGuestQuantum(
-                    self,
-                    a,
-                    initial,
-                ),
+                try advanceQuantum(self, a, initial, control),
+                evaluator.turn_slice,
+                std.Io.Clock.awake.now(self.io),
+                issued,
             );
+            return workspaceOneCall(self, a, latest, initial, driver, control, issued);
+        }
+        fn workspaceOneCall(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            driver: *evaluator.Driver,
+            control: data.invocation.Control,
+            operation_value: GuardOperation,
+        ) !Stepped {
+            _ = try workspaceConsumed(self, a, parent, initial, control, operation_value.command);
+            const native_started = std.Io.Clock.awake.now(self.io);
+            const quantum = try advanceQuantum(self, a, initial, control);
+            const publication = switch (try driver.publish(a, control, quantum)) {
+                .published => |value| value,
+                .refused => |refused| {
+                    return refuseWork(self, a, initial, refused, control, operation_value);
+                },
+            };
             defer a.free(publication.outcome);
-            errdefer store(self).fence();
-            const elapsed = std.math.cast(
-                u64,
-                @max(0, std.Io.Clock.awake.now(self.io).nanoseconds - native_started.nanoseconds),
-            ) orelse std.math.maxInt(u64);
+            const fallback = Refusals.guardPublication(self);
+            errdefer fallback.failed();
+            const elapsed = task_types.elapsedSince(self.io, native_started);
             return workspaceFinish(
                 self,
                 a,
@@ -1363,8 +1899,117 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 control,
                 publication,
                 elapsed,
+                operation_value.operation_id,
+                operation_value.request,
+                operation_value.command,
+            );
+        }
+
+        fn advanceQuantum(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: workspace.Work,
+            control: data.invocation.Control,
+        ) !u64 {
+            return if (control == .reply and initial.cancellation != null and
+                !initial.cancellation_applied) 0 else observerGuestQuantum(self, a, initial);
+        }
+        fn workspaceRestarted(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: workspace.Work,
+        ) !workspace.Work {
+            try retire(self, a);
+            var restarted = initial;
+            const pending = initial.outer_operation orelse
+                if (initial.guard) |guard| guard.reference_operation else null;
+            restarted.floor = try Refusals.floorOf(self, a, initial.floor, pending);
+            restarted.outer_operation = null;
+            if (restarted.guard) |*guard| guard.reference_operation = null;
+            return restarted;
+        }
+        fn workspaceDelegatedResult(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            value: *workspace.Work,
+        ) !void {
+            value.answer_value = try workspaceInstrumentAnswer(self, a, parent, value.*);
+            if (value.answer_value) |answer| {
+                const sources = try a.alloc(state.Reference, value.inputs.items.len + 1);
+                @memcpy(sources[0..value.inputs.items.len], value.inputs.items);
+                sources[value.inputs.items.len] = answer;
+                value.inputs = .{ .items = sources };
+            }
+            var program = try self.workspaceProgram(a, value.task, value.program);
+            defer program.deinit();
+            value.result_value = try workspaceResultValue(self, a, value.*, program.value);
+        }
+        pub fn workspaceCertify(
+            self: *Self,
+            value: workspace.Work,
+            released: cuts.Released,
+        ) !void {
+            const owner = self.certifier orelse return;
+            const active = self.active orelse return;
+            if (active.subject != .work) return;
+            try owner.settle(
+                .{ .task = value.task, .work = value.id },
+                value.execution_revision,
+                released.publication.certified,
+                try active.driver.work.source(),
+                released.comparison,
+            );
+        }
+        fn holdWorkspace(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            blocker: state.Blocker,
+            operation_id: ?[]const u8,
+            request: state.Digest,
+            command: ?workspace.PublicationCommand,
+        ) !Admission {
+            const epoch = self.scheduling.retained_epoch;
+            try retire(self, a);
+            var latest = parent;
+            try Refusals.syncParent(self, a, &latest, epoch);
+            var saved = try self.workspaceWork(a, initial.task, initial.id);
+            defer saved.deinit();
+            var value = saved.value;
+            value.control_revision = initial.control_revision;
+            value.cancellation = initial.cancellation;
+            if (value.cancellation != null) {
+                value.floor = try Refusals.floorGuard(self, a, value.floor, value.guard);
+                value.guard = null;
+            }
+            if (blocker != .certification_deferred) {
+                const pending = value.outer_operation orelse
+                    if (value.guard) |guard| guard.reference_operation else null;
+                value.floor = try Refusals.floorOf(self, a, value.floor, pending);
+                value.outer_operation = null;
+                if (value.guard) |*guard| if (guard.reference_operation != null) {
+                    guard.reference_operation = null;
+                    guard.revision += 1;
+                };
+            }
+            value.schedule = .parked;
+            value.blocker = blocker;
+            value.event_watermark = try std.math.add(u64, latest.event_high, 1);
+            try store(self).begin();
+            defer store(self).rollback();
+            try requireCustody(self, a, value.task, value.id);
+            try writeWorkspaceWork(self, &value, .replace);
+            return workspaceCommit(
+                self,
+                a,
+                latest,
                 operation_id,
                 request,
+                value.id,
+                .work,
+                try snapshotRecord(self, workspace.Work, a, "workspace_work", value.id, value.task),
                 command,
             );
         }
@@ -1379,10 +2024,126 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_id: ?[]const u8,
             request: state.Digest,
             command: ?workspace.PublicationCommand,
-        ) !Admission {
-            const consumed = try workspaceConsumed(self, a, initial, control);
+        ) !Stepped {
+            var decision = try cuts.begin(Types, self, a, .{
+                .task = initial.task,
+                .child = .{ .role = .work, .work = initial.id },
+            }, initial.id, publication, initial.guard != null, .{
+                .revision = initial.execution_revision,
+                .control = evaluator.recordDigest(data.invocation.Control, control),
+                .control_revision = initial.control_revision,
+                .blocker = initial.blocker,
+                .cancel = control == .cancel,
+            });
+            defer decision.deinit();
+            defer store(self).rollback();
+            if (decision == .hold or decision == .retry) return try holdWorkspace(
+                self,
+                a,
+                parent,
+                initial,
+                if (decision == .hold) decision.hold else .certification_deferred,
+                operation_id,
+                request,
+                command,
+            );
+            if (decision == .refused) {
+                var refused = decision.refused;
+                if (refused.settles())
+                    refused.settlement = self.active.?.driver.work.rejected(publication.certified);
+                return refuseWork(self, a, initial, refused, control, .{
+                    .operation_id = operation_id,
+                    .request = request,
+                    .command = command,
+                });
+            }
+            if (decision == .restart) return restartWorkspaceFinish(
+                self,
+                a,
+                parent,
+                initial,
+                control,
+                operation_id,
+                request,
+                command,
+            );
+            return try commitWorkspaceCut(
+                self,
+                a,
+                parent,
+                initial,
+                control,
+                decision.release,
+                elapsed,
+                operation_id,
+                request,
+                command,
+            );
+        }
+        fn restartWorkspaceFinish(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            control: data.invocation.Control,
+            operation_id: ?[]const u8,
+            request: state.Digest,
+            command: ?workspace.PublicationCommand,
+        ) !Stepped {
+            const pending = initial.outer_operation orelse
+                if (initial.guard) |guard| guard.reference_operation else null;
+            const dropped = if (pending) |held|
+                if (held.omission) |om| if (om.dropped != null) om else null else null
+            else
+                null;
+            const epoch = self.scheduling.retained_epoch;
+            const restarted = try workspaceRestarted(self, a, initial);
+            var latest = parent;
+            try Refusals.syncParent(self, a, &latest, epoch);
+            return workspaceAdvanceIn(
+                self,
+                a,
+                latest,
+                restarted,
+                control,
+                .{
+                    .operation_id = operation_id,
+                    .request = request,
+                    .command = command,
+                    .replaced_outer = pending != null,
+                    .dropped = dropped,
+                },
+            );
+        }
+        fn refuseCutPublication(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: workspace.Work,
+            control: data.invocation.Control,
+            released: cuts.Released,
+            why: evaluator.Driver.Refused,
+            issued: GuardOperation,
+        ) !Stepped {
+            store(self).rollback();
+            const refused = released.reject(self.active.?.driver.work, why);
+            return refuseWork(self, a, initial, refused, control, issued);
+        }
+        fn commitWorkspaceCut(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            control: data.invocation.Control,
+            released: cuts.Released,
+            elapsed: u64,
+            operation_id: ?[]const u8,
+            request: state.Digest,
+            command: ?workspace.PublicationCommand,
+        ) !Stepped {
+            const consumed = try workspaceConsumed(self, a, parent, initial, control, command);
             var value = initial;
             if (value.cancellation != null) value.guard = null;
+            if (value.guard) |guard| value.guard = try agreedGuard(guard);
             value.native_publication_nanoseconds +|= elapsed;
             if (control == .cancel) value.cancellation_applied = true;
             if (consumed != null) {
@@ -1391,8 +2152,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             value.execution_revision = try std.math.add(u64, value.execution_revision, 1);
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
-            try store(self).begin();
-            defer store(self).rollback();
             if (consumed) |prior| try store(self).putRecord(
                 occurrence.Occurrence,
                 "occurrence",
@@ -1400,22 +2159,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.task,
                 prior,
             );
-            try workspacePublication(self, a, &value, publication);
+            const issued: GuardOperation = .{
+                .operation_id = operation_id,
+                .request = request,
+                .command = command,
+            };
+            if (try workspacePublication(self, a, &value, released)) |why|
+                return refuseCutPublication(self, a, initial, control, released, why, issued);
             defer if (value.runtime_trace) |trace| a.free(trace.dependencies.items);
-            if (parent.observers_present) try retainObservedOuter(self, a, &value);
+            if (parent.observers_present) if (try retainObservedOuter(self, a, &value)) |why|
+                return refuseCutPublication(self, a, initial, control, released, why, issued);
             defer if (value.runtime_capsule != null) a.free(value.runtime_dependencies.items);
-            if (value.outcome_kind == .completed and value.delegation != null) {
-                value.answer_value = try workspaceInstrumentAnswer(self, a, parent, value);
-                if (value.answer_value) |answer| {
-                    const sources = try a.alloc(state.Reference, value.inputs.items.len + 1);
-                    @memcpy(sources[0..value.inputs.items.len], value.inputs.items);
-                    sources[value.inputs.items.len] = answer;
-                    value.inputs = .{ .items = sources };
-                }
-                var program = try self.workspaceProgram(a, value.task, value.program);
-                defer program.deinit();
-                value.result_value = try workspaceResultValue(self, a, value, program.value);
-            }
+            try workspaceCertify(self, value, released);
+            if (value.outcome_kind == .completed and value.delegation != null)
+                try workspaceDelegatedResult(self, a, parent, &value);
             try writeWorkspaceWork(self, &value, .replace);
             const admitted = try workspaceCommit(
                 self,
@@ -1430,6 +2187,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             self.active.?.execution_revision = value.execution_revision;
             self.active.?.outer_operation = null;
+            self.active.?.driver.revise(try std.math.add(u64, value.execution_revision, 1));
             return admitted;
         }
     };

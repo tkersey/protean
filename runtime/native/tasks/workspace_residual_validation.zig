@@ -7,6 +7,7 @@ const workspace = @import("../workspace_state.zig");
 const build_job = @import("../workspace_build.zig");
 const wp = @import("../workspace_projection.zig");
 const task_types = @import("types.zig");
+const turn_verdict = @import("turn_verdict.zig");
 const CompilerReadPosition = task_types.CompilerReadPosition;
 const WorkspaceAdmission = task_types.WorkspaceAdmission;
 const operation = task_types.operation;
@@ -70,10 +71,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             while (try query.step() == .row) {
                 var saved = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
                 defer saved.deinit();
-                for (saved.value.residual_publications.items) |item| if (std.meta.eql(
-                    item.value.id,
-                    id,
-                )) return item.value;
+                for (saved.value.subject_publications.items) |subject| {
+                    const item = subject.residualOf() orelse continue;
+                    if (contracts.eql(item.value.id, id)) return item.value;
+                }
             }
             return error.InvalidArchive;
         }
@@ -246,6 +247,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ) catch return error.InvalidArchive,
                         .not_sent => |attempt| try ctx.deliveryNotSent(attempt),
                         .captured => |attempt| try ctx.deliveryCaptured(attempt),
+                        .refused => |attempt| occurrence.refused(
+                            ctx.before,
+                            ctx.binding,
+                            attempt.id,
+                        ) catch return error.InvalidArchive,
                         .settled_reply => |reply| try ctx.deliverySettledReply(reply),
                         .ready, .admitted => return error.InvalidArchive,
                     };
@@ -391,10 +397,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             before.value.outcome_kind == .cancelled)
                             return error.InvalidArchive;
                         ctx.expected = before.value;
-                        if (ctx.command) |selected| try ctx.selectedCommand(
-                            before,
-                            selected,
-                        ) else try ctx.progress(before);
+                        if (ctx.command) |selected| switch (selected) {
+                            .lift => |lift| try ctx.lifted(before, lift),
+                            else => try ctx.selectedCommand(before, selected),
+                        } else try ctx.progress(before);
                     } else {
                         try ctx.initialPublication();
                     }
@@ -441,6 +447,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
                 fn initialPublication(ctx: *@This()) !void {
                     if (ctx.event_value.kind != .controller or
+                        ctx.item.cut != null or
                         ctx.command != null or
                         ctx.value.execution_revision == 0 or
                         ctx.value.control_revision != 1 or
@@ -480,7 +487,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try validateResidualObservation(ctx.self, ctx.a, ctx.value);
                 }
 
-                fn receiptObservation(ctx: *@This(), admitted: WorkspaceAdmission) !void {
+                fn receiptObservation(
+                    ctx: *@This(),
+                    admitted: WorkspaceAdmission,
+                    before: state.ResidualPublication,
+                    abandoned: bool,
+                ) !void {
                     var observed = try contracts.decodeOwned(
                         state.ControllerResidual,
                         ctx.a,
@@ -492,6 +504,44 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.value,
                         state.ControllerResidualObservation.from(observed.value),
                     )) return error.InvalidArchive;
+                    if (!contracts.eql(ctx.item.cut, observed.value.cut))
+                        return error.InvalidArchive;
+                    if (abandoned) {
+                        if (observed.value.outer_operation != null or observed.value.cut != null)
+                            return error.InvalidArchive;
+                        return;
+                    }
+                    const Refusals = turn_verdict.Operations(Types, Self);
+                    try Refusals.cutCarried(
+                        ctx.self,
+                        ctx.a,
+                        ctx.parent,
+                        .{ .residual = &observed.value },
+                        before.cut,
+                        ctx.item.cut,
+                    );
+                }
+
+                fn lifted(
+                    ctx: *@This(),
+                    before: state.ResidualPublication,
+                    lift: @FieldType(workspace.PublicationCommand, "lift"),
+                ) !void {
+                    var unlifted = ctx.value;
+                    if (before.value.blocker == .publication_refused and ctx.value.blocker == null)
+                        unlifted.blocker = .publication_refused;
+                    if (lift.execution != before.value.execution_revision or
+                        lift.control != before.value.control_revision or
+                        !contracts.eql(unlifted, before.value) or
+                        !contracts.eql(ctx.item.occurrence, before.occurrence))
+                        return error.InvalidArchive;
+                    const after = ctx.item.cut orelse return error.InvalidArchive;
+                    var row = state.ControllerResidualObservation.retained(ctx.value);
+                    const turn: turn_verdict.Turn = .{ .residual = &row };
+                    const Refusals = turn_verdict.Operations(Types, Self);
+                    const parent = ctx.parent;
+                    const last = before.cut;
+                    _ = try Refusals.cutAdmitted(ctx.self, ctx.a, parent, turn, last, after, true);
                 }
 
                 fn selectedCommand(
@@ -511,12 +561,39 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.expected.control_revision,
                         1,
                     ) catch return error.InvalidArchive;
+                    const abandoned = selected.residual.command == .cancel and
+                        ctx.value.execution_revision != before.value.execution_revision and
+                        turn_verdict.Verdict.validate(before.cut, .{
+                            .cancelling = true,
+                            .cancel = false,
+                        }, .reopen) == .abandons;
+                    if (abandoned) {
+                        ctx.expected.execution_revision = std.math.add(
+                            u64,
+                            ctx.expected.execution_revision,
+                            1,
+                        ) catch return error.InvalidArchive;
+                    }
+                    const refused = if (before.occurrence) |old|
+                        old.state == .refused and selected.residual.command != .dispose
+                    else
+                        false;
                     ctx.expected.schedule =
-                        if (selected.residual.command == .park) .parked else .queued;
-                    ctx.expected.blocker = null;
+                        if (selected.residual.command == .park or refused) .parked else .queued;
+                    ctx.expected.blocker = if (refused) .unavailable_environment else null;
                     if (!std.meta.eql(ctx.expected, ctx.value)) return error.InvalidArchive;
+                    if (selected.residual.command == .dispose and before.occurrence == null)
+                        return error.InvalidArchive;
                     var pending = before.occurrence;
                     if (pending) |*old| {
+                        if (selected.residual.command == .dispose) old.* =
+                            try Residuals.disposedCleanup(
+                                ctx.self,
+                                ctx.a,
+                                before.value,
+                                old.*,
+                                selected.residual.command.dispose,
+                            );
                         if (old.state == .unknown or old.state == .dispatching)
                             return error.InvalidArchive;
                         if (old.state == .not_sent and
@@ -531,7 +608,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ) catch return error.InvalidArchive;
                     }
                     if (!std.meta.eql(pending, ctx.item.occurrence)) return error.InvalidArchive;
-                    try ctx.receiptObservation(admitted);
+                    try ctx.receiptObservation(admitted, before, abandoned);
                 }
 
                 fn deliveryProgress(ctx: *@This(), before: state.ResidualPublication) !void {
@@ -550,7 +627,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     );
                     if (ctx.value.blocker != null) {
                         if (pending.state != .ready and pending.state != .captured and
-                            pending.state != .unknown and pending.state != .not_sent)
+                            pending.state != .unknown and pending.state != .not_sent and
+                            pending.state != .refused)
                             return error.InvalidArchive;
                         ctx.expected.schedule = .parked;
                         ctx.expected.blocker = ctx.value.blocker;
@@ -599,9 +677,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (!std.meta.eql(ctx.expected, ctx.value)) return error.InvalidArchive;
                 }
 
+                fn cutChanged(ctx: *@This(), before: state.ResidualPublication) !bool {
+                    if (contracts.eql(before.cut, ctx.item.cut)) return false;
+                    const after = ctx.item.cut orelse return error.InvalidArchive;
+                    var row = state.ControllerResidualObservation.retained(ctx.value);
+                    const turn: turn_verdict.Turn = .{ .residual = &row };
+                    const Refusals = turn_verdict.Operations(Types, Self);
+                    const parent = ctx.parent;
+                    const last = before.cut;
+                    const a = ctx.a;
+                    const admitted =
+                        try Refusals.cutAdmitted(ctx.self, a, parent, turn, last, after, false);
+                    const moment = admitted orelse return error.InvalidArchive;
+                    const held = ctx.value.blocker == .publication_refused;
+                    const facts: turn_verdict.Facts =
+                        .{ .cancelling = !ctx.value.cancellation_applied, .cancel = after.cancel };
+                    const blocks = turn_verdict.Verdict.validate(after, facts, moment) == .blocks;
+                    if (held != blocks) return error.InvalidArchive;
+                    return true;
+                }
+
                 fn progress(ctx: *@This(), before: state.ResidualPublication) !void {
                     if (ctx.event_value.kind != .workspace_progress) return error.InvalidArchive;
                     if (ctx.value.execution_revision != before.value.execution_revision) {
+                        if (ctx.item.cut != null) return error.InvalidArchive;
                         ctx.expected.execution_revision = std.math.add(
                             u64,
                             ctx.expected.execution_revision,
@@ -619,6 +718,32 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (ctx.item.occurrence) |pending| if (pending.state != .ready)
                             return error.InvalidArchive;
                         try validateResidualObservation(ctx.self, ctx.a, ctx.value);
+                    } else if (state.Blocker.held(ctx.value.blocker)) {
+                        if (ctx.value.blocker == .publication_refused) {
+                            if (!try ctx.cutChanged(before)) return error.InvalidArchive;
+                        } else {
+                            var row = state.ControllerResidualObservation.retained(ctx.value);
+                            const turn: turn_verdict.Turn = .{ .residual = &row };
+                            const Refusals = turn_verdict.Operations(Types, Self);
+                            try Refusals.cutCarried(
+                                ctx.self,
+                                ctx.a,
+                                ctx.parent,
+                                turn,
+                                before.cut,
+                                ctx.item.cut,
+                            );
+                        }
+                        ctx.expected.schedule = .parked;
+                        ctx.expected.blocker = ctx.value.blocker;
+                        if (!contracts.eql(ctx.expected, ctx.value) or
+                            !contracts.eql(before.occurrence, ctx.item.occurrence))
+                            return error.InvalidArchive;
+                    } else if (try ctx.cutChanged(before)) {
+                        ctx.expected.blocker = null;
+                        if (!contracts.eql(ctx.expected, ctx.value) or
+                            !contracts.eql(before.occurrence, ctx.item.occurrence))
+                            return error.InvalidArchive;
                     } else {
                         try ctx.deliveryProgress(before);
                     }

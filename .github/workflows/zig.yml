@@ -11,6 +11,11 @@ concurrency:
 permissions:
   contents: read
   actions: read
+defaults:
+  run:
+    shell: bash
+env:
+  PROTEAN_INPUTS: protean-inputs-v2-linux-x86_64-
 jobs:
   tiger-style:
     name: TigerStyle
@@ -34,28 +39,243 @@ jobs:
         run: bash tools/tiger-style.sh --all "$TIGER_HEAD"
       - name: Verify TigerStyle selection and failure behavior
         run: bash tools/test-tiger-style.sh
-  qualify:
-    name: Qualification / ${{ matrix.lane }} / linux-x86_64
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - lane: authoring
-            groups: authoring-https
-          - lane: native
-            groups: native-smoke,native-placement
-            identity: PROTEAN_PRODUCT_IDENTITY
-            archive: PROTEAN_PRODUCT_ARCHIVE
-          - lane: direct
-            groups: direct-smoke
-          - lane: downstream
-            groups: downstream
-            identity: PROTEAN_DOWNSTREAM_IDENTITY
+      - name: Reject added comments, std.meta.eql and stray PublicationRefused raisers
+        env:
+          TIGER_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          TIGER_BASE: ${{ github.event.pull_request.base.sha || 'origin/main' }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          bash tools/test-check-added-lines.sh
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            base=$PUSH_BEFORE
+            if [[ $base == 0000000000000000000000000000000000000000 ]]; then
+              base=$(git hash-object -w -t tree /dev/null)
+            fi
+          else
+            base=$(git merge-base "$TIGER_BASE" "$TIGER_HEAD")
+          fi
+          bash tools/check_added_lines.sh "$base" "$TIGER_HEAD"
+      - name: Install uv for the Python type check
+        run: command -v uv >/dev/null || pipx install uv==0.13.11
+      - name: Type-check every Python file with ty
+        run: bash tools/check-python-types.sh
+  build-authoring:
+    name: Build / authoring / linux-x86_64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      LANE: authoring
+      LANE_GROUPS: authoring-https
+      LANE_TOOLS: ripgrep
+      LANE_KEEPS_INPUTS: 'true'
+    steps: &build-steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '26.9.0'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: '0.17.1'
+          mirror: https://zigmirror.com
+          use-tool-cache: true
+          use-cache: false
+      - name: Restore authenticated dependency archives
+        id: inputs
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            .zig-cache/p
+            .protean-native/inputs
+          key: ${{ env.PROTEAN_INPUTS }}${{ hashFiles('build.zig.zon', 'conformance/protean/dependencies.lock.json', 'conformance/protean/native-dependencies.lock.json') }}
+          restore-keys: ${{ env.PROTEAN_INPUTS }}
+      - name: Install native isolation tools
+        if: env.LANE_TOOLS
+        run: &install-tools |
+          packages=()
+          for tool in $LANE_TOOLS; do
+            case "$tool" in
+              ripgrep) command -v rg >/dev/null || packages+=(ripgrep) ;;
+              bubblewrap) test -x /usr/bin/bwrap || packages+=(bubblewrap) ;;
+              strace) test -x /usr/bin/strace || packages+=(strace) ;;
+            esac
+          done
+          if [ "${#packages[@]}" -gt 0 ]; then
+            sudo rm -f /var/lib/man-db/auto-update
+            apt=(sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=2)
+            if ! "${apt[@]}" install --yes --no-install-recommends "${packages[@]}"; then
+              "${apt[@]}" update
+              "${apt[@]}" install --yes --no-install-recommends "${packages[@]}"
+            fi
+          fi
+          case " $LANE_TOOLS " in
+            *" bubblewrap "*) /usr/bin/bwrap --unshare-user --ro-bind / / /usr/bin/true ;;
+          esac
+      - name: Build ${{ env.LANE_GROUPS }}
+        env:
+          CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
+          ZIG_DEBUG_CMD: '1'
+        run: |
+          echo "$(grep -m 1 '^model name' /proc/cpuinfo) $(grep -m 1 -o -w -E 'sha_ni|avx2' /proc/cpuinfo | tr '\n' ' ')"
+          stage=()
+          if [ -n "${LANE_HANDS_OFF:-}" ]; then stage=(--build-only "$RUNNER_TEMP/artifacts"); fi
+          if [ -n "${LANE_IDENTITY:-}" ]; then export "$LANE_IDENTITY=$RUNNER_TEMP/identity.json"; fi
+          if [ -n "${LANE_ARCHIVE:-}" ]; then
+            export "$LANE_ARCHIVE=$RUNNER_TEMP/artifacts/protean-x86_64-linux-musl-$CANDIDATE.tar.gz"
+          fi
+          export PROTEAN_QUALIFICATION_PROGRESS="$RUNNER_TEMP/qualification-progress.log"
+          : > "$PROTEAN_QUALIFICATION_PROGRESS"
+          tail -n +1 -f "$PROTEAN_QUALIFICATION_PROGRESS" &
+          progress=$!
+          trap 'kill "$progress"' EXIT
+          zig build qualify -- --budget-seconds "${LANE_BUILD_SECONDS:-900}" "${stage[@]}" --group "$LANE_GROUPS"
+      - name: Collect the authenticated dependency archives
+        if: env.LANE_KEEPS_INPUTS && github.event_name == 'push' && steps.inputs.outputs.cache-hit != 'true'
+        run: |
+          shopt -s nullglob
+          mkdir -p .protean-native/inputs
+          archives=(.zig-cache/protean-qualification/*/checkout-*/source/.protean-native/inputs/*.{tar.gz,zip})
+          if [ "${#archives[@]}" -gt 0 ]; then cp "${archives[@]}" .protean-native/inputs/; fi
+      - name: Keep main's authenticated dependency archives
+        if: env.LANE_KEEPS_INPUTS && github.event_name == 'push' && steps.inputs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            .zig-cache/p
+            .protean-native/inputs
+          key: ${{ env.PROTEAN_INPUTS }}${{ hashFiles('build.zig.zon', 'conformance/protean/dependencies.lock.json', 'conformance/protean/native-dependencies.lock.json') }}
+      - name: Retain the build identity for comparison
+        if: env.LANE_IDENTITY
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: identity-${{ env.LANE }}
+          path: ${{ runner.temp }}/identity.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+      - name: Archive the ${{ env.LANE }} builds
+        if: env.LANE_HANDS_OFF
+        run: tar -C "$RUNNER_TEMP/artifacts" -cf "$RUNNER_TEMP/$LANE.tar" .
+      - name: Hand the ${{ env.LANE }} builds to the run stage
+        if: env.LANE_HANDS_OFF
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: builds-${{ env.LANE }}
+          path: ${{ runner.temp }}/${{ env.LANE }}.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+  build-native:
+    name: Build / native / linux-x86_64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    env:
+      LANE: native
+      LANE_BUILD_SECONDS: '1500'
+      LANE_GROUPS: native-smoke,native-placement,realization-placement
+      LANE_HANDS_OFF: 'true'
+      LANE_IDENTITY: PROTEAN_PRODUCT_IDENTITY
+      LANE_ARCHIVE: PROTEAN_PRODUCT_ARCHIVE
+    steps: *build-steps
+  build-concurrency:
+    name: Build / concurrency / linux-x86_64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      LANE: concurrency
+      LANE_GROUPS: concurrency
+      LANE_HANDS_OFF: 'true'
+    steps: *build-steps
+  build-owner-tasks:
+    name: Build / owner-tasks / linux-x86_64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    outputs:
+      shards: '["1/3","2/3","3/3"]'
+    env:
+      LANE: owner-tasks
+      LANE_GROUPS: owner-tasks
+      LANE_HANDS_OFF: 'true'
+    steps: *build-steps
+  build-workspace-general:
+    name: Build / workspace-general / linux-x86_64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    outputs:
+      shards: '["1/7","2/7","3/7","4/7","5/7","6/7","7/7"]'
+    env:
+      LANE: workspace-general
+      LANE_GROUPS: workspace-general
+      LANE_HANDS_OFF: 'true'
+    steps: *build-steps
+  build-ahead:
+    name: Build / ahead / linux-x86_64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      LANE: ahead
+      LANE_GROUPS: ahead
+      LANE_HANDS_OFF: 'true'
+    steps: *build-steps
+  build-downstream:
+    name: Build / downstream / linux-x86_64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      LANE: downstream
+      LANE_GROUPS: downstream
+      LANE_TOOLS: bubblewrap strace
+      LANE_IDENTITY: PROTEAN_DOWNSTREAM_IDENTITY
+    steps: *build-steps
+  build-direct:
+    name: Build / direct / linux-x86_64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      LANE: direct
+      LANE_GROUPS: direct-smoke
+      LANE_HANDS_OFF: 'true'
+    steps: *build-steps
+  build-laws:
+    name: Build / laws / linux-x86_64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      LANE: laws
+      LANE_GROUPS: laws
+      LANE_HANDS_OFF: 'true'
+    steps: *build-steps
+  build-realization-direct:
+    name: Build / realization-direct / linux-x86_64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      LANE: realization-direct
+      LANE_GROUPS: realization-direct
+      LANE_HANDS_OFF: 'true'
+    steps: *build-steps
+  build-realization-lockstep:
+    name: Build / realization-lockstep / linux-x86_64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      LANE: realization-lockstep
+      LANE_GROUPS: realization-lockstep
+      LANE_HANDS_OFF: 'true'
+    steps: *build-steps
+  run-native:
+    name: Run / native / linux-x86_64
+    needs: build-native
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     env:
-      ZIG_DEBUG_CMD: '1'
-    steps:
+      LANE: native
+      LANE_GROUPS: native-smoke,native-placement,realization-placement
+      LANE_TOOLS: bubblewrap strace
+      LANE_RETAINS_PRODUCT: 'true'
+    steps: &run-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -70,73 +290,210 @@ jobs:
           use-tool-cache: true
           use-cache: false
       - name: Install native isolation tools
-        run: |
-          packages=()
-          command -v rg >/dev/null || packages+=(ripgrep)
-          if [ "${{ matrix.lane }}" != authoring ]; then
-            test -x /usr/bin/bwrap || packages+=(bubblewrap)
-            test -x /usr/bin/strace || packages+=(strace)
-          fi
-          if [ "${#packages[@]}" -gt 0 ]; then
-            if [ -f /etc/apt/apt-mirrors.txt ]; then
-              sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt
-            fi
-            if ! sudo apt-get install --yes --no-install-recommends "${packages[@]}"; then
-              sudo apt-get update
-              sudo apt-get install --yes --no-install-recommends "${packages[@]}"
-            fi
-          fi
-          if [ "${{ matrix.lane }}" != authoring ]; then
-            /usr/bin/bwrap --unshare-user --ro-bind / / /usr/bin/true
-          fi
-      - name: Qualify ${{ matrix.groups }}
-        run: |
-          if [ -n "${{ matrix.identity }}" ]; then export "${{ matrix.identity }}=$RUNNER_TEMP/identity.json"; fi
-          if [ -n "${{ matrix.archive }}" ]; then export "${{ matrix.archive }}=$RUNNER_TEMP/protean-x86_64-linux-musl-$CANDIDATE.tar.gz"; fi
-          zig build qualify -- --group "${{ matrix.groups }}"
+        if: env.LANE_TOOLS
+        run: *install-tools
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: builds-${{ env.LANE }}
+          path: ${{ runner.temp }}
+      - name: Unpack the ${{ env.LANE }} builds
+        run: mkdir "$RUNNER_TEMP/artifacts" && tar -C "$RUNNER_TEMP/artifacts" -xf "$RUNNER_TEMP/$LANE.tar"
+      - name: Run ${{ env.LANE_GROUPS }}
         env:
-          CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Retain the build identity for comparison
-        if: matrix.identity
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: identity-${{ matrix.lane }}
-          path: ${{ runner.temp }}/identity.json
-          if-no-files-found: error
-          retention-days: 1
+          ZIG_DEBUG_CMD: '1'
+        run: |
+          echo "$(grep -m 1 '^model name' /proc/cpuinfo) $(grep -m 1 -o -w -E 'sha_ni|avx2' /proc/cpuinfo | tr '\n' ' ')"
+          export PROTEAN_QUALIFICATION_PROGRESS="$RUNNER_TEMP/qualification-progress.log"
+          : > "$PROTEAN_QUALIFICATION_PROGRESS"
+          tail -n +1 -f "$PROTEAN_QUALIFICATION_PROGRESS" &
+          progress=$!
+          trap 'kill "$progress"' EXIT
+          export PROTEAN_ZIG_EXE="$(command -v zig)"
+          node tools/native/qualify.mjs "$ZIG_LOCAL_CACHE_DIR" "$ZIG_GLOBAL_CACHE_DIR" '' \
+            --budget-seconds 600 --prebuilt "$RUNNER_TEMP/artifacts" --group "$LANE_GROUPS"
       - name: Retain the qualified native product
-        if: matrix.archive
+        if: env.LANE_RETAINS_PRODUCT
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          path: ${{ runner.temp }}/protean-x86_64-linux-musl-*.tar.gz
+          name: protean-x86_64-linux-musl-${{ github.event.pull_request.head.sha || github.sha }}.tar.gz
+          path: ${{ runner.temp }}/artifacts/protean-x86_64-linux-musl-${{ github.event.pull_request.head.sha || github.sha }}.tar.gz
           archive: false
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
+  run-concurrency:
+    name: Run / concurrency / linux-x86_64
+    needs: build-concurrency
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      LANE: concurrency
+      LANE_GROUPS: concurrency
+    steps: *run-steps
+  run-owner-tasks:
+    name: Run / owner-tasks / linux-x86_64 / ${{ matrix.shard }}
+    needs: build-owner-tasks
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.build-owner-tasks.outputs.shards) }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      LANE: owner-tasks
+      LANE_GROUPS: owner-tasks
+      PROTEAN_QUALIFICATION_SHARD: ${{ matrix.shard }}
+    steps: *run-steps
+  run-workspace-general:
+    name: Run / workspace-general / linux-x86_64 / ${{ matrix.shard }}
+    needs: build-workspace-general
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.build-workspace-general.outputs.shards) }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      LANE: workspace-general
+      LANE_GROUPS: workspace-general
+      PROTEAN_QUALIFICATION_SHARD: ${{ matrix.shard }}
+    steps: *run-steps
+  run-ahead:
+    name: Run / ahead / linux-x86_64
+    needs: build-ahead
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      LANE: ahead
+      LANE_GROUPS: ahead
+    steps: *run-steps
+  run-direct:
+    name: Run / direct / linux-x86_64
+    needs: build-direct
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      LANE: direct
+      LANE_GROUPS: direct-smoke
+      LANE_TOOLS: bubblewrap strace
+    steps: *run-steps
+  run-laws:
+    name: Run / laws / linux-x86_64
+    needs: build-laws
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      LANE: laws
+      LANE_GROUPS: laws
+    steps: *run-steps
+  run-realization-direct:
+    name: Run / realization-direct / linux-x86_64
+    needs: build-realization-direct
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      LANE: realization-direct
+      LANE_GROUPS: realization-direct
+    steps: *run-steps
+  run-realization-lockstep:
+    name: Run / realization-lockstep / linux-x86_64
+    needs: build-realization-lockstep
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      LANE: realization-lockstep
+      LANE_GROUPS: realization-lockstep
+    steps: *run-steps
+  proof-build:
+    name: Proof build / promotion / linux-x86_64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 100
+    env:
+      LANE: promotion
+      LANE_BUILD_SECONDS: '5400'
+      LANE_GROUPS: promotion
+      LANE_HANDS_OFF: 'true'
+    steps: *build-steps
+  proof-run:
+    name: Proof run / promotion / linux-x86_64
+    needs: proof-build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      LANE: promotion
+      LANE_GROUPS: promotion
+    steps: *run-steps
   native:
     name: native
-    needs: [qualify, tiger-style]
+    needs: [tiger-style, build-authoring, build-native, build-concurrency, build-ahead, build-downstream, build-direct,
+      build-owner-tasks, build-workspace-general, build-laws, build-realization-direct, build-realization-lockstep,
+      run-native, run-concurrency, run-ahead, run-owner-tasks, run-workspace-general, run-direct, run-laws,
+      run-realization-direct, run-realization-lockstep, proof-build, proof-run]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Collect build identities
-        if: ${{ needs.qualify.result == 'success' }}
+        if: ${{ needs.build-native.result == 'success' && needs.build-downstream.result == 'success' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: identity-*
           path: ${{ runner.temp }}/identities
-      - name: Require complete qualification within ten minutes
+      - name: Require every stage within its budget
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
-          QUALIFICATION: ${{ needs.qualify.result }}
-          TIGER_STYLE: ${{ needs.tiger-style.result }}
+          NEEDS: ${{ toJSON(needs) }}
           IDENTITIES: ${{ runner.temp }}/identities
         run: |
-          test "$QUALIFICATION" = success
-          test "$TIGER_STYLE" = success
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          attempt="repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT"
+          started=$(gh api "$attempt" --jq '.run_started_at | fromdate')
+          read -r inside built packaged proved ran checked < <(gh api --paginate "$attempt/jobs?per_page=100" \
+            --jq '.jobs[]' | jq -rs --argjson started "$started" --argjson needs "$NEEDS" '
+              def stage(prefix): [.[] | select(.name | startswith(prefix))];
+              def finished(jobs): [jobs[] | .completed_at // empty | fromdate] | max;
+              def done(prefix): finished(stage(prefix));
+              def run_names($lane):
+                "Run / \($lane) / linux-x86_64" as $name
+                | ($needs["build-" + $lane].outputs.shards // null) as $matrix
+                | if $matrix == null then $name else
+                    ($matrix | fromjson | length) as $count
+                    | if $count == 0 then error("empty run matrix for " + $lane) else
+                        range(1; $count + 1) | "\($name) / \(.)/\($count)"
+                      end
+                  end;
+              def expected: [$needs | keys[] |
+                if startswith("build-") then "Build / \(ltrimstr("build-")) / linux-x86_64"
+                elif startswith("run-") then run_names(ltrimstr("run-"))
+                elif startswith("proof-") then "Proof \(ltrimstr("proof-")) / promotion / linux-x86_64"
+                elif . == "tiger-style" then "TigerStyle"
+                else error("unrecognized qualification job " + .) end] | sort;
+              map(select(.name != "native")) as $jobs
+              | [(($jobs | map(.name) | sort) == expected and
+                  all($jobs[]; .conclusion == "success" and .started_at != null and .completed_at != null
+                    and (.started_at | fromdate) >= $started)),
+                finished(stage("Build /") - stage("Build / native /")) - $started,
+                done("Build / native /") - $started, done("Proof build /") - $started,
+                ([done("Run /") - done("Build /"), 0] | max), ([done("Proof run /") - done("Proof build /"), 0] | max)]
+              | map(tostring) | join(" ")')
+          {
+            echo "BUILD stage, attempt $RUN_ATTEMPT start to last build completion except the product:" \
+              "${built}s (maximum 900s)"
+            echo "PRODUCT BUILD, attempt $RUN_ATTEMPT start to the native build's completion: ${packaged}s" \
+              "(maximum 1500s, owner decision 2026-12-05)"
+            echo "PROOF BUILD, attempt $RUN_ATTEMPT start to promotion proof build completion: ${proved}s" \
+              "(maximum 5400s, owner decision 2026-12-05)"
+            echo "RUN stage, last build completion to last run completion: ${ran}s (maximum 600s)"
+            echo "PROOF RUN, promotion proof build completion to its run completion: ${checked}s (maximum 600s)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -e 'all(.[]; .result == "success")' <<<"$NEEDS" > /dev/null
+          if [ "$inside" != true ]; then
+            echo "Attempt $RUN_ATTEMPT did not complete every qualification job itself; re-run all jobs, not only the failed ones." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
           product=$(jq -S . "$IDENTITIES/identity-native/identity.json")
           downstream=$(jq -S . "$IDENTITIES/identity-downstream/identity.json")
           jq -e 'length == 6 and all(.[]; . != null)' <<<"$product" >/dev/null
@@ -146,10 +503,8 @@ jobs:
             exit 1
           fi
           echo 'The independent downstream build matches the product identity.'
-          if [ "$RUN_ATTEMPT" != 1 ]; then
-            echo 'Qualification requires the first attempt of its run.'
-            exit 1
-          fi
-          elapsed=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '(now - (.created_at | fromdate)) | floor')
-          echo "Complete workflow from trigger through terminal checks: ${elapsed}s (maximum 600s)" | tee -a "$GITHUB_STEP_SUMMARY"
-          test "$elapsed" -le 600
+          test "$built" -le 900
+          test "$packaged" -le 1500
+          test "$proved" -le 5400
+          test "$ran" -le 600
+          test "$checked" -le 600

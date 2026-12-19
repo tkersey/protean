@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test, {after} from 'node:test';
 
 const directory = mkdtempSync(join(tmpdir(), 'protean-qualification-tests-'));
 after(() => rmSync(directory, {recursive: true, force: true}));
-const source = join(directory, 'fixture.zig'), binary = join(directory, 'fixture');
+mkdirSync(join(directory, 'test/protean'), {recursive: true});
+const source = join(directory, 'test/protean/native_owner_tests.zig'), binary = join(directory, 'fixture');
+const runner = join(import.meta.dirname, '../../tools/native/qualification_tests.mjs');
 writeFileSync(source, `
 const std = @import("std");
 test "first" {
@@ -28,15 +30,21 @@ test "third" {
 `);
 let binaryReady = false;
 const groups = [['first'], ['second'], ['third']];
-function run(selection = groups, mode = '', selectedGroups) {
+function run(selection = groups, mode = '', selectedGroups, independent, ownerLane, shard) {
   if (!binaryReady) {
     execFileSync(process.env.PROTEAN_ZIG_EXE ?? 'zig', ['test', source, '-Osafe', '--test-no-exec', `-femit-bin=${binary}`], {timeout: 300_000});
     binaryReady = true;
   }
-  const args = ['tools/native/qualification_tests.mjs', binary, JSON.stringify(selection)];
+  const args = [runner, binary, JSON.stringify(selection)];
   if (selectedGroups !== undefined) args.push(JSON.stringify(selectedGroups));
+  if (independent || ownerLane) {
+    if (selectedGroups === undefined) args.push('all');
+    args.push(JSON.stringify(independent ?? []));
+    if (ownerLane) args.push(ownerLane);
+  }
+  if (shard !== undefined) args.push(shard);
   const result = spawnSync(process.execPath, args, {
-    encoding: 'utf8', timeout: 10_000,
+    cwd: directory, encoding: 'utf8', timeout: 10_000,
     env: {...process.env, PROTEAN_QUALIFICATION_TEST_MODE: mode},
   });
   assert.ifError(result.error);
@@ -51,11 +59,76 @@ test('qualification executes every real Zig test exactly once across independent
   for (const name of ['first', 'second', 'third']) assert.equal(result.stderr.split(`visited ${name}\n`).length - 1, 1);
 });
 
+test('isolated cases execute once beside their siblings and respect group selection', () => {
+  for (const selection of [undefined, [0]]) {
+    const result = run([['first', 'second'], ['third']], '', selection, ['second', 'third']);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, selection ? /^2\/2 tests passed across 2 independent groups/ :
+      /^3\/3 tests passed across 3 independent groups/);
+    for (const name of ['first', 'second', 'third'])
+      assert.equal(result.stderr.split(`visited ${name}\n`).length - 1, selection && name === 'third' ? 0 : 1);
+  }
+});
+
+test('Linux owner qualification executes precisely its uncovered names', () => {
+  mkdirSync(join(directory, 'tools/native'), {recursive: true});
+  writeFileSync(join(directory, 'tools/native/qualification_groups.json'), JSON.stringify({
+    owner: groups, laws: [['third']], concurrency: [0],
+  }));
+  const owner = run(groups, '', undefined, ['second'], 'owner-tasks');
+  assert.equal(owner.status, 0, owner.stderr);
+  assert.match(owner.stdout, /1\/1 tests passed across 1 independent groups \(3 tests in complete inventory\)/);
+  assert.deepEqual(owner.stderr.match(/visited \w+/g), ['visited second']);
+  const partial = run(groups, '', [1], [], 'owner-tasks');
+  assert.notEqual(partial.status, 0);
+  assert.match(partial.stderr, /requires its full assignment/);
+  for (const lane of ['concurrency', 'laws']) {
+    const unexpected = run(groups, '', undefined, [], lane);
+    assert.notEqual(unexpected.status, 0);
+    assert.match(unexpected.stderr, /compiled owner inventory/);
+    assert(!unexpected.stderr.includes('visited '));
+  }
+});
+
 test('qualification rejects omissions overlaps and empty groups before execution', () => {
   for (const selection of [[['first'], ['second']], [['first', 'second'], ['second', 'third']], [...groups, ['absent']]]) {
     const result = run(selection);
     assert.notEqual(result.status, 0);
     assert(!result.stderr.includes('visited '));
+  }
+});
+
+test('Linux suite shards partition the validated assignment and propagate test failures', () => {
+  mkdirSync(join(directory, 'tools/native'), {recursive: true});
+  writeFileSync(join(directory, 'tools/native/qualification_groups.json'),
+    JSON.stringify({owner: groups, laws: [], concurrency: []}));
+  const execute = (shard, mode = '') => run([['first', 'second'], ['third']], mode,
+    undefined, ['second'], 'owner-tasks', shard);
+  const shards = ['1/2', '2/2'].map(shard => execute(shard));
+  for (const result of shards) assert.equal(result.status, 0, result.stderr);
+  const visits = shards.map(result => result.stderr).join('');
+  for (const name of ['first', 'second', 'third']) assert.equal(visits.split(`visited ${name}\n`).length - 1, 1);
+  const third = shards.findIndex(result => result.stderr.includes('visited third\n'));
+  assert.notEqual(execute((third + 1) + '/2', 'fail').status, 0);
+  for (const shard of ['', '0/2', '02/2', '3/2', '1/4', '1/2x']) {
+    const result = execute(shard);
+    assert.notEqual(result.status, 0, shard);
+    assert(!result.stderr.includes('visited '));
+  }
+  const partial = run(groups, '', [0], [], 'owner-tasks', '1/2');
+  assert.notEqual(partial.status, 0);
+  assert(!partial.stderr.includes('visited '));
+  const missing = run([['first'], ['second']], '', undefined, [], 'owner-tasks', '1/2');
+  assert.notEqual(missing.status, 0);
+  assert(!missing.stderr.includes('visited '));
+});
+
+test('workspace shards assign isolated matrices to distinct workers before the other tests', () => {
+  writeFileSync(join(directory, 'test/protean/workspace_programs.zig'), 'const fixture = @import("native_owner_tests.zig");\n');
+  for (const [index, expected] of ['second', 'third', 'first'].entries()) {
+    const result = run(groups, '', undefined, ['second', 'third'], 'workspace-general', (index + 1) + '/3');
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(result.stderr.match(/visited \w+/g), ['visited ' + expected]);
   }
 });
 

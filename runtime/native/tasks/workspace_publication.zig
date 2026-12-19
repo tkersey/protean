@@ -4,6 +4,7 @@ const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
 const workspace = @import("../workspace_state.zig");
+const certification = @import("../certification.zig");
 const instrument = @import("../workspace_instrument.zig");
 const wp = @import("../workspace_projection.zig");
 const task_types = @import("types.zig");
@@ -16,7 +17,6 @@ const same = task_types.same;
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const prepareCommit = prepareWorkspaceCommitPublication;
-        const freezeWorkspaceWork = Access.freezeWorkspaceWork;
         const hasFrozenCustody = Lifecycle.hasFrozenCustody;
         const hasLocalCustody = Lifecycle.hasLocalCustody;
         const operationKey = Records.operationKey;
@@ -33,7 +33,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const validateControllerInteraction = ControllerProtocol.validateControllerInteraction;
         const validateControllerResidual = Residuals.validateControllerResidual;
         const validateControllerSuccession = SuccessionValidation.validateControllerSuccession;
-        const workPublication = Access.workPublication;
         const workspaceOuterCursor = Observers.workspaceOuterCursor;
         const workspaceParentStopped = Access.workspaceParentStopped;
         const workspaceRunnable = Execution.workspaceRunnable;
@@ -73,7 +72,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return workspaceCommitRelated(
                 self,
                 a,
-                initial,
+                try Revision.next(initial),
                 operation_id,
                 request,
                 identity,
@@ -83,10 +82,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 command,
             );
         }
+        pub const Revision = struct {
+            initial: state.Task,
+            current: state.Task,
+
+            pub fn next(initial: state.Task) !Revision {
+                var current = initial;
+                current.revision = try std.math.add(u64, initial.revision, 1);
+                return .{ .initial = initial, .current = current };
+            }
+        };
+
         pub fn workspaceCommitRelated(
             self: *Self,
             a: std.mem.Allocator,
-            initial: state.Task,
+            revision: Revision,
             operation_id: ?[]const u8,
             request: state.Digest,
             identity: state.Digest,
@@ -95,14 +105,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             related: ?state.Digest,
             command: ?workspace.PublicationCommand,
         ) !Admission {
-            var parent = initial;
-            parent.revision = try std.math.add(u64, parent.revision, 1);
+            const initial = revision.initial;
+            var parent = revision.current;
             const event_data = try std.fmt.allocPrint(a, "{{\"workspace_id\":\"{s}\"}}", .{
                 std.fmt.bytesToHex(identity, .lower),
             });
             defer a.free(event_data);
             var commit: WorkspaceCommitPublication = .{ .frozen = observation };
             defer if (commit.decoded_work) |*work| work.deinit();
+            defer if (commit.related_work) |*work| work.deinit();
             var receipt_id: state.Digest = undefined;
             try self.io.randomSecure(&receipt_id);
             try prepareCommit(self, a, parent.id, identity, kind, observation, related, &commit);
@@ -205,10 +216,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 request,
             );
         }
-        pub fn writeWorkspaceWork(self: *Self, work: *workspace.Work, mode: enum {
-            create,
-            replace,
-        }) !void {
+        pub fn writeWorkspaceWork(
+            self: *Self,
+            work: *workspace.Work,
+            mode: enum { create, replace },
+        ) !void {
+            try Lifecycle.dropTurn(self, .{ .task = work.task, .work = work.id });
             work.outer_cursor = try workspaceOuterCursor(work.*);
             switch (mode) {
                 .create => try store(self).createRecord(
@@ -218,14 +231,49 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     work.task,
                     work.*,
                 ),
-                .replace => try store(self).putRecord(
-                    workspace.Work,
-                    "workspace_work",
-                    work.id,
-                    work.task,
-                    work.*,
-                ),
+                .replace => try putWorkspaceWork(self, work.*),
             }
+        }
+        pub fn putWorkspaceWork(self: *Self, work: workspace.Work) !void {
+            const Row = workspace.Work;
+            const a = self.allocator;
+            var prior: ?contracts.Decoded(Row) = if (self.certifier != null)
+                try Programs.retainedWorkspaceWork(self, a, work.task, work.id)
+            else
+                null;
+            defer if (prior) |*held| held.deinit();
+            try store(self).putTurnRecord(Row, "workspace_work", work.id, work.task, work);
+            const stored = prior orelse return;
+            const keys = certification.workAttempts;
+            const before = keys(stored.value);
+            const after = keys(work);
+            try Lifecycle.discardDisplaced(
+                self,
+                .{ .task = work.task, .work = work.id },
+                &before,
+                &after,
+            );
+            const subject: certification.Subject = .{ .task = work.task, .work = work.id };
+            try self.certifier.?.retireDisplaced(subject, &before, &after);
+        }
+        pub fn publishObservation(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            work: workspace.Work,
+            publication: *state.WorkPublication,
+        ) !state.Reference {
+            var observed: workspace.WorkObservation = .{ .work = work, .occurrence = null };
+            if (work.current_occurrence) |id| {
+                var pending = try record(self, occurrence.Occurrence, a, "occurrence", id, task_id);
+                defer pending.deinit();
+                observed.occurrence = pending.value;
+            }
+            const snapshot = try contracts.encodeOwned(workspace.WorkObservation, a, observed);
+            defer a.free(snapshot);
+            const frozen = try store(self).putObject(snapshot);
+            publication.* = Access.publicationOf(observed, frozen.digest);
+            return frozen;
         }
         fn prepareWorkspaceCommitPublication(
             self: *Self,
@@ -241,21 +289,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const bytes = try store(self).object(a, observation, null);
                 defer a.free(bytes);
                 publication.decoded_work = try contracts.decodeOwned(workspace.Work, a, bytes);
-                const work = publication.decoded_work.?;
-                var pending: ?contracts.Decoded(occurrence.Occurrence) = null;
-                defer if (pending) |*value| value.deinit();
-                if (work.value.current_occurrence) |id| pending =
-                    try record(self, occurrence.Occurrence, a, "occurrence", id, task_id);
-                const observed: workspace.WorkObservation = .{
-                    .work = work.value,
-                    .occurrence = if (pending) |value| value.value else null,
-                };
-                publication.publications[publication.publication_count] =
-                    try workPublication(a, observed);
+                publication.frozen = try publishObservation(
+                    self,
+                    a,
+                    task_id,
+                    publication.decoded_work.?.value,
+                    &publication.publications[publication.publication_count],
+                );
                 publication.publication_count += 1;
-                const snapshot = try contracts.encodeOwned(workspace.WorkObservation, a, observed);
-                defer a.free(snapshot);
-                publication.frozen = try store(self).putObject(snapshot);
             }
             if (kind == .residual) {
                 var saved_residual = try record(
@@ -268,17 +309,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 );
                 defer saved_residual.deinit();
                 publication.residuals[0] =
-                    try residualPublication(self, a, saved_residual.value);
+                    .{ .residual = try residualPublication(self, a, saved_residual.value) };
                 publication.residual_count = 1;
             }
             if (related) |id| {
-                const observed =
-                    try freezeWorkspaceWork(self, a, task_id, try wp.reference(a, .work, id), true);
-                const snapshot = try contracts.encodeOwned(workspace.WorkObservation, a, observed);
-                defer a.free(snapshot);
-                _ = try store(self).putObject(snapshot);
-                publication.publications[publication.publication_count] =
-                    try workPublication(a, observed);
+                publication.related_work = try Programs.retainedWorkspaceWork(self, a, task_id, id);
+                _ = try publishObservation(
+                    self,
+                    a,
+                    task_id,
+                    publication.related_work.?.value,
+                    &publication.publications[publication.publication_count],
+                );
                 publication.publication_count += 1;
             }
         }
@@ -287,10 +329,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return struct {
                 publications: [2]state.WorkPublication = undefined,
                 publication_count: usize = 0,
-                residuals: [1]state.ResidualPublication = undefined,
+                residuals: [1]state.SubjectPublication = undefined,
                 residual_count: usize = 0,
                 frozen: state.Reference,
                 decoded_work: ?contracts.Decoded(workspace.Work) = null,
+                related_work: ?contracts.Decoded(workspace.Work) = null,
             };
         }
         fn scheduleWorkspaceCommit(
@@ -551,10 +594,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 program,
                 null,
             );
-            try self.checked_workspace_programs.put(
+            try store(self).rememberValidation(
                 self.allocator,
+                &self.checked_workspace_programs,
                 program.digest,
-                store(self).integrity_epoch,
             );
             return program;
         }

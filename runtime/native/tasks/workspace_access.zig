@@ -244,6 +244,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (work.guard) |guard| work.guard = try copyWorkspaceGuard(a, guard);
             errdefer if (work.guard) |guard| {
                 if (guard.failure) |failure| a.free(failure.bytes);
+                if (guard.reason) |reason| a.free(reason.bytes);
                 if (guard.reference_operation) |reference| a.free(reference.dependencies.items);
             };
             var pending: ?occurrence.Occurrence = null;
@@ -263,6 +264,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (guard.failure) |failure|
                 guard.failure = .{ .bytes = try a.dupe(u8, failure.bytes) };
             errdefer if (guard.failure) |failure| a.free(failure.bytes);
+            if (guard.reason) |text| guard.reason = .{ .bytes = try a.dupe(u8, text.bytes) };
+            errdefer if (guard.reason) |text| a.free(text.bytes);
             if (guard.reference_operation) |*pending|
                 pending.dependencies.items =
                     try a.dupe(state.Reference, pending.dependencies.items);
@@ -274,6 +277,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !state.WorkPublication {
             const bytes = try contracts.encodeOwned(workspace.WorkObservation, a, observed);
             defer a.free(bytes);
+            return publicationOf(observed, storage.digest(bytes));
+        }
+        pub fn publicationOf(
+            observed: workspace.WorkObservation,
+            digest: state.Digest,
+        ) state.WorkPublication {
             return .{
                 .observer = observed.work.observer,
                 .work = observed.work.id,
@@ -291,7 +300,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else
                     null,
                 .checkpoint = observed.work.checkpoint,
-                .observation = storage.digest(bytes),
+                .observation = digest,
                 .control = workspace.ControlObservation.from(observed),
             };
         }
@@ -336,7 +345,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 before.trial)) after.delivery = .ready;
             const cancel_ready = before.cancellation != null and !before.cancellation_applied and
                 (after.delivery == .ready or after.delivery == .awaiting or
-                    after.delivery == .not_sent);
+                    after.delivery == .not_sent or after.delivery == .refused);
             const runnable = has_outer or
                 after.delivery == null or
                 after.delivery == .settled_reply or

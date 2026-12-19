@@ -576,11 +576,28 @@ fn requireInitialProgram(ctx: native.registry.ProjectionContext, state: t.State)
 }
 
 fn prepare(ctx: native.registry.ProjectionContext, bytes: []const u8) ![]u8 {
+    return (try renderPreparation(ctx, bytes)).bytes;
+}
+
+const RenderedPreparation = struct { bytes: []u8, retry: ?anyerror };
+
+fn renderPreparation(
+    ctx: native.registry.ProjectionContext,
+    bytes: []const u8,
+) !RenderedPreparation {
     var input = try contracts.decodeOwned(t.Preparation, ctx.allocator, bytes);
     defer input.deinit();
-    const product = evaluate(ctx, input.value) catch |err|
-        try preparationRejection(input.value, err);
-    return contracts.encodeOwned(Product, ctx.allocator, product);
+    var retry: ?anyerror = null;
+    const product = evaluate(ctx, input.value) catch |err| product: {
+        const rejected = try preparationRejection(input.value, err);
+        if (err == error.Capacity or (rejected.result == .projection_rejected and
+            rejected.result.projection_rejected.code == .unavailable)) retry = err;
+        break :product rejected;
+    };
+    return .{
+        .bytes = try contracts.encodeOwned(Product, ctx.allocator, product),
+        .retry = retry,
+    };
 }
 
 fn preparationRejection(input: t.Preparation, err: anyerror) !Product {
@@ -635,12 +652,19 @@ fn interpret(
     request: []const u8,
     prepared: []const u8,
     captured: []const u8,
-) !native.registry.Projection {
-    var observation = try contracts.decodeOwned(t.PreparationCapture, ctx.allocator, captured);
+) !native.registry.CaptureVerdict {
+    var observation = contracts.decodeOwned(
+        t.PreparationCapture,
+        ctx.allocator,
+        captured,
+    ) catch |err|
+        return native.registry.CaptureVerdict.decodingFailure(err);
     defer observation.deinit();
-    if (!equal(&observation.value.prepared, &digest(prepared)) or
-        !equal(try prepare(ctx, request), prepared))
-        return error.InvalidCapture;
+    if (!equal(&observation.value.prepared, &digest(prepared))) return .refused;
+    const rendered = try renderPreparation(ctx, request);
+    defer ctx.allocator.free(rendered.bytes);
+    if (!equal(rendered.bytes, prepared))
+        return if (rendered.retry) |failure| failure else .refused;
     var product = try contracts.decodeOwned(Product, ctx.allocator, prepared);
     defer product.deinit();
     const objects = try ctx.allocator.alloc(
@@ -648,12 +672,12 @@ fn interpret(
         @intFromBool(product.value.receipt != null),
     );
     if (product.value.receipt) |receipt| objects[0] = try ctx.allocator.dupe(u8, receipt.bytes);
-    return .{
+    return .{ .accepted = .{
         .reply = try contracts.encodeOwned(
             t.PreparationResult,
             ctx.allocator,
             product.value.result,
         ),
         .objects = objects,
-    };
+    } };
 }

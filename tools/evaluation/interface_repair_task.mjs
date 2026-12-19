@@ -131,7 +131,7 @@ function observeAttempts(observations, schemas, application, attempts, initialPr
         assert.equal(hash(prepared), Buffer.from(row.attempt.prepared.digest).toString('hex'));
         assert.equal(BigInt(prepared.length), BigInt(row.attempt.prepared.bytes));
       }
-      const item = {id, role, capture_disposition: row.capture ? ['complete', 'definitely_not_sent', 'unknown'].indexOf(row.capture.disposition) : null,
+      const item = {id, role, capture_disposition: row.capture ? ['complete', 'definitely_not_sent', 'unknown', 'operator_disposed'].indexOf(row.capture.disposition) : null,
         request_body_bytes: providerRequestBodyBytes(prepared, role, schemas, application), prepared_bytes: prepared?.length ?? null, usage: null};
       if (row.capture?.disposition === 'complete' && row.response_b64) {
         const bytes = Buffer.from(row.response_b64, 'base64');

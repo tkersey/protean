@@ -331,9 +331,12 @@ pub const Output = struct {
 };
 pub fn validateOutput(admission: anytype, output: Output) !void {
     const a = admission.allocator;
-    for (output.evidence.items) |ref| switch (ref) {
+    for (output.evidence.items) |evidence| switch (evidence) {
         .source => |source| try validateSource(admission, source),
-        .workspace => |value| try admission.workspaceReference(value, .value),
+        .workspace => |ref| {
+            _ = try ref.evidenceKind();
+            try admission.workspaceReference(ref, ref.kind);
+        },
     };
     for (output.programs.items) |program| try admission.workspaceReference(program, .program);
     for (output.receipts.items) |ref| {

@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import {isDeepStrictEqual as equal} from 'node:util';
 import {contract} from '../../test/protean/adaptive_capture_checks.mjs';
+import {workspaceWork} from '../../test/protean/native_archive.mjs';
 import {decodeSchema, decodeValue, encodeSchema, ValueCodecError} from '../../test/support/values.mjs';
 import {acquiredPageRanges, physicalProviderAttempt} from './workspace.mjs';
 import {assessScan, canonicalEvidence, collisionProbe, inspectProjection, parseCandidate, samePresentedValue, strictJson, unsignedJsonInteger} from './interface_repair.mjs';
@@ -478,11 +479,11 @@ function renderedValue(value) {
 function execution(archive, programs, values, specimen, sourceRefs, programRef, inputRef, resultRef, work, consumerId) {
   const program = programs.get(digest(programRef)), result = values.get(digest(resultRef)),
     input = values.get(digest(inputRef));
-  if (!program || !result || !input || work[19] !== 3 || hex(work[2]) !== hex(archive.task.id) ||
-      hex(work[8]) !== digest(programRef) || !equal(some(work[16]), inputRef) ||
-      !equal(some(work[29]), resultRef) || !equal(some(work[28]), result.raw[3][2]) ||
-      !equal(work[15], input.raw[3][2]) || !equal(program.raw[3][6], input.raw[3][1]) ||
-      !equal(program.raw[3][7], result.raw[3][1]) || some(work[5]) ||
+  if (!program || !result || !input || work.outcome_kind !== 'completed' || hex(work.task) !== hex(archive.task.id) ||
+      hex(work.program) !== digest(programRef) || !equal(work.input_value, inputRef) ||
+      !equal(work.result_value, resultRef) || !equal(work.result, result.raw[3][2]) ||
+      !equal(work.input, input.raw[3][2]) || !equal(program.raw[3][6], input.raw[3][1]) ||
+      !equal(program.raw[3][7], result.raw[3][1]) || work.delegation ||
       digest(input.raw[3][1]) !== inputSchemaId) return null;
   const actual = scanInput(archive, input);
   if (!actual) return null;
@@ -511,7 +512,7 @@ function projectionUse(archive, view, programs, values, specimen, sourceRefs, at
   const p = some(view.raw[3][3]);
   if (!p) return null;
   const [resultRef, workRef, programRef, inputRef] = p;
-  const work = decodeValue(archive.schemas.get('workspace_work'), archive.object(workRef));
+  const work = workspaceWork(decodeValue(archive.schemas.get('workspace_work'), archive.object(workRef)));
   const observed = decodeValue(archive.schemas.get('workspace_reply'), archive.object(p[4]));
   if (!equal(observed[1], archive.task.id) || observed[4].tag !== 0 || observed[4].value.tag !== 7) return null;
   const result = execution(archive, programs, values, specimen, sourceRefs, programRef, inputRef, resultRef, work, hex(observed[0]));
@@ -526,7 +527,7 @@ function projectionUse(archive, view, programs, values, specimen, sourceRefs, at
     return operation?.tag === 'start' && reply.disposition === 'observed' &&
       (!build || !same(build.reply.program, actionRef(operation.value.program)) || BigInt(cut) > BigInt(build.cut)) &&
       same(actionRef(operation.value.program), ref('program', digest(programRef))) &&
-      same(observation.work, ref('work', hex(work[1])));
+      same(observation.work, ref('work', hex(work.id)));
   });
   const selection = actions.find(({action, command, reply, observation, cut}) => action.tag === 'context' &&
     command.tag === 'select' && command.value.tag === 'projected' && same(actionRef(command.value.value), resultReference) &&
@@ -541,7 +542,7 @@ function projectionUse(archive, view, programs, values, specimen, sourceRefs, at
     return {...publicAttempt(row), rendered, one_computed_block: blocks.length === 1 ? rendered : false, input_index: material?.index ?? null};
   });
   return {view: viewReference, program: ref('program', digest(programRef)), input: ref('value', digest(inputRef)),
-    result: resultReference, work: ref('work', hex(work[1])), consumer: ref('observation', consumerId),
+    result: resultReference, work: ref('work', hex(work.id)), consumer: ref('observation', consumerId),
     canonical_input: proof, payload: presented.payload, payload_schema_sha256: presented.schema ?? null,
     payload_descriptor: presented.display ?? null, schema_kind: schemaKind,
     inspection_error: presented.inspection_error ?? null,
@@ -1065,18 +1066,18 @@ export function adjudicateRepairTrace({archive, application, observations = [], 
   const consumers = new Set(observedConsumers.map(r => r.id));
   const controllerConsumers = new Set(observedConsumers.filter(({raw}) => raw[4].value.value[9][0].tag === 0).map(r => r.id));
   const work = inventory(archive, 9, 'workspace_work').flatMap(({raw}) => {
-    const program = hex(raw[8]);
-    if (hex(raw[2]) !== task || !builtPrograms.has(program)) return [];
-    const inputRef = some(raw[16]), input = values.get(digest(inputRef)), result = some(raw[29]);
+    const row = workspaceWork(raw), program = hex(row.program);
+    if (hex(row.task) !== task || !builtPrograms.has(program)) return [];
+    const inputRef = row.input_value, input = values.get(digest(inputRef)), result = row.result_value;
     const supplied = input && scanInput(archive, input);
     const suppliedConsumer = observationId(supplied?.[0]);
     const consumerId = consumers.has(suppliedConsumer) ? suppliedConsumer : null;
     const canonical = supplied && consumerId &&
-      equal(raw[15], input.raw[3][2]) && equal(programs.get(program)?.raw[3][6], input.raw[3][1]) &&
+      equal(row.input, input.raw[3][2]) && equal(programs.get(program)?.raw[3][6], input.raw[3][1]) &&
       canonicalProjectionInput(values, inputRef, specimen, sourceRefs, supplied, consumerId);
-    return [{work: ref('work', hex(raw[1])), program: ref('program', program), input_sha256: digest(raw[15]),
+    return [{work: ref('work', hex(row.id)), program: ref('program', program), input_sha256: digest(row.input),
       input: inputRef ? ref('value', digest(inputRef)) : null, canonical_input: Boolean(canonical),
-      outcome: ['progressed', 'yielded', 'requested', 'completed', 'failed', 'cancelled'][raw[19]],
+      outcome: row.outcome_kind,
       result: result ? ref('value', digest(result)) : null}];
   });
   const projector = actual && {program: actual.program, result: projected.result, source: ref('source', actual.source_sha256),
@@ -1116,7 +1117,7 @@ export function adjudicateRepairCollision({archive, bootstrap, specimen, pairedS
         !same(receipt.input, ref('value', digest(input.raw[2]))) ||
         !same(receipt.result, ref('value', digest(result.raw[2])))) return null;
     const refs = acquisitions(archive, values, source, receipt, manifestPath);
-    const run = execution(archive, programs, values, source, refs, program.raw[2], input.raw[2], result.raw[2], row.raw, consumer.id);
+    const run = execution(archive, programs, values, source, refs, program.raw[2], input.raw[2], result.raw[2], workspaceWork(row.raw), consumer.id);
     if (!run?.proof || observationId(run.actual[0]) !== bootstrap.consumer.id) return null;
     const presentation = run.presented;
     const inspected = diagnosticPresentation(presentation, run.actual[0]);

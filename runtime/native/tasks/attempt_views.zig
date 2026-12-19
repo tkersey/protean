@@ -166,7 +166,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !std.meta.eql(capture.occurrence, attempt.occurrence) or
                 attempt.prepared == null or
                 !std.meta.eql(capture.request, attempt.prepared.?) or
-                (capture.disposition == .complete) != (capture.response != null))
+                capture.disposition.hasResponse() != (capture.response != null))
                 return error.CorruptState;
             try validateCaptureState(capture, pending);
             if (capture.response) |reference| try requireReference(self, reference);

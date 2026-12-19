@@ -8,7 +8,7 @@ import {createInterface} from 'node:readline';
 import {createHash} from 'node:crypto';
 import {isUtf8} from 'node:buffer';
 import {ProteanClient} from '../../test/support/stdio-client.mts';
-import {readArchive} from '../../test/protean/native_archive.mjs';
+import {readArchive, workspaceWork} from '../../test/protean/native_archive.mjs';
 import {decodeSchema, decodeValue} from '../../test/support/values.mjs';
 import {contract} from '../../test/protean/adaptive_capture_checks.mjs';
 import {createCorpus, createOnlineCorpus, gradeReport, gradeOnlineAnswers, combineOnlineGrading,
@@ -89,8 +89,9 @@ function guardCosts(archive) {
       const work = Buffer.from(publication[0]).toString('hex'), guard = publication[12];
       if (guard.tag === 0) { previous.delete(work); continue; }
       const value = guard.value;
+      assert.equal(value.length, 15);
       const id = Buffer.from(value[0][0]).toString('hex');
-      const current = {id, reference: Number(value[10]), candidate: Number(value[11])};
+      const current = {id, reference: Number(value[11]), candidate: Number(value[12])};
       const prior = previous.get(work);
       const continuing = prior?.id === id && value[2] !== 0n;
       if (continuing) assert(current.reference >= prior.reference && current.candidate >= prior.candidate);
@@ -138,7 +139,7 @@ export function physicalProviderAttempt(id, disposition, state) {
   if (disposition !== undefined) return disposition !== 1;
   if (!state) return true;
   if ([0, 6].includes(state.tag)) return false;
-  if ([1, 2, 3, 4, 7].includes(state.tag)) return digestHex(state.value[0]) === id;
+  if ([1, 2, 3, 4, 7, 8].includes(state.tag)) return digestHex(state.value[0]) === id;
   if (state.tag === 5) return state.value.tag !== 1 && digestHex(state.value.value[0]) === id;
   throw new Error('Unknown occurrence state');
 }
@@ -181,7 +182,7 @@ export function workspaceMetrics(archive, application) {
     if (kind === 30) stats.controller_trials++;
     if (kind !== 27) continue;
     const succession = decodeValue(archive.schemas.get('controller_succession'), archive.object(reference));
-    assert.equal(succession.length, 23);
+    assert.equal(succession.length, 24);
     if (succession[17] === 2) stats.controller_adoptions++;
     if ([3, 4, 5, 6].includes(succession[17])) stats.rejected_adoptions++;
     if (succession[14].tag === 1) conversions.add(Buffer.from(succession[14].value).toString('hex'));
@@ -286,16 +287,15 @@ export function workspaceMetrics(archive, application) {
       stats.candidate_artifacts++;
     }
     if (kind === 9) {
-      const work = decodeValue(archive.schemas.get('workspace_work'), archive.object(reference));
-      assert.equal(work[0], 3);
-      assert.equal(work.length, 39);
-      stats.work_items++; stats.native_publication_nanoseconds += Number(work[34]);
-      if (conversions.has(Buffer.from(work[1]).toString('hex'))) stats.conversion_publication_nanoseconds += Number(work[34]);
-      stats.checkpoint_publications += Number(work[20]);
-      stats.current_checkpoint_bytes += Number(work[17][1]);
-      for (const ref of [work[11].tag === 1 ? work[11].value : null, work[12].tag === 1 ? work[12].value[1] : null, work[13].tag === 1 ? work[13].value[0] : null])
+      const work = workspaceWork(decodeValue(archive.schemas.get('workspace_work'), archive.object(reference)));
+      const elapsed = Number(work.native_publication_nanoseconds);
+      stats.work_items++; stats.native_publication_nanoseconds += elapsed;
+      if (conversions.has(digestHex(work.id))) stats.conversion_publication_nanoseconds += elapsed;
+      stats.checkpoint_publications += Number(work.execution_revision);
+      stats.current_checkpoint_bytes += Number(work.checkpoint[1]);
+      for (const ref of [work.runtime_capsule, work.runtime_trace?.[1], work.outer_operation?.[0]])
         if (ref) runtimeCapsules.set(Buffer.from(ref[0]).toString('hex'), Number(ref[1]));
-      if (work[28].tag === 1) stats.result_bytes += Number(work[28].value[1]);
+      if (work.result) stats.result_bytes += Number(work.result[1]);
     }
     if (kind !== 4) continue;
     const attempt = attempts.get(Buffer.from(id).toString('hex'));
@@ -699,7 +699,8 @@ export function decodeRecurrenceObservation(observation, schemas) {
   const eventKinds = ['accepted', 'input_required', 'input_accepted', 'message_queued', 'message_consumed',
     'message_not_consumed', 'cancellation_requested', 'parked', 'resumed', 'blocked', 'delivery_unknown',
     'completed', 'failed', 'cancelled', 'imported', 'reconciled', 'workspace', 'workspace_progress',
-    'workspace_read', 'controller', 'controller_requested', 'execution', 'preparation', 'preparation_rejected'];
+    'workspace_read', 'controller', 'controller_requested', 'execution', 'preparation', 'preparation_rejected',
+    'cut'];
   const events = observation.events.map(row => {
     const event = decode('event', row.record_b64);
     assert.equal(event.length, 12);
@@ -718,7 +719,7 @@ export function decodeRecurrenceObservation(observation, schemas) {
   const attempts = observation.attempts.map(row => {
     const attempt = decode('attempt', row.attempt_b64), occurrence = decode('occurrence', row.occurrence_b64);
     assert.equal(attempt.length, 13); assert.equal(occurrence.length, 7);
-    const states = ['ready', 'dispatching', 'awaiting', 'unknown', 'settled_reply', 'admitted', 'not_sent', 'captured'];
+    const states = ['ready', 'dispatching', 'awaiting', 'unknown', 'settled_reply', 'admitted', 'not_sent', 'captured', 'refused'];
     const state = occurrence[3];
     const capture = row.capture_b64 ? decode('capture', row.capture_b64) : null;
     if (capture) assert.equal(capture.length, 8);
@@ -727,11 +728,11 @@ export function decodeRecurrenceObservation(observation, schemas) {
       request: reference(attempt[3]), profile: reference(attempt[4]), capability: attempt[5], inference: attempt[6],
       prepared: reference(optional(attempt[7])), controller_context: optional(attempt[9]),
       preparation_cut: optional(attempt[12])},
-      occurrence: {id: occurrence[0], state: {[states[state.tag]]: [1, 3, 6, 7].includes(state.tag) ?
+      occurrence: {id: occurrence[0], state: {[states[state.tag]]: [1, 3, 6, 7, 8].includes(state.tag) ?
         {id: state.value[0]} : state.value}},
       capture: capture ? {task: capture[0], occurrence: capture[1], attempt: capture[2],
         request: reference(capture[3]), response: reference(optional(capture[4])),
-        disposition: ['complete', 'definitely_not_sent', 'unknown'][capture[5]],
+        disposition: ['complete', 'definitely_not_sent', 'unknown', 'operator_disposed'][capture[5]],
         projection: optional(capture[6])} : undefined};
   });
   const records = (observation.records ?? []).map(row => {
@@ -741,11 +742,10 @@ export function decodeRecurrenceObservation(observation, schemas) {
       assert.equal(raw.length, 13);
       value = {id: raw[0], task: raw[1]};
     } else if (row.kind === 'workspace_work') {
-      assert.equal(raw.length, 39); assert.equal(raw[0], 3);
-      value = {id: raw[1], task: raw[2], program: raw[8], input: reference(raw[15]),
-        outcome_kind: ['progressed', 'yielded', 'requested', 'completed', 'failed', 'cancelled'][raw[19]],
-        result: reference(optional(raw[28])), result_value: reference(optional(raw[29])),
-        observer_inputs: optional(raw[35]) ? [reference(optional(raw[35])[3]), reference(optional(raw[35])[6])] : []};
+      const work = workspaceWork(raw);
+      value = {id: work.id, task: work.task, program: work.program, input: reference(work.input),
+        outcome_kind: work.outcome_kind, result: reference(work.result), result_value: reference(work.result_value),
+        observer_inputs: work.observer ? [reference(work.observer[3]), reference(work.observer[6])] : []};
     } else {
       assert.equal(raw.length, row.kind === 'workspace_value' ? 5 : 4);
       value = {id: raw[0], task: raw[1], artifact: reference(raw[2]), description: {}};

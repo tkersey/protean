@@ -683,6 +683,10 @@ export async function checkInterfaceRepair(launch, root, {sources, application:o
   assert.equal(forged.canonical_input, false);
   assert.equal(forged.semantic_judgment, 'unestablished');
   assert(projected?.model_start && projected.model_select && projected.one_computed_block);
+  const completed = trace.work.find(row => row.work.id === projected.work.id);
+  assert.equal(completed.outcome, 'completed');
+  assert.deepEqual(completed.input, projected.input);
+  assert.deepEqual(completed.result, projected.result);
   assert.equal(projected.canonical_input, true);
   assert.equal(projected.semantic_judgment, 'supported');
   assert(projected.exposures.some(row => row.rendered && row.delivery === 'confirmed'));

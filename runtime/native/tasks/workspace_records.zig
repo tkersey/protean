@@ -28,7 +28,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const validateRootOperation = Controller.validateRootOperation;
         const validateWaitSelection = Snapshots.validateWaitSelection;
         const validateWorkspaceWorkSnapshotIn = Snapshots.validateWorkspaceWorkSnapshotIn;
-        const workspaceRuntime = Programs.workspaceRuntime;
         const workspaceValueReferenceIn = Contexts.workspaceValueReferenceIn;
         const workspaceViewObservation = Sources.workspaceViewObservation;
         const Occurrences = @import("archive_occurrences.zig").Operations(Types, Self);
@@ -279,14 +278,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var record_value =
                 try record(self, workspace.Runtime, frame, "workspace_runtime", row.id, task_id);
             defer record_value.deinit();
-            var admitted = try workspaceRuntime(
+            const selection = try workspace.runtimeSelection(frame, record_value.value);
+            var admitted = try Programs.workspaceRuntimeMetadata(
                 self,
                 frame,
                 task_id,
-                record_value.value.artifact.digest,
+                selection.digest,
                 record_value.value.program,
             );
             defer admitted.deinit();
+            if (!contracts.eql(row.id, admitted.record.value.id)) return error.InvalidArchive;
         }
         fn validateArchiveWorkspaceCandidate(
             self: *Self,

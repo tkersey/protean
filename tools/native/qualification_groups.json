@@ -1,4 +1,47 @@
 {
+  "owner": [
+    ["legacy outer operations finish"],
+    ["direct root turns hand the resident"],
+    ["root publications agree", "root drive faults", "direct turns park", "executor outward values agree",
+      "executor origin follows", "launch realization selects", "controller microprogress", "controller outer capsule",
+      "resident computation yields", "undeclared core-only", "declared controller realization", "declared core episode",
+      "handed program turn pumps"],
+    ["executor transcripts agree"],
+    ["native_certification.test.native_certification.", "a fence committed by import"],
+    ["replay teardown discards", "escaped terminal text", "receipt lookup retains", "pure recovery",
+      "recursive participant native execution", "inbox identity cannot", "applied cancellation awaits",
+      "terminal cleanup failures", "derived attempt index", "round robin progresses", "a loaded image",
+      "a residency check", "image identity admission", "a service derives its stored guest", "model_custody.",
+      "participant.test.p", "participant.test.a", "retained root turn on a fenced pair",
+      "root cut refusal", "contract equality", "native_tasks.test.T-B12 ", "native_tasks.test.T-B14 ",
+      "native_tasks.test.T-m6 ", "a first task submit refusal"],
+    ["durable owner replays", "large completed and failed", "dense short results", "completed result beyond",
+      "public session", "read-only namespace", "retained captures and recovery", "native_notification.",
+      "native_attempt_views.", "native_responses.", "a service refuses image", "recursive_participant.",
+      "participant.test.c", "cancel shutdown settles", "worker start rejects", "last preparation cancellation",
+      "a synchronous section read shares", "queued preparation inputs share", "write-protected checkpointed namespace"],
+    ["held plan lets", "alternating within the bound", "full resident table", "switch enqueued after",
+      "raced by a revision"],
+    ["held realization lets", "realized switch stores", "switch queued before", "raced by a policy"],
+    ["realization stopped before", "committed switch reopens", "raced by a cancel",
+      "realization running at park", "failed allocation after the switch commit"],
+    ["generated root workloads", "native_certification_transfer.test.", "native_promotion.", "native_owner_tests.",
+      "native_outside_outputs."],
+    ["native_jobs."]
+  ],
+  "realization_owner": [3, 4, 10],
+  "concurrency": [7, 8, 9, 11],
+  "laws": [
+    ["legacy outer operations finish"],
+    ["direct root turns hand the resident"],
+    ["root publications agree", "root drive faults", "generated root workloads",
+      "executor outward values agree", "executor origin follows"],
+    ["executor transcripts agree"],
+    ["direct turns park", "undeclared core-only", "declared core episode",
+      "declared controller realization", "handed program turn pumps", "launch realization selects the service",
+      "controller microprogress", "controller outer capsule", "resident computation yields",
+      "native_owner_tests."]
+  ],
   "adaptive": [
     ["adaptive_controls.", "adaptive_reports.", "adaptive_recovery."],
     ["projection_recovery."],
@@ -10,9 +53,40 @@
   ],
   "workspace": [
     ["CTX-01"],
-    ["WORK-C07"],
-    ["BUILD-", "WORK-C03", "WORK-06", "WORK-08", "exposure carries", "workspace commands", "deep recursive workspace"],
+    ["WORK-C07", "WORK-C09", "workspace_programs.test.T-B", "workspace_programs.test.T-N",
+      "workspace_programs.test.T-m6", "workspace_programs.test.B-6", "workspace_programs.test.L14"],
+    ["BUILD-", "WORK-C03", "WORK-06", "WORK-08", "exposure carries", "workspace commands", "deep recursive workspace",
+      "workspace_programs.test.T-F3", "workspace_programs.test.L10"],
     ["WORK-01", "AUT-07", "OWN-02"],
     ["collected history", "WORK-14", "delegated model interpretation"]
+  ],
+  "lanes": [
+    {"name": "native", "host": "macOS arm64", "groups": ["ahead-roots", "tigerstyle", "tigerstyle-integration",
+      "native-build-and-tests", "native-smoke", "native-placement", "realization-placement", "concurrency", "ahead"]},
+    {"name": "promotion", "host": "macOS arm64", "groups": ["promotion"]},
+    {"name": "downstream", "host": "macOS arm64", "groups": ["downstream-identity"]},
+    {"name": "realization-direct", "host": "macOS arm64", "groups": ["realization-direct"]},
+    {"name": "realization-lockstep", "host": "macOS arm64", "groups": ["realization-lockstep"]},
+    {"name": "native", "host": "Linux x86-64", "groups": ["tigerstyle", "tigerstyle-integration",
+      "authoring-https", "native-smoke", "native-placement", "realization-placement", "concurrency", "ahead"]},
+    {"name": "owner-tasks", "host": "Linux x86-64", "groups": ["owner-tasks"]},
+    {"name": "workspace-general", "host": "Linux x86-64", "groups": ["workspace-general"]},
+    {"name": "laws", "host": "Linux x86-64", "groups": ["laws"]},
+    {"name": "direct", "host": "Linux x86-64", "groups": ["direct-smoke"]},
+    {"name": "downstream", "host": "Linux x86-64", "groups": ["downstream-identity"]},
+    {"name": "realization-direct", "host": "Linux x86-64", "groups": ["realization-direct"]},
+    {"name": "realization-lockstep", "host": "Linux x86-64", "groups": ["realization-lockstep"]}
+  ],
+  "omitted": [
+    {"host": "macOS arm64", "groups": ["authoring-https", "laws-tests", "laws", "downstream"]},
+    {"host": "Linux x86-64", "groups": ["promotion-fixture", "promotion-export", "promotion-tests", "promotion",
+      "downstream"]}
+  ],
+  "measured": [
+    {"group": "lane-native", "host": "macOS arm64", "cold": 551, "warm": 98},
+    {"group": "lane-downstream", "host": "macOS arm64", "cold": 338, "warm": 206},
+    {"group": "lane-realization-direct", "host": "macOS arm64", "cold": 298, "warm": 80},
+    {"group": "lane-realization-lockstep", "host": "macOS arm64", "cold": 334, "warm": 87},
+    {"group": "native-build-and-tests", "host": "macOS arm64", "cold": 447, "warm": 72}
   ]
 }

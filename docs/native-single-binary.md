@@ -16,34 +16,41 @@ zig run tools/native/dependencies.zig -- setup \
   conformance/protean/native-dependencies.lock.json \
   .protean-native/inputs "$(command -v zig)"
 zig build protean -Doptimize=safe \
-  -Dhoros-source=.protean-native/inputs/horos \
-  -Dkosmos-source=.protean-native/inputs/kosmos \
   -Dsqlite-source=.protean-native/inputs/sqlite
 ```
 
-The stable source tuple is [Horos 8.1.0](https://github.com/tkersey/horos/releases/tag/v8.1.0),
-[Kosmos 9.3.0](https://github.com/tkersey/kosmos/releases/tag/v9.3.0), and SQLite 3.53.4.
+This command runs the packaged core on the compiled tier. To build with the
+same ahead-of-time core selection as the CI product, generate the roots from
+the pinned Kosmos source in a fresh directory. The build uses every root in
+that directory, including any left by previous versions.
+
+```sh
+roots=$(mktemp -d .protean-native/ahead-roots.XXXXXXXX) &&
+ahead=$(node tools/native/ahead_roots.mjs .protean-native/inputs/kosmos "$roots") &&
+zig build protean -Doptimize=safe -Dahead="$ahead" \
+  -Dsqlite-source=.protean-native/inputs/sqlite
+```
+
+The build uses the Horos and Kosmos candidates selected in the source lock and SQLite 3.53.4.
 The [source lock](../conformance/protean/dependencies.lock.json) records the
-exact immutable commits, authenticated GitHub archives, and complete
+exact commits, authenticated archives, and complete
 source/package inventories under `agent-native-source-lock/v2`. Kosmos owns
 its separate optional JS/WASM release descriptor.
 
-The release tags identify the exact source commits authenticated by this lock.
-Setup downloads the pinned archives and authenticates their
-transport bytes and source contents. Extracted source overrides supplied through
-`-Dhoros-source` and `-Dkosmos-source` must match the complete locked inventory.
+Setup accepts the pinned archives and authenticates their
+transport bytes and source contents. Protean checks the selected Kosmos package
+against the lock and imports its Kosmos, Horos and Horos data modules.
 
 Setup performs bounded HTTPS acquisition, authenticates before invoking `tar`
 or `unzip`, rejects links/special source entries, verifies complete source
 inventories, checks SQLite's SHA-256/SHA3 identities and license, and seeds Zig's
-normal package cache from verified Horos source. Append `--offline` to use
+normal package cache from verified Horos and Kosmos sources. Append `--offline` to use
 cached transport bytes only. A mismatched existing input rejects; choose a new
 output directory rather than overwriting a previous pinned build's inputs.
 
-The default native inputs are `.protean-native/inputs/kosmos` and
-`.protean-native/inputs/sqlite`. Explicit `-Dkosmos-source`, `-Dsqlite-source`, and
-`-Dhoros-source` overrides receive the same admission checks. Pure authoring
-consumers can select `-Dnative=false`; they still authenticate Horos.
+The default SQLite input is `.protean-native/inputs/sqlite`. An explicit
+`-Dsqlite-source` receives the same admission checks. Pure authoring consumers
+can select `-Dnative=false` and supply an authenticated `-Dhoros-source`.
 
 For an x86-64 Linux musl product, a downstream dependency can set
 `.@"native-direct" = true` to select Zig’s direct x86-64 backend. The embedding
@@ -63,24 +70,70 @@ supplies an executable name, an environment source, and either:
 - `.application.emitted`: an exact image, application metadata, and type mapping.
 
 The optional `.entry` source replaces the default stdio entry. It receives
-`protean_native`, `environment`, `application_types`, `protean_contracts`, and
-the embedded `native_image`, `native_application` and `native_manifest` modules.
+`protean_native`, `environment`, `application_types`, `protean_contracts`, `protean_launch`
+and the embedded `native_image`, `native_application` and `native_manifest` modules.
+To use the standard runner, pass the generated launch module as the third argument
+to `native.run(types, environment, @import("protean_launch"), init, assets)`.
 The default entry and its protocol remain available when `.entry` is omitted.
 
 A custom host creates `native.Session(Types)` over a stable `tasks.Service(Types)`
 address. The session owns the ordinary worker and publishes its captured result
 through that same service. Call `collect` and `advance`, or `tick`, from the
-serialized owner that admits client operations. A second session is refused;
-the session must finish collecting its worker before `park` or `deinit`, and
-must be released before closing the service. Transport threads may queue inputs
+serialized owner that admits client operations. After a completed `collect`,
+call `advance` or `idleWait(duration)` before blocking. A non-progress result
+from `advance` or `tick` seals staged transitions. `idleWait` seals them, then
+returns when the worker or a preparation, realization or certification job
+signals completion, or when the supplied awake-clock timeout passes. The timeout
+is clamped to between zero and `maxInt(c_int)` milliseconds, so a negative
+duration does not block. A completion signalled since the last `collect` ends
+the wait at once. Custom hosts call `session.barrier()` before reading state
+for a reply, notification, publication or export. In-process scheduling views
+can read the staged state. Discard derived views when the owning Store fences
+or its `validation_epoch` changes on rollback. One session may attach at a time. It must finish
+collecting its worker before `park` or `deinit`, and
+must be released before closing the service. Before reporting idle, the session
+starts any newly queued preparations that fit its worker limit. Detaching
+releases preparation waiters. A subsequent direct `Service.pump` can finish the
+request on the owner and answer pending realization switches. A committed
+switch still delivers its original receipt once.
+
+`park` does not wait for
+certification replays; `verifying()` reports one still running. `deinit` waits
+for running replays and settles them. `stop()` kills and reaps running replays
+first and drops every unsettled verifier result: a probation or adaptive job is
+charged for the lost run and runs again, and a request hold is issued again when
+its task next reaches the gate. Transport threads may queue inputs
 but must not call owner operations concurrently.
+
+After the service closes, call `namespace.close()`. Its `close_status` tag
+records ownership. While `.owned`, the caller retains the namespace and can
+retry close after releasing any live SQLite statements. Once `.released`, all
+resources have been freed. Repeating close returns the recorded result,
+including any barrier failure from an earlier close attempt.
+
+Worker callbacks borrow `Context.tools` for serial use during the callback.
+The first tool run creates the worker's Kosmos Host. Each run releases its preparation
+and resident before returning, including on cancellation or failure. Later runs
+reuse the Host's admitted builtin core until the session releases the worker.
+
+Discovery checks the guest's Horos identity and controller imports. Launch then
+prepares the same image on its Kosmos Host. A service can borrow those roots
+while the launch is live. When controller residual validation or workspace
+inspection requests the launch image under the packaged runtime, the service
+verifies the stored bytes and derives an independent core preparation on that
+Host. Other images and explicitly selected runtimes receive fresh preparations.
+
+`zig build bench-native-startup -Doptimize=safe` measures discovery and service
+construction on a fresh namespace with the adaptive application.
 
 The service's `dispatch_gate` defaults to unrestricted for existing hosts. A
 host with application control policy installs `held` or a `selected` callback
 before driving restored tasks. The callback receives the task and effect
 identity immediately before external acquisition, recovery lookup or placement
 dispatch. It derives current permission from admitted facts under the owner;
-it must not mutate the service or recursively drive it. Refusal preserves
+its inputs, including a staged occurrence identity, are private until dispatch
+commits. The callback must not publish these inputs, mutate the service or
+recursively drive it. Refusal preserves
 pending work. Capture interpretation and pure recovery rederivation do not
 require a new external-dispatch grant. Work dispatched before a restrictive
 admission may still complete and retains its outcome.
@@ -108,16 +161,20 @@ or projected reply actually linked to a selected attempt's retained capture.
 These reads do not require an executable continuation or reinterpret a capture.
 Task pages seek directly from their cursor. Attempt pages use a task-local,
 derived SQLite index, installed during successful writable Service initialization
-after retention validation and recovery. Index installation preserves state format
-22, authoritative rows, task revisions, namespace identity and the sealed logical
+after retention validation and recovery. Index installation preserves the state format,
+authoritative rows, task revisions, namespace identity and the sealed logical
 head. Read-only namespace audits do not install it. Its initial construction reads
 retained records; subsequent page queries avoid traversing unrelated tasks' attempts.
 The caller owns and deinitializes each page or value. Missing capture or usage
 remains missing evidence: request bytes are not input tokens, and an admitted
 inference attempt does not prove a billed call.
 
-`Namespace.audit` opens the original namespace read-only under exclusive
-ownership. It validates native retention and optionally calls historical
+`Namespace.audit` holds the owner lock and reads the WAL through an exclusive
+SQLite connection with query-only mode and checkpoint-on-close disabled. With a
+fully checkpointed database and no WAL, it opens an immutable snapshot through a
+read-only SQLite connection under the same owner lock. Its own checks open the lock,
+identity, seal and database files read-only, so a write-protected checkpointed
+namespace remains auditable. It validates native retention and optionally calls historical
 application decoders on immutable input/result views. It creates no files,
 performs no startup recovery and does not repair a seal gap or hot journal;
 those require recovery by a compatible ordinary owner. Application readability
@@ -136,8 +193,8 @@ input has destination, key and payload fields and its matching result carries
 the typed reply. The checked branch performs one registered notification write;
 other input variants delegate to the ordinary authored function. Installed
 native handlers still own resource binding checks and provider semantics.
-These additions keep persisted format 22: non-transmission evidence uses the
-existing Capture representation, and the session and gate are process-local.
+Non-transmission evidence uses the existing Capture representation, and the
+session and gate are process-local.
 
 `tools/native/emit.zig` runs on the build host and emits the image and ordinary
 contracts together. The shared metadata helper checks their correspondence and
@@ -152,7 +209,6 @@ See `test/consumers/adaptive/build.zig` for a complete downstream recipe:
 protean_root="$PWD"
 cd test/consumers/adaptive
 zig build -Doptimize=safe \
-  -Dkosmos-source="$protean_root/.protean-native/inputs/kosmos" \
   -Dsqlite-source="$protean_root/.protean-native/inputs/sqlite"
 ```
 
@@ -163,6 +219,64 @@ build paths and do not claim to authenticate their enclosing binary. At runtime,
 in `artifact_zig_backend`. Custom entries can obtain the same JSON from
 `discovery.Application.describeBuild`. `licenses` exposes
 the required Protean, Horos, Kosmos, Zig, SQLite, and applicable musl notices.
+
+`describe-build` also reports `kosmos_realization`, the Kosmos realization that
+task services select for the packaged semantic core. It is `core` unless the
+product is built with `-Dkosmos-realization=direct`. One launch can override it
+with `--kosmos-realization core|direct`. The `initialize` result reports the
+realization the launched task service actually selected as `kosmos_realization`,
+or `null` when the launch has no state directory. The selection is not durable
+task identity: relaunching the same executable with another realization keeps
+saved tasks compatible. Programs that run any other interpreter artifact, including a
+rewritten one, always use the semantic core. Only test builds accept `lockstep`,
+through `-Dtest-realization` or an explicit test launch. The selection belongs to
+the launch, not the profile: the launch module's `launch` (module
+`protean_launch`) takes it, resolves the build's default, and returns the roots
+the task service drives with a separate witness that the launcher keeps to
+report the realization and fallbacks. The native module imports only the
+executor, which has no default, launch or witness. Every root turn, including
+admission's first publication, goes through a root handle that chooses
+publication or two-phase driving from facts that are the same on every
+realization: the root's origin and whether the turn was already handed to
+Kosmos. What it returns to the task service, including whether a turn remains
+pending after a step, is the same on every realization.
+
+A program root, one whose image and runtime are the packaged program's, advances
+by publication on every realization, the core included: each owner turn applies the accepted
+control and publishes one cut of at most 256 guest transitions, with its outcome
+and checkpoint, in one Kosmos publication, so a step runs the whole turn. There
+is no base-step preemption inside a guest transition, so no unfinished operation
+outlives the turn. A root's origin follows its image and runtime wherever it is
+started, restored or switched, so a root whose runtime switch committed the
+packaged runtime is a program root at once, as it is after a reload. A selected
+root, whose program or runtime the owner chose otherwise, and a turn already
+handed to Kosmos (an outer capsule restored,
+or a turn retained before it was stepped) are pumped on the core on every
+realization: in base steps to the cut, then published. Base-step slicing,
+outer-capsule suspension of an unfinished operation and the eight-turn resident
+burst apply only to such pumped turns. An outer capsule saved earlier (park,
+eviction, export or placement of an unfinished operation) finishes on the core;
+the root returns home at the first step of its next fresh turn. A retry with
+a certification attempt already in progress or a dropped report still to
+account for continues the original turn. The root keeps that obligation
+until it is resolved, including across abort and recovery.
+Archive import and placement re-observe every application root on the reference engine,
+the packaged semantic core, whatever realization the importing service selected.
+Allocation failure there remains `OutOfMemory`. Every root resident is checked
+when it retires, whether it is replaced by another task, parked, closed or
+finished, and when a reused root first steps or retains its next turn away from
+home. The root declares the core episodes its own core-only calls open
+(retaining an unpublished turn, parking its capsule, switching its runtime),
+and each declaration first checks for a conversion no episode declared; a root
+that has left its realization for the core outside such an episode fails test
+builds with `UndeclaredRealizationFallback`, and product services count it in
+`realization_fallbacks`. Either way the root returns home
+from its current state at the first step of its next fresh turn. The count
+is product-observable: `initialize` reports it when the connection starts and
+`ping` reports its current value, both as a decimal string, or `null` when the
+launch has no state directory. A declared episode ends as soon as the root first
+steps a turn still at home, so a declaration whose core-only call failed before
+converting the resident exempts nothing later.
 
 ## Operate a task
 
@@ -192,17 +306,353 @@ application schemas, capabilities, limits, and current profile. Schema and
 artifact reads are bounded. The small client in `test/support/stdio-client.mts`
 is an external verification caller; it is not installed with the product.
 
-A state directory admits one native owner. SQLite commits, sealed generation,
-frozen resources, task revisions, occurrences, and acquisitions remain durable. A response acquired before restart is interpreted from its
-original bytes rather than dispatched again. Unknown external delivery cannot
-be automatically retried or declared cancelled. Cleanup failure and incomplete
+A state directory admits one native owner. On writable reopen the owner checks
+the namespace identity and accepts a seal matching the database head or its
+immediate parent. Under exclusive locking it checkpoints the committed WAL
+frames into the database with FULL synchronous mode, truncates the WAL and
+syncs it and the directory. On macOS SQLite requests full syncs for the WAL
+and the checkpoint. The owner rewrites and syncs the matching seal and syncs
+its directory entry on creation. It rewrites and syncs the ready marker, removes
+any creation marker and syncs the directory before publishing the head. The
+read-only audit leaves recovery to a writer.
+
+Outputs written outside the namespace, namely promotion generations, checkpoint
+and placement archives and staged placement transfers, use one durability
+primitive for their files and the directories that name them: `F_FULLFSYNC` on
+macOS and `fsync` elsewhere. It runs before the operation that wrote them
+returns and before the namespace records them. A refused `F_FULLFSYNC` follows
+the namespace's rule below; a failed sync fails the operation.
+
+One durable SQLite commit advances the generation by one. The head is the SHA-256 of the domain
+`agent.native.store.batch.v1` followed by a zero byte, the parent head digest,
+the new generation, and the ordered transition labels. The generation and each
+label's byte length are little-endian u64s. Each length precedes its label.
+Placement reports identify the sealed generation at which work was observed.
+Task revisions and event sequences still advance with their logical transitions.
+A sealed capture is interpreted from its original bytes after restart.
+On reopen, a child dispatch recorded as a frozen capture recovers the snapshot
+answer from valid prepared bytes and records a malformed preparation as definitely
+not sent.
+For an unknown child delivery, an operator can send `task.cancel` with an
+`unknown_child` object containing `work_id`, `occurrence_id`, `attempt_id`,
+`execution_revision`, and `control_revision`.
+This cancels the child at that occurrence and retains the attempt's unknown
+delivery status.
+A capture adapter returns CaptureVerdict.accepted with its projection or
+CaptureVerdict.refused for a semantic refusal of the frozen bytes. On refusal
+the owner records the refused attempt. A pending cancellation can then dispose
+that attempt and the raw bytes remain retained. Unavailable context, stale
+consumers, invalid projected reply schemas and adapter errors normally park
+the original capture for retry. If the adapter returns `Busy`, `Capacity`,
+`Closed`, `Constraint`, `AlreadyOpen` or `RecoveryRequired`, the error propagates
+only when the owner's store reported the same error during that projection.
+For example, a local `Busy` parks the capture even if the store reported
+`Capacity`. If the store also reported `Busy`, the returned `Busy` propagates.
+`OutOfMemory`, `StorageUnavailable`, `CorruptState`, `MissingArtifact`,
+`IncompatibleProfile` and `InvalidState` always propagate from either the owner
+or the adapter. Propagated failures leave the capture for the next pump.
+A refused cleanup remains with its controller residual.
+The operator can issue task.dispose with the task, residual, current execution
+and control revisions, occurrence, attempt, client operation ID and an encoded
+reply in the leaf's resume schema. The owner records this operator-supplied
+answer and resumes the original guest cleanup at its pending request. Repeating
+the operation ID returns its receipt. An ordinary advance preserves the refusal.
+Task status and owner-backed ping expose `degraded_durability` if a macOS
+full sync was refused. The `promote export` and `export-checkpoint` results
+declare it too. A full-sync
+writeback error fails the operation. When all opening probes accept full syncs,
+a refused SQLite full sync fails the operation. When an opening probe falls back,
+SQLite uses the namespace fallback, which attempts a device flush after the
+plain sync. If both full syncs are refused, the write fails on a device that
+previously accepted a full sync and otherwise proceeds with declared degraded
+durability. Owner-backed ping also
+reports `certification`: the rewritten-execution counters as decimal strings,
+up to 64 fenced pairs with their mismatch witness, and up to 64 suspect
+subjects with the pair, unchecked revision range and witness that an operator
+needs before disposing of a held request. Unknown
+external delivery cannot be automatically retried or declared cancelled. Cleanup failure and incomplete
 shutdown remain distinct from application failure.
+
+A fence marks every unchecked exposure whose pair Kosmos then reports fenced,
+not only the fenced pair's own: a fence on a root's compiled pair also covers
+that root's ahead-of-time pair. Each exposure keeps its own pair, use and
+unchecked counts under its own key and records the witness of the fence that
+covered it. Once Kosmos lists 65 fences it reports every pair fenced, so every
+unchecked exposure becomes suspect. Fences that arrive with a transferred task,
+an admitted checkpoint or a fence notice follow the same rule: the import writes
+the fence rows, then decides coverage on a fresh Kosmos host that takes the
+namespace's stored fences in store order, so every unchecked exposure those
+fences cover, imported or local, becomes suspect with the witness of the first
+fence that covers it, whether or not its own pair's row is fenced. An import
+writes only the store. A service's live Kosmos host takes fences only from
+committed rows. An import that rolls back leaves every live
+host's fence decisions unchanged, and services that share a namespace decide
+from the same stored set. The CI product includes Kosmos's packaged core
+in its `-Dahead` roots. Selecting `-Doptimize=safe` alone leaves the core on
+the compiled tier.
+
+A task root and a work with an all-zero digest have separate exposure keys.
+Older keys omitted the presence bit and could accumulate uses for both
+subjects. The stored tag alone cannot identify every contributor. A retained
+job or transfer identifies its publication by key and revision. An inherited
+copy keeps the same replay link. Where the old counts leave ownership
+ambiguous, both subjects retain coverage of the unresolved range. This can
+hold both subjects when a fence arrives. It does not establish that both
+published each revision. Subsequent uses have distinct keys.
+
+### Export promoted runtimes
+
+An operator can export the busiest eligible runtimes from a deployment's namespace:
+
+```sh
+protean promote export /absolute/path/to/promotions --offline --state-dir PATH
+```
+
+The destination must lie outside the state directory. Before it creates a
+directory or reserves a generation, the command resolves the destination's
+existing ancestors, following symbolic links and `..` components, and refuses
+with invalid arguments a destination that is the state directory or lies
+beneath it. The command opens the state directory's namespace without creating
+it: when the directory is missing or holds no namespace whose creation finished,
+it exits with status 74 and creates neither the state directory nor the
+destination.
+
+Each settled rewritten publication counts once for its runtime, including a
+publication released after a hold. Eligibility takes at least 1,000 such
+publications across at least two certification owner sessions. Existing
+namespaces start collecting session and usage counts with this version.
+At least one compiled pair must have finished 32 probation comparisons. That
+pair is evidence that Kosmos ran a compiled plan. The owner records a pair's
+executor when Kosmos reports the resident running it, and only a pair recorded
+on the compiled tier counts: probation comparisons of an ahead-of-time pair, or
+of a pair whose executor was never reported, do not qualify a runtime. A fence under any compiler
+or a suspect exposure disqualifies the runtime. At 65 fences Kosmos fences
+every pair. The stored runtime bytes must be available, and the packaged core
+is excluded because the CI product already compiles it ahead of time. Selection takes up to
+four entries by publications since the preceding export, with ties broken by
+ascending SHA-256.
+
+The command prints one JSON line. An empty selection prints `{"entries":[]}`,
+with `"degraded_durability":true` added when a full sync was refused, and
+leaves the destination and watermark untouched. Otherwise `generation`
+is the SHA-256 of the canonical `manifest.json`, `entries` lists artifact
+digests in rank order, and `roots` names the build input. `roots` is an
+absolute path built from the components the command resolved: it drops `.`,
+drops each missing directory together with the `..` that follows it, and keeps
+the spelling of existing components, so it opens the directory the command
+wrote even when the destination names a missing directory and then leaves it,
+as `/srv/absent/../promotions` does. Each generation holds
+`manifest.json` beside `roots/<sha256>.kar`. The manifest names the preceding
+generation and approved root and records the three counts for each entry.
+Only the operator command writes generations.
+
+Selection saves a pending manifest and opens the next counting interval in
+one transaction. That manifest fixes the eligibility and order for the pending
+generation. The command full-syncs the runtime files, the manifest and the
+partial directory, renames it to the generation id, and full-syncs the
+destination and every directory it passed through to reach it from `/`,
+existing or created, before it commits the watermark. Every run syncs that
+whole path, so a rerun also syncs a directory that an interrupted run created
+but stopped before syncing. After interruption, rerun the same command against the same directory.
+It rebuilds an unfinished directory or verifies the existing manifest, file
+set and hashes before committing. Publications settled during recovery count
+toward the next export. Two exporters sharing a destination take turns writing
+it. An operator receiving `Busy` can retry the pending export after the other
+writer finishes. Earlier generations remain available for builds.
+
+A promoted build points `-Dahead` at one generation's `roots`. That directory
+replaces the set of ahead-of-time roots. It omits the packaged core, which
+stays on the compiled tier in this build. The CI product selects the packaged
+core separately. Each derived runtime carries the task program used for its
+own-program proof. Captured turns stay in the deployment. A promoted build
+is for that operator's own deployment, whose 32 clean comparisons provide
+the probation evidence.
+
+A held request belongs to the turn that produced it. A root or controller boot
+uses the task revision. A workspace work or controller residual uses its own
+control revision. A boot, work and residual with the same identifier keep
+separate stages. When an identifier names several of these records, placement
+archive version 6 carries the publishing role with each affected stage.
+Unambiguous stages retain their version 4 or 5 representation.
+
+A resume, message, park or other revision advance before release makes a stage
+stale. So does running the work parked by its hold. The re-executed turn stages
+its own attempt and waits for agreement before sending. An attached session
+can compare a root request asynchronously. Direct comparisons and asynchronous
+runs share the staged attempt's history. A deferred release rechecks the stage
+and current revision and reuses its completed verdict. A turn that stages no
+attempt of its own deletes the stale stage without a comparison.
+A cancelling turn that sends no request deletes any stage of its subject in its
+own commit before its gate, so a fenced gate restarts that turn and a failed
+publication leaves no stage behind.
+A turn retried under the same control revision, after a deferred comparison or
+a crash, compares the original attempt. A fenced pair can never publish again,
+so a retained attempt on a fenced pair is never reinstated: the turn restarts
+from its durable state, and retiring the attempt inside that turn's transaction
+returns any selection it holds and leaves its key to no later turn. A workspace
+turn or start deferred before it saved a stage stays parked only until its next
+advance, which runs it through the gate again, including on the destination of
+a placement move.
+
+Each rewritten pair stays in probation until 32 publications have completed a
+mandatory comparison with agreement or mismatch, or received a matching hold
+comparison. Pending mandatory publications reserve slots until their comparisons
+finish. A service skips a mandatory comparison that another service of the
+namespace is replaying; a comparison found started with no replay running in
+the namespace is charged and run again. Publications continue
+when all prepared program slots are pinned. The next available capture resumes
+probation immediately, even while earlier jobs await comparison. Certification
+buffers at most 64 arrival records per namespace. Larger batches spill
+attempt keys and subject identifiers to private temporary files. The transaction
+that writes each refusal also settles its capture. During probation up to 64
+queued refusals per pair retain evidence. Completing a refusal job frees its
+slot. Outside probation a matching adaptive selection queues the capture.
+Refusals take pair ordinals and have a separate retention allowance.
+
+Attempt keys come from a block of 2^32 sequence numbers that the namespace
+claims durably in its seal file each time it opens, outside the task journal
+and the database. A selection
+therefore never waits for storage: it receives its key inside a transaction and
+after any number of earlier selections in the same step. A flushing barrier
+claims the next block once fewer than 2^31 keys remain, so a step cannot exhaust
+its block. Keys stay ordered because certification jobs are served in key order;
+a restart abandons the unissued remainder.
+
+The namespace records a missed probationary capture or a dropped refusal with
+the pair and its settlement ordinal in the same transaction. The row identifies the task, optional work, revision, outcome,
+obligation, reason and replay estimate. A refused turn's row, like its job, carries
+the revision its publication would have carried. When capture bytes existed, the
+row also retains the attempt key and original byte count. The operator report keeps the
+chronological first-32 counters and reports publications and refusals across the
+entire probation window, including separate compared and omitted counts.
+Later comparisons can complete the 32 captures while the chronological first-32
+coverage still shows its original shortfall. Omitted evidence earns no verdict.
+
+Adaptive certification earns 100 ms of replay CPU per second of eligible task
+wall time. Each task has one account shared by its local services. A stream is
+one task and rewritten pair. Its opportunity gap sets its sampling window and
+idle horizon. Consecutive opportunities within twice the smoothed gap add
+eligible time. A longer pause starts a new cadence. The namespace persists
+eligible time and service at the reserved estimate with stream settlements
+and selections. A funded stream keeps its target and yields to a funded live peer
+that can reach its target at its next opportunity and has received less service
+per observed eligible nanosecond. Each stream uses at least one nanosecond as
+its denominator. Equal ratios favor the lexicographically smaller pair identity.
+When a stream expires, its observation is persisted and removed from the live
+arbiter. Its next observation can recover its cadence within the same account
+lifetime. A new account excludes intervening downtime.
+
+The stream seed and selection count determine prospective sample positions
+before execution. Available credit must cover the greater of the estimate and
+the minimum first slice. Selection seals the attempt key and reserves the
+estimate in the same writer transaction. The task holds that right until surrender, completion,
+or close with an unfunded residual. A target-ready live stream may replace a
+different stream's queued job before its first slice. Arbitration first refunds
+the holder's service estimate. A previously served challenger must still outrank
+the holder after adding its own estimate. An unserved challenger bids at zero.
+The selection transaction records the surrendered job by key, releases its
+evidence and reservation, and debits the new stream. Selection counts retain
+both prospective positions. Once any slice has been issued the job keeps the
+right through retries. Probation jobs keep their existing service priority.
+
+Before running one recorded step, the owner
+seals the worker epoch, slice number, fuel, and full nanosecond charge. The worker
+executes in a fresh instance of the native executable. Its soft process CPU
+limit rounds the CPU grant up to whole seconds. Its hard limit is at most one
+second higher. Neither limit exceeds the corresponding inherited limit.
+The first grant reserves 1.5 seconds. The owner keeps one
+second for kernel accounting granularity, deducts measured setup CPU, and arms
+the worker's profiling timer with the remaining execution allowance rounded down
+to microseconds.
+Exhaustion retains the preceding cursor
+and doubles the grant required for the same step. A kill at a CPU limit the
+worker inherited below its grant closes the job as incomplete with reason
+`capture`, since a doubled grant cannot raise that limit.
+
+The host must be able to wait for replay workers and account for their CPU
+time. When the host ignores `SIGCHLD` or sets `SA_NOCLDWAIT`, the runtime
+leaves that choice intact and reports an operational failure before launching a
+worker. Replays cannot run until the host can reap its children.
+
+A background mandatory comparison, for a probation or a request hold, replays
+the whole capture under a 600-second CPU limit and a wall-clock watchdog of four
+limits. One rule decides what follows each replay, from its outcome and the
+run history the namespace keeps for its key. A verdict settles the comparison.
+Exhaustion doubles the CPU limit for the next run and a watchdog kill doubles
+the next watchdog, while that limit can still grow; otherwise the comparison
+closes as incomplete. A kill at a CPU limit the replay inherited below its grant
+closes the comparison as incomplete at once, since a wider grant cannot raise
+it. An operational failure runs the replay again, and the third consecutive
+operational failure for one key closes the comparison as incomplete with reason
+`capture`; any other outcome resets that count. A probation's next run waits
+for the fairness floor's next due turn, so an idle session does not start it
+again at once, and later probations are served meanwhile. A request hold's
+verdict or final incomplete stays with the staged request until the request
+is consumed or superseded. All services in the namespace share that decision.
+After any other outcome the task retries the hold when it next reaches the
+gate, using the updated limits. A released hold reports the sum of the CPU
+and wall times of its runs, excluding the waits between runs. The run history
+lives in memory, so it starts again when the namespace reopens. A stopped
+replay leaves the history unchanged.
+
+The owner reconciles the child's user and system CPU from `wait4` together with
+the parent thread CPU used to load the replay inputs, exchange the result and
+store the cursor. An operational failure keeps the evidence and last settled
+cursor for another slice. Losing settlement burns the entire grant. Probation
+and request holds draw on separate mandatory allocations.
+
+The worker starts with the launching thread's signal mask and with default
+actions for the signals the daemon catches, so an interrupt, hang-up or
+termination signal sent to the daemon's process group also ends the worker
+unless the environment ignores that signal. Its channel is close-on-exec before
+any other launch can fork: Linux creates it close-on-exec, and macOS creates
+launch descriptors and forks under one process-wide launch lock that replay,
+placement and helper launches share. No replay worker, placement peer or
+helper process inherits another launch's channel. The worker's standard output
+is `/dev/null`; it keeps the daemon's standard error.
+
+At startup the executable records the device and inode of its running image.
+Linux checks the bound file's device and inode before launch. For the running
+product it executes `/proc/self/exe`, which identifies the forked child's own
+image across package upgrades. An explicitly bound ordinary path executes through
+the verified file descriptor.
+On macOS the owner obtains the running Mach-O image's identity from its memory
+mapping. Each launch checks the resolved path, starts the new image suspended,
+and compares its kernel-reported executable mappings with the bound file before
+resuming the worker or sending replay inputs. When the bound path already names
+another file, the child exits with status 125. A replaced image settles as
+incomplete with reason `origin`.
+
+Freezing controller placement escrows the task ledger and selected replay
+in the source transaction. Its signed offer binds the budget, evidence and
+saved cursor. Acceptance restores that right at the destination. Aborting an
+unsent offer or accepting a signed refusal restores it at the source. Work-only moves, offline copies and legacy
+offers without escrow carry no spending authority. Disconnected time earns
+no credit. The controller owner can continue its selected comparison while
+workspace execution runs on a different site. An older ledger whose recorded
+spend already exceeds its earnings keeps the historical charge. Controller
+freeze refuses that account until earnings cover its spend and reservations.
+A closed overdrawn account remains at the original site.
+
+When controller activation copies a pending publication to another work
+record, the signed offer carries a link for each copy and the range of
+unchecked revisions that would remain there after agreement. A credited
+agreement clears that publication on every linked record. Other revisions
+remain unchecked, even when their revision numbers coincide. Older offers
+without these links leave the copies unchecked.
 
 SQLite uses its system allocator and filesystem capacity; Protean imposes no
 namespace byte quota or fixed SQLite heap. The linked library's actual BLOB
 limit is queried at admission. A storage failure during capture publication
 fences the owner; reopening retains unknown delivery and cannot reissue the
-external call. No finite reserve promises publication of an unknown-size reply.
+external call. A fenced owner's database connection reads and rolls back but
+writes and commits nothing. A fence closes adapter hand-off first, then writes
+into the seal file, bound to the sealed head, the attempts it authorised but
+never handed to an adapter and a committed dispatch whose seal failed, with no
+write per send. The next open of that head records up to 64 such attempts as
+definitely not sent. An attempt already handed, a process
+that dies before its fence, and a fence whose record cannot be written reopen
+as unknown delivery. No finite reserve promises publication of an unknown-size reply.
 
 Opening a task service, importing, and exporting reconstruct the retained
 dependency graph from canonical task, record, event, and operation bodies and
@@ -259,8 +709,36 @@ survives into provider I/O; the subsequent publication transaction independently
 checks integrity under its writer lock. Generic readers use the same read-view
 interface and continue to validate the complete context on every call.
 
-The task owner rotates among eligible tasks, with one resident and one physical
-worker. A held leaf does not prevent another task's pure steps, questions, inbox,
+The task owner rotates among eligible tasks with one physical worker and at most
+32 live residents, one per subject. Moving to another subject keeps a work's
+resident live; its outer operation is already durable from its suspension and
+must still match when the work runs again. A live root, residual or preparation
+resident is retired as before, which saves its outer operation and observes its
+realization. When the table is full, the least recently run work without an open
+attempt is retired and reopens from durable state on its next turn. The owner also keeps up to
+16 admitted runtimes keyed by artifact identity, so subjects on the same runtime
+share one admission.
+
+`work.realize` and `work.realize_controller` switch runtimes off the owner. The
+owner checks the command, parks the subject's live resident to an outer capsule,
+and gives a job that capsule, the guest image, both runtimes and the owner's
+certifier and fences. The job restores the capsule on a Host of its own, builds
+the target's plan in the shared table and realizes; its switch callback becomes a
+message to the owner. The owner checks the command again, together with the
+subject's stored state and its fences; if any of them changed since the job
+started it rejects the switch and the command runs again, otherwise it commits.
+The issuing subject waits and the switched subject takes no turn meanwhile;
+other subjects keep running. After a commit the subject reopens from its
+committed checkpoint on the new runtime, never from the switch capsule, so its
+next turn is armed for certification. Shutdown closes the switch mailbox under its
+lock, answers every queued switch rejected and abandons the jobs still running
+without waiting for them; a switch sent after that is rejected without waiting.
+An abandoned job finishes on its own thread over its own copies of the inputs and
+frees itself; nothing it did is committed, so its command runs again when it is
+next issued, after the namespace reopens. Without a session the job runs on the
+owner thread.
+
+A held leaf does not prevent another task's pure steps, questions, inbox,
 saved replies, or legal cancellation. A ready leaf waits for the worker without
 preparing or charging another attempt. Callbacks bind the task, occurrence,
 attempt, and owner epoch. Owned tasks use the supplied allocator; there is no
@@ -272,6 +750,12 @@ new admissions append behind existing continuations. With a fixed set of `N`
 continuously eligible tasks and continued host pumping, a task has at most `N-1`
 peer transitions ahead of its next turn. A drive executes at most 256 Kosmos
 steps; storage, restoration and adapter work do not have a wall-clock deadline.
+A pumped turn (a selected root's, or one already handed to Kosmos) pumps at most
+65,536 base steps per owner pump on every realization, and its resident keeps at
+most eight bounded turns before a queued peer runs. A program root's turn is one
+published cut on every realization, the core included, and the next peer runs at
+the following pump. Every turn of a work on an approved source root is a pumped
+turn: its first turn and the turns that `advance`, a cancel or a reply begin.
 The deterministic native fixture checks both initial yielders reach execution
 revision 1 in two pumps and a newcomer cannot overtake queued continuations.
 With one acquisition held and six peers admitted, its 35-pump observation window
@@ -336,6 +820,74 @@ and replay with the task's retained accounting. Reading them does not dispatch
 work or enforce a spending limit, and they do not report prices or a complete
 bill for remote execution.
 
+A refusal while a turn's attempt is open does not stop the host. The refusal
+can come from Kosmos at any call the turn makes while its attempt is open, or
+from the owner at its cut. The owner counts it on the subject's own turn row
+(the root operation, which the first refusal creates if absent, the residual or
+work record, or the controller succession for a controller boot), per premise
+digest: the executable (with the Kosmos it links), profile, and the runtime of
+the subject's own turn (for the root, the controller runtime and realization
+revision). For transient refusals (`OutOfMemory`, `Busy`, `RegistryFull`),
+the owner waits 100 ms after the first refusal and 200 ms after the second.
+The third refusal blocks the subject. This pattern repeats every three
+refusals until the eight-refusal limit. A process restart drops the pending
+deadline. The refusal count survives both restart and resume, so a second
+refusal after a resume still incurs a 200 ms wait. A transient refusal takes
+no pair ordinal. After a transient refusal, every turn, the controller boot
+included, retries from its last committed state, under that state's key when it
+holds one; a turn that has begun advancing re-runs at most the slice since its
+last suspend. `OutOfMemory` or `Capacity` while an attempt is open drops its
+evidence and retries the call once in process, before the first of those three
+tries. The dropped capture's key and size survive suspension, including a
+restart without a pair. A paired publication or a refusal that settles the
+attempt records them. A base publication without a pair takes no pair ordinal
+and ends the turn without a report. A retry that re-adopts the committed
+record under the dropped key, or that runs under a new key because the dropped
+key was never committed, captures again what was dropped, and nothing is
+recorded. Every driver end (retire, discard, close or lose) first marks the
+driver ended. It then surrenders a key the driver holds unless a committed row
+holds it, releases the program, and tears down the resident. If a step fails,
+the driver stays lost and keeps its key and resident, the end is retried, and
+the namespace is fenced while the resident remains. A refusal is recorded in
+the same commit that removes its key from the turn's row. If that commit fails
+with a settlement outstanding, the namespace is fenced. Restart restores the
+previous committed turn. A non-transient refusal blocks the subject, as does
+the third, sixth or eighth transient refusal. The `blocked` event carries
+`error`, `class` and `count`. The subject parks with
+`publication_refused` unless a work's `request_cut` preserves its certification
+hold. In that case the work keeps its blocker and the refusal belongs to the
+work, leaving any root hold intact. While a refused root turn or controller boot
+blocks the task, `task.status` returns `refusal` with `error`, `class`, `count`
+and `reason`. Under unchanged premises, while the turn's certified pair is not
+fenced, `task.resume` then fails with `PublicationRefused` (-32012, the same
+`refusal` in its data) after a non-transient refusal, after 8 refusals, or at
+the reopen that reaches the limit. Its recovery is `cancel_or_change_premises`,
+or `change_premises` when a cancel of that subject would be refused. A work or
+residual `advance` is rejected with `PublicationRefused`, and a later commit
+clears the blocker. Each resume of a root, residual or work turn in flight,
+and each cancel of a root turn in flight, counts a reopen. A preparing boot
+starts counting resumes only once it carries a refusal. The eighth
+blocks it with class `unclassified`. A suspension resets the count only when
+its capsule advances beyond the turn's recorded position. The outer revision
+must increase. If the position names a capsule, the provenance must also
+match and the guest revision must not decrease. Replaying earlier slices
+after a restart keeps the count. A refused boot restarts from scratch, so
+each subsequent reopen counts until the boot ends. A cancel
+ends a root, residual or work turn that carries a refusal, including the cancel
+the owner issues to a residual when its task is cancelled. Its attempt key is
+decided, its commit advances the turn's execution revision, and the
+cancellation runs from the last committed checkpoint. A cancel is refused when
+the refused turn is itself a cancel; an owner-issued cancel refused this way is
+recorded once, as a task transition that advances the task's revision, and not
+retried until the residual or its premises change. Committing or abandoning
+the turn clears its record, as does a cancel that ends it. A denial or restart
+that preserves the turn keeps its record. A change of premises or a fence can
+lift the refusal without ending the turn. A refusal of task
+admission or work start fails that request with the refusal's `error`, `class`
+and `reason`, and blocks no row. A controller boot retries transient refusals
+as above and fails its succession with the reason on any other refusal. A guest
+that loops is not refused; it keeps running.
+
 Orderly shutdown discloses every owned recovery task in order through bounded
 `server.recovery` notifications followed by one `server.closed` notification.
 Each carries `mode`, `disposition`, and a `recovery_tasks` page; concatenate the
@@ -344,6 +896,14 @@ only `server.closed`. Pages contain at most the advertised `recovery_task_page`
 IDs and advance only after entering the output queue. Frame limits, backpressure,
 and the existing shutdown delivery deadline remain physical transport boundaries;
 they do not limit retained task count or remove durable recovery records.
+Parking does not wait for certification replays. After `server.closed` the
+stdio host stays up while a replay worker runs, until the shutdown delivery
+deadline; it then kills and reaps the worker and exits. The `run`, `resume`,
+`respond` and `cancel` commands wait for their replays at most 5 seconds from an
+interrupt, or from parking when there was none, and then stop them the same way.
+A stopped probation or adaptive job is charged for the lost run and runs again
+after restart; a stopped request hold is issued again when its task next reaches
+the gate.
 
 ### Explicit recovery
 
@@ -415,7 +975,7 @@ during archive admission and cold retention audit.
 
 ## Saved state and portability
 
-Application 9.0.0 starts in a new namespace with state format 22, adaptive invocation
+Application 9.0.0 starts in a new namespace with state format 35, adaptive invocation
 v13, context v8, and output v5. Existing tasks keep their original namespace,
 image, and exact executable. They are continued by that executable; this feature
 does not migrate or transplant their continuations. Do not delete old state as
@@ -430,7 +990,9 @@ node tools/native/install.mjs zig-out/bin/protean "$HOME/.local"
 ```
 
 CI does not publish product archives; install an executable you built from a
-checkout of the qualified commit.
+checkout of the qualified commit. Use the `-Dahead` recipe above for the CI
+product's core selection. A build from the same commit can use a different
+tier and have a different executable identity.
 
 Its JSON output names `previous` and `current` executable paths. Keep the previous
 path with the corresponding state-directory location, and use it for the old
@@ -457,8 +1019,17 @@ Unknown delivery and uninterpreted captures can be archived, including captures
 whose response framing fails interpretation. Import keeps these tasks parked,
 preserves recovery receipts and the original private evidence, and does not
 invoke an adapter. A captured response still needs its original interpretation
-before reply settlement; an unknown attempt still needs explicit reconciliation.
+before reply settlement, or a cancellation that disposes it after its adapter
+refuses it; an unknown attempt still needs explicit reconciliation.
 Export refuses an occurrence with an active environmental dispatch.
+The archive lists every subject of the task that holds a request stage. Export
+refuses a stage whose subject is not parked under a certification hold; a
+root's newest blocked event decides whether it is. A refusal published with
+blocked work or a blocked residual in the same revision belongs to that child.
+An owner cleanup refusal names its residual directly. Neither changes the
+root's hold, and both can occur after root completion. Import marks exactly the
+listed stages unavailable, so those subjects stay held, and refuses a listed
+stage whose subject is not held.
 
 Authenticated placement transfers work and controller custody through signed
 offers and decisions. Runtime selection, canonical guest cuts and exact outer
@@ -472,7 +1043,10 @@ Zig 0.17.1. Use native macOS checks for local feedback on Apple silicon; do not
 reproduce required Linux CI through Rosetta, QEMU, or an emulated local container.
 Cross-compilation and local emulation do not substitute for the Linux CI result.
 Preserve execution tracing, user/mount/PID isolation, every required assertion,
-and the 600-second limit for each qualification run and the complete workflow.
+the 600-second limit for each local qualification lane, and CI's 900-second
+ordinary build stage and 600-second run stage. The LLVM product build has
+a separate 1,500-second limit. The AOT promotion proof has 5,400 seconds
+to build and 600 seconds to run.
 
 `check-protean` checks reusable authoring, compile-time rejections, and independent
 wire fixtures. `check-native` checks native owners plus the adaptive and HTTPS
@@ -483,11 +1057,15 @@ construction/reuse, and independently altered archives. No paid model calls run.
 Required verification is the essential set run by `zig build qualify`. It
 includes TigerStyle, `check-protean` and `check-native-https`, the packaged
 product's smoke and placement checks, and the direct x86-64 product on Linux. An
-independent downstream build must match the product's identity. CI runs those
-groups in four parallel hosted lanes and every lane builds from source; see
-[CI](../.github/CI.md). `check-native`, `check-native-owner`, the workspace
-suites, `check-workspace-semantics` and `check-recurrence-driver` remain
-diagnostics. They do not gate a candidate.
+independent downstream build must match the product's identity. The realization
+groups run the native owner, adaptive and crash-recovery suites with
+`-Dtest-realization=direct` and `lockstep`, and the product's placement check
+launched on `direct`. CI builds each product and test executable once in its
+build stage and runs the downloaded builds in its run stage; see
+[CI](../.github/CI.md). On the core default,
+`check-native`, `check-native-owner`, the workspace suites,
+`check-workspace-semantics` and `check-recurrence-driver` remain diagnostics.
+They do not gate a candidate.
 
 `check-native-recovery-crash`, included in `check-native`, kills the owner process
 at 16 original-acquisition and receipt-lookup boundaries. Two fresh processes

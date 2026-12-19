@@ -4,6 +4,7 @@ const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const workspace = @import("../workspace_state.zig");
 const task_types = @import("types.zig");
+const turn_verdict = @import("turn_verdict.zig");
 const Admission = task_types.Admission;
 const cancelDigest = task_types.cancelDigest;
 const operation = task_types.operation;
@@ -20,6 +21,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Recovery = @import("work_recovery.zig").Operations(Types, Self);
         const Execution = @import("workspace_execution.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
+        const Refusals = turn_verdict.Operations(Types, Self);
         const ArrayList = std.ArrayList;
         const appendControllerResiduals = Recovery.appendControllerResiduals;
         const associatedWorkDisposed = Tasks.associatedWorkDisposed;
@@ -42,6 +44,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceIds = Recovery.workspaceIds;
         const workspaceRunnable = Execution.workspaceRunnable;
         const workspaceWork = Programs.workspaceWork;
+        fn retainProgress(
+            self: *Self,
+            a: std.mem.Allocator,
+            id: state.TaskId,
+            method: state.Method,
+        ) !bool {
+            const active = self.active orelse return false;
+            if (active.root_control == null or !same(&active.task, &id)) return false;
+            if (active.subject != .root and
+                !(method == .@"resume" and active.subject == .residual)) return false;
+            if (!active.advanced and active.outer_operation != null) return false;
+            if (try Lifecycle.retainActive(self, a)) return true;
+            self.active.?.advanced = false;
+            return false;
+        }
+
         pub fn requestCancel(
             self: *Self,
             a: std.mem.Allocator,
@@ -55,37 +73,36 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const request = try cancelDigest(a, task_id, .{ .bytes = reason });
             if (try replay(self, a, id, request)) |prior| return prior;
             try requireCustody(self, a, task_id, null);
+            _ = try retainProgress(self, a, task_id, .cancel);
             var decoded = try task(self, a, task_id);
             defer decoded.deinit();
             var value = decoded.value;
-            const previous = value.revision;
             const needs_cancellation =
                 !value.terminal() or !try associatedWorkDisposed(self, a, task_id);
-            const queue_root = self.work == null or
-                self.work.?.subject_work != null or
-                self.work.?.subject_residual != null or
-                !same(&self.work.?.task, &task_id);
+            const queue_root = self.attempts.find(.{ .task = task_id }) == null;
             const executable = compatible: {
                 compatible(self, value) catch |err| switch (err) {
                     error.IncompatibleProfile => break :compatible false,
                 };
                 break :compatible true;
             };
+            var root = if (executable and !value.terminal())
+                try Refusals.reopenRoot(self, a, &value, true)
+            else
+                null;
+            defer if (root) |*held| held.deinit();
+            const previous = value.revision;
             var cleanup: ArrayList(workspace.Subject) = .empty;
             defer cleanup.deinit(a);
-            if (needs_cancellation) {
-                try ensureOwnershipCapacity(self, task_id);
-            }
-            if (needs_cancellation and executable) try cancellationCleanup(
-                self,
-                a,
-                task_id,
-                queue_root,
-                &cleanup,
-            );
+            if (needs_cancellation) try ensureOwnershipCapacity(self, task_id);
+            if (needs_cancellation and executable)
+                try cancellationCleanup(self, a, task_id, queue_root, &cleanup);
             try applyCancellation(&value, reason, needs_cancellation, executable, queue_root);
             try store(self).begin();
             defer store(self).rollback();
+            if (root) |*held| try Refusals.cancelRoot(self, a, &value, &held.value);
+            if (self.certifier) |owner|
+                try @import("request_stage.zig").retireStarts(owner, task_id, .stop);
             try event(self, &value, .cancellation_requested, "{}");
             const admitted = try receipt(
                 self,
@@ -99,6 +116,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 null,
             );
             try persistScheduled(self, a, value, previous, "task.cancel", .preserve, cleanup.items);
+            if (value.controller_succession != null or (root != null and root.?.value.cut == null))
+                Scheduling.unpace(self, .{ .task = task_id });
             return applyPublishedCancellation(
                 self,
                 a,
@@ -118,14 +137,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Admission {
             // The receipt now survives retries. If applying its cancellation
             // fails, only restart recovery may resume this owner's work.
-            errdefer store(self).fence();
+            errdefer self.namespace.fence();
+            self.preparations.cancelTaskWaits(task_id);
+            if (self.certifier) |owner| owner.clearWaiting(task_id);
             // Cancellation intent survives a different launch configuration,
             // but it grants no authority to run the root or retained cleanup.
             if (needs_cancellation and !executable) {
                 claim(self, task_id);
                 return admitted;
             }
-            if (self.work) |*work| if (same(&work.task, &task_id)) {
+            for (self.attempts.items.items) |*work| if (same(&work.task, &task_id)) {
                 work.cancel_requested = true;
             };
             // A new cancellation can also interrupt admitted recovery before
@@ -179,8 +200,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.*.schedule = .parked;
             } else if (executable) {
                 if (value.*.blocker == .incompatible_profile) value.*.blocker = null;
+                if (!value.terminal() and value.blocker == .publication_refused)
+                    value.blocker = null;
                 if (!value.*.terminal() and queue_root) value.*.schedule = .queued;
             }
+        }
+        fn recoveryInFlight(self: *const Self, task_id: state.TaskId, id: state.Digest) bool {
+            for (self.attempts.items.items) |work| if (same(&work.task, &task_id)) {
+                if (work.recovery) |recovery| if (same(&recovery.id, &id)) return true;
+            };
+            return false;
         }
         fn interruptQueuedRecoveries(
             self: *Self,
@@ -199,13 +228,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var item = try decodeOwned(state.Reconciliation, a, try query.bytes(0));
                 defer item.deinit();
                 if (item.value.outcome != .pending) continue;
-                if (self.work) |work| if (std.meta.eql(
-                    work.task,
-                    task_id,
-                )) if (work.recovery) |recovery| if (std.meta.eql(
-                    recovery.id,
-                    item.value.id,
-                )) continue;
+                if (recoveryInFlight(self, task_id, item.value.id)) continue;
                 try pending_ids.append(a, item.value.id);
             }
             for (pending_ids.items) |id| {
@@ -254,24 +277,32 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try compatible(self, value);
             if (value.revision != expected) return error.StaleRevision;
             if (value.terminal()) return error.TerminalTask;
+            try Execution.flushTurns(self, a, &value);
+            if (try retainProgress(self, a, task_id, .@"resume")) return error.StaleRevision;
+            try Refusals.gateResume(self, a, &value);
+            var reopened = try Refusals.reopenTask(self, a, &value);
+            defer reopened.deinit(a);
             try ensureOwnershipCapacity(self, task_id);
             const rearmed = try resumedOccurrence(self, a, value);
             const children = try workspaceIds(self, a, task_id);
             defer a.free(children);
-            var eligible: ArrayList(workspace.Subject) = .empty;
-            defer eligible.deinit(a);
-            try eligible.append(a, .{ .task = task_id });
+            var ready: ArrayList(workspace.Subject) = .empty;
+            defer ready.deinit(a);
+            try ready.append(a, .{ .task = task_id });
+            var turns: usize = 0;
             for (children) |child_id| {
                 var child = try workspaceWork(self, a, task_id, child_id);
                 defer child.deinit();
-                if (try workspaceRunnable(
-                    self,
-                    a,
-                    value,
-                    child.value,
-                )) try eligible.append(a, .{ .task = task_id, .work = child_id });
+                if (try workspaceRunnable(self, a, value, child.value)) {
+                    try ready.append(a, .{ .task = task_id, .work = child_id });
+                } else if (!turn_verdict.parkedRetry(child.value) or
+                    !try hasLocalCustody(self, a, task_id, child_id)) continue;
+                children[turns] = child_id;
+                turns += 1;
             }
-            try appendControllerResiduals(self, a, task_id, &eligible);
+            try appendControllerResiduals(self, a, task_id, &ready);
+            for (ready.items[1..]) |child| try Refusals.liftSubject(self, a, &value, child);
+            const previous = value.revision;
             value.revision = try std.math.add(u64, value.revision, 1);
             value.schedule = .queued;
             value.blocker = null;
@@ -284,18 +315,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 task_id,
                 pending,
             );
-            try event(self, &value, .resumed, "{}");
+            try Refusals.reopenTurns(self, a, &value, &reopened, children[0..turns], &ready);
             const admitted =
                 try receipt(self, a, .@"resume", id, request, value, .resumed, null, null);
-            try persistScheduled(
-                self,
-                a,
-                value,
-                expected,
-                "task.resume",
-                .preserve,
-                eligible.items,
-            );
+            try persistScheduled(self, a, value, previous, "task.resume", .preserve, ready.items);
+            for (reopened.retired.items) |removed| {
+                Scheduling.unpace(self, removed.subject);
+                if (removed.blocked) Scheduling.subjectRemove(self, removed.subject);
+            }
             claim(self, task_id);
             return admitted;
         }

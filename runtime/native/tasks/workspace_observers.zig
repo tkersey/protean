@@ -1,9 +1,9 @@
 const std = @import("std");
 const contracts = @import("protean_contracts");
+const evaluator = @import("protean_evaluator");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const kosmos = @import("kosmos");
 const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
@@ -413,7 +413,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(operation_id);
             _ = workspaceObserve(self, a, operation_id, work.task, selection) catch |err| {
                 const diagnostic: @FieldType(workspace.Observer.Incomplete, "diagnostic") =
-                    switch (err) {
+                    switch (@import("kosmos").Scope.code(err)) {
                         error.InvalidDisclosure => .invalid_disclosure,
                         error.OuterCutUnavailable => .outer_cut_unavailable,
                         else => return err,
@@ -440,9 +440,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             revision: u64,
             diagnostic: @FieldType(workspace.Observer.Incomplete, "diagnostic"),
         ) !Step {
-            var prepared = try inspectionRuntime(self, a, source);
-            defer prepared.deinit();
-            const code = try prepared.runtime.encode(a);
+            const code = try Inspection.inspectionCode(self, a, source);
             defer a.free(code);
             var pending: ?contracts.Decoded(occurrence.Occurrence) = null;
             defer if (pending) |*value| value.deinit();
@@ -593,11 +591,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             source: workspace.WorkObservation,
         ) !void {
             const incomplete = observer.incomplete.?;
-            var prepared = try inspectionRuntime(self, a, source.work);
-            defer prepared.deinit();
+            const host = self.recordingHost();
+            const prepared = try inspectionRuntime(self, a, source.work);
+            defer task_types.releasePrepared(host, prepared);
             const code = try store(self).object(a, incomplete.runtime_code, null);
             defer a.free(code);
-            if (!std.meta.eql(prepared.runtime.identity, incomplete.runtime_code.digest))
+            const identity = try task_types.preparedIdentity(host, prepared);
+            if (!contracts.eql(identity, incomplete.runtime_code.digest))
                 return error.InvalidArchive;
             if (incomplete.diagnostic == .outer_cut_unavailable) {
                 if (observer.selection.source.level != .outer_execution or
@@ -606,7 +606,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (source.work.runtime_capsule) |ref| {
                     const bytes = try store(self).object(a, ref, null);
                     defer a.free(bytes);
-                    var capsule = try kosmos.RuntimeCapsule.read(a, bytes);
+                    var capsule = try task_types.readCapsule(a, bytes);
                     defer capsule.deinit();
                     if (capsule.value.record.kind != .guest_cut) return error.InvalidArchive;
                 }
@@ -618,7 +618,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .nodes = observer.selection.source.nodes,
                 .disclosure = observer.selection.source.disclosure,
                 .runtime_code = incomplete.runtime_code,
-            }) catch |err| switch (err) {
+            }) catch |err| switch (@import("kosmos").Scope.code(err)) {
                 error.InvalidDisclosure => return,
                 else => return err,
             };
@@ -991,7 +991,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             value: *workspace.Work,
-        ) !void {
+        ) !?evaluator.Driver.Refused {
             var parent = try self.task(a, value.task);
             defer parent.deinit();
             if (parent.value.observer_heads.items.len != 0)
@@ -1002,16 +1002,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const observer = work.value.observer orelse return error.CorruptState;
                 if (!activeObserver(self, work.value)) return error.CorruptState;
                 if (observer.selection.source.level != .outer_execution or
-                    !std.meta.eql(observer.source_work, value.id)) continue;
-                const driver = self.active.?.driver;
-                const capsule = try driver.retainCapsule(runtimeProvenance(value.*));
-                const code = try driver.runtimeBytes(a);
+                    !contracts.eql(observer.source_work, value.id)) continue;
+                const driver = self.active.?.driver.work;
+                const capsule = switch (try driver.retainCapsule(runtimeProvenance(value.*))) {
+                    .ok => |bytes| bytes,
+                    .refused => |why| return why,
+                };
+                const code = switch (try driver.runtimeBytes(a)) {
+                    .ok => |bytes| bytes,
+                    .refused => |why| return why,
+                };
                 defer a.free(code);
                 _ = try store(self).putObject(code);
                 value.runtime_capsule = try store(self).putObject(capsule);
                 value.runtime_dependencies = .{ .items = try capsuleDependencies(a, capsule) };
-                return;
+                return null;
             }
+            return null;
         }
         fn workspaceObserverSource(
             self: *Self,

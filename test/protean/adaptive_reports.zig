@@ -2,6 +2,7 @@ const std = @import("std");
 const horos = @import("horos");
 const protean = @import("protean");
 const kosmos = @import("kosmos");
+const kosmos_invocation = @import("invocation.zig");
 const report = @import("adaptive_report");
 const t = @import("adaptive_types");
 const contracts = protean.contracts;
@@ -37,7 +38,7 @@ test "authored report validation preserves multi-citation support and exact reje
         }
         const args = try contracts.encodeOwned(report.Input, a, input);
         defer a.free(args);
-        var output = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+        var output = try kosmos_invocation.invoke(a, .{ .image = image, .instance = .{
             .initial_args = args,
         } });
         defer output.deinit();
@@ -149,9 +150,9 @@ fn reportImage(a: std.mem.Allocator) ![]u8 {
     try protean.admission.verify(a, module, &registry);
     var compiled = try horos.program.compile(a, module);
     defer compiled.deinit();
-    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.program));
+    const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.image()));
     errdefer a.free(image);
-    _ = try compiled.encode(a, image);
+    _ = try horos.data.program_image.encode(a, compiled.image(), image);
     return image;
 }
 

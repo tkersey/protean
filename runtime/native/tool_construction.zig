@@ -6,7 +6,7 @@ const kosmos = @import("kosmos");
 const contracts = @import("protean_contracts");
 const json = @import("json.zig");
 const values = @import("values.zig");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 
 const wire = contracts.tool_construction;
 pub const Name = wire.Name;
@@ -18,6 +18,37 @@ pub const Interface = wire.Interface;
 pub const Built = wire.Built;
 pub const Program = wire.Program;
 pub const Input = wire.Input;
+
+pub const WorkerTools = struct {
+    allocator: std.mem.Allocator,
+    host: ?*kosmos.PackageHost = null,
+
+    pub fn runner(self: *WorkerTools) *Runner {
+        return @ptrCast(self);
+    }
+
+    pub fn deinit(self: *WorkerTools) !void {
+        if (self.host) |host| try kosmos.recordingHost(host).destroy();
+        self.host = null;
+    }
+
+    fn getHost(self: *WorkerTools) !*kosmos.Host {
+        if (self.host) |held| return kosmos.recordingHost(held);
+        const issued = try kosmos.Host.create(self.allocator, .{
+            .prepared = 1,
+            .resident = 1,
+            .runtime = 0,
+        });
+        self.host = issued.package();
+        return issued;
+    }
+};
+
+pub const Runner = opaque {
+    fn owner(self: *Runner) *WorkerTools {
+        return @ptrCast(@alignCast(self));
+    }
+};
 
 fn same(left: []const u8, right: []const u8) bool {
     return std.mem.eql(u8, left, right);
@@ -54,6 +85,7 @@ pub fn construct(
 /// Re-admit the derivation and compare it to the exact retained program. Linking
 /// is validation here: execution still receives the originally referenced bytes.
 pub fn execute(
+    runner: *Runner,
     output: std.mem.Allocator,
     scratch: std.mem.Allocator,
     cancellation: ?*const std.atomic.Value(bool),
@@ -82,7 +114,15 @@ pub fn execute(
             derived.interface.failure.bytes,
             program.built.interface.failure.bytes,
         )) return error.InvalidDerivation;
-    return run(output, scratch, cancellation, program.built, input.schema.bytes, input.value.bytes);
+    return run(
+        runner,
+        output,
+        scratch,
+        cancellation,
+        program.built,
+        input.schema.bytes,
+        input.value.bytes,
+    );
 }
 
 /// The caller supplies an already task-admitted catalog, never model bytes.
@@ -224,9 +264,9 @@ pub fn build(
     }, .{});
     defer linked.deinit();
     const interface = try interfaceOf(a, linked.program);
-    const length = try data.program_image.encodedLength(linked.program);
+    const length = try data.program_image.encodedLength(linked.image());
     const bytes = try a.alloc(u8, length);
-    _ = try linked.encode(a, bytes);
+    _ = try data.program_image.encode(a, linked.image(), bytes);
     const image_copy = try output.dupe(u8, bytes);
     errdefer output.free(image_copy);
     const input_copy = try output.dupe(u8, interface.input.bytes);
@@ -241,26 +281,21 @@ pub fn build(
     } };
 }
 
-/// A fresh pure Session is entirely owned by this occurrence. Its public
-/// deinitializer releases interrupted work; no resident or checkpoint escapes.
-/// Quanta bound cancellation latency, not the lifetime of a valid computation.
 pub fn run(
+    runner: *Runner,
     output: std.mem.Allocator,
-    parent: std.mem.Allocator,
+    a: std.mem.Allocator,
     cancellation: ?*const std.atomic.Value(bool),
     built: Built,
     input_schema: []const u8,
     input: []const u8,
 ) ![]u8 {
     if (cancellation) |flag| if (flag.load(.acquire)) return error.Canceled;
-    const a = parent;
-    var prepared = try kosmos.Prepared.init(a, built.image.bytes);
-    defer prepared.deinit();
-    var session = try kosmos.Session.start(a, &prepared, input);
-    defer session.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const actual = try interfaceOf(arena.allocator(), session.program);
+    const guest = try data.program_image.Admitted.decode(arena.allocator(), built.image.bytes);
+    defer guest.deinit();
+    const actual = try interfaceOf(arena.allocator(), guest.program());
     if (!same(actual.input.bytes, input_schema) or
         !same(actual.input.bytes, built.interface.input.bytes) or
         !same(actual.output.bytes, built.interface.output.bytes) or
@@ -268,20 +303,42 @@ pub fn run(
             actual.failure.bytes,
             built.interface.failure.bytes,
         )) return error.IncompatibleInterface;
+    const worker = runner.owner();
+    const host = try worker.getHost();
+    const retained = worker.allocator;
+    const prepared = try host.prepare(retained, built.image.bytes, kosmos.default_realization);
+    defer host.releasePrepared(prepared) catch |err| {
+        std.debug.panic("tool preparation release failed: {s}", .{@errorName(err)});
+    };
+    const resident = try host.start(prepared, retained, input);
+    defer host.discardResident(resident) catch |err| {
+        std.debug.panic("tool resident discard failed: {s}", .{@errorName(err)});
+    };
+    var control: data.invocation.Control = .none;
     while (true) { // tiger: event-loop
         if (cancellation) |flag| if (flag.load(.acquire)) return error.Canceled;
-        const progress = try session.run(256);
+        var step = std.heap.ArenaAllocator.init(a);
+        defer step.deinit();
+        const published = try host.publish(
+            resident,
+            .{ .encoded = step.allocator() },
+            control,
+            .{ .quantum = 256 },
+        );
         if (cancellation) |flag| if (flag.load(.acquire)) return error.Canceled;
-        switch (progress) {
-            .progressed => {},
-            .yielded => try session.resumeYield(),
+        const outcome = try data.invocation.decode(
+            data.invocation.Outcome,
+            step.allocator(),
+            published.outcome.encoded,
+        );
+        switch (outcome.value) {
+            .progressed => control = .none,
+            .yielded => control = .resume_yield,
             .requested => return error.ForbiddenEffect,
             .failed => return error.ProgramFailed,
             .cancelled => return error.Canceled,
-            .completed => |value| {
-                const bytes = try session.bytes(&value);
-                return output.dupe(u8, bytes);
-            },
+            .needs_capacity => return error.CapacityExceeded,
+            .completed => |value| return output.dupe(u8, value),
         }
     }
 }

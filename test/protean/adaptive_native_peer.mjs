@@ -4,7 +4,6 @@ import assert from 'node:assert/strict';
 import {createServer} from 'node:https';
 import {X509Certificate, createHash} from 'node:crypto';
 import {once} from 'node:events';
-import {DatabaseSync} from 'node:sqlite';
 import {mkdir, writeFile, readFile, unlink} from 'node:fs/promises';
 import {execFile} from 'node:child_process';
 import {join, resolve} from 'node:path';
@@ -64,7 +63,7 @@ import {workspaceMetrics, armViolations, evaluateCase} from '../../tools/evaluat
 }
 import {contract, assertAdaptiveCaptures} from './adaptive_capture_checks.mjs';
 import {runtimeTrace} from './runtime_trace.mjs';
-import {runtimePlacementFixture, placementRequest} from './runtime_placement_fixture.mjs';
+import {assertTransferOrigin, placementRequest, reapedTransport, retained, runtimePlacementFixture} from './runtime_placement_fixture.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const reference = bytes => [[...createHash('sha256').update(bytes).digest()], BigInt(bytes.length)];
@@ -193,15 +192,6 @@ async function until(read, predicate, maximum = 400) {
   assert.fail('adaptive task timeout');
 }
 
-function assertTransferOrigin(site, custody) {
-  const database = new DatabaseSync(join(site.state, 'state.sqlite'), {readOnly: true});
-  try {
-    const row = database.prepare("SELECT o.body, r.body AS digest FROM records r JOIN objects o ON o.digest=r.body WHERE r.kind='origin' AND r.id=? AND r.task=?")
-      .get(Buffer.from(custody.offer.value.archive_digest), Buffer.from(custody.task));
-    assert(row, 'destination retains the origin of the exact signed transfer archive');
-    assert.equal(hash(row.body), Buffer.from(row.digest).toString('hex'));
-  } finally { database.close(); }
-}
 const resultSchema = {root: 0, types: [{product: [1, 3]}, {array: {element: 2, length: 32}}, 'u8', 'bytes']};
 function resultValue(bytes) {
   assert.equal(bytes.subarray(0, 8).toString(), 'ABL_ERS3');
@@ -509,9 +499,8 @@ async function verifyAdaptiveNativeSuite({app, applicationPath, suite, workspace
         }
         if (subject.findClone && previous?.observation?.outer_operation) {
           const capsule = previous.observation.outer_operation;
-          const database = new DatabaseSync(join(subject.state, 'state.sqlite'), {readOnly: true});
           const runtimePath = join(app.controller, 'phase-runtime.bin'), capsulePath = join(app.controller, 'phase-capsule.bin');
-          try {
+          await retained(subject.state, client, async database => {
             const object = digest => {
               const bytes = database.prepare('SELECT body FROM objects WHERE digest=?').get(Buffer.from(digest)).body;
               assert.equal(hash(bytes), Buffer.from(digest).toString('hex'));
@@ -526,7 +515,7 @@ async function verifyAdaptiveNativeSuite({app, applicationPath, suite, workspace
             const runtimeBytes = object(Buffer.from(subject.phaseArtifact.digest, 'hex'));
             assert.equal(runtimeBytes.length, subject.phaseArtifact.bytes);
             await writeFile(runtimePath, runtimeBytes);
-          } finally { database.close(); }
+          });
           const phase = await execute(sourcePeer, ['capsule-phase', runtimePath, capsulePath], {encoding: 'utf8', maxBuffer: 1 << 20});
           assert.equal(phase.status, 0, phase.stderr);
           subject.clonePhase = JSON.parse(phase.stdout);
@@ -547,7 +536,7 @@ async function verifyAdaptiveNativeSuite({app, applicationPath, suite, workspace
           const transferSubject = {task: [...Buffer.from(subject.task, 'hex')], work: [...Buffer.from(selected.value.id, 'hex')]};
           const custody = await within(until(async () => (await placementRequest(client, 'status', transferSubject)) ?? {}, custody => custody.phase === 'away', 12_000),
             120_000, 'runtime fixture work transfer did not settle');
-          assertTransferOrigin(subject.placement.executor, custody);
+          await assertTransferOrigin(subject.placement.executor, custody, reapedTransport);
           subject.transferArchive = {
             sha256: Buffer.from(custody.offer.value.archive_digest).toString('hex'),
             bytes: Number(custody.offer.value.archive_bytes),
@@ -562,30 +551,18 @@ async function verifyAdaptiveNativeSuite({app, applicationPath, suite, workspace
             call[1]?.command?.tag === 'control' && previous?.observation?.status === 'queued' &&
             typeof previous.observation.control === 'string') {
           assert(subject.controlSchema);
-          const database = new DatabaseSync(join(subject.state, 'state.sqlite'), {readOnly: true});
-          try {
-            const query = database.prepare("SELECT o.body, r.body AS digest FROM records r JOIN objects o ON o.digest=r.body WHERE r.kind='placement_control' AND r.id=? AND r.task=?");
-            const id = Buffer.from(previous.observation.control, 'hex'), task = Buffer.from(subject.task, 'hex');
-            let settled = false;
-            const deadline = performance.now() + 120_000;
-            while (performance.now() < deadline) {
-              let row;
-              try { row = query.get(id, task); }
-              catch (error) {
-                // The independent native owner may be committing its report.
-                // SQLITE_BUSY is not evidence that the control has settled.
-                if (error.errcode !== 5) throw error;
-                await delay(25);
-                continue;
-              }
-              assert(row, 'the queued control must already be retained');
-              assert.equal(hash(row.body), Buffer.from(row.digest).toString('hex'));
-              const record = decodeValue(subject.controlSchema, row.body);
-              if (record[4].tag === 1 || record[5].tag === 1) { settled = true; break; }
-              await delay(25);
-            }
-            assert(settled, 'runtime fixture control report did not settle');
-          } finally { database.close(); }
+          const id = Buffer.from(previous.observation.control, 'hex'), task = Buffer.from(subject.task, 'hex');
+          let settled = false;
+          const deadline = performance.now() + 120_000;
+          while (performance.now() < deadline) {
+            const row = await retained(subject.state, client, database => database.prepare("SELECT o.body, r.body AS digest FROM records r JOIN objects o ON o.digest=r.body WHERE r.kind='placement_control' AND r.id=? AND r.task=?").get(id, task), deadline);
+            assert(row, 'the queued control must already be retained');
+            assert.equal(hash(row.body), Buffer.from(row.digest).toString('hex'));
+            const record = decodeValue(subject.controlSchema, row.body);
+            if (record[4].tag === 1 || record[5].tag === 1) { settled = true; break; }
+            await delay(25);
+          }
+          assert(settled, 'runtime fixture control report did not settle');
         }
         (subject.actions ??= []).push(JSON.parse(JSON.stringify({name: call[0], arguments: call[1]})));
         response.writeHead(200, {'content-type': 'application/json'});
@@ -1160,7 +1137,7 @@ async function verifyAdaptiveNativeSuite({app, applicationPath, suite, workspace
           const custody = await placementRequest(client, 'status', subject);
           if (custody?.phase === 'away') {
             assert.deepEqual(custody.owner, placement.successor.identity.site);
-            assertTransferOrigin(placement.successor, custody);
+            await assertTransferOrigin(placement.successor, custody, reapedTransport);
             toolSubject.transferArchive = {
               sha256: Buffer.from(custody.offer.value.archive_digest).toString('hex'),
               bytes: Number(custody.offer.value.archive_bytes),

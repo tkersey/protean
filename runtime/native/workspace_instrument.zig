@@ -67,8 +67,8 @@ pub fn build(a: std.mem.Allocator, kind: Kind) !construction.Built {
             }),
         );
         defer compiled.deinit();
-        const image = try output.alloc(u8, try data.program_image.encodedLength(compiled.program));
-        _ = try compiled.encode(a, image);
+        const image = try output.alloc(u8, try data.program_image.encodedLength(compiled.image()));
+        _ = try data.program_image.encode(a, compiled.image(), image);
         const interface = try construction.interfaceOf(output, compiled.program);
         return .{ .arena = arena, .image = image, .interface = interface };
     };
@@ -97,6 +97,11 @@ pub const Prepared = struct {
     body: c.Bytes(null),
     model: ?workspace.ModelBinding = null,
     selected_view: ?state.Reference = null,
+
+    fn frozenAnswer(self: Prepared, a: std.mem.Allocator) ![]u8 {
+        if (self.model != null) return error.InvalidPreparedRequest;
+        return a.dupe(u8, self.body.bytes);
+    }
 };
 const AnswerAction = union(enum) { answer: struct { json_value: c.Utf8 } };
 const P = protean.model_invocation.Profile(AnswerAction, .{.{
@@ -134,7 +139,7 @@ pub fn declaration(comptime kind: Kind) registry.Declaration {
         }.schema,
         .capture = .{
             .prepare = if (kind == .model) prepareModel else prepareSnapshot,
-            .acquire = acquire,
+            .acquire = if (kind == .snapshot) acquireFrozen else acquire,
             .interpret = interpret,
             .dependencies = registry.opaqueProjection,
         },
@@ -376,6 +381,23 @@ fn prepareSnapshot(ctx: registry.ProjectionContext, payload: []const u8) ![]u8 {
     return error.ArtifactUnavailable;
 }
 
+pub fn acquireFrozen(ctx: registry.Context, bytes: []const u8) !registry.Acquisition {
+    ctx.checkCancellation() catch |err| return .{ .definitely_not_sent = err };
+    return .{ .captured = try frozenCapture(ctx.allocator, bytes) };
+}
+
+pub fn frozenCapture(
+    a: std.mem.Allocator,
+    bytes: []const u8,
+) error{ InvalidPreparedRequest, OutOfMemory }![]u8 {
+    var prepared = c.decodeOwned(Prepared, a, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidPreparedRequest,
+    };
+    defer prepared.deinit();
+    return prepared.value.frozenAnswer(a);
+}
+
 pub fn acquire(ctx: registry.Context, bytes: []const u8) !registry.Acquisition {
     var prepared = try c.decodeOwned(Prepared, ctx.allocator, bytes);
     defer prepared.deinit();
@@ -385,7 +407,7 @@ pub fn acquire(ctx: registry.Context, bytes: []const u8) !registry.Acquisition {
         prepared.value.body.bytes,
     );
     ctx.checkCancellation() catch |err| return .{ .definitely_not_sent = err };
-    return .{ .captured = try ctx.allocator.dupe(u8, prepared.value.body.bytes) };
+    return .{ .captured = try prepared.value.frozenAnswer(ctx.allocator) };
 }
 
 fn interpret(
@@ -393,25 +415,33 @@ fn interpret(
     _: []const u8,
     rendered: []const u8,
     response: []const u8,
-) !registry.Projection {
+) !registry.CaptureVerdict {
     const a = ctx.allocator;
     var prepared = try c.decodeOwned(Prepared, a, rendered);
     defer prepared.deinit();
     if (prepared.value.model == null) {
-        if (!std.mem.eql(u8, prepared.value.body.bytes, response)) return error.InvalidCapture;
-        return .{ .reply = try a.dupe(u8, response) };
+        if (!std.mem.eql(u8, prepared.value.body.bytes, response)) return .refused;
+        return .{ .accepted = .{ .reply = try a.dupe(u8, response) } };
     }
-    var raw = try c.decodeOwned(responses.Raw, a, response);
+    var raw = c.decodeOwned(
+        responses.Raw,
+        a,
+        response,
+    ) catch |err| return registry.CaptureVerdict.decodingFailure(err);
     defer raw.deinit();
     const contract = prepared.value.model.?.settings.contract;
     const plan = contract.route == .chatgpt_plan_sse;
     if (!plan and (raw.value.status < 200 or raw.value.status >= 300 or
         !raw.value.identity_encoding))
-        return error.InvalidCapture;
-    const decoded = try responses.decode(a, contract, raw.value);
-    if (!plan and (decoded.failure != null or decoded.unsupported == .status))
-        return error.InvalidCapture;
-    const result = try interpretedAnswer(a, prepared.value.schema.bytes, plan, decoded);
+        return .refused;
+    const decoded = switch (try responses.decodeCapture(a, contract, raw.value)) {
+        .valid => |value| value,
+        .invalid => return .refused,
+    };
+    if (!plan and (decoded.failure != null or decoded.unsupported != null))
+        return .refused;
+    const result = try interpretedAnswer(a, prepared.value.schema.bytes, plan, decoded) orelse
+        return .refused;
     var output_tokens: ?u64 = null;
     if (json.get(decoded.body, "usage")) |usage| if (json.get(usage, "output_tokens")) |tokens| {
         if (tokens == .number_string) output_tokens = json.numberInteger(
@@ -419,7 +449,12 @@ fn interpret(
             tokens.number_string,
         ) catch null;
     };
-    return .{ .reply = try c.encodeOwned(Output, a, result), .output_tokens = output_tokens };
+    return .{
+        .accepted = .{
+            .reply = try c.encodeOwned(Output, a, result),
+            .output_tokens = output_tokens,
+        },
+    };
 }
 
 fn interpretedAnswer(
@@ -427,29 +462,29 @@ fn interpretedAnswer(
     schema: []const u8,
     plan: bool,
     decoded: responses.DecodedResponse,
-) !Output {
+) !?Output {
     if (decoded.failure != null) return .{
         .unavailable = .{ .bytes = "The provider rejected the delegated inference. " ++
             "Repair the selected source and submit a fresh checked delegation." },
     };
     if (plan and decoded.unsupported != null) return unavailableAnswer();
     const output = json.get(decoded.body, "output").?;
-    if (output != .array) return error.InvalidCapture;
+    std.debug.assert(output == .array);
     var invocation = try P.templateValue(Model, .{ .items = &.{} }, .{
         .minimum_calls = 1,
         .maximum_calls = 1,
         .parallel_calls = false,
     });
     invocation.tools = P.allDeclarations();
-    const normalized = responses.OutputNormalizer(P).normalize(
+    const normalized = switch (try responses.OutputNormalizer(P).normalizeCapture(
         a,
         invocation,
         output,
-    ) catch |err| {
-        if (err == error.OutOfMemory or !plan) return err;
-        return unavailableAnswer();
+    )) {
+        .valid => |value| value,
+        .invalid => return if (plan) unavailableAnswer() else null,
     };
-    return typedAnswer(a, schema, normalized);
+    return try typedAnswer(a, schema, normalized);
 }
 
 fn unavailableAnswer() Output {
@@ -467,8 +502,8 @@ fn typedAnswer(a: std.mem.Allocator, schema: []const u8, normalized: anytype) !O
             .tokens = text.len,
             .members = text.len,
         }) catch |err| switch (err) {
+            error.InvalidJson, error.DuplicateKey, error.Capacity => continue,
             error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
         };
         defer answer.deinit();
         const bytes = dynamic.encode(
@@ -476,8 +511,8 @@ fn typedAnswer(a: std.mem.Allocator, schema: []const u8, normalized: anytype) !O
             schema,
             answer.value,
         ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
+            error.InvalidParams => continue,
+            else => return err,
         };
         result = .{ .answer = .{ .bytes = bytes } };
     };

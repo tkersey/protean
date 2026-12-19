@@ -107,6 +107,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try receipt(self, a, .message, id, request, value, .queued, identity, null);
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             try persist(self, a, value, previous, "task.message", .preserve);
+            if (value.controller_succession != null) Scheduling.unpace(self, .{ .task = task_id });
             return admitted;
         }
         pub fn respond(

@@ -155,7 +155,12 @@ fn linkInternal(
     options.stage(.complete);
     // Move both owners into the ordinary compile result. No source or emitter
     // survives, and no independently supplied analysis is trusted at runtime.
-    return .{ .arena = linked.arena, .program = linked.program, .flow = linked.flow };
+    return .{
+        .arena = linked.arena,
+        .program = linked.program,
+        .flow = linked.flow,
+        .hints = &.{},
+    };
 }
 
 const LinkObserver = struct {

@@ -10,6 +10,8 @@ const Recovered = task_types.Recovered;
 const RecoveryAvailability = task_types.RecoveryAvailability;
 const RecoveryCompletion = task_types.RecoveryCompletion;
 const Step = task_types.Step;
+const Work = task_types.Work;
+const workspace = @import("../workspace_state.zig");
 const name = task_types.name;
 const reconcileDigest = task_types.reconcileDigest;
 const same = task_types.same;
@@ -388,7 +390,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 value,
                 expected,
-                "task.reconcile",
+                .{ .durable = "task.reconcile" },
                 pending,
                 asynchronous,
             );
@@ -498,9 +500,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
             id: state.Digest,
         ) !Step {
-            if (self.work != null) return .idle;
-            var saved =
-                try record(self, state.Reconciliation, a, "reconciliation", id, value.id);
+            const subject: workspace.Subject =
+                .{ .task = value.id, .work = pending.work, .residual = pending.residual };
+            if (!self.attempts.admits(subject)) return .idle;
+            var saved = try record(self, state.Reconciliation, a, "reconciliation", id, value.id);
             defer saved.deinit();
             const item = saved.value;
             if (item.outcome != .pending or item.owner_epoch == null or
@@ -532,16 +535,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.allocator.free(request);
                 return .idle;
             }
-            const prepared = if (item.prepared) |ref| try store(self).object(
-                self.allocator,
-                ref,
-                null,
-            ) else null;
+            try self.namespace.barrier();
+            const prepared = if (item.prepared) |ref|
+                try store(self).object(self.allocator, ref, null)
+            else
+                null;
             errdefer if (prepared) |bytes| self.allocator.free(bytes);
             const profile = try store(self).object(self.allocator, value.profile, null);
             errdefer self.allocator.free(profile);
             const body = try contracts.encodeOwned(state.Reconciliation, self.allocator, item);
-            self.work = .{
+            errdefer self.allocator.free(body);
+            const work: Work = .{
                 .owner_epoch = self.owner_epoch,
                 .task = value.id,
                 .subject_work = pending.work,
@@ -555,7 +559,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .cleanup = pending.residual != null,
                 .recovery = .{ .id = id, .body = body },
             };
-            return .{ .work = self.work.? };
+            const issued = try self.attempts.insert(work);
+            issued.sealed_at = self.namespace.store.sealed_generation.?;
+            return .{ .work = issued.* };
         }
         fn recoveryFinding(
             self: *Self,
@@ -699,7 +705,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 value,
                 initial.revision,
-                "recovery.complete",
+                .{ .durable = "recovery.complete" },
                 pending,
                 if (pending.residual != null) advancing else value.schedule == .queued,
             );
