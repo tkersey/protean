@@ -770,9 +770,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 work.floor = null;
                 try Refusals.progressTurn(self, a, .{ .work = &work }, capsule, image.capsule);
                 const attempt = image.attempt();
+                const dependencies = try capsuleDependencies(a, image.capsule);
+                errdefer a.free(dependencies);
                 guard.reference_operation = .{
                     .capsule = capsule,
-                    .dependencies = .{ .items = try capsuleDependencies(a, image.capsule) },
+                    .dependencies = .{ .items = dependencies },
                     .control = guard.pending_control.?,
                     .guest_quantum = guard.guest_quantum,
                     .omission = image.omission(),

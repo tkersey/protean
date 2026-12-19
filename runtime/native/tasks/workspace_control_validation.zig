@@ -980,7 +980,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
 
                 fn reopened(ctx: *@This(), before: state.WorkPublication) !void {
-                    if (ctx.execution_changed or before.control.schedule == .parked or
+                    if (ctx.execution_changed or
                         !contracts.eql(ctx.item.guard, before.guard) or
                         ctx.item.control_revision != before.control_revision or
                         ctx.actual.delivery != before.control.delivery or
@@ -990,7 +990,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     defer decoded.deinit();
                     const work = &decoded.value.work;
                     const after = work.cut orelse return error.InvalidArchive;
-                    const prior = try ctx.cutOf(before);
+                    var original = try ctx.observation(before);
+                    defer original.deinit();
+                    const previous = original.value.work;
+                    if (before.control.schedule == .parked and
+                        !turn_verdict.parkedRetry(previous)) return error.InvalidArchive;
+                    const prior = previous.cut;
                     const moment = try Refusals.cutPublished(
                         ctx.self,
                         ctx.a,

@@ -1267,10 +1267,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             _ = try store(self).putObject(retained.code);
+            const reference = try store(self).putObject(capsule);
+            const dependencies = try capsuleDependencies(a, capsule);
+            defer a.free(dependencies);
             var value = initial;
             value.outer_operation = .{
-                .capsule = try store(self).putObject(capsule),
-                .dependencies = .{ .items = try capsuleDependencies(a, capsule) },
+                .capsule = reference,
+                .dependencies = .{ .items = dependencies },
                 .control = if (control_bytes) |bytes|
                     try store(self).putObject(bytes)
                 else
@@ -1279,15 +1282,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .attempt = if (attempt) |held| try self.certifier.?.retain(held) else null,
                 .omission = retained.omission(),
             };
-            defer a.free(value.outer_operation.?.dependencies.items);
             value.runtime_capsule = null;
             value.runtime_dependencies = .{ .items = &.{} };
             value.native_publication_nanoseconds +|= elapsed;
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
             value.schedule = suspendedSchedule(value, driver.sliced(), issued.command);
             value.floor = null;
-            const capsule_ref = value.outer_operation.?.capsule;
-            try Refusals.progressTurn(self, a, .{ .work = &value }, capsule_ref, capsule);
+            try Refusals.progressTurn(self, a, .{ .work = &value }, reference, capsule);
             try writeWorkspaceWork(self, &value, .replace);
             const admitted = try workspaceCommit(
                 self,

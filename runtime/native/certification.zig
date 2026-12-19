@@ -3946,25 +3946,39 @@ pub const Owner = struct {
             store: *Store,
             cut: u64,
             missing: bool,
+            carried: ExposureWindow,
         ) !?LegacyCoverage {
             const root = &shared.rows[0];
             const copy = &shared.rows[1];
+            const keys = carried.range().count;
             var fixed = copy.window.fixed;
-            copy.value.inherited = @min(copy.value.inherited, fixed.count);
-            if (fixed.count == 0 or fixed.first > cut) return if (missing) null else shared.*;
+            const available = copy.value.inherited -| keys;
+            copy.value.inherited = @min(available, fixed.count);
+            if (fixed.first > cut) fixed = .{};
             if (fixed.last > cut) {
-                fixed.count = @min(copy.value.inherited, fixed.count - 1);
+                fixed.count = @min(available, fixed.count - 1);
                 const span = (cut - fixed.first) +| 1;
                 if (fixed.count > span and !try otherClock(store, copy.value.task))
                     fixed.count = span;
-                if (fixed.count == 0) return if (missing) null else shared.*;
                 fixed.last = if (fixed.count == 1) fixed.first else cut;
-            } else fixed.count = copy.value.inherited;
+            } else fixed.count = @min(available, fixed.count);
+            if (fixed.count == 0 and keys == 0) return if (missing) null else shared.*;
             root.window.fixed.include(fixed);
-            root.value.uses +|= fixed.count;
+            root.value.uses +|= fixed.count +| keys;
             root.value.inherited +|= fixed.count;
-            root.value.update(root.window.range());
             shared.common_fixed = fixed.count;
+            for (carried.pending) |entry| {
+                if (entry.key.empty()) continue;
+                shared.common_fixed +|= try track(
+                    store,
+                    root.value,
+                    &root.window,
+                    entry.key,
+                    entry.revision,
+                    &copy.window,
+                );
+            }
+            root.value.update(root.window.range());
             if (missing) {
                 root.value.suspect = copy.value.suspect;
                 root.value.witness = copy.value.witness;
@@ -4003,6 +4017,11 @@ pub const Owner = struct {
             return prior;
         }
 
+        fn sharedPrefix(source: Unchecked, copy: Unchecked, inherited: u64) u64 {
+            if (source.first > copy.last or copy.first > source.last) return 0;
+            return @min(inherited, source.count, copy.count);
+        }
+
         fn overwrittenPrefix(
             store: *Store,
             copy: Exposure,
@@ -4027,19 +4046,18 @@ pub const Owner = struct {
                 },
                 .promoted = true,
             };
+            var carried = ExposureWindow{ .fixed = .{} };
             for (window.pending) |entry| {
                 if (entry.key.empty()) continue;
                 if (try source.contains(entry.key, entry.revision)) {
-                    if (source.fixed.first <= window.fixed.last and
-                        window.fixed.first <= source.fixed.last)
-                    {
-                        const available = @min(source.fixed.count, window.fixed.count);
-                        shared.common_fixed = @min(copy.inherited, available);
-                    }
+                    shared.common_fixed = sharedPrefix(source.fixed, window.fixed, copy.inherited);
                     return shared;
                 }
-                const job = try recorded(store, copy, entry) orelse continue;
-                if (!exposureMatches(copy, job.subject())) return null;
+                if (try recorded(store, copy, entry)) |job| {
+                    if (exposureMatches(copy, job.subject())) continue;
+                    if (entry.revision > cut) return null;
+                }
+                try carried.track(entry.key, entry.revision);
             }
             var prefix = try prefixWindow(store, root, source, cut) orelse return null;
             const keyed = prefix.range();
@@ -4047,8 +4065,9 @@ pub const Owner = struct {
             if (keyed.count == 0 and (root.uses < copy.inherited or
                 source.fixed.count == 0 or source.fixed.first > cut))
             {
-                return shared.retiredPrefix(store, cut, stored == null);
+                return shared.retiredPrefix(store, cut, stored == null, carried);
             }
+            if (carried.active()) return null;
             if (window.fixed.count >= copy.inherited and covers(window.fixed, keyed) and
                 keyed.count != 0)
             {
@@ -5749,7 +5768,6 @@ pub const Owner = struct {
         const store = &self.namespace.store;
         try store.begin();
         defer store.rollback();
-        errdefer self.namespace.accounts.remove(self.namespace.allocator, job.task);
         const interrupted = if (job.phase == .running) job.charged else 0;
         job.lost +|= interrupted;
         job.spent +|= interrupted;
@@ -5798,7 +5816,6 @@ pub const Owner = struct {
         const store = &self.namespace.store;
         try store.begin();
         defer store.rollback();
-        errdefer self.namespace.accounts.remove(self.namespace.allocator, job.task);
         var value = try self.pairState(job.pair.toPair());
         value.replay_nanoseconds +|= compared.cost;
         if (!try self.reserved(job)) {

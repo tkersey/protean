@@ -16792,3 +16792,121 @@ test "native_certification. starting work preserves a suspended residual reserva
 test "native_certification. an empty boot marker cannot strand a local selection" {
     try reserveAlias(.marker);
 }
+
+fn failProbationVerdict(_: *Store, transition: []const u8) anyerror!void {
+    if (std.mem.eql(u8, transition, "certification.verdict")) return error.InjectedFault;
+}
+
+fn probationRollbackBalance(point: enum { start, finish }) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("probation-balance");
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    owner.frozen = std.time.ns_per_s;
+    const task = try submit(service, std.testing.allocator, "balance", text("balance"));
+    const job = try onlyJob(owner);
+    try std.testing.expectEqual(task, job.task);
+    try std.testing.expectEqual(.probation, job.obligation);
+    try std.testing.expectEqual(.pending, job.phase);
+    const subject = job.subject();
+    const pair = job.pair.toPair();
+    const before = try owner.pairState(pair);
+    const estimate = std.time.ns_per_s;
+    try std.testing.expectEqual(null, try owner.adaptive(subject, pair, estimate, owner.now()));
+    owner.frozen = owner.now() + std.time.ns_per_ms;
+    try std.testing.expectEqual(null, try owner.adaptive(subject, pair, estimate, owner.now()));
+    const live = try owner.ledger(task);
+    try std.testing.expectEqual(100_000, live.earned);
+    try std.testing.expectEqual(2, live.opportunities);
+    var expected = job;
+    switch (point) {
+        .start => {
+            owner.probe.crash = .start;
+            defer owner.probe.crash = null;
+            try std.testing.expectError(error.Crash, service.certify());
+        },
+        .finish => {
+            held.namespace.store.observe_transition = failProbationVerdict;
+            defer held.namespace.store.observe_transition = null;
+            try std.testing.expectError(error.InjectedFault, service.certify());
+            expected.phase = .running;
+            expected.epoch = owner.epoch;
+            expected.runs = 1;
+            expected.charged = job.estimate;
+        },
+    }
+    try std.testing.expect(!held.namespace.store.transaction);
+    try std.testing.expectEqual(expected, try onlyJob(owner));
+    try std.testing.expectEqual(before, try owner.pairState(pair));
+    try std.testing.expect(try hasEvidence(owner, job.key));
+    const after = try owner.ledger(task);
+    try std.testing.expectEqual(100_000, after.earned);
+    try std.testing.expectEqual(live, after);
+    try std.testing.expect(try service.certify());
+    try std.testing.expectEqual(null, try jobRow(owner, job.key));
+    try std.testing.expectEqual(before.agreements + 1, (try owner.pairState(pair)).agreements);
+    owner.frozen = owner.now() + std.time.ns_per_ms;
+    try std.testing.expectEqual(null, try owner.adaptive(subject, pair, estimate, owner.now()));
+    const resumed = try owner.ledger(task);
+    try std.testing.expectEqual(200_000, resumed.earned);
+    try std.testing.expectEqual(3, resumed.opportunities);
+}
+
+test "native_certification. probation start rollback preserves live adaptive credit" {
+    try probationRollbackBalance(.start);
+}
+
+test "native_certification. probation finish rollback preserves live adaptive credit" {
+    try probationRollbackBalance(.finish);
+}
+
+fn migratedActivation(live: bool, fixed: bool, retained: bool, reverse: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("migrated-activation");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    try held.namespace.store.begin();
+    defer held.namespace.store.rollback();
+    var ledger: ForkHistory.Publications = .{};
+    var w = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    const early = ForkHistory.jobAt(task, 3, false);
+    const pair = early.pair.toPair();
+    if (retained) {
+        ledger.add(2, .both, null);
+        w.work.fixed.add(2);
+    }
+    if (live) {
+        try w.keep(&w.work, 3, false, .both);
+    } else {
+        try w.work.track(early.key, early.revision);
+        ledger.add(early.revision, .both, null);
+    }
+    if (fixed) {
+        w.work.fixed.add(4);
+        ledger.add(4, .work, null);
+    } else try w.keep(&w.work, 4, true, .work);
+    try w.keep(&w.root, 5, false, .root);
+    const revisions = [_]u64{ 2, 3, 4 };
+    const start: usize = @intFromBool(!retained);
+    var copy = w.row(true, 3 - start, revisions[start..]);
+    copy.inherited = copy.uses - 1;
+    try w.write(3, w.row(false, 1, &.{5}), copy);
+    try ledger.settle(owner, true, reverse);
+    try owner.importFence(pair, .{ .issuer = 7, .sequence = 1, .step = 1, .field = 2 });
+    try std.testing.expectEqual(!live or retained, try owner.suspected(early.subject()));
+    const work = certification.Subject{ .task = task, .work = @splat(0) };
+    try std.testing.expectEqual(!live or retained or fixed, try owner.suspected(work));
+    try ledger.check(owner, early);
+}
+
+test "native_certification. later publications cannot displace an inherited comparison" {
+    try migratedActivation(false, false, false, true);
+    try migratedActivation(true, false, true, false);
+}
+
+test "native_certification. later fixed uses stay separate from an inherited comparison" {
+    try migratedActivation(true, true, false, true);
+    try migratedActivation(false, true, true, false);
+}

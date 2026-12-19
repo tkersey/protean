@@ -245,6 +245,15 @@ const Publishers = struct {
 };
 
 pub fn publishersOf(store: *storage.Store, id: []const u8, raw: []const u8) !Publishers {
+    return resolvePublishers(store, id, raw, .stored);
+}
+
+pub fn resolvePublishers(
+    store: *storage.Store,
+    id: []const u8,
+    raw: []const u8,
+    source: enum { stored, incoming },
+) !Publishers {
     if (id.len == 16) return .{
         .subject = .{ .task = id[0..16].* },
         .roles = .initOne(.work),
@@ -259,8 +268,9 @@ pub fn publishersOf(store: *storage.Store, id: []const u8, raw: []const u8) !Pub
             .roles = try recordRoles(store, task, work),
         };
         const held = try aliases.held(store.allocator, store);
-        if (held.roles.count() == 0) return error.CorruptState;
-        return held;
+        if (held.roles.count() != 0) return held;
+        if (source == .incoming or aliases.roles.count() == 0) return error.CorruptState;
+        return aliases;
     }
     const role: Role = if (id.len == 48)
         try previousRole(store, task, work, raw)
@@ -757,8 +767,7 @@ pub fn parkedStages(
         const raw = try query.bytes(1);
         var publishers = try publishersOf(store, id, raw);
         while (publishers.next()) |publisher| {
-            if ((id.len != 48 or raw.len != 0) and !try publisherHeld(a, store, publisher))
-                return error.UnsettledOccurrence;
+            if (!try publisherHeld(a, store, publisher)) return error.UnsettledOccurrence;
             try stages.append(a, publisher);
         }
     }

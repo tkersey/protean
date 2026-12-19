@@ -4,6 +4,7 @@ const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const workspace = @import("../workspace_state.zig");
 const task_types = @import("types.zig");
+const turn_verdict = @import("turn_verdict.zig");
 const Admission = task_types.Admission;
 const cancelDigest = task_types.cancelDigest;
 const operation = task_types.operation;
@@ -20,7 +21,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Recovery = @import("work_recovery.zig").Operations(Types, Self);
         const Execution = @import("workspace_execution.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
-        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
+        const Refusals = turn_verdict.Operations(Types, Self);
         const ArrayList = std.ArrayList;
         const appendControllerResiduals = Recovery.appendControllerResiduals;
         const associatedWorkDisposed = Tasks.associatedWorkDisposed;
@@ -288,11 +289,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var ready: ArrayList(workspace.Subject) = .empty;
             defer ready.deinit(a);
             try ready.append(a, .{ .task = task_id });
+            var turns: usize = 0;
             for (children) |child_id| {
                 var child = try workspaceWork(self, a, task_id, child_id);
                 defer child.deinit();
-                if (try workspaceRunnable(self, a, value, child.value))
+                if (try workspaceRunnable(self, a, value, child.value)) {
                     try ready.append(a, .{ .task = task_id, .work = child_id });
+                } else if (!turn_verdict.parkedRetry(child.value) or
+                    !try hasLocalCustody(self, a, task_id, child_id)) continue;
+                children[turns] = child_id;
+                turns += 1;
             }
             try appendControllerResiduals(self, a, task_id, &ready);
             for (ready.items[1..]) |child| try Refusals.liftSubject(self, a, &value, child);
@@ -309,7 +315,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 task_id,
                 pending,
             );
-            try Refusals.reopenTurns(self, a, &value, &reopened, &ready);
+            try Refusals.reopenTurns(self, a, &value, &reopened, children[0..turns], &ready);
             const admitted =
                 try receipt(self, a, .@"resume", id, request, value, .resumed, null, null);
             try persistScheduled(self, a, value, previous, "task.resume", .preserve, ready.items);

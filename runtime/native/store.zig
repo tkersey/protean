@@ -1877,7 +1877,7 @@ pub const Store = struct {
     ) !void {
         if (kind == @backingInt(@import("certification.zig").Kind.request_stage)) {
             try self.writing();
-            var publishers = try request_stage.publishersOf(self, id, body);
+            var publishers = try request_stage.resolvePublishers(self, id, body, .incoming);
             while (publishers.next()) |publisher| {
                 try self.request_holds.retire(self.allocator, publisher, body);
                 if (publisher.child == null) try self.root_stages.put(self, publisher.task);
