@@ -735,6 +735,7 @@ const CutPosition = struct {
 const Staged = struct {
     settlement: ?evaluator.Settlement,
     settling: ?evaluator.Settling,
+    role: certification.request_stage.Role = .work,
     origin: ?certification.ReservedOrigin = null,
 
     const none: Staged = .{ .settlement = null, .settling = null };
@@ -755,7 +756,8 @@ const Staged = struct {
         const held = staged.settling orelse return;
         const certifier = owner orelse return;
         if (staged.origin) |origin| try origin.bind(certifier);
-        try certifier.settleIn(held.subject, held.revision, settlement, held.image);
+        const publisher = certification.request_stage.Publisher.of(held.subject, staged.role);
+        try certifier.settleFor(publisher, held.revision, settlement, held.image);
     }
 };
 
@@ -1449,6 +1451,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var staged: Staged = .{
                 .settlement = value.settlement,
                 .settling = resident.settling(),
+                .role = if (self.active.?.subject == .preparation) .boot else .work,
             };
             defer staged.deinit();
             settleFirst(self, resident, &staged) catch |err| {
@@ -1525,6 +1528,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var staged: Staged = .{
                 .settlement = value.settlement,
                 .settling = resident.settling(),
+                .role = if (subject.residual != null) .residual else .work,
             };
             defer staged.deinit();
             var discarded = false;
@@ -1702,8 +1706,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             command: Command,
         ) !?task_types.Admission {
             try staged.stage(self.certifier);
-            if (v == .abandons and turn != .root)
-                try discardRequest(self, turn.subject(task.id));
+            if (v == .abandons) switch (turn) {
+                .root => {},
+                .succession => |row| try certification.request_stage.discardStaged(
+                    self.namespace,
+                    self.certifier,
+                    .{ .task = task.id, .child = .{ .role = .boot, .work = row.id } },
+                ),
+                .work, .residual => try discardRequest(self, turn.subject(task.id)),
+            };
             try putRow(self, a, task, turn);
             switch (turn) {
                 .root => if (v == .abandons) try abandonedEvent(self, task),
@@ -1731,10 +1742,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
 
         pub fn discardRequest(self: *Self, subject: workspace.Subject) !void {
-            try @import("request_stage.zig").discardStaged(self.namespace, self.certifier, .{
+            try certification.request_stage.discardStaged(self.namespace, self.certifier, .of(.{
                 .task = subject.task,
                 .work = subject.work orelse subject.residual,
-            });
+            }, if (subject.residual != null) .residual else .work));
         }
 
         fn abandonedEvent(self: *Self, task: *state.Task) !void {

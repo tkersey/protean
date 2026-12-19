@@ -74,6 +74,7 @@ pub const Outward = struct {
 };
 
 pub const root_outward = [_]Outward{
+    .{ .name = "bindFence", .payload = void },
     .{ .name = "begin", .payload = void },
     .{ .name = "step", .payload = ?Turned, .pending = true },
     .{ .name = "stepped", .payload = ?Root.Stepped, .pending = true },

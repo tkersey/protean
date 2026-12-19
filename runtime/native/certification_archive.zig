@@ -16,7 +16,7 @@ pub fn collect(
     store: *storage.Store,
     task: state.TaskId,
 ) !state.ArchiveCertification {
-    const stages = try @import("tasks/request_stage.zig").parkedStages(a, store, task);
+    const parked = try @import("tasks/request_stage.zig").archiveStages(a, store, task);
     var fenced: std.ArrayList(state.ArchiveFence) = .empty;
     for (try rows(a, store, .pair)) |row| {
         const value = try PairState.fromRow(a, store, row);
@@ -42,13 +42,16 @@ pub fn collect(
             .witness = witnessOf(value.witness),
         });
     }
-    return .{
+    const facts: state.ArchiveCertification = .{
         .hold = try store.certification(a, @backingInt(Kind.policy), &task) != null,
-        .stages = .{ .items = stages },
+        .stages = .{ .items = parked.stages },
+        .publishers = .{ .items = parked.publishers },
         .fences = .{ .items = try fenced.toOwnedSlice(a) },
         .exposures = .{ .items = try exposures.toOwnedSlice(a) },
         .overlaps = .{ .items = try overlaps.toOwnedSlice(a) },
     };
+    if (!facts.stagesHeld()) return error.UnsettledOccurrence;
+    return facts;
 }
 
 pub fn admitTransfer(
@@ -241,7 +244,7 @@ pub fn fences(a: std.mem.Allocator, owner: *certification.Owner) ![]state.Archiv
 }
 
 fn validate(facts: state.ArchiveCertification) !void {
-    if (!facts.hold and facts.stages.items.len != 0) return error.InvalidArchive;
+    if (!facts.stagesHeld()) return error.InvalidArchive;
     const exposures = facts.exposures.items;
     for (exposures, 0..) |carried, index| {
         if (carried.inherited > carried.unchecked or carried.unchecked > carried.uses)

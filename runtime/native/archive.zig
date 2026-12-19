@@ -338,24 +338,41 @@ fn grantSchema(a: std.mem.Allocator, format: Grant.Format) ![]u8 {
     };
 }
 
+const manifest_formats = .{ state.ArchiveV4, state.ArchiveV5, state.Archive };
+
 fn decodeManifest(
     a: std.mem.Allocator,
     schema: []const u8,
     bytes: []const u8,
 ) !contracts.Decoded(state.Archive) {
-    inline for (.{ state.ArchiveV4, state.Archive }) |T| {
+    inline for (manifest_formats) |T| {
         const expected = try values.schemaBytes(T, a);
         defer a.free(expected);
         if (same(schema, expected)) {
             var decoded = contracts.decodeOwned(T, a, bytes) catch |err|
                 return if (err == error.OutOfMemory) err else error.InvalidArchive;
             errdefer decoded.deinit();
-            if (T == state.Archive) {
-                if (decoded.value.version != 5) return error.NonPortable;
-                return decoded;
-            }
-            if (decoded.value.version != 4) return error.NonPortable;
-            return .{ .arena = decoded.arena, .value = state.Archive.convert(decoded.value) };
+            if (decoded.value.version != T.wire_version) return error.NonPortable;
+            const value = try state.Archive.convert(decoded.value);
+            if (!value.certification.validFor(value.version)) return error.InvalidArchive;
+            return .{ .arena = decoded.arena, .value = value };
+        }
+    }
+    return error.NonPortable;
+}
+
+const EncodedManifest = struct { schema: []const u8, bytes: []const u8 };
+
+fn encodeManifest(a: std.mem.Allocator, manifest: state.Archive) !EncodedManifest {
+    inline for (manifest_formats) |T| {
+        if (manifest.version == T.wire_version) {
+            if (!manifest.certification.validFor(manifest.version)) return error.InvalidArchive;
+            const schema = try values.schemaBytes(T, a);
+            errdefer a.free(schema);
+            return .{
+                .schema = schema,
+                .bytes = try contracts.encodeOwned(T, a, try T.convert(manifest)),
+            };
         }
     }
     return error.NonPortable;
@@ -1555,7 +1572,7 @@ pub fn prepare(
     const definitions = try schemaSet(a, store.allocator);
     manifest.schemas.items = definitions.schemas;
     manifest.certification = try @import("certification_archive.zig").collect(a, store, task);
-    if (manifest.certification.overlaps.items.len != 0) manifest.version = 5;
+    manifest.version = manifest.certification.requiredVersion();
     var inspected = try inspect(a, store, manifest, build);
     defer inspected.task.deinit();
     manifest.objects.items = inspected.objects;
@@ -1628,25 +1645,15 @@ fn writeManifest(
     defer arena.deinit();
     const temporary = arena.allocator();
     const definitions = try schemaSet(temporary, store.allocator);
-    const legacy = manifest.version == 4;
-    if (legacy and manifest.certification.overlaps.items.len != 0) return error.InvalidArchive;
-    if (!legacy and manifest.version != 5) return error.NonPortable;
-    const schema = if (legacy)
-        try values.schemaBytes(state.ArchiveV4, temporary)
-    else
-        try values.schemaBytes(state.Archive, temporary);
-    const encoded = if (legacy)
-        try contracts.encodeOwned(state.ArchiveV4, temporary, state.ArchiveV4.convert(manifest))
-    else
-        try contracts.encodeOwned(state.Archive, temporary, manifest);
+    const encoded = try encodeManifest(temporary, manifest);
     const frame = try encodeGrant(temporary, grant);
     const objects = try transportObjects(temporary, manifest, grant);
-    const header = try archiveHeader(objects, schema.len, encoded.len, frame.len);
+    const header = try archiveHeader(objects, encoded.schema.len, encoded.bytes.len, frame.len);
     var output = try Output.open(a, io, path, space);
     defer output.deinit();
     try output.write(&header);
-    try output.write(schema);
-    try output.write(encoded);
+    try output.write(encoded.schema);
+    try output.write(encoded.bytes);
     try output.write(frame);
     try writeArchiveObjects(a, store, manifest, build, definitions, &output);
     for (objects[manifest.objects.items.len..]) |ref| try store.writeObject(ref, &output);
@@ -1742,4 +1749,73 @@ fn finishArchive(a: std.mem.Allocator, path: []const u8, output: *Output, replay
         try output.space.persistWith(output.directory, retained.fd);
         return .{ .sha256 = expected, .bytes = output.bytes };
     };
+}
+
+test "archive preserves stages and overlaps and requires version six for explicit publishers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ref: state.Reference = .{ .digest = @splat(1), .bytes = 3 };
+    var manifest: state.Archive = .{
+        .version = 4,
+        .classification = .private,
+        .profile = .offline_copy,
+        .task = ref,
+        .build = ref,
+        .schemas = .{ .items = &.{} },
+        .records = .{ .items = &.{} },
+        .events = .{ .items = &.{} },
+        .operations = .{ .items = &.{} },
+        .objects = .{ .items = &.{ref} },
+        .certification = .{
+            .hold = true,
+            .stages = .{ .items = &.{ .{ .work = null }, .{ .work = @splat(9) } } },
+            .fences = .{ .items = &.{} },
+            .exposures = .{ .items = &.{} },
+        },
+    };
+    const facts = &manifest.certification;
+    try std.testing.expectEqual(4, facts.requiredVersion());
+    _ = try expectManifest(state.ArchiveV4, a, manifest);
+    manifest.version = 5;
+    _ = try expectManifest(state.ArchiveV5, a, manifest);
+    facts.overlaps.items = &.{.{
+        .pair = .{ .artifact = @splat(1), .compiler = @splat(2), .code = @splat(3) },
+        .count = 2,
+    }};
+    try std.testing.expectEqual(5, facts.requiredVersion());
+    _ = try expectManifest(state.ArchiveV5, a, manifest);
+    try std.testing.expectError(error.InvalidArchive, state.ArchiveV4.convert(manifest));
+    manifest.version = 6;
+    try std.testing.expectError(error.InvalidArchive, encodeManifest(a, manifest));
+    facts.publishers.items = &.{
+        .{ .work = @splat(0), .role = .work },
+        .{ .work = @splat(0), .role = .residual },
+    };
+    const encoded = try expectManifest(state.Archive, a, manifest);
+    const malformed = try a.dupe(u8, encoded.bytes);
+    @memset(malformed[malformed.len - 4 ..], 0xff);
+    try std.testing.expectError(error.InvalidArchive, decodeManifest(a, encoded.schema, malformed));
+    for ([_]u32{ 4, 5 }) |version| {
+        manifest.version = version;
+        try std.testing.expectError(error.InvalidArchive, encodeManifest(a, manifest));
+        const wrong = try contracts.encodeOwned(state.Archive, a, manifest);
+        try std.testing.expectError(error.NonPortable, decodeManifest(a, encoded.schema, wrong));
+    }
+}
+
+fn expectManifest(
+    comptime T: type,
+    a: std.mem.Allocator,
+    manifest: state.Archive,
+) !EncodedManifest {
+    const encoded = try encodeManifest(a, manifest);
+    try std.testing.expectEqualSlices(u8, try values.schemaBytes(T, a), encoded.schema);
+    var exact = try contracts.decodeOwned(T, a, encoded.bytes);
+    defer exact.deinit();
+    try std.testing.expectEqualDeep(manifest, try state.Archive.convert(exact.value));
+    var restored = try decodeManifest(a, encoded.schema, encoded.bytes);
+    defer restored.deinit();
+    try std.testing.expectEqualDeep(manifest, restored.value);
+    return encoded;
 }

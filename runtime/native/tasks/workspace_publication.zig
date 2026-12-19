@@ -242,6 +242,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             else
                 null;
             defer if (prior) |*held| held.deinit();
+            if (prior) |row| try certification.request_stage.preserveHold(
+                store(self),
+                row.value,
+                work,
+            );
             try store(self).putTurnRecord(Row, "workspace_work", work.id, work.task, work);
             const stored = prior orelse return;
             const keys = certification.workAttempts;

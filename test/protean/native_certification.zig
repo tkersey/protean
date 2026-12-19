@@ -16305,3 +16305,384 @@ test "native_certification. reciprocal zero subjects retain distinct fixed uses 
     try reciprocalFork(true, false, false, false);
     try reciprocalFork(true, true, false, true);
 }
+
+const ActivationTail = enum { waiting, credited, folded, transferred };
+
+fn activationTail(mode: ActivationTail, grew: bool, agree: bool, reverse: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("activation-tail");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    const transferred = mode == .transferred;
+    try writer.keep(&writer.root, 3, false, if (transferred) .root else .both);
+    if (mode == .waiting) try writer.keep(&writer.work, 8, true, .work);
+    writer.work.fixed.add(4);
+    ledger.add(4, .work, null);
+    if (grew) {
+        writer.root.fixed.add(5);
+        ledger.add(5, .root, null);
+    }
+    const revisions: []const u64 = switch (mode) {
+        .waiting => &.{ 4, 8 },
+        .credited => &.{4},
+        .folded, .transferred => &.{ 3, 4 },
+    };
+    if (transferred) {
+        ledger.add(3, .work, null);
+        const State = native.testing.state;
+        const origin = State.Origin{
+            .id = @splat(21),
+            .task = task,
+            .build = try store.putObject("previous build"),
+            .native_identity = @splat(22),
+            .source_revision = 10,
+            .transfer = @splat(23),
+        };
+        try store.createRecord(State.Origin, "origin", origin.id, task, origin);
+    }
+    var copy = writer.row(true, 2, revisions);
+    copy.inherited = if (transferred) 2 else 1;
+    try writer.write(3, if (grew)
+        writer.row(false, 2, &.{ 3, 5 })
+    else
+        writer.row(false, 1, &.{3}), copy);
+    try ledger.settle(owner, agree, reverse);
+}
+
+test "native_certification. fixed residual growth keeps the earlier root link" {
+    try activationTail(.waiting, false, true, true);
+    try activationTail(.waiting, true, false, false);
+}
+
+test "native_certification. boot credit before recovery leaves the root link pending" {
+    try activationTail(.credited, false, true, false);
+    try activationTail(.credited, true, false, true);
+}
+
+test "native_certification. a folded activation key and an unlinked transfer differ" {
+    try activationTail(.folded, true, true, false);
+    try activationTail(.transferred, true, true, false);
+}
+
+fn retiredActivation(surviving: bool, keyed: bool, checked: bool, agree: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("retired-activation");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    try held.namespace.store.begin();
+    defer held.namespace.store.rollback();
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    const prefix: u64 = if (surviving) 2 else 1;
+    if (surviving) ledger.add(2, .both, null);
+    if (keyed) {
+        try writer.keep(&writer.root, 4, false, .root);
+    } else ledger.add(4, .root, null);
+    var copy = writer.row(true, prefix, if (surviving) &.{2} else &.{});
+    copy.inherited = prefix;
+    const uses: u64 = if (checked) 3 else 1;
+    try writer.write(2, writer.row(false, uses, &.{4}), copy);
+    if (keyed) {
+        try ledger.settle(owner, agree, false);
+    } else try ledger.check(owner, ForkHistory.jobAt(task, 4, false));
+}
+
+test "native_certification. a retired activation excludes later root uses" {
+    try retiredActivation(true, false, false, true);
+    try retiredActivation(true, true, true, false);
+}
+
+test "native_certification. a fully credited activation keeps an empty residual" {
+    try retiredActivation(false, false, false, true);
+    try retiredActivation(false, true, false, true);
+}
+
+fn checkedActivation(zero: bool, from_work: bool, pending: bool, agree: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("checked-activation");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    try held.namespace.store.begin();
+    defer held.namespace.store.rollback();
+    const work: [32]u8 = @splat(if (zero) 0 else 17);
+    var job = ForkHistory.jobAt(task, 3, from_work);
+    if (from_work) job.work = work;
+    const pair = job.pair.toPair();
+    var checked = certification.Exposure{ .task = task, .pair = job.pair, .uses = 1 };
+    var active = checked;
+    const child = if (from_work) &active else &checked;
+    child.has_work = 1;
+    child.work = work;
+    active.first = job.revision;
+    active.last = job.revision;
+    active.unchecked = 1;
+    active.suspect = @intFromBool(!pending);
+    var window = certification.ExposureWindow{ .fixed = .{} };
+    if (pending) try retainForkJob(owner, &window, job);
+    try writeTaggedFork(owner, active, if (pending) window else null);
+    try writeTaggedFork(owner, checked, null);
+    try owner.activateController(task, work, work);
+    const target = certification.Subject{ .task = task, .work = if (from_work) null else work };
+    const receiver = (try owner.exposure(target, pair)).?;
+    try std.testing.expectEqual(2, receiver.uses);
+    try std.testing.expectEqual(1, receiver.unchecked);
+    try std.testing.expectEqual(active.suspect, receiver.suspect);
+    try std.testing.expectEqual(@intFromBool(!pending), receiver.inherited);
+    try std.testing.expectEqual(1, (try owner.exposure(job.subject(), pair)).?.uses);
+    if (pending) {
+        try std.testing.expect(try owner.replayCopies(job) != null);
+        try owner.releaseExposure(job, agree);
+    }
+    const left = (try owner.exposure(.{ .task = task }, pair)).?;
+    const right = (try owner.exposure(.{ .task = task, .work = work }, pair)).?;
+    const count: u64 = @intFromBool(!pending or !agree);
+    try std.testing.expectEqual(count, left.unchecked);
+    try std.testing.expectEqual(count, right.unchecked);
+    const common = try certification.Owner.archiveOverlap(&owner.namespace.store, left);
+    try std.testing.expectEqual(if (zero) count else 0, common);
+}
+
+test "native_certification. a checked boot receives pending root coverage" {
+    try checkedActivation(false, false, true, true);
+    try checkedActivation(true, false, false, false);
+}
+
+test "native_certification. a checked root contributes no uses back to the boot" {
+    try checkedActivation(false, true, false, true);
+    try checkedActivation(true, true, true, false);
+}
+
+const FixedHistory = enum { linked, folded, overwritten, credited, retired };
+
+fn fixedHistory(mode: FixedHistory, agree: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("fixed-history");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    try held.namespace.store.begin();
+    defer held.namespace.store.rollback();
+    var ledger: ForkHistory.Publications = .{};
+    var w = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    switch (mode) {
+        .linked, .folded => {
+            try w.keep(&w.root, 3, false, .both);
+            const linked = mode == .linked;
+            ledger.add(1, if (linked) .both else .work, null);
+            if (linked) {
+                w.root.fixed.add(1);
+                w.work.fixed.add(1);
+                try w.work.track(ForkHistory.jobAt(task, 3, false).key, 3);
+            } else {
+                w.root.fixed.add(5);
+                ledger.add(5, .root, null);
+            }
+            var copy = w.row(true, 2, &.{ 1, 3 });
+            copy.inherited = if (linked) 1 else 2;
+            try w.write(3, if (linked)
+                w.row(false, 2, &.{ 1, 3 })
+            else
+                w.row(false, 3, &.{ 3, 5 }), copy);
+        },
+        .overwritten, .credited => {
+            const active = mode == .overwritten;
+            w.root.fixed.add(3);
+            ledger.add(3, .both, null);
+            try w.keep(&w.root, 5, false, .root);
+            if (active) try w.keep(&w.work, 8, true, .work);
+            w.work.fixed.add(4);
+            ledger.add(4, .work, null);
+            var copy = w.row(true, 2, if (active) &.{ 4, 8 } else &.{4});
+            copy.inherited = 1;
+            try w.write(3, w.row(false, 2, &.{ 3, 5 }), copy);
+        },
+        .retired => {
+            ledger.add(2, .both, null);
+            ledger.add(3, .work, null);
+            ledger.add(4, .root, null);
+            try w.write(2, w.row(false, 1, &.{4}), w.row(true, 3, &.{ 2, 3 }));
+            return ledger.check(owner, ForkHistory.jobAt(task, 4, false));
+        },
+    }
+    try ledger.settle(owner, agree, true);
+}
+
+test "native_certification. settlement keeps an existing link separate from fixed overlap" {
+    try fixedHistory(.linked, true);
+    try fixedHistory(.linked, false);
+}
+
+test "native_certification. a folded range excludes later fixed growth on the root" {
+    try fixedHistory(.folded, true);
+    try fixedHistory(.folded, false);
+}
+
+test "native_certification. a fixed activation survives later growth on the work" {
+    try fixedHistory(.overwritten, true);
+    try fixedHistory(.credited, false);
+}
+
+test "native_certification. work growth cannot replace a retired root prefix" {
+    try fixedHistory(.retired, true);
+}
+
+fn mixedFixedTail(agree: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("mixed-fixed-tail");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    try held.namespace.store.begin();
+    defer held.namespace.store.rollback();
+    var ledger: ForkHistory.Publications = .{};
+    var w = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    const job = ForkHistory.jobAt(task, 3, false);
+    try w.keep(&w.root, 3, false, .both);
+    w.root.fixed.add(10);
+    w.root.fixed.add(5);
+    var copy = w.row(true, 3, &.{});
+    copy.inherited = 2;
+    try w.write(3, w.row(false, 4, &.{ 3, 5, 10 }), copy);
+    try std.testing.expect(try owner.replayCopies(job) != null);
+    const work = certification.Subject{ .task = task, .work = @splat(0) };
+    const pair = job.pair.toPair();
+    try std.testing.expectEqual(2, (try owner.exposure(work, pair)).?.unchecked);
+    try owner.releaseExposure(job, agree);
+    const right = (try owner.exposure(work, pair)).?;
+    const left = (try owner.exposure(job.subject(), pair)).?;
+    const shared: u64 = if (agree) 1 else 2;
+    try std.testing.expectEqual(shared, right.unchecked);
+    try std.testing.expectEqual(shared + 1, left.unchecked);
+    try std.testing.expectEqual(shared, try certification.Owner.archiveOverlap(
+        &held.namespace.store,
+        left,
+    ));
+    try std.testing.expectEqual(10, right.last);
+    try std.testing.expectEqual(if (agree) @as(u64, 5) else 3, right.first);
+}
+
+test "native_certification. mixed fixed clocks retain the independently linked publication" {
+    try mixedFixedTail(true);
+    try mixedFixedTail(false);
+}
+
+const AliasHolder = enum { resident, residual, marker };
+
+fn reserveAlias(holder: AliasHolder) !void {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("alias-holder"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    owner.frozen = owner.now();
+    const task = try submit(&service, a, "alias", text("alias"));
+    const subject = certification.Subject{ .task = task, .work = @splat(0) };
+    const pair = any_pair;
+    const estimate = std.time.ns_per_ms;
+    try std.testing.expectEqual(null, try owner.adaptive(subject, pair, estimate, owner.now()));
+    const chosen = (try reselect(owner, subject, pair, estimate)) orelse return error.NoSelection;
+    const key = certification.Id.of(chosen);
+    const certifier = owner.certifier();
+    if (holder != .resident) certifier.release.?(certifier.context, chosen);
+    const store = &namespace.store;
+    try store.begin();
+    defer store.rollback();
+    if (holder == .marker) {
+        const old = subject.task ++ subject.work.?;
+        const typed = old ++ [1]u8{2};
+        const id: []const u8 = if (@hasDecl(certification.Owner, "settlePublication"))
+            &typed
+        else
+            &old;
+        try store.putCertification(@backingInt(certification.Kind.request_stage), id, &.{});
+        try namespace.commit("test.empty-stage");
+        const next = (try reselect(owner, subject, pair, estimate)) orelse
+            return error.SelectionStranded;
+        try std.testing.expect(!contracts.eql(chosen, next));
+        try std.testing.expectEqual(
+            certification.Id.of(next),
+            (try owner.ledger(subject.task)).outstanding,
+        );
+        return;
+    }
+    if (holder == .residual) try retainAlias(owner, subject, chosen, pair);
+    const source = service.roots.source();
+    if (@hasDecl(certification.Owner, "settlePublication") and holder == .resident) {
+        try owner.settlePublication(.of(subject, .boot), 1, null, source, null);
+    } else try owner.settle(subject, 1, null, source, null);
+    try std.testing.expectEqual(key, (try owner.ledger(subject.task)).outstanding);
+    try std.testing.expectEqual(estimate, (try owner.ledger(subject.task)).reserved);
+    try std.testing.expectEqual(key, (try owner.selection(subject.task)).?.key);
+    try owner.retireAttempt(subject, chosen);
+    try std.testing.expectEqual(key, (try owner.selection(subject.task)).?.key);
+    if (holder == .resident) {
+        certifier.release.?(certifier.context, chosen);
+    } else {
+        const T = native.testing.state.ControllerResidual;
+        const id = subject.work.?;
+        const raw = (try store.recordBytes(a, "controller_residual", id, subject.task)).?;
+        defer a.free(raw);
+        var held = try contracts.decodeOwned(T, a, raw);
+        defer held.deinit();
+        held.value.outer_operation = null;
+        try store.putTurnRecord(T, "controller_residual", id, subject.task, held.value);
+    }
+    try owner.retireAttempt(subject, chosen);
+    try std.testing.expectEqual(null, try owner.selection(subject.task));
+}
+
+fn retainAlias(
+    owner: *certification.Owner,
+    subject: certification.Subject,
+    key: certification.Key,
+    pair: certification.Pair,
+) !void {
+    const T = native.testing.state.ControllerResidual;
+    const store = &owner.namespace.store;
+    const ref = try store.putObject("retained");
+    var evidence = "sample".*;
+    const row = T{
+        .id = subject.work.?,
+        .task = subject.task,
+        .controller = @splat(1),
+        .succession = @splat(2),
+        .initial_checkpoint = ref,
+        .checkpoint = ref,
+        .outcome = ref,
+        .outcome_kind = .requested,
+        .current_occurrence = @splat(3),
+        .execution_revision = 4,
+        .outer_operation = .{
+            .capsule = ref,
+            .control = ref,
+            .dependencies = .{ .items = &.{} },
+            .guest_quantum = 1,
+            .attempt = try owner.retain(.{ .key = key, .pair = pair, .record = &evidence }),
+        },
+    };
+    try store.createRecord(T, "controller_residual", row.id, row.task, row);
+}
+
+test "native_certification. a boot cannot retire a resident work reservation" {
+    try reserveAlias(.resident);
+}
+
+test "native_certification. starting work preserves a suspended residual reservation" {
+    try reserveAlias(.residual);
+}
+
+test "native_certification. an empty boot marker cannot strand a local selection" {
+    try reserveAlias(.marker);
+}

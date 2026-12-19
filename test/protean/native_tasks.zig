@@ -12594,6 +12594,126 @@ test "a declared controller realization returns the root to its home realization
     try law(controllerRealizationLaw());
 }
 
+const RootSwap = enum { rebase, rehome };
+
+fn rootSwapCase(home: evaluator.Realization, swap: RootSwap, fault: ?evaluator.EndEffect) !void {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    defer evaluator.teardown_faults = .{};
+    try fairRealizationOwner(&fixture, home);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    const id = (try service.submit(frame, "swap-yielder", 0)).receipt.task;
+    try std.testing.expectEqual(.progressed, try service.pump(frame));
+    var saved = try service.task(frame, id);
+    defer saved.deinit();
+    const root = service.active.?.driver.root;
+    const witness = fixture.launch.witness();
+    try std.testing.expectEqual(home, try witness.rootRealization(root));
+    const provenance = s6bProvenance(saved.value);
+    if (swap == .rehome) frame.free(try root.parkCapsule(frame, provenance));
+    const previous = evaluator.rootDriver(root);
+    try std.testing.expectEqual(null, previous.custodyKey());
+    const reaper = service.roots.reaper();
+    try std.testing.expect(reaper.empty());
+    const before = try kosmos.Diagnostics.census(service.roots.host());
+    if (fault == .private) previous.own(.{
+        .host = try native.kosmos.Host.create(fixture.a, .{
+            .prepared = 1,
+            .resident = 1,
+            .runtime = 1,
+        }),
+    });
+    if (fault) |effect| evaluator.teardown_faults = .{ .effect = effect, .times = 1 };
+    const result: anyerror!void = switch (swap) {
+        .rebase => if (root.parkCapsule(frame, provenance)) |bytes|
+            frame.free(bytes)
+        else |err|
+            err,
+        .rehome => if (service.pump(frame)) |step|
+            try std.testing.expectEqual(.progressed, step)
+        else |err|
+            err,
+    };
+    if (fault != null) {
+        try std.testing.expectError(error.Busy, result);
+        try std.testing.expectEqual(1, evaluator.teardown_faults.fired);
+        try std.testing.expectEqual(.retire, evaluator.teardown_faults.requested_teardown.?);
+        try std.testing.expect(reaper.holds(previous));
+        try std.testing.expect(previous.ending());
+    } else try result;
+    try std.testing.expectEqual(root, service.active.?.driver.root);
+    try std.testing.expect(evaluator.rootDriver(root) != previous);
+    const expected: evaluator.Realization = if (swap == .rebase) .core else home;
+    try std.testing.expectEqual(expected, try witness.rootRealization(root));
+    const after = try kosmos.Diagnostics.census(service.roots.host());
+    const remained = fault == .teardown;
+    const residents = before.resident + @as(@TypeOf(before.resident), @intFromBool(remained));
+    try std.testing.expectEqual(residents, after.resident);
+    try std.testing.expectEqual(remained, fixture.namespace.store.fenced);
+    try reaper.drain();
+    try std.testing.expect(reaper.empty());
+    const cleaned = try kosmos.Diagnostics.census(service.roots.host());
+    try std.testing.expectEqual(before.resident, cleaned.resident);
+}
+
+test "T-m6 a root swap fences only while the predecessor remains resident" {
+    for ([_]evaluator.Realization{ .direct, .lockstep }) |home| {
+        for (std.enums.values(RootSwap)) |swap| try rootSwapCase(home, swap, .teardown);
+        try rootSwapCase(home, .rebase, null);
+        try rootSwapCase(home, .rehome, .private);
+    }
+}
+
+fn refusedRootSwap(fail_discard: bool) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    defer evaluator.teardown_faults = .{};
+    try legacyOwner(&fixture);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    const id = (try service.submit(frame, "swap-attempt", 10)).receipt.task;
+    var task = try service.task(frame, id);
+    defer task.deinit();
+    const root = try s6bOpenedRoot(&fixture, id);
+    const previous = evaluator.rootDriver(root);
+    evaluator.kosmos_refusals = .{ .site = .publish, .err = error.Busy, .times = 1 };
+    const first = try root.completed(frame, native.testing.root_turns.request(.none, false));
+    try std.testing.expect(first == .refused);
+    try std.testing.expectEqual(error.Busy, first.refused.cause());
+    try std.testing.expect(root.attemptOpen());
+    const key = previous.custodyKey() orelse return error.MissingKey;
+    const reaper = service.roots.reaper();
+    try std.testing.expect(reaper.empty());
+    const before = try kosmos.Diagnostics.census(service.roots.host());
+    evaluator.kosmos_refusals = .{ .site = .copy, .err = error.RegistryFull, .times = 1 };
+    if (fail_discard) evaluator.teardown_faults = .{ .times = 1 };
+    const kept = try root.retainTurn(frame, s6bProvenance(task.value));
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    try std.testing.expect(kept == .refused);
+    try std.testing.expectEqual(error.RegistryFull, kept.refused.cause());
+    try std.testing.expectEqualDeep(first.refused.pair, kept.refused.pair);
+    try std.testing.expectEqual(null, kept.refused.settlement);
+    try std.testing.expectEqual(previous, evaluator.rootDriver(root));
+    try std.testing.expectEqualDeep(key, previous.custodyKey().?);
+    try std.testing.expectEqual(.discard, evaluator.teardown_faults.requested_teardown.?);
+    try std.testing.expectEqual(@intFromBool(fail_discard), evaluator.teardown_faults.fired);
+    try std.testing.expectEqual(fail_discard, !reaper.empty());
+    try std.testing.expect(!reaper.holds(previous));
+    const after = try kosmos.Diagnostics.census(service.roots.host());
+    try std.testing.expectEqual(@intFromBool(fail_discard), after.resident - before.resident);
+    try std.testing.expectEqual(fail_discard, fixture.namespace.store.fenced);
+    try reaper.drain();
+    const cleaned = try kosmos.Diagnostics.census(service.roots.host());
+    try std.testing.expectEqual(before.resident, cleaned.resident);
+}
+
+test "T-m6 a refused root swap fences a surviving successor and keeps the original refusal" {
+    try refusedRootSwap(true);
+    try refusedRootSwap(false);
+}
+
 fn controllerRealizationLaw() !void {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
@@ -14448,11 +14568,23 @@ fn expectResidualReopens(
     try std.testing.expectEqual(reopens, saved.value.cut.?.reopens);
 }
 
-var publish_fence: ?struct { fixture: *ControllerMicroprogressFixture, id: [16]u8 } = null;
+var publish_fence: ?struct {
+    fixture: *ControllerMicroprogressFixture,
+    id: [16]u8,
+    executing: ?*native.certification.Pair = null,
+} = null;
 
 fn fenceOnPublish() anyerror!void {
     const held = publish_fence orelse return;
     publish_fence = null;
+    if (held.executing) |pair| {
+        const active = held.fixture.service.active orelse return error.MissingRoot;
+        try std.testing.expectEqual(held.id, active.task);
+        const driver = evaluator.rootDriver(active.driver.root);
+        try std.testing.expect(try driver.rewritten());
+        pair.* = (try driver.description()).pair orelse return error.MissingPair;
+        return fencePair(held.fixture, pair.*);
+    }
     try fenceAttempt(held.fixture, held.id);
 }
 
@@ -17066,11 +17198,7 @@ const S6cDropped = struct {
     pair: ?native.certification.Pair = null,
 };
 
-fn s6cCarried(
-    fixture: *ControllerMicroprogressFixture,
-    case: S6cDrop,
-    home: evaluator.Realization,
-) !S6cDropped {
+fn s6cParkDrop(fixture: *ControllerMicroprogressFixture) !native.testing.state.RootOperation {
     try legacyOwner(fixture);
     fixture.submitted = try fixture.service.submit(fixture.frame, "legacy-operation", 10);
     const id = fixture.submitted.receipt.task;
@@ -17080,7 +17208,28 @@ fn s6cCarried(
     try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
     try fixture.service.park(fixture.frame);
     clearInjections();
-    var row = try rootRow(&fixture.namespace, fixture.frame, id);
+    return rootRow(&fixture.namespace, fixture.frame, id);
+}
+
+fn s6cSaveDrop(
+    fixture: *ControllerMicroprogressFixture,
+    row: native.testing.state.RootOperation,
+) !void {
+    const store = &fixture.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const RootOperation = native.testing.state.RootOperation;
+    try store.putTurnRecord(RootOperation, "root_operation", row.id, row.task, row);
+    try fixture.namespace.commit("test.s6c-pair-change");
+}
+
+fn s6cCarried(
+    fixture: *ControllerMicroprogressFixture,
+    case: S6cDrop,
+    home: evaluator.Realization,
+) !S6cDropped {
+    var row = try s6cParkDrop(fixture);
+    const id = row.task;
     const carried = row.pending.?.omission.?;
     const fenced = case == .fenced_paired_publish or
         case == .fenced_paired_refusal or case == .fenced_paired_transient;
@@ -17091,11 +17240,7 @@ fn s6cCarried(
         } else {
             row.pending.?.omission.?.pair.code = @splat(0x5c);
         }
-        const store = &fixture.namespace.store;
-        try store.begin();
-        const RootOperation = native.testing.state.RootOperation;
-        try store.putTurnRecord(RootOperation, "root_operation", row.id, id, row);
-        try fixture.namespace.commit("test.s6c-pair-change");
+        try s6cSaveDrop(fixture, row);
         if (fenced) try fencePair(fixture, row.pending.?.omission.?.pair);
     }
     if (home != .core) try reopenOnHome(fixture, home);
@@ -17219,6 +17364,97 @@ fn s6cDropCase(case: S6cDrop, home: evaluator.Realization) !void {
     if (dropped.pair) |pair| try std.testing.expect(contracts.eql(pair, omitted.pair.?));
     if (dropped.bytes) |bytes| if (omitted.rows != 0)
         try std.testing.expectEqual(bytes, omitted.bytes);
+}
+
+const SavedDrop = enum { foreign, unpaired };
+
+fn s6cGateRestart(home: evaluator.Realization, saved: SavedDrop, discard: bool) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    var row = try s6cParkDrop(&fixture);
+    const id = row.task;
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    const omission = &row.pending.?.omission.?;
+    const dropped = omission.dropped.?;
+    switch (saved) {
+        .foreign => omission.pair.compiler = @splat(0x5c),
+        .unpaired => omission.reason = .unpaired_drop,
+    }
+    try s6cSaveDrop(&fixture, row);
+    if (home != .core) try reopenOnHome(&fixture, home);
+    try resumeParked(service, frame, id);
+    var walk: S6bWalk = try .of(&fixture, id);
+    const pending = walk.row.pending.?;
+    const revision = (try walk.record(pending.capsule)).outer_revision;
+    try std.testing.expectEqual(saved == .unpaired, S6bWalk.turns.pendingPair(pending) == null);
+    var pair: native.certification.Pair = undefined;
+    publish_fence = .{ .fixture = &fixture, .id = id, .executing = &pair };
+    defer publish_fence = null;
+    service.root_drive_probe = fenceOnPublish;
+    defer service.root_drive_probe = null;
+    for (0..4096) |_| {
+        try std.testing.expectEqual(.progressed, try service.pump(frame));
+        if (publish_fence == null) break;
+    } else return error.MissingPublication;
+    try std.testing.expect(try service.certifier.?.fenced(pair));
+    if (saved == .foreign) try std.testing.expect(!contracts.eql(pair, omission.pair));
+    try std.testing.expect(!try S6bWalk.Refusals.fencedOperation(service, pending));
+    const kept = try rootRow(&fixture.namespace, frame, id);
+    try std.testing.expectEqualDeep(walk.row, kept);
+    const active = service.active orelse return error.MissingRoot;
+    const driver = evaluator.rootDriver(active.driver.root);
+    const carried = driver.omission() orelse return error.MissingOmission;
+    try std.testing.expectEqualDeep(dropped, carried.dropped.?);
+    try std.testing.expect(try driver.outerRevision() > revision);
+    try std.testing.expectEqual(pending.guest_quantum, active.root_quantum);
+    const control = try fixture.namespace.store.object(frame, pending.control, null);
+    try std.testing.expectEqualSlices(u8, control, active.root_control.?);
+    try std.testing.expectEqual(0, (try s6cOmitted(&fixture, id)).rows);
+    if (discard) {
+        const Lifecycle = native.testing.lifecycle.Operations(FairTypes, @TypeOf(service.*));
+        try Lifecycle.endActive(service, .discard);
+        try restartOwner(&fixture);
+        const recovered = try rootRow(&fixture.namespace, frame, id);
+        try std.testing.expectEqualDeep(kept, recovered);
+        const current = (try service.task(frame, id)).value;
+        _ = try service.resumeTask(frame, "gate-restart", id, current.revision);
+        const resumed = try rootRow(&fixture.namespace, frame, id);
+        try std.testing.expectEqualDeep(kept.pending, resumed.pending);
+    }
+    try s6cResolveRestart(&fixture, id, dropped);
+}
+
+fn s6cResolveRestart(
+    fixture: *ControllerMicroprogressFixture,
+    id: [16]u8,
+    dropped: evaluator.Dropped,
+) !void {
+    const owner = fixture.service.certifier.?;
+    const frame = fixture.frame;
+    const before = try owner.statistics(frame);
+    const settled = try settleRefusal(fixture, id);
+    try std.testing.expectEqual(1, settled.execution_revision);
+    try std.testing.expectEqual(null, (try rootRow(&fixture.namespace, frame, id)).pending);
+    const after = try owner.statistics(frame);
+    const reported = try s6cOmitted(fixture, id);
+    if (after.base_publications > before.base_publications) {
+        try std.testing.expectEqual(before.base_publications + 1, after.base_publications);
+        try std.testing.expectEqual(0, reported.rows);
+    } else {
+        try std.testing.expectEqual(before.publications + 1, after.publications);
+        try std.testing.expectEqual(1, reported.rows);
+        try std.testing.expectEqual(.publication, reported.outcome.?);
+        try std.testing.expectEqualDeep(dropped.key, reported.key.?);
+        try std.testing.expectEqual(dropped.bytes, reported.bytes);
+    }
+    try fixture.service.validateWorkspace(frame, id);
+}
+
+test "root cut refusal: L3 a gate restart carries foreign and unpaired drops" {
+    try s6cGateRestart(.core, .foreign, false);
+    try s6cGateRestart(.direct, .unpaired, true);
 }
 
 test "root cut refusal: L3 a restart snapshot failure leaves the dropped turn retryable" {

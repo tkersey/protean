@@ -2696,11 +2696,21 @@ const Turn = struct {
     phase: Phase,
 };
 
+const ResidentFence = struct {
+    context: *anyopaque,
+    fence: *const fn (*anyopaque) void,
+
+    fn apply(self: ResidentFence) void {
+        self.fence(self.context);
+    }
+};
+
 const RootStorage = struct {
     allocator: std.mem.Allocator,
     roots: *RootsStorage,
     driver: *Driver,
     origin: Origin,
+    fence: ?ResidentFence = null,
     core_episode: bool = false,
     turn: ?Turn = null,
     owned: ?Owned = null,
@@ -2711,6 +2721,11 @@ pub const Root = opaque {
         return @ptrCast(@alignCast(self));
     }
 
+    pub fn bindFence(self: *Root, context: *anyopaque, fence: *const fn (*anyopaque) void) void {
+        const owner = self.storage();
+        std.debug.assert(owner.fence == null);
+        owner.fence = .{ .context = context, .fence = fence };
+    }
     pub fn begin(self: *Root, turn: Request) !void {
         const owner = self.storage();
         if (!owner.driver.live() or owner.turn != null) return error.InvalidState;
@@ -2960,21 +2975,33 @@ pub const Root = opaque {
     }
     fn swap(self: *Root, next: *Driver, core_episode: bool) !?Driver.Refused {
         const owner = self.storage();
-        const reaper = &owner.roots.reaper;
         self.inherit(next);
         const moved = owner.driver.moveAttempt(next) catch |err| {
-            discardOrReap(next, reaper);
+            self.discardSwap(next);
             return err;
         };
         if (moved) |refused| {
-            discardOrReap(next, reaper);
+            self.discardSwap(next);
             return refused;
         }
         const previous = owner.driver;
         owner.driver = next;
         owner.core_episode = core_episode;
-        try endOrReap(previous, .retire, reaper);
+        try self.endSwap(previous, .retire);
         return null;
+    }
+    fn discardSwap(self: *Root, next: *Driver) void {
+        kosmos.Scope.unrecorded(endSwap, .{ self, next, .discard }) catch
+            std.debug.assert(self.storage().roots.reaper.holds(next));
+    }
+    fn endSwap(self: *Root, driver: *Driver, teardown: Teardown) !void {
+        const owner = self.storage();
+        endOrReap(driver, teardown, &owner.roots.reaper) catch |err| {
+            if (driver.storage().life.ending.resident) {
+                if (owner.fence) |fence| kosmos.Scope.unrecorded(ResidentFence.apply, .{fence});
+            }
+            return err;
+        };
     }
     fn settle(self: *Root) !?Driver.Refused {
         const owner = self.storage();

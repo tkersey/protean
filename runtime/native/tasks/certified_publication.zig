@@ -178,7 +178,7 @@ pub fn begin(
     comptime Types: type,
     service: anytype,
     a: std.mem.Allocator,
-    subject: certification.Subject,
+    publisher: stage.Publisher,
     custody: ?state.Digest,
     publication: evaluator.Driver.Publication,
     guarded: bool,
@@ -190,7 +190,7 @@ pub fn begin(
         Types,
         service,
         a,
-        subject,
+        publisher,
         custody,
         publication,
         guarded,
@@ -204,7 +204,7 @@ pub fn beginCut(
     comptime Types: type,
     service: anytype,
     a: std.mem.Allocator,
-    subject: certification.Subject,
+    publisher: stage.Publisher,
     custody: ?state.Digest,
     publication: evaluator.Driver.Publication,
     guarded: bool,
@@ -218,7 +218,7 @@ pub fn beginCut(
     var cut = Released.init(publication);
     defer cut.deinit();
     const prepared = if (basis) |b|
-        prepare(service, a, subject, &cut, b, source, requested, storable) catch |err| {
+        prepare(service, a, publisher, &cut, b, source, requested, storable) catch |err| {
             if (certification.deferrable(err)) return .retry;
             return err;
         }
@@ -231,7 +231,7 @@ pub fn beginCut(
         Types,
         service,
         a,
-        subject,
+        publisher,
         custody,
         cut.publication.certified,
         source,
@@ -250,7 +250,7 @@ pub fn beginCut(
     }
     if (refusal(decided, publication)) |refused| return .{ .refused = refused };
     errdefer store.rollback();
-    if (staged) try stage.consume(store, subject);
+    if (staged) try stage.consumeFor(store, publisher);
     return cut.take(gate.release, decided);
 }
 
@@ -280,16 +280,17 @@ fn captureOuter(
 fn prepare(
     service: anytype,
     a: std.mem.Allocator,
-    subject: certification.Subject,
+    publisher: stage.Publisher,
     cut: *Released,
     basis: stage.Basis,
     source: evaluator.Source,
     requested: bool,
     storable: bool,
 ) !Staging {
+    const subject = publisher.subject();
     const store = &service.namespace.store;
     var missing = false;
-    cut.recovered = if (basis.foundation) null else stage.load(a, store, subject) catch |err| blk: {
+    if (!basis.foundation) cut.recovered = stage.loadFor(a, store, publisher) catch |err| blk: {
         if (err != error.PrivateStageUnavailable) return err;
         missing = true;
         break :blk null;
@@ -304,7 +305,7 @@ fn prepare(
         const existing = cut.recovered != null or missing or stale;
         if (cut.recovered) |*saved| saved.deinit();
         cut.recovered = null;
-        if (existing) try stage.discard(service.namespace, service.certifier, subject);
+        if (existing) try stage.discardFor(service.namespace, service.certifier, publisher);
         return .absent;
     }
     if (missing) return .{ .hold = if (state.Blocker.certification(basis.blocker))
@@ -328,11 +329,11 @@ fn prepare(
             try owner.currentHold(subject.task))
         {
             if (try captureOuter(service, a, subject, cut)) |why| return .{ .refused = why };
-            try stage.save(owner, subject, basis, source, cut.publication, cut.outer);
+            try stage.saveFor(owner, publisher, basis, source, cut.publication, cut.outer);
             if (@import("builtin").is_test) if (owner.probe.staged) |interrupt| try interrupt();
             staged = true;
         } else if (stale) {
-            try stage.discard(owner.namespace, owner, subject);
+            try stage.discardFor(owner.namespace, owner, publisher);
             staged = false;
         }
     };
@@ -343,7 +344,7 @@ pub fn beginGate(
     comptime Types: type,
     service: anytype,
     a: std.mem.Allocator,
-    subject: certification.Subject,
+    publisher: stage.Publisher,
     custody: ?state.Digest,
     certified: ?evaluator.Certified,
     source: evaluator.Source,
@@ -353,8 +354,8 @@ pub fn beginGate(
     open: bool,
 ) !certification.Gate {
     const owner = service.certifier;
-    const gate: certification.Gate = if (owner) |o| try o.gate(
-        subject,
+    const gate: certification.Gate = if (owner) |o| try o.gateFor(
+        publisher,
         certified,
         source,
         requested,
@@ -374,10 +375,10 @@ pub fn beginGate(
             try store.begin();
             errdefer store.rollback();
             const Lifecycle = @import("lifecycle.zig").Operations(Types, @TypeOf(service.*));
-            try Lifecycle.requireCustody(service, a, subject.task, custody);
+            try Lifecycle.requireCustody(service, a, publisher.task, custody);
             if (owner) |o| {
-                const rechecked = o.checkRelease(
-                    subject,
+                const rechecked = o.checkReleaseFor(
+                    publisher,
                     certified,
                     requested,
                     comparison,

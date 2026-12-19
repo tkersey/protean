@@ -1644,6 +1644,8 @@ pub const Store = struct {
             if (revision >= std.math.maxInt(
                 i64,
             ) or task.revision != revision + 1) return error.StaleRevision;
+            if (task.controller_succession) |id|
+                try request_stage.preserveLegacy(self, task.id, id);
             try self.database.run(
                 "UPDATE tasks SET revision=?,terminal=?,body=? WHERE id=? AND revision=?",
                 &.{
@@ -1790,6 +1792,11 @@ pub const Store = struct {
         if (comptime !turnRecord(kind)) @compileError("only turn rows have a writer");
         return self.replaceRecord(T, kind, id, task, value);
     }
+    fn encodeRecord(self: *Store, comptime T: type, value: T) ![]u8 {
+        const placement = @import("placement.zig");
+        if (T == placement.Snapshot) return placement.encodeSnapshot(self.allocator, value);
+        return contracts.encodeOwned(T, self.allocator, value);
+    }
     fn replaceRecord(
         self: *Store,
         comptime T: type,
@@ -1800,7 +1807,7 @@ pub const Store = struct {
     ) !void {
         try self.writing();
         errdefer self.rollback();
-        const body = try contracts.encodeOwned(T, self.allocator, value);
+        const body = try self.encodeRecord(T, value);
         defer self.allocator.free(body);
         const ref = try self.putObject(body);
         try self.retainValue(T, ref, value);
@@ -1820,7 +1827,10 @@ pub const Store = struct {
         if (T != Record(kind)) @compileError("native record type/kind mismatch");
         try self.writing();
         errdefer self.rollback();
-        const body = try contracts.encodeOwned(T, self.allocator, value);
+        if (T == state.ControllerSuccession or T == state.ControllerResidual or
+            T == @import("workspace_state.zig").Work)
+            try request_stage.preserveLegacy(self, task, id);
+        const body = try self.encodeRecord(T, value);
         defer self.allocator.free(body);
         const ref = try self.putObject(body);
         try self.retainValue(T, ref, value);
@@ -1861,9 +1871,9 @@ pub const Store = struct {
     ) !void {
         if (kind == @backingInt(@import("certification.zig").Kind.request_stage)) {
             try self.writing();
-            const subject = try request_stage.subjectOf(id);
-            try self.request_holds.retire(self.allocator, subject, body);
-            if (subject.work == null) try self.root_stages.put(self, subject.task);
+            const publisher = try request_stage.publisherOf(self, id, body);
+            try self.request_holds.retire(self.allocator, publisher, body);
+            if (publisher.child == null) try self.root_stages.put(self, publisher.task);
         }
         return self.putCertificationRow(kind, id, body);
     }
@@ -1881,12 +1891,18 @@ pub const Store = struct {
         if (totals) |updated| self.job_totals = updated;
     }
     pub inline fn deleteCertification(self: *Store, kind: u8, id: []const u8) !void {
-        try self.deleteCertificationRow(kind, id);
         if (kind == @backingInt(@import("certification.zig").Kind.request_stage)) {
-            const subject = try request_stage.subjectOf(id);
-            try self.request_holds.retire(self.allocator, subject, null);
-            if (subject.work == null) self.root_stages.remove(self, subject.task);
+            try self.writing();
+            const raw = if (id.len == 48)
+                try self.certification(self.allocator, kind, id) orelse return
+            else
+                null;
+            defer if (raw) |bytes| self.allocator.free(bytes);
+            const publisher = try request_stage.publisherOf(self, id, raw orelse &.{});
+            try self.request_holds.retire(self.allocator, publisher, null);
+            if (publisher.child == null) self.root_stages.remove(self, publisher.task);
         }
+        try self.deleteCertificationRow(kind, id);
     }
     fn deleteCertificationRow(self: *Store, kind: u8, id: []const u8) !void {
         try self.writing();

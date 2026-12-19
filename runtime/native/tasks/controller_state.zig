@@ -383,6 +383,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             else
                 null;
             defer if (prior) |*held| held.deinit();
+            if (prior) |row| try certification.request_stage.preserveHold(
+                store(self),
+                row.value,
+                next,
+            );
             try store(self).putTurnRecord(Residual, kind, next.id, next.task, next);
             const stored = prior orelse return;
             const held = certification.turnAttempt(stored.value.outer_operation);

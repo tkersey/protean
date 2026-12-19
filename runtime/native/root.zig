@@ -61,6 +61,7 @@ test {
     _ = @import("chatgpt_tests.zig");
     _ = siwc;
     _ = @import("protected_roots.zig");
+    _ = @import("archive.zig");
     _ = @import("placement_stage.zig");
     _ = @import("placement_job.zig");
     _ = @import("occurrence.zig");

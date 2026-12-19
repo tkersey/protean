@@ -40,6 +40,14 @@ if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
     exit 1
 fi
 
+status=0
+(cd test && bash "$check" HEAD~1 HEAD) > report 2>&1 || status=$?
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh missed a sibling from a subdirectory (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
+
 sed -i.bak 's/if (std.meta.eql(x, 1)) //' runtime/native/new.zig
 sed -i.bak '/explains b/d' runtime/native/new.zig
 rm runtime/native/new.zig.bak
@@ -145,4 +153,24 @@ if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
     cat report >&2
     exit 1
 fi
+git config diff.relative true
+git config diff.interHunkContext 6
+printf 'runtime/native/*.zig -diff\n' > .gitattributes
+printf '%s\n' 'row.cut = null;' 'const a = 1;' 'const a2 = 1;' '// kept when moved' \
+    'row.cut = next;' > runtime/native/old.zig
+printf 'row.cut = null;\n' > 'runtime/native/quoted"name.zig'
+git add .gitattributes runtime
+git commit --quiet -m attributes
+status=0
+(cd test && bash "$check" HEAD~1 HEAD) > report 2>&1 || status=$?
+expected='runtime/native/old.zig:1: added refusal writer: row.cut = null;
+runtime/native/old.zig:5: added refusal writer: row.cut = next;
+runtime/native/quoted\"name.zig:1: added refusal writer: row.cut = null;
+3 added lines break the added-lines rules.'
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh missed paths or lines under diff settings (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
+
 printf 'check_added_lines.sh rejects added comments, std.meta.eql calls, stray raisers and refusal writers per file.\n'

@@ -239,6 +239,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 store(self),
                 task,
                 reader.manifest.value.certification.stages.items,
+                reader.manifest.value.certification.publishers.items,
             );
             try @import("../certification_archive.zig").admitTransfer(
                 owner,

@@ -268,33 +268,51 @@ fn SnapshotFormat(comptime Manifest: type) type {
         task: state.TaskId,
         work: ?Digest,
         frozen: ?struct { intent: Intent, manifest: Manifest },
+
+        fn convert(old: anytype) !@This() {
+            return .{
+                .id = old.id,
+                .task = old.task,
+                .work = old.work,
+                .frozen = if (old.frozen) |held| .{
+                    .intent = held.intent,
+                    .manifest = try Manifest.convert(held.manifest),
+                } else null,
+            };
+        }
     };
 }
 
+pub fn encodeSnapshot(a: std.mem.Allocator, value: Snapshot) ![]u8 {
+    if (value.frozen) |held| {
+        const manifest = held.manifest;
+        if (!manifest.certification.validFor(manifest.version)) return error.CorruptState;
+        if (manifest.version < 6) {
+            const Prior = SnapshotFormat(state.ArchiveV5);
+            return contracts.encodeOwned(Prior, a, try Prior.convert(value));
+        }
+    }
+    return contracts.encodeOwned(Snapshot, a, value);
+}
+
 pub fn decodeSnapshot(a: std.mem.Allocator, bytes: []const u8) !contracts.Decoded(Snapshot) {
-    var result = contracts.decodeOwned(Snapshot, a, bytes) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        var old = try contracts.decodeOwned(SnapshotFormat(state.ArchiveV4), a, bytes);
-        errdefer old.deinit();
-        const frozen = old.value.frozen orelse return error.CorruptState;
-        if (frozen.manifest.version != 4) return error.CorruptState;
-        return .{ .arena = old.arena, .value = .{
-            .id = old.value.id,
-            .task = old.value.task,
-            .work = old.value.work,
-            .frozen = .{
-                .intent = frozen.intent,
-                .manifest = state.Archive.convert(frozen.manifest),
-            },
-        } };
-    };
-    errdefer result.deinit();
-    if (result.value.frozen) |held| switch (held.manifest.version) {
-        4 => if (held.manifest.certification.overlaps.items.len != 0) return error.CorruptState,
-        5 => {},
-        else => return error.CorruptState,
-    };
-    return result;
+    inline for (.{ state.ArchiveV5, state.Archive, state.ArchiveV4 }) |Manifest| {
+        if (contracts.decodeOwned(SnapshotFormat(Manifest), a, bytes)) |decoded| {
+            var stored = decoded;
+            errdefer stored.deinit();
+            const value = try Snapshot.convert(stored.value);
+            if (value.frozen) |held| {
+                const manifest = held.manifest;
+                const prior = Manifest == state.ArchiveV5 and manifest.version == 4;
+                if (!prior and manifest.version != Manifest.wire_version) return error.CorruptState;
+                if (!manifest.certification.validFor(manifest.version)) return error.CorruptState;
+            }
+            return .{ .arena = stored.arena, .value = value };
+        } else |err| {
+            if (err == error.OutOfMemory or Manifest == state.ArchiveV4) return err;
+        }
+    }
+    return error.CorruptState;
 }
 
 pub const Move = struct {
@@ -777,8 +795,9 @@ test "placement recovers a version four snapshot and rejects truncated version f
     const frozen = &recovered.value.frozen.?;
     try std.testing.expectEqualDeep(intent, frozen.intent);
     try std.testing.expectEqual(0, frozen.manifest.certification.overlaps.items.len);
-    const legacy = state.ArchiveV4.convert(frozen.manifest);
+    const legacy = try state.ArchiveV4.convert(frozen.manifest);
     try std.testing.expectEqualDeep(old.frozen.?.manifest, legacy);
+    try expectPriorSnapshot(recovered.value);
     frozen.manifest.version = 5;
     const pair: state.ArchivePair = .{
         .artifact = @splat(1),
@@ -786,10 +805,55 @@ test "placement recovers a version four snapshot and rejects truncated version f
         .code = @splat(3),
     };
     frozen.manifest.certification.overlaps.items = &.{.{ .pair = pair, .count = 2 }};
-    const encoded = try contracts.encodeOwned(Snapshot, a, recovered.value);
+    try expectPriorSnapshot(recovered.value);
+    const encoded = try encodeSnapshot(a, recovered.value);
     defer a.free(encoded);
     var current = try decodeSnapshot(a, encoded);
     defer current.deinit();
     try std.testing.expectEqualDeep(recovered.value, current.value);
     try std.testing.expectError(error.CorruptState, decodeSnapshot(a, encoded[0..bytes.len]));
+    try expectPublisherSnapshot(recovered.value, bytes.len, encoded.len);
+}
+
+fn expectPriorSnapshot(snapshot: Snapshot) !void {
+    const a = std.testing.allocator;
+    const Prior = SnapshotFormat(state.ArchiveV5);
+    const expected = try contracts.encodeOwned(Prior, a, try Prior.convert(snapshot));
+    defer a.free(expected);
+    const bytes = try encodeSnapshot(a, snapshot);
+    defer a.free(bytes);
+    try std.testing.expectEqualSlices(u8, expected, bytes);
+    var restored = try decodeSnapshot(a, expected);
+    defer restored.deinit();
+    try std.testing.expectEqualDeep(snapshot, restored.value);
+    const padded = try contracts.encodeOwned(Snapshot, a, snapshot);
+    defer a.free(padded);
+    try std.testing.expectError(error.CorruptState, decodeSnapshot(a, padded));
+}
+
+fn expectPublisherSnapshot(snapshot: Snapshot, v4_len: usize, v5_len: usize) !void {
+    const a = std.testing.allocator;
+    var current = snapshot;
+    const manifest = &current.frozen.?.manifest;
+    manifest.certification.publishers.items = &.{
+        .{ .work = @splat(0), .role = .work },
+        .{ .work = @splat(0), .role = .boot },
+        .{ .work = @splat(0), .role = .residual },
+    };
+    try std.testing.expectError(error.InvalidArchive, state.ArchiveV5.convert(manifest.*));
+    try std.testing.expectError(error.CorruptState, encodeSnapshot(a, current));
+    manifest.version = manifest.certification.requiredVersion();
+    try std.testing.expectEqual(6, manifest.version);
+    const bytes = try encodeSnapshot(a, current);
+    defer a.free(bytes);
+    var restored = try decodeSnapshot(a, bytes);
+    defer restored.deinit();
+    try std.testing.expectEqualDeep(current, restored.value);
+    try std.testing.expectError(error.CorruptState, decodeSnapshot(a, bytes[0..v4_len]));
+    try std.testing.expectError(error.CorruptState, decodeSnapshot(a, bytes[0..v5_len]));
+    manifest.certification.hold = false;
+    try std.testing.expectError(error.CorruptState, encodeSnapshot(a, current));
+    const unheld = try contracts.encodeOwned(Snapshot, a, current);
+    defer a.free(unheld);
+    try std.testing.expectError(error.CorruptState, decodeSnapshot(a, unheld));
 }

@@ -1126,6 +1126,7 @@ pub const ArchiveExposure = struct {
     witness: ArchiveWitness,
 };
 pub const ArchiveStage = struct { work: ?Digest };
+pub const ArchivePublisher = struct { work: Digest, role: enum { work, boot, residual } };
 pub const ArchiveCertificationV4 = struct {
     hold: bool,
     stages: contracts.Vector(ArchiveStage, null),
@@ -1133,18 +1134,43 @@ pub const ArchiveCertificationV4 = struct {
     exposures: contracts.Vector(ArchiveExposure, null),
 };
 pub const ArchiveOverlap = struct { pair: ArchivePair, count: u64 };
-pub const ArchiveCertification = struct {
+pub const ArchiveCertificationV5 = struct {
     hold: bool,
     stages: contracts.Vector(ArchiveStage, null),
     fences: contracts.Vector(ArchiveFence, null),
     exposures: contracts.Vector(ArchiveExposure, null),
     overlaps: contracts.Vector(ArchiveOverlap, null) = .{ .items = &.{} },
 };
-pub const Archive = ArchiveFormat(ArchiveCertification);
-pub const ArchiveV4 = ArchiveFormat(ArchiveCertificationV4);
+pub const ArchiveCertification = struct {
+    hold: bool,
+    stages: contracts.Vector(ArchiveStage, null),
+    fences: contracts.Vector(ArchiveFence, null),
+    exposures: contracts.Vector(ArchiveExposure, null),
+    overlaps: contracts.Vector(ArchiveOverlap, null) = .{ .items = &.{} },
+    publishers: contracts.Vector(ArchivePublisher, null) = .{ .items = &.{} },
 
-fn ArchiveFormat(comptime Certification: type) type {
+    pub fn requiredVersion(self: ArchiveCertification) u32 {
+        if (self.publishers.items.len != 0) return 6;
+        return if (self.overlaps.items.len != 0) 5 else 4;
+    }
+
+    pub fn stagesHeld(self: ArchiveCertification) bool {
+        return self.hold or (self.stages.items.len == 0 and self.publishers.items.len == 0);
+    }
+
+    pub fn validFor(self: ArchiveCertification, version: u32) bool {
+        const required = self.requiredVersion();
+        return self.stagesHeld() and (version == required or (version == 5 and required == 4));
+    }
+};
+pub const ArchiveV4 = ArchiveFormat(4, ArchiveCertificationV4);
+pub const ArchiveV5 = ArchiveFormat(5, ArchiveCertificationV5);
+pub const Archive = ArchiveFormat(6, ArchiveCertification);
+
+fn ArchiveFormat(comptime format_version: u32, comptime Certification: type) type {
     return struct {
+        pub const wire_version = format_version;
+
         version: u32,
         classification: enum { private },
         profile: enum { offline_copy },
@@ -1157,7 +1183,22 @@ fn ArchiveFormat(comptime Certification: type) type {
         objects: contracts.Vector(Reference, null),
         certification: Certification,
 
-        pub fn convert(old: anytype) @This() {
+        pub fn convert(old: anytype) error{InvalidArchive}!@This() {
+            var facts: Certification = .{
+                .hold = old.certification.hold,
+                .stages = old.certification.stages,
+                .fences = old.certification.fences,
+                .exposures = old.certification.exposures,
+            };
+            const Source = @TypeOf(old.certification);
+            inline for (.{ "overlaps", "publishers" }) |field| {
+                if (@hasField(Source, field)) {
+                    const values = @field(old.certification, field);
+                    if (@hasField(Certification, field)) {
+                        @field(facts, field) = values;
+                    } else if (values.items.len != 0) return error.InvalidArchive;
+                }
+            }
             return .{
                 .version = old.version,
                 .classification = .private,
@@ -1169,12 +1210,7 @@ fn ArchiveFormat(comptime Certification: type) type {
                 .events = old.events,
                 .operations = old.operations,
                 .objects = old.objects,
-                .certification = .{
-                    .hold = old.certification.hold,
-                    .stages = old.certification.stages,
-                    .fences = old.certification.fences,
-                    .exposures = old.certification.exposures,
-                },
+                .certification = facts,
             };
         }
     };

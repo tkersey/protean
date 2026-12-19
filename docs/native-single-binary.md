@@ -70,8 +70,10 @@ supplies an executable name, an environment source, and either:
 - `.application.emitted`: an exact image, application metadata, and type mapping.
 
 The optional `.entry` source replaces the default stdio entry. It receives
-`protean_native`, `environment`, `application_types`, `protean_contracts`, and
-the embedded `native_image`, `native_application` and `native_manifest` modules.
+`protean_native`, `environment`, `application_types`, `protean_contracts`, `protean_launch`
+and the embedded `native_image`, `native_application` and `native_manifest` modules.
+To use the standard runner, pass the generated launch module as the third argument
+to `native.run(types, environment, @import("protean_launch"), init, assets)`.
 The default entry and its protocol remain available when `.entry` is omitted.
 
 A custom host creates `native.Session(Types)` over a stable `tasks.Service(Types)`
@@ -466,11 +468,15 @@ own-program proof. Captured turns stay in the deployment. A promoted build
 is for that operator's own deployment, whose 32 clean comparisons provide
 the probation evidence.
 
-A held request is staged under the control revision of the turn that produced
-it: the task revision for a root or a controller boot, and the control revision
-of a workspace work or a controller residual. A resume, message, park or any
-other advance of that revision before the release makes the stage stale, and so
-does any control that runs a work its hold parked. The re-executed turn stages
+A held request belongs to the turn that produced it. A root or controller boot
+uses the task revision. A workspace work or controller residual uses its own
+control revision. A boot, work and residual with the same identifier keep
+separate stages. When an identifier names several of these records, placement
+archive version 6 carries the publishing role with each affected stage.
+Unambiguous stages retain their version 4 or 5 representation.
+
+A resume, message, park or other revision advance before release makes a stage
+stale. So does running the work parked by its hold. The re-executed turn stages
 its own attempt and waits for agreement before sending. An attached session
 can compare a root request asynchronously. Direct comparisons and asynchronous
 runs share the staged attempt's history. A deferred release rechecks the stage

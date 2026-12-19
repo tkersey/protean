@@ -1,7 +1,6 @@
 const std = @import("std");
 const contracts = @import("protean_contracts");
 const builtin = @import("builtin");
-const c = @import("native_c");
 const cert = @import("certification.zig");
 const storage = @import("store.zig");
 const namespace = @import("namespace.zig");
@@ -210,7 +209,10 @@ pub fn exportGeneration(
     try located.create(owner, fault);
     try outside(owner, located.found);
     const parent = located.found;
-    if (c.flock(parent.handle, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
+    try namespace.lockExclusive(owner.io, .{
+        .handle = parent.handle,
+        .flags = .{ .nonblocking = false },
+    });
     try publish(owner, parent, id, pending.bytes, entries, fault);
     if (builtin.is_test and fault == .renamed) return error.Crash;
     try commit(owner, pending, digest);

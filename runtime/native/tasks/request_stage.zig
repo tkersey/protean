@@ -67,22 +67,45 @@ pub const Roots = struct {
     }
 };
 
-pub fn subjectOf(id: []const u8) !cert.Subject {
-    return switch (id.len) {
-        16 => .{ .task = id[0..16].* },
-        48 => .{ .task = id[0..16].*, .work = id[16..48].* },
-        else => error.CorruptState,
-    };
-}
+const stage_kind = @backingInt(cert.Kind.request_stage);
+pub const Role = @FieldType(state.ArchivePublisher, "role");
+
+pub const Publisher = struct {
+    task: state.TaskId,
+    child: ?state.ArchivePublisher = null,
+
+    pub fn of(execution: cert.Subject, role: Role) Publisher {
+        const work = execution.work orelse {
+            std.debug.assert(role == .work);
+            return .{ .task = execution.task };
+        };
+        return .{ .task = execution.task, .child = .{ .work = work, .role = role } };
+    }
+
+    pub fn subject(self: Publisher) cert.Subject {
+        return .{ .task = self.task, .work = if (self.child) |child| child.work else null };
+    }
+
+    pub fn roleOf(self: Publisher) Role {
+        return if (self.child) |child| child.role else .work;
+    }
+};
 
 const Address = struct {
-    bytes: [48]u8,
+    bytes: [49]u8,
     len: usize,
 
-    fn of(subject: cert.Subject) Address {
+    fn of(publisher: Publisher) Address {
+        const subject = publisher.subject();
+        const work = subject.work orelse @as(state.Digest, @splat(0));
+        const tag: u8 = switch (publisher.roleOf()) {
+            .work => 1,
+            .boot => 2,
+            .residual => 3,
+        };
         return .{
-            .bytes = subject.task ++ (subject.work orelse @as(state.Digest, @splat(0))),
-            .len = if (subject.work == null) 16 else 48,
+            .bytes = subject.task ++ work ++ [1]u8{tag},
+            .len = if (subject.work == null) 16 else 49,
         };
     }
 
@@ -90,6 +113,173 @@ const Address = struct {
         return self.bytes[0..self.len];
     }
 };
+
+const Roles = std.EnumSet(Role);
+
+fn recordRoles(store: *storage.Store, task: state.TaskId, id: state.Digest) !Roles {
+    var query = try store.database.prepare(
+        "SELECT kind FROM records WHERE task=? AND id=? AND " ++
+            "kind IN ('workspace_work','controller_residual','controller_succession')",
+        &.{ .{ .blob = &task }, .{ .blob = &id } },
+    );
+    defer query.deinit();
+    var roles: Roles = .empty;
+    while (try query.step() == .row) {
+        const kind = try query.bytes(0);
+        if (std.mem.eql(u8, kind, "workspace_work"))
+            roles.insert(.work)
+        else if (std.mem.eql(u8, kind, "controller_residual"))
+            roles.insert(.residual)
+        else
+            roles.insert(.boot);
+    }
+    return roles;
+}
+
+fn legacyRecord(
+    store: *storage.Store,
+    comptime kind: []const u8,
+    task: state.TaskId,
+    id: state.Digest,
+) !contracts.Decoded(storage.Record(kind)) {
+    const a = store.allocator;
+    const raw = try store.recordBytes(a, kind, id, task) orelse return error.CorruptState;
+    defer a.free(raw);
+    return contracts.decodeOwned(storage.Record(kind), a, raw);
+}
+
+fn programImage(store: *storage.Store, task: state.TaskId, program: state.Digest) !state.Digest {
+    const id = try @import("../workspace_state.zig").custodyId(store.allocator, task, program);
+    var saved = try legacyRecord(store, "workspace_program", task, id);
+    defer saved.deinit();
+    return saved.value.description.image.digest;
+}
+
+fn legacyWriter(store: *storage.Store, saved: *const Stage, role: Role) !bool {
+    const task = saved.task;
+    const work = saved.work;
+    const control = saved.control_revision orelse return false;
+    if (control == 0) return false;
+    switch (role) {
+        .boot => {
+            if (!contracts.eql(saved.control, work)) return false;
+            if (saved.segment) |segment| if (!segment.initial) return false;
+            var root = try store.decodedTask(store.allocator, task);
+            defer root.deinit();
+            if (root.value.execution_revision != saved.revision or control > root.value.revision or
+                !contracts.eql(root.value.controller_succession, @as(?state.Digest, work)))
+                return false;
+            var row = try legacyRecord(store, "controller_succession", task, work);
+            defer row.deinit();
+            if (row.value.phase != .preparing or row.value.conversion_work == null) return false;
+            const successor = row.value.successor orelse return false;
+            return contracts.eql(saved.image, try programImage(store, task, successor));
+        },
+        inline .work, .residual => |kind| {
+            const name = if (kind == .work) "workspace_work" else "controller_residual";
+            var row = try legacyRecord(store, name, task, work);
+            defer row.deinit();
+            const value = row.value;
+            if (value.execution_revision != saved.revision) return false;
+            if (saved.segment) |segment| {
+                if (segment.initial or !contracts.eql(segment.control, saved.control) or
+                    !contracts.eql(segment.input.digest, value.checkpoint.digest) or
+                    segment.input.bytes != value.checkpoint.bytes) return false;
+            }
+            if (kind == .work) {
+                if (value.terminal() or control > value.control_revision +| 1) return false;
+                return contracts.eql(saved.image, try programImage(store, task, value.program));
+            } else {
+                if (control > value.control_revision) return false;
+                var binding = try legacyRecord(store, "controller_binding", task, value.controller);
+                defer binding.deinit();
+                return contracts.eql(saved.image, binding.value.image.digest);
+            }
+        },
+    }
+}
+
+fn uniqueRole(
+    store: *storage.Store,
+    task: state.TaskId,
+    work: state.Digest,
+    roles: Roles,
+    saved: ?*const Stage,
+) !?Role {
+    var iterator = roles.iterator();
+    var found: ?Role = null;
+    while (iterator.next()) |role| {
+        const subject: cert.Subject = .{ .task = task, .work = work };
+        const eligible = if (saved) |stage|
+            try legacyWriter(store, stage, role)
+        else
+            try publisherHeld(store.allocator, store, .of(subject, role));
+        if (!eligible) continue;
+        if (found != null) return null;
+        found = role;
+    }
+    return found;
+}
+
+fn previousRole(
+    store: *storage.Store,
+    task: state.TaskId,
+    work: state.Digest,
+    raw: []const u8,
+) !Role {
+    var saved = if (raw.len != 0)
+        try contracts.decodeBorrowed(Stage, store.allocator, raw)
+    else
+        null;
+    defer if (saved) |*decoded| decoded.deinit();
+    if (saved) |*decoded| {
+        const stage = &decoded.value;
+        if (!contracts.eql(stage.task, task) or !contracts.eql(stage.work, work))
+            return error.CorruptState;
+        if (stage.revision == 0 and stage.control_revision == null) return .work;
+    }
+    const roles = try recordRoles(store, task, work);
+    if (roles.count() == 1) {
+        var iterator = roles.iterator();
+        return iterator.next().?;
+    }
+    const staged = if (saved) |*decoded| &decoded.value else null;
+    return try uniqueRole(store, task, work, roles, staged) orelse error.CorruptState;
+}
+
+pub fn publisherOf(store: *storage.Store, id: []const u8, raw: []const u8) !Publisher {
+    if (id.len == 16) return .{ .task = id[0..16].* };
+    if (id.len != 48 and id.len != 49) return error.CorruptState;
+    const task = id[0..16].*;
+    const work = id[16..48].*;
+    const role: Role = if (id.len == 48)
+        try previousRole(store, task, work, raw)
+    else switch (id[48]) {
+        1 => .work,
+        2 => .boot,
+        3 => .residual,
+        else => return error.CorruptState,
+    };
+    return .{ .task = task, .child = .{ .work = work, .role = role } };
+}
+
+pub fn preserveLegacy(store: *storage.Store, task: state.TaskId, work: state.Digest) !void {
+    try store.writing();
+    const old = task ++ work;
+    const raw = try store.certification(store.allocator, stage_kind, &old) orelse return;
+    defer store.allocator.free(raw);
+    const id = Address.of(try publisherOf(store, &old, raw));
+    try store.database.run(
+        "UPDATE certification SET id=? WHERE kind=? AND id=?",
+        &.{ .{ .blob = id.slice() }, .{ .integer = stage_kind }, .{ .blob = &old } },
+    );
+}
+
+pub fn preserveHold(store: *storage.Store, prior: anytype, next: @TypeOf(prior)) !void {
+    const before = prior.schedule == .parked and state.Blocker.certification(prior.blocker);
+    const after = next.schedule == .parked and state.Blocker.certification(next.blocker);
+    if (before != after) try preserveLegacy(store, prior.task, prior.id);
+}
 
 pub const Outer = struct {
     allocator: std.mem.Allocator,
@@ -190,11 +380,12 @@ pub const Stage = struct {
             std.mem.eql(u8, self.outcome.bytes, value.outcome);
     }
 
-    fn put(self: Stage, a: std.mem.Allocator, store: *storage.Store, subject: cert.Subject) !void {
+    fn put(self: Stage, a: std.mem.Allocator, store: *storage.Store, publisher: Publisher) !void {
         const raw = try contracts.encodeOwned(Stage, a, self);
         defer a.free(raw);
-        const id = Address.of(subject);
-        try store.putCertification(@backingInt(cert.Kind.request_stage), id.slice(), raw);
+        if (publisher.child) |child| try preserveLegacy(store, publisher.task, child.work);
+        const id = Address.of(publisher);
+        try store.putCertification(stage_kind, id.slice(), raw);
     }
 
     pub fn certified(self: Stage, observed: ?cert.Certified) cert.Certified {
@@ -214,10 +405,18 @@ pub const Stage = struct {
 pub fn load(a: std.mem.Allocator, store: *storage.Store, subject: cert.Subject) !?contracts.Decoded(
     Stage,
 ) {
-    const raw = try bytes(a, store, subject) orelse
-        return null;
+    return loadFor(a, store, .of(subject, .work));
+}
+
+pub fn loadFor(
+    a: std.mem.Allocator,
+    store: *storage.Store,
+    publisher: Publisher,
+) !?contracts.Decoded(Stage) {
+    const raw = try bytesFor(a, store, publisher) orelse return null;
     defer a.free(raw);
     if (raw.len == 0) return error.PrivateStageUnavailable;
+    const subject = publisher.subject();
     var decoded = try contracts.decodeOwned(Stage, a, raw);
     errdefer decoded.deinit();
     if (!contracts.eql(decoded.value.task, subject.task) or
@@ -227,9 +426,20 @@ pub fn load(a: std.mem.Allocator, store: *storage.Store, subject: cert.Subject) 
 }
 
 pub fn bytes(a: std.mem.Allocator, store: *storage.Store, subject: cert.Subject) !?[]u8 {
-    if (@import("builtin").is_test and subject.work == null) store.root_stages.reads += 1;
-    const id = Address.of(subject);
-    return store.certification(a, @backingInt(cert.Kind.request_stage), id.slice());
+    return bytesFor(a, store, .of(subject, .work));
+}
+
+pub fn bytesFor(a: std.mem.Allocator, store: *storage.Store, publisher: Publisher) !?[]u8 {
+    if (@import("builtin").is_test and publisher.child == null) store.root_stages.reads += 1;
+    const id = Address.of(publisher);
+    if (try store.certification(a, stage_kind, id.slice())) |raw| return raw;
+    if (publisher.child == null) return null;
+    const old = id.bytes[0..48];
+    const raw = try store.certification(a, stage_kind, old) orelse return null;
+    errdefer a.free(raw);
+    if (contracts.eql(try publisherOf(store, old, raw), publisher)) return raw;
+    a.free(raw);
+    return null;
 }
 
 pub fn save(
@@ -240,43 +450,59 @@ pub fn save(
     value: evaluator.Driver.Publication,
     outer: ?Outer,
 ) !void {
+    try saveFor(owner, .of(subject, .work), basis, source, value, outer);
+}
+
+pub fn saveFor(
+    owner: *cert.Owner,
+    publisher: Publisher,
+    basis: Basis,
+    source: evaluator.Source,
+    value: evaluator.Driver.Publication,
+    outer: ?Outer,
+) !void {
+    const subject = publisher.subject();
     const capture = Stage.capture(subject, basis, source.image.digest, value, outer);
     const namespace = owner.namespace;
     try namespace.store.begin();
     defer namespace.store.rollback();
     try owner.adoptHold(subject.task);
     if (value.certified.?.evidence()) |attempt| try owner.bindOrigin(attempt.pair.artifact, source);
-    const prior = try stagedKey(owner.allocator, &namespace.store, subject);
-    try capture.put(owner.allocator, &namespace.store, subject);
+    const prior = try stagedKey(owner.allocator, &namespace.store, publisher);
+    try capture.put(owner.allocator, &namespace.store, publisher);
     try retireStaged(owner, subject, prior, capture.key);
     try namespace.commit("certification.request-staged");
 }
 
 pub fn discard(namespace: *Namespace, owner: ?*cert.Owner, subject: cert.Subject) !void {
+    try discardFor(namespace, owner, .of(subject, .work));
+}
+
+pub fn discardFor(namespace: *Namespace, owner: ?*cert.Owner, publisher: Publisher) !void {
     try namespace.store.begin();
     defer namespace.store.rollback();
-    try discardStaged(namespace, owner, subject);
+    try discardStaged(namespace, owner, publisher);
     try namespace.commit("certification.request-stale");
 }
 
-pub fn discardStaged(namespace: *Namespace, owner: ?*cert.Owner, subject: cert.Subject) !void {
+pub fn discardStaged(namespace: *Namespace, owner: ?*cert.Owner, publisher: Publisher) !void {
     std.debug.assert(namespace.store.transaction);
-    const prior = try stagedKey(namespace.allocator, &namespace.store, subject);
-    try consume(&namespace.store, subject);
+    const prior = try stagedKey(namespace.allocator, &namespace.store, publisher);
+    try consumeFor(&namespace.store, publisher);
     if (owner) |held| {
-        try retireStaged(held, subject, prior, null);
-        if (subject.work == null) held.clearWaiting(subject.task);
+        try retireStaged(held, publisher.subject(), prior, null);
+        if (publisher.child == null) held.clearWaiting(publisher.task);
     }
 }
 
-pub fn consumeSettled(store: *storage.Store, subject: cert.Subject, key: cert.Id) !void {
-    if (subject.work == null and !try store.root_stages.contains(store, subject.task)) return;
-    const saved = try stagedKey(store.allocator, store, subject) orelse return;
-    if (contracts.eql(saved, key)) try consume(store, subject);
+pub fn consumeSettled(store: *storage.Store, publisher: Publisher, key: cert.Id) !void {
+    if (publisher.child == null and !try store.root_stages.contains(store, publisher.task)) return;
+    const saved = try stagedKey(store.allocator, store, publisher) orelse return;
+    if (contracts.eql(saved, key)) try consumeFor(store, publisher);
 }
 
-fn stagedKey(a: std.mem.Allocator, store: *storage.Store, subject: cert.Subject) !?cert.Id {
-    const loaded = load(a, store, subject) catch |err|
+fn stagedKey(a: std.mem.Allocator, store: *storage.Store, publisher: Publisher) !?cert.Id {
+    const loaded = loadFor(a, store, publisher) catch |err|
         return if (err == error.PrivateStageUnavailable) null else err;
     var held = loaded orelse return null;
     defer held.deinit();
@@ -298,12 +524,12 @@ pub fn retireStarts(
     const store = &owner.namespace.store;
     std.debug.assert(store.transaction == (at == .stop));
     const a = owner.allocator;
-    const last = task ++ @as(state.Digest, @splat(255));
+    const last = task ++ @as([33]u8, @splat(255));
     var query = try store.database.prepare(
-        "SELECT c.id FROM certification c WHERE c.kind=? AND c.id BETWEEN ? AND ? " ++
-            "AND length(c.id)=48 AND length(c.body)>0 AND NOT EXISTS (" ++
-            "SELECT 1 FROM records r WHERE r.task=? AND r.id=substr(c.id,17) " ++
-            "AND r.kind IN ('workspace_work','controller_residual','controller_succession'))",
+        "SELECT c.id,c.body FROM certification c WHERE c.kind=? AND c.id BETWEEN ? AND ? " ++
+            "AND length(c.id) IN (48,49) AND length(c.body)>0 AND NOT EXISTS (" ++
+            "SELECT 1 FROM records r WHERE r.task=? AND r.id=substr(c.id,17,32) " ++
+            "AND r.kind='workspace_work')",
         &.{
             .{ .integer = @backingInt(cert.Kind.request_stage) },
             .{ .blob = &task },
@@ -315,9 +541,8 @@ pub fn retireStarts(
     var starts: std.ArrayList(state.Digest) = .empty;
     defer starts.deinit(a);
     while (try query.step() == .row) {
-        const id = try query.bytes(0);
-        if (id.len != 48) return error.CorruptState;
-        try starts.append(a, id[16..48].*);
+        const publisher = try publisherOf(store, try query.bytes(0), try query.bytes(1));
+        if (publisher.roleOf() == .work) try starts.append(a, publisher.child.?.work);
     }
     if (starts.items.len == 0) return;
     if (at == .recovery) try store.begin();
@@ -363,12 +588,17 @@ pub fn bindInitialCheckpoint(
         segment.input = .{ .digest = work.checkpoint.digest, .bytes = work.checkpoint.bytes };
     }
     std.debug.assert(contracts.eql(key, value.key));
-    try value.put(a, store, .{ .task = work.task, .work = work.id });
+    try value.put(a, store, .of(.{ .task = work.task, .work = work.id }, .work));
 }
 
 pub fn consume(store: *storage.Store, subject: cert.Subject) !void {
-    const id = Address.of(subject);
-    try store.deleteCertification(@backingInt(cert.Kind.request_stage), id.slice());
+    try consumeFor(store, .of(subject, .work));
+}
+
+pub fn consumeFor(store: *storage.Store, publisher: Publisher) !void {
+    if (publisher.child) |child| try preserveLegacy(store, publisher.task, child.work);
+    const id = Address.of(publisher);
+    try store.deleteCertification(stage_kind, id.slice());
 }
 
 fn parkedRoot(a: std.mem.Allocator, store: *storage.Store, task: state.TaskId) !bool {
@@ -439,24 +669,25 @@ fn parkedBoot(
 pub fn currentRevision(
     a: std.mem.Allocator,
     store: *storage.Store,
-    subject: cert.Subject,
+    publisher: Publisher,
     revision: u64,
 ) !?u64 {
-    var parent = try store.decodedTask(a, subject.task);
+    var parent = try store.decodedTask(a, publisher.task);
     defer parent.deinit();
     const root = parent.value;
-    if (subject.work) |work| {
-        inline for (.{ "workspace_work", "controller_residual" }) |kind| {
-            if (try store.recordBytes(a, kind, work, subject.task)) |raw| {
-                defer a.free(raw);
-                var row = try contracts.decodeBorrowed(storage.Record(kind), a, raw);
-                defer row.deinit();
-                return if (row.value.execution_revision == revision) root.revision else null;
-            }
-        }
-        if (!contracts.eql(root.controller_succession, subject.work))
-            return if (revision == 0) root.revision else null;
-    }
+    if (publisher.child) |child| switch (child.role) {
+        .boot => if (!contracts.eql(root.controller_succession, @as(?state.Digest, child.work)))
+            return null,
+        inline .work, .residual => |role| {
+            const kind = if (role == .work) "workspace_work" else "controller_residual";
+            const raw = try store.recordBytes(a, kind, child.work, publisher.task) orelse
+                return if (role == .work and revision == 0) root.revision else null;
+            defer a.free(raw);
+            var row = try contracts.decodeBorrowed(storage.Record(kind), a, raw);
+            defer row.deinit();
+            return if (row.value.execution_revision == revision) root.revision else null;
+        },
+    };
     return if (root.execution_revision == revision) root.revision else null;
 }
 
@@ -474,39 +705,36 @@ fn parked(
     return decoded.value.schedule == .parked and state.Blocker.certification(decoded.value.blocker);
 }
 
-pub fn subjectHeld(
+fn publisherHeld(
     a: std.mem.Allocator,
     store: *storage.Store,
-    task: state.TaskId,
-    work: ?state.Digest,
+    publisher: Publisher,
 ) !bool {
-    const id = work orelse return parkedRoot(a, store, task);
-    return try parked(a, store, task, id, "workspace_work") or
-        try parked(a, store, task, id, "controller_residual") or
-        try parkedBoot(a, store, task, id);
+    const task = publisher.task;
+    const child = publisher.child orelse return parkedRoot(a, store, task);
+    return switch (child.role) {
+        .work => parked(a, store, task, child.work, "workspace_work"),
+        .residual => parked(a, store, task, child.work, "controller_residual"),
+        .boot => parkedBoot(a, store, task, child.work),
+    };
 }
 
 pub fn parkedStages(
     a: std.mem.Allocator,
     store: *storage.Store,
     task: state.TaskId,
-) ![]state.ArchiveStage {
-    var stages: std.ArrayList(state.ArchiveStage) = .empty;
+) ![]Publisher {
+    var stages: std.ArrayList(Publisher) = .empty;
     errdefer stages.deinit(a);
     var query = try store.database.prepare(
-        "SELECT id FROM certification WHERE kind=? AND substr(id,1,16)=? ORDER BY id",
-        &.{ .{ .integer = @backingInt(cert.Kind.request_stage) }, .{ .blob = &task } },
+        "SELECT id,body FROM certification WHERE kind=? AND substr(id,1,16)=? ORDER BY id",
+        &.{ .{ .integer = stage_kind }, .{ .blob = &task } },
     );
     defer query.deinit();
     while (try query.step() == .row) {
-        const id = try query.bytes(0);
-        const work: ?state.Digest = switch (id.len) {
-            16 => null,
-            48 => id[16..48].*,
-            else => return error.CorruptState,
-        };
-        if (!try subjectHeld(a, store, task, work)) return error.UnsettledOccurrence;
-        try stages.append(a, .{ .work = work });
+        const publisher = try publisherOf(store, try query.bytes(0), try query.bytes(1));
+        if (!try publisherHeld(a, store, publisher)) return error.UnsettledOccurrence;
+        try stages.append(a, publisher);
     }
     return stages.toOwnedSlice(a);
 }
@@ -515,17 +743,68 @@ pub fn requireParked(a: std.mem.Allocator, store: *storage.Store, task: state.Ta
     a.free(try parkedStages(a, store, task));
 }
 
+pub fn archiveStages(
+    a: std.mem.Allocator,
+    store: *storage.Store,
+    task: state.TaskId,
+) !struct { stages: []state.ArchiveStage, publishers: []state.ArchivePublisher } {
+    const held = try parkedStages(a, store, task);
+    defer a.free(held);
+    var stages: std.ArrayList(state.ArchiveStage) = .empty;
+    defer stages.deinit(a);
+    var publishers: std.ArrayList(state.ArchivePublisher) = .empty;
+    defer publishers.deinit(a);
+    for (held) |publisher| {
+        if (publisher.child) |child| {
+            const roles = try recordRoles(store, task, child.work);
+            if (!roles.contains(child.role)) return error.UnsettledOccurrence;
+            if (roles.count() > 1) {
+                try publishers.append(a, child);
+                continue;
+            }
+        }
+        try stages.append(a, .{ .work = publisher.subject().work });
+    }
+    const listed = try stages.toOwnedSlice(a);
+    errdefer a.free(listed);
+    return .{ .stages = listed, .publishers = try publishers.toOwnedSlice(a) };
+}
+
+fn importPublisher(a: std.mem.Allocator, store: *storage.Store, publisher: Publisher) !void {
+    if (!try publisherHeld(a, store, publisher)) return error.InvalidArchive;
+    const id = Address.of(publisher);
+    try store.putCertification(stage_kind, id.slice(), &.{});
+}
+
 pub fn importParked(
     a: std.mem.Allocator,
     store: *storage.Store,
     task: state.TaskId,
     stages: []const state.ArchiveStage,
+    publishers: []const state.ArchivePublisher,
 ) !void {
     for (stages, 0..) |carried, index| {
         for (stages[0..index]) |prior|
             if (contracts.eql(prior.work, carried.work)) return error.InvalidArchive;
-        if (!try subjectHeld(a, store, task, carried.work)) return error.InvalidArchive;
-        const id = Address.of(.{ .task = task, .work = carried.work });
-        try store.putCertification(@backingInt(cert.Kind.request_stage), id.slice(), &.{});
+        var publisher: Publisher = .{ .task = task };
+        if (carried.work) |work| {
+            const roles = try recordRoles(store, task, work);
+            if (publishers.len != 0 and roles.count() != 1) return error.InvalidArchive;
+            const role = try uniqueRole(store, task, work, roles, null) orelse
+                return error.InvalidArchive;
+            publisher.child = .{ .work = work, .role = role };
+        }
+        try importPublisher(a, store, publisher);
+    }
+    for (publishers, 0..) |child, index| {
+        for (stages) |stage| {
+            if (contracts.eql(stage.work, @as(?state.Digest, child.work)))
+                return error.InvalidArchive;
+        }
+        for (publishers[0..index]) |prior|
+            if (contracts.eql(prior, child)) return error.InvalidArchive;
+        const roles = try recordRoles(store, task, child.work);
+        if (roles.count() < 2 or !roles.contains(child.role)) return error.InvalidArchive;
+        try importPublisher(a, store, .{ .task = task, .child = child });
     }
 }

@@ -270,8 +270,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn install(self: *Self, active: task_types.Active) void {
             std.debug.assert(self.active == null);
+            if (active.driver == .root)
+                active.driver.root.bindFence(self.namespace, fenceNamespace);
             self.scheduling.resident_opens +|= 1;
             self.active = active;
+        }
+        fn fenceNamespace(context: *anyopaque) void {
+            const namespace: *Namespace = @ptrCast(@alignCast(context));
+            namespace.fence();
         }
         pub fn release(self: *Self, a: std.mem.Allocator, ending: task_types.Release) !void {
             if (store(self).fenced) return endActive(self, .fenced_retire);
@@ -494,9 +500,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer self.allocator.free(root_control);
             var control = try contracts.decodeOwned(data.invocation.Control, a, root_control);
             defer control.deinit();
-            const dropped = if (operation.omission) |report| report.dropped else null;
-            const fenced = try Refusals.fencedOperation(self, operation);
-            if (dropped == null or !fenced) {
+            const dropped = if (operation.omission) |report|
+                if (report.dropped != null) report else null
+            else
+                null;
+            if (dropped == null) {
                 try store(self).begin();
                 defer store(self).rollback();
                 try Controller.putRootOperation(self, a, .{
@@ -519,7 +527,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .driver = .{ .root = root },
             });
             errdefer endActive(self, .discard) catch self.namespace.fence();
-            if (dropped != null and fenced) try root.carryDropped(operation.omission.?);
+            if (dropped) |report| try root.carryDropped(report);
             try root.begin(.{ .control = control.value, .quantum = operation.guest_quantum });
             self.active.?.root_control = root_control;
             self.active.?.root_quantum = operation.guest_quantum;

@@ -620,7 +620,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(publication.outcome);
             const basis: stage.Basis =
                 .{ .revision = 0, .control = request, .control_revision = null };
-            var decision = try cuts.begin(Types, self, a, subject, null, publication, false, basis);
+            const work = stage.Publisher.of(subject, .work);
+            var decision = try cuts.begin(Types, self, a, work, null, publication, false, basis);
             defer decision.deinit();
             defer store(self).rollback();
             if (decision == .refused)
@@ -640,7 +641,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     blocker,
                 );
             }
-            const native_ns = task_types.elapsedSince(self.io, native_started);
             const admitted = try workspaceCreateStartedWork(
                 self,
                 a,
@@ -655,7 +655,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 decision.release,
                 blocker,
                 sliced,
-                native_ns,
+                task_types.elapsedSince(self.io, native_started),
                 request,
             );
             if (blocker != null) try retire(self, a);
@@ -701,8 +701,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var basis = initial_basis;
             basis.foundation = blocker != null;
             const subject: evaluator.Subject = .{ .task = start.task_id, .work = id };
+            const work = stage.Publisher.of(subject, .work);
             const decision =
-                try cuts.begin(Types, self, a, subject, null, publication.*, false, basis);
+                try cuts.begin(Types, self, a, work, null, publication.*, false, basis);
             if (decision == .refused) {
                 var refused = decision.refused;
                 if (refused.settles())

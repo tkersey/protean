@@ -1053,8 +1053,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 item,
             );
             try storeResidualOutcome(self, a, value, &residual, outcome);
-            if (self.certifier) |owner| try owner.settle(
-                .{ .task = task_id, .work = id },
+            if (self.certifier) |owner| try owner.settlePublication(
+                .of(.{ .task = task_id, .work = id }, .residual),
                 residual.execution_revision,
                 publication.certified,
                 try driver.source(),
@@ -1172,7 +1172,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.active.?.root_cut_ready = false;
             var decision = try cuts.begin(Types, self, a, .{
                 .task = parent.id,
-                .work = residual.id,
+                .child = .{ .role = .residual, .work = residual.id },
             }, null, publication, false, .{
                 .revision = residual.execution_revision,
                 .control = evaluator.recordDigest(data.invocation.Control, control),

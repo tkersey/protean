@@ -380,6 +380,10 @@ const KeyClaim = struct {
     }
 };
 
+pub fn lockExclusive(io: std.Io, file: std.Io.File) !void {
+    if (!try file.tryLock(io, .exclusive)) return error.Busy;
+}
+
 pub const Namespace = struct {
     pub const AuditTaskView = @import("namespace_audit.zig").AuditTaskView;
 
@@ -428,7 +432,7 @@ pub const Namespace = struct {
         _ = try inspectDirectory(a, io, dir, false);
         const lock = try openFile(dir, "owner.lock", c.O_RDONLY);
         errdefer _ = c.close(lock);
-        if (c.flock(lock, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
+        try lockExclusive(io, .{ .handle = lock, .flags = .{ .nonblocking = true } });
         _ = try inspectDirectory(a, io, dir, true);
         try refusePreviousSeal(dir);
         var stat: c.struct_protean_native_stat = undefined;
@@ -502,7 +506,7 @@ pub const Namespace = struct {
         const lock = openFile(dir, "owner.lock", lock_flags) catch |err|
             return if (err == error.FileNotFound) error.MissingNamespace else err;
         errdefer _ = c.close(lock);
-        if (c.flock(lock, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
+        try lockExclusive(io, .{ .handle = lock, .flags = .{ .nonblocking = true } });
         _ = try inspectDirectory(a, io, dir, true);
         try refusePreviousSeal(dir);
         if (!creating and !try created(dir, lock)) return error.MissingNamespace;

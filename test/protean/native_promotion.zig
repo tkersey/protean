@@ -839,3 +839,79 @@ test "native_promotion. dangling symlink destination rejects before pending stat
     try std.testing.expectEqual(@as(u64, 0), watermark.pending);
     try std.testing.expectEqual(@as(u64, 0), watermark.committed);
 }
+
+fn lockFailure(comptime failure: std.Io.File.LockError) @TypeOf(io.vtable.fileTryLock) {
+    return struct {
+        fn refuse(
+            _: ?*anyopaque,
+            _: std.Io.File,
+            lock: std.Io.File.Lock,
+        ) std.Io.File.LockError!bool {
+            std.debug.assert(lock == .exclusive);
+            return failure;
+        }
+    }.refuse;
+}
+
+fn unavailableLock(destination: bool, unsupported: bool, reserved: bool) !void {
+    var fixture: base.IdentityFixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const path = try fixture.path("state");
+    var table = io.vtable.*;
+    table.fileTryLock = if (unsupported)
+        lockFailure(error.FileLocksUnsupported)
+    else
+        lockFailure(error.SystemResources);
+    var failed = io;
+    failed.vtable = &table;
+    const expected: anyerror = if (unsupported)
+        error.FileLocksUnsupported
+    else
+        error.SystemResources;
+    if (!destination) {
+        var original = try native.Namespace.open(std.testing.allocator, io, path);
+        try original.close();
+        const observed: ?anyerror = attempted: {
+            const opened = if (reserved)
+                native.Namespace.openExisting(std.testing.allocator, failed, path)
+            else
+                native.Namespace.open(std.testing.allocator, failed, path);
+            var value = opened catch |err| break :attempted err;
+            try value.close();
+            break :attempted null;
+        };
+        try std.testing.expectEqual(@as(?anyerror, expected), observed);
+        var reopened = try native.Namespace.openExisting(std.testing.allocator, io, path);
+        try reopened.close();
+        return;
+    }
+    var site: Site = undefined;
+    try site.open(&fixture, path, false);
+    defer site.close();
+    _ = try seedCrash(&site);
+    if (reserved) try std.testing.expectError(error.Crash, site.run(.pending));
+    {
+        const saved = site.owner().io;
+        site.owner().io = failed;
+        defer site.owner().io = saved;
+        try std.testing.expectError(expected, site.run(.none));
+    }
+    try std.testing.expectEqual(0, (try site.state()).committed);
+    try std.testing.expectEqual(0, try directoryCount(site.directory));
+    const pending = (try site.get(.pending_manifest, cert.ExportState.id)).?;
+    const digest = std.fmt.bytesToHex(native.testing.digest(pending), .lower);
+    const completed = try site.run(.none);
+    try std.testing.expectEqualStrings(&digest, completed.generation.?);
+    try checkWatermark(&site, 1, &digest);
+}
+
+test "native_promotion. a destination lock failure preserves the pending generation" {
+    try unavailableLock(true, true, false);
+    try unavailableLock(true, false, true);
+}
+
+test "native_promotion. owner lock errors remain distinct from contention" {
+    try unavailableLock(false, true, false);
+    try unavailableLock(false, false, true);
+}

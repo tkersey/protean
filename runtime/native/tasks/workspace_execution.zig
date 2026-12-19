@@ -2026,7 +2026,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Stepped {
             var decision = try cuts.begin(Types, self, a, .{
                 .task = initial.task,
-                .work = initial.id,
+                .child = .{ .role = .work, .work = initial.id },
             }, initial.id, publication, initial.guard != null, .{
                 .revision = initial.execution_revision,
                 .control = evaluator.recordDigest(data.invocation.Control, control),

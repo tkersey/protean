@@ -363,6 +363,10 @@ pub const Exposure = extern struct {
         return .{ .task = self.task, .work = if (self.has_work == 0) null else self.work };
     }
 
+    fn contributes(self: Exposure) bool {
+        return self.unchecked != 0 or self.suspect != 0;
+    }
+
     fn range(self: Exposure) Unchecked {
         return .{ .count = self.unchecked, .first = self.first, .last = self.last };
     }
@@ -970,7 +974,11 @@ pub const Statistics = struct {
     overrun_nanoseconds: u64 = 0,
 };
 
-const StageBinding = struct { digest: state.Digest, revision: u64 };
+const StageBinding = struct {
+    digest: state.Digest,
+    revision: u64,
+    role: request_stage.Role = .work,
+};
 
 pub const Held = struct {
     cost: u64,
@@ -1435,7 +1443,7 @@ pub const Refusals = struct {
 const Compared = struct { verdict: ?Verdict, cost: u64 };
 
 const HoldRun = struct {
-    subject: Subject,
+    publisher: request_stage.Publisher,
     key: Key,
     pair: Pair,
     record: state.Digest,
@@ -1453,8 +1461,8 @@ pub const Ticket = struct {
 pub const Verifier = verification.Verifications(Ticket);
 
 pub const RequestHolds = struct {
-    stages: std.AutoHashMapUnmanaged(Subject, Progress) = .empty,
-    retired: std.ArrayList(Subject) = .empty,
+    stages: std.AutoHashMapUnmanaged(request_stage.Publisher, Progress) = .empty,
+    retired: std.ArrayList(request_stage.Publisher) = .empty,
 
     const Progress = struct {
         key: Key,
@@ -1474,7 +1482,7 @@ pub const RequestHolds = struct {
     pub fn retire(
         self: *RequestHolds,
         a: std.mem.Allocator,
-        subject: Subject,
+        subject: request_stage.Publisher,
         raw: ?[]const u8,
     ) !void {
         const held = self.stages.getPtr(subject) orelse return;
@@ -1500,17 +1508,17 @@ pub const RequestHolds = struct {
     }
 
     fn lookup(self: *RequestHolds, pending: HoldRun) ?*Progress {
-        const held = self.stages.getPtr(pending.subject) orelse return null;
+        const held = self.stages.getPtr(pending.publisher) orelse return null;
         if (!contracts.eql(held.key, pending.key) or
             !contracts.eql(held.binding.digest, pending.binding.digest)) return null;
-        if (pending.subject.work == null and
+        if (pending.publisher.child == null and
             held.binding.revision != pending.binding.revision) return null;
         return held;
     }
 
     fn reserve(self: *RequestHolds, a: std.mem.Allocator, pending: HoldRun) !*Progress {
         if (self.lookup(pending)) |held| return held;
-        const entry = try self.stages.getOrPut(a, pending.subject);
+        const entry = try self.stages.getOrPut(a, pending.publisher);
         entry.value_ptr.* = .{ .key = pending.key, .binding = pending.binding };
         return entry.value_ptr;
     }
@@ -1614,6 +1622,16 @@ pub const Owner = struct {
         settlement: evaluator.Refusal,
         image: state.Digest,
     ) !void {
+        try self.settleFor(.of(subject, .work), revision, settlement, image);
+    }
+
+    pub fn settleFor(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        revision: u64,
+        settlement: evaluator.Refusal,
+        image: state.Digest,
+    ) !void {
         std.debug.assert(self.namespace.store.transaction);
         const pair = switch (settlement) {
             inline else => |value| value.pair,
@@ -1625,9 +1643,9 @@ pub const Owner = struct {
             } },
             .captured => |attempt| .{ .capture = Capture.of(attempt) },
         };
-        try self.record(subject, revision, pair, .unobserved, arrival, image, .refusal, null);
+        try self.record(publisher, revision, pair, .unobserved, arrival, image, .refusal, null);
         if (arrival.key()) |key|
-            try request_stage.consumeSettled(&self.namespace.store, subject, .of(key));
+            try request_stage.consumeSettled(&self.namespace.store, publisher, .of(key));
     }
 
     pub fn registerSettlement(
@@ -1968,7 +1986,7 @@ pub const Owner = struct {
         const chosen = (try self.selection(subject.task)) orelse return;
         if (!chosen.forSubject(subject) or !contracts.eql(chosen.key, Id.of(key))) return;
         if (try self.parked(subject, chosen.key)) return;
-        _ = try self.takeSelection(subject, key, .attempt, .surrender);
+        _ = try self.takeSelection(.of(subject, .work), key, .attempt, .surrender);
     }
 
     fn retainedPair(saved: state.OpenAttempt) Pair {
@@ -2365,7 +2383,7 @@ pub const Owner = struct {
         const store = &self.namespace.store;
         const a = self.allocator;
         const task = subject.task;
-        const item = subject.work orelse {
+        if (subject.work == null) {
             const id = state.controllerExecutionIdentity(task);
             const Root = state.RootOperation;
             if (try parkRecord(Root, "root_operation", store, a, id, task)) |found| {
@@ -2373,22 +2391,26 @@ pub const Owner = struct {
                 defer root.deinit();
                 if (try self.opens(root.value.pending, key)) return true;
             }
-            return self.stagedSelection(subject, key);
-        };
-        const Residual = state.ControllerResidual;
-        if (try parkRecord(Residual, "controller_residual", store, a, item, task)) |found| {
-            var residual = found;
-            defer residual.deinit();
-            if (try self.opens(residual.value.outer_operation, key)) return true;
+            return self.stagedSelection(.{ .task = task }, key);
         }
+        if (try self.controllerSelection(subject, key, null)) return true;
+        return self.workSelection(subject, key);
+    }
+
+    fn workSelection(self: *Owner, subject: Subject, key: Id) !bool {
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        const task = subject.task;
+        const item = subject.work.?;
+        const publisher = request_stage.Publisher.of(subject, .work);
         const Work = @import("workspace_state.zig").Work;
         var held = try parkRecord(Work, "workspace_work", store, a, item, task) orelse
-            return self.stagedSelection(subject, key);
+            return self.stagedSelection(publisher, key);
         defer held.deinit();
         const guard = held.value.guard;
         if (!try self.opens(held.value.outer_operation, key) and
             !(guard != null and try self.opens(guard.?.reference_operation, key)) and
-            !try self.stagedSelection(subject, key)) return false;
+            !try self.stagedSelection(publisher, key)) return false;
         var remote = try @import("placement_journal.zig").remoteWorkState(store, a, task, item);
         defer remote.deinit();
         const latest = remote.latest orelse return true;
@@ -2409,10 +2431,38 @@ pub const Owner = struct {
         };
     }
 
-    fn stagedSelection(self: *Owner, subject: Subject, key: Id) !bool {
-        const stages = @import("tasks/request_stage.zig");
-        const stage = stages.load(self.allocator, &self.namespace.store, subject) catch |err|
-            return if (err == error.PrivateStageUnavailable) true else err;
+    fn controllerSelection(
+        self: *Owner,
+        subject: Subject,
+        key: Id,
+        retiring: ?request_stage.Role,
+    ) !bool {
+        if (retiring != .boot and try self.stagedSelection(.of(subject, .boot), key))
+            return true;
+        if (retiring == .residual) return false;
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        const task = subject.task;
+        const item = subject.work.?;
+        const Residual = state.ControllerResidual;
+        if (try parkRecord(Residual, "controller_residual", store, a, item, task)) |found| {
+            var residual = found;
+            defer residual.deinit();
+            if (try self.opens(residual.value.outer_operation, key)) return true;
+            if (try self.stagedSelection(.of(subject, .residual), key)) return true;
+        }
+        return false;
+    }
+
+    fn stagedSelection(self: *Owner, publisher: request_stage.Publisher, key: Id) !bool {
+        const store = &self.namespace.store;
+        const stage = request_stage.loadFor(self.allocator, store, publisher) catch |err| {
+            if (err != error.PrivateStageUnavailable) return err;
+            const raw = try self.body(.adaptive_arrival, &publisher.task, self.allocator) orelse
+                return false;
+            defer self.allocator.free(raw);
+            return contracts.eql(try decode(Id, raw), key);
+        };
         var held = stage orelse return false;
         defer held.deinit();
         if (!contracts.eql(held.value.key, @as(?Id, key))) return false;
@@ -2428,6 +2478,8 @@ pub const Owner = struct {
         const chosen = try self.selection(subject.task) orelse return;
         if (!chosen.forSubject(subject)) return;
         if (self.namespace.custody.contains(custodyId(chosen.key.toKey()))) return;
+        if (try self.controllerSelection(subject, chosen.key, null)) return;
+        const publisher = request_stage.Publisher.of(subject, .work);
         const store = &self.namespace.store;
         const Work = @import("workspace_state.zig").Work;
         var held = try parkRecord(
@@ -2438,7 +2490,7 @@ pub const Owner = struct {
             item,
             subject.task,
         ) orelse {
-            if (!try self.stagedSelection(subject, chosen.key))
+            if (!try self.stagedSelection(publisher, chosen.key))
                 try self.forfeit(subject.task, chosen);
             return;
         };
@@ -2446,7 +2498,7 @@ pub const Owner = struct {
         const guard = held.value.guard;
         const local = try self.opens(held.value.outer_operation, chosen.key) or
             (guard != null and try self.opens(guard.?.reference_operation, chosen.key)) or
-            try self.stagedSelection(subject, chosen.key);
+            try self.stagedSelection(publisher, chosen.key);
         if (!local or !remoteHoldsSelection(observed, held.value.execution_revision, chosen.key))
             try self.forfeit(subject.task, chosen);
     }
@@ -2630,15 +2682,24 @@ pub const Owner = struct {
 
     fn takeSelection(
         self: *Owner,
-        subject: Subject,
+        publisher: request_stage.Publisher,
         key: ?Key,
         boundary: enum { attempt, publication },
         disposition: enum { queue, surrender },
     ) !?u64 {
+        const subject = publisher.subject();
         const chosen = (try self.selection(subject.task)) orelse return null;
         if (!chosen.forSubject(subject)) return null;
         const matches = if (key) |k| contracts.eql(chosen.key, Id.of(k)) else false;
         if (!matches and boundary == .attempt) return null;
+        if (!matches and publisher.child != null) {
+            const role = publisher.roleOf();
+            if (try self.controllerSelection(subject, chosen.key, role)) return null;
+            if (role != .work) {
+                if (self.namespace.custody.contains(custodyId(chosen.key.toKey()))) return null;
+                if (try self.workSelection(subject, chosen.key)) return null;
+            }
+        }
         var value = try self.loadLedger(subject.task);
         if (!contracts.eql(value.outstanding, chosen.key)) return error.CorruptState;
         const estimate = value.reserved;
@@ -2717,7 +2778,19 @@ pub const Owner = struct {
         requested: bool,
         head: ?request_stage.Head,
     ) !Gate {
-        const outcome = self.foregroundOutcome(subject, used, source, requested, head) catch |err| {
+        return self.gateFor(.of(subject, .work), used, source, requested, head);
+    }
+
+    pub fn gateFor(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        used: ?Certified,
+        source: Source,
+        requested: bool,
+        head: ?request_stage.Head,
+    ) !Gate {
+        const pending = self.foregroundOutcome(publisher, used, source, requested, head);
+        const outcome = pending catch |err| {
             if (deferrable(err)) return .deferred;
             return err;
         };
@@ -2778,25 +2851,26 @@ pub const Owner = struct {
 
     fn foregroundOutcome(
         self: *Owner,
-        subject: Subject,
+        publisher: request_stage.Publisher,
         used: ?Certified,
         source: Source,
         requested: bool,
         head: ?request_stage.Head,
     ) !Foreground {
+        const subject = publisher.subject();
         const holding = requested and try self.currentHold(subject.task);
         if (holding and try self.suspected(subject)) return .{ .decided = .suspect };
-        const certified = used orelse return .{ .decided = try self.baseGate(subject, holding) };
+        const certified = used orelse return .{ .decided = try self.baseGate(publisher, holding) };
         if (try self.fenced(certified.pair)) return .{ .decided = .fenced };
         if (!holding) return .{ .decided = .{ .release = null } };
         _ = self.namespace.sealedHead() catch return .{ .decided = .incomplete };
-        const stage = try self.matchingStage(subject, certified, source.image.digest, head) orelse
+        const stage = try self.matchingStage(publisher, certified, source.image.digest, head) orelse
             return .{ .decided = .incomplete };
         defer self.allocator.free(stage.bytes);
         if (builtin.is_test) if (self.probe.comparing) |probe| try probe(self, subject, certified);
         const attempt = stage.attempt;
         const pending: HoldRun = .{
-            .subject = subject,
+            .publisher = publisher,
             .key = attempt.key,
             .pair = attempt.pair,
             .record = @import("protean_content").digest(attempt.record),
@@ -3006,12 +3080,12 @@ pub const Owner = struct {
         if (next == .decided) held.verdict = next.decided;
     }
 
-    fn baseGate(self: *Owner, subject: Subject, holding: bool) !Gate {
+    fn baseGate(self: *Owner, publisher: request_stage.Publisher, holding: bool) !Gate {
         const store = &self.namespace.store;
         if (!holding) return .{ .release = null };
-        if (subject.work == null and !try store.root_stages.contains(store, subject.task))
+        if (publisher.child == null and !try store.root_stages.contains(store, publisher.task))
             return .{ .release = null };
-        if (try request_stage.bytes(self.allocator, store, subject)) |saved| {
+        if (try request_stage.bytesFor(self.allocator, store, publisher)) |saved| {
             self.allocator.free(saved);
             return .incomplete;
         }
@@ -3022,15 +3096,16 @@ pub const Owner = struct {
 
     fn matchingStage(
         self: *Owner,
-        subject: Subject,
+        publisher: request_stage.Publisher,
         candidate: Certified,
         image: state.Digest,
         expected: ?request_stage.Head,
     ) !?StagedAttempt {
+        const subject = publisher.subject();
         const head = expected orelse return null;
         const attempt = candidate.evidence() orelse return null;
         const a = self.allocator;
-        var owned = try request_stage.bytes(a, &self.namespace.store, subject);
+        var owned = try request_stage.bytesFor(a, &self.namespace.store, publisher);
         defer if (owned) |bytes| a.free(bytes);
         const raw = owned orelse return null;
         if (raw.len == 0) return null;
@@ -3048,14 +3123,18 @@ pub const Owner = struct {
         const current = try request_stage.currentRevision(
             a,
             &self.namespace.store,
-            subject,
+            publisher,
             head.revision,
         ) orelse return null;
         owned = null;
         return .{
             .bytes = raw,
             .attempt = saved.certified(null).attempt.?,
-            .binding = .{ .digest = @import("protean_content").digest(raw), .revision = current },
+            .binding = .{
+                .digest = @import("protean_content").digest(raw),
+                .revision = current,
+                .role = publisher.roleOf(),
+            },
         };
     }
 
@@ -3083,14 +3162,27 @@ pub const Owner = struct {
         image: state.Digest,
         head: ?request_stage.Head,
     ) !Gate {
+        return self.checkReleaseFor(.of(subject, .work), used, requested, compared, image, head);
+    }
+
+    pub fn checkReleaseFor(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        used: ?Certified,
+        requested: bool,
+        compared: ?Held,
+        image: state.Digest,
+        head: ?request_stage.Head,
+    ) !Gate {
+        const subject = publisher.subject();
         if (builtin.is_test) if (self.probe.releasing) |inject| try inject();
         const holding = requested and try self.currentHold(subject.task);
         if (holding and try self.suspected(subject)) return .suspect;
-        const candidate = used orelse return self.baseGate(subject, holding);
+        const candidate = used orelse return self.baseGate(publisher, holding);
         if (try self.fenced(candidate.pair)) return .fenced;
         if (compared) |held| {
             if (!held.authorizes(subject, candidate)) return .incomplete;
-            const stage = try self.matchingStage(subject, candidate, image, head) orelse
+            const stage = try self.matchingStage(publisher, candidate, image, head) orelse
                 return .incomplete;
             defer self.allocator.free(stage.bytes);
             if (!contracts.eql(held.stage, stage.binding)) return .incomplete;
@@ -3185,10 +3277,22 @@ pub const Owner = struct {
         source: Source,
         held: ?Held,
     ) !void {
+        try self.settlePublication(.of(subject, .work), revision, used, source, held);
+    }
+
+    pub fn settlePublication(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        revision: u64,
+        used: ?Certified,
+        source: Source,
+        held: ?Held,
+    ) !void {
+        const subject = publisher.subject();
         if (subject.work == null) self.clearWaiting(subject.task);
         try self.namespace.refusals.flush(self.namespace);
         const certified = used orelse {
-            _ = try self.takeSelection(subject, null, .publication, .surrender);
+            _ = try self.takeSelection(publisher, null, .publication, .surrender);
             var counters = try self.report();
             counters.base_publications +|= 1;
             return self.put(.report, Report.id, counters);
@@ -3196,7 +3300,7 @@ pub const Owner = struct {
         if (certified.evidence() != null and !try self.register(certified.pair.artifact, source))
             try self.bindOrigin(certified.pair.artifact, source);
         try self.record(
-            subject,
+            publisher,
             revision,
             certified.pair,
             .of(certified.executor),
@@ -3222,7 +3326,7 @@ pub const Owner = struct {
 
     fn record(
         self: *Owner,
-        subject: Subject,
+        publisher: request_stage.Publisher,
         revision: u64,
         pair: Pair,
         executor: Executor,
@@ -3231,6 +3335,7 @@ pub const Owner = struct {
         outcome: Outcome,
         held: ?Held,
     ) !void {
+        const subject = publisher.subject();
         try self.persistObservation(subject.task, pair);
         var value = try self.pairState(pair);
         try value.observe(executor);
@@ -3245,7 +3350,7 @@ pub const Owner = struct {
         else
             false;
         const selected = try self.takeSelection(
-            subject,
+            publisher,
             arrival.key(),
             if (outcome == .publication) .publication else .attempt,
             if (adaptive_capture) .queue else .surrender,
@@ -3798,47 +3903,141 @@ pub const Owner = struct {
             return contracts.eql(current, prior) or current.extendsRange(prior);
         }
 
+        fn importedSince(store: *Store, task: state.TaskId, revision: u64) !bool {
+            var query = try store.database.prepare(
+                "SELECT id FROM records WHERE task=? AND kind='origin'",
+                &.{.{ .blob = &task }},
+            );
+            defer query.deinit();
+            while (try query.step() == .row) {
+                const bytes = try query.bytes(0);
+                if (bytes.len != 32) return error.CorruptState;
+                const id = bytes[0..32].*;
+                var origin = try parkRecord(
+                    state.Origin,
+                    "origin",
+                    store,
+                    store.allocator,
+                    id,
+                    task,
+                ) orelse return error.CorruptState;
+                defer origin.deinit();
+                if (!contracts.eql(origin.value.task, task) or !contracts.eql(origin.value.id, id))
+                    return error.CorruptState;
+                if (origin.value.source_revision >= revision) return true;
+            }
+            return false;
+        }
+
+        fn retiredPrefix(shared: *LegacyCoverage, cut: u64) void {
+            const root = &shared.rows[0];
+            const copy = &shared.rows[1];
+            var fixed = copy.window.fixed;
+            copy.value.inherited = @min(copy.value.inherited, fixed.count);
+            if (fixed.count == 0 or fixed.first > cut) return;
+            if (fixed.last > cut) {
+                const retired = copy.value.uses -| copy.value.unchecked;
+                const surviving = @max(1, copy.value.inherited -| retired);
+                fixed.count = @min(surviving, fixed.count -| 1);
+                if (fixed.count == 0) return;
+                fixed.last = if (fixed.count == 1) fixed.first else cut;
+            } else fixed.count = copy.value.inherited;
+            root.window.fixed.include(fixed);
+            root.value.uses +|= fixed.count;
+            root.value.inherited +|= fixed.count;
+            root.value.update(root.window.range());
+            shared.common_fixed = fixed.count;
+        }
+
+        fn prefixWindow(
+            store: *Store,
+            root: Exposure,
+            source: ExposureWindow,
+            cut: u64,
+        ) !?ExposureWindow {
+            var prefix = ExposureWindow{ .fixed = .{}, .pending = source.pending };
+            for (&prefix.pending) |*entry| {
+                if (entry.key.empty()) continue;
+                if (entry.revision > cut) {
+                    entry.* = .{};
+                    continue;
+                }
+                if (try recorded(store, root, entry.*)) |job| {
+                    if (!exposureMatches(root, job.subject())) return null;
+                }
+            }
+            return prefix;
+        }
+
+        fn earlierFixed(fixed: Unchecked, remaining: u64, cut: u64) Unchecked {
+            if (remaining == 0) return .{};
+            if (fixed.count <= remaining) return fixed;
+            var prior = fixed;
+            prior.count = remaining;
+            if (fixed.first <= cut)
+                prior.last = if (remaining == 1) fixed.first else @min(cut, fixed.last);
+            return prior;
+        }
+
         fn overwrittenPrefix(
             store: *Store,
             copy: Exposure,
             window: ExposureWindow,
         ) !?LegacyCoverage {
-            if (copy.has_work != 1 or copy.inherited <= window.fixed.count or
+            if (copy.has_work != 1 or copy.inherited == 0 or
                 !contracts.eql(copy.range(), window.range())) return null;
-            const id = exposureId(.{ .task = copy.task }, copy.pair.toPair());
+            const subject: Subject = .{ .task = copy.task };
+            const id = exposureId(subject, copy.pair.toPair());
             const root = try read(store, Exposure, .exposure, &id) orelse return null;
-            const cut = try activationRevision(store, copy) orelse return null;
-            for (window.pending) |entry| {
-                if (entry.key.empty()) continue;
-                const job = try recorded(store, copy, entry) orelse continue;
-                if (!exposureMatches(copy, job.subject())) return null;
-            }
+            if (!exposureMatches(root, subject) or !contracts.eql(root.pair, copy.pair))
+                return error.CorruptState;
+            const boundary = try activationBoundary(store, copy) orelse return null;
+            if (try importedSince(store, copy.task, boundary.task)) return null;
+            const cut = boundary.execution;
             const source = try taggedWindow(store, root);
-            var prefix = ExposureWindow{ .fixed = .{}, .pending = source.pending };
-            for (&prefix.pending) |*entry| {
-                if (entry.revision > cut) entry.* = .{};
-            }
-            const keyed = prefix.range().count;
-            if (keyed > copy.inherited) return null;
-            const remaining = copy.inherited - keyed;
-            const fixed = source.fixed;
-            if (remaining != 0 and fixed.count != 0) {
-                prefix.fixed = fixed;
-                if (fixed.count > remaining) {
-                    if (fixed.first > cut) return null;
-                    prefix.fixed.count = remaining;
-                    prefix.fixed.last = if (remaining == 1) fixed.first else @min(cut, fixed.last);
-                }
-            }
-            if (prefix.range().count == 0) return null;
             var shared = LegacyCoverage{
                 .rows = .{
                     .{ .value = root, .window = source },
-                    .{ .value = copy, .window = prefix },
+                    .{ .value = copy, .window = window },
                 },
                 .promoted = true,
-                .common_fixed = prefix.fixed.count,
             };
+            for (window.pending) |entry| {
+                if (entry.key.empty()) continue;
+                if (try source.contains(entry.key, entry.revision)) {
+                    if (source.fixed.first <= window.fixed.last and
+                        window.fixed.first <= source.fixed.last)
+                    {
+                        const available = @min(source.fixed.count, window.fixed.count);
+                        shared.common_fixed = @min(copy.inherited, available);
+                    }
+                    return shared;
+                }
+                const job = try recorded(store, copy, entry) orelse continue;
+                if (!exposureMatches(copy, job.subject())) return null;
+            }
+            var prefix = try prefixWindow(store, root, source, cut) orelse return null;
+            const keyed = prefix.range();
+            if (keyed.count > copy.inherited) return null;
+            if (keyed.count == 0 and (root.uses < copy.inherited or
+                source.fixed.count == 0 or source.fixed.first > cut))
+            {
+                shared.retiredPrefix(cut);
+                return shared;
+            }
+            if (window.fixed.count >= copy.inherited and covers(window.fixed, keyed) and
+                keyed.count != 0)
+            {
+                try shared.link(store, copy, prefix, window);
+                return shared;
+            }
+            prefix.fixed = earlierFixed(source.fixed, copy.inherited - keyed.count, cut);
+            shared.rows[1].window = prefix;
+            shared.common_fixed = prefix.fixed.count;
+            if (copy.inherited <= window.fixed.count and covers(window.fixed, prefix.range())) {
+                try shared.unfold(store, 1, copy, prefix.range(), window);
+                return shared;
+            }
             const target = &shared.rows[1].value;
             target.inherited = prefix.fixed.count;
             target.uses = copy.inherited;
@@ -3854,11 +4053,11 @@ pub const Owner = struct {
                 const active = try read(store, ExposureWindow, .exposure_window, &id);
                 if (active == null and item == null) continue;
                 const value = try read(store, Exposure, .exposure, &id) orelse continue;
-                if (active == null and value.inherited <= value.unchecked) continue;
                 const window = active orelse ExposureWindow{ .fixed = value.range() };
                 if (!exposureMatches(value, subject) or !contracts.eql(value.pair, Code.of(pair)))
                     return error.CorruptState;
                 if (try overwrittenPrefix(store, value, window)) |shared| return shared;
+                if (active == null and value.inherited <= value.unchecked) continue;
                 if (active != null and item != null) {
                     if (try replacedRoot(store, value, &window, false)) |root|
                         return try restoreTarget(store, root, value, window, false);
@@ -3929,7 +4128,13 @@ pub const Owner = struct {
             return shared;
         }
 
+        const Activation = struct { task: u64, execution: u64 };
+
         fn activationRevision(store: *Store, copy: Exposure) !?u64 {
+            return (try activationBoundary(store, copy) orelse return null).execution;
+        }
+
+        fn activationBoundary(store: *Store, copy: Exposure) !?Activation {
             var arena = std.heap.ArenaAllocator.init(store.allocator);
             defer arena.deinit();
             const a = arena.allocator();
@@ -3971,7 +4176,7 @@ pub const Owner = struct {
                     item.value.control_revision != 1 or item.cut != null or
                     item.value.execution_revision > current.execution_revision)
                     return error.CorruptState;
-                return item.value.execution_revision;
+                return .{ .task = event.revision, .execution = item.value.execution_revision };
             }
             return null;
         }
@@ -4132,6 +4337,7 @@ pub const Owner = struct {
                 if (try read(store, ExposureWindow, .exposure_window, &old)) |saved|
                     return promotedWindow(store, subject, pair, saved);
                 if (!sharedKey(subject)) return null;
+                if (try savedOverlap(store, subject.task, Code.of(pair)) != null) return null;
                 return relocated(store, subject.task, pair);
             }
             if (!sharedKey(subject)) return null;
@@ -4299,13 +4505,16 @@ pub const Owner = struct {
             return self.rows[@intFromBool(!exposureMatches(self.rows[0].value, subject))];
         }
 
-        fn overlap(store: *Store, task: state.TaskId, code: Code) !u64 {
+        fn savedOverlap(store: *Store, task: state.TaskId, code: Code) !?u64 {
             const key = task ++ std.mem.asBytes(&code).*;
-            return try read(store, u64, .exposure_overlap, &key) orelse 0;
+            return read(store, u64, .exposure_overlap, &key);
+        }
+
+        fn overlap(store: *Store, task: state.TaskId, code: Code) !u64 {
+            return try savedOverlap(store, task, code) orelse 0;
         }
 
         fn remember(owner: *Owner, task: state.TaskId, code: Code, common: u64) !void {
-            if (common == 0) return;
             const key = task ++ std.mem.asBytes(&code).*;
             try owner.put(.exposure_overlap, &key, common);
         }
@@ -4326,7 +4535,8 @@ pub const Owner = struct {
                     try owner.put(.exposure_window, &id, row.window);
                 } else try store.deleteCertification(@backingInt(Kind.exposure_window), &id);
             }
-            try remember(owner, subject.task, Code.of(pair), shared.common_fixed);
+            if (sharedKey(subject))
+                try remember(owner, subject.task, Code.of(pair), shared.common_fixed);
             const old = legacyExposureId(subject, pair);
             for ([_]Kind{ .exposure, .exposure_window, .suspect }) |kind|
                 try store.deleteCertification(@backingInt(kind), &old);
@@ -4680,10 +4890,10 @@ pub const Owner = struct {
                     for (projected.entries()) |row| {
                         if (row.window.active()) try list.append(self.allocator, row.value);
                     }
-                } else if (value.unchecked != 0 or value.suspect != 0) {
+                } else if (value.contributes()) {
                     try list.append(self.allocator, value);
                 }
-            } else if (value.unchecked != 0 or value.suspect != 0) {
+            } else {
                 try appendExposure(self.allocator, store, &list, id, value);
             }
         }
@@ -4703,12 +4913,11 @@ pub const Owner = struct {
         const successor: Subject = .{ .task = task, .work = boot };
         const reciprocal = contracts.eql(residual, boot);
         for (rows) |value| {
-            if (!exposureMatches(value, root)) continue;
-            if (reciprocal and try self.exposure(successor, value.pair.toPair()) != null) continue;
-            try self.copyExposure(root, predecessor, value, false);
+            if (!value.contributes() or !exposureMatches(value, root)) continue;
+            try self.copyExposure(root, predecessor, value, reciprocal);
         }
         for (rows) |value| {
-            if (!exposureMatches(value, successor)) continue;
+            if (!value.contributes() or !exposureMatches(value, successor)) continue;
             try self.copyExposure(successor, root, value, reciprocal);
         }
     }
@@ -4732,10 +4941,12 @@ pub const Owner = struct {
         reciprocal: bool,
     ) !void {
         const pair = source.pair.toPair();
+        const target = try self.exposure(to, pair);
+        const joined = reciprocal and target != null and target.?.contributes();
+        if (joined and from.work == null) return;
         var carried = (try self.exposureWindow(from, pair)) orelse ExposureWindow{
             .fixed = source.range(),
         };
-        const target = try self.exposure(to, pair);
         var value = target orelse Exposure{
             .task = to.task,
             .has_work = @intFromBool(to.work != null),
@@ -4773,7 +4984,6 @@ pub const Owner = struct {
                 );
             } else try self.trackExposure(value, &window, entry.key, entry.revision);
         }
-        const joined = reciprocal and target != null;
         if (!joined and compacted != 0) try self.syncExposureWindow(from, pair, carried);
         try self.storeWindowedExposure(&value, window);
         if (joined) {
@@ -4862,6 +5072,11 @@ pub const Owner = struct {
             try self.trackExposure(value.*, &window, job.key, job.revision);
         value.inherited +|= carried.count;
         try self.storeWindowedExposure(value, window);
+        if (subject.work != null and LegacyCoverage.sharedKey(subject)) {
+            const store = &self.namespace.store;
+            const common = try LegacyCoverage.overlap(store, subject.task, value.pair);
+            try LegacyCoverage.remember(self, subject.task, value.pair, common);
+        }
     }
 
     pub fn releaseExposure(self: *Owner, job: Job, agreed: bool) !void {

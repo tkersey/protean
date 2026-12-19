@@ -86,7 +86,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.certifier.?.holds(value.id))
                 try @import("request_stage.zig").discardStaged(self.namespace, self.certifier, .{
                     .task = value.id,
-                    .work = operation_value.id,
+                    .child = .{ .role = .boot, .work = operation_value.id },
                 });
             try store(self).putRecord(
                 state.ControllerSuccession,
@@ -344,7 +344,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 Types,
                 self,
                 a,
-                .{ .task = parent.id, .work = id },
+                .{ .task = parent.id, .child = .{ .role = .boot, .work = id } },
                 null,
                 publication,
                 false,
@@ -413,8 +413,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 parent.id,
                 operation_value,
             );
-            if (self.certifier) |owner| try owner.settle(
-                .{ .task = parent.id, .work = operation_value.id },
+            if (self.certifier) |owner| try owner.settlePublication(
+                .of(.{ .task = parent.id, .work = operation_value.id }, .boot),
                 value.revision,
                 released.publication.certified,
                 source,

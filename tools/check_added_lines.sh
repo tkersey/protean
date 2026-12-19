@@ -9,7 +9,8 @@ fi
 base=$(git rev-parse --verify "$1^{tree}")
 head=$(git rev-parse --verify "$2^{commit}")
 
-git diff --default-prefix -U0 --no-color --no-ext-diff --no-renames "$base" "$head" -- '*.zig' | awk '
+git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-context=0 -U0 \
+    --text --no-textconv --no-color --no-ext-diff --no-renames "$base" "$head" -- ':(top)*.zig' | awk '
     function trim(text) {
         sub(/^[ \t]+/, "", text)
         sub(/[ \t]+$/, "", text)
@@ -85,7 +86,13 @@ git diff --default-prefix -U0 --no-color --no-ext-diff --no-renames "$base" "$he
         }
     }
     /^diff --git / { flush(); header = 1; next }
-    header && /^\+\+\+ / { path = substr($0, 7); next }
+    header && /^\+\+\+ / {
+        path = substr($0, 5)
+        sub(/\t$/, "", path)
+        if (path ~ /^"b\//) path = substr(path, 2, length(path) - 2)
+        path = substr(path, 3)
+        next
+    }
     header && /^--- / { next }
     /^@@ / {
         flush()
