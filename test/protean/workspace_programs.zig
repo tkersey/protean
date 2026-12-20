@@ -5427,6 +5427,78 @@ fn progressKeepsRefusal(fixture: anytype) !void {
     try service.validateWorkspace(a, sliced.task);
 }
 
+test "workspace commands keep the origin of a suspended turn across park" {
+    try withContextOwner(parkedOrigin);
+}
+
+fn parkedOrigin(fixture: anytype) !void {
+    try suspendedHistory(fixture, false, false, false, 1);
+}
+
+test "workspace commands advance a reopened cut on the next suspension" {
+    try withContextOwner(suspendedCut);
+}
+
+fn suspendedCut(fixture: anytype) !void {
+    try suspendedHistory(fixture, true, true, true, 1);
+}
+
+fn suspendedHistory(
+    fixture: anytype,
+    reopen: bool,
+    advance: bool,
+    stale: bool,
+    quantum: u64,
+) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "suspended-input");
+    var start = try authoredStart(service, a, validated, input, authored);
+    start.work.start.policy = .{ .stop = .terminal, .continuation = .owner_scheduled };
+    const id = try startedWork(service, a, task, start, "suspend");
+    try pumpQuantum(service, a, task, id, "first-slice", quantum);
+    try pumpQuantum(service, a, task, id, "second-slice", quantum);
+    if (reopen) {
+        const parent = (try service.task(a, task)).value;
+        _ = try service.resumeTask(a, "resume-suspended", task, parent.revision);
+    }
+    const before = (try service.workspaceWork(a, task, id)).value;
+    const first = before.outer_operation orelse return error.MissingOperation;
+    try std.testing.expectEqual(reopen, before.cut != null);
+    if (reopen) try std.testing.expectEqual(1, before.cut.?.reopens);
+    if (advance) {
+        try pumpQuantum(service, a, task, id, "third-slice", quantum);
+    } else try controlWork(service, a, task, id, .park, "park-suspended");
+    var work = (try service.workspaceWork(a, task, id)).value;
+    const pending = work.outer_operation orelse return error.MissingOperation;
+    try std.testing.expectEqual(first.origin, pending.origin);
+    try std.testing.expectEqual(advance, !contracts.eql(first.capsule, pending.capsule));
+    const bytes = try service.namespace.store.object(a, pending.capsule, null);
+    var cap = try contracts.decodeOwned(kosmos.Capsule.Envelope, a, bytes);
+    defer cap.deinit();
+    try std.testing.expect(cap.value.record.outer_revision > pending.origin + 1);
+    if (reopen) try std.testing.expectEqual(@intFromBool(!advance), work.cut.?.reopens);
+    var facts: @TypeOf(service.*).CompilerFacts = .{ .allocator = service.allocator };
+    defer facts.deinit();
+    const checks = .{ .service = service, .scratch = a, .facts = &facts };
+    try validateCutHistory(checks, task);
+    if (stale) {
+        try std.testing.expect(reopen and advance);
+        work.cut = before.cut;
+    } else work.outer_operation.?.origin += 1;
+    try rejectForgedWork(checks, work);
+}
+
 fn forgedCutWork(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
@@ -5462,12 +5534,18 @@ fn rejectForgedCut(
     work: native.workspace.Work,
     cut: native.testing.state.CutRecord,
 ) !void {
+    var forged = work;
+    forged.cut = cut;
+    try rejectForgedWork(checks, forged);
+}
+
+fn rejectForgedWork(checks: anytype, work: native.workspace.Work) !void {
     const service = checks.service;
     const a = checks.scratch;
     const store = &service.namespace.store;
     try store.begin();
     defer store.rollback();
-    try forgeLastCut(service, a, work, cut);
+    try forgeLastWork(service, a, work);
     var manifest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(service.assets.manifest, &manifest, .{});
     const index = try store.archiveIndex(a, work.task, .{
@@ -5486,48 +5564,34 @@ fn forgeLastCut(
     work: native.workspace.Work,
     cut: native.testing.state.CutRecord,
 ) !void {
+    var forged = work;
+    forged.cut = cut;
+    try forgeLastWork(service, a, forged);
+}
+
+fn forgeLastWork(service: anytype, a: std.mem.Allocator, work: native.workspace.Work) !void {
     const store = &service.namespace.store;
-    var events = try store.database.prepare(
-        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WHE" ++
-            "RE e.task=? AND e.seq=?",
-        &.{ .{ .blob = &work.task }, .{ .integer = @intCast(work.event_watermark) } },
-    );
-    defer events.deinit();
-    try std.testing.expect(try events.step() == .row);
-    const event_value = (try contracts.decodeOwned(
-        native.testing.state.Event,
+    const item = try publicationAt(service, a, work);
+    var snapshot = (try contracts.decodeOwned(
+        native.workspace.WorkObservation,
         a,
-        try events.bytes(0),
+        try store.acquiredObject(a, item.observation, null),
     )).value;
-    for (event_value.workspace_publications.items) |item| {
-        if (!contracts.eql(item.work, work.id)) continue;
-        var snapshot = (try contracts.decodeOwned(
-            native.workspace.WorkObservation,
-            a,
-            try store.acquiredObject(a, item.observation, null),
-        )).value;
-        snapshot.work.cut = cut;
-        snapshot.work.schedule = work.schedule;
-        snapshot.work.blocker = work.blocker;
-        const rewritten = try store.putObject(
-            try contracts.encodeOwned(native.workspace.WorkObservation, a, snapshot),
-        );
-        try replaceObservationReceipts(store, a, work.task, item.observation, rewritten);
-        try replaceWorkPublicationEvent(
-            store,
-            a,
-            work.task,
-            work.id,
-            work.event_watermark,
-            rewritten,
-            &snapshot.work,
-        );
-        var forged = work;
-        forged.cut = cut;
-        const Work = native.workspace.Work;
-        return store.putTurnRecord(Work, "workspace_work", work.id, work.task, forged);
-    }
-    return error.MissingPublication;
+    snapshot.work = work;
+    const rewritten = try store.putObject(
+        try contracts.encodeOwned(native.workspace.WorkObservation, a, snapshot),
+    );
+    try replaceObservationReceipts(store, a, work.task, item.observation, rewritten);
+    try replaceWorkPublicationEvent(
+        store,
+        a,
+        work.task,
+        work.id,
+        work.event_watermark,
+        rewritten,
+        &work,
+    );
+    try store.putTurnRecord(native.workspace.Work, "workspace_work", work.id, work.task, work);
 }
 
 fn pumpRefused(

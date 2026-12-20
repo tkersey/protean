@@ -9979,6 +9979,59 @@ test "native_certification. adaptive operational retries yield to foreground wor
     try adaptiveTurns(.{});
 }
 
+fn refusedAdaptiveTurns(foreground: bool, due: bool, retained: bool) !void {
+    var run: SliceRun = undefined;
+    try run.init("refused-adaptive-turns");
+    defer run.deinit();
+    const service = &run.held.service;
+    const owner = service.certifier.?;
+    const a = run.held.fixture.arena.allocator();
+    if (retained) {
+        try run.issue();
+        try std.testing.expect(!try run.settled());
+    }
+    const right = try owner.slice(try onlyJob(owner));
+    try std.testing.expectEqual(retained, right.cursor_bytes != 0);
+    owner.probe.child_cpu = null;
+    refuseVerifierThreads();
+    defer restoreVerifierThreads();
+    _ = owner.due();
+    for ([_][]const u8{ "peer-one", "peer-two" }, 1..) |name, attempt| {
+        if (owner.verifier.refused_until != 0)
+            owner.verifier.refused_until -= native.testing.verification.refused_ms;
+        const repay = owner.floor.overrun + right.nanoseconds + certification.floor_burst;
+        owner.frozen = owner.now() + 10 * repay;
+        if (!due) _ = owner.due();
+        const peer = if (foreground) try submit(service, a, name, text(name)) else null;
+        const progress = try run.session.tick(a);
+        const launches = if (due or !foreground) attempt else 0;
+        try std.testing.expectEqual(launches, JobThreads.count(&JobThreads.started, .verification));
+        try std.testing.expectEqual(0, JobThreads.count(&JobThreads.owned, .verification));
+        try std.testing.expectEqual(null, owner.probe.child_cpu);
+        if (peer) |task| {
+            try std.testing.expectEqual(.progressed, progress);
+            try std.testing.expect((try service.task(a, task)).value.revision > 1);
+        } else if (attempt > 1) try std.testing.expectEqual(.idle, progress);
+        const pending = try onlyJob(owner);
+        const retry = try owner.slice(pending);
+        const paid = try owner.ledger(pending.task);
+        try std.testing.expectEqual(.pending, pending.phase);
+        try std.testing.expectEqual(run.job.key, pending.key);
+        try std.testing.expectEqual(run.job.key, paid.outstanding);
+        try std.testing.expectEqual(0, pending.charged);
+        try std.testing.expectEqual(right.number + launches, pending.runs);
+        try std.testing.expectEqual(right.authorized_cursor, retry.authorized_cursor);
+        try std.testing.expectEqual(right.cursor_bytes, retry.cursor_bytes);
+        try std.testing.expectEqual(right.nanoseconds, retry.nanoseconds);
+        try std.testing.expect(try hasEvidence(owner, pending.key));
+    }
+}
+
+test "native_certification. repeated refused adaptive launches yield to peers and parking" {
+    try refusedAdaptiveTurns(true, true, true);
+    try refusedAdaptiveTurns(false, true, false);
+}
+
 test "native_certification. synchronous adaptive retries return idle and keep the next turn" {
     var run: SliceRun = undefined;
     try run.init("synchronous-retries");

@@ -3891,6 +3891,7 @@ pub const Owner = struct {
                 if (completed.yield_adaptive) continue;
                 const progress = try self.advanceAdaptive(job) orelse continue;
                 if (progress != .yielded) return true;
+                if (self.verifier.asynchronous() and job.unstarted()) completed.progressed = true;
                 completed.yield_adaptive = true;
                 return false;
             }
@@ -4199,7 +4200,7 @@ pub const Owner = struct {
         var right = run.right;
         const parent = self.cpu() -| started;
         self.serve(try self.reconcile(&job, &right, done, parent, run.closed));
-        return .settled;
+        return .of(done.output);
     }
 
     const operational: runner.Finished = .{ .output = .{ .retry = .operational }, .child_cpu = 0 };

@@ -45,6 +45,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             item: state.WorkPublication,
             prior: ?state.WorkPublication,
+            observed: *const workspace.WorkObservation,
+            initial: ?*const workspace.WorkObservation,
             command: ?workspace.PublicationCommand,
             prefix: *const @import("../workspace_observers.zig").PublicationPrefix,
         ) !void {
@@ -53,10 +55,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .task_id = task_id,
                 .item = item,
                 .prior = prior,
+                .observed = observed,
+                .initial = initial,
                 .command = command,
                 .prefix = prefix,
                 .a = undefined,
-                .work = undefined,
+                .work = observed.work,
                 .control = .none,
                 .quantum = 256,
                 .frozen_control = null,
@@ -71,6 +75,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 task_id: state.TaskId,
                 item: state.WorkPublication,
                 prior: ?state.WorkPublication,
+                observed: *const workspace.WorkObservation,
+                initial: ?*const workspace.WorkObservation,
                 command: ?workspace.PublicationCommand,
                 prefix: *const @import("../workspace_observers.zig").PublicationPrefix,
                 a: std.mem.Allocator,
@@ -92,18 +98,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     var arena = std.heap.ArenaAllocator.init(ctx.self.allocator);
                     defer arena.deinit();
                     ctx.a = arena.allocator();
-                    var observed = try contracts.decodeOwned(
-                        workspace.WorkObservation,
-                        ctx.a,
-                        try store(ctx.self).acquiredObject(ctx.a, ctx.item.observation, null),
-                    );
-                    defer observed.deinit();
-                    ctx.work = observed.value.work;
                     if (!std.meta.eql(ctx.work.task, ctx.task_id) or
                         !try samePublication(
                             ctx.a,
                             ctx.item,
-                            try workPublication(ctx.a, observed.value),
+                            try workPublication(ctx.a, ctx.observed.*),
                         ))
                         return error.InvalidArchive;
                     try ctx.identity();
@@ -187,21 +186,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         null,
                     );
                     ctx.quantum = ctx.prefix.guestQuantum(ctx.item.work);
-                    var initial = try contracts.decodeOwned(
-                        workspace.WorkObservation,
-                        ctx.a,
-                        try store(ctx.self).acquiredObject(ctx.a, before.observation, null),
-                    );
-                    defer initial.deinit();
+                    const initial = ctx.initial orelse return error.InvalidArchive;
                     if (!try samePublication(
                         ctx.a,
                         before,
-                        try workPublication(ctx.a, initial.value),
+                        try workPublication(ctx.a, initial.*),
                     ))
                         return error.InvalidArchive;
-                    const pending = initial.value.work.outer_operation;
+                    const pending = initial.work.outer_operation;
                     if (before.control.delivery == .unknown and pending == null)
-                        try ctx.authorizeUnknownCancellation(initial.value);
+                        try ctx.authorizeUnknownCancellation(initial.*);
                     const cancellation = ctx.item.control.cancellation;
                     const cancel_requested = if (ctx.command) |selected|
                         selected == .control and (selected.control.command == .cancel or
@@ -209,8 +203,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     else
                         false;
                     if (before.control.delivery == .settled_reply) {
-                        try validateHistoricalOccurrence(ctx.self, ctx.a, initial.value);
-                        const acquired = initial.value.occurrence orelse
+                        try validateHistoricalOccurrence(ctx.self, ctx.a, initial.*);
+                        const acquired = initial.occurrence orelse
                             return error.InvalidArchive;
                         const reply = switch (acquired.state) {
                             .settled_reply => |value| value.reply,
@@ -410,16 +404,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             item: state.WorkPublication,
             before: state.WorkPublication,
+            pending: state.OuterOperation,
         ) !bool {
             if (before.outer_operation == null or item.control.cancellation == null or
                 before.control.cancellation_applied) return false;
-            var initial = try contracts.decodeOwned(
-                workspace.WorkObservation,
-                a,
-                try store(self).acquiredObject(a, before.observation, null),
-            );
-            defer initial.deinit();
-            const pending = initial.value.work.outer_operation orelse return error.InvalidArchive;
             var frozen = try contracts.decodeOwned(
                 data.invocation.Control,
                 a,
@@ -433,22 +421,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             item: state.WorkPublication,
+            observed: *const workspace.WorkObservation,
             prefix: *@import("../workspace_observers.zig").PublicationPrefix,
         ) !void {
             if (item.outer_operation == null or item.control.cancellation == null or
                 item.control.cancellation_applied) return;
-            var observed = try contracts.decodeOwned(
-                workspace.WorkObservation,
-                a,
-                try store(self).acquiredObject(a, item.observation, null),
-            );
-            defer observed.deinit();
-            const record = observed.value.work.cut orelse return;
+            const record = observed.work.cut orelse return;
             if (record.class == null) return;
             const Observers = @import("workspace_observers.zig").Operations(Types, Self);
             if (item.control.blocker == .observation_blocked and
                 try Observers.observationBlockedAt(item, prefix)) return;
-            const pending = observed.value.work.outer_operation orelse return error.InvalidArchive;
+            const pending = observed.work.outer_operation orelse return error.InvalidArchive;
             var frozen = try contracts.decodeOwned(
                 data.invocation.Control,
                 a,
@@ -456,7 +439,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             defer frozen.deinit();
             if (item.control.delivery == .settled_reply) {
-                const saved = observed.value.occurrence orelse return error.InvalidArchive;
+                const saved = observed.occurrence orelse return error.InvalidArchive;
                 if (saved.state != .settled_reply or frozen.value != .reply)
                     return error.InvalidArchive;
                 const supplied = storage.digest(frozen.value.reply);
