@@ -14719,14 +14719,24 @@ fn recordForkClocks(
     revision: u64,
     residual: u64,
 ) !void {
+    try recordForkAt(owner, task, revision, residual, .{});
+}
+
+fn recordForkAt(
+    owner: *certification.Owner,
+    task: [16]u8,
+    revision: u64,
+    residual: u64,
+    fork: struct { id: u8 = 0, change: u8 = 1, event: u64 = 10 },
+) !void {
     const State = native.testing.state;
     const store = &owner.namespace.store;
     const object = try store.putObject("fork");
     const initial: State.ControllerResidual = .{
-        .id = @splat(0),
+        .id = @splat(fork.id),
         .task = task,
         .controller = @splat(9),
-        .succession = @splat(1),
+        .succession = @splat(fork.change),
         .initial_checkpoint = object,
         .checkpoint = object,
         .outcome = object,
@@ -14755,7 +14765,7 @@ fn recordForkClocks(
         .next_message = 1,
         .policy = object,
         .phase = .activated,
-        .activation_event = 10,
+        .activation_event = fork.event,
         .residual = initial.id,
     };
     try store.createRecord(
@@ -14768,7 +14778,7 @@ fn recordForkClocks(
     try store.putEvent(.{
         .task = task,
         .seq = change.activation_event.?,
-        .revision = @max(10, revision + 1),
+        .revision = @max(fork.event, revision + 1),
         .kind = .controller,
         .data = .{ .bytes = "{\"operation\":\"" ++ "01010101010101010101010101010101" ++
             "01010101010101010101010101010101" ++
@@ -17936,6 +17946,19 @@ fn admittedSuccession(
     epoch: ?u64,
     admission: ?u64,
 ) !void {
+    try successionWithWork(owner, task, id, phase, epoch, admission, null, null);
+}
+
+fn successionWithWork(
+    owner: *certification.Owner,
+    task: [16]u8,
+    id: u8,
+    phase: @FieldType(native.testing.state.ControllerSuccession, "phase"),
+    epoch: ?u64,
+    admission: ?u64,
+    converter: ?[32]u8,
+    snapshot: ?native.workspace.Work,
+) !void {
     const State = native.testing.state;
     const store = &owner.namespace.store;
     const ref = try store.putObject("succession");
@@ -17951,6 +17974,11 @@ fn admittedSuccession(
         .next_message = 1,
         .policy = ref,
         .phase = phase,
+        .conversion_work = converter,
+        .view_works = if (snapshot) |work|
+            .{ .items = &.{.{ .work = work, .occurrence = null }} }
+        else
+            .{ .items = &.{} },
         .operator_admission = if (admission) |revision| .{
             .revision = revision,
             .event = 2,
@@ -18415,4 +18443,361 @@ test "native_certification. a zero boot copies contributing work without double 
 
 test "native_certification. a later workspace can coincide with an independent root" {
     try coexistingBoot(.distinct, false, true);
+}
+
+const CopyTiming = enum { converter, later, advanced };
+
+fn conversionOverlap(early: bool, timing: CopyTiming, reverse: bool, inspect: bool) !void {
+    const later = timing == .later;
+    var held: VerifierFixture = undefined;
+    try held.init("conversion-overlap");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try rootAt(owner, task, if (later) 2 else 1, 4);
+    if (!later) try zeroWorkAt(owner, task, 1);
+    const converter: [32]u8 = @splat(if (timing == .converter) 0 else 8);
+    const a = held.fixture.arena.allocator();
+    const prior = if (timing == .advanced)
+        (try held.service.workspaceWork(a, task, @splat(0))).value
+    else
+        null;
+    try successionWithWork(owner, task, 0, .activated, 1, 6, converter, prior);
+    if (prior != null) try advanceZero(native.workspace.Work, "workspace_work", owner, task, 2);
+    if (later) {
+        try successionWithWork(owner, task, 2, .activated, 2, 12, @splat(7), null);
+        try zeroWorkAt(owner, task, 1);
+    }
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    var work = writer.row(true, 2, &.{ 1, 9 });
+    work.inherited = 0;
+    var root = if (later)
+        writer.row(false, 3, &.{ 1, 9, 15 })
+    else
+        writer.row(false, 2, &.{ 1, 9 });
+    root.inherited = if (later) 2 else @intFromBool(early);
+    if (reverse) try writeTaggedFork(owner, work, null);
+    try writeTaggedFork(owner, root, null);
+    if (!reverse) try writeTaggedFork(owner, work, null);
+    try held.namespace.commit("test.conversion-overlap");
+    const copied: u64 = if (later) 1 else 2;
+    if (inspect) try expectCopied(owner, root, copied);
+    try reopenCoverage(owner);
+    try expectCopied(owner, root, copied);
+    const head = store.head;
+    try reopenCoverage(owner);
+    try std.testing.expectEqualDeep(head, store.head);
+}
+
+fn expectCopied(owner: *certification.Owner, root: certification.Exposure, copied: u64) !void {
+    const count = try certification.Owner.archiveOverlap(&owner.namespace.store, root);
+    try std.testing.expectEqual(copied, count);
+}
+
+test "native_certification. a converter remains copied after late comparison" {
+    try conversionOverlap(true, .converter, false, true);
+    try conversionOverlap(false, .converter, true, false);
+}
+
+test "native_certification. a later work does not share a prior boot copy" {
+    try conversionOverlap(true, .later, false, false);
+    try conversionOverlap(true, .later, true, true);
+}
+
+test "native_certification. a snapshot keeps the earlier work copy after progress" {
+    try conversionOverlap(true, .advanced, true, true);
+    try conversionOverlap(false, .advanced, false, false);
+}
+
+const KeyedBootHistory = enum { current, unmarked, shorter };
+
+fn keyedBoot(agree: bool, release_first: bool, inspect: bool, history: KeyedBootHistory) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("keyed-boot");
+    defer held.deinit();
+    const service = &held.service;
+    const task = try submit(service, std.testing.allocator, "keyed", text("keyed"));
+    const owner = service.certifier.?;
+    const store = &held.namespace.store;
+    const first = try onlyJob(owner);
+    const pair = first.pair.toPair();
+    const source = service.roots.source();
+    const boot: certification.Subject = .{ .task = task, .work = @splat(2) };
+    const key: certification.Key = .{
+        .issuer = first.key.issuer,
+        .sequence = first.key.sequence + 1,
+    };
+    const record = try armedRecord(held.fixture.arena.allocator(), owner, source, key);
+    try store.begin();
+    defer store.rollback();
+    if (release_first) try owner.releaseExposure(first, agree);
+    try owner.settlePublication(.of(boot, .boot), 9, .{
+        .pair = pair,
+        .attempt = .{ .key = key, .pair = pair, .record = record },
+    }, source, null);
+    const pending = (try queuedJob(owner, .of(key))).?;
+    try owner.activateController(task, @splat(5), boot.work.?);
+    try historicalSuccession(owner, task, 2, .activated, 1);
+    try rootAt(owner, task, 1, 4);
+    if (!release_first) try owner.releaseExposure(first, agree);
+    try owner.releaseExposure(pending, false);
+    if (history == .unmarked) {
+        const id = task ++ std.mem.asBytes(&first.pair).*;
+        try store.deleteCertification(@backingInt(certification.Kind.exposure_overlap), &id);
+    }
+    try zeroWorkAt(owner, task, if (history == .shorter) 8 else 9);
+    try held.namespace.commit("test.keyed-boot");
+    const root = (try owner.exposure(.{ .task = task }, pair)).?;
+    try std.testing.expectEqual(if (agree) @as(u64, 1) else 2, root.unchecked);
+    if (inspect) try expectCopied(owner, root, 0);
+    try reopenCoverage(owner);
+    try expectCopied(owner, root, 0);
+    try std.testing.expect(try owner.exposure(.{ .task = task, .work = @splat(0) }, pair) == null);
+    try store.begin();
+    try owner.importFence(pair, .{ .issuer = 7, .sequence = 2 });
+    try std.testing.expect(try owner.suspected(boot));
+    try std.testing.expect(!try owner.suspected(.{ .task = task, .work = @splat(0) }));
+}
+
+test "native_certification. an incomplete boot stays separate from a later workspace" {
+    try keyedBoot(true, true, true, .current);
+    try keyedBoot(false, false, false, .current);
+}
+
+test "native_certification. a boot copied before overlap tracking stays separate" {
+    try keyedBoot(true, false, true, .unmarked);
+    try keyedBoot(false, true, false, .unmarked);
+}
+
+const Omission = enum { root, residual, earlier };
+
+fn forkOmission(revision: u64, origin: Omission, inspect: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("fork-omission");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try rootAt(owner, task, 1, revision);
+    try recordForkClocks(owner, task, 3, revision);
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    const earlier = origin == .earlier;
+    const fixed: []const u64 = if (earlier) &.{ 3, revision } else &.{revision};
+    var row = writer.row(true, 2 * revision - 6, fixed);
+    row.inherited = 1;
+    row.suspect = 1;
+    row.witness = .{ .issuer = 8, .sequence = 5 };
+    const omission: certification.Overflow = .{
+        .key = .{},
+        .pair = row.pair,
+        .task = task,
+        .ordinal = 8,
+        .bytes = 0,
+        .estimate = 1,
+        .obligation = .probation,
+        .outcome = .publication,
+        .has_work = @intFromBool(origin == .residual),
+        .work = @splat(0),
+        .revision = if (earlier) 3 else revision,
+        .boundary = .evidence_unavailable,
+    };
+    const id = certification.Overflow.id(row.pair, omission.ordinal);
+    const kind = @backingInt(certification.Kind.overflow);
+    try store.putCertification(kind, &id, std.mem.asBytes(&omission));
+    try owner.putExposure(.{ .task = task, .work = @splat(0) }, row.pair.toPair(), row);
+    try held.namespace.commit("test.fork-omission");
+    if (inspect) try checkOmission(owner, row, origin);
+    try reopenCoverage(owner);
+    try checkOmission(owner, row, origin);
+}
+
+fn checkOmission(owner: *certification.Owner, row: certification.Exposure, origin: Omission) !void {
+    if (origin != .earlier) return expectWitness(owner, row, origin == .root);
+    const root = (try owner.exposure(.{ .task = row.task }, row.pair.toPair())).?;
+    try std.testing.expectEqual(1, root.unchecked);
+    try std.testing.expectEqual(3, root.first);
+    try std.testing.expectEqual(3, root.last);
+    try expectCopied(owner, root, 1);
+}
+
+test "native_certification. recorded root publication survives residual progress" {
+    try forkOmission(5, .root, true);
+    try forkOmission(6, .root, false);
+}
+
+test "native_certification. a preactivation omission does not copy a later residual publication" {
+    try forkOmission(5, .earlier, true);
+    try forkOmission(6, .earlier, false);
+}
+
+fn creditedFork(progress: u64, first: bool, inspect: bool, related: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("credited-fork");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try rootAt(owner, task, 2, 6);
+    try recordForkAt(owner, task, 1, 1, .{ .id = 6, .change = 2, .event = 6 });
+    try recordForkClocks(owner, task, 3, progress);
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    var row = writer.row(true, 1, &.{});
+    row.suspect = 1;
+    row.witness = .{ .issuer = 8, .sequence = 9 };
+    var prior = row;
+    prior.work = @splat(6);
+    if (!related) prior.pair.code = @splat(7);
+    if (first) try oldWitness(owner, prior);
+    try oldWitness(owner, row);
+    if (!first) try oldWitness(owner, prior);
+    try held.namespace.commit("test.credited-fork");
+    if (inspect) try expectForkSource(owner, row, related);
+    try reopenCoverage(owner);
+    try expectForkSource(owner, row, related);
+    const head = store.head;
+    try reopenCoverage(owner);
+    try std.testing.expectEqualDeep(head, store.head);
+}
+
+fn oldWitness(owner: *certification.Owner, row: certification.Exposure) !void {
+    try ForkHistory.writeOld(owner, row);
+    const id = row.task ++ row.work ++ std.mem.asBytes(&row.pair).*;
+    const kind = @backingInt(certification.Kind.suspect);
+    try owner.namespace.store.putCertification(kind, &id, std.mem.asBytes(&row));
+}
+
+fn expectForkSource(owner: *certification.Owner, row: certification.Exposure, prior: bool) !void {
+    const pair = row.pair.toPair();
+    const root = try owner.exposure(.{ .task = row.task }, pair);
+    try std.testing.expectEqual(prior, root != null);
+    if (root) |found| {
+        try std.testing.expectEqual(0, found.unchecked);
+        try std.testing.expectEqualDeep(row.witness, found.witness);
+        try expectCopied(owner, found, 0);
+    }
+    for ([_]u8{ 0, 6 }) |id| {
+        const item: certification.Subject = .{ .task = row.task, .work = @splat(id) };
+        try std.testing.expect(try owner.suspected(item));
+    }
+}
+
+test "native_certification. an earlier residual keeps the credited root witness" {
+    try creditedFork(5, true, true, true);
+    try creditedFork(6, false, false, true);
+}
+
+fn offlineSlots(same: bool, reverse: bool, inspect: bool, revision: u64) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("offline-slots");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try rootAt(owner, task, 0, revision);
+    try zeroWorkAt(owner, task, revision);
+    try recordArrival(owner, task, null);
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    var row = writer.row(false, 2, &.{revision});
+    row.inherited = 1;
+    row.suspect = 1;
+    row.witness = .{ .issuer = 3, .sequence = 7 };
+    var other = writer.row(!same, 1, &.{revision});
+    other.inherited = 1;
+    other.pair.compiler = @splat(0x7a);
+    other.pair.code = @splat(0x7b);
+    if (reverse) try writeTaggedFork(owner, other, null);
+    try owner.putExposure(.{ .task = task }, row.pair.toPair(), row);
+    if (!reverse) try writeTaggedFork(owner, other, null);
+    try held.namespace.commit("test.offline-slots");
+    if (inspect) try inspectClocks(owner, row, same);
+    try reopenCoverage(owner);
+    try inspectClocks(owner, row, same);
+    try inspectClocks(owner, other, false);
+}
+
+test "native_certification. offline publishers still occupy the same revision" {
+    try offlineSlots(true, false, true, 1);
+    try offlineSlots(true, true, false, 2);
+}
+
+test "native_certification. independent roles keep their own settled publications" {
+    try offlineSlots(false, true, true, 1);
+    try forkOmission(5, .residual, false);
+    try creditedFork(6, true, true, false);
+    try keyedBoot(true, false, false, .shorter);
+}
+
+fn abandonedResidual(stop: bool, tagged: bool, newer: bool, id: u8) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("abandoned-residual");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "retry", text("retry"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    const a = held.fixture.arena.allocator();
+    try store.begin();
+    defer store.rollback();
+    try owner.adoptHold(task);
+    try recordForkAt(owner, task, 1, 4, .{ .id = id, .change = id });
+    const stale = task ++ @as([32]u8, @splat(id));
+    const start = task ++ @as([32]u8, @splat(4));
+    const address = start ++ [1]u8{1};
+    const initial: []const u8 = if (tagged) &address else &start;
+    const kind = @backingInt(certification.Kind.request_stage);
+    const body = try savedRequest(a, task, id, if (newer) 3 else 2);
+    try store.database.run("INSERT INTO certification VALUES(?,?,?)", &.{
+        .{ .integer = kind }, .{ .blob = &stale }, .{ .blob = body },
+    });
+    try store.putCertification(kind, initial, try savedRequest(a, task, 4, 0));
+    try held.namespace.commit("test.abandoned-residual");
+    if (stop) try store.begin();
+    const stages = certification.request_stage;
+    try stages.retireStarts(owner, task, if (stop) .stop else .recovery);
+    try std.testing.expectEqual(null, try store.certification(a, kind, initial));
+    try std.testing.expectEqualSlices(u8, body, (try store.certification(a, kind, &stale)).?);
+    try std.testing.expectError(error.CorruptState, stages.publisherOf(store, &stale, body));
+    if (stop) {
+        store.rollback();
+        try std.testing.expect(try store.certification(a, kind, initial) != null);
+    }
+    try stages.retireStarts(owner, task, .recovery);
+    try std.testing.expectEqual(null, try store.certification(a, kind, initial));
+}
+
+fn savedRequest(a: std.mem.Allocator, task: [16]u8, work: u8, revision: u64) ![]const u8 {
+    return contracts.encodeOwned(certification.RequestStage, a, .{
+        .task = task,
+        .work = @splat(work),
+        .revision = revision,
+        .control = @splat(5),
+        .control_revision = if (revision == 0) null else 1,
+        .image = @splat(3),
+        .checkpoint = .{ .bytes = "checkpoint" },
+        .outcome = .{ .bytes = "outcome" },
+        .trace = null,
+        .outer = null,
+        .guest_work = 1,
+        .segment = null,
+        .pair = ForkHistory.jobAt(task, 1, true).pair,
+        .key = null,
+        .record = .{ .bytes = "" },
+    });
+}
+
+test "native_certification. start retirement preserves a superseded residual stage" {
+    try abandonedResidual(false, true, true, 2);
+    try abandonedResidual(true, false, false, 3);
 }

@@ -205,12 +205,10 @@ fn previousRole(
     work: state.Digest,
     raw: []const u8,
 ) !Role {
-    var saved = try contracts.decodeBorrowed(Stage, store.allocator, raw);
+    var saved = try Stage.legacy(store, task, work, raw);
     defer saved.deinit();
     const stage = &saved.value;
-    if (!contracts.eql(stage.task, task) or !contracts.eql(stage.work, work))
-        return error.CorruptState;
-    if (stage.revision == 0 and stage.control_revision == null) return .work;
+    if (stage.initial()) return .work;
     const roles = try recordRoles(store, task, work);
     var iterator = roles.iterator();
     if (roles.count() == 1) return iterator.next().?;
@@ -387,6 +385,23 @@ pub const Stage = struct {
             .missing = used.missing,
             .record = .{ .bytes = if (used.evidence()) |attempt| attempt.record else &.{} },
         };
+    }
+
+    fn legacy(
+        store: *storage.Store,
+        task: state.TaskId,
+        work: state.Digest,
+        raw: []const u8,
+    ) !contracts.Decoded(Stage) {
+        var saved = try contracts.decodeBorrowed(Stage, store.allocator, raw);
+        errdefer saved.deinit();
+        if (!contracts.eql(saved.value.task, task) or !contracts.eql(saved.value.work, work))
+            return error.CorruptState;
+        return saved;
+    }
+
+    fn initial(self: *const Stage) bool {
+        return self.revision == 0 and self.control_revision == null;
     }
 
     pub fn stale(self: Stage, control_revision: ?u64) bool {
@@ -572,8 +587,17 @@ pub fn retireStarts(
     var starts: std.ArrayList(state.Digest) = .empty;
     defer starts.deinit(a);
     while (try query.step() == .row) {
-        const publisher = try publisherOf(store, try query.bytes(0), try query.bytes(1));
-        if (publisher.roleOf() == .work) try starts.append(a, publisher.child.?.work);
+        const id = try query.bytes(0);
+        const raw = try query.bytes(1);
+        if (id.len == 48) {
+            const work = id[16..48].*;
+            var stage = try Stage.legacy(store, task, work, raw);
+            defer stage.deinit();
+            if (stage.value.initial()) try starts.append(a, work);
+        } else {
+            const publisher = try publisherOf(store, id, raw);
+            if (publisher.roleOf() == .work) try starts.append(a, publisher.child.?.work);
+        }
     }
     if (starts.items.len == 0) return;
     if (at == .recovery) try store.begin();
@@ -583,7 +607,7 @@ pub fn retireStarts(
         const subject: cert.Subject = .{ .task = task, .work = work };
         var saved = try load(a, store, subject) orelse return error.CorruptState;
         defer saved.deinit();
-        if (saved.value.revision != 0 or saved.value.control_revision != null) continue;
+        if (!saved.value.initial()) continue;
         try consume(store, subject);
         try retireStaged(owner, subject, saved.value.key, null);
         retired = true;
