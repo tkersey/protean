@@ -364,9 +364,7 @@ test "native_promotion. probation counts only for pairs Kosmos ran on the compil
     const rewritten = try site.owner().pairState(try base.rewrittenPair(site.a, site.owner()));
     try std.testing.expectEqual(cert.Executor.compiled, rewritten.executor);
     const earlier = std.mem.asBytes(&rewritten)[0..@offsetOf(cert.PairState, "executor")];
-    const upgraded = try cert.PairState.fromRow(site.a, &site.namespace.store, earlier);
-    try std.testing.expectEqual(cert.Executor.unobserved, upgraded.executor);
-    try std.testing.expectEqual(rewritten.publications, upgraded.publications);
+    try std.testing.expectError(error.CorruptState, cert.PairState.fromRow(earlier));
     try site.namespace.store.begin();
     defer site.namespace.store.rollback();
     const ahead = code(try site.seed("ahead of time only", 1_000));

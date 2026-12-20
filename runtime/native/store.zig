@@ -1644,8 +1644,6 @@ pub const Store = struct {
             if (revision >= std.math.maxInt(
                 i64,
             ) or task.revision != revision + 1) return error.StaleRevision;
-            if (task.controller_succession) |id|
-                try request_stage.preserveLegacy(self, task.id, id);
             try self.database.run(
                 "UPDATE tasks SET revision=?,terminal=?,body=? WHERE id=? AND revision=?",
                 &.{
@@ -1792,16 +1790,7 @@ pub const Store = struct {
         if (comptime !turnRecord(kind)) @compileError("only turn rows have a writer");
         return self.replaceRecord(T, kind, id, task, value);
     }
-    fn retainRecord(
-        self: *Store,
-        comptime T: type,
-        id: Digest,
-        task: state.TaskId,
-        value: T,
-    ) !state.Reference {
-        if (T == state.ControllerSuccession or T == state.ControllerResidual or
-            T == @import("workspace_state.zig").Work)
-            try request_stage.preserveLegacy(self, task, id);
+    fn retainRecord(self: *Store, comptime T: type, value: T) !state.Reference {
         const placement = @import("placement.zig");
         const body = if (T == placement.Snapshot)
             try placement.encodeSnapshot(self.allocator, value)
@@ -1822,7 +1811,7 @@ pub const Store = struct {
     ) !void {
         try self.writing();
         errdefer self.rollback();
-        const ref = try self.retainRecord(T, id, task, value);
+        const ref = try self.retainRecord(T, value);
         try self.database.run("UPDATE records SET body=? WHERE kind=? AND id=? AND task=?", &.{ .{
             .blob = &ref.digest,
         }, .{ .text = kind }, .{ .blob = &id }, .{ .blob = &task } });
@@ -1839,7 +1828,7 @@ pub const Store = struct {
         if (T != Record(kind)) @compileError("native record type/kind mismatch");
         try self.writing();
         errdefer self.rollback();
-        const ref = try self.retainRecord(T, id, task, value);
+        const ref = try self.retainRecord(T, value);
         try self.database.run(
             "INSERT INTO records VALUES(?,?,?,?)",
             &.{ .{ .text = kind }, .{ .blob = &id }, .{ .blob = &task }, .{ .blob = &ref.digest } },
@@ -1877,17 +1866,22 @@ pub const Store = struct {
     ) !void {
         if (kind == @backingInt(@import("certification.zig").Kind.request_stage)) {
             try self.writing();
-            var publishers = try request_stage.resolvePublishers(self, id, body, .incoming);
-            while (publishers.next()) |publisher| {
-                try self.request_holds.retire(self.allocator, publisher, body);
-                if (publisher.child == null) try self.root_stages.put(self, publisher.task);
-            }
+            const publisher = try request_stage.publisherOf(id);
+            try self.request_holds.retire(self.allocator, publisher, body);
+            if (publisher.child == null) try self.root_stages.put(self, publisher.task);
         }
         return self.putCertificationRow(kind, id, body);
     }
     fn putCertificationRow(self: *Store, kind: u8, id: []const u8, body: []const u8) !void {
         try self.writing();
         const cert = @import("certification.zig");
+        if (kind == @backingInt(cert.Kind.exposure) or kind == @backingInt(cert.Kind.suspect)) {
+            _ = try cert.Owner.decodeExposure(id, body);
+        } else if (kind == @backingInt(cert.Kind.exposure_window)) {
+            if (id.len != 16 + 1 + 32 + @sizeOf(cert.Code) or id[16] > 1 or
+                (id[16] == 0 and !std.mem.allEqual(u8, id[17..49], 0)) or
+                body.len != @sizeOf(cert.ExposureWindow)) return error.CorruptState;
+        }
         const totals = if (kind == @backingInt(cert.Kind.job))
             try cert.JobTotals.replacing(self, id, body)
         else
@@ -1901,16 +1895,9 @@ pub const Store = struct {
     pub inline fn deleteCertification(self: *Store, kind: u8, id: []const u8) !void {
         if (kind == @backingInt(@import("certification.zig").Kind.request_stage)) {
             try self.writing();
-            const raw: ?[]u8 = if (id.len == 48)
-                try self.certification(self.allocator, kind, id) orelse return
-            else
-                null;
-            defer if (raw) |bytes| self.allocator.free(bytes);
-            var publishers = try request_stage.publishersOf(self, id, raw orelse &.{});
-            while (publishers.next()) |publisher| {
-                try self.request_holds.retire(self.allocator, publisher, null);
-                if (publisher.child == null) self.root_stages.remove(self, publisher.task);
-            }
+            const publisher = try request_stage.publisherOf(id);
+            try self.request_holds.retire(self.allocator, publisher, null);
+            if (publisher.child == null) self.root_stages.remove(self, publisher.task);
         }
         try self.deleteCertificationRow(kind, id);
     }
@@ -2064,7 +2051,7 @@ pub const Store = struct {
         try self.collectArchiveEvents(a, task_id, &events);
         try self.collectArchiveOperations(a, task_id, &operations);
         return .{
-            .version = 4,
+            .version = state.Archive.wire_version,
             .classification = .private,
             .profile = .offline_copy,
             .task = .{ .digest = digest(task_bytes), .bytes = task_bytes.len },

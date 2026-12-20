@@ -391,14 +391,29 @@ from the same stored set. The CI product includes Kosmos's packaged core
 in its `-Dahead` roots. Selecting `-Doptimize=safe` alone leaves the core on
 the compiled tier.
 
-A task root and a work with an all-zero digest have separate exposure keys.
-Older keys omitted the presence bit and could accumulate uses for both
-subjects. The stored tag alone cannot identify every contributor. A retained
-job or transfer identifies its publication by key and revision. An inherited
-copy keeps the same replay link. Where the old counts leave ownership
-ambiguous, both subjects retain coverage of the unresolved range. This can
-hold both subjects when a fence arrives. It does not establish that both
-published each revision. Subsequent uses have distinct keys.
+### Publication coverage
+
+The exposure key includes the task, a work presence bit, the work digest and
+the execution pair. The root and a work with an all-zero digest are distinct.
+Each unchecked publication awaiting comparison carries its attempt key and
+revision. Activation copies those links. A credited agreement removes exactly
+that publication from every copy, even when other publications share its
+revision. An incomplete comparison leaves permanent unchecked coverage.
+
+For permanent coverage, recovery needs the count and revision bounds, plus
+the number of publications each work shares with the root. Activation copies
+only from root to residual or from boot to root, using the state before
+either copy. The receiving subject keeps the union of unchecked publications.
+The counts add after subtracting their intersection, and the bounds span
+both ranges. Counts saturate at the 64-bit limit. At that limit, equal
+counts no longer imply that the ranges coincide. A shared publication
+can reach two different works only through
+the root, which retains it. Thus a copy cannot change the intersection of
+the root with an uninvolved work. The two directions can also use the same
+work digest. In that case both subjects receive the union when both contribute.
+A comparison still in flight contributes to the fixed intersection only if
+it ends unchecked on both subjects. Exposure uses record each contribution.
+A runtime earns promotion credit only for the original settlement.
 
 ### Export promoted runtimes
 
@@ -419,8 +434,7 @@ destination.
 
 Each settled rewritten publication counts once for its runtime, including a
 publication released after a hold. Eligibility takes at least 1,000 such
-publications across at least two certification owner sessions. Existing
-namespaces start collecting session and usage counts with this version.
+publications across at least two certification owner sessions.
 At least one compiled pair must have finished 32 probation comparisons. That
 pair is evidence that Kosmos ran a compiled plan. The owner records a pair's
 executor when Kosmos reports the resident running it, and only a pair recorded
@@ -471,9 +485,10 @@ the probation evidence.
 A held request belongs to the turn that produced it. A root or controller boot
 uses the task revision. A workspace work or controller residual uses its own
 control revision. A boot, work and residual with the same identifier keep
-separate stages. When an identifier names several of these records, placement
-archive version 6 carries the publishing role with each affected stage.
-Unambiguous stages retain their version 4 or 5 representation.
+separate stages. Archive version 7 records the exact child and role for each
+non-root stage and the attempt key, when present. An imported marker carries
+no private request body. A sibling stage cannot retain a selection solely
+because it has the same work digest.
 
 A resume, message, park or other revision advance before release makes a stage
 stale. So does running the work parked by its hold. The re-executed turn stages
@@ -626,20 +641,22 @@ incomplete with reason `origin`.
 Freezing controller placement escrows the task ledger and selected replay
 in the source transaction. Its signed offer binds the budget, evidence and
 saved cursor. Acceptance restores that right at the destination. Aborting an
-unsent offer or accepting a signed refusal restores it at the source. Work-only moves, offline copies and legacy
-offers without escrow carry no spending authority. Disconnected time earns
+unsent offer or accepting a signed refusal restores it at the source. Work-only moves and
+offline copies carry no spending authority. Disconnected time earns
 no credit. The controller owner can continue its selected comparison while
-workspace execution runs on a different site. An older ledger whose recorded
+workspace execution runs on a different site. A ledger whose recorded
 spend already exceeds its earnings keeps the historical charge. Controller
 freeze refuses that account until earnings cover its spend and reservations.
 A closed overdrawn account remains at the original site.
 
 When controller activation copies a pending publication to another work
-record, the signed offer carries a link for each copy and the range of
-unchecked revisions that would remain there after agreement. A credited
-agreement clears that publication on every linked record. Other revisions
-remain unchecked, even when their revision numbers coincide. Older offers
-without these links leave the copies unchecked.
+record, the frozen archive marks the original and each copy with the same
+attempt key and revision. It records the count, bounds and root intersection
+of the other unchecked publications separately. The signed grant identifies
+the one comparison the new owner can continue. A credited agreement clears
+that publication on every linked record. Other revisions
+remain unchecked, even when their revision numbers coincide. A transfer must account
+for the selected publication and all its copies.
 
 SQLite uses its system allocator and filesystem capacity; Protean imposes no
 namespace byte quota or fixed SQLite heap. The linked library's actual BLOB
@@ -975,8 +992,10 @@ during archive admission and cold retention audit.
 
 ## Saved state and portability
 
-Application 9.0.0 starts in a new namespace with state format 35, adaptive invocation
-v13, context v8, and output v5. Existing tasks keep their original namespace,
+Application 9.0.0 starts in a new namespace with state format 36, adaptive
+invocation v13, context v8, and output v5. This executable refuses older
+namespaces, including format 22 and development formats through 35, before
+opening the database. Archive and placement readers require version 7. Existing tasks keep their original namespace,
 image, and exact executable. They are continued by that executable; this feature
 does not migrate or transplant their continuations. Do not delete old state as
 part of an update.

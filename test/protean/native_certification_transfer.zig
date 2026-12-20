@@ -1779,16 +1779,20 @@ test "native_certification. service credit near u64 saturation preserves exact a
     const initial: u64 = std.math.maxInt(u64) - 5;
     const legacy_len = @offsetOf(certification.Stream, "served_high");
     const seeded: certification.Stream = .{ .task = task, .pair = moved.pair, .served = initial };
-    const decoded = try certification.Stream.fromRow(std.mem.asBytes(&seeded)[0..legacy_len]);
+    try std.testing.expectError(
+        error.CorruptState,
+        certification.Stream.fromRow(std.mem.asBytes(&seeded)[0..legacy_len]),
+    );
+    const decoded = try certification.Stream.fromRow(std.mem.asBytes(&seeded));
     try std.testing.expectEqual(@as(u128, initial), decoded.totalServed());
     const store = &destination.namespace.store;
     try store.begin();
     try store.putCertification(
         @backingInt(certification.Kind.adaptive_stream),
         &certification.Stream.id(task, pair),
-        std.mem.asBytes(&seeded)[0..legacy_len],
+        std.mem.asBytes(&seeded),
     );
-    try destination.namespace.commit("test.saturated-legacy-stream");
+    try destination.namespace.commit("test.saturated-stream");
     try accept(&fixture, &placed, &destination, frozen.offered);
     const expected_added: u128 = @as(u128, initial) + moved.estimate;
     try std.testing.expectEqual(
@@ -2281,9 +2285,9 @@ test "native_certification. moved work forfeits on deterministic refusal at unch
             .issuer = moving.key.issuer,
             .sequence = moving.key.sequence,
         } },
-        transient_state.observed_attempt.?,
+        transient_state.observed_attempt,
     );
-    try std.testing.expectEqual(p.ObservedAttempt.none, settled_state.observed_attempt.?);
+    try std.testing.expectEqual(p.ObservedAttempt.none, settled_state.observed_attempt);
     var source: Site = undefined;
     try reopen(&fixture, &source, "moving-source", &placed.source_config);
     defer source.close(&fixture);
@@ -2362,7 +2366,10 @@ fn moveDeferred(case: DeferredCase) !void {
     const decision = try destination.placementAccept(a, "accept", "source", offered, bundle);
     try std.testing.expectEqual(.accepted, decision.value.verdict);
     const before = (try destination.workspaceWork(a, fixture.task, id)).value;
-    if (case == .staged) return retryUnavailable(&destination, a, before, case.staged);
+    if (case == .staged) {
+        try expectMarkerReport(&destination, a, &placed, subject, decision.value.epoch);
+        return retryUnavailable(&destination, a, before, case.staged);
+    }
     try base.expectDeferredAt(before, 1);
     _ = try destination.workspaceControl(
         a,
@@ -2382,6 +2389,37 @@ fn moveDeferred(case: DeferredCase) !void {
 test "native_certification. moved unavailable stage stays held after repeated refusals" {
     for ([_]bool{ false, true }) |sliced|
         try moveDeferred(.{ .staged = .{ .sliced = sliced, .count = 3 } });
+}
+
+fn expectMarkerReport(
+    service: anytype,
+    a: std.mem.Allocator,
+    placed: *const Placed,
+    subject: p.Subject,
+    epoch: u64,
+) !void {
+    const support = @import("workspace_test_support.zig");
+    const stage = certification.request_stage;
+    const publisher = stage.Publisher.of(.{ .task = subject.task, .work = subject.work }, .work);
+    const key = try stage.stagedKey(a, &service.namespace.store, publisher);
+    const command = try p.sign(p.Control, a, placed.source_key, .{
+        .subject = subject,
+        .controller = placed.source_peers[0].site,
+        .controller_epoch = 0,
+        .executor = placed.destination_peers[0].site,
+        .custody_epoch = epoch,
+        .operation = .{ .bytes = "held-marker" },
+        .command = .{ .inspect = .{
+            .work = try support.workspaceRef(a, .work, subject.work.?),
+        } },
+    });
+    const wire = try service.placementExecuteControl(a, "source", command);
+    var report = try Wire.decodeOwned(p.Signed(p.Report), a, wire);
+    defer report.deinit();
+    try p.matchReport(a, command.value, &.{}, report.value);
+    const observed = report.value.value.work_state.?.observed_attempt;
+    const expected: p.ObservedAttempt = if (key) |id| .{ .open = id } else .none;
+    try std.testing.expectEqual(expected, observed);
 }
 
 fn retryUnavailable(
@@ -2798,32 +2836,8 @@ pub fn checkSharedTransfer() !void {
         try source.open(&fixture, "source", true);
         defer source.close(&fixture);
         task = try base.complete(&source.service, a, "exposed", base.text("plain"));
-        job = base.forkPublication(task, null);
         try source.namespace.store.begin();
-        job.pair.code = @splat(1);
-        try base.seedShared(source.owner(), job, .shared_checked);
-        job.pair.code = @splat(2);
-        try base.seedShared(source.owner(), job, .separate_fixed);
-        job.pair.code = @splat(3);
-        try base.seedShared(source.owner(), job, .shared_fixed);
-        job.pair.code = @splat(4);
-        try base.seedShared(source.owner(), job, .shared_fixed);
-        var shared: certification.ExposureWindow = .{ .fixed = .{} };
-        try shared.track(job.key, 1);
-        job.key.sequence += 1;
-        try shared.track(job.key, 2);
-        const key = task ++ job.work ++ std.mem.asBytes(&job.pair).*;
-        try source.namespace.store.putCertification(
-            @backingInt(certification.Kind.exposure_window),
-            &key,
-            std.mem.asBytes(&shared),
-        );
-        for ([_]u8{ 5, 6, 7 }) |index| {
-            job.pair.code = @splat(index);
-            job.has_work = @intFromBool(index == 6);
-            job.key.sequence = index;
-            try base.seedSingleFork(source.owner(), job, index == 7);
-        }
+        job = try base.seedSharedTransfer(source.owner(), task);
         try source.namespace.commit("test.shared");
         break :bundle try exportTask(&fixture, &source, task, "overlap.bundle");
     };
@@ -2835,6 +2849,14 @@ pub fn checkSharedTransfer() !void {
     const zero: certification.Subject = .{ .task = task, .work = @splat(0) };
     try destination.namespace.store.begin();
     defer destination.namespace.store.rollback();
+    for ([_]u8{ 1, 2, 3, 4, 5, 6, 7 }) |index| {
+        job.pair.code = @splat(index);
+        const carried = (try owner.exposure(zero, job.pair.toPair())).?;
+        const multiple: u64 = if (index < 5) 2 else 1;
+        const shared = if (index == 2 or index == 7) 0 else multiple;
+        try std.testing.expectEqual(shared, carried.shared);
+        try std.testing.expectEqual(multiple, carried.unchecked);
+    }
     try owner.activateController(task, @splat(0), @splat(16));
     for ([_]u8{ 2, 1, 3, 4 }) |index| {
         job.pair.code = @splat(index);
@@ -2964,4 +2986,339 @@ test "native_certification. a returned pending selection yields before the first
 test "native_certification. a fresh selection settles after replacing a pending arrival" {
     try movedSelection(1, false, true);
     try movedSelection(1, true, true);
+}
+
+const PublicationHistory = struct {
+    const Claim = struct {
+        revision: u64,
+        members: [3]bool = @splat(false),
+        state: enum { pending, fixed, credited },
+    };
+
+    const Coverage = struct {
+        uses: u64 = 0,
+        inherited: u64 = 0,
+        suspect: bool = false,
+    };
+
+    const law = "docs/native-single-binary.md#publication-coverage";
+    const witness = certification.Witness{ .issuer = 18, .sequence = 12, .step = 1 };
+    const root = 0;
+
+    site: *Site,
+    task: [16]u8,
+    children: [2]u8,
+    job: certification.Job,
+    claims: [6]Claim = undefined,
+    length: usize = 0,
+    rows: [3]Coverage = @splat(.{}),
+
+    fn subject(self: *const PublicationHistory, index: usize) certification.Subject {
+        return .{
+            .task = self.task,
+            .work = if (index == root) null else @splat(self.children[index - 1]),
+        };
+    }
+
+    fn add(self: *PublicationHistory, index: usize, revision: u64, pending: bool) !void {
+        const owner = self.site.owner();
+        const target = self.subject(index);
+        const pair = self.job.pair.toPair();
+        if (pending) {
+            var row: certification.Exposure = .{
+                .task = target.task,
+                .pair = self.job.pair,
+                .work = self.job.work,
+                .has_work = self.job.has_work,
+                .uses = 1,
+            };
+            try owner.inheritExposure(target, pair, &row, .{}, self.job);
+        } else {
+            try owner.settle(target, revision, .{
+                .pair = pair,
+                .attempt = null,
+            }, self.site.service.roots.source(), null);
+        }
+        const claim = &self.claims[self.length];
+        claim.* = .{ .revision = revision, .state = if (pending) .pending else .fixed };
+        claim.members[index] = true;
+        self.rows[index].uses += 1;
+        self.length += 1;
+        try self.check();
+    }
+
+    fn outstanding(self: *const PublicationHistory, index: usize) bool {
+        for (self.claims[0..self.length]) |claim| {
+            if (claim.members[index] and claim.state != .credited) return true;
+        }
+        return false;
+    }
+
+    fn activate(self: *PublicationHistory, residual: usize, boot: usize) !void {
+        try self.site.owner().activateController(
+            self.task,
+            self.subject(residual).work.?,
+            self.subject(boot).work.?,
+        );
+        const before = self.rows;
+        const out = self.outstanding(root) or before[root].suspect;
+        const into = self.outstanding(boot) or before[boot].suspect;
+        for (self.claims[0..self.length]) |*claim| {
+            const was = claim.members;
+            if (out and was[root]) claim.members[residual] = true;
+            if (into and was[boot]) claim.members[root] = true;
+            if (claim.state != .fixed) continue;
+            for (claim.members, was, &self.rows) |has, had, *row| {
+                if (has and !had) row.inherited += 1;
+            }
+        }
+        if (out) {
+            self.rows[residual].uses += before[root].uses;
+            self.rows[residual].suspect = before[residual].suspect or before[root].suspect;
+        }
+        if (into) {
+            self.rows[root].uses += before[boot].uses;
+            self.rows[root].suspect = before[root].suspect or before[boot].suspect;
+        }
+        try self.check();
+    }
+
+    fn resolve(self: *PublicationHistory, agreement: bool) !void {
+        try self.site.owner().releaseExposure(self.job, agreement);
+        self.claims[0].state = if (agreement) .credited else .fixed;
+        try self.check();
+    }
+
+    fn fence(self: *PublicationHistory) !void {
+        try self.site.owner().importFence(self.job.pair.toPair(), witness);
+        for (&self.rows, 0..) |*row, index| {
+            if (self.outstanding(index)) row.suspect = true;
+        }
+        try self.check();
+    }
+
+    fn check(self: *const PublicationHistory) !void {
+        const owner = self.site.owner();
+        for (self.rows, 0..) |expected, index| {
+            const target = self.subject(index);
+            const actual = try owner.exposure(target, self.job.pair.toPair());
+            if (expected.uses == 0) {
+                try std.testing.expectEqual(null, actual);
+                continue;
+            }
+            const row = actual orelse return error.MissingExposure;
+            var count: u64 = 0;
+            var low: u64 = std.math.maxInt(u64);
+            var high: u64 = 0;
+            for (self.claims[0..self.length]) |claim| {
+                if (!claim.members[index] or claim.state == .credited) continue;
+                count += 1;
+                low = @min(low, claim.revision);
+                high = @max(high, claim.revision);
+            }
+            try std.testing.expectEqual(expected.uses, row.uses);
+            try std.testing.expectEqual(expected.inherited, row.inherited);
+            try std.testing.expectEqual(count, row.unchecked);
+            try std.testing.expectEqual(if (count == 0) 0 else low, row.first);
+            try std.testing.expectEqual(high, row.last);
+            try std.testing.expectEqual(expected.suspect, row.suspect == 1);
+            try std.testing.expectEqual(expected.suspect, try owner.suspected(target));
+            if (expected.suspect) try std.testing.expectEqual(witness, row.witness);
+        }
+    }
+
+    fn run(site: *Site, task: [16]u8, seed: usize) !void {
+        errdefer std.debug.print("{s} seed={d}\n", .{ law, seed });
+        const a: u8 = if (seed & 1 == 0) 0 else 9;
+        const b: u8 = 17;
+        const selected = (seed / 2) % 3;
+        const work: ?[32]u8 = switch (selected) {
+            root => null,
+            1 => @splat(a),
+            else => @splat(b),
+        };
+        var model: PublicationHistory = .{
+            .site = site,
+            .task = task,
+            .children = .{ a, b },
+            .job = base.forkPublication(task, work),
+        };
+        const plan = seed / 6;
+        const boundary = (plan / 8) % 3;
+        const agree = (plan / 24) & 1 == 1;
+        const store = &site.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        try model.add(selected, model.job.revision, true);
+        for (0..3) |i| {
+            if ((plan >> @intCast(i)) & 1 != 0)
+                try model.add(i, if (i == selected) 5 else 4, false);
+        }
+        if (boundary == 0) try model.resolve(agree);
+        try model.activate(1, 2);
+        if (boundary == 1) try model.resolve(agree);
+        try model.add((selected + 1) % 3, 7, false);
+        if (plan >= 48) try model.fence();
+        try model.activate(2, 1);
+        if (boundary == 2) try model.resolve(agree);
+        if (plan < 48) try model.fence();
+    }
+};
+
+pub fn publicationHistories(start: usize, stride: usize) !void {
+    try std.testing.expect(start < 576 and stride != 0);
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    var site: Site = undefined;
+    try site.open(&fixture, "forward", false);
+    defer site.close(&fixture);
+    const task = try base.complete(&site.service, fixture.parent, "model", base.text("plain"));
+    var seed = start;
+    while (seed < 576) : (seed += stride) {
+        try PublicationHistory.run(&site, task, seed);
+        try std.testing.expectEqual(null, try site.owner().exposure(
+            .{ .task = task },
+            base.forkPublication(task, null).pair.toPair(),
+        ));
+    }
+}
+
+test "native_certification. publication histories preserve membership through returning copies" {
+    try publicationHistories(0, 1);
+}
+
+fn compareReturning(site: *Site, job: certification.Job, agree: bool) !void {
+    const owner = site.owner();
+    try std.testing.expectEqual(job.key, (try base.onlyJob(owner)).key);
+    if (!agree) owner.probe.verdict = incompleteStaged;
+    defer owner.probe.verdict = null;
+    try std.testing.expectEqual(1, try base.drain(&site.service));
+    const state = try owner.pairState(job.pair.toPair());
+    try std.testing.expectEqual(1, if (agree) state.agreements else state.incomplete);
+}
+
+fn returnToRoot(site: *Site, task: [16]u8) !void {
+    try site.namespace.store.begin();
+    defer site.namespace.store.rollback();
+    try site.owner().activateController(task, @splat(17), @splat(9));
+    try site.namespace.commit("test.return");
+}
+
+fn returningReplay(early: bool, agree: bool) !void {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    var site: Site = undefined;
+    var job: certification.Job = undefined;
+    const bundle = blk: {
+        try site.open(&fixture, "source", false);
+        defer site.close(&fixture);
+        const task = try base.submit(&site.service, fixture.parent, "return", base.text("plain"));
+        job = try base.onlyJob(site.owner());
+        try std.testing.expectEqual(task, job.task);
+        try std.testing.expect(job.outcome == .publication and job.has_work == 0);
+        try site.namespace.store.begin();
+        defer site.namespace.store.rollback();
+        try site.owner().activateController(task, @splat(9), @splat(17));
+        try site.owner().settle(.{ .task = task, .work = @splat(9) }, job.revision, .{
+            .pair = job.pair.toPair(),
+            .attempt = null,
+        }, site.service.roots.source(), null);
+        try site.namespace.commit("test.copy");
+        if (early) try compareReturning(&site, job, agree);
+        break :blk if (agree) null else try exportTask(&fixture, &site, task, "return.bundle");
+    };
+    if (bundle) |path| {
+        const task = job.task;
+        var copy: Site = undefined;
+        try copy.open(&fixture, "copy", false);
+        defer copy.close(&fixture);
+        try importTask(&fixture, &copy, path);
+        try std.testing.expectEqual(0, try base.drain(&copy.service));
+        try returnToRoot(&copy, task);
+        const root = (try copy.owner().exposure(job.subject(), job.pair.toPair())).?;
+        try std.testing.expectEqual(2, root.inherited);
+        try std.testing.expectEqual(2, root.unchecked);
+    }
+    {
+        try site.open(&fixture, "source", false);
+        defer site.close(&fixture);
+        try returnToRoot(&site, job.task);
+        if (!early) try compareReturning(&site, job, agree);
+    }
+    try site.open(&fixture, "source", false);
+    defer site.close(&fixture);
+    const pair = job.pair.toPair();
+    const root = (try site.owner().exposure(job.subject(), pair)).?;
+    try std.testing.expectEqual(3, root.uses);
+    try std.testing.expectEqual(1, root.inherited);
+    try std.testing.expectEqual(if (agree) @as(u64, 1) else 2, root.unchecked);
+    try std.testing.expectEqual(job.revision, root.first);
+    try std.testing.expectEqual(job.revision, root.last);
+    const child: certification.Subject = .{ .task = job.task, .work = @splat(9) };
+    const returned = (try site.owner().exposure(child, pair)).?;
+    try std.testing.expectEqual(2, returned.uses);
+    try std.testing.expectEqual(root.unchecked, returned.unchecked);
+    try std.testing.expectEqual(0, try base.drain(&site.service));
+}
+
+test "native_certification. a returning replay preserves independent use across reopen" {
+    for ([_]bool{ false, true }) |early| {
+        try returningReplay(early, false);
+        try returningReplay(early, true);
+    }
+}
+
+fn archiveAtLimit(shared: u64, work: bool, revision: u64, digest: u8) !void {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const saved = blk: {
+        var site: Site = undefined;
+        try site.open(&fixture, "source", false);
+        defer site.close(&fixture);
+        const task = try base.complete(&site.service, fixture.parent, "limits", base.text("plain"));
+        const owner = site.owner();
+        const root: certification.Subject = .{ .task = task };
+        const child: certification.Subject = .{ .task = task, .work = @splat(digest) };
+        const pair = base.forkPublication(task, null).pair;
+        try site.namespace.store.begin();
+        defer site.namespace.store.rollback();
+        try owner.putExposure(root, pair.toPair(), .{
+            .task = task,
+            .pair = pair,
+            .first = 2,
+            .last = 2,
+            .uses = shared,
+            .unchecked = shared,
+            .inherited = shared,
+        });
+        try owner.activateController(task, child.work.?, @splat(17));
+        try owner.settle(if (work) child else root, revision, .{
+            .pair = pair.toPair(),
+            .attempt = null,
+        }, site.service.roots.source(), null);
+        try site.namespace.commit("test.coverage");
+        const bundle = try exportTask(&fixture, &site, task, "saturated.bundle");
+        break :blk .{ .root = root, .child = child, .pair = pair, .bundle = bundle };
+    };
+    var copy: Site = undefined;
+    try copy.open(&fixture, "copy", false);
+    defer copy.close(&fixture);
+    try importTask(&fixture, &copy, saved.bundle);
+    for ([_]certification.Subject{ saved.root, saved.child }) |subject| {
+        const row = (try copy.owner().exposure(subject, saved.pair.toPair())).?;
+        const added = (subject.work != null) == work;
+        try std.testing.expectEqual(shared +| @as(u64, @intFromBool(added)), row.unchecked);
+        try std.testing.expectEqual(if (subject.work != null) shared else 0, row.shared);
+        try std.testing.expectEqual(if (added) @min(2, revision) else 2, row.first);
+        try std.testing.expectEqual(if (added) @max(2, revision) else 2, row.last);
+    }
+}
+
+test "native_certification. shared counts at the limit keep independent revision bounds" {
+    try archiveAtLimit(std.math.maxInt(u64), true, 3, 0);
+    try archiveAtLimit(std.math.maxInt(u64), false, 1, 9);
+    try archiveAtLimit(std.math.maxInt(u64) - 1, true, 3, 9);
 }

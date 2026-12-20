@@ -10,8 +10,7 @@ pub const Grant = struct {
     ledger: cert.Ledger,
     selected: ?Replay = null,
     pending: ?cert.Selection = null,
-    remaining: ?cert.Unchecked = null,
-    links: ?state.Reference = null,
+    version: u32 = state.Archive.wire_version,
 
     const Replay = struct {
         job: cert.Job,
@@ -20,104 +19,30 @@ pub const Grant = struct {
         cursor: ?state.Reference,
         origin: ?cert.Origin,
     };
-    pub const Settled = struct {
-        transfer: state.Digest,
-        ledger: cert.Ledger,
-        selected: ?Replay,
-    };
-    pub const Pending = struct {
-        transfer: state.Digest,
-        ledger: cert.Ledger,
-        selected: ?Replay,
-        pending: ?cert.Selection,
-    };
-
-    pub const Bounded = struct {
-        transfer: state.Digest,
-        ledger: cert.Ledger,
-        selected: ?Replay,
-        pending: ?cert.Selection,
-        remaining: ?cert.Unchecked,
-    };
-    pub const Format = enum { settled, pending, bounded, linked };
-
-    pub fn format(self: Grant) Format {
-        if (self.links != null) return .linked;
-        if (self.remaining != null) return .bounded;
-        if (self.pending != null) return .pending;
-        return .settled;
-    }
 
     pub fn encode(self: Grant, a: std.mem.Allocator) ![]u8 {
-        return switch (self.format()) {
-            .settled => contracts.encodeOwned(Settled, a, .{
-                .transfer = self.transfer,
-                .ledger = self.ledger,
-                .selected = self.selected,
-            }),
-            .pending => contracts.encodeOwned(Pending, a, .{
-                .transfer = self.transfer,
-                .ledger = self.ledger,
-                .selected = self.selected,
-                .pending = self.pending,
-            }),
-            .bounded => contracts.encodeOwned(Bounded, a, .{
-                .transfer = self.transfer,
-                .ledger = self.ledger,
-                .selected = self.selected,
-                .pending = self.pending,
-                .remaining = self.remaining,
-            }),
-            .linked => contracts.encodeOwned(Grant, a, self),
-        };
+        try self.validate();
+        return contracts.encodeOwned(Grant, a, self);
     }
 
     pub fn decode(a: std.mem.Allocator, wire: []const u8) !Grant {
-        var consumed: usize = undefined;
-        var base = try contracts.decodePrefixOwned(Settled, a, wire, &consumed);
-        defer base.deinit();
-        var grant: Grant = .{
-            .transfer = base.value.transfer,
-            .ledger = base.value.ledger,
-            .selected = base.value.selected,
-        };
-        if (consumed != wire.len) {
-            var size: usize = undefined;
-            const tail = wire[consumed..];
-            var choice = try contracts.decodePrefixOwned(?cert.Selection, a, tail, &size);
-            defer choice.deinit();
-            if (size == tail.len) {
-                grant.pending = choice.value orelse return error.InvalidTransfer;
-            } else {
-                if (choice.value != null) return error.InvalidTransfer;
-                const suffix = tail[size..];
-                var range = try contracts.decodePrefixOwned(?cert.Unchecked, a, suffix, &size);
-                defer range.deinit();
-                grant.remaining = range.value;
-                if (size == suffix.len) {
-                    if (grant.remaining == null) return error.InvalidTransfer;
-                } else {
-                    var ref = try contracts.decodeOwned(?state.Reference, a, suffix[size..]);
-                    defer ref.deinit();
-                    grant.links = ref.value orelse return error.InvalidTransfer;
-                }
-            }
-        }
-        try grant.validate();
-        return grant;
+        var decoded = contracts.decodeOwned(Grant, a, wire) catch |err|
+            return if (err == error.OutOfMemory) err else error.InvalidTransfer;
+        defer decoded.deinit();
+        try decoded.value.validate();
+        return decoded.value;
     }
 
     pub fn references(
         self: Grant,
         present: []const state.Reference,
-        out: *[5]state.Reference,
+        out: *[4]state.Reference,
     ) ![]const state.Reference {
         const selected = self.selected orelse return &.{};
         const origin = selected.origin;
         const candidates = [_]?state.Reference{
             selected.evidence,
             selected.cursor,
-            self.links,
             if (origin) |o| .{ .digest = o.image, .bytes = o.image_bytes } else null,
             if (origin) |o| .{ .digest = o.runtime, .bytes = o.runtime_bytes } else null,
         };
@@ -139,22 +64,20 @@ pub const Grant = struct {
         return false;
     }
 
+    pub fn publication(self: Grant) ?cert.Job {
+        const job = (self.selected orelse return null).job;
+        return if (job.outcome == .publication) job else null;
+    }
+
     pub fn validate(self: Grant) !void {
+        if (self.version != state.Archive.wire_version) return error.InvalidTransfer;
         const ledger = self.ledger;
-        if (self.links != null) {
-            const replay = self.selected orelse return error.InvalidTransfer;
-            if (replay.job.outcome != .publication) return error.InvalidTransfer;
-        }
-        if (self.remaining) |rest| {
-            const replay = self.selected orelse return error.InvalidTransfer;
-            if (replay.job.outcome != .publication or rest.count == 0 or rest.first > rest.last)
-                return error.InvalidTransfer;
-        }
         if (ledger.spent > ledger.earned or ledger.reserved > ledger.earned - ledger.spent or
-            ledger.lost > ledger.spent or
+            ledger.lost > ledger.spent or ledger.outstanding.empty() !=
+            (ledger.outstanding.issuer == 0) or
             ledger.eligible > 1 or ledger.closed > 1) return error.InvalidTransfer;
         if (self.pending) |choice| {
-            if (self.selected != null or choice.key.empty() or choice.key.issuer == 0 or
+            if (self.selected != null or choice.key.empty() or
                 ledger.eligible == 0 or ledger.selections == 0 or choice.has_work > 1 or
                 (choice.has_work == 0 and !std.mem.allEqual(u8, &choice.work, 0)) or
                 !contracts.eql(choice.key, ledger.outstanding)) return error.InvalidTransfer;
@@ -171,7 +94,7 @@ pub const Grant = struct {
             job.phase != .pending or job.charged != 0 or !contracts.eql(slice.task, job.task) or
             !contracts.eql(slice.key, job.key) or job.runs != slice.number or slice.fuel != 1 or
             !@import("certification_runner.zig").validCharge(slice.nanoseconds) or
-            job.has_work > 1 or
+            job.has_work > 1 or (job.has_work == 0 and !std.mem.allEqual(u8, &job.work, 0)) or
             job.spent > ledger.consumed() or job.lost > job.spent) return error.InvalidTransfer;
         if (selected.evidence) |ref| if (ref.bytes != job.bytes) return error.InvalidTransfer;
         if (selected.cursor) |ref| {
@@ -233,10 +156,10 @@ fn transferableOrigin(
     return origin;
 }
 
-pub fn freeze(owner: *cert.Owner, intent: placement.Intent) !void {
-    if (intent.subject.work != null) return;
+pub fn freeze(owner: *cert.Owner, intent: placement.Intent) !?cert.Job {
+    if (intent.subject.work != null) return null;
     const task = intent.subject.task;
-    if (!(try owner.budgetAuthority(task)).local()) return;
+    if (!(try owner.budgetAuthority(task)).local()) return null;
     try owner.namespace.refusals.flush(owner.namespace);
     const a = owner.allocator;
     const store = &owner.namespace.store;
@@ -258,23 +181,23 @@ pub fn freeze(owner: *cert.Owner, intent: placement.Intent) !void {
             .cursor = try capture(a, store, .adaptive_cursor, id),
             .evidence = try capture(a, store, .evidence, id),
         };
-        grant.remaining = try owner.otherUnchecked(job);
-        grant.links = try owner.replayCopies(job);
         try owner.relinquish(job, .moved);
     }
-    try grant.validate();
     const wire = try grant.encode(a);
     defer a.free(wire);
     _ = try store.putObject(wire);
     try store.putCertification(@backingInt(cert.Kind.adaptive_transfer), &intent.transfer, wire);
     try store.deleteCertification(@backingInt(cert.Kind.ledger), &task);
     try owner.stageBudgetAuthority(task, intent.transfer, false);
+    return grant.publication();
 }
 
 pub fn read(a: std.mem.Allocator, store: *storage.Store, transfer: state.Digest) !?Grant {
     const data = try bytes(a, store, .adaptive_transfer, &transfer) orelse return null;
     defer a.free(data);
-    return try Grant.decode(a, data);
+    const grant = try Grant.decode(a, data);
+    if (!contracts.eql(grant.transfer, transfer)) return error.CorruptState;
+    return grant;
 }
 
 fn restore(owner: *cert.Owner, grant: Grant) !void {
@@ -370,6 +293,7 @@ pub fn closeEscrow(
     if (intent.subject.work != null) return;
     const store = &owner.namespace.store;
     if (try read(owner.allocator, store, intent.transfer)) |grant| {
+        if (!contracts.eql(grant.ledger.task, intent.subject.task)) return error.CorruptState;
         switch (disposition) {
             .restore => try restore(owner, grant),
             .surrender => {
@@ -382,4 +306,53 @@ pub fn closeEscrow(
         }
     }
     try store.deleteCertification(@backingInt(cert.Kind.adaptive_transfer), &intent.transfer);
+}
+
+test "transfer preserves selected publication identity and rejects incomplete grants" {
+    const key: cert.Id = .{ .issuer = 3, .sequence = 4 };
+    const task: state.TaskId = @splat(2);
+    var grant: Grant = .{
+        .transfer = @splat(1),
+        .ledger = .{ .task = task, .outstanding = key, .eligible = 1, .selections = 1 },
+        .selected = .{
+            .job = .{
+                .key = key,
+                .task = task,
+                .pair = std.mem.zeroes(cert.Code),
+                .has_work = 1,
+                .work = @splat(0),
+                .image = @splat(2),
+                .ordinal = 1,
+                .revision = 1,
+                .obligation = .adaptive,
+                .outcome = .publication,
+                .estimate = 1,
+                .bytes = 0,
+            },
+            .slice = .{ .task = task, .key = key },
+            .evidence = null,
+            .cursor = null,
+            .origin = null,
+        },
+    };
+    try expectCompleteGrant(grant);
+    grant.selected.?.job.has_work = 0;
+    try expectCompleteGrant(grant);
+    grant.selected.?.job.work = @splat(1);
+    try std.testing.expectError(error.InvalidTransfer, grant.validate());
+    grant.selected = null;
+    grant.pending = .{ .key = key, .has_work = 1, .work = @splat(0) };
+    try expectCompleteGrant(grant);
+    grant.pending.?.key.issuer = 0;
+    grant.ledger.outstanding.issuer = 0;
+    try std.testing.expectError(error.InvalidTransfer, grant.validate());
+}
+
+fn expectCompleteGrant(grant: Grant) !void {
+    const a = std.testing.allocator;
+    const wire = try grant.encode(a);
+    defer a.free(wire);
+    try std.testing.expectEqualDeep(grant, try Grant.decode(a, wire));
+    for (0..wire.len) |length|
+        try std.testing.expectError(error.InvalidTransfer, Grant.decode(a, wire[0..length]));
 }

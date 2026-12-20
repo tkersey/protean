@@ -239,13 +239,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 store(self),
                 task,
                 reader.manifest.value.certification.stages.items,
-                reader.manifest.value.certification.publishers.items,
             );
             try @import("../certification_archive.zig").admitTransfer(
                 owner,
                 task,
                 reader.manifest.value.certification,
-                if (placement != null) reader.grant else null,
+                reader.grant,
+                placement != null,
             );
             try @import("../adaptive_transfer.zig").accepted(
                 owner,
@@ -615,7 +615,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .adaptive_authority,
                 .unpaired,
                 .exposure_window,
-                .exposure_overlap,
             };
             for (scoped) |kind| {
                 try db.database.run(

@@ -12,8 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-NAMES = ("..", ".", "owner.lock", "creating", "identity", "state.sqlite",
-         "state.sqlite-journal", "state.sqlite-wal", "seal", "seal.next")
+NAMES = ("..", ".", "owner.lock", "creating.36", "identity.36", "state.sqlite",
+         "state.sqlite-journal", "state.sqlite-wal", "seal", "seal.next", "identity")
 HEADER = struct.Struct("<BBqI")
 FILE, WAL, SEAL = 5, 7, 8
 
@@ -328,7 +328,8 @@ def replay(trace, path, probe, shim, scratch, initial=None, inherited=None, nest
             visited.add(key)
             try:
                 state = inspect_cut(path, probe, image)
-                recreated = image.get(2) != b"AGNREADY" and (3 in image or 4 not in image)
+                identified = 4 in image or NAMES.index("identity") in image
+                recreated = image.get(2) != b"AGNREADY" and (3 in image or not identified)
                 compare(state, reference, floor, maximum, attempts, recreated=recreated)
                 reopens += 1
                 if nested and ((6 in image and image[6][:8] != bytes(8) and len(image[6]) > 512)

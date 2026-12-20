@@ -15,42 +15,39 @@ pub fn collect(
     a: std.mem.Allocator,
     store: *storage.Store,
     task: state.TaskId,
+    publication: ?certification.Job,
 ) !state.ArchiveCertification {
-    const parked = try @import("tasks/request_stage.zig").archiveStages(a, store, task);
+    const parked = try @import("tasks/request_stage.zig").parkedStages(a, store, task);
     var fenced: std.ArrayList(state.ArchiveFence) = .empty;
-    for (try rows(a, store, .pair)) |row| {
-        const value = try PairState.fromRow(a, store, row);
+    for (try store.certifications(a, @backingInt(Kind.pair))) |row| {
+        const value = try PairState.fromRow(row);
         if (value.fenced == 0) continue;
         try fenced.append(a, .{ .pair = pairOf(value.pair), .witness = witnessOf(value.witness) });
     }
     var exposures: std.ArrayList(state.ArchiveExposure) = .empty;
-    var overlaps: std.ArrayList(state.ArchiveOverlap) = .empty;
     var stored = try certification.Owner.storedExposures(a, store, task);
     defer stored.deinit(a);
     for (stored.items) |value| {
-        const count = try certification.Owner.archiveOverlap(store, value);
-        if (count != 0) try overlaps.append(a, .{ .pair = pairOf(value.pair), .count = count });
+        const projected = try certification.Owner.project(store, value, publication);
         try exposures.append(a, .{
             .work = if (value.has_work != 0) value.work else null,
             .pair = pairOf(value.pair),
-            .first = value.first,
-            .last = value.last,
             .uses = value.uses,
-            .unchecked = value.unchecked,
-            .inherited = value.inherited,
+            .fixed = projected.fixed,
+            .replay = projected.replay,
+            .shared = projected.shared,
             .suspect = value.suspect != 0,
             .witness = witnessOf(value.witness),
         });
     }
     const facts: state.ArchiveCertification = .{
         .hold = try store.certification(a, @backingInt(Kind.policy), &task) != null,
-        .stages = .{ .items = parked.stages },
-        .publishers = .{ .items = parked.publishers },
+        .stages = .{ .items = parked },
         .fences = .{ .items = try fenced.toOwnedSlice(a) },
         .exposures = .{ .items = try exposures.toOwnedSlice(a) },
-        .overlaps = .{ .items = try overlaps.toOwnedSlice(a) },
     };
     if (!facts.stagesHeld()) return error.UnsettledOccurrence;
+    try matchPublication(facts, publication);
     return facts;
 }
 
@@ -59,28 +56,24 @@ pub fn admitTransfer(
     task: state.TaskId,
     facts: state.ArchiveCertification,
     grant: ?Grant,
+    placed: bool,
 ) !void {
     const store = &owner.namespace.store;
     if (!store.transaction or store.fenced) return error.InvalidState;
-    try validate(facts);
-    var copies = try replayCopies(owner, grant);
-    defer if (copies) |*decoded| decoded.deinit();
-    const links = if (copies) |held| held.value.items else &.{};
-    var matched: usize = 0;
-    for (facts.exposures.items) |carried| {
-        const replay = try adoption(task, carried, grant, links);
-        try inherit(owner, task, carried, replay);
-        if (replay != null) matched += 1;
-    }
-    if (grant) |g| if (g.remaining != null or g.links != null) {
-        if (matched == 0 or matched - 1 != links.len) return error.InvalidTransfer;
-    };
-    for (facts.overlaps.items, 0..) |shared, index| {
-        for (facts.overlaps.items[0..index]) |other| {
-            if (contracts.eql(other.pair, shared.pair)) return error.InvalidArchive;
+    const job = if (grant) |g| g.publication() else null;
+    if (job) |active| if (!contracts.eql(active.task, task)) return error.InvalidTransfer;
+    const active = if (placed) job else null;
+    var root = false;
+    for (facts.exposures.items) |row| {
+        var carried = row;
+        if (row.replay) |entry| {
+            if (row.work == null) root = true;
+            if (!placed) {
+                carried.fixed.add(entry.revision);
+                if (root and row.work != null) carried.shared +|= 1;
+            }
         }
-        const common = try commonFixed(task, facts, shared, grant, links);
-        try owner.inheritOverlap(task, codeOf(shared.pair), common);
+        try inherit(owner, task, carried, if (row.replay != null) active else null);
     }
     try fence(owner, facts.fences.items);
     if (facts.hold) try owner.adoptHold(task);
@@ -243,101 +236,81 @@ pub fn fences(a: std.mem.Allocator, owner: *certification.Owner) ![]state.Archiv
     return list;
 }
 
-fn validate(facts: state.ArchiveCertification) !void {
+fn orderedKey(row: state.ArchiveExposure) [129]u8 {
+    return [1]u8{@intFromBool(row.work != null)} ++
+        (row.work orelse @as(state.Digest, @splat(0))) ++
+        row.pair.artifact ++ row.pair.compiler ++ row.pair.code;
+}
+
+fn rootFor(
+    rows: []const state.ArchiveExposure,
+    child: state.ArchiveExposure,
+) !state.ArchiveExposure {
+    var needle = child;
+    needle.work = null;
+    const key = orderedKey(needle);
+    var low: usize = 0;
+    var high = rows.len;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        switch (std.mem.order(u8, &orderedKey(rows[mid]), &key)) {
+            .lt => low = mid + 1,
+            .eq => return rows[mid],
+            .gt => high = mid,
+        }
+    }
+    return error.InvalidArchive;
+}
+
+pub fn validate(facts: state.ArchiveCertification) error{InvalidArchive}!void {
     if (!facts.stagesHeld()) return error.InvalidArchive;
-    const exposures = facts.exposures.items;
-    for (exposures, 0..) |carried, index| {
-        if (carried.inherited > carried.unchecked or carried.unchecked > carried.uses)
+    const rows = facts.exposures.items;
+    for (rows, 0..) |row, i| {
+        if (i != 0 and std.mem.order(u8, &orderedKey(rows[i - 1]), &orderedKey(row)) != .lt)
             return error.InvalidArchive;
-        if (carried.unchecked != 0 and carried.first > carried.last) return error.InvalidArchive;
-        for (exposures[0..index]) |prior| if (contracts.eql(prior.work, carried.work) and
-            contracts.eql(prior.pair, carried.pair)) return error.InvalidArchive;
-    }
-}
-
-const Adoption = struct { job: certification.Job, rest: certification.Unchecked };
-
-fn replayCopies(
-    owner: *certification.Owner,
-    grant: ?Grant,
-) !?contracts.Decoded(certification.ExposureLinks) {
-    const g = grant orelse return null;
-    const ref = g.links orelse return null;
-    const a = owner.allocator;
-    const bytes = try owner.namespace.store.object(a, ref, null);
-    defer a.free(bytes);
-    var decoded = try contracts.decodeOwned(certification.ExposureLinks, a, bytes);
-    errdefer decoded.deinit();
-    if (decoded.value.items.len == 0) return error.InvalidTransfer;
-    return decoded;
-}
-
-fn adoption(
-    task: state.TaskId,
-    carried: state.ArchiveExposure,
-    grant: ?Grant,
-    links: []const certification.ExposureLink,
-) !?Adoption {
-    const g = grant orelse return null;
-    const job = (g.selected orelse return null).job;
-    if (job.outcome != .publication or !contracts.eql(job.task, task) or
-        !contracts.eql(job.pair, codeOf(carried.pair))) return null;
-    const rest = if (contracts.eql(job.subject().work, carried.work))
-        g.remaining orelse certification.Unchecked{}
-    else for (links) |link| {
-        if (contracts.eql(link.work, carried.work)) break link.rest;
-    } else return null;
-    var combined = rest;
-    combined.add(job.revision);
-    if (combined.count != carried.unchecked or combined.first != carried.first or
-        combined.last != carried.last)
-    {
-        if (g.remaining == null and g.links == null) return null;
-        return error.InvalidTransfer;
-    }
-    if (g.links != null and (rest.first > rest.last or carried.inherited > rest.count or
-        (rest.count == 0 and rest.last != 0))) return error.InvalidTransfer;
-    return .{ .job = job, .rest = rest };
-}
-
-fn commonFixed(
-    task: state.TaskId,
-    facts: state.ArchiveCertification,
-    shared: state.ArchiveOverlap,
-    grant: ?Grant,
-    links: []const certification.ExposureLink,
-) !u64 {
-    if (shared.count == 0) return error.InvalidArchive;
-    var both = true;
-    var ranges: [2]certification.Unchecked = undefined;
-    for ([_]?state.Digest{ null, @splat(0) }, &ranges) |work, *range| {
-        for (facts.exposures.items) |row| {
-            if (!contracts.eql(work, row.work) or !contracts.eql(row.pair, shared.pair)) continue;
-            if (try adoption(task, row, grant, links)) |replay| {
-                range.* = replay.rest;
-            } else {
-                both = false;
-                range.* = .{ .count = row.unchecked, .first = row.first, .last = row.last };
-            }
-            break;
-        } else return error.InvalidArchive;
-    }
-    const fixed = shared.count - @intFromBool(both);
-    if (fixed == 0) return 0;
-    for (ranges, 0..) |row, i| {
-        const other = ranges[1 - i];
-        if (fixed > row.count or row.first > other.last) return error.InvalidArchive;
-        if (fixed == row.count and (row.first < other.first or row.last > other.last))
+        const fixed = row.fixed;
+        if (fixed.count +| @as(u64, @intFromBool(row.replay != null)) > row.uses or
+            fixed.first > fixed.last or (fixed.count == 0 and fixed.last != 0))
             return error.InvalidArchive;
+        if (row.shared == 0) continue;
+        if (row.work == null) return error.InvalidArchive;
+        const root = try rootFor(rows[0..i], row);
+        const ranges = [_]certification.Unchecked{ fixed, root.fixed };
+        for (ranges, 0..) |range, j| {
+            const other = ranges[1 - j];
+            if (row.shared > range.count or range.first > other.last) return error.InvalidArchive;
+            if (row.shared == range.count and row.shared != std.math.maxInt(u64) and
+                (range.first < other.first or range.last > other.last))
+                return error.InvalidArchive;
+        }
     }
-    return fixed;
+}
+
+pub fn validateReplay(facts: state.ArchiveCertification, grant: ?Grant) !void {
+    return matchPublication(facts, if (grant) |g| g.publication() else null);
+}
+
+fn matchPublication(facts: state.ArchiveCertification, publication: ?certification.Job) !void {
+    var original = false;
+    var root = false;
+    var copies: usize = 0;
+    for (facts.exposures.items) |row| {
+        const entry = row.replay orelse continue;
+        const job = publication orelse return error.InvalidTransfer;
+        if (!contracts.eql(entry.key, job.key) or entry.revision != job.revision or
+            !contracts.eql(job.pair, codeOf(row.pair))) return error.InvalidTransfer;
+        if (contracts.eql(row.work, job.subject().work)) original = true;
+        if (row.work == null) root = true;
+        copies += 1;
+    }
+    if (original != (publication != null) or (copies > 1 and !root)) return error.InvalidTransfer;
 }
 
 fn inherit(
     owner: *certification.Owner,
     task: state.TaskId,
     carried: state.ArchiveExposure,
-    replay: ?Adoption,
+    active: ?certification.Job,
 ) !void {
     const code = codeOf(carried.pair);
     const subject: certification.Subject = .{ .task = task, .work = carried.work };
@@ -353,22 +326,8 @@ fn inherit(
         value.suspect = 1;
         value.witness = witnessFrom(carried.witness);
     }
-    const rest: certification.Unchecked = if (replay) |r| r.rest else .{
-        .count = carried.unchecked,
-        .first = carried.first,
-        .last = carried.last,
-    };
-    const active = if (replay) |r| r.job else null;
-    try owner.inheritExposure(subject, code.toPair(), &value, rest, active);
-}
-
-fn rows(a: std.mem.Allocator, store: *storage.Store, kind: Kind) ![]const []u8 {
-    return store.certifications(a, @backingInt(kind));
-}
-
-fn decode(comptime T: type, bytes: []const u8) !T {
-    if (bytes.len != @sizeOf(T)) return error.CorruptState;
-    return std.mem.bytesToValue(T, bytes);
+    value.shared +|= carried.shared;
+    try owner.inheritExposure(subject, code.toPair(), &value, carried.fixed, active);
 }
 
 fn pairOf(code: Code) state.ArchivePair {

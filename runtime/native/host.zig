@@ -82,6 +82,9 @@ pub fn Connection(comptime Types: type) type {
             const admits = self.initialized and self.shutdown == null and
                 client_api.acknowledgesAdmission(request.method);
             if (!admits) if (self.client) |client| {
+                if (self.initialized and client.service.namespace.store.fenced) {
+                    if (try self.control(a, request)) |result| return result;
+                }
                 client.service.namespace.barrier() catch |err| {
                     const kind = failureKind(err);
                     return protocol.failure(a, request.id, kind, failureRecovery(kind));
@@ -158,20 +161,25 @@ pub fn Connection(comptime Types: type) type {
         fn ping(self: *@This(), a: std.mem.Allocator, request: protocol.Call) !json.Value {
             var result = json.object();
             try json.put(a, &result, "server_instance_id", json.string(self.instance));
-            if (self.client) |client| try json.put(a, &result, "degraded_durability", .{
-                .bool = client.service.namespace.degradedDurability(),
-            });
-            if (self.client) |client| if (client.service.certifier) |owner| {
-                const report = certificationReport(a, owner) catch |err| return protocol.failure(
-                    a,
-                    request.id,
-                    failureKind(err),
-                    failureRecovery(failureKind(err)),
-                );
-                try json.put(a, &result, "certification", report);
-            };
-            if (self.client) |client|
-                try json.put(a, &result, "scheduling", try schedulingReport(a, client.service));
+            if (self.client) |client| {
+                const service = client.service;
+                try json.put(a, &result, "degraded_durability", .{
+                    .bool = service.namespace.degradedDurability(),
+                });
+                if (!service.namespace.store.fenced) {
+                    if (service.certifier) |owner| {
+                        const report = certificationReport(a, owner) catch |err|
+                            return protocol.failure(
+                                a,
+                                request.id,
+                                failureKind(err),
+                                failureRecovery(failureKind(err)),
+                            );
+                        try json.put(a, &result, "certification", report);
+                    }
+                    try json.put(a, &result, "scheduling", try schedulingReport(a, service));
+                }
+            }
             try json.put(a, &result, "realization_fallbacks", try self.realizationFallbacks(a));
             return protocol.response(a, request.id, result);
         }
@@ -1864,6 +1872,16 @@ pub fn HostLoop(comptime Types: type) type {
             if (self.connection.client) |client| {
                 const service = client.service;
                 const slot = self.worker.?;
+                if (service.namespace.store.fenced) {
+                    if (self.shutdown_at == null) self.shutdown_at = time;
+                    self.code = 74;
+                    self.pump_failed = true;
+                    if (slot.busy()) self.finishWorker(frame, time, .park, slot) catch |err| {
+                        _ = reportFailure(err);
+                    };
+                    self.parked = !slot.busy();
+                    return;
+                }
                 if (self.shutdown_at != null) service.rechecks.drain(
                     service.allocator,
                     service.recordingHost(),

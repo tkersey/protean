@@ -2,7 +2,6 @@ const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
-const storage = @import("../store.zig");
 const occurrence = @import("../occurrence.zig");
 const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
@@ -37,6 +36,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
         const control_ops = @import("workspace_control.zig").Operations(Types, Self);
         const Observers = @import("workspace_observers.zig").Operations(Types, Self);
+        const Programs = @import("workspace_programs.zig").Operations(Types, Self);
         pub fn workspaceIds(
             self: *Self,
             a: std.mem.Allocator,
@@ -153,14 +153,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task: state.TaskId,
             id: state.Digest,
         ) !contracts.Decoded(T) {
-            const kind = if (T == workspace.Work) "workspace_work" else "controller_residual";
-            if (T != storage.Record(kind)) @compileError("native record type/kind mismatch");
-            const bytes = try store(self).recordBytes(a, kind, id, task) orelse
-                return if (T == workspace.Work) error.ArtifactUnavailable else error.CorruptState;
-            defer a.free(bytes);
-            var saved = try state.decodeRetained(T, a, bytes);
+            if (T == workspace.Work) return Programs.retainedWorkspaceWork(self, a, task, id);
+            var saved = try record(self, T, a, "controller_residual", id, task);
             errdefer saved.deinit();
-            if (T == workspace.Work and saved.value.version != 3) return error.CorruptState;
             if (!contracts.eql(saved.value.id, id) or !contracts.eql(saved.value.task, task))
                 return error.CorruptState;
             return saved;

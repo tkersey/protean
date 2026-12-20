@@ -51,14 +51,17 @@ fn trustedParent(fd: c_int) !c.struct_protean_native_stat {
     if (stat.st_mode & 0o022 != 0 and stat.st_mode & c.S_ISVTX == 0) return error.UnsafeStatePath;
     return stat;
 }
+
+const identity_name: [:0]const u8 = std.fmt.comptimePrint("identity.{d}", .{journal.format});
+const creation_marker: [:0]const u8 = std.fmt.comptimePrint("creating.{d}", .{journal.format});
 const entries = [_][:0]const u8{
     "state.sqlite",
     "state.sqlite-wal",
     "state.sqlite-journal",
     "seal",
-    "identity",
+    identity_name,
     "owner.lock",
-    "creating",
+    creation_marker,
 };
 fn inspectDirectory(a: std.mem.Allocator, io: std.Io, fd: c_int, validate_files: bool) !bool {
     const directory: std.Io.Dir = .{ .handle = fd };
@@ -69,9 +72,19 @@ fn inspectDirectory(a: std.mem.Allocator, io: std.Io, fd: c_int, validate_files:
     while (try iterator.next(io)) |entry| {
         var known = false;
         for (entries) |name| known = known or std.mem.eql(u8, name, entry.name);
-        if (!known) return error.UnsafeStatePath;
+        if (!known) {
+            if (std.mem.eql(u8, entry.name, "creating") or
+                std.mem.eql(u8, entry.name, "identity") or
+                std.mem.eql(u8, entry.name, "seal.next") or
+                std.mem.startsWith(u8, entry.name, "creating.") or
+                std.mem.startsWith(u8, entry.name, "identity."))
+            {
+                return error.UnsupportedStateFormat;
+            }
+            return error.UnsafeStatePath;
+        }
         count += 1;
-        has_marker = has_marker or std.mem.eql(u8, entry.name, "creating");
+        has_marker = has_marker or std.mem.eql(u8, entry.name, creation_marker);
         has_lock = has_lock or std.mem.eql(u8, entry.name, "owner.lock");
         if (validate_files) {
             const name = try a.dupeSentinel(u8, entry.name, 0);
@@ -90,18 +103,6 @@ fn exists(dir: c_int, name: [:0]const u8) !bool {
     };
     _ = c.close(fd);
     return true;
-}
-
-fn refusePreviousSeal(dir: c_int) !void {
-    const fd = openFile(dir, "seal", c.O_RDONLY) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => return err,
-    };
-    defer _ = c.close(fd);
-    if ((try regular(fd)).st_size != 80) return;
-    var magic: [8]u8 = undefined;
-    try readAt(fd, &magic, 0);
-    if (std.mem.eql(u8, &magic, "AGNHD001")) return error.UnsupportedStateFormat;
 }
 
 fn readExact(fd: c_int, out: []u8) !void {
@@ -434,15 +435,15 @@ pub const Namespace = struct {
         errdefer _ = c.close(lock);
         try lockExclusive(io, .{ .handle = lock, .flags = .{ .nonblocking = true } });
         _ = try inspectDirectory(a, io, dir, true);
-        try refusePreviousSeal(dir);
+        if (!try created(dir, lock)) return error.RecoveryRequired;
         var stat: c.struct_protean_native_stat = undefined;
         if (c.protean_native_fstat(dir, &stat) != 0) return error.StorageUnavailable;
-        const identity_file = try openFile(dir, "identity", c.O_RDONLY);
+        const identity_file = try openFile(dir, identity_name, c.O_RDONLY);
         defer _ = c.close(identity_file);
         var identity_bytes: [64]u8 = undefined;
         try readExact(identity_file, &identity_bytes);
         const identity = try validateIdentity(identity_bytes, stat);
-        if (try exists(dir, "creating") or try exists(dir, "state.sqlite-journal"))
+        if (try exists(dir, creation_marker) or try exists(dir, "state.sqlite-journal"))
             return error.RecoveryRequired;
         const has_wal = try exists(dir, "state.sqlite-wal");
         const wal_header = try admitDatabase(dir, .read);
@@ -508,9 +509,9 @@ pub const Namespace = struct {
         errdefer _ = c.close(lock);
         try lockExclusive(io, .{ .handle = lock, .flags = .{ .nonblocking = true } });
         _ = try inspectDirectory(a, io, dir, true);
-        try refusePreviousSeal(dir);
-        if (!creating and !try created(dir, lock)) return error.MissingNamespace;
-        const fresh = try prepareCreation(dir, lock, &opening);
+        const fresh = !try created(dir, lock);
+        if (fresh and !creating) return error.MissingNamespace;
+        if (fresh) try prepareCreation(dir, lock, &opening);
         const identity = try acquireIdentity(io, dir, stat, fresh, &opening);
         if (@import("builtin").os.tag == .macos)
             try opening.stabilize(lock, dir, .probe);
@@ -588,16 +589,15 @@ pub const Namespace = struct {
             try readExact(lock, &marker);
             if (std.mem.eql(u8, &marker, "AGNREADY")) return true;
         }
-        if (try exists(dir, "creating")) return false;
-        if (lock_size != 0) return error.CorruptState;
-        return exists(dir, "identity");
+        if (try exists(dir, creation_marker)) return false;
+        if (lock_size != 0 or try exists(dir, identity_name)) return error.CorruptState;
+        return false;
     }
 
-    fn prepareCreation(dir: c_int, lock: c_int, opening: *Opening) !bool {
-        if (try created(dir, lock)) return false;
-        const partial = try exists(dir, "creating");
+    fn prepareCreation(dir: c_int, lock: c_int, opening: *Opening) !void {
+        const partial = try exists(dir, creation_marker);
         for ([_][:0]const u8{
-            "identity",
+            identity_name,
             "state.sqlite",
             "state.sqlite-wal",
             "state.sqlite-journal",
@@ -608,11 +608,10 @@ pub const Namespace = struct {
             if (c.unlinkat(dir, name.ptr, 0) != 0) return error.StorageUnavailable;
         }
         if (!partial) {
-            const marker = try openFile(dir, "creating", c.O_WRONLY | c.O_CREAT | c.O_EXCL);
+            const marker = try openFile(dir, creation_marker, c.O_WRONLY | c.O_CREAT | c.O_EXCL);
             _ = c.close(marker);
         }
         try opening.stabilize(dir, lock, .opening);
-        return true;
     }
 
     fn acquireIdentity(
@@ -622,7 +621,7 @@ pub const Namespace = struct {
         fresh: bool,
         opening: *Opening,
     ) ![32]u8 {
-        const identity_file = try openFile(dir, "identity", if (fresh)
+        const identity_file = try openFile(dir, identity_name, if (fresh)
             @as(c_int, c.O_RDWR | c.O_CREAT | c.O_EXCL)
         else
             c.O_RDONLY);
@@ -700,7 +699,7 @@ pub const Namespace = struct {
         try writeAt(self.lock, "AGNREADY", 0);
         try self.stabilize(self.lock, wal, .ready);
         durability.observe(.removal, .write);
-        if (c.unlinkat(dir, "creating", 0) != 0 and std.c.errno(-1) != .NOENT)
+        if (c.unlinkat(dir, creation_marker.ptr, 0) != 0 and std.c.errno(-1) != .NOENT)
             return error.StorageUnavailable;
         try self.stabilize(dir, self.lock, .removal);
         try @import("certification.zig").AttemptKeys.claim(self);
@@ -979,12 +978,16 @@ fn auditSnapshot(a: std.mem.Allocator, path: []const u8) ![32]u8 {
     var hash = Sha256.init(.{});
     for ([_][:0]const u8{
         "owner.lock",
-        "identity",
+        identity_name,
         "state.sqlite",
         "state.sqlite-journal",
         "seal",
         "state.sqlite-wal",
+        "state.sqlite-shm",
+        creation_marker,
+        "identity",
         "creating",
+        "seal.next",
     }) |name| {
         hash.update(name);
         const fd = openFile(dir, name, c.O_RDONLY) catch |err| switch (err) {
@@ -1093,15 +1096,58 @@ test "namespace read-only audit leaves incompatible native state untouched" {
     try owner.database.expectMode("PRAGMA journal_mode=DELETE", "delete");
     try owner.close();
     live = false;
+    try expectRefusal(path, error.UnsupportedStateFormat);
+}
+
+fn expectRefusal(path: []const u8, reason: anyerror) !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
     const before = try auditSnapshot(a, path);
     var handlers = try @import("registry.zig").Registry.init(a, &.{});
     defer handlers.deinit();
-    try std.testing.expectError(
-        error.UnsupportedStateFormat,
-        Namespace.audit(a, io, path, handlers, null),
-    );
-    try std.testing.expectError(error.UnsupportedStateFormat, Namespace.open(a, io, path));
+    try std.testing.expectError(reason, Namespace.audit(a, io, path, handlers, null));
     try std.testing.expectEqualSlices(u8, &before, &try auditSnapshot(a, path));
+    try std.testing.expectError(reason, Namespace.openExisting(a, io, path));
+    try std.testing.expectEqualSlices(u8, &before, &try auditSnapshot(a, path));
+    try std.testing.expectError(reason, Namespace.open(a, io, path));
+    try std.testing.expectEqualSlices(u8, &before, &try auditSnapshot(a, path));
+}
+
+test "namespace refuses retired identities and creation markers before modifying storage" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var buffer: [4096]u8 = undefined;
+    const length = try temporary.dir.realPath(io, &buffer);
+    for ([_]u32{ 22, 35 }) |version| {
+        const path = try std.fmt.allocPrint(a, "{s}/retired-{d}", .{ buffer[0..length], version });
+        defer a.free(path);
+        var owner = try Namespace.open(a, io, path);
+        var live = true;
+        defer if (live) owner.close() catch @panic("retired fixture close");
+        try owner.database.exec("PRAGMA ignore_check_constraints=ON;");
+        try owner.database.run("UPDATE meta SET format=?", &.{.{ .integer = version }});
+        if (version == 22) try owner.database.expectMode("PRAGMA journal_mode=DELETE", "delete");
+        try owner.close();
+        live = false;
+        const dir: std.Io.Dir = .{ .handle = try openDirectory(a, path, false, true) };
+        defer dir.close(io);
+        if (version == 22) {
+            (try dir.createFile(io, "owner.lock", .{})).close(io);
+            try expectRefusal(path, error.CorruptState);
+        }
+        try dir.rename(identity_name, dir, "identity", io);
+        if (version == 22) {
+            try createHotJournal(a, io, path);
+            try std.testing.expect(try exists(dir.handle, "state.sqlite-journal"));
+        } else try std.testing.expect(try exists(dir.handle, "state.sqlite-wal"));
+        try expectRefusal(path, error.UnsupportedStateFormat);
+        try dir.deleteFile(io, "identity");
+        (try dir.createFile(io, "owner.lock", .{})).close(io);
+        _ = c.close(try openFile(dir.handle, "creating", c.O_WRONLY | c.O_CREAT | c.O_EXCL));
+        try expectRefusal(path, error.UnsupportedStateFormat);
+    }
 }
 
 fn crashWithHotJournal(path: [:0]const u8) noreturn {
@@ -1669,18 +1715,18 @@ test "bootstrap recovers unacknowledged creation and preserves an acknowledged i
     defer a.free(path);
     const dir = try openDirectory(a, path, true, true);
     defer _ = c.close(dir);
-    _ = c.close(try openFile(dir, "creating", c.O_WRONLY | c.O_CREAT | c.O_EXCL));
+    _ = c.close(try openFile(dir, creation_marker, c.O_WRONLY | c.O_CREAT | c.O_EXCL));
     var owner = try Namespace.open(a, io, path);
     const identity = owner.identity;
     try owner.store.begin();
     try owner.commit("acknowledged");
     const head = owner.store.head;
     try owner.close();
-    _ = c.close(try openFile(dir, "creating", c.O_WRONLY | c.O_CREAT | c.O_EXCL));
+    _ = c.close(try openFile(dir, creation_marker, c.O_WRONLY | c.O_CREAT | c.O_EXCL));
     owner = try Namespace.open(a, io, path);
     try std.testing.expectEqual(identity, owner.identity);
     try std.testing.expectEqualDeep(head, owner.store.head);
-    try std.testing.expect(!try exists(dir, "creating"));
+    try std.testing.expect(!try exists(dir, creation_marker));
     try owner.close();
 }
 

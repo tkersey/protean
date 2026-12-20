@@ -409,13 +409,8 @@ fn observeRemoteControl(
     controller_custody: p.Custody,
     result: *RemoteWorkState,
 ) !void {
-    const bytes = try store.recordBytes(a, "placement_control", id, task_id) orelse
-        return error.CorruptState;
-    defer a.free(bytes);
-    const retained = try p.RetainedControl.read(a, bytes);
-    var saved = retained.decoded;
+    var saved = try control(store, a, task_id, id) orelse return error.CorruptState;
     errdefer saved.deinit();
-    try checkControl(&saved.value, task_id, id);
     const command = saved.value.control.value;
     if (!contracts.eql(command.subject.task, task_id) or
         !contracts.eql(command.subject.work, work_id) or !contracts.eql(
@@ -433,7 +428,7 @@ fn observeRemoteControl(
             return;
         }
         if (report.value.work_state) |observed| {
-            try retained.match(a);
+            try p.matchReport(a, command, saved.value.route.items, report);
             if (result.latest == null or
                 observed.observed_at >=
                     result.latest.?.value.report.?.value.work_state.?.observed_at)

@@ -442,23 +442,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             subject: @import("../placement.zig").Subject,
             work: @import("../workspace_state.zig").Work,
-        ) !?@import("../placement.zig").ObservedAttempt {
+        ) !@import("../placement.zig").ObservedAttempt {
             if (work.outer_operation) |pending| if (pending.attempt) |attempt|
                 return .{ .open = .{ .issuer = attempt.issuer, .sequence = attempt.sequence } };
             if (work.guard) |guard| if (guard.reference_operation) |pending|
                 if (pending.attempt) |attempt|
                     return .{ .open = .{ .issuer = attempt.issuer, .sequence = attempt.sequence } };
             const stages = @import("request_stage.zig");
-            const staged = stages.load(a, store(self), .{
+            const publisher = stages.Publisher.of(.{
                 .task = subject.task,
                 .work = subject.work,
-            }) catch |err| return if (err == error.PrivateStageUnavailable) null else err;
-            if (staged) |found| {
-                var held = found;
-                defer held.deinit();
-                if (held.value.key) |key|
-                    return .{ .open = .{ .issuer = key.issuer, .sequence = key.sequence } };
-            }
+            }, .work);
+            if (try stages.stagedKey(a, store(self), publisher)) |key|
+                return .{ .open = key };
             return .none;
         }
         fn placementCurrentWorkState(

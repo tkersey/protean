@@ -1760,7 +1760,7 @@ test "runtime selection checks capsule dependencies by version and position" {
     ));
 }
 
-test "runtime selection restores distinct guests of one generic artifact and its legacy alias" {
+test "runtime selection restores distinct guests of one generic artifact and rejects bare code" {
     try withWorkspaceFixture("bound-runtime", "bound-runtime-test", exerciseBoundGuests);
 }
 
@@ -1931,15 +1931,17 @@ fn startBoundGuests(
                 service.workspaceInstallRoot(a, task, program, code, digest),
             );
             roots[0] = digest;
-            try seedLegacyGuest(a, service, task, program, code);
         }
-        const binding = try service.workspaceInstallRoot(a, task, program, code, digest);
-        try std.testing.expect(!contracts.eql(binding.digest, digest));
-        const selector = if (index == 0) legacy: {
-            const current = try boundGuestStart(a, service, task, "upgraded", program, binding);
-            try std.testing.expectEqual(.observed, current.disposition);
-            break :legacy native.testing.state.Reference{ .digest = digest, .bytes = code.len };
-        } else binding;
+        const selector = try service.workspaceInstallRoot(a, task, program, code, digest);
+        try std.testing.expect(!contracts.eql(selector.digest, digest));
+        if (index == 0) {
+            const again = try service.workspaceInstallRoot(a, task, program, code, digest);
+            try std.testing.expectEqualDeep(selector, again);
+            try rejectBareRuntime(a, service, task, program, .{
+                .digest = digest,
+                .bytes = code.len,
+            });
+        }
         for (guests[0..index]) |prior| {
             try std.testing.expect(!contracts.eql(prior.selector, selector));
         }
@@ -2012,25 +2014,22 @@ fn boundGuestProgram(a: std.mem.Allocator, service: anytype, task: [16]u8, n: u6
     return (try service.workspaceBuild(a, label, task, text, &diagnostic)).receipt.workspace.?;
 }
 
-fn seedLegacyGuest(
+fn rejectBareRuntime(
     a: std.mem.Allocator,
     service: anytype,
     task: [16]u8,
     program: [32]u8,
-    code: []const u8,
+    artifact: native.testing.state.Reference,
 ) !void {
-    const store = &service.namespace.store;
-    try store.begin();
-    defer store.rollback();
-    const artifact = try store.putObject(code);
-    const id = try native.workspace.custodyId(a, task, artifact.digest);
-    try store.createRecord(native.workspace.Runtime, "workspace_runtime", id, task, .{
-        .id = id,
+    const row: native.workspace.Runtime = .{
+        .id = try native.workspace.custodyId(a, task, artifact.digest),
         .task = task,
         .program = program,
         .artifact = artifact,
-    });
-    try service.namespace.commit("legacy-runtime");
+    };
+    try std.testing.expectError(error.InvalidRuntime, native.workspace.runtimeSelection(a, row));
+    const denied = try boundGuestStart(a, service, task, "bare", program, artifact);
+    try std.testing.expectEqual(.rejected, denied.disposition);
 }
 
 fn boundGuestStart(

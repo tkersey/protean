@@ -376,11 +376,11 @@ fn omitArchiveFact(
     const manifest_length = std.mem.readInt(u32, bytes[12..16], .little);
     const start = 32 + schema_length;
     const decoded = try protean.contracts.decodeOwned(
-        native.testing.state.ArchiveV4,
+        native.testing.state.Archive,
         a,
         bytes[start..][0..manifest_length],
     );
-    try std.testing.expectEqual(4, decoded.value.version);
+    try std.testing.expectEqual(7, decoded.value.version);
     var archive = decoded.value;
     const Reference = @TypeOf(archive.task);
     const Blob = struct { reference: Reference, bytes: []const u8 };
@@ -675,12 +675,12 @@ fn omitIncrementEvidence(
     const manifest_length = std.mem.readInt(u32, bytes[12..16], .little);
     const start = 32 + schema_length;
     var decoded = try protean.contracts.decodeOwned(
-        native.testing.state.ArchiveV4,
+        native.testing.state.Archive,
         a,
         bytes[start..][0..manifest_length],
     );
     defer decoded.deinit();
-    try std.testing.expectEqual(4, decoded.value.version);
+    try std.testing.expectEqual(7, decoded.value.version);
     var archive = decoded.value;
     var removed: std.ArrayList([32]u8) = .empty;
     for ([_][]const u8{ "increment:20", "raw-response:21" }) |raw| {
@@ -6857,12 +6857,12 @@ fn namespaceAuditBytes(fixture: *FairSchedulingFixture) ![32]u8 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     for ([_][]const u8{
         "owner.lock",
-        "identity",
+        "identity.36",
         "state.sqlite",
         "state.sqlite-journal",
         "seal",
         "state.sqlite-wal",
-        "creating",
+        "creating.36",
     }) |name| {
         hash.update(name);
         const path = try std.fmt.allocPrint(fixture.frame, "{s}/{s}", .{ fixture.path, name });
@@ -13511,6 +13511,54 @@ fn legacyPark(fixture: *ControllerMicroprogressFixture) ![16]u8 {
     return id;
 }
 
+test "read-only namespace distinguishes a null pair from a missing field" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    try legacyOwner(&fixture);
+    const task = try legacyPark(&fixture);
+    const a = fixture.frame;
+    try fixture.service.close(a);
+    fixture.service_live = false;
+    const store = &fixture.namespace.store;
+    const image = fixture.application.image_identity;
+    _ = try store.auditRetention(fixture.handlers, image);
+    const State = native.testing.state;
+    const row = try rootRow(&fixture.namespace, a, task);
+    const pending = row.pending.?;
+    try std.testing.expect(pending.pair == null);
+    const full = try contracts.encodeOwned(State.RootOperation, a, row);
+    const turn = try contracts.encodeOwned(State.OuterOperation, a, pending);
+    const prior = try std.mem.replaceOwned(u8, a, full, turn, turn[0 .. turn.len - 1]);
+    try std.testing.expectEqual(full.len, prior.len + 1);
+    const digest = native.testing.digest(full);
+    {
+        try store.begin();
+        defer store.rollback();
+        const body = try store.putObject(prior);
+        try store.database.run(
+            "INSERT INTO dependencies SELECT ?,?,child,child_bytes " ++
+                "FROM dependencies WHERE parent=?",
+            &.{
+                .{ .blob = &body.digest },
+                .{ .integer = @intCast(body.bytes) },
+                .{ .blob = &digest },
+            },
+        );
+        try store.database.run("UPDATE records SET body=? WHERE body=?", &.{
+            .{ .blob = &body.digest }, .{ .blob = &digest },
+        });
+        try std.testing.expectEqual(1, try store.database.changes());
+        try std.testing.expectError(error.Truncated, store.auditRetention(fixture.handlers, image));
+        try std.testing.expect(store.fenced);
+    }
+    try fixture.namespace.close();
+    fixture.namespace_live = false;
+    fixture.namespace = try native.Namespace.open(fixture.a, fixture.io, fixture.path);
+    fixture.namespace_live = true;
+    _ = try fixture.namespace.store.auditRetention(fixture.handlers, image);
+    try std.testing.expectEqualDeep(row, try rootRow(&fixture.namespace, a, task));
+}
+
 test "a retained root turn on a fenced pair restarts from its checkpoint" {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
@@ -17884,4 +17932,153 @@ fn releaseResidentRoot(plan: RootRelease) !void {
 test "root cut refusal: releasing a resident after the eighth resume preserves the turn" {
     try releaseResidentRoot(.{});
     try releaseResidentRoot(.{ .progress = true, .placement = true, .oom = true });
+}
+
+const BatchConnection = native.testing.Connection(FairTypes);
+
+fn expectStorageFailure(response: native.json.Value) !void {
+    const json = native.json;
+    const failure = json.get(response, "error") orelse return error.MissingFailure;
+    const details = json.get(failure, "data") orelse return error.MissingDetails;
+    const kind = try json.text(json.get(details, "kind").?);
+    try std.testing.expectEqualStrings("StorageUnavailable", kind);
+}
+
+fn failedBatchSubmit(fixture: *FairSchedulingFixture, connection: *BatchConnection) !void {
+    const a = fixture.frame;
+    const json = native.json;
+    var input = json.object();
+    try json.put(a, &input, "schema_id", json.string(FairTypes.input_schema_id));
+    try json.put(a, &input, "value", try json.number(a, 1));
+    var params = json.object();
+    try json.put(a, &params, "client_operation_id", json.string("batch-fault"));
+    try json.put(a, &params, "application_id", json.string(FairTypes.application_id));
+    try json.put(a, &params, "profile_id", json.string(fixture.service.profile.id));
+    try json.put(a, &params, "input", input);
+    const durability = native.testing.durability;
+    var trace: durability.Testing = .{ .refuse = .initMany(&.{ .seal, .witness }) };
+    durability.Testing.active = &trace;
+    defer durability.Testing.active = null;
+    try expectStorageFailure(try connection.call(a, .{
+        .id = .{ .integer = 1 },
+        .method = .@"task.submit",
+        .params = params,
+    }));
+    try std.testing.expect(fixture.namespace.store.fenced);
+}
+
+fn initBatchDiscovery(application: *native.discovery.Application) !void {
+    const a = application.arena.allocator();
+    const json = native.json;
+    var metadata = json.object();
+    try json.put(a, &metadata, "application_id", json.string(FairTypes.application_id));
+    try json.put(a, &metadata, "application_version", json.string("1"));
+    try json.put(a, &metadata, "client_mapping", json.string("agent-client-values/1.1"));
+    application.metadata = metadata;
+    application.public_metadata = metadata;
+    application.protocol_schema = json.object();
+    const Content = @FieldType(native.discovery.Application, "image");
+    const schemas = [_]json.Value{ metadata, application.protocol_schema };
+    for (schemas, &application.schema_artifacts, 0..) |schema, *artifact, index| {
+        const content = Content.of(try json.canonical(a, schema));
+        artifact.* = .{
+            .bytes = content.bytes,
+            .sha256 = content.reference.digest,
+            .schema_id = if (index == 0) "application" else "protocol",
+        };
+    }
+}
+
+fn checkBatchReads(a: std.mem.Allocator, connection: *BatchConnection, reverse: bool) !void {
+    const json = native.json;
+    var params = json.object();
+    try json.put(a, &params, "task_id", json.string("00000000000000000000000000000000"));
+    try expectStorageFailure(try connection.call(a, .{
+        .id = .{ .integer = 2 },
+        .method = .@"task.status",
+        .params = params,
+    }));
+    const methods = [_]native.protocol.Method{ .ping, .describe };
+    for (0..2) |index| {
+        const method = methods[if (reverse) 1 - index else index];
+        const response = try connection.call(a, .{
+            .id = .{ .integer = @intCast(index + 3) },
+            .method = method,
+            .params = json.object(),
+        });
+        const result = json.get(response, "result") orelse return error.MissingControlReply;
+        if (method == .describe) {
+            const app = json.get(result, "application") orelse return error.MissingApplication;
+            const id = try json.text(json.get(app, "application_id").?);
+            try std.testing.expectEqualStrings(FairTypes.application_id, id);
+            try std.testing.expect(json.get(result, "protocol_schema") != null);
+            continue;
+        }
+        const instance = try json.text(json.get(result, "server_instance_id").?);
+        try std.testing.expectEqualStrings(connection.instance, instance);
+        try std.testing.expect(json.get(result, "realization_fallbacks") != null);
+        try std.testing.expect(json.get(result, "scheduling") == null);
+        try std.testing.expect(json.get(result, "certification") == null);
+    }
+}
+
+fn fencedBatch(cancel: bool, reads_first: bool, reverse: bool, queued: bool) !void {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try initBatchDiscovery(&fixture.application);
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const a = fixture.frame;
+    var session = try native.Session(FairTypes).init(&fixture.service);
+    defer expectCleanup(session.deinit());
+    var client: native.client.Client(FairTypes) = .{ .service = &fixture.service, .batch = true };
+    var connection: BatchConnection = .{
+        .application = &fixture.application,
+        .artifact_identity = fixture.application.image_identity,
+        .instance = "batch-shutdown",
+        .client = &client,
+        .initialized = true,
+    };
+    try failedBatchSubmit(&fixture, &connection);
+    if (reads_first) try checkBatchReads(a, &connection, reverse);
+    const json = native.json;
+    var params = json.object();
+    const mode = if (cancel) "cancel" else "park";
+    try json.put(a, &params, "mode", json.string(mode));
+    const response = try connection.call(a, .{
+        .id = .{ .integer = 5 },
+        .method = .shutdown,
+        .params = params,
+    });
+    const result = json.get(response, "result") orelse return error.MissingShutdownReply;
+    try std.testing.expect(json.get(result, "accepted").?.bool);
+    try std.testing.expectEqualStrings(mode, @tagName(connection.shutdown.?));
+    if (!reads_first) try checkBatchReads(a, &connection, reverse);
+    var transport = try native.testing.Transport.init(fixture.a, fixture.io, connection.limits);
+    defer transport.deinit();
+    const now = transport.now();
+    var loop: native.testing.HostLoop(FairTypes) = .{
+        .transport = &transport,
+        .connection = &connection,
+        .worker = &session,
+        .shutdown_at = now,
+    };
+    if (queued) try transport.enqueue(try json.frame(a, response), &.{}, true);
+    try loop.progress(a, now, connection.shutdown.?);
+    try std.testing.expect(loop.parked and !loop.cancelled_owned and !session.busy());
+    try std.testing.expectEqual(74, loop.code);
+    const exit = try loop.shutdown(a, now, connection.shutdown.?);
+    try std.testing.expectEqual(@as(?u8, if (queued) null else 74), exit);
+    try std.testing.expect(!loop.closed_notice);
+}
+
+test "public session keeps connection controls after a failed batch admission" {
+    try fencedBatch(false, true, false, true);
+    try fencedBatch(true, true, true, false);
+}
+
+test "public session shutdown after a failed admission preserves the storage failure" {
+    try fencedBatch(true, false, true, false);
+    try fencedBatch(false, false, false, true);
 }

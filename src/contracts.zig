@@ -163,28 +163,7 @@ pub fn decodeOwned(
     allocator: std.mem.Allocator,
     bytes: []const u8,
 ) Error!Decoded(T) {
-    return decode(T, allocator, bytes, .{});
-}
-
-const ReadOptions = struct {
-    borrow_bytes: bool = false,
-    previous: type = void,
-};
-
-pub fn decodeBeforeTrailingOptional(
-    comptime T: type,
-    comptime Product: type,
-    comptime field: []const u8,
-    allocator: std.mem.Allocator,
-    bytes: []const u8,
-) Error!Decoded(T) {
-    comptime {
-        const names = @typeInfo(Product).@"struct".field_names;
-        if (!std.mem.eql(u8, names[names.len - 1], field) or
-            @typeInfo(@FieldType(Product, field)) != .optional)
-            @compileError("expected a trailing optional field");
-    }
-    return decode(T, allocator, bytes, .{ .previous = Product });
+    return decode(T, allocator, bytes, false);
 }
 
 pub fn decodePrefixOwned(
@@ -197,7 +176,7 @@ pub fn decodePrefixOwned(
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
     var input: wire.Reader = .{ .input = bytes };
-    const value = try read(T, arena.allocator(), &input, .{});
+    const value = try read(T, arena.allocator(), &input, false);
     consumed.* = input.position;
     return .{ .arena = arena, .value = value };
 }
@@ -209,20 +188,20 @@ pub fn decodeBorrowed(
     allocator: std.mem.Allocator,
     bytes: []const u8,
 ) Error!Decoded(T) {
-    return decode(T, allocator, bytes, .{ .borrow_bytes = true });
+    return decode(T, allocator, bytes, true);
 }
 
 fn decode(
     comptime T: type,
     allocator: std.mem.Allocator,
     bytes: []const u8,
-    comptime options: ReadOptions,
+    comptime borrow_bytes: bool,
 ) Error!Decoded(T) {
     @setEvalBranchQuota(100_000);
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
     var input: wire.Reader = .{ .input = bytes };
-    const value = try read(T, arena.allocator(), &input, options);
+    const value = try read(T, arena.allocator(), &input, borrow_bytes);
     try input.finish();
     return .{ .arena = arena, .value = value };
 }
@@ -329,18 +308,18 @@ inline fn read(
     comptime T: type,
     allocator: std.mem.Allocator,
     input: *wire.Reader,
-    comptime options: ReadOptions,
+    comptime borrow_bytes: bool,
 ) Error!T {
     _ = comptime native.info(T);
     if (comptime native.wrapped(T)) {
         if (T.protean_value_kind == .vector) {
             const count = try input.count();
             if (@as(?u64, T.max_length)) |maximum| if (count > maximum) return error.InvalidValue;
-            return .{ .items = try readElements(T.Child, allocator, input, count, options) };
+            return .{ .items = try readElements(T.Child, allocator, input, count, borrow_bytes) };
         }
         const bytes = try input.bytes();
         try checkBlob(T, bytes);
-        return .{ .bytes = if (options.borrow_bytes) bytes else try allocator.dupe(u8, bytes) };
+        return .{ .bytes = if (borrow_bytes) bytes else try allocator.dupe(u8, bytes) };
     }
     return switch (@typeInfo(T)) {
         .void => {},
@@ -353,12 +332,12 @@ inline fn read(
             break :blk input.fixed(T);
         },
         .@"enum" => readEnum(T, input),
-        .@"struct" => readProduct(T, allocator, input, options),
-        .@"union" => readSum(T, allocator, input, options),
-        .optional => readOptional(T, allocator, input, options),
-        .array => readArray(T, allocator, input, options),
+        .@"struct" => readProduct(T, allocator, input, borrow_bytes),
+        .@"union" => readSum(T, allocator, input, borrow_bytes),
+        .optional => readOptional(T, allocator, input, borrow_bytes),
+        .array => readArray(T, allocator, input, borrow_bytes),
         .pointer => |info| blk: {
-            break :blk readElements(info.child, allocator, input, try input.count(), options);
+            break :blk readElements(info.child, allocator, input, try input.count(), borrow_bytes);
         },
         else => @compileError("Unsupported Protean portable value type: " ++ @typeName(T)),
     };
@@ -368,18 +347,13 @@ fn readProduct(
     comptime T: type,
     allocator: std.mem.Allocator,
     input: *wire.Reader,
-    comptime options: ReadOptions,
+    comptime borrow_bytes: bool,
 ) Error!T {
     @setEvalBranchQuota(100_000);
     const info = @typeInfo(T).@"struct";
     var result: T = undefined;
-    inline for (info.field_names, info.field_types, 0..) |field_name, FieldType, i| {
-        @field(result, field_name) = if (comptime T == options.previous and
-            i + 1 == info.field_names.len)
-            null
-        else
-            try read(FieldType, allocator, input, options);
-    }
+    inline for (info.field_names, info.field_types) |field_name, FieldType|
+        @field(result, field_name) = try read(FieldType, allocator, input, borrow_bytes);
     return result;
 }
 
@@ -387,7 +361,7 @@ fn readSum(
     comptime T: type,
     allocator: std.mem.Allocator,
     input: *wire.Reader,
-    comptime options: ReadOptions,
+    comptime borrow_bytes: bool,
 ) Error!T {
     @setEvalBranchQuota(100_000);
     const info = @typeInfo(T).@"union";
@@ -396,7 +370,7 @@ fn readSum(
         if (tag == index) return @unionInit(
             T,
             field_name,
-            try read(FieldType, allocator, input, options),
+            try read(FieldType, allocator, input, borrow_bytes),
         );
     }
     return error.InvalidValue;
@@ -406,12 +380,12 @@ fn readOptional(
     comptime T: type,
     allocator: std.mem.Allocator,
     input: *wire.Reader,
-    comptime options: ReadOptions,
+    comptime borrow_bytes: bool,
 ) Error!T {
     const info = @typeInfo(T).optional;
     return switch (try input.natural()) {
         0 => null,
-        1 => try read(info.child, allocator, input, options),
+        1 => try read(info.child, allocator, input, borrow_bytes),
         else => error.InvalidValue,
     };
 }
@@ -420,11 +394,11 @@ fn readArray(
     comptime T: type,
     allocator: std.mem.Allocator,
     input: *wire.Reader,
-    comptime options: ReadOptions,
+    comptime borrow_bytes: bool,
 ) Error!T {
     const info = @typeInfo(T).array;
     var result: T = undefined;
-    for (&result) |*element| element.* = try read(info.child, allocator, input, options);
+    for (&result) |*element| element.* = try read(info.child, allocator, input, borrow_bytes);
     return result;
 }
 
@@ -433,7 +407,7 @@ fn readElements(
     allocator: std.mem.Allocator,
     input: *wire.Reader,
     count: usize,
-    comptime options: ReadOptions,
+    comptime borrow_bytes: bool,
 ) Error![]T {
     const minimum = comptime minimumSize(T);
     if (minimum > 0 and count > (input.input.len - input.position) / minimum)
@@ -441,7 +415,7 @@ fn readElements(
     _ = std.math.mul(usize, count, @sizeOf(T)) catch return error.InvalidLength;
     const result = try allocator.alloc(T, count);
     if (comptime minimum == 0) return result;
-    for (result) |*element| element.* = try read(T, allocator, input, options);
+    for (result) |*element| element.* = try read(T, allocator, input, borrow_bytes);
     return result;
 }
 

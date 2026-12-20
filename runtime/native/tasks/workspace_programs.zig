@@ -317,23 +317,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task: state.TaskId,
             selector: state.Digest,
         ) !?contracts.Decoded(workspace.Runtime) {
-            for ([_]bool{ false, true }) |legacy| {
-                const key = if (legacy) try workspace.custodyId(a, task, selector) else selector;
-                const bytes = try store(self).recordBytes(
-                    a,
-                    "workspace_runtime",
-                    key,
-                    task,
-                ) orelse continue;
-                defer a.free(bytes);
-                var saved = try contracts.decodeOwned(workspace.Runtime, a, bytes);
-                errdefer saved.deinit();
-                const selected = try workspace.runtimeSelection(a, saved.value);
-                if (!contracts.eql(saved.value.id, key) or !contracts.eql(saved.value.task, task) or
-                    !contracts.eql(selected.digest, selector)) return error.InvalidRuntime;
-                return saved;
-            }
-            return null;
+            const bytes = try store(self).recordBytes(
+                a,
+                "workspace_runtime",
+                selector,
+                task,
+            ) orelse return null;
+            defer a.free(bytes);
+            var saved = try contracts.decodeOwned(workspace.Runtime, a, bytes);
+            errdefer saved.deinit();
+            const selected = try workspace.runtimeSelection(a, saved.value);
+            if (!contracts.eql(selected.digest, selector) or !contracts.eql(saved.value.task, task))
+                return error.InvalidRuntime;
+            return saved;
         }
         fn runtimeGuest(
             self: *Self,
@@ -693,47 +689,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !?workspace.Runtime {
             const binding = workspace.runtimeBinding(task, code, guest);
             const id = storage.digest(&binding);
-            const legacy = try workspace.custodyId(a, task, code.digest);
-            for ([2]state.Digest{ id, legacy }) |key| {
-                const bytes = try store(self).recordBytes(
-                    a,
-                    "workspace_runtime",
-                    key,
-                    task,
-                ) orelse continue;
-                defer a.free(bytes);
-                var saved = try contracts.decodeOwned(workspace.Runtime, a, bytes);
-                defer saved.deinit();
-                const row = saved.value;
-                if (!contracts.eql(row.id, key) or !contracts.eql(row.task, task) or
-                    !contracts.eql(row.artifact, code)) return error.InvalidRuntime;
-                const bound = try runtimeGuest(self, a, row, null);
-                try workspace.validateRuntimeBinding(a, row, bound);
-                if (contracts.eql(key, legacy) and !contracts.eql(bound, guest)) continue;
-                if (!contracts.eql(bound, guest)) return error.InvalidRuntime;
-                var expected = validation;
-                if (expected) |*v| if (row.validation) |old| {
-                    v.candidate = old.candidate;
-                };
-                if (!data.record.equal(?workspace.ValidationFact, expected, row.validation))
-                    return error.InvalidRuntime;
-                if (row.validation != null) {
-                    try validateDerivedRuntime(self, a, row);
-                } else {
-                    var selected = try workspaceRuntimeMetadata(
-                        self,
-                        a,
-                        task,
-                        (try workspace.runtimeSelection(a, row)).digest,
-                        program,
-                    );
-                    selected.deinit();
-                }
-                var result = row;
-                if (result.validation) |*v| v.checker = validation.?.checker;
-                return result;
+            var saved = try findRuntimeRow(self, a, task, id) orelse return null;
+            defer saved.deinit();
+            const row = saved.value;
+            if (!contracts.eql(row.artifact, code)) return error.InvalidRuntime;
+            const bound = try runtimeGuest(self, a, row, null);
+            if (!contracts.eql(bound, guest)) return error.InvalidRuntime;
+            var expected = validation;
+            if (expected) |*v| if (row.validation) |old| {
+                v.candidate = old.candidate;
+            };
+            if (!data.record.equal(?workspace.ValidationFact, expected, row.validation))
+                return error.InvalidRuntime;
+            if (row.validation != null) {
+                try validateDerivedRuntime(self, a, row);
+            } else {
+                var selected = try workspaceRuntimeMetadata(self, a, task, id, program);
+                selected.deinit();
             }
-            return null;
+            var result = row;
+            if (result.validation) |*v| v.checker = validation.?.checker;
+            return result;
         }
         pub fn storeBoundRuntime(
             self: *Self,
@@ -744,10 +720,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             guest: state.Digest,
             validation: ?workspace.ValidationFact,
         ) !workspace.Runtime {
-            if (try existingBoundRuntime(self, a, task, program, code, guest, validation)) |row| {
-                if (!contracts.eql(try workspace.runtimeSelection(a, row), code)) return row;
-                return insertBoundRuntime(self, task, row.program, code, guest, row.validation);
-            }
+            if (try existingBoundRuntime(self, a, task, program, code, guest, validation)) |row|
+                return row;
             return insertBoundRuntime(self, task, program, code, guest, validation);
         }
         fn insertBoundRuntime(
@@ -818,15 +792,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 guest,
                 null,
             );
-            if (existing) |row| {
-                const reference = try workspace.runtimeSelection(a, row);
-                if (!contracts.eql(reference, artifact)) return reference;
-            }
-            const origin = if (existing) |row| row.program else program_id;
+            if (existing) |row| return workspace.runtimeSelection(a, row);
             try store(self).begin();
             defer store(self).rollback();
             _ = try store(self).putContent(.{ .bytes = bytes, .reference = artifact });
-            const row = try insertBoundRuntime(self, task, origin, artifact, guest, null);
+            const row = try insertBoundRuntime(self, task, program_id, artifact, guest, null);
             const selection = try workspace.runtimeSelection(a, row);
             try self.namespace.commit("workspace-runtime-root");
             return selection;

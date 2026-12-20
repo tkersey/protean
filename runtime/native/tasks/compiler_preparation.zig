@@ -284,13 +284,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             selector: state.Digest,
             expected: ?state.Reference,
         ) !SemanticReadSubject {
-            const primary = archive_api.record(manifest, .workspace_runtime, selector);
-            const key = if (primary != null) selector else try workspace.custodyId(
-                a,
-                task,
-                selector,
-            );
-            const ref = primary orelse archive_api.record(manifest, .workspace_runtime, key) orelse
+            const ref = archive_api.record(manifest, .workspace_runtime, selector) orelse
                 return error.InvalidArchive;
             var saved =
                 try contracts.decodeOwned(workspace.Runtime, a, try source.object(a, ref, null));
@@ -298,7 +292,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const selected = try workspace.runtimeSelection(a, saved.value);
             if (!contracts.eql(selected.digest, selector) or
                 !contracts.eql(saved.value.task, task) or
-                !contracts.eql(saved.value.id, key) or
                 (expected != null and !contracts.eql(selected, expected.?)))
                 return error.InvalidArchive;
             const program_key = try workspace.custodyId(a, task, saved.value.program);

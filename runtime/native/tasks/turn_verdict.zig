@@ -1397,11 +1397,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             const prior = before orelse return error.InvalidArchive;
             const executable = after.executable;
-            if (contracts.eql(executable, self.profile.runtime_identity)) switch (turn) {
+            switch (turn) {
                 inline .work, .residual => |row| if (row.blocker == .publication_refused)
                     return error.InvalidArchive,
                 .root, .succession => {},
-            };
+            }
             const recomputed = premises(parent, turn, executable);
             const fresh: state.CutRecord =
                 .{ .premises = recomputed, .executable = executable, .at = prior.at };

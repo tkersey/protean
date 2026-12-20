@@ -20,10 +20,7 @@ pub fn visitReferences(
     collector: anytype,
 ) anyerror!void {
     const workspace = @import("workspace_state.zig");
-    if (T == workspace.Runtime) {
-        const selection = try workspace.runtimeSelection(a, value);
-        if (!contracts.eql(selection, value.artifact)) try collector.add(selection);
-    }
+    if (T == workspace.Runtime) try collector.add(try workspace.runtimeSelection(a, value));
     return visitReferencesAs(T, Reference, value, collector);
 }
 /// Application codecs supply their exact nominal reference type. Matching
@@ -106,34 +103,6 @@ fn referencing(comptime T: type, comptime Ref: type) bool {
     };
 }
 
-pub fn decodeRetained(
-    comptime T: type,
-    a: std.mem.Allocator,
-    bytes: []const u8,
-) contracts.Error!contracts.Decoded(T) {
-    const w = @import("workspace_state.zig");
-    return contracts.decodeOwned(T, a, bytes) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        if (T != RootOperation and T != ControllerResidual and T != ControllerSuccession and
-            T != w.Work and T != w.WorkObservation and T != w.Trial and
-            T != w.ReplyObservation and T != w.Value and T != Event) return err;
-        const old = contracts.decodeBeforeTrailingOptional(T, OuterOperation, "pair", a, bytes);
-        return old catch |prior|
-            return if (prior == error.OutOfMemory) prior else err;
-    };
-}
-
-fn decodeObservation(
-    comptime T: type,
-    a: std.mem.Allocator,
-    bytes: []const u8,
-    collector: anytype,
-) contracts.Error!contracts.Decoded(T) {
-    const Collector = @TypeOf(collector.*);
-    if (@hasDecl(Collector, "decodeRetained")) return Collector.decodeRetained(T, a, bytes);
-    return contracts.decodeOwned(T, a, bytes);
-}
-
 pub fn visitObserverSource(
     a: std.mem.Allocator,
     store: anytype,
@@ -143,7 +112,7 @@ pub fn visitObserverSource(
     const bytes = try store.object(a, ref, null);
     defer a.free(bytes);
     const T = @import("workspace_state.zig").WorkObservation;
-    var decoded = try decodeObservation(T, a, bytes, collector);
+    var decoded = try contracts.decodeOwned(T, a, bytes);
     defer decoded.deinit();
     try collector.typed(T, ref, decoded.value);
 }
@@ -1075,7 +1044,7 @@ pub fn visitWorkspaceReceipt(
     }) |entry| {
         if (kind == entry[0]) {
             const T = entry[1];
-            var decoded = try decodeObservation(T, a, bytes, collector);
+            var decoded = try contracts.decodeOwned(T, a, bytes);
             defer decoded.deinit();
             try validateWorkspaceReceiptValue(T, a, decoded.value, id, receipt, ref);
             try collector.typed(T, ref, decoded.value);
@@ -1098,7 +1067,7 @@ pub fn visitWorkspaceEvent(
             const T = if (kind == .root) RootOperation else ControllerSuccession;
             const bytes = try store.object(a, cut.observation, null);
             defer a.free(bytes);
-            var snapshot = try decodeObservation(T, a, bytes, collector);
+            var snapshot = try contracts.decodeOwned(T, a, bytes);
             defer snapshot.deinit();
             if (!contracts.eql(snapshot.value.task, event.task) or
                 !contracts.eql(snapshot.value.id, cut.id)) return error.CorruptState;
@@ -1110,7 +1079,7 @@ pub fn visitWorkspaceEvent(
         const bytes = try store.object(a, ref, null);
         defer a.free(bytes);
         const T = @import("workspace_state.zig").WorkObservation;
-        var decoded = try decodeObservation(T, a, bytes, collector);
+        var decoded = try contracts.decodeOwned(T, a, bytes);
         defer decoded.deinit();
         if (!std.meta.eql(decoded.value.work.task, event.task) or
             !std.meta.eql(decoded.value.work.id, publication.work)) return error.CorruptState;
@@ -1121,7 +1090,7 @@ pub fn visitWorkspaceEvent(
     const bytes = try store.object(a, ref, null);
     defer a.free(bytes);
     const T = @import("workspace_state.zig").PublicationCommand;
-    var decoded = try decodeObservation(T, a, bytes, collector);
+    var decoded = try contracts.decodeOwned(T, a, bytes);
     defer decoded.deinit();
     try collector.typed(T, ref, decoded.value);
 }
@@ -1147,104 +1116,49 @@ pub const ArchiveFence = struct { pair: ArchivePair, witness: ArchiveWitness };
 pub const ArchiveExposure = struct {
     work: ?Digest,
     pair: ArchivePair,
-    first: u64,
-    last: u64,
     uses: u64,
-    unchecked: u64,
-    inherited: u64,
+    fixed: @import("certification.zig").Unchecked,
+    shared: u64 = 0,
+    replay: ?@import("certification.zig").ExposureWindow.Entry = null,
     suspect: bool,
     witness: ArchiveWitness,
 };
-pub const ArchiveStage = struct { work: ?Digest };
+pub const ArchiveStage = struct {
+    child: ?ArchivePublisher,
+    key: ?@import("certification.zig").Id = null,
+};
 pub const ArchivePublisher = struct { work: Digest, role: enum { work, boot, residual } };
-pub const ArchiveCertificationV4 = struct {
-    hold: bool,
-    stages: contracts.Vector(ArchiveStage, null),
-    fences: contracts.Vector(ArchiveFence, null),
-    exposures: contracts.Vector(ArchiveExposure, null),
-};
-pub const ArchiveOverlap = struct { pair: ArchivePair, count: u64 };
-pub const ArchiveCertificationV5 = struct {
-    hold: bool,
-    stages: contracts.Vector(ArchiveStage, null),
-    fences: contracts.Vector(ArchiveFence, null),
-    exposures: contracts.Vector(ArchiveExposure, null),
-    overlaps: contracts.Vector(ArchiveOverlap, null) = .{ .items = &.{} },
-};
 pub const ArchiveCertification = struct {
     hold: bool,
     stages: contracts.Vector(ArchiveStage, null),
     fences: contracts.Vector(ArchiveFence, null),
     exposures: contracts.Vector(ArchiveExposure, null),
-    overlaps: contracts.Vector(ArchiveOverlap, null) = .{ .items = &.{} },
-    publishers: contracts.Vector(ArchivePublisher, null) = .{ .items = &.{} },
-
-    pub fn requiredVersion(self: ArchiveCertification) u32 {
-        if (self.publishers.items.len != 0) return 6;
-        return if (self.overlaps.items.len != 0) 5 else 4;
-    }
 
     pub fn stagesHeld(self: ArchiveCertification) bool {
-        return self.hold or (self.stages.items.len == 0 and self.publishers.items.len == 0);
-    }
-
-    pub fn validFor(self: ArchiveCertification, version: u32) bool {
-        const required = self.requiredVersion();
-        return self.stagesHeld() and (version == required or (version == 5 and required == 4));
+        return self.hold or self.stages.items.len == 0;
     }
 };
-pub const ArchiveV4 = ArchiveFormat(4, ArchiveCertificationV4);
-pub const ArchiveV5 = ArchiveFormat(5, ArchiveCertificationV5);
-pub const Archive = ArchiveFormat(6, ArchiveCertification);
 
-fn ArchiveFormat(comptime format_version: u32, comptime Certification: type) type {
-    return struct {
-        pub const wire_version = format_version;
+pub const Archive = struct {
+    pub const wire_version: u32 = 7;
 
-        version: u32,
-        classification: enum { private },
-        profile: enum { offline_copy },
-        task: Reference,
-        build: Reference,
-        schemas: contracts.Vector(ArchiveSchema, null),
-        records: contracts.Vector(ArchiveRecord, null),
-        events: contracts.Vector(ArchiveEvent, null),
-        operations: contracts.Vector(ArchiveOperation, null),
-        objects: contracts.Vector(Reference, null),
-        certification: Certification,
+    version: u32,
+    classification: enum { private },
+    profile: enum { offline_copy },
+    task: Reference,
+    build: Reference,
+    schemas: contracts.Vector(ArchiveSchema, null),
+    records: contracts.Vector(ArchiveRecord, null),
+    events: contracts.Vector(ArchiveEvent, null),
+    operations: contracts.Vector(ArchiveOperation, null),
+    objects: contracts.Vector(Reference, null),
+    certification: ArchiveCertification,
 
-        pub fn convert(old: anytype) error{InvalidArchive}!@This() {
-            var facts: Certification = .{
-                .hold = old.certification.hold,
-                .stages = old.certification.stages,
-                .fences = old.certification.fences,
-                .exposures = old.certification.exposures,
-            };
-            const Source = @TypeOf(old.certification);
-            inline for (.{ "overlaps", "publishers" }) |field| {
-                if (@hasField(Source, field)) {
-                    const values = @field(old.certification, field);
-                    if (@hasField(Certification, field)) {
-                        @field(facts, field) = values;
-                    } else if (values.items.len != 0) return error.InvalidArchive;
-                }
-            }
-            return .{
-                .version = old.version,
-                .classification = .private,
-                .profile = .offline_copy,
-                .task = old.task,
-                .build = old.build,
-                .schemas = old.schemas,
-                .records = old.records,
-                .events = old.events,
-                .operations = old.operations,
-                .objects = old.objects,
-                .certification = facts,
-            };
-        }
-    };
-}
+    pub fn validateFormat(self: *const Archive) error{ NonPortable, InvalidArchive }!void {
+        if (self.version != wire_version) return error.NonPortable;
+        try @import("certification_archive.zig").validate(self.certification);
+    }
+};
 
 test "the reference visitor walks under-aligned slices in declared order" {
     const Held = struct {

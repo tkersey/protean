@@ -121,7 +121,7 @@ pub const Control = struct {
 };
 pub const ObservedAttempt = union(enum) {
     none,
-    open: struct { issuer: u64, sequence: u64 },
+    open: @import("certification.zig").Id,
 };
 /// Signed lifecycle facts from the current executor. These are observations;
 /// they carry no local continuation, value reference, or environmental grant.
@@ -135,7 +135,7 @@ pub const WorkState = struct {
     explicitly_parked: bool = false,
     park_complete: bool = false,
     observer_active: bool = false,
-    observed_attempt: ?ObservedAttempt = null,
+    observed_attempt: ObservedAttempt,
 
     pub fn parkSettled(self: WorkState) bool {
         return !self.observer_active and self.cancellation == null and
@@ -240,16 +240,6 @@ pub fn matchReport(
     route: []const Succession,
     report: Signed(Report),
 ) !void {
-    try matchReportRoute(a, control, route, report);
-    try verify(Report, a, report, report.value.executor);
-}
-
-fn matchReportRoute(
-    a: std.mem.Allocator,
-    control: Control,
-    route: []const Succession,
-    report: Signed(Report),
-) !void {
     var current: Executor = .{ .site = control.executor, .epoch = control.custody_epoch };
     var matches = std.meta.eql(
         current.site,
@@ -266,96 +256,34 @@ fn matchReportRoute(
         report.value.control,
         try digest(Control, a, control),
     )) return error.InvalidRemoteCommand;
+    try verify(Report, a, report, report.value.executor);
 }
 
-pub const RetainedControl = struct {
-    decoded: contracts.Decoded(ControlRecord),
-    format: enum { current, before_attempts },
-
-    pub fn read(a: std.mem.Allocator, bytes: []const u8) !RetainedControl {
-        const current = contracts.decodeOwned(ControlRecord, a, bytes) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            const previous = contracts.decodeBeforeTrailingOptional(
-                ControlRecord,
-                WorkState,
-                "observed_attempt",
-                a,
-                bytes,
-            ) catch |prior| return if (prior == error.OutOfMemory) prior else err;
-            return .{ .decoded = previous, .format = .before_attempts };
-        };
-        return .{ .decoded = current, .format = .current };
-    }
-
-    pub fn match(self: *const RetainedControl, a: std.mem.Allocator) !void {
-        const row = &self.decoded.value;
-        const report = row.report orelse return error.InvalidRemoteCommand;
-        if (self.format == .current)
-            return matchReport(a, row.control.value, row.route.items, report);
-        try matchReportRoute(a, row.control.value, row.route.items, report);
-        const work = report.value.work_state orelse return error.InvalidRemoteCommand;
-        if (work.observed_attempt != null) return error.InvalidRemoteCommand;
-        const encoded = try contracts.encodeOwned(Report, a, report.value);
-        defer a.free(encoded);
-        const original = encoded[0 .. encoded.len - 1];
-        try verifySignature(report.value.executor, report.signature, digestBytes(Report, original));
-    }
-};
 /// Source-local retained export. It is never part of another transfer's
 /// archive: copied custody cannot acquire the source's publication obligation.
-pub const Snapshot = SnapshotFormat(state.Archive);
+pub const Snapshot = struct {
+    id: Digest,
+    task: state.TaskId,
+    work: ?Digest,
+    frozen: ?struct { intent: Intent, manifest: state.Archive },
 
-fn SnapshotFormat(comptime Manifest: type) type {
-    return struct {
-        id: Digest,
-        task: state.TaskId,
-        work: ?Digest,
-        frozen: ?struct { intent: Intent, manifest: Manifest },
-
-        fn convert(old: anytype) !@This() {
-            return .{
-                .id = old.id,
-                .task = old.task,
-                .work = old.work,
-                .frozen = if (old.frozen) |held| .{
-                    .intent = held.intent,
-                    .manifest = try Manifest.convert(held.manifest),
-                } else null,
-            };
-        }
-    };
-}
+    fn validate(self: *const Snapshot) !void {
+        if (self.frozen) |*held|
+            held.manifest.validateFormat() catch return error.CorruptState;
+    }
+};
 
 pub fn encodeSnapshot(a: std.mem.Allocator, value: Snapshot) ![]u8 {
-    if (value.frozen) |held| {
-        const manifest = held.manifest;
-        if (!manifest.certification.validFor(manifest.version)) return error.CorruptState;
-        if (manifest.version < 6) {
-            const Prior = SnapshotFormat(state.ArchiveV5);
-            return contracts.encodeOwned(Prior, a, try Prior.convert(value));
-        }
-    }
+    try value.validate();
     return contracts.encodeOwned(Snapshot, a, value);
 }
 
 pub fn decodeSnapshot(a: std.mem.Allocator, bytes: []const u8) !contracts.Decoded(Snapshot) {
-    inline for (.{ state.ArchiveV5, state.Archive, state.ArchiveV4 }) |Manifest| {
-        if (contracts.decodeOwned(SnapshotFormat(Manifest), a, bytes)) |decoded| {
-            var stored = decoded;
-            errdefer stored.deinit();
-            const value = try Snapshot.convert(stored.value);
-            if (value.frozen) |held| {
-                const manifest = held.manifest;
-                const prior = Manifest == state.ArchiveV5 and manifest.version == 4;
-                if (!prior and manifest.version != Manifest.wire_version) return error.CorruptState;
-                if (!manifest.certification.validFor(manifest.version)) return error.CorruptState;
-            }
-            return .{ .arena = stored.arena, .value = value };
-        } else |err| {
-            if (err == error.OutOfMemory or Manifest == state.ArchiveV4) return err;
-        }
-    }
-    return error.CorruptState;
+    var decoded = contracts.decodeOwned(Snapshot, a, bytes) catch |err|
+        return if (err == error.OutOfMemory) err else error.CorruptState;
+    errdefer decoded.deinit();
+    try decoded.value.validate();
+    return decoded;
 }
 
 pub const Move = struct {
@@ -446,10 +374,10 @@ fn domain(comptime T: type) []const u8 {
     if (T == Offer) return "protean-placement/1/offer\x00";
     if (T == Decision) return "protean-placement/1/decision\x00";
     if (T == Control) return "protean-placement/1/control\x00";
-    if (T == Report) return "protean-placement/1/report\x00";
+    if (T == Report) return "protean-placement/2/report\x00";
     if (T == Hello) return "protean-placement/1/hello\x00";
-    if (T == Notice) return "protean-placement/1/notice\x00";
-    if (T == NoticeTransfer) return "protean-placement/1/notice-transfer\x00";
+    if (T == Notice) return "protean-placement/2/notice\x00";
+    if (T == NoticeTransfer) return "protean-placement/2/notice-transfer\x00";
     if (T == Action) return "protean-placement/1/action\x00";
     if (T == Behavior) return "protean-placement/1/behavior\x00";
     @compileError("not a signed placement message");
@@ -467,7 +395,7 @@ pub fn noticeFitsInline(notice: Notice) bool {
 }
 pub fn noticePayloadDigest(bytes: []const u8) Digest {
     var hash = Sha256.init(.{});
-    hash.update("protean-placement/1/notice-payload\x00");
+    hash.update("protean-placement/2/notice-payload\x00");
     hash.update(bytes);
     return hash.finalResult();
 }
@@ -506,9 +434,6 @@ pub fn operationId(site: Site, task: state.TaskId, operation_name: []const u8, k
 pub fn digest(comptime T: type, a: std.mem.Allocator, value: T) !Digest {
     const bytes = try contracts.encodeOwned(T, a, value);
     defer a.free(bytes);
-    return digestBytes(T, bytes);
-}
-fn digestBytes(comptime T: type, bytes: []const u8) Digest {
     var hash = Sha256.init(.{});
     hash.update(domain(T));
     hash.update(bytes);
@@ -525,11 +450,9 @@ pub fn sign(comptime T: type, a: std.mem.Allocator, key: Ed25519.KeyPair, value:
 pub fn verify(comptime T: type, a: std.mem.Allocator, signed: Signed(T), expected: Site) !void {
     const signer = signerOf(T, signed.value);
     if (!std.meta.eql(signer, expected)) return error.KeyOwnerMismatch;
-    try verifySignature(expected, signed.signature, try digest(T, a, signed.value));
-}
-fn verifySignature(expected: Site, signature: [64]u8, message: Digest) !void {
+    const message = try digest(T, a, signed.value);
     const public = try Ed25519.PublicKey.fromBytes(expected.key);
-    try Ed25519.Signature.fromBytes(signature).verifyStrict(&message, public);
+    try Ed25519.Signature.fromBytes(signed.signature).verifyStrict(&message, public);
 }
 pub fn subjectId(subject: Subject) Digest {
     var hash = Sha256.init(.{});
@@ -708,6 +631,7 @@ fn expectParkSettled() !void {
                     .cancellation = if (cancelled) .{ .bytes = "stop" } else null,
                     .explicitly_parked = parked,
                     .park_complete = settled,
+                    .observed_attempt = .none,
                 };
                 try std.testing.expectEqual(
                     !cancelled and parked and settled,
@@ -805,18 +729,16 @@ test "bilateral placement freezes across lost acceptance and binds namespace, cu
     );
 }
 
-test "placement recovers a version four snapshot and rejects truncated version five" {
-    const a = std.testing.allocator;
+test "placement snapshots preserve current held publishers and reject obsolete manifests" {
     const ref: state.Reference = .{ .digest = @splat(1), .bytes = 3 };
     const site: Site = .{ .key = @splat(4), .namespace = @splat(5) };
     const intent = placementIntent(site, .{ .key = @splat(6), .namespace = @splat(7) });
-    const Legacy = SnapshotFormat(state.ArchiveV4);
-    const old: Legacy = .{
+    var snapshot: Snapshot = .{
         .id = @splat(8),
         .task = intent.subject.task,
         .work = intent.subject.work,
         .frozen = .{ .intent = intent, .manifest = .{
-            .version = 4,
+            .version = 7,
             .classification = .private,
             .profile = .offline_copy,
             .task = ref,
@@ -834,72 +756,83 @@ test "placement recovers a version four snapshot and rejects truncated version f
             },
         } },
     };
-    const bytes = try contracts.encodeOwned(Legacy, a, old);
-    defer a.free(bytes);
-    var recovered = try decodeSnapshot(a, bytes);
-    defer recovered.deinit();
-    const frozen = &recovered.value.frozen.?;
-    try std.testing.expectEqualDeep(intent, frozen.intent);
-    try std.testing.expectEqual(0, frozen.manifest.certification.overlaps.items.len);
-    const legacy = try state.ArchiveV4.convert(frozen.manifest);
-    try std.testing.expectEqualDeep(old.frozen.?.manifest, legacy);
-    try expectPriorSnapshot(recovered.value);
-    frozen.manifest.version = 5;
-    const pair: state.ArchivePair = .{
-        .artifact = @splat(1),
-        .compiler = @splat(2),
-        .code = @splat(3),
+    try expectSnapshot(snapshot);
+    const manifest = &snapshot.frozen.?.manifest;
+    manifest.certification.stages.items = &.{
+        .{ .child = null },
+        .{ .child = .{ .work = @splat(0), .role = .work } },
+        .{ .child = .{ .work = @splat(0), .role = .boot } },
+        .{ .child = .{ .work = @splat(0), .role = .residual } },
     };
-    frozen.manifest.certification.overlaps.items = &.{.{ .pair = pair, .count = 2 }};
-    try expectPriorSnapshot(recovered.value);
-    const encoded = try encodeSnapshot(a, recovered.value);
-    defer a.free(encoded);
-    var current = try decodeSnapshot(a, encoded);
-    defer current.deinit();
-    try std.testing.expectEqualDeep(recovered.value, current.value);
-    try std.testing.expectError(error.CorruptState, decodeSnapshot(a, encoded[0..bytes.len]));
-    try expectPublisherSnapshot(recovered.value, bytes.len, encoded.len);
-}
-
-fn expectPriorSnapshot(snapshot: Snapshot) !void {
-    const a = std.testing.allocator;
-    const Prior = SnapshotFormat(state.ArchiveV5);
-    const expected = try contracts.encodeOwned(Prior, a, try Prior.convert(snapshot));
-    defer a.free(expected);
-    const bytes = try encodeSnapshot(a, snapshot);
-    defer a.free(bytes);
-    try std.testing.expectEqualSlices(u8, expected, bytes);
-    var restored = try decodeSnapshot(a, expected);
-    defer restored.deinit();
-    try std.testing.expectEqualDeep(snapshot, restored.value);
-    const padded = try contracts.encodeOwned(Snapshot, a, snapshot);
-    defer a.free(padded);
-    try std.testing.expectError(error.CorruptState, decodeSnapshot(a, padded));
-}
-
-fn expectPublisherSnapshot(snapshot: Snapshot, v4_len: usize, v5_len: usize) !void {
-    const a = std.testing.allocator;
-    var current = snapshot;
-    const manifest = &current.frozen.?.manifest;
-    manifest.certification.publishers.items = &.{
-        .{ .work = @splat(0), .role = .work },
-        .{ .work = @splat(0), .role = .boot },
-        .{ .work = @splat(0), .role = .residual },
-    };
-    try std.testing.expectError(error.InvalidArchive, state.ArchiveV5.convert(manifest.*));
-    try std.testing.expectError(error.CorruptState, encodeSnapshot(a, current));
-    manifest.version = manifest.certification.requiredVersion();
-    try std.testing.expectEqual(6, manifest.version);
-    const bytes = try encodeSnapshot(a, current);
-    defer a.free(bytes);
-    var restored = try decodeSnapshot(a, bytes);
-    defer restored.deinit();
-    try std.testing.expectEqualDeep(current, restored.value);
-    try std.testing.expectError(error.CorruptState, decodeSnapshot(a, bytes[0..v4_len]));
-    try std.testing.expectError(error.CorruptState, decodeSnapshot(a, bytes[0..v5_len]));
+    try expectSnapshot(snapshot);
     manifest.certification.hold = false;
-    try std.testing.expectError(error.CorruptState, encodeSnapshot(a, current));
-    const unheld = try contracts.encodeOwned(Snapshot, a, current);
-    defer a.free(unheld);
-    try std.testing.expectError(error.CorruptState, decodeSnapshot(a, unheld));
+    try expectInvalidSnapshot(snapshot);
+    snapshot.frozen = null;
+    try expectSnapshot(snapshot);
+}
+
+fn expectSnapshot(snapshot: Snapshot) !void {
+    const a = std.testing.allocator;
+    const encoded = try encodeSnapshot(a, snapshot);
+    defer a.free(encoded);
+    var recovered = try decodeSnapshot(a, encoded);
+    defer recovered.deinit();
+    try std.testing.expectEqualDeep(snapshot, recovered.value);
+    try std.testing.expectError(
+        error.CorruptState,
+        decodeSnapshot(a, encoded[0 .. encoded.len - 1]),
+    );
+    if (snapshot.frozen == null) return;
+    for ([_]u32{ 2, 3, 4, 5, 6, 8 }) |version| {
+        var invalid = snapshot;
+        invalid.frozen.?.manifest.version = version;
+        try expectInvalidSnapshot(invalid);
+    }
+}
+
+fn expectInvalidSnapshot(snapshot: Snapshot) !void {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.CorruptState, encodeSnapshot(a, snapshot));
+    const encoded = try contracts.encodeOwned(Snapshot, a, snapshot);
+    defer a.free(encoded);
+    try std.testing.expectError(error.CorruptState, decodeSnapshot(a, encoded));
+}
+
+test "placement rejects reports and notices signed for the previous wire protocol" {
+    const key = try Ed25519.KeyPair.generateDeterministic(@splat(3));
+    const site: Site = .{ .key = key.public_key.toBytes(), .namespace = @splat(4) };
+    try expectCurrentSignature(Notice, key, site, "notice", .{
+        .site = site,
+        .fences = .{ .items = &.{} },
+    });
+    try expectCurrentSignature(NoticeTransfer, key, site, "notice-transfer", .{
+        .site = site,
+        .digest = @splat(3),
+        .bytes = 1024,
+    });
+    try expectCurrentSignature(Report, key, site, "report", .{
+        .executor = site,
+        .control = @splat(6),
+        .custody_epoch = 1,
+        .reply = .{ .disposition = .observed, .observation_json = .{ .bytes = "{}" } },
+    });
+}
+
+fn expectCurrentSignature(
+    comptime T: type,
+    key: Ed25519.KeyPair,
+    site: Site,
+    comptime name: []const u8,
+    value: T,
+) !void {
+    const a = std.testing.allocator;
+    var signed = try sign(T, a, key, value);
+    try verify(T, a, signed, site);
+    const bytes = try contracts.encodeOwned(T, a, value);
+    defer a.free(bytes);
+    var hash = Sha256.init(.{});
+    hash.update("protean-placement/1/" ++ name ++ "\x00");
+    hash.update(bytes);
+    signed.signature = (try key.sign(&hash.finalResult(), null)).toBytes();
+    try std.testing.expectError(error.SignatureVerificationFailed, verify(T, a, signed, site));
 }

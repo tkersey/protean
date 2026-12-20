@@ -376,11 +376,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             try store(self).begin();
             defer store(self).rollback();
-            if (self.certifier) |owner|
-                try @import("../adaptive_transfer.zig").freeze(owner, intent);
+            const publication = if (self.certifier) |owner|
+                try @import("../adaptive_transfer.zig").freeze(owner, intent)
+            else
+                null;
             try retainPlacementDirectory(self, a, subject, site);
             try journal.putCustody(store(self), a, frozen);
-            try retainPlacementSnapshot(self, a, parent, subject, frozen, intent);
+            try retainPlacementSnapshot(self, a, parent, subject, frozen, intent, publication);
             try self.namespace.commit("placement.freeze");
             if (subject.work == null and self.certifier != null)
                 self.namespace.accounts.remove(self.namespace.allocator, subject.task);
@@ -434,6 +436,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             subject: @import("../placement.zig").Subject,
             frozen: @import("../placement.zig").Custody,
             intent: @import("../placement.zig").Intent,
+            publication: ?@import("../certification.zig").Job,
         ) !void {
             const p = @import("../placement.zig");
             // Capture the exact export while custody and its directory are still
@@ -446,6 +449,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 store(self),
                 subject.task,
                 self.assets.manifest,
+                publication,
             );
             try validateArchiveAdmissions(self, snapshot_a, parent, manifest);
             const mark = self.rechecks.collect(intent.transfer);

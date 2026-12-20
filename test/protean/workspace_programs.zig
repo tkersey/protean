@@ -6419,8 +6419,20 @@ fn importedAbandon(fixture: anytype) !void {
     try cancelRevoked(service, a, task, id);
     const ended = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expectEqual(.cancelled, ended.outcome_kind);
+    try moveCutHistory(fixture, task, .abandoned);
+}
+
+const MovedCut = union(enum) {
+    abandoned,
+    lifted: native.workspace.Work,
+    parked: [32]u8,
+};
+
+fn moveCutHistory(fixture: anytype, task: [16]u8, cut: MovedCut) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
     const root = fixture.path_buffer.*[0..fixture.length];
-    const archive = try std.fmt.allocPrint(a, "{s}/abandoned-archive", .{root});
+    const archive = try std.fmt.allocPrint(a, "{s}/cut-archive", .{root});
     _ = try service.exportCheckpoint(a, task, archive);
     var moved = service.profile;
     moved.runtime_identity = @splat(43);
@@ -6428,7 +6440,7 @@ fn importedAbandon(fixture: anytype) !void {
     fixture.service_open.* = false;
     try fixture.namespace.close();
     fixture.namespace_open.* = false;
-    try validateMoved(fixture, moved, task, archive);
+    try validateMoved(fixture, moved, task, archive, cut);
     fixture.namespace.* = try native.Namespace.open(fixture.a, fixture.io, fixture.path);
     fixture.namespace_open.* = true;
     fixture.service.* = try native.tasks.Service(ContextTypes).init(
@@ -6448,10 +6460,11 @@ fn validateMoved(
     moved: native.tasks.Profile,
     task: [16]u8,
     archive: []const u8,
+    cut: MovedCut,
 ) !void {
     const a = fixture.scratch;
     const root = fixture.path_buffer.*[0..fixture.length];
-    const moved_path = try std.fmt.allocPrint(a, "{s}/abandoned-moved", .{root});
+    const moved_path = try std.fmt.allocPrint(a, "{s}/cut-moved", .{root});
     var moved_namespace = try native.Namespace.open(fixture.a, fixture.io, moved_path);
     defer support.expectCleanup(moved_namespace.close());
     var imported = try native.tasks.Service(ContextTypes).init(
@@ -6464,11 +6477,27 @@ fn validateMoved(
         moved,
     );
     defer support.expectCleanup(imported.close(fixture.a));
-    _ = try imported.importCheckpoint(a, "abandoned-import", archive);
+    _ = try imported.importCheckpoint(a, "cut-import", archive);
     const landed = try imported.task(a, task);
     try std.testing.expectEqual(moved.runtime_identity, landed.value.runtime_identity);
     try imported.validateWorkspace(a, task);
-    const exported = try std.fmt.allocPrint(a, "{s}/abandoned-exported", .{root});
+    switch (cut) {
+        .abandoned => {},
+        .lifted => |refused| {
+            const writer = refused.cut.?.executable;
+            try std.testing.expect(!contracts.eql(writer, moved.runtime_identity));
+            var facts = try imported.prepareWorkspaceValidation(task);
+            defer facts.deinit();
+            const checks = .{ .service = &imported, .scratch = a, .facts = &facts };
+            try checkLiftedBlocker(checks, refused);
+        },
+        .parked => |id| {
+            const work = (try imported.workspaceWork(a, task, id)).value;
+            try std.testing.expect(!contracts.eql(work.cut.?.executable, moved.runtime_identity));
+            try (BoundedPumpRetry{}).checkSchedule(&imported, a, work);
+        },
+    }
+    const exported = try std.fmt.allocPrint(a, "{s}/cut-exported", .{root});
     _ = try imported.exportCheckpoint(a, task, exported);
 }
 
@@ -17800,13 +17829,13 @@ pub const ReconstructionCase = enum {
     residual_request_hold,
     residual_request_retry,
     residual_request_retry_alias,
-    residual_request_retry_legacy,
+    residual_selected_alias,
     boot_hold,
     boot_resume,
     boot_resume_alias,
     boot_archive_alias,
-    boot_legacy_release,
-    boot_legacy_release_alias,
+    boot_marker_release,
+    boot_marker_release_alias,
     boot_release_retry,
     boot_diagnostic,
     boot_held_cancel,
@@ -17839,11 +17868,11 @@ pub const ReconstructionCase = enum {
 
     fn bootAlias(self: ReconstructionCase) bool {
         return self == .boot_resume_alias or self == .boot_archive_alias or
-            self == .boot_legacy_release_alias;
+            self == .boot_marker_release_alias;
     }
 
     fn residualAlias(self: ReconstructionCase) bool {
-        return self == .residual_request_retry_alias or self == .residual_request_retry_legacy;
+        return self == .residual_request_retry_alias or self == .residual_selected_alias;
     }
 };
 
@@ -17887,8 +17916,8 @@ test "WORK-C07 equal IDs preserve the deferred residual across a new work start"
     try reconstructionContinuity(null, .residual_request_retry_alias);
 }
 
-test "WORK-C07 a legacy residual stage keeps its selection across an equal-ID work start" {
-    try reconstructionContinuity(null, .residual_request_retry_legacy);
+test "WORK-C07 a residual stage keeps its selection across an equal-ID work start" {
+    try reconstructionContinuity(null, .residual_selected_alias);
 }
 
 test "WORK-C07 certification parks a suspect controller boot before publication" {
@@ -20711,52 +20740,18 @@ fn reconstructionBootHold(fixture: anytype, frame: std.mem.Allocator, current: a
 }
 
 const RequestStages = native.certification.request_stage;
-const StagePublisher = if (@hasDecl(RequestStages, "Publisher"))
-    RequestStages.Publisher
-else
-    native.certification.Subject;
+const StagePublisher = RequestStages.Publisher;
 
-fn controllerPublisher(
-    subject: native.certification.Subject,
-    comptime role: enum { boot, residual },
-) StagePublisher {
-    if (@hasDecl(RequestStages, "Publisher"))
-        return .of(subject, @field(RequestStages.Role, @tagName(role)));
-    return subject;
-}
-
-fn controllerStage(a: std.mem.Allocator, store: anytype, publisher: StagePublisher) !?[]u8 {
-    if (@hasDecl(RequestStages, "Publisher")) return RequestStages.bytesFor(a, store, publisher);
-    return RequestStages.bytes(a, store, publisher);
-}
-
-fn oldStageAddress(store: anytype, subject: native.certification.Subject) !void {
-    const legacy = subject.task ++ subject.work.?;
-    try store.database.run(
-        "UPDATE certification SET id=? WHERE kind=? AND substr(id,1,48)=?",
-        &.{
-            .{ .blob = &legacy },
-            .{ .integer = @backingInt(native.certification.Kind.request_stage) },
-            .{ .blob = &legacy },
-        },
-    );
-    try std.testing.expectEqual(1, try store.database.changes());
-}
-
-fn expectLegacyController(
+fn expectControllerIsolation(
     a: std.mem.Allocator,
     store: anytype,
     publisher: StagePublisher,
 ) !void {
-    if (!@hasDecl(RequestStages, "Publisher")) return;
     const subject = publisher.subject();
-    const original = try controllerStage(a, store, publisher) orelse return error.LostStage;
+    const original = try RequestStages.bytesFor(a, store, publisher) orelse return error.LostStage;
     try store.begin();
     defer store.rollback();
     try RequestStages.consume(store, subject);
-    try oldStageAddress(store, subject);
-    const recovered = try controllerStage(a, store, publisher) orelse return error.LostStage;
-    try std.testing.expectEqualSlices(u8, original, recovered);
     try std.testing.expectEqual(null, try RequestStages.bytes(a, store, subject));
     if (publisher.roleOf() == .boot) {
         try RequestStages.requireParked(a, store, subject.task);
@@ -20767,30 +20762,18 @@ fn expectLegacyController(
             subject.task,
         ));
     }
-    if (original.len > 0) {
-        const Stage = native.certification.RequestStage;
-        var saved = try contracts.decodeBorrowed(Stage, a, original);
-        defer saved.deinit();
-        saved.value.control_revision = std.math.maxInt(u64);
-        const id = subject.task ++ subject.work.?;
-        try std.testing.expectError(error.CorruptState, RequestStages.publisherOf(
-            store,
-            &id,
-            try contracts.encodeOwned(Stage, a, saved.value),
-        ));
-    }
-    try RequestStages.consume(store, subject);
-    try std.testing.expectEqualSlices(u8, original, (try controllerStage(a, store, publisher)).?);
+    const restored = try RequestStages.bytesFor(a, store, publisher) orelse return error.LostStage;
+    try std.testing.expectEqualSlices(u8, original, restored);
 }
 
-const LegacyStages = struct {
+const StageAliases = struct {
     const state = native.testing.state;
     const Stage = native.certification.RequestStage;
     const Residual = state.ControllerResidual;
     const Work = native.workspace.Work;
     const task: [16]u8 = @splat(1);
-    const id: [32]u8 = @splat(2);
-    const legacy = task ++ id;
+    const id: [32]u8 = @splat(0);
+    const untagged = task ++ id;
     const kind = @backingInt(native.certification.Kind.request_stage);
     const subject: native.certification.Subject = .{ .task = task, .work = id };
     const work = StagePublisher.of(subject, .work);
@@ -20815,7 +20798,7 @@ const LegacyStages = struct {
             .description = .{
                 .source = image,
                 .source_kind = .source_records,
-                .construction_contract = .{ .bytes = "legacy" },
+                .construction_contract = .{ .bytes = "alias" },
                 .authoring_identity = @splat(3),
                 .image = image,
                 .input_schema = image,
@@ -20843,36 +20826,58 @@ const LegacyStages = struct {
         }
     }
 
+    fn rejectObsoleteStages(store: anytype) !void {
+        try std.testing.expectError(
+            error.CorruptState,
+            store.putCertification(kind, &untagged, &.{}),
+        );
+        try std.testing.expectError(error.CorruptState, store.deleteCertification(kind, &untagged));
+        const invalid = untagged ++ [1]u8{4};
+        try std.testing.expectError(
+            error.CorruptState,
+            store.putCertification(kind, &invalid, &.{}),
+        );
+    }
+
     fn markers(
         a: std.mem.Allocator,
         ns: *native.Namespace,
-        listed: bool,
         held: [2]bool,
         work_first: bool,
     ) !void {
         const store = &ns.store;
-        const carried = state.ArchiveStage{ .work = id };
-        const count = @as(usize, @intFromBool(held[0])) + @intFromBool(held[1]);
-        if (count == 0) {
-            if (listed) return std.testing.expectError(
+        const listed = [_]state.ArchiveStage{
+            .{ .child = work.child, .key = key }, .{ .child = residual.child },
+        };
+        try rejectObsoleteStages(store);
+        for (listed, held, 0..) |stage, eligible, index| {
+            if (!eligible) {
+                try std.testing.expectError(
+                    error.InvalidArchive,
+                    RequestStages.importParked(a, store, task, &.{stage}),
+                );
+                continue;
+            }
+            try RequestStages.importParked(a, store, task, &.{stage});
+            try expectMarkers(a, store, .{ index == 0, index == 1 });
+            try RequestStages.consumeFor(store, .{ .task = task, .child = stage.child });
+        }
+        try expectMarkers(a, store, .{ false, false });
+        if (held[0] and held[1]) {
+            const duplicate = state.ArchiveStage{ .child = residual.child, .key = key };
+            try std.testing.expectError(
                 error.InvalidArchive,
-                RequestStages.importParked(a, store, task, &.{carried}, &.{}),
-            );
-            return std.testing.expectError(
-                error.CorruptState,
-                store.putCertification(kind, &legacy, &.{}),
+                RequestStages.importParked(a, store, task, &.{ listed[0], duplicate }),
             );
         }
-        if (listed) {
-            try RequestStages.importParked(a, store, task, &.{carried}, &.{});
-        } else {
-            try store.putCertification(kind, &legacy, &.{});
-        }
-        try ns.commit("test.legacy-markers");
+        if (!held[0] and !held[1]) return;
+        const limit: usize = if (held[1]) 2 else 1;
+        const selected = listed[@intFromBool(!held[0])..limit];
+        try RequestStages.importParked(a, store, task, selected);
+        try ns.commit("test.stage-markers");
         try expectMarkers(a, store, held);
-        const saved = try RequestStages.archiveStages(a, store, task);
-        try std.testing.expectEqual(0, saved.stages.len);
-        try std.testing.expectEqual(count, saved.publishers.len);
+        const saved = try RequestStages.parkedStages(a, store, task);
+        try std.testing.expectEqualDeep(selected, saved);
         try store.begin();
         const first = if (work_first) work else residual;
         const second = if (work_first) residual else work;
@@ -20880,31 +20885,21 @@ const LegacyStages = struct {
         try expectMarkers(a, store, .{ held[0] and !work_first, held[1] and work_first });
         try RequestStages.consumeFor(store, second);
         try expectMarkers(a, store, .{ false, false });
-        try RequestStages.importParked(a, store, task, &.{}, saved.publishers);
+        try std.testing.expectError(error.InvalidArchive, RequestStages.importParked(
+            a,
+            store,
+            task,
+            &.{ saved[0], saved[0] },
+        ));
+        if (saved.len == 2) try std.testing.expectError(
+            error.InvalidArchive,
+            RequestStages.importParked(a, store, task, &.{ saved[1], saved[0] }),
+        );
+        try expectMarkers(a, store, .{ false, false });
+        try RequestStages.importParked(a, store, task, saved);
         try expectMarkers(a, store, held);
-        try std.testing.expectError(error.InvalidArchive, RequestStages.importParked(
-            a,
-            store,
-            task,
-            &.{carried},
-            saved.publishers,
-        ));
-        try std.testing.expectError(error.InvalidArchive, RequestStages.importParked(
-            a,
-            store,
-            task,
-            &.{ carried, carried },
-            &.{},
-        ));
         store.rollback();
         try expectMarkers(a, store, held);
-        if (!listed) {
-            const address = try a.dupe(u8, &legacy);
-            try std.testing.expectEqual(0, (try store.certification(a, kind, address)).?.len);
-            try store.begin();
-            try store.deleteCertification(kind, address);
-            try expectMarkers(a, store, .{ false, false });
-        }
     }
 
     fn payload(
@@ -20933,17 +20928,16 @@ const LegacyStages = struct {
             .record = .{ .bytes = "record" },
         });
         const from_work = w.control_revision == 2;
-        if (from_work == (r.control_revision == 3)) {
-            return std.testing.expectError(
-                error.CorruptState,
-                store.putCertification(kind, &legacy, raw),
-            );
-        }
+        try std.testing.expectError(
+            error.CorruptState,
+            store.putCertification(kind, &untagged, raw),
+        );
         const owner = if (from_work) work else residual;
         const other = if (from_work) residual else work;
-        try store.putCertification(kind, &legacy, raw);
-        try ns.commit("test.legacy-payload");
-        try std.testing.expectEqualSlices(u8, raw, (try controllerStage(a, store, owner)).?);
+        const address = untagged ++ [1]u8{if (from_work) 1 else 3};
+        try store.putCertification(kind, &address, raw);
+        try ns.commit("test.stage-payload");
+        try std.testing.expectEqualSlices(u8, raw, (try RequestStages.bytesFor(a, store, owner)).?);
         try store.begin();
         if (work_first) {
             var next = w;
@@ -20956,25 +20950,21 @@ const LegacyStages = struct {
             next.schedule = .parked;
             try store.putTurnRecord(Residual, "controller_residual", id, task, next);
         }
-        if (work_first != from_work) try std.testing.expectError(
-            error.CorruptState,
-            RequestStages.publisherOf(store, &legacy, raw),
-        );
-        try std.testing.expectEqualSlices(u8, raw, (try controllerStage(a, store, owner)).?);
-        try std.testing.expectEqual(null, try controllerStage(a, store, other));
+        try std.testing.expectEqualSlices(u8, raw, (try RequestStages.bytesFor(a, store, owner)).?);
+        try std.testing.expectEqual(null, try RequestStages.bytesFor(a, store, other));
         try RequestStages.consumeSettled(store, other, key);
         var saved = (try RequestStages.loadFor(a, store, owner)).?;
         defer saved.deinit();
         try std.testing.expectEqual(key, saved.value.key.?);
         try RequestStages.consumeSettled(store, owner, key);
-        try std.testing.expectEqual(null, try controllerStage(a, store, owner));
+        try std.testing.expectEqual(null, try RequestStages.bytesFor(a, store, owner));
         store.rollback();
-        try std.testing.expectEqualSlices(u8, raw, (try store.certification(a, kind, &legacy)).?);
+        try std.testing.expectEqualSlices(u8, raw, (try store.certification(a, kind, &address)).?);
     }
 };
 
-fn legacyPublisherProbe(
-    mode: enum { listed, stored, payload },
+fn publisherProbe(
+    mode: enum { markers, payload },
     work_eligible: bool,
     residual_eligible: bool,
     work_first: bool,
@@ -20993,7 +20983,7 @@ fn legacyPublisherProbe(
     const store = &ns.store;
     try store.begin();
     defer store.rollback();
-    const Cases = LegacyStages;
+    const Cases = StageAliases;
     const image = try store.putObject("image");
     try Cases.seed(store, image);
     const hold_work = mode != .payload and work_eligible;
@@ -21031,23 +21021,24 @@ fn legacyPublisherProbe(
     try store.createRecord(Cases.Work, "workspace_work", w.id, w.task, w);
     try store.createRecord(Cases.Residual, "controller_residual", r.id, r.task, r);
     if (mode == .payload) return Cases.payload(scratch, &ns, w, r, work_first);
-    try Cases.markers(scratch, &ns, mode == .listed, .{ hold_work, hold_residual }, work_first);
+    try Cases.markers(scratch, &ns, .{ hold_work, hold_residual }, work_first);
 }
 
-test "WORK-C07 legacy markers preserve exactly the held publishers across an alias" {
-    try legacyPublisherProbe(.listed, true, true, false);
-    try legacyPublisherProbe(.stored, true, true, true);
-    try legacyPublisherProbe(.listed, true, false, false);
-    try legacyPublisherProbe(.stored, false, true, true);
-    try legacyPublisherProbe(.listed, false, false, true);
-    try legacyPublisherProbe(.stored, false, false, false);
+test "WORK-C07 markers preserve exactly the listed publishers across an alias" {
+    for ([_]bool{ true, false }) |work_held| {
+        for ([_]bool{ true, false }) |residual_held| {
+            for ([_]bool{ true, false }) |work_first| {
+                try publisherProbe(.markers, work_held, residual_held, work_first);
+            }
+        }
+    }
 }
 
-test "WORK-C07 legacy payload keeps its sole publisher across equal-ID control changes" {
-    try legacyPublisherProbe(.payload, false, true, true);
-    try legacyPublisherProbe(.payload, true, false, false);
-    try legacyPublisherProbe(.payload, true, true, true);
-    try legacyPublisherProbe(.payload, false, false, false);
+test "WORK-C07 payload keeps its sole publisher across equal-ID control changes" {
+    try publisherProbe(.payload, false, true, true);
+    try publisherProbe(.payload, true, false, false);
+    try publisherProbe(.payload, true, true, true);
+    try publisherProbe(.payload, false, false, false);
 }
 
 const BootResume = struct {
@@ -21069,12 +21060,8 @@ const BootResume = struct {
         if (!comparing) return;
         _ = try owner.namespace.sealedHead();
         const store = &owner.namespace.store;
-        const publisher = controllerPublisher(subject, .boot);
-        const stage_load = if (@hasDecl(RequestStages, "Publisher"))
-            RequestStages.loadFor
-        else
-            RequestStages.load;
-        var saved = try stage_load(owner.allocator, store, publisher) orelse
+        const publisher = StagePublisher.of(subject, .boot);
+        var saved = try RequestStages.loadFor(owner.allocator, store, publisher) orelse
             return error.UnsealedControllerBoot;
         defer saved.deinit();
         try std.testing.expectEqual(
@@ -21097,10 +21084,10 @@ const BootResume = struct {
     }
 
     fn stage(fixture: anytype, frame: std.mem.Allocator) !?[]u8 {
-        return controllerStage(
+        return RequestStages.bytesFor(
             frame,
             &fixture.namespace.store,
-            controllerPublisher(.{ .task = fixture.task, .work = succession.? }, .boot),
+            StagePublisher.of(.{ .task = fixture.task, .work = succession.? }, .boot),
         );
     }
 };
@@ -21110,8 +21097,8 @@ fn reconstructionBootResume(fixture: anytype, frame: std.mem.Allocator, current:
         .boot_resume,
         .boot_resume_alias,
         .boot_archive_alias,
-        .boot_legacy_release,
-        .boot_legacy_release_alias,
+        .boot_marker_release,
+        .boot_marker_release_alias,
         .boot_release_retry,
         .boot_diagnostic,
         .boot_held_cancel,
@@ -21159,10 +21146,10 @@ fn reconstructionBootHeld(fixture: anytype, frame: std.mem.Allocator, current: a
     }
     try std.testing.expectEqual(1, BootResume.comparisons);
     try std.testing.expectEqual(saved.value.key, BootResume.compared);
-    if (fixture.scenario == .boot_legacy_release or
-        fixture.scenario == .boot_legacy_release_alias)
+    if (fixture.scenario == .boot_marker_release or
+        fixture.scenario == .boot_marker_release_alias)
     {
-        try legacyBootRelease(fixture, frame, current.value.revision);
+        try bootMarkerRelease(fixture, frame, current.value.revision);
         return true;
     }
     if (fixture.scenario == .boot_archive_alias) try bootAliasArchive(fixture, frame);
@@ -21199,12 +21186,11 @@ fn bootAliasArchive(fixture: anytype, a: std.mem.Allocator) !void {
     const task = fixture.task;
     const store = &fixture.namespace.store;
     const subject: native.certification.Subject = .{ .task = task, .work = BootResume.succession };
-    if (@hasDecl(RequestStages, "Publisher")) {
-        try expectLegacyController(a, store, .of(subject, .boot));
-        const listed = try RequestStages.archiveStages(a, store, task);
-        try std.testing.expectEqual(0, listed.stages.len);
-        try std.testing.expectEqual(1, listed.publishers.len);
-        const boot = listed.publishers[0];
+    {
+        try expectControllerIsolation(a, store, .of(subject, .boot));
+        const listed = try RequestStages.parkedStages(a, store, task);
+        try std.testing.expectEqual(1, listed.len);
+        const boot = listed[0].child.?;
         try std.testing.expectEqual(.boot, boot.role);
         try std.testing.expectEqual(subject.work.?, boot.work);
         try store.begin();
@@ -21214,15 +21200,13 @@ fn bootAliasArchive(fixture: anytype, a: std.mem.Allocator) !void {
             a,
             store,
             task,
-            &.{},
-            &.{.{ .work = boot.work, .role = .work }},
+            &.{.{ .child = .{ .work = boot.work, .role = .work } }},
         ));
         try std.testing.expectError(error.InvalidArchive, RequestStages.importParked(
             a,
             store,
             task,
-            &.{},
-            &.{ boot, boot },
+            &.{ listed[0], listed[0] },
         ));
     }
     const path = fixture.path_buffer.*[0..fixture.length];
@@ -21275,13 +21259,15 @@ fn importBootAlias(
     );
     defer support.expectCleanup(destination.close(fixture.a));
     _ = try destination.importCheckpoint(a, "import-held-boot", archive);
-    const publisher = controllerPublisher(subject, .boot);
-    const raw = try controllerStage(a, &namespace.store, publisher) orelse
+    const publisher = StagePublisher.of(subject, .boot);
+    const raw = try RequestStages.bytesFor(a, &namespace.store, publisher) orelse
         return error.LostBootStage;
-    try std.testing.expectEqual(0, raw.len);
+    try std.testing.expect(RequestStages.isMarker(raw));
+    const retained = try RequestStages.stagedKey(a, &namespace.store, publisher);
+    try std.testing.expectEqual(BootResume.compared.?, retained.?);
     try std.testing.expectEqual(null, try RequestStages.bytes(a, &namespace.store, subject));
     try RequestStages.requireParked(a, &namespace.store, subject.task);
-    try expectLegacyController(a, &namespace.store, publisher);
+    try expectControllerIsolation(a, &namespace.store, publisher);
 }
 
 fn reconstructionBootEnded(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
@@ -21304,7 +21290,7 @@ fn reconstructionBootEnded(fixture: anytype, frame: std.mem.Allocator, current: 
     if (!ended) return false;
     fixture.stage.* = "resumed controller boot";
     try std.testing.expectEqual(null, try BootResume.stage(fixture, frame));
-    const publisher = controllerPublisher(.{
+    const publisher = StagePublisher.of(.{
         .task = fixture.task,
         .work = BootResume.succession.?,
     }, .boot);
@@ -23340,7 +23326,7 @@ const ResidualRetry = struct {
     }
 };
 
-fn legacyResidualSelection(
+fn residualSelection(
     fixture: anytype,
     subject: native.certification.Subject,
 ) !native.certification.Selection {
@@ -23360,14 +23346,13 @@ fn legacyResidualSelection(
     ledger.outstanding = choice.key;
     try store.begin();
     defer store.rollback();
-    try oldStageAddress(store, subject);
     try store.putCertification(
         @backingInt(kind.adaptive_selection),
         &subject.task,
         std.mem.asBytes(&choice),
     );
     try store.putCertification(@backingInt(kind.ledger), &subject.task, std.mem.asBytes(&ledger));
-    try fixture.namespace.commit("test.legacy-residual-selection");
+    try fixture.namespace.commit("test.residual-selection");
     return choice;
 }
 
@@ -23379,8 +23364,8 @@ fn startResidualAlias(
 ) !void {
     const service = fixture.service;
     const owner = service.certifier.?;
-    const selection = if (fixture.scenario == .residual_request_retry_legacy)
-        try legacyResidualSelection(fixture, subject)
+    const selection = if (fixture.scenario == .residual_selected_alias)
+        try residualSelection(fixture, subject)
     else
         null;
     service.work_identity_probe = subject.work;
@@ -23397,11 +23382,12 @@ fn startResidualAlias(
     );
     try std.testing.expectEqual(subject.work, started.receipt.workspace);
     const store = &fixture.namespace.store;
-    const residual = controllerPublisher(subject, .residual);
-    const saved = try controllerStage(a, store, residual) orelse return error.LostResidualStage;
+    const residual = StagePublisher.of(subject, .residual);
+    const saved = try RequestStages.bytesFor(a, store, residual) orelse
+        return error.LostResidualStage;
     try std.testing.expectEqualSlices(u8, prior, saved);
     if (selection) |expected| {
-        try expectLegacyController(a, store, residual);
+        try expectControllerIsolation(a, store, residual);
         try std.testing.expectEqual(expected, (try owner.selection(subject.task)).?);
     }
     try std.testing.expect(store.request_holds.stages.contains(residual));
@@ -23439,7 +23425,7 @@ fn reconstructionResidualRetry(fixture: anytype, a: std.mem.Allocator) !bool {
     owner.probe.replay_allocator = std.testing.failing_allocator;
     defer owner.probe.replay_allocator = null;
     const subject: native.certification.Subject = .{ .task = fixture.task, .work = id };
-    const publisher = controllerPublisher(subject, .residual);
+    const publisher = StagePublisher.of(subject, .residual);
     var staged: ?native.certification.Id = null;
     for (0..256) |_| {
         if (ResidualRetry.comparisons >= 2) owner.probe.replay_allocator = null;
@@ -23452,7 +23438,7 @@ fn reconstructionResidualRetry(fixture: anytype, a: std.mem.Allocator) !bool {
         const step = try fixture.service.pump(a);
         const dispatched =
             step == .work and contracts.eql(step.work.subject_residual, @as(?[32]u8, id));
-        const raw = try controllerStage(a, &fixture.namespace.store, publisher);
+        const raw = try RequestStages.bytesFor(a, &fixture.namespace.store, publisher);
         if (raw) |bytes| {
             if (dispatched) return error.UncertifiedResidualDispatch;
             var saved = try contracts.decodeOwned(native.certification.RequestStage, a, bytes);
@@ -23478,7 +23464,7 @@ fn reconstructionResidualRetry(fixture: anytype, a: std.mem.Allocator) !bool {
         if (fixture.scenario.residualAlias()) {
             const remaining = try RequestStages.bytes(a, &fixture.namespace.store, subject);
             try std.testing.expect(remaining != null);
-            if (fixture.scenario == .residual_request_retry_legacy)
+            if (fixture.scenario == .residual_selected_alias)
                 try std.testing.expectEqual(null, try owner.selection(subject.task));
         }
         return true;
@@ -23747,8 +23733,8 @@ fn reconstructionFinished(fixture: anytype) !void {
         .boot_resume,
         .boot_resume_alias,
         .boot_archive_alias,
-        .boot_legacy_release,
-        .boot_legacy_release_alias,
+        .boot_marker_release,
+        .boot_marker_release_alias,
         .boot_release_retry,
         .boot_diagnostic,
         .boot_held_cancel,
@@ -26176,11 +26162,25 @@ fn fencedLift(fixture: anytype) !void {
     defer facts.deinit();
     const checks = .{ .service = service, .scratch = a, .facts = &facts };
     try validateCutHistory(checks, task);
+    try std.testing.expectEqual(service.profile.runtime_identity, record.executable);
+    try checkLiftedBlocker(checks, refused);
+    const current = (try service.workspaceWork(a, task, id)).value;
+    var unfenced = record;
+    unfenced.pair = .{ .artifact = @splat(5), .compiler = held.compiler, .code = held.code };
+    const unfenced_result = forgedEarlierCut(checks, refused, unfenced, current);
+    try std.testing.expectError(error.InvalidArchive, unfenced_result);
+}
+
+fn checkLiftedBlocker(checks: anytype, refused: native.workspace.Work) !void {
+    const service = checks.service;
+    const a = checks.scratch;
+    const task = refused.task;
+    const id = refused.id;
+    const record = refused.cut.?;
     const current = (try service.workspaceWork(a, task, id)).value;
     var lifted = refused;
     lifted.event_watermark = try liftedAt(service, a, task, id);
     try std.testing.expect(lifted.event_watermark > refused.event_watermark);
-    try std.testing.expectEqual(service.profile.runtime_identity, record.executable);
     const recomputed: native.testing.state.CutRecord = .{
         .premises = record.premises,
         .executable = record.executable,
@@ -26201,10 +26201,6 @@ fn fencedLift(fixture: anytype) !void {
     elsewhere.executable = @splat(9);
     const elsewhere_result = forgedEarlierCut(checks, lifted, elsewhere, current);
     try std.testing.expectError(error.InvalidArchive, elsewhere_result);
-    var unfenced = record;
-    unfenced.pair = .{ .artifact = @splat(5), .compiler = held.compiler, .code = held.code };
-    const unfenced_result = forgedEarlierCut(checks, refused, unfenced, current);
-    try std.testing.expectError(error.InvalidArchive, unfenced_result);
 }
 
 test "T-B19 a bare lift is admitted only when its pair is fenced or its premises changed" {
@@ -26260,28 +26256,7 @@ fn importLift(fixture: anytype, saturate: bool) !void {
     const finished = try pumpFinished(service, a, task, id, 1048576);
     try std.testing.expectEqual(.completed, finished.work.outcome_kind);
     try std.testing.expect(try liftedAt(service, a, task, id) > refused.event_watermark);
-    const root = fixture.path_buffer.*[0..fixture.length];
-    const archive = try std.fmt.allocPrint(a, "{s}/lifted-archive", .{root});
-    _ = try service.exportCheckpoint(a, task, archive);
-    var moved = service.profile;
-    moved.runtime_identity = @splat(43);
-    try service.close(fixture.a);
-    fixture.service_open.* = false;
-    try fixture.namespace.close();
-    fixture.namespace_open.* = false;
-    try validateMoved(fixture, moved, task, archive);
-    fixture.namespace.* = try native.Namespace.open(fixture.a, fixture.io, fixture.path);
-    fixture.namespace_open.* = true;
-    fixture.service.* = try native.tasks.Service(ContextTypes).init(
-        fixture.a,
-        fixture.io,
-        fixture.namespace,
-        fixture.assets,
-        &fixture.application.*,
-        fixture.handlers.*,
-        fixture.profile,
-    );
-    fixture.service_open.* = true;
+    try moveCutHistory(fixture, task, .{ .lifted = refused });
 }
 
 test "L14 a lift written before an import validates on the importing binary" {
@@ -29000,7 +28975,7 @@ fn replayWorkRestart(fixture: anytype, advance: bool, drop: bool, fence: bool, c
     try std.testing.expect(!try Refusals.fencedOperation(service, current));
 }
 
-fn legacyBootRelease(fixture: anytype, a: std.mem.Allocator, revision: u64) !void {
+fn bootMarkerRelease(fixture: anytype, a: std.mem.Allocator, revision: u64) !void {
     const task = fixture.task;
     const store = &fixture.namespace.store;
     const subject: native.certification.Subject = .{ .task = task, .work = BootResume.succession };
@@ -29009,16 +28984,10 @@ fn legacyBootRelease(fixture: anytype, a: std.mem.Allocator, revision: u64) !voi
         try store.begin();
         defer store.rollback();
         try RequestStages.discardStaged(fixture.namespace, fixture.service.certifier, boot);
-        try RequestStages.importParked(a, store, task, &.{.{ .work = subject.work }}, &.{});
+        try RequestStages.importParked(a, store, task, &.{.{ .child = boot.child }});
         try fixture.namespace.commit("test.boot-marker");
     }
-    _ = try fixture.service.resumeTask(a, "legacy-boot-resume", task, revision);
-    {
-        try store.begin();
-        defer store.rollback();
-        try oldStageAddress(store, subject);
-        try fixture.namespace.commit("test.released-boot");
-    }
+    _ = try fixture.service.resumeTask(a, "boot-marker-resume", task, revision);
     fixture.service.profile.runtime_identity[0] ^= 1;
     defer fixture.service.profile.runtime_identity[0] ^= 1;
     _ = try fixture.service.requestCancel(a, "cancel-released-boot", task, "Cancel");
@@ -29035,9 +29004,9 @@ fn legacyBootRelease(fixture: anytype, a: std.mem.Allocator, revision: u64) !voi
     );
 }
 
-test "WORK-C07 legacy unparked boot still admits incompatible cancellation" {
-    try reconstructionContinuity(null, .boot_legacy_release);
-    try reconstructionContinuity(null, .boot_legacy_release_alias);
+test "WORK-C07 a resumed boot marker still admits incompatible cancellation" {
+    try reconstructionContinuity(null, .boot_marker_release);
+    try reconstructionContinuity(null, .boot_marker_release_alias);
 }
 
 const BoundedPumpRetry = struct {
@@ -29183,13 +29152,14 @@ fn boundedPumpRetry(fixture: anytype, cases: []const BoundedPumpRetry) !void {
     const profile = service.profile;
     const owned = try authoredFixture(fixture);
     defer {
-        service.allocator.free(owned.roots);
+        fixture.a.free(owned.roots);
         service.profile = profile;
     }
     try service.completeWork(a, owned.held, .not_sent);
     const task = owned.validated.task;
     const seed = try gcdWork(service, a, owned.validated, "bounded-input");
     const start = try authoredStart(service, a, owned.validated, seed, owned.authored);
+    var parked: ?[32]u8 = null;
     for (cases, 0..) |scenario, index| {
         errdefer std.debug.print("bounded pump case {d} {any}\n", .{ index, scenario });
         var selection = start;
@@ -29209,8 +29179,10 @@ fn boundedPumpRetry(fixture: anytype, cases: []const BoundedPumpRetry) !void {
         if (scenario.grant == .explicit or scenario.grant == .advance)
             try std.testing.expectEqual(.parked, before.schedule);
         try scenario.exercise(service, a, before, index);
+        if (scenario.check == .schedule and scenario.grant == .explicit) parked = id;
     }
     try service.validateWorkspace(a, task);
+    if (parked) |id| try moveCutHistory(fixture, task, .{ .parked = id });
 }
 
 test "workspace commands a transient bounded pump preserves its continuation grant" {

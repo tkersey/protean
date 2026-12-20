@@ -178,13 +178,12 @@ pub fn runtimeBinding(task: state.TaskId, code: state.Reference, guest: state.Di
 }
 
 pub fn runtimeSelection(a: std.mem.Allocator, row: Runtime) !state.Reference {
-    if (contracts.eql(row.id, try custodyId(a, row.task, row.artifact.digest))) return row.artifact;
+    if (contracts.eql(row.id, try custodyId(a, row.task, row.artifact.digest)))
+        return error.InvalidRuntime;
     return .{ .digest = row.id, .bytes = @sizeOf(BindingBytes) };
 }
 
-pub fn validateRuntimeBinding(a: std.mem.Allocator, row: Runtime, guest: state.Digest) !void {
-    const selection = try runtimeSelection(a, row);
-    if (contracts.eql(selection, row.artifact)) return;
+pub fn validateRuntimeBinding(_: std.mem.Allocator, row: Runtime, guest: state.Digest) !void {
     const binding = runtimeBinding(row.task, row.artifact, guest);
     if (!contracts.eql(row.id, @import("protean_content").digest(&binding)))
         return error.InvalidRuntime;

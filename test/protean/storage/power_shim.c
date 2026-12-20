@@ -18,8 +18,8 @@
     pair_##symbol = { (const void *)wrapper, (const void *)symbol }
 
 static const char *const names[] = {
-    "..", ".", "owner.lock", "creating", "identity", "state.sqlite",
-    "state.sqlite-journal", "state.sqlite-wal", "seal", "seal.next"
+    "..", ".", "owner.lock", "creating.36", "identity.36", "state.sqlite",
+    "state.sqlite-journal", "state.sqlite-wal", "seal", "seal.next", "identity"
 };
 static int trace_fd = -1;
 static int fail_file = -1, failed = 0, armed = 0, refuse = 0;

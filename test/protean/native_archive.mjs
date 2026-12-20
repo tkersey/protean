@@ -1,5 +1,6 @@
 // Independent archive peer using the existing ordinary value codec. It never
 // imports native implementation code or treats an archive as execution authority.
+import {isDeepStrictEqual} from 'node:util';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {decodeSchema, decodeValue, encodeValue} from '../support/values.mjs';
@@ -29,15 +30,15 @@ function readGrant(frame) {
   const size = frame.readUInt32LE(0);
   assert(size <= frame.length - 4);
   const grant = decodeValue(decodeSchema(frame.subarray(4, 4 + size)), frame.subarray(4 + size));
-  assert(grant.length === 3 || grant.length === 4);
-  const [, ledger, selected, pending] = grant;
+  assert.equal(grant.length, 5);
+  const [, ledger, selected, pending, version] = grant;
+  assert.equal(version, 7);
   assert.equal(ledger.length, 13);
   const [, earned, spent, reserved, lost, outstanding, closed, eligible,,, selections] = ledger;
   assert(spent + reserved <= earned && lost <= spent && closed <= 1n && eligible <= 1n);
   assert(selected.tag === 0 || selected.tag === 1);
-  if (grant.length === 4) {
+  if (pending.tag === 1) {
     assert.equal(selected.tag, 0);
-    assert.equal(pending.tag, 1);
     assert.equal(pending.value.length, 3);
     const [id, hasWork, work] = pending.value;
     assert.deepEqual(id, outstanding);
@@ -66,9 +67,30 @@ export function readArchive(bytes) {
   const schema = decodeSchema(schemaBytes);
   const manifest = decodeValue(schema, bytes.subarray(32 + schemaLength, 32 + schemaLength + manifestLength));
   assert.equal(manifest.length, 11);
-  assert.deepEqual(manifest.slice(0, 3), [4, 0, 0]);
+  assert.deepEqual(manifest.slice(0, 3), [7, 0, 0]);
   const [,,, taskReference, buildReference, definitions,,,, references, certification] = manifest;
   assert.equal(certification.length, 4);
+  const [hold, stages,, exposures] = certification;
+  if (stages.length) assert(hold);
+  for (const stage of stages) {
+    assert.equal(stage.length, 2);
+    const attempt = optional(stage[1]);
+    if (attempt) assert(attempt[0] > 0n && attempt[1] > 0n);
+    const child = optional(stage[0]);
+    if (child) {
+      assert.equal(child.length, 2);
+      assert.equal(child[0].length, 32);
+      assert([0, 1, 2].includes(child[1]));
+    }
+  }
+  for (const row of exposures) {
+    assert.equal(row.length, 8);
+    const [work,, uses, [fixed, first, last], shared, replay] = row;
+    assert(shared <= fixed && fixed <= uses && first <= last);
+    if (!optional(work)) assert.equal(shared, 0n);
+    if (!fixed) assert.equal(last, 0n);
+    if (optional(replay)) assert(fixed < uses || fixed === (1n << 64n) - 1n);
+  }
   let offset = 32 + schemaLength + manifestLength;
   const transport = [...references];
   let grant = null;
@@ -90,6 +112,17 @@ export function readArchive(bytes) {
     }
     offset += grantLength;
   }
+  const job = grant && optional(grant[2])?.[0];
+  const live = exposures.filter(row => optional(row[5]));
+  if (job && Number(job[9]) === 0) {
+    const work = job[3] === 0n ? null : job[4];
+    assert(live.some(row => isDeepStrictEqual(optional(row[0]), work)));
+    if (live.length > 1) assert(live.some(row => !optional(row[0])));
+    for (const row of live) {
+      assert.deepEqual(row[1], job[1]);
+      assert.deepEqual(optional(row[5]), [job[0], job[7]]);
+    }
+  } else assert.equal(live.length, 0);
   assert.equal(transport.length, bytes.readUInt32LE(16));
   assert.equal(BigInt(bytes.length - offset), bytes.readBigUInt64LE(24));
   const objects = new Map();
