@@ -19,20 +19,22 @@ function checkTransferGrants(bytes, transfer) {
   const descriptor = bytes.subarray(start + 4, start + 4 + bytes.readUInt32LE(start));
   const schema = decodeSchema(descriptor);
   const prefix = Buffer.from(bytes.subarray(0, start + 4));
-  const key = [33n, 4n], none = {tag: 0, value: null};
+  const key = [33n, 4n, Array(32).fill(2)], none = {tag: 0, value: null};
   const ledger = [settled[1][0], 10n, 0n, 10n, 0n, key, 0n, 1n, 0n, 2n, 1n, 0n, 0n];
-  const pending = (selection, version = 7) => {
+  const pending = (selection, version = 8) => {
     const payload = encodeValue(schema, [transfer, ledger, none, selection, version]);
     prefix.writeUInt32LE(4 + descriptor.length + payload.length, 20);
     return readArchive(Buffer.concat([prefix, descriptor, payload, body])).grant;
   };
   for (const [hasWork, work] of [[0n, Array(32).fill(0)], [1n, Array(32).fill(9)]]) {
     const choice = {tag: 1, value: [key, hasWork, work]};
-    assert.throws(() => pending(choice, 6), assert.AssertionError);
-    assert.deepEqual(pending(choice), [transfer, ledger, none, choice, 7]);
+    for (const version of [6, 7, 9]) assert.throws(() => pending(choice, version), assert.AssertionError);
+    assert.deepEqual(pending(choice), [transfer, ledger, none, choice, 8]);
   }
   assert.throws(() => pending(none), assert.AssertionError);
-  assert.throws(() => pending({tag: 1, value: [[33n, 5n], 1n, transfer]}), assert.AssertionError);
+  for (const other of [[33n, 5n, key[2]], [33n, 4n, Array(32).fill(3)]]) {
+    assert.throws(() => pending({tag: 1, value: [other, 1n, transfer]}), assert.AssertionError);
+  }
 }
 
 const app = deployment(process.argv[2], 'protean');

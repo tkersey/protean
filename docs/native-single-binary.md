@@ -400,6 +400,12 @@ revision. Activation copies those links. A credited agreement removes exactly
 that publication from every copy, even when other publications share its
 revision. An incomplete comparison leaves permanent unchecked coverage.
 
+The native attempt key records a 32-byte origin alongside the Kosmos issuer
+and sequence. Independent owners can issue the same numeric pair. Placement
+preserves the original key across every hop, including a return to the
+issuing site. A local publication and a transferred replay with matching
+numbers retain separate evidence, reservations and coverage.
+
 For permanent coverage, recovery needs the count and revision bounds, plus
 the number of publications each work shares with the root. Activation copies
 only from root to residual or from boot to root, using the state before
@@ -485,7 +491,7 @@ the probation evidence.
 A held request belongs to the turn that produced it. A root or controller boot
 uses the task revision. A workspace work or controller residual uses its own
 control revision. A boot, work and residual with the same identifier keep
-separate stages. Archive version 7 records the exact child and role for each
+separate stages. Archive version 8 records the exact child and role for each
 non-root stage and the attempt key, when present. An imported marker carries
 no private request body. A sibling stage cannot retain a selection solely
 because it has the same work digest.
@@ -501,10 +507,12 @@ A cancelling turn that sends no request deletes any stage of its subject in its
 own commit before its gate, so a fenced gate restarts that turn and a failed
 publication leaves no stage behind.
 A turn retried under the same control revision, after a deferred comparison or
-a crash, compares the original attempt. A fenced pair can never publish again,
-so a retained attempt on a fenced pair is never reinstated: the turn restarts
-from its durable state, and retiring the attempt inside that turn's transaction
-returns any selection it holds and leaves its key to no later turn. A workspace
+a crash, compares the original attempt. A fence prevents reinstating a
+retained attempt. The turn restarts from its durable state. Retiring the
+attempt inside that turn's transaction returns any selection it holds and
+leaves its key to no later turn. A guarded workspace turn may publish despite
+a fence when its segment agrees with the reference and the turn sends no
+request. This exception cannot release a held request. A workspace
 turn or start deferred before it saved a stage stays parked only until its next
 advance, which runs it through the gate again, including on the destination of
 a placement move.
@@ -526,12 +534,14 @@ Refusals take pair ordinals and have a separate retention allowance.
 
 Attempt keys come from a block of 2^32 sequence numbers that the namespace
 claims durably in its seal file each time it opens, outside the task journal
-and the database. A selection
-therefore never waits for storage: it receives its key inside a transaction and
-after any number of earlier selections in the same step. A flushing barrier
-claims the next block once fewer than 2^31 keys remain, so a step cannot exhaust
-its block. Keys stay ordered because certification jobs are served in key order;
-a restart abandons the unissued remainder.
+and the database. At open it also draws a fresh 32-byte origin for the
+lifetime of that issuer. All owners in the open namespace share the origin
+and the sequence counter. Only the issuer and sequence cross into Kosmos.
+A selection takes its key without waiting for storage, even inside a
+transaction. A flushing barrier claims the next block once fewer than 2^31
+keys remain. A restart abandons the unissued remainder. Within a replay
+class, jobs sort by issuer, sequence and then origin. Enqueue inserts a
+new job and cannot replace a pending job.
 
 The namespace records a missed probationary capture or a dropped refusal with
 the pair and its settlement ordinal in the same transaction. The row identifies the task, optional work, revision, outcome,
@@ -992,13 +1002,14 @@ during archive admission and cold retention audit.
 
 ## Saved state and portability
 
-Application 9.0.0 starts in a new namespace with state format 36, adaptive
+Application 9.0.0 starts in a new namespace with state format 37, adaptive
 invocation v13, context v8, and output v5. This executable refuses older
-namespaces, including format 22 and development formats through 35, before
-opening the database. Archive and placement readers require version 7. Existing tasks keep their original namespace,
-image, and exact executable. They are continued by that executable; this feature
-does not migrate or transplant their continuations. Do not delete old state as
-part of an update.
+namespaces, including format 22 and development formats through 36, before
+opening the database. Archive manifests and placement grants require version 8.
+Placement reports use signing domain `protean-placement/3/report`.
+Keep each existing task's original namespace, image and exact executable.
+Continue the task with that executable. Do not migrate its continuation
+or delete old state as part of an update.
 
 The optional installer retains the current executable and its observed build
 manifest under a content-addressed runtime directory before switching the

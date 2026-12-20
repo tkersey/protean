@@ -77,6 +77,7 @@ test {
 
 // Private history internals are exposed only to the repository's test graph.
 pub const testing = if (@import("builtin").is_test) struct {
+    pub const state_format = @import("store.zig").format;
     pub const promotion = @import("host.zig").testing_promotion;
     pub const promoteExport = @import("host.zig").promoteExport;
     pub const humanCommand = @import("host.zig").humanCommand;

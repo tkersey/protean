@@ -374,7 +374,7 @@ fn domain(comptime T: type) []const u8 {
     if (T == Offer) return "protean-placement/1/offer\x00";
     if (T == Decision) return "protean-placement/1/decision\x00";
     if (T == Control) return "protean-placement/1/control\x00";
-    if (T == Report) return "protean-placement/2/report\x00";
+    if (T == Report) return "protean-placement/3/report\x00";
     if (T == Hello) return "protean-placement/1/hello\x00";
     if (T == Notice) return "protean-placement/2/notice\x00";
     if (T == NoticeTransfer) return "protean-placement/2/notice-transfer\x00";
@@ -738,7 +738,7 @@ test "placement snapshots preserve current held publishers and reject obsolete m
         .task = intent.subject.task,
         .work = intent.subject.work,
         .frozen = .{ .intent = intent, .manifest = .{
-            .version = 7,
+            .version = 8,
             .classification = .private,
             .profile = .offline_copy,
             .task = ref,
@@ -759,7 +759,7 @@ test "placement snapshots preserve current held publishers and reject obsolete m
     try expectSnapshot(snapshot);
     const manifest = &snapshot.frozen.?.manifest;
     manifest.certification.stages.items = &.{
-        .{ .child = null },
+        .{ .child = null, .key = .{ .issuer = 1, .sequence = 2, .origin = @splat(3) } },
         .{ .child = .{ .work = @splat(0), .role = .work } },
         .{ .child = .{ .work = @splat(0), .role = .boot } },
         .{ .child = .{ .work = @splat(0), .role = .residual } },
@@ -783,7 +783,7 @@ fn expectSnapshot(snapshot: Snapshot) !void {
         decodeSnapshot(a, encoded[0 .. encoded.len - 1]),
     );
     if (snapshot.frozen == null) return;
-    for ([_]u32{ 2, 3, 4, 5, 6, 8 }) |version| {
+    for ([_]u32{ 2, 3, 4, 5, 6, 7, 9 }) |version| {
         var invalid = snapshot;
         invalid.frozen.?.manifest.version = version;
         try expectInvalidSnapshot(invalid);
@@ -830,9 +830,12 @@ fn expectCurrentSignature(
     try verify(T, a, signed, site);
     const bytes = try contracts.encodeOwned(T, a, value);
     defer a.free(bytes);
-    var hash = Sha256.init(.{});
-    hash.update("protean-placement/1/" ++ name ++ "\x00");
-    hash.update(bytes);
-    signed.signature = (try key.sign(&hash.finalResult(), null)).toBytes();
-    try std.testing.expectError(error.SignatureVerificationFailed, verify(T, a, signed, site));
+    const retired = if (T == Report) .{ "1", "2" } else .{"1"};
+    inline for (retired) |version| {
+        var hash = Sha256.init(.{});
+        hash.update("protean-placement/" ++ version ++ "/" ++ name ++ "\x00");
+        hash.update(bytes);
+        signed.signature = (try key.sign(&hash.finalResult(), null)).toBytes();
+        try std.testing.expectError(error.SignatureVerificationFailed, verify(T, a, signed, site));
+    }
 }

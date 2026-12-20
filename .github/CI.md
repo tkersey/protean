@@ -311,6 +311,13 @@ refusal uses it after the failed call returns. A root changing evaluators
 passes the turn's checkpoint floor to its replacement driver. For a ready
 driver this is the stored floor. An advancing driver reads the resident revision.
 
+`Root.outerRevision` checks the live resident on every read. An unhanded
+program turn reports its checkpoint floor, at least one, across all executor
+forms. Once handed to the core, the turn reports actual resident progress.
+Publication preserves that position through a possible scheduler refusal.
+The next accepted begin or revision acknowledgment clears the published
+position. A replacement after publication starts at the new checkpoint.
+
 The other calls permitted outside the driver's refusal wrapper have specific
 owners and timing.
 
@@ -452,7 +459,8 @@ The law `executor outward values agree` drives core, direct and lockstep roots
 through the same calls and compares every value they return: the admission cut,
 the retained capsule, control and quantum, the cut of the root restored from
 that capsule, the runtime bytes, the preparation's realization, the realization
-decision with its source and target capsules, and the next two cuts. The
+decision with its source and target capsules, the next two cuts and the outer
+revision after publication, retention, restoration and refusal. The
 certified-transcript test in `test/protean/executor_transcripts.zig` verifies
 that certified executions agree on application outcomes, checkpoints and
 capsules across core, direct and lockstep while emitting `Turned.certified`

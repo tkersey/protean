@@ -209,8 +209,7 @@ pub const Blocker = enum {
 /// Physical controller progress is independent of the last published guest cut.
 /// This row is replaced on suspension and cleared atomically with the next cut.
 pub const OpenAttempt = struct {
-    issuer: u64,
-    sequence: u64,
+    key: @import("protean_evaluator").AttemptKey,
     artifact: Digest,
     compiler: Digest,
     code: Digest,
@@ -1140,7 +1139,7 @@ pub const ArchiveCertification = struct {
 };
 
 pub const Archive = struct {
-    pub const wire_version: u32 = 7;
+    pub const wire_version: u32 = 8;
 
     version: u32,
     classification: enum { private },

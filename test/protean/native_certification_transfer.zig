@@ -1457,6 +1457,230 @@ fn freezeQueued(fixture: *Fixture, placed: *Placed, burned: u64) !FrozenAdaptive
     };
 }
 
+fn seedReplaySite(fixture: *Fixture, name: []const u8, comptime first: u8) ![32]u8 {
+    var io = std.testing.io;
+    var table = io.vtable.*;
+    table.randomSecure = struct {
+        fn draw(_: ?*anyopaque, buffer: []u8) std.Io.RandomSecureError!void {
+            if (buffer.len != 32) return std.testing.io.randomSecure(buffer);
+            @memset(buffer, 0x42);
+            buffer[0] = first;
+            buffer[31] = first;
+        }
+    }.draw;
+    io.vtable = &table;
+    var space = try native.Namespace.open(fixture.parent, io, try fixture.path(name));
+    defer expectCleanup(space.close());
+    return space.identity;
+}
+
+const RecordedReplay = struct {
+    job: certification.Job,
+    evidence: []const u8,
+
+    fn read(a: std.mem.Allocator, site: *Site, job: certification.Job) !RecordedReplay {
+        const bytes = try site.owner().evidence(a, job.key) orelse return error.MissingEvidence;
+        try std.testing.expectEqual(job.bytes, bytes.len);
+        try std.testing.expectEqual(.publication, job.outcome);
+        return .{ .job = job, .evidence = bytes };
+    }
+};
+
+const TransferKeys = struct {
+    local: RecordedReplay,
+    moved: RecordedReplay,
+
+    fn pending(self: TransferKeys, a: std.mem.Allocator, site: *Site) !void {
+        const owner = site.owner();
+        const jobs = try owner.jobs(a);
+        try std.testing.expectEqual(2, jobs.len);
+        for ([_]RecordedReplay{ self.local, self.moved }) |before| {
+            const job = for (jobs) |job| {
+                if (job.obligation == before.job.obligation) break job;
+            } else return error.MissingReplay;
+            try std.testing.expectEqual(before.job, job);
+            const retained = try RecordedReplay.read(a, site, job);
+            try std.testing.expectEqualSlices(u8, before.evidence, retained.evidence);
+        }
+        const job = self.moved.job;
+        const balance = try owner.ledger(job.task);
+        try std.testing.expectEqual(job.key, balance.outstanding);
+        try std.testing.expectEqual(job.estimate, balance.reserved);
+        try std.testing.expectEqual(0, balance.spent);
+        const exposure = (try owner.exposure(job.subject(), job.pair.toPair())).?;
+        try std.testing.expectEqual(2, exposure.unchecked);
+        try std.testing.expectEqual(1, exposure.inherited);
+    }
+
+    fn settle(self: TransferKeys, a: std.mem.Allocator, site: *Site) !void {
+        try self.pending(a, site);
+        const owner = site.owner();
+        const job = self.moved.job;
+        const local = self.local.job;
+        const pair = job.pair.toPair();
+        const balance = try owner.ledger(job.task);
+        owner.frozen = std.time.ns_per_s;
+        try std.testing.expect(try site.service.certify());
+        try std.testing.expectEqual(job, try base.onlyJob(owner));
+        try std.testing.expectEqual(null, try owner.evidence(a, local.key));
+        const retained = (try owner.evidence(a, job.key)).?;
+        try std.testing.expectEqualSlices(u8, self.moved.evidence, retained);
+        try std.testing.expectEqual(balance, try owner.ledger(job.task));
+        if (!Wire.eql(local.task, job.task)) {
+            const row = (try owner.exposure(local.subject(), pair)).?;
+            try std.testing.expectEqual(0, row.unchecked);
+        }
+        for (0..5) |_| {
+            owner.frozen = owner.now() + 20 * std.time.ns_per_s;
+            _ = try base.drain(&site.service);
+            if ((try owner.ledger(job.task)).outstanding.empty()) break;
+        } else return error.ReplayDidNotFinish;
+        const settled = try owner.ledger(job.task);
+        try std.testing.expectEqual(0, settled.reserved);
+        try std.testing.expect(settled.spent > 0 and settled.spent <= settled.earned);
+        try std.testing.expectEqual(0, (try owner.jobs(a)).len);
+        try std.testing.expectEqual(null, try owner.evidence(a, job.key));
+        const state = try owner.pairState(pair);
+        try std.testing.expectEqual(2, state.agreements);
+        try std.testing.expectEqual(1, state.compared_publications);
+        try std.testing.expectEqual(1, state.selected);
+        const left = (try owner.exposure(job.subject(), pair)).?;
+        try std.testing.expectEqual(1, left.unchecked);
+        try std.testing.expectEqual(1, left.inherited);
+        try std.testing.expectEqual(local.revision, left.first);
+        try std.testing.expectEqual(left.first, left.last);
+    }
+};
+
+fn receiveBeforePublication(fixture: *Fixture, collide: bool) !void {
+    const a = fixture.arena.allocator();
+    const target = try identity(fixture, "away");
+    {
+        var source: Site = undefined;
+        try source.open(fixture, "home", false);
+        defer source.close(fixture);
+        try base.warm(&source.service, fixture.parent, certification.probation);
+        _ = try base.drain(&source.service);
+    }
+    var placed: Placed = undefined;
+    var moved: RecordedReplay = undefined;
+    const offered = offered: {
+        var source: Site = undefined;
+        try source.open(fixture, "home", false);
+        defer source.close(fixture);
+        const before = try queued(&source);
+        moved = try RecordedReplay.read(a, &source, before.job);
+        try placed.configure(&source, target, before.task);
+        break :offered try offer(fixture, &source, before.task, "moving.bundle");
+    };
+    var keys: TransferKeys = undefined;
+    {
+        var receiver: Site = undefined;
+        try receiver.open(fixture, "away", false);
+        defer receiver.close(fixture);
+        try accept(fixture, &placed, &receiver, offered);
+        const owner = receiver.owner();
+        try std.testing.expectEqual(moved.job, try base.onlyJob(owner));
+        const next = receiver.namespace.attempt_keys.issued + 1;
+        try std.testing.expectEqual(next, moved.job.key.sequence);
+        const task = try base.submit(&receiver.service, a, "local", base.text("local"));
+        try std.testing.expect(!Wire.eql(task, moved.job.task));
+        const jobs = try owner.jobs(a);
+        const job = for (jobs) |job| {
+            if (Wire.eql(job.task, task)) break job;
+        } else return error.MissingProbation;
+        try std.testing.expectEqual(.probation, job.obligation);
+        try std.testing.expectEqual(moved.job.key.sequence, job.key.sequence);
+        try std.testing.expectEqual(collide, moved.job.key.issuer == job.key.issuer);
+        keys = .{ .local = try RecordedReplay.read(a, &receiver, job), .moved = moved };
+        try keys.pending(a, &receiver);
+    }
+    var reopened: Site = undefined;
+    try reopen(fixture, &reopened, "away", &placed.destination_config);
+    defer reopened.close(fixture);
+    try keys.settle(a, &reopened);
+}
+
+fn returnAfterPublication(fixture: *Fixture, collide: bool) !void {
+    const a = fixture.arena.allocator();
+    _ = try identity(fixture, "home");
+    var route: Route = undefined;
+    const task = try route.start(fixture);
+    defer route.close();
+    const origin = try route.at(0);
+    const local = try RecordedReplay.read(a, origin, try base.onlyJob(origin.owner()));
+    try std.testing.expectEqual(.probation, local.job.obligation);
+    try std.testing.expectEqual(task, local.job.task);
+    const outbound = try route.propose(0, 1, task, 1);
+    const decision = try route.receive(0, 1, outbound, 1);
+    const away = try route.at(1);
+    try base.warm(&away.service, fixture.parent, certification.probation);
+    _ = try base.drain(&away.service);
+    const departed = try route.at(0);
+    try departed.service.placementApplyDecision(a, .{ .task = task }, decision);
+    const source = try route.at(1);
+    try std.testing.expectEqual(local.job.key.sequence, source.namespace.attempt_keys.issued + 1);
+    const job = try base.enqueueTaskSteps(&source.namespace, &source.service, .{ .task = task });
+    try std.testing.expectEqual(local.job.key.sequence, job.key.sequence);
+    try std.testing.expectEqual(collide, local.job.key.issuer == job.key.issuer);
+    try std.testing.expect(job.revision != local.job.revision);
+    const keys: TransferKeys = .{
+        .local = local,
+        .moved = try RecordedReplay.read(a, source, job),
+    };
+    const inbound = try route.propose(1, 0, task, 2);
+    const receiver = try route.at(0);
+    try std.testing.expectEqual(local.job, try base.onlyJob(receiver.owner()));
+    const accepted = try route.receive(1, 0, inbound, 2);
+    try keys.pending(a, receiver);
+    const sender = try route.at(1);
+    try sender.service.placementApplyDecision(a, .{ .task = task }, accepted);
+    try keys.settle(a, try route.at(0));
+}
+
+fn checkTransferKeys(receive_first: bool, collide: bool) !void {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const home = try seedReplaySite(&fixture, "home", 0x20);
+    const away = if (collide)
+        try seedReplaySite(&fixture, "away", 0x21)
+    else
+        try seedReplaySite(&fixture, "away", 0x22);
+    try std.testing.expect(!Wire.eql(home, away));
+    const first = std.mem.readInt(u64, home[0..8], .little) | 1;
+    const second = std.mem.readInt(u64, away[0..8], .little) | 1;
+    try std.testing.expectEqual(collide, first == second);
+    if (receive_first) return receiveBeforePublication(&fixture, collide);
+    return returnAfterPublication(&fixture, collide);
+}
+
+test "native_certification. separate sites may have equal namespace bytes" {
+    for ([_]bool{ false, true }) |receive_first| {
+        var fixture: Fixture = undefined;
+        try fixture.init(std.testing.allocator, &.{});
+        defer fixture.deinit();
+        const home = try seedReplaySite(&fixture, "home", 0x20);
+        const away = try seedReplaySite(&fixture, "away", 0x20);
+        try std.testing.expectEqual(home, away);
+        if (receive_first) {
+            try receiveBeforePublication(&fixture, true);
+        } else {
+            try returnAfterPublication(&fixture, true);
+        }
+    }
+}
+
+test "native_certification. a local publication after transfer keeps independent replay keys" {
+    try checkTransferKeys(true, false);
+    try checkTransferKeys(true, true);
+}
+
+test "native_certification. a returning replay keeps the home publication at the same wire key" {
+    try checkTransferKeys(false, false);
+    try checkTransferKeys(false, true);
+}
+
 fn resumeTransferred(
     fixture: *Fixture,
     placed: *Placed,
@@ -1813,11 +2037,20 @@ test "native_certification. service credit near u64 saturation preserves exact a
 }
 
 test "native_certification. a moved job sharing a running local slice's sequence still freezes" {
+    try freezeBesideRunning(false);
+    try freezeBesideRunning(true);
+}
+
+fn freezeBesideRunning(collide: bool) !void {
     const a = std.testing.allocator;
     var fixture: Fixture = undefined;
     try fixture.init(a, &.{});
     defer fixture.deinit();
     var placed: Placed = undefined;
+    if (collide) {
+        _ = try seedReplaySite(&fixture, "adaptive-source", 0x20);
+        _ = try seedReplaySite(&fixture, "adaptive-destination", 0x21);
+    }
     _ = try identity(&fixture, "adaptive-source");
     const frozen = try freezeQueued(&fixture, &placed, 1 << 12);
     const moved = frozen.before.job;
@@ -1844,14 +2077,16 @@ test "native_certification. a moved job sharing a running local slice's sequence
     const credit = 1500 * std.time.ns_per_ms;
     const running = try base.selectSteps(&destination.namespace, service, selected, credit);
     try std.testing.expectEqual(moved.key.sequence, running.sequence);
-    try std.testing.expect(moved.key.issuer != running.issuer);
+    try std.testing.expectEqual(collide, moved.key.issuer == running.issuer);
+    try std.testing.expect(!Wire.eql(moved.key, running));
     var session = try native.Session(base.Types).init(service);
     defer expectCleanup(session.deinit());
     base.VerifyHold.arm();
     defer base.VerifyHold.disarm();
     try std.testing.expect(try service.certify());
     try base.VerifyHold.reached();
-    try std.testing.expect(destination.namespace.replay_active.holds(.of(running)));
+    try std.testing.expect(destination.namespace.replay_active.holds(running));
+    try std.testing.expect(!destination.namespace.replay_active.holds(moved.key));
     try destination.namespace.store.begin();
     try owner.setBudgetAuthority(task, epoch, true);
     try destination.namespace.commit("test.return-moved");
@@ -1905,7 +2140,7 @@ test "native_certification. a transferred account keeps sampling at the counter 
     const key = try owner.adaptive(.{ .task = task }, any_pair, 1, owner.now()) orelse
         return error.NoSelection;
     const next = try owner.ledger(task);
-    try std.testing.expectEqual(certification.Id.of(key), next.outstanding);
+    try std.testing.expectEqual(key, next.outstanding);
     try std.testing.expectEqual(1, next.reserved);
     try std.testing.expectEqual(max, next.opportunities);
     try std.testing.expectEqual(max, next.selections);
@@ -1994,7 +2229,7 @@ test "native_certification. placement carries a selection made before settlement
     try accept(&fixture, &placed, &destination, offered);
     const owner = destination.owner();
     const selected = (try owner.selection(task)).?;
-    try std.testing.expectEqual(certification.Id.of(choice), selected.key);
+    try std.testing.expectEqual(choice, selected.key);
     try std.testing.expectEqual(10, (try owner.ledger(task)).reserved);
     const subject: certification.Subject = .{ .task = task };
     try destination.namespace.store.begin();
@@ -2008,7 +2243,7 @@ test "native_certification. placement carries a selection made before settlement
         if (try owner.adaptive(subject, any_pair, 1, owner.now())) |key| break key;
     } else return error.CarriedSelectionHeld;
     const replaced = try owner.ledger(task);
-    try std.testing.expectEqual(certification.Id.of(next), replaced.outstanding);
+    try std.testing.expectEqual(next, replaced.outstanding);
     try std.testing.expectEqual(1, replaced.reserved);
     try std.testing.expectEqual(0, replaced.spent);
     try std.testing.expectEqual(replaced.outstanding, (try owner.selection(task)).?.key);
@@ -2040,8 +2275,7 @@ fn selectedWork(
     owner.frozen = owner.now() + 100 * std.time.ns_per_s;
     const parked = try base.parkStartedWorkspaceTurn(&source.service, a, started);
     const selected = (try owner.selection(task)) orelse return error.MissingSelection;
-    try std.testing.expectEqual(parked.attempt.sequence, selected.key.sequence);
-    try std.testing.expectEqual(parked.attempt.issuer, selected.key.issuer);
+    try std.testing.expectEqual(parked.attempt.key, selected.key);
     return .{
         .subject = .{ .task = task, .work = started.work },
         .key = selected.key,
@@ -2281,10 +2515,7 @@ test "native_certification. moved work forfeits on deterministic refusal at unch
         settled_state.execution_revision,
     );
     try std.testing.expectEqual(
-        p.ObservedAttempt{ .open = .{
-            .issuer = moving.key.issuer,
-            .sequence = moving.key.sequence,
-        } },
+        p.ObservedAttempt{ .open = moving.key },
         transient_state.observed_attempt,
     );
     try std.testing.expectEqual(p.ObservedAttempt.none, settled_state.observed_attempt);
@@ -2521,7 +2752,7 @@ fn refusedPrivateStage(sliced: bool) !void {
         try std.testing.expect(root.attemptOpen());
         const key = root.custodyKey() orelse return error.MissingCaptureKey;
         try std.testing.expectEqual(owner.keyIssuer(), key.issuer);
-        break :blk .of(key);
+        break :blk key;
     } else null;
     const refusals = native.evaluator.kosmosRefusals();
     defer refusals.* = .{};
@@ -2940,7 +3171,7 @@ fn movedSelection(legs: u8, warm: bool, replace: bool) !void {
         const unfunded = std.math.maxInt(u64);
         try std.testing.expectEqual(null, try owner.adaptive(subject, pair, unfunded, owner.now()));
     }
-    try std.testing.expectEqual(certification.Id.of(key), (try owner.selection(task)).?.key);
+    try std.testing.expectEqual(key, (try owner.selection(task)).?.key);
     try std.testing.expectEqual(reserve, (try owner.ledger(task)).reserved);
     if (replace) {
         const previous = key;
@@ -2960,7 +3191,7 @@ fn movedSelection(legs: u8, warm: bool, replace: bool) !void {
     try home.namespace.commit("test.pending-selection");
     const jobs = try owner.jobs(a);
     const job = for (jobs) |job| {
-        if (job.key.issuer == key.issuer and job.key.sequence == key.sequence) break job;
+        if (Wire.eql(job.key, key)) break job;
     } else return error.MissingSettledSelection;
     try std.testing.expectEqual(.adaptive, job.obligation);
     try std.testing.expectEqual(reserve, job.estimate);

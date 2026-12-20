@@ -380,7 +380,7 @@ fn omitArchiveFact(
         a,
         bytes[start..][0..manifest_length],
     );
-    try std.testing.expectEqual(7, decoded.value.version);
+    try std.testing.expectEqual(8, decoded.value.version);
     var archive = decoded.value;
     const Reference = @TypeOf(archive.task);
     const Blob = struct { reference: Reference, bytes: []const u8 };
@@ -680,7 +680,7 @@ fn omitIncrementEvidence(
         bytes[start..][0..manifest_length],
     );
     defer decoded.deinit();
-    try std.testing.expectEqual(7, decoded.value.version);
+    try std.testing.expectEqual(8, decoded.value.version);
     var archive = decoded.value;
     var removed: std.ArrayList([32]u8) = .empty;
     for ([_][]const u8{ "increment:20", "raw-response:21" }) |raw| {
@@ -6857,12 +6857,12 @@ fn namespaceAuditBytes(fixture: *FairSchedulingFixture) ![32]u8 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     for ([_][]const u8{
         "owner.lock",
-        "identity.36",
+        std.fmt.comptimePrint("identity.{d}", .{native.testing.state_format}),
         "state.sqlite",
         "state.sqlite-journal",
         "seal",
         "state.sqlite-wal",
-        "creating.36",
+        std.fmt.comptimePrint("creating.{d}", .{native.testing.state_format}),
     }) |name| {
         hash.update(name);
         const path = try std.fmt.allocPrint(fixture.frame, "{s}/{s}", .{ fixture.path, name });
@@ -12839,9 +12839,10 @@ test "executor origin follows the image and the runtime" {
     }
 }
 
-const OutwardCut = struct { checkpoint: [32]u8, outcome: [32]u8 };
+const OutwardCut = struct { checkpoint: [32]u8, outcome: [32]u8, revision: u64 };
 
 const ExecutorOutward = struct {
+    refused_revision: u64,
     admitted: OutwardCut,
     retained: kosmos.Capsule.Envelope,
     retained_control: protocol.Control,
@@ -12928,6 +12929,7 @@ fn executorOutward(a: std.mem.Allocator, selected: evaluator.Realization) !Execu
     result.prepared = try kosmos.Diagnostics.realization(host, probe);
     try host.releaseResident(probe);
     try host.releasePrepared(prepared);
+    result.refused_revision = try refusedOutward(a, roots);
     const capsule = try retainedOutward(a, roots, &result);
     const restored = try roots.restore(
         std.testing.allocator,
@@ -12940,6 +12942,8 @@ fn executorOutward(a: std.mem.Allocator, selected: evaluator.Realization) !Execu
         .reference,
     );
     defer retireOutward(restored);
+    const revision = result.retained.record.outer_revision;
+    try std.testing.expectEqual(revision, try restored.outerRevision());
     result.restored = try steppedOutward(a, restored);
     const realized = try roots.start(std.testing.allocator, @splat(2), .{
         .initial_args = &.{ 1, 42 },
@@ -12960,6 +12964,25 @@ fn executorOutward(a: std.mem.Allocator, selected: evaluator.Realization) !Execu
     return result;
 }
 
+fn refusedOutward(a: std.mem.Allocator, roots: *evaluator.Roots) !u64 {
+    const root = try roots.start(std.testing.allocator, @splat(1), .{
+        .initial_args = &.{ 1, 42 },
+    }, .reference);
+    defer retireOutward(root);
+    const turn: evaluator.Request = .{ .control = .none, .quantum = 1 };
+    _ = try root.complete(a, turn);
+    const published = try root.outerRevision();
+    try root.begin(turn);
+    try std.testing.expectEqual(published, try root.outerRevision());
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .site = .publish, .times = 1 };
+    defer evaluator.kosmos_refusals = .{};
+    try std.testing.expectError(error.Busy, root.step(a));
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    const refused = try root.outerRevision();
+    try std.testing.expectEqual(published, refused);
+    return refused;
+}
+
 fn retainedOutward(
     a: std.mem.Allocator,
     roots: *evaluator.Roots,
@@ -12974,6 +12997,7 @@ fn retainedOutward(
     const suspension = try (try root.retainTurn(a, outward_provenance)).value();
     defer suspension.deinit(a);
     result.retained = try outwardCapsule(a, suspension.capsule);
+    try std.testing.expectEqual(result.retained.record.outer_revision, try root.outerRevision());
     result.retained_control = suspension.control;
     result.retained_quantum = suspension.quantum;
     const capsule = try a.dupe(u8, suspension.capsule);
@@ -13033,6 +13057,7 @@ fn completedOutward(
     return .{
         .checkpoint = outwardDigest(turned.checkpoint),
         .outcome = outwardDigest(turned.outcome),
+        .revision = try root.outerRevision(),
     };
 }
 
@@ -13042,6 +13067,7 @@ fn steppedOutward(a: std.mem.Allocator, root: *evaluator.Root) !OutwardCut {
         return .{
             .checkpoint = outwardDigest(turned.checkpoint),
             .outcome = outwardDigest(turned.outcome),
+            .revision = try root.outerRevision(),
         };
     }
     return error.UnfinishedTurn;
@@ -13601,10 +13627,7 @@ test "a retained root turn on a fenced pair restarts from its checkpoint" {
     const settled = try owner.pairState(pair);
     try std.testing.expectEqual(fenced.ordinal, settled.ordinal);
     try std.testing.expectEqual(fenced.publications, settled.publications);
-    const key: native.certification.Id = .{
-        .issuer = attempt.issuer,
-        .sequence = attempt.sequence,
-    };
+    const key: native.certification.Id = attempt.key;
     if (try owner.selection(id)) |chosen| try std.testing.expect(!contracts.eql(chosen.key, key));
     const jobs = try owner.jobs(frame);
     for (jobs) |job| try std.testing.expect(!contracts.eql(job.key, key));
@@ -13781,7 +13804,7 @@ fn heldAttempt(fixture: *ControllerMicroprogressFixture, id: [16]u8) !HeldAttemp
     const pair: native.certification.Pair =
         .{ .artifact = attempt.artifact, .compiler = attempt.compiler, .code = attempt.code };
     return .{
-        .key = .{ .issuer = attempt.issuer, .sequence = attempt.sequence },
+        .key = attempt.key,
         .pair = pair,
         .before = try fixture.service.certifier.?.pairState(pair),
     };
@@ -13864,8 +13887,7 @@ test "root cut refusal: a blocked transient turn resumes under its key after a r
     try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
     try std.testing.expectEqual(null, fixture.service.active);
     const parked = (try rootRow(&fixture.namespace, fixture.frame, id)).pending.?.attempt.?;
-    try std.testing.expectEqual(held.key.issuer, parked.issuer);
-    try std.testing.expectEqual(held.key.sequence, parked.sequence);
+    try std.testing.expectEqual(held.key, parked.key);
     try expectUnsettled(&fixture, held);
     try restartOwner(&fixture);
     try expectUnsettled(&fixture, held);
@@ -14032,8 +14054,7 @@ test "root cut refusal: a transient refusal at the restore's adopt retries under
     try std.testing.expectEqual(.transient, cut.class.?);
     try std.testing.expectEqualStrings("Busy", try cut.@"error".text());
     const parked = (try rootRow(&fixture.namespace, fixture.frame, id)).pending.?.attempt.?;
-    try std.testing.expectEqual(held.key.issuer, parked.issuer);
-    try std.testing.expectEqual(held.key.sequence, parked.sequence);
+    try std.testing.expectEqual(held.key, parked.key);
     try expectUnsettled(&fixture, held);
     const settled = try settleRefusal(&fixture, id);
     try std.testing.expectEqual(null, settled.blocker);
@@ -14126,6 +14147,42 @@ test "root cut refusal: a fault at the refusal's commit leaves the refused attem
     try std.testing.expectEqual(1, keyed);
 }
 
+test "root cut refusal: a prior publication leaves the same unhanded stamp across executors" {
+    var reference: ?u64 = null;
+    for ([_]evaluator.Realization{ .core, .direct, .lockstep }) |selected| {
+        var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+        defer fixture.deinit();
+        defer clearInjections();
+        try fixture.initImageWithLength(law_image_length);
+        try fixture.initApplication();
+        try fixture.initPaths();
+        fixture.launch.selection = selected;
+        try fixture.initOwner();
+        const frame = fixture.frame;
+        const service = &fixture.service;
+        const id = (try service.submit(frame, "prior-publication", 10)).receipt.task;
+        try std.testing.expectEqual(.progressed, try service.pump(frame));
+        const active = service.active orelse return error.MissingRoot;
+        try std.testing.expectEqual(1, active.execution_revision);
+        try std.testing.expectEqual(null, active.root_control);
+        const witness = fixture.launch.witness();
+        try std.testing.expectEqual(selected, try witness.rootRealization(active.driver.root));
+        const position = try active.driver.root.outerRevision();
+        evaluator.kosmos_refusals = .{ .err = error.Busy, .site = .publish, .times = 1 };
+        try std.testing.expectEqual(.progressed, try service.pump(frame));
+        try std.testing.expectEqual(1, injectedFired());
+        const row = try rootRow(&fixture.namespace, frame, id);
+        try std.testing.expectEqual(1, row.execution_revision);
+        try std.testing.expectEqual(null, row.pending);
+        try std.testing.expectEqual(.transient, row.cut.?.class.?);
+        const stamp = row.cut.?.at.?;
+        try std.testing.expectEqual(null, stamp.capsule);
+        try std.testing.expectEqual(position, stamp.revision);
+        if (reference) |expected| try std.testing.expectEqual(expected, stamp.revision);
+        reference = stamp.revision;
+    }
+}
+
 test "root cut refusal: a fresh program turn restarts from its checkpoint under a new key" {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
@@ -14194,7 +14251,7 @@ test "root cut refusal: a cancel abandons the turn and runs from its checkpoint"
     try std.testing.expect(row.pending == null and row.cut == null);
     const owner = fixture.service.certifier.?;
     const key: native.certification.Id =
-        .{ .issuer = attempt.issuer, .sequence = attempt.sequence };
+        attempt.key;
     for (0..4096) |_| {
         if (try fixture.service.pump(frame) == .idle) break;
     } else return error.TurnNotSettled;
@@ -15317,7 +15374,7 @@ fn tm1AdaptiveSlot(
     const chosen = try owner.selection(id) orelse return error.NoAdaptiveSelection;
     try std.testing.expect(contracts.eql(chosen.key, held.key));
     try fixture.namespace.barrier();
-    const custody: [2]u64 = .{ held.key.issuer, held.key.sequence };
+    const custody = held.key;
     const mapped = fixture.namespace.custody.contains(custody);
     try std.testing.expectEqual(lifetime == .retained, mapped);
     return .{ id, held };
@@ -15328,7 +15385,7 @@ fn tm1ExpectTaken(fixture: *ControllerMicroprogressFixture, id: [16]u8, held: He
     if (try owner.selection(id)) |chosen|
         try std.testing.expect(!contracts.eql(chosen.key, held.key));
     try std.testing.expect(!contracts.eql((try owner.ledger(id)).outstanding, held.key));
-    const custody: [2]u64 = .{ held.key.issuer, held.key.sequence };
+    const custody = held.key;
     try std.testing.expect(!fixture.namespace.custody.contains(custody));
     try workspace_test_support.expectKeyLinearity(&fixture.service, fixture.frame);
 }
@@ -15369,7 +15426,7 @@ test "root cut refusal: T-M1 a root's slot key dropped in process has its select
     } else return error.FaultNotReached;
     try std.testing.expectEqual(1, injectedFired());
     try std.testing.expect(!fixture.namespace.store.fenced);
-    const custody: [2]u64 = .{ held.key.issuer, held.key.sequence };
+    const custody = held.key;
     try std.testing.expect(!fixture.namespace.custody.contains(custody));
     const Lifecycle = native.testing.lifecycle.Operations(FairTypes, @TypeOf(fixture.service));
     try std.testing.expect(!try Lifecycle.retainActive(&fixture.service, fixture.frame));
@@ -15812,8 +15869,7 @@ fn s6bRootCut(
 
 fn s6bExpectParked(fixture: *ControllerMicroprogressFixture, id: [16]u8, held: HeldAttempt) !void {
     const parked = (try rootRow(&fixture.namespace, fixture.frame, id)).pending.?.attempt.?;
-    try std.testing.expectEqual(held.key.issuer, parked.issuer);
-    try std.testing.expectEqual(held.key.sequence, parked.sequence);
+    try std.testing.expectEqual(held.key, parked.key);
 }
 
 test "root cut refusal: a fence after a failed settle records no refusal and parks the key" {
@@ -16590,6 +16646,38 @@ test "T-m6 root a lift after a later-lifetime capsule above the stamp passes the
     try std.testing.expectEqual(null, try walk.admitted(last, lifted, true));
 }
 
+test "T-m6 root a refused publication stamps the restart floor before the next turn" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try s6bOwner(&fixture);
+    const service = &fixture.service;
+    const frame = fixture.frame;
+    const id = (try service.submit(frame, "refused-restart", 10)).receipt.task;
+    try handRoot(&fixture, id);
+    try std.testing.expectEqual(.progressed, try service.pump(frame));
+    const Lifecycle = native.testing.lifecycle.Operations(FairTypes, @TypeOf(service.*));
+    try Lifecycle.release(service, frame, .retire);
+    try s6bFencePending(&fixture, id);
+    const root = try s6bOpenedRoot(&fixture, id);
+    const restarted = try rootRow(&fixture.namespace, frame, id);
+    try std.testing.expectEqual(null, restarted.pending);
+    try std.testing.expectEqual(null, restarted.cut);
+    const floor = restarted.floor.?;
+    try std.testing.expect(floor > 1);
+    try std.testing.expectEqual(floor, try root.outerRevision());
+    evaluator.refusals = .{ .cause = .producer, .times = 1 };
+    _ = try service.pump(frame);
+    try std.testing.expectEqual(1, evaluator.refusals.fired);
+    const refused = try rootRow(&fixture.namespace, frame, id);
+    try std.testing.expectEqual(restarted.execution_revision, refused.execution_revision);
+    try std.testing.expectEqual(null, refused.pending);
+    const stamp = refused.cut.?.at.?;
+    try std.testing.expectEqual(null, stamp.capsule);
+    try std.testing.expectEqual(floor, stamp.revision);
+    try service.validateWorkspace(frame, id);
+}
+
 test "T-m6 root a fenced restart floors the next lifetime across a discarded driver" {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
@@ -17073,7 +17161,7 @@ pub var s6c_step_b: struct {
     fired: u32 = 0,
     seen: u32 = 0,
     namespace: ?*native.Namespace = null,
-    key: ?[2]u64 = null,
+    key: ?native.certification.Key = null,
     mapped: bool = false,
     arrived: bool = false,
 } = .{};
@@ -17100,8 +17188,7 @@ pub fn s6cFailStepB(_: *@FieldType(native.Namespace, "store"), transition: []con
     if (held.namespace) |namespace| if (held.key) |key| {
         held.mapped = namespace.custody.contains(key);
         for (namespace.refusals.entries.items) |pending| {
-            const id: [2]u64 = .{ pending.key.issuer, pending.key.sequence };
-            held.arrived = held.arrived or std.mem.eql(u64, &id, &key);
+            held.arrived = held.arrived or contracts.eql(pending.key, key);
         }
     };
     if (!held.armed) return;
@@ -17262,7 +17349,7 @@ fn s6cOmitted(fixture: *ControllerMicroprogressFixture, id: [16]u8) !S6cOmitted 
         found.rows += 1;
         found.bytes = row.bytes;
         found.outcome = row.outcome;
-        found.key = row.key.toKey();
+        found.key = row.key;
         found.pair = row.pair.toPair();
     }
     return found;
@@ -17417,7 +17504,7 @@ fn s6cDropCase(case: S6cDrop, home: evaluator.Realization) !void {
             try std.testing.expectEqual(.publication_refused, settled.blocker.?);
             try std.testing.expectEqual(1, omitted.rows);
             try std.testing.expectEqual(.refusal, omitted.outcome.?);
-            const key = dropped.key orelse held.?.key.toKey();
+            const key = dropped.key orelse held.?.key;
             try std.testing.expect(contracts.eql(key, omitted.key.?));
             if (case == .fenced_paired_refusal)
                 try s6cCheckFencedRefusal(&fixture, id, dropped.pair.?);
@@ -17432,7 +17519,7 @@ fn s6cDropCase(case: S6cDrop, home: evaluator.Realization) !void {
             try std.testing.expectEqual(1, settled.execution_revision);
             try std.testing.expectEqual(1, omitted.rows);
             try std.testing.expectEqual(.publication, omitted.outcome.?);
-            const key = dropped.key orelse held.?.key.toKey();
+            const key = dropped.key orelse held.?.key;
             try std.testing.expect(contracts.eql(key, omitted.key.?));
             if (case == .fenced_paired_publish or case == .fenced_paired_transient)
                 try fixture.service.validateWorkspace(fixture.frame, id);

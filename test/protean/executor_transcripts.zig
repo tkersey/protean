@@ -527,7 +527,15 @@ const Run = struct {
         errdefer self.dispose(ops.len) catch |err| {
             std.debug.panic("walk root disposal failed: {s}", .{@errorName(err)});
         };
-        for (ops, 0..) |op, index| try self.apply(index, op);
+        for (ops, 0..) |op, index| {
+            try self.apply(index, op);
+            if (self.mode != .plain) continue;
+            const root = self.root orelse continue;
+            var buffer: [48]u8 = undefined;
+            const revision = try root.outerRevision();
+            const text = try std.fmt.bufPrint(&buffer, "outerRevision={d}", .{revision});
+            try self.transcript.text(self.a, index, text);
+        }
         try self.dispose(ops.len);
     }
 
@@ -1380,17 +1388,21 @@ test "executor transcripts agree on the restart floor before the first advance" 
             floor,
         );
         defer discardFlooredRoot(root);
+        try std.testing.expectEqual(floor, try root.outerRevision());
         const parked = try root.parkCapsule(scratch, provenance);
         const checkpoint = try kosmos.Capsule.read(scratch, parked);
         try std.testing.expect(checkpoint.record.outer_revision >= floor);
+        try std.testing.expectEqual(checkpoint.record.outer_revision, try root.outerRevision());
         evaluator.kosmos_refusals = .{ .err = error.Busy, .site = .publish, .times = 1 };
         defer evaluator.kosmos_refusals = .{};
         try std.testing.expectError(error.Busy, root.complete(scratch, req(.none, 0).value()));
         try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+        try std.testing.expectEqual(floor, try root.outerRevision());
         const pending = try retainedTurn(root, scratch, provenance);
         defer pending.deinit(scratch);
         const advanced = try kosmos.Capsule.read(scratch, pending.capsule);
         try std.testing.expect(advanced.record.outer_revision > checkpoint.record.outer_revision);
+        try std.testing.expectEqual(advanced.record.outer_revision, try root.outerRevision());
     }
 }
 

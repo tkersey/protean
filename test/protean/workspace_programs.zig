@@ -21065,7 +21065,7 @@ const BootResume = struct {
             return error.UnsealedControllerBoot;
         defer saved.deinit();
         try std.testing.expectEqual(
-            native.certification.Id.of(candidate.attempt.?.key),
+            candidate.attempt.?.key,
             saved.value.key.?,
         );
         compared = saved.value.key;
@@ -23321,7 +23321,7 @@ const ResidualRetry = struct {
         candidate: native.certification.Certified,
     ) anyerror!void {
         if (!contracts.eql(subject.work, residual)) return;
-        compared = native.certification.Id.of(candidate.attempt.?.key);
+        compared = candidate.attempt.?.key;
         comparisons += 1;
     }
 };
@@ -26681,8 +26681,7 @@ fn s6eResidualFence(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !voi
     const kept = try reconstructionRecord(Residual, fixture, frame, kind, id);
     const still = (kept.outer_operation orelse return error.TurnLost).attempt orelse
         return error.AttemptLost;
-    try std.testing.expectEqual(attempt.issuer, still.issuer);
-    try std.testing.expectEqual(attempt.sequence, still.sequence);
+    try std.testing.expectEqual(attempt.key, still.key);
     const unsettled = try fixture.service.certifier.?.pairState(pair);
     try std.testing.expectEqual(before.refusals, unsettled.refusals);
     try std.testing.expectEqual(before.ordinal, unsettled.ordinal);
@@ -28965,8 +28964,7 @@ fn replayWorkRestart(fixture: anytype, advance: bool, drop: bool, fence: bool, c
     if (drop) {
         const report = (current.omission orelse return error.LostOmission).dropped orelse
             return error.LostDroppedKey;
-        try std.testing.expectEqual(armed.issuer, report.key.issuer);
-        try std.testing.expectEqual(armed.sequence, report.key.sequence);
+        try std.testing.expectEqual(armed.key, report.key);
         try std.testing.expectEqualDeep(prior.omission.?.dropped, current.omission.?.dropped);
         try std.testing.expectEqualDeep(prior.omission.?.pair, current.omission.?.pair);
     }

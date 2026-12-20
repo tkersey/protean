@@ -444,10 +444,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             work: @import("../workspace_state.zig").Work,
         ) !@import("../placement.zig").ObservedAttempt {
             if (work.outer_operation) |pending| if (pending.attempt) |attempt|
-                return .{ .open = .{ .issuer = attempt.issuer, .sequence = attempt.sequence } };
+                return .{ .open = attempt.key };
             if (work.guard) |guard| if (guard.reference_operation) |pending|
                 if (pending.attempt) |attempt|
-                    return .{ .open = .{ .issuer = attempt.issuer, .sequence = attempt.sequence } };
+                    return .{ .open = attempt.key };
             const stages = @import("request_stage.zig");
             const publisher = stages.Publisher.of(.{
                 .task = subject.task,

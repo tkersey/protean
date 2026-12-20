@@ -663,7 +663,7 @@ fn clearSlots(settlement: ?evaluator.Settlement, work: *workspace.Work) void {
     for (certification.workSlots(work)) |slot| {
         const turn = slot orelse continue;
         const attempt = certification.turnAttempt(turn.*) orelse continue;
-        if (attempt.issuer == key.issuer and attempt.sequence == key.sequence)
+        if (contracts.eql(attempt.key, key))
             turn.* = settledTurn(turn.*);
     }
 }

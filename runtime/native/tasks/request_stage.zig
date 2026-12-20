@@ -202,7 +202,7 @@ pub const Stage = struct {
             .guest_work = value.guest_work,
             .segment = value.segment,
             .pair = .of(used.pair),
-            .key = if (used.evidence()) |attempt| .of(attempt.key) else null,
+            .key = if (used.evidence()) |attempt| attempt.key else null,
             .missing = used.missing,
             .record = .{ .bytes = if (used.evidence()) |attempt| attempt.record else &.{} },
         };
@@ -247,7 +247,7 @@ pub const Stage = struct {
         else
             null;
         return .{ .pair = pair, .attempt = if (self.key) |key| .{
-            .key = key.toKey(),
+            .key = key,
             .pair = pair,
             .record = @constCast(self.record.bytes),
         } else null, .executor = executor, .missing = self.missing };
@@ -376,7 +376,7 @@ pub fn stagedKey(a: std.mem.Allocator, store: *storage.Store, publisher: Publish
 fn retireStaged(owner: *cert.Owner, subject: cert.Subject, prior: ?cert.Id, kept: ?cert.Id) !void {
     const held = prior orelse return;
     if (contracts.eql(@as(?cert.Id, held), kept)) return;
-    try owner.retireAttempt(subject, held.toKey());
+    try owner.retireAttempt(subject, held);
 }
 
 pub fn retireStarts(

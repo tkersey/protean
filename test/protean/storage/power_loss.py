@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-NAMES = ("..", ".", "owner.lock", "creating.36", "identity.36", "state.sqlite",
+NAMES = ("..", ".", "owner.lock", "creating.37", "identity.37", "state.sqlite",
          "state.sqlite-journal", "state.sqlite-wal", "seal", "seal.next", "identity")
 HEADER = struct.Struct("<BBqI")
 FILE, WAL, SEAL = 5, 7, 8

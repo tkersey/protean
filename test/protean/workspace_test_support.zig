@@ -275,7 +275,7 @@ pub fn fixtureManifest(
         .native_host_contract = "unit-native-contract",
         .protocol = "agent-host/2.2",
         .client_mapping = "agent-client-values/1.1",
-        .state_format = "agent-native-state/36",
+        .state_format = "agent-native-state/37",
         .optimize = "debug",
         .program_sha256 = @as([]const u8, &image_hex),
         .program_identity = @as([]const u8, &identity_hex),
@@ -306,7 +306,7 @@ pub fn expectKeyLinearity(service: anytype, a: std.mem.Allocator) !void {
     defer a.free(slots);
     var keys = service.namespace.custody.keyIterator();
     while (keys.next()) |held| {
-        const key: native.certification.Key = .{ .issuer = held[0], .sequence = held[1] };
+        const key = held.*;
         const count = keyHolders(service, slots, key);
         if (!count.mapped) return error.UnheldCustody;
         if (count.holders != 1) return error.CustodyHolders;
@@ -390,6 +390,6 @@ fn slotKeysOf(
         else
             row.value.outer_operation;
         const attempt = (outer orelse continue).attempt orelse continue;
-        try keys.append(a, .{ .issuer = attempt.issuer, .sequence = attempt.sequence });
+        try keys.append(a, attempt.key);
     }
 }

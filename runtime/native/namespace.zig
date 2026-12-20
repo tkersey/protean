@@ -3,6 +3,7 @@
 //! rejected by its bound directory device/inode and OS principal.
 const std = @import("std");
 const contracts = @import("protean_contracts");
+const evaluator = @import("protean_evaluator");
 const durability = @import("durability.zig");
 const sqlite = @import("sqlite.zig");
 const journal = @import("store.zig");
@@ -407,8 +408,8 @@ pub const Namespace = struct {
     evicts_epoch: u64 = 0,
     attempt_keys: @import("certification.zig").AttemptKeys = .{},
     refusals: @import("certification.zig").Refusals = .{},
-    custody: std.AutoHashMapUnmanaged([2]u64, void) = .empty,
-    settled: std.ArrayList([2]u64) = .empty,
+    custody: std.AutoHashMapUnmanaged(evaluator.AttemptKey, void) = .empty,
+    settled: std.ArrayList(evaluator.AttemptKey) = .empty,
     settled_epoch: u64 = 0,
     outside: std.AutoHashMapUnmanaged(u64, durability.Device) = .empty,
     close_status: union(enum) { owned: ?anyerror, released: ?anyerror } = .{ .owned = null },
@@ -544,7 +545,7 @@ pub const Namespace = struct {
         self.store.send_gate.io = io;
         self.store.held_sends.seal = .{ .directory = dir, .lock = lock };
         if (!fresh) try HeldWitness.adopt(&self);
-        try self.recover(fresh);
+        try self.recover(io, fresh);
         return self;
     }
 
@@ -680,7 +681,7 @@ pub const Namespace = struct {
         try entry.value_ptr.stabilize(fd, if (local) witness else fd, .external);
     }
 
-    fn recover(self: *Namespace, fresh: bool) !void {
+    fn recover(self: *Namespace, io: std.Io, fresh: bool) !void {
         const dir = self.directory;
         try self.database.checkpoint();
         const wal = try openFile(dir, "state.sqlite-wal", c.O_RDWR);
@@ -702,7 +703,7 @@ pub const Namespace = struct {
         if (c.unlinkat(dir, creation_marker.ptr, 0) != 0 and std.c.errno(-1) != .NOENT)
             return error.StorageUnavailable;
         try self.stabilize(dir, self.lock, .removal);
-        try @import("certification.zig").AttemptKeys.claim(self);
+        try @import("certification.zig").AttemptKeys.claim(self, io);
         try self.store.confirmSealed(self.store.head);
     }
 
@@ -804,12 +805,7 @@ pub const Namespace = struct {
         self.pending_evicts.clearRetainingCapacity();
         if (self.settled_epoch == epoch) {
             for (self.settled.items) |id| {
-                if (self.custody.remove(id)) {
-                    @import("protean_evaluator").observeKey(.{
-                        .issuer = id[0],
-                        .sequence = id[1],
-                    }, .settle);
-                }
+                if (self.custody.remove(id)) evaluator.observeKey(id, .settle);
             }
         }
         self.settled.clearRetainingCapacity();
@@ -876,7 +872,7 @@ pub const Namespace = struct {
         self.staged_evicts.clearRetainingCapacity();
     }
 
-    pub fn settleCustody(self: *Namespace, id: [2]u64) !void {
+    pub fn settleCustody(self: *Namespace, id: evaluator.AttemptKey) !void {
         if (!self.custody.contains(id)) return;
         if (self.settled_epoch != self.store.transition_epoch) {
             self.settled.clearRetainingCapacity();
@@ -987,6 +983,8 @@ fn auditSnapshot(a: std.mem.Allocator, path: []const u8) ![32]u8 {
         creation_marker,
         "identity",
         "creating",
+        "identity.36",
+        "creating.36",
         "seal.next",
     }) |name| {
         hash.update(name);
@@ -1120,7 +1118,7 @@ test "namespace refuses retired identities and creation markers before modifying
     defer temporary.cleanup();
     var buffer: [4096]u8 = undefined;
     const length = try temporary.dir.realPath(io, &buffer);
-    for ([_]u32{ 22, 35 }) |version| {
+    for ([_]u32{ 22, 35, 36 }) |version| {
         const path = try std.fmt.allocPrint(a, "{s}/retired-{d}", .{ buffer[0..length], version });
         defer a.free(path);
         var owner = try Namespace.open(a, io, path);
@@ -1137,15 +1135,17 @@ test "namespace refuses retired identities and creation markers before modifying
             (try dir.createFile(io, "owner.lock", .{})).close(io);
             try expectRefusal(path, error.CorruptState);
         }
-        try dir.rename(identity_name, dir, "identity", io);
+        const retired: [:0]const u8 = if (version == 36) "identity.36" else "identity";
+        const marker: [:0]const u8 = if (version == 36) "creating.36" else "creating";
+        try dir.rename(identity_name, dir, retired, io);
         if (version == 22) {
             try createHotJournal(a, io, path);
             try std.testing.expect(try exists(dir.handle, "state.sqlite-journal"));
         } else try std.testing.expect(try exists(dir.handle, "state.sqlite-wal"));
         try expectRefusal(path, error.UnsupportedStateFormat);
-        try dir.deleteFile(io, "identity");
+        try dir.deleteFile(io, retired);
         (try dir.createFile(io, "owner.lock", .{})).close(io);
-        _ = c.close(try openFile(dir.handle, "creating", c.O_WRONLY | c.O_CREAT | c.O_EXCL));
+        _ = c.close(try openFile(dir.handle, marker, c.O_WRONLY | c.O_CREAT | c.O_EXCL));
         try expectRefusal(path, error.UnsupportedStateFormat);
     }
 }

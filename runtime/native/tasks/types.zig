@@ -622,13 +622,13 @@ pub const Resident = union(enum) {
             .work => |driver| driver.progressPair(),
         };
     }
-    pub fn custodyKey(self: Resident) ?kosmos.Diagnostics.Certification.Key {
+    pub fn custodyKey(self: Resident) ?evaluator.AttemptKey {
         return switch (self) {
             .root => |root| root.custodyKey(),
             .work => |driver| driver.custodyKey(),
         };
     }
-    pub fn slotKey(self: Resident) ?kosmos.Diagnostics.Certification.Key {
+    pub fn slotKey(self: Resident) ?evaluator.AttemptKey {
         return switch (self) {
             .root => |root| root.slotKey(),
             .work => |driver| driver.slotKey(),

@@ -11,7 +11,7 @@ const runner = @import("certification_runner.zig");
 const replay_seam = @import("replay_seam.zig");
 const verification = @import("verification.zig");
 const Certification = kosmos.Diagnostics.Certification;
-pub const Key = Certification.Key;
+pub const Key = evaluator.AttemptKey;
 pub const Pair = Certification.Pair;
 pub const Verdict = Certification.Verdict;
 pub const Subject = evaluator.Subject;
@@ -40,7 +40,6 @@ comptime {
 }
 
 pub const Kind = enum(u8) {
-    lease = 0,
     pair = 1,
     job = 2,
     exposure = 3,
@@ -97,20 +96,7 @@ pub const Code = extern struct {
     }
 };
 
-pub const Id = extern struct {
-    issuer: u64 = 0,
-    sequence: u64 = 0,
-
-    pub fn of(key: Key) Id {
-        return .{ .issuer = key.issuer, .sequence = key.sequence };
-    }
-    pub fn toKey(self: Id) Key {
-        return .{ .issuer = self.issuer, .sequence = self.sequence };
-    }
-    pub fn empty(self: Id) bool {
-        return self.sequence == 0;
-    }
-};
+pub const Id = Key;
 
 pub const Witness = extern struct {
     issuer: u64 = 0,
@@ -273,7 +259,7 @@ pub const JobTotals = struct {
     runnable: u64 = 0,
     retained: u128 = 0,
 
-    fn add(self: *JobTotals, bytes: []const u8) !void {
+    pub fn add(self: *JobTotals, bytes: []const u8) !void {
         const job = try decode(Job, bytes);
         self.runnable += @intFromBool(job.phase != .residual);
         self.retained += job.bytes;
@@ -515,8 +501,6 @@ pub const Stream = extern struct {
     }
 };
 
-const Lease = extern struct { high_water: u64 };
-
 pub const Report = extern struct {
     base_publications: u64 = 0,
     evidence_high_water: u64 = 0,
@@ -525,6 +509,7 @@ pub const Report = extern struct {
     const id = "report";
 };
 pub const AttemptKeys = struct {
+    origin: [32]u8 = @splat(0),
     issued: u64 = 0,
     durable: u64 = 0,
 
@@ -532,21 +517,11 @@ pub const AttemptKeys = struct {
         return std.mem.readInt(u64, namespace.identity[0..8], .little) | 1;
     }
 
-    fn highWater(namespace: *Namespace) !u64 {
-        const id = issuer(namespace);
-        const prior = try namespace.store.certification(
-            namespace.allocator,
-            @backingInt(Kind.lease),
-            std.mem.asBytes(&id),
-        ) orelse return namespace.keyClaim();
-        defer namespace.allocator.free(prior);
-        return @max((try decode(Lease, prior)).high_water, try namespace.keyClaim());
-    }
-
-    pub fn claim(namespace: *Namespace) !void {
+    pub fn claim(namespace: *Namespace, io: std.Io) !void {
         const keys = &namespace.attempt_keys;
         if (keys.durable != 0) return;
-        const prior = try highWater(namespace);
+        const prior = try namespace.keyClaim();
+        try io.randomSecure(&keys.origin);
         const next = prior +| lease_block;
         if (next != prior) try namespace.claimKeys(next);
         keys.issued = prior;
@@ -559,7 +534,7 @@ pub const AttemptKeys = struct {
         std.debug.assert(keys.issued <= keys.durable);
         if (keys.issued == keys.durable) return error.SequenceExhausted;
         keys.issued += 1;
-        return .{ .issuer = issuer(namespace), .sequence = keys.issued };
+        return .{ .issuer = issuer(namespace), .sequence = keys.issued, .origin = keys.origin };
     }
 
     pub fn cover(namespace: *Namespace) !void {
@@ -568,7 +543,7 @@ pub const AttemptKeys = struct {
         std.debug.assert(!store.fenced and !store.transaction and !store.projecting);
         std.debug.assert(keys.issued <= keys.durable);
         if (keys.durable == 0 or keys.durable - keys.issued >= lease_reserve) return;
-        const prior = try highWater(namespace);
+        const prior = try namespace.keyClaim();
         if (prior < keys.durable) return error.CorruptState;
         const next = prior +| lease_block;
         if (next == prior) return;
@@ -719,23 +694,20 @@ pub const FenceLog = struct {
 };
 
 pub const Occupancy = struct {
-    sequence: std.atomic.Value(u64) = .init(0),
-    issuer: std.atomic.Value(u64) = .init(0),
+    active: ?Id = null,
 
     fn claim(self: *Occupancy, key: Id) bool {
-        if (self.sequence.cmpxchgStrong(0, key.sequence, .acq_rel, .acquire) != null) return false;
-        self.issuer.store(key.issuer, .release);
+        if (self.active != null) return false;
+        self.active = key;
         return true;
     }
 
     pub fn holds(self: *const Occupancy, key: Id) bool {
-        return self.sequence.load(.acquire) == key.sequence and
-            self.issuer.load(.acquire) == key.issuer;
+        return contracts.eql(self.active orelse return false, key);
     }
 
     fn vacate(self: *Occupancy) void {
-        self.issuer.store(0, .release);
-        self.sequence.store(0, .release);
+        self.active = null;
     }
 };
 
@@ -775,13 +747,16 @@ pub const Replays = struct {
             const reason: runner.Retry = switch (restrictedIncomplete(output, key)) {
                 .verdict => |known| {
                     if (matchesAttempt(known, key, pair)) return .{ .decided = known };
-                    return .{ .decided = .{ .incomplete = .{ .key = key, .reason = .origin } } };
+                    return .{ .decided = .{ .incomplete = .{
+                        .key = key.raw(),
+                        .reason = .origin,
+                    } } };
                 },
                 .cursor => .operational,
                 .retry => |reason| reason,
             };
             self.* = self.next(reason) orelse
-                return .{ .decided = .{ .incomplete = .{ .key = key, .reason = .capture } } };
+                return .{ .decided = .{ .incomplete = .{ .key = key.raw(), .reason = .capture } } };
             return .retry;
         }
     };
@@ -829,10 +804,9 @@ pub const Replays = struct {
         pair: Pair,
         output: runner.Output,
     ) !Next {
-        const id: Id = .of(key);
-        var run = self.grant(id);
+        var run = self.grant(key);
         const result = run.decide(key, pair, output);
-        if (result == .retry) try self.runs.put(a, id, run) else self.forget(id);
+        if (result == .retry) try self.runs.put(a, key, run) else self.forget(key);
         return result;
     }
 };
@@ -992,15 +966,16 @@ pub fn cutClass(err: anyerror) state.CutClass {
 
 fn restrictedIncomplete(output: runner.Output, key: Key) runner.Output {
     if (output != .retry or output.retry != .restricted) return output;
-    return .{ .verdict = .{ .incomplete = .{ .key = key, .reason = .capture } } };
+    return .{ .verdict = .{ .incomplete = .{ .key = key.raw(), .reason = .capture } } };
 }
 
 pub fn matchesAttempt(verdict: Verdict, key: Key, pair: Pair) bool {
     return switch (verdict) {
-        .agreement => |v| contracts.eql(key, v.key) and contracts.eql(@as(?Pair, pair), v.pair),
-        .mismatch => |v| contracts.eql(key, v.key) and
+        .agreement => |v| contracts.eql(key.raw(), v.key) and
+            contracts.eql(@as(?Pair, pair), v.pair),
+        .mismatch => |v| contracts.eql(key.raw(), v.key) and
             (v.pair == null or contracts.eql(@as(?Pair, pair), v.pair)),
-        .incomplete => |v| contracts.eql(key, v.key),
+        .incomplete => |v| contracts.eql(key.raw(), v.key),
     };
 }
 
@@ -1270,7 +1245,7 @@ const ArrivalRow = extern struct {
             .task = entry.subject.task,
             .has_work = @intFromBool(entry.subject.work != null),
             .work = entry.subject.work orelse @splat(0),
-            .key = .of(entry.key),
+            .key = entry.key,
         };
     }
 
@@ -1279,7 +1254,7 @@ const ArrivalRow = extern struct {
         return .{
             .owner = owner,
             .subject = .{ .task = row.task, .work = if (row.has_work == 1) row.work else null },
-            .key = row.key.toKey(),
+            .key = row.key,
         };
     }
 };
@@ -1526,7 +1501,6 @@ pub const Owner = struct {
         try io.randomSecure(&self.session);
         try io.randomSecure(&self.epoch);
         try self.importPolicies();
-        _ = try AttemptKeys.highWater(namespace);
         _ = try self.runnableJobs();
         try namespace.fences.acquire(namespace, host);
         return self;
@@ -1604,7 +1578,7 @@ pub const Owner = struct {
         };
         try self.record(publisher, revision, pair, .unobserved, arrival, image, .refusal, null);
         if (arrival.key()) |key|
-            try request_stage.consumeSettled(&self.namespace.store, publisher, .of(key));
+            try request_stage.consumeSettled(&self.namespace.store, publisher, key);
     }
 
     pub fn registerSettlement(
@@ -1891,8 +1865,7 @@ pub const Owner = struct {
 
     pub fn retain(self: *Owner, attempt: Attempt) !state.OpenAttempt {
         return .{
-            .issuer = attempt.key.issuer,
-            .sequence = attempt.key.sequence,
+            .key = attempt.key,
             .artifact = attempt.pair.artifact,
             .compiler = attempt.pair.compiler,
             .code = attempt.pair.code,
@@ -1902,7 +1875,7 @@ pub const Owner = struct {
 
     pub fn reopen(self: *Owner, a: std.mem.Allocator, saved: state.OpenAttempt) !Attempt {
         if (try self.fencedAttempt(saved)) return error.AttemptFenced;
-        const key: Key = .{ .issuer = saved.issuer, .sequence = saved.sequence };
+        const key = saved.key;
         const pair = retainedPair(saved);
         const bytes = try self.namespace.store.object(a, saved.record, null);
         errdefer a.free(bytes);
@@ -1930,20 +1903,16 @@ pub const Owner = struct {
             const attempt = held orelse continue;
             const kept = for (next) |candidate| {
                 const value = candidate orelse continue;
-                if (value.issuer == attempt.issuer and value.sequence == attempt.sequence)
-                    break true;
+                if (contracts.eql(value.key, attempt.key)) break true;
             } else false;
-            if (!kept) try self.retireAttempt(subject, .{
-                .issuer = attempt.issuer,
-                .sequence = attempt.sequence,
-            });
+            if (!kept) try self.retireAttempt(subject, attempt.key);
         }
     }
 
     fn decide(self: *Owner, subject: Subject, key: Key) !void {
-        if (self.namespace.custody.contains(custodyId(key))) return;
+        if (self.namespace.custody.contains(key)) return;
         const chosen = (try self.selection(subject.task)) orelse return;
-        if (!chosen.forSubject(subject) or !contracts.eql(chosen.key, Id.of(key))) return;
+        if (!chosen.forSubject(subject) or !contracts.eql(chosen.key, key)) return;
         if (try self.parked(subject, chosen.key)) return;
         _ = try self.takeSelection(.of(subject, .work), key, .attempt, .surrender);
     }
@@ -2278,7 +2247,7 @@ pub const Owner = struct {
         const value = account_value.ledger;
         if (value.unspent() < firstGrant(estimate)) return null;
         var next = value;
-        next.outstanding = .of(key);
+        next.outstanding = key;
         next.selections +|= 1;
         next.reserved = estimate;
         const window = try self.stream(account_value, pair);
@@ -2304,7 +2273,7 @@ pub const Owner = struct {
         const custody = &self.namespace.custody;
         try custody.ensureUnusedCapacity(self.namespace.allocator, 1);
         try self.namespace.commit("certification.selection");
-        custody.putAssumeCapacity(custodyId(key), {});
+        custody.putAssumeCapacity(key, {});
         const refreshed = self.namespace.accounts.tasks.getPtr(subject.task) orelse return key;
         if (access == .exchange) {
             const surrendered = access.exchange.stream;
@@ -2320,17 +2289,13 @@ pub const Owner = struct {
         return key;
     }
 
-    fn custodyId(key: Key) [2]u64 {
-        return .{ key.issuer, key.sequence };
-    }
-
     fn releaseCustody(context: *anyopaque, key: Key) void {
         const self: *Owner = @ptrCast(@alignCast(context));
-        _ = self.namespace.custody.remove(custodyId(key));
+        _ = self.namespace.custody.remove(key);
     }
 
     fn live(self: *Owner, task: state.TaskId, chosen: Selection) !bool {
-        if (self.namespace.custody.contains(custodyId(chosen.key.toKey()))) return true;
+        if (self.namespace.custody.contains(chosen.key)) return true;
         const subject: Subject = .{
             .task = task,
             .work = if (chosen.has_work != 0) chosen.work else null,
@@ -2437,7 +2402,7 @@ pub const Owner = struct {
         const item = subject.work orelse return;
         const chosen = try self.selection(subject.task) orelse return;
         if (!chosen.forSubject(subject)) return;
-        if (self.namespace.custody.contains(custodyId(chosen.key.toKey()))) return;
+        if (self.namespace.custody.contains(chosen.key)) return;
         if (try self.controllerSelection(subject, chosen.key, null)) return;
         const publisher = request_stage.Publisher.of(subject, .work);
         const store = &self.namespace.store;
@@ -2478,7 +2443,7 @@ pub const Owner = struct {
 
     fn opens(self: *Owner, operation: ?state.OuterOperation, key: Id) !bool {
         const attempt = (operation orelse return false).attempt orelse return false;
-        if (attempt.issuer != key.issuer or attempt.sequence != key.sequence) return false;
+        if (!contracts.eql(attempt.key, key)) return false;
         const pair: Pair = .{
             .artifact = attempt.artifact,
             .compiler = attempt.compiler,
@@ -2531,9 +2496,8 @@ pub const Owner = struct {
     }
 
     fn enqueue(self: *Owner, value: *PairState, job: Job) !void {
+        const totals = try self.namespace.store.insertJob(job);
         value.admit(job);
-        try self.put(.job, std.mem.asBytes(&job.key), job);
-        const totals = try JobTotals.current(&self.namespace.store);
         var counters = try self.report();
         if (totals.retained <= counters.evidence_high_water) return;
         counters.evidence_high_water = std.math.lossyCast(u64, totals.retained);
@@ -2650,13 +2614,13 @@ pub const Owner = struct {
         const subject = publisher.subject();
         const chosen = (try self.selection(subject.task)) orelse return null;
         if (!chosen.forSubject(subject)) return null;
-        const matches = if (key) |k| contracts.eql(chosen.key, Id.of(k)) else false;
+        const matches = if (key) |k| contracts.eql(chosen.key, k) else false;
         if (!matches and boundary == .attempt) return null;
         if (!matches and publisher.child != null) {
             const role = publisher.roleOf();
             if (try self.controllerSelection(subject, chosen.key, role)) return null;
             if (role != .work) {
-                if (self.namespace.custody.contains(custodyId(chosen.key.toKey()))) return null;
+                if (self.namespace.custody.contains(chosen.key)) return null;
                 if (try self.workSelection(subject, chosen.key)) return null;
             }
         }
@@ -2678,10 +2642,10 @@ pub const Owner = struct {
     fn surrender(context: *anyopaque, subject: Subject, key: Key) !void {
         const self: *Owner = @ptrCast(@alignCast(context));
         const custody = &self.namespace.custody;
-        if (!custody.contains(custodyId(key))) return;
+        if (!custody.contains(key)) return;
         const arrivals = &self.namespace.refusals;
         try arrivals.reserve(self.namespace.allocator);
-        _ = custody.remove(custodyId(key));
+        _ = custody.remove(key);
         arrivals.append(.{ .owner = self, .subject = subject, .key = key });
         evaluator.observeKey(key, .surrender);
     }
@@ -2765,7 +2729,7 @@ pub const Owner = struct {
             .agreement => .{ .release = held },
             .incomplete => .incomplete,
             .unpaired => unpaired: {
-                try self.keepUnpaired(held.subject, held.pair, verdict);
+                try self.keepUnpaired(held, verdict);
                 break :unpaired .incomplete;
             },
             .mismatch => mismatch: {
@@ -2775,19 +2739,18 @@ pub const Owner = struct {
         };
     }
 
-    fn keepUnpaired(self: *Owner, subject: Subject, pair: Pair, verdict: Verdict) !void {
+    fn keepUnpaired(self: *Owner, held: Held, verdict: Verdict) !void {
         if (!self.quiescent()) return error.InvalidState;
         const store = &self.namespace.store;
         try store.begin();
         defer store.rollback();
         try self.namespace.refusals.flush(self.namespace);
-        try self.unpair(subject, pair, verdict);
+        try self.unpair(held.subject, held.key, held.pair, verdict);
         try self.namespace.commit("certification.unpaired");
     }
 
-    fn unpair(self: *Owner, subject: Subject, pair: Pair, verdict: Verdict) !void {
+    fn unpair(self: *Owner, subject: Subject, key: Id, pair: Pair, verdict: Verdict) !void {
         const witness = witnessOf(verdict);
-        const key: Id = .{ .issuer = witness.issuer, .sequence = witness.sequence };
         try self.put(.unpaired, &Unpaired.id(subject.task, key), Unpaired{
             .task = subject.task,
             .has_work = @intFromBool(subject.work != null),
@@ -2857,7 +2820,7 @@ pub const Owner = struct {
             };
             held.cost +|= compared.cost;
             held.verdict = compared.verdict orelse
-                .{ .incomplete = .{ .key = attempt.key, .reason = .capture } };
+                .{ .incomplete = .{ .key = attempt.key.raw(), .reason = .capture } };
         }
         return .{ .compared = .{
             .held = .{
@@ -3076,7 +3039,7 @@ pub const Owner = struct {
             !contracts.eql(saved.work, subject.work orelse @as(state.Digest, @splat(0))) or
             saved.revision != head.revision or !contracts.eql(saved.control, head.control) or
             saved.stale(head.control_revision) or !contracts.eql(saved.image, image) or
-            !contracts.eql(saved.key, @as(?Id, .of(attempt.key))) or
+            !contracts.eql(saved.key, @as(?Id, attempt.key)) or
             !contracts.eql(saved.pair, Code.of(candidate.pair)) or
             !contracts.eql(candidate.pair, attempt.pair) or
             !std.mem.eql(u8, saved.record.bytes, attempt.record)) return null;
@@ -3341,13 +3304,13 @@ pub const Owner = struct {
         } else value.unchecked += 1;
         try self.put(.pair, std.mem.asBytes(&value.pair), value);
         if (outcome == .publication) {
-            const key: ?Id = if (queued) .of(capture.?.key) else null;
+            const key: ?Id = if (queued) capture.?.key else null;
             try self.expose(subject, revision, pair, held != null, key);
         }
     }
 
     fn markSettled(self: *Owner, key: Key) !void {
-        try self.namespace.settleCustody(custodyId(key));
+        try self.namespace.settleCustody(key);
     }
 
     fn omitMissing(
@@ -3403,7 +3366,7 @@ pub const Owner = struct {
             return false;
         }
         const job: Job = .{
-            .key = .of(attempt.key),
+            .key = attempt.key,
             .pair = .of(attempt.pair),
             .task = subject.task,
             .has_work = @intFromBool(subject.work != null),
@@ -3444,7 +3407,7 @@ pub const Owner = struct {
         boundary: @FieldType(Overflow, "boundary"),
     ) !void {
         const overflow: Overflow = .{
-            .key = if (capture) |attempt| .of(attempt.key) else .{},
+            .key = if (capture) |attempt| attempt.key else .{},
             .pair = value.pair,
             .task = subject.task,
             .has_work = @intFromBool(subject.work != null),
@@ -3924,7 +3887,7 @@ pub const Owner = struct {
         const compared = switch (resolved) {
             .prepared => |prepared| try self.replayJob(prepared, selected),
             .lost => Compared{ .verdict = .{ .incomplete = .{
-                .key = selected.key.toKey(),
+                .key = selected.key.raw(),
                 .reason = .origin,
             } }, .cost = 0 },
             .unavailable => unreachable,
@@ -3939,10 +3902,10 @@ pub const Owner = struct {
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         defer scratch.deinit();
         const a = scratch.allocator();
-        const key = job.key.toKey();
+        const key = job.key;
         const stored = try self.storedOrigin(a, job.pair.artifact, job.image) orelse
             return self.closeUnreplayable(job, .{ .verdict = .{ .incomplete = .{
-                .key = key,
+                .key = key.raw(),
                 .reason = .origin,
             } }, .cost = 0 });
         const captured = try self.body(.evidence, std.mem.asBytes(&job.key), a) orelse
@@ -3978,7 +3941,7 @@ pub const Owner = struct {
         const replays = &self.namespace.replays;
         const a = self.namespace.allocator;
         var run = replays.grant(job.key);
-        const next = run.decide(job.key.toKey(), job.pair.toPair(), finished.output);
+        const next = run.decide(job.key, job.pair.toPair(), finished.output);
         switch (next) {
             .retry => {
                 try replays.runs.ensureUnusedCapacity(a, 1);
@@ -4029,7 +3992,8 @@ pub const Owner = struct {
     fn earlier(_: void, job: Job, other: Job) bool {
         if (job.obligation != other.obligation) return job.obligation == .probation;
         if (job.key.issuer != other.key.issuer) return job.key.issuer < other.key.issuer;
-        return job.key.sequence < other.key.sequence;
+        if (job.key.sequence != other.key.sequence) return job.key.sequence < other.key.sequence;
+        return std.mem.order(u8, &job.key.origin, &other.key.origin) == .lt;
     }
 
     fn body(self: *Owner, kind: Kind, id: []const u8, a: std.mem.Allocator) !?[]u8 {
@@ -4232,7 +4196,7 @@ pub const Owner = struct {
     }
 
     fn staleSlice(self: *Owner, job: Job, finished: runner.Finished) !void {
-        try self.rejectMismatch(job.key.toKey(), job.pair.toPair(), finished.output);
+        try self.rejectMismatch(job.key, job.pair.toPair(), finished.output);
     }
 
     fn rejectMismatch(self: *Owner, key: Key, pair: Pair, output: runner.Output) !void {
@@ -4252,7 +4216,7 @@ pub const Owner = struct {
         started: u64,
     ) !SliceInput {
         const id = std.mem.asBytes(&job.key);
-        const key = job.key.toKey();
+        const key = job.key;
         const stored = try self.storedOrigin(a, job.pair.artifact, job.image) orelse
             return .{ .finished = incomplete(key, .origin) };
         const captured = try self.body(.evidence, id, a) orelse
@@ -4266,7 +4230,7 @@ pub const Owner = struct {
         if (cpu_us == 0)
             return .{ .finished = .{ .output = .{ .retry = .exhausted }, .child_cpu = 0 } };
         return .{ .ready = .{ .replay = .{
-            .key = job.key.toKey(),
+            .key = job.key,
             .artifact = job.pair.artifact,
             .runtime = stored.runtime,
             .image = stored.image,
@@ -4284,7 +4248,7 @@ pub const Owner = struct {
 
     fn incomplete(key: Key, reason: anytype) runner.Finished {
         return .{
-            .output = .{ .verdict = .{ .incomplete = .{ .key = key, .reason = reason } } },
+            .output = .{ .verdict = .{ .incomplete = .{ .key = key.raw(), .reason = reason } } },
             .child_cpu = 0,
         };
     }
@@ -4320,13 +4284,13 @@ pub const Owner = struct {
         const value = &balance;
         if (!contracts.eql(value.outstanding, job.key) or job.phase != .running or
             value.spent < job.charged) return error.CorruptState;
-        const key = job.key.toKey();
+        const key = job.key;
         const settled = restrictedIncomplete(result.output, key);
         const output: runner.Output = switch (settled) {
             .verdict => |verdict| if (matchesAttempt(verdict, key, job.pair.toPair()))
                 settled
             else
-                .{ .verdict = .{ .incomplete = .{ .key = key, .reason = .origin } } },
+                .{ .verdict = .{ .incomplete = .{ .key = key.raw(), .reason = .origin } } },
             .retry, .cursor => settled,
         };
         const storage = try self.storeOutput(id, right, output);
@@ -4435,7 +4399,7 @@ pub const Owner = struct {
             std.mem.asBytes(&job.key),
         ) orelse return .{ .verdict = null, .cost = 0 };
         defer self.allocator.free(bytes);
-        const key = job.key.toKey();
+        const key = job.key;
         return switch (try self.compare(prepared, bytes)) {
             .deferred => |failure| return failure.err,
             .replayed => |result| .{
@@ -4443,13 +4407,13 @@ pub const Owner = struct {
                     if (matchesAttempt(verdict, key, job.pair.toPair()))
                         verdict
                     else
-                        .{ .incomplete = .{ .key = key, .reason = .origin } }
+                        .{ .incomplete = .{ .key = key.raw(), .reason = .origin } }
                 else
                     null,
                 .cost = result.cost,
             },
             .unreplayable => |cost| .{
-                .verdict = .{ .incomplete = .{ .key = key, .reason = .capture } },
+                .verdict = .{ .incomplete = .{ .key = key.raw(), .reason = .capture } },
                 .cost = cost,
             },
         };
@@ -4457,7 +4421,7 @@ pub const Owner = struct {
 
     fn finish(self: *Owner, job: Job, compared: Compared) !void {
         if (compared.verdict) |known| if (ruling(known) == .mismatch)
-            try validateMismatch(job.key.toKey(), job.pair.toPair(), known);
+            try validateMismatch(job.key, job.pair.toPair(), known);
         if (builtin.is_test) if (self.probe.crash == .verdict) return error.Crash;
         const store = &self.namespace.store;
         try store.begin();
@@ -4489,7 +4453,7 @@ pub const Owner = struct {
         credit: bool,
     ) !void {
         const verdict = compared.verdict orelse Verdict{ .incomplete = .{
-            .key = job.key.toKey(),
+            .key = job.key.raw(),
             .reason = .capture,
         } };
         const ruled = ruling(verdict);
@@ -4527,7 +4491,7 @@ pub const Owner = struct {
             .unpaired => {
                 value.incomplete += 1;
                 try self.put(.pair, std.mem.asBytes(&value.pair), value.*);
-                try self.unpair(job.subject(), job.pair.toPair(), verdict);
+                try self.unpair(job.subject(), job.key, job.pair.toPair(), verdict);
             },
             .mismatch => {
                 value.estimate = (value.estimate +| compared.cost) / 2;

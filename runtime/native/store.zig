@@ -1858,6 +1858,24 @@ pub const Store = struct {
         if (try query.step() != .row) return null;
         return try a.dupe(u8, try query.bytes(0));
     }
+    pub fn insertJob(
+        self: *Store,
+        job: @import("certification.zig").Job,
+    ) !@import("certification.zig").JobTotals {
+        try self.writing();
+        const cert = @import("certification.zig");
+        const body = std.mem.asBytes(&job);
+        var totals = try cert.JobTotals.current(self);
+        try totals.add(body);
+        try self.database.run("INSERT INTO certification VALUES(?,?,?)", &.{
+            .{ .integer = @backingInt(cert.Kind.job) },
+            .{ .blob = std.mem.asBytes(&job.key) },
+            .{ .blob = body },
+        });
+        self.job_totals = totals;
+        return totals;
+    }
+
     pub inline fn putCertification(
         self: *Store,
         kind: u8,

@@ -19,7 +19,7 @@ pub fn validCharge(ns: u64) bool {
 }
 
 pub const Input = struct {
-    key: C.Key,
+    key: @import("protean_evaluator").AttemptKey,
     artifact: [32]u8,
     authorized: [32]u8,
     runtime: []const u8,
@@ -225,7 +225,7 @@ pub fn runUntil(
     if (killed) return error.Stopped;
     if (status == c.PROTEAN_REPLAY_FOREIGN) {
         exchanged.output = .{ .verdict = .{
-            .incomplete = .{ .key = input.key, .reason = .origin },
+            .incomplete = .{ .key = input.key.raw(), .reason = .origin },
         } };
     } else if (status != 0) {
         exchanged.output = .{ .retry = failure(status, restricted, cost, granted) };

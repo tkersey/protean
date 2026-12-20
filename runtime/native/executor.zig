@@ -24,6 +24,7 @@ pub const Publisher = launch.Publisher;
 pub const Status = launch.Status;
 pub const recordDigest = launch.recordDigest;
 pub const Subject = launch.Subject;
+pub const AttemptKey = launch.AttemptKey;
 pub const Attempt = launch.Attempt;
 pub const matchAttemptRecord = launch.matchAttemptRecord;
 pub const Omission = launch.Omission;
@@ -92,8 +93,8 @@ pub const root_outward = [_]Outward{
     .{ .name = "progressPair", .payload = ?launch.Certification.Pair, .pending = true },
     .{ .name = "failed", .payload = anyerror },
     .{ .name = "carryDropped", .payload = void },
-    .{ .name = "custodyKey", .payload = ?launch.Certification.Key, .pending = true },
-    .{ .name = "slotKey", .payload = ?launch.Certification.Key, .pending = true },
+    .{ .name = "custodyKey", .payload = ?AttemptKey, .pending = true },
+    .{ .name = "slotKey", .payload = ?AttemptKey, .pending = true },
     .{ .name = "source", .payload = Source },
     .{ .name = "runtimeBytes", .payload = Outcome([]u8) },
     .{ .name = "parkCapsule", .payload = []u8 },

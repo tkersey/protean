@@ -32,9 +32,12 @@ function readGrant(frame) {
   const grant = decodeValue(decodeSchema(frame.subarray(4, 4 + size)), frame.subarray(4 + size));
   assert.equal(grant.length, 5);
   const [, ledger, selected, pending, version] = grant;
-  assert.equal(version, 7);
+  assert.equal(version, 8);
   assert.equal(ledger.length, 13);
   const [, earned, spent, reserved, lost, outstanding, closed, eligible,,, selections] = ledger;
+  assert.equal(outstanding.length, 3);
+  assert.equal(outstanding[2].length, 32);
+  assert.equal(outstanding[0] === 0n, outstanding[1] === 0n);
   assert(spent + reserved <= earned && lost <= spent && closed <= 1n && eligible <= 1n);
   assert(selected.tag === 0 || selected.tag === 1);
   if (pending.tag === 1) {
@@ -67,7 +70,7 @@ export function readArchive(bytes) {
   const schema = decodeSchema(schemaBytes);
   const manifest = decodeValue(schema, bytes.subarray(32 + schemaLength, 32 + schemaLength + manifestLength));
   assert.equal(manifest.length, 11);
-  assert.deepEqual(manifest.slice(0, 3), [7, 0, 0]);
+  assert.deepEqual(manifest.slice(0, 3), [8, 0, 0]);
   const [,,, taskReference, buildReference, definitions,,,, references, certification] = manifest;
   assert.equal(certification.length, 4);
   const [hold, stages,, exposures] = certification;
@@ -75,7 +78,11 @@ export function readArchive(bytes) {
   for (const stage of stages) {
     assert.equal(stage.length, 2);
     const attempt = optional(stage[1]);
-    if (attempt) assert(attempt[0] > 0n && attempt[1] > 0n);
+    if (attempt) {
+      assert.equal(attempt.length, 3);
+      assert.equal(attempt[2].length, 32);
+      assert(attempt[0] > 0n && attempt[1] > 0n);
+    }
     const child = optional(stage[0]);
     if (child) {
       assert.equal(child.length, 2);

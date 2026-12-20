@@ -340,11 +340,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn hasSlotKey(
             items: []const ?state.OpenAttempt,
-            key: kosmos.Diagnostics.Certification.Key,
+            key: evaluator.AttemptKey,
         ) bool {
             for (items) |slot| {
                 const open = slot orelse continue;
-                if (open.issuer == key.issuer and open.sequence == key.sequence) return true;
+                if (contracts.eql(open.key, key)) return true;
             }
             return false;
         }

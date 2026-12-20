@@ -1730,13 +1730,13 @@ fn finishArchive(a: std.mem.Allocator, path: []const u8, output: *Output, replay
     };
 }
 
-test "archive admits only version seven with explicit publishers and shared exposure" {
+test "archive admits only version eight with explicit publishers and shared exposure" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const ref: state.Reference = .{ .digest = @splat(1), .bytes = 3 };
     var manifest: state.Archive = .{
-        .version = 7,
+        .version = 8,
         .classification = .private,
         .profile = .offline_copy,
         .task = ref,
@@ -1759,7 +1759,7 @@ test "archive admits only version seven with explicit publishers and shared expo
     try std.testing.expectError(error.InvalidArchive, decodeManifest(a, empty.schema, malformed));
     const facts = &manifest.certification;
     facts.stages.items = &.{
-        .{ .child = null },
+        .{ .child = null, .key = .{ .issuer = 1, .sequence = 2, .origin = @splat(3) } },
         .{ .child = .{ .work = @splat(0), .role = .work } },
         .{ .child = .{ .work = @splat(0), .role = .boot } },
         .{ .child = .{ .work = @splat(0), .role = .residual } },
@@ -1806,7 +1806,7 @@ fn expectManifest(a: std.mem.Allocator, manifest: state.Archive) !EncodedManifes
         error.InvalidArchive,
         decodeManifest(a, encoded.schema, encoded.bytes[0 .. encoded.bytes.len - 1]),
     );
-    for ([_]u32{ 2, 3, 4, 5, 6, 8 }) |version| {
+    for ([_]u32{ 2, 3, 4, 5, 6, 7, 9 }) |version| {
         var unsupported = manifest;
         unsupported.version = version;
         try std.testing.expectError(error.NonPortable, encodeManifest(a, unsupported));
@@ -1837,15 +1837,17 @@ test "archive requires a complete current grant even without a replay" {
             decodeGrant(a, wire[0 .. wire.len - cut]),
         );
     }
-    grant.version = 6;
-    try std.testing.expectError(error.InvalidTransfer, encodeGrant(a, grant));
-    const wrong = try contracts.encodeOwned(Grant, a, grant);
-    defer a.free(wrong);
-    try std.testing.expectError(error.InvalidTransfer, Grant.decode(a, wrong));
     const changed = try a.dupe(u8, wire);
     defer a.free(changed);
-    @memcpy(changed[4..][length..], wrong);
-    try std.testing.expectError(error.InvalidArchive, decodeGrant(a, changed));
+    for ([_]u32{ 6, 7, 9 }) |version| {
+        grant.version = version;
+        try std.testing.expectError(error.InvalidTransfer, encodeGrant(a, grant));
+        const wrong = try contracts.encodeOwned(Grant, a, grant);
+        defer a.free(wrong);
+        try std.testing.expectError(error.InvalidTransfer, Grant.decode(a, wrong));
+        @memcpy(changed[4..][length..], wrong);
+        try std.testing.expectError(error.InvalidArchive, decodeGrant(a, changed));
+    }
     changed[4] ^= 1;
     try std.testing.expectError(error.NonPortable, decodeGrant(a, changed));
 }

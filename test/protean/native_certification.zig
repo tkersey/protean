@@ -664,6 +664,10 @@ test "native_certification. attempt keys claim a durable block at open and never
         defer expectCleanup(service.close(fixture.arena.allocator()));
         const owner = service.certifier.?;
         for (0..2) |index| seen[round * 2 + index] = (try owner.lease());
+        const first = seen[round * 2];
+        try std.testing.expectEqual(first.origin, seen[round * 2 + 1].origin);
+        for (0..round) |prior|
+            try std.testing.expect(!contracts.eql(first.origin, seen[prior * 2].origin));
     }
     for (seen[0 .. seen.len - 1], seen[1..]) |before, after| {
         try std.testing.expectEqual(before.issuer, after.issuer);
@@ -707,6 +711,8 @@ test "native_certification. two owners share one claimed block and restart burns
     try std.testing.expectEqual(4, issued.other.sequence);
     try std.testing.expectEqual(issued.other.sequence + 1, issued.last.sequence);
     try std.testing.expectEqual(issued.other.issuer, next.issuer);
+    try std.testing.expectEqual(issued.other.origin, issued.last.origin);
+    try std.testing.expect(!contracts.eql(issued.other.origin, next.origin));
 }
 
 test "native_certification. a final partial block ends at sequence exhaustion" {
@@ -899,18 +905,18 @@ test "native_certification. a selection whose attempt vanished in a crash return
     defer expectCleanup(service.close(fixture.arena.allocator()));
     const owner = service.certifier.?;
     const stranded = try owner.ledger(adaptive_subject.task);
-    try std.testing.expectEqual(certification.Id.of(chosen), stranded.outstanding);
+    try std.testing.expectEqual(chosen, stranded.outstanding);
     owner.frozen = 1000 * std.time.ns_per_s;
     const replacement = (try reselect(owner, adaptive_subject, pair, estimate)) orelse
         return error.SelectionStranded;
     try std.testing.expect(!contracts.eql(chosen, replacement));
     const balance = try owner.ledger(adaptive_subject.task);
-    try std.testing.expectEqual(certification.Id.of(replacement), balance.outstanding);
+    try std.testing.expectEqual(replacement, balance.outstanding);
     try std.testing.expectEqual(estimate, balance.reserved);
     try std.testing.expectEqual(stranded.selections + 1, balance.selections);
     try std.testing.expectEqual(stranded.spent, balance.spent);
     try std.testing.expectEqual(
-        certification.Id.of(replacement),
+        replacement,
         (try owner.selection(adaptive_subject.task)).?.key,
     );
 }
@@ -935,13 +941,13 @@ test "native_certification. a selection its driver released returns its right" {
     const chosen = (try reselect(owner, adaptive_subject, pair, estimate)).?;
     try std.testing.expectEqual(null, try reselect(owner, adaptive_subject, pair, estimate));
     try std.testing.expectEqual(
-        certification.Id.of(chosen),
+        chosen,
         (try owner.ledger(adaptive_subject.task)).outstanding,
     );
     const certifier = owner.certifier();
     certifier.release.?(certifier.context, chosen);
     try std.testing.expectEqual(
-        certification.Id.of(chosen),
+        chosen,
         (try owner.ledger(adaptive_subject.task)).outstanding,
     );
     const replacement = (try reselect(owner, adaptive_subject, pair, estimate)) orelse
@@ -1212,14 +1218,14 @@ const SurrenderFault = struct {
     fn surrender(
         context: *anyopaque,
         subject: evaluator.Subject,
-        key: Certification.Key,
+        key: certification.Key,
     ) anyerror!void {
         const self = of(context);
         self.surrendered += 1;
         if (self.failing) return error.OutOfMemory;
         return self.inner.surrender.?(self.inner.context, subject, key);
     }
-    fn release(context: *anyopaque, key: Certification.Key) void {
+    fn release(context: *anyopaque, key: certification.Key) void {
         const self = of(context);
         self.inner.release.?(self.inner.context, key);
     }
@@ -1401,7 +1407,7 @@ test "native_certification. an adaptive refusal whose key a writer clears keeps 
     const key = (try owner.ledger(omitted_subject.task)).outstanding;
     try std.testing.expect(!key.empty());
     try namespace.store.begin();
-    try owner.retireAttempt(omitted_subject, key.toKey());
+    try owner.retireAttempt(omitted_subject, key);
     try namespace.commit("test.turn-writer");
     const jobs = try owner.jobs(a);
     defer a.free(jobs);
@@ -1529,8 +1535,7 @@ fn acquireQueuedRight(service: anytype, guest: *evaluator.Program, spin: u64) !v
     const ns = service.namespace;
     const owner = service.certifier.?;
     const task = omitted_subject.task;
-    const previous = try delegateBurst(service, any_pair);
-    const id = certification.Id.of(previous);
+    const id = try delegateBurst(service, any_pair);
     const old = try taskStream(ns, task, any_pair);
     const delegated = try owner.pairState(any_pair);
     for (0..certification.probation) |i| {
@@ -2074,7 +2079,7 @@ test "native_certification. two local services serialize the outstanding adaptiv
     try std.testing.expectEqual(null, competing);
     for (owners) |owner| {
         const balance = try owner.ledger(adaptive_subject.task);
-        try std.testing.expectEqual(certification.Id.of(chosen), balance.outstanding);
+        try std.testing.expectEqual(chosen, balance.outstanding);
         try std.testing.expectEqual(estimate, balance.reserved);
         try std.testing.expectEqual(1, balance.selections);
     }
@@ -2085,7 +2090,7 @@ test "native_certification. two local services serialize the outstanding adaptiv
         try std.testing.expect(!try owner.work(.due));
         const outstanding = try onlyJob(owner);
         try std.testing.expectEqual(0, outstanding.runs);
-        try std.testing.expectEqual(chosen, outstanding.key.toKey());
+        try std.testing.expectEqual(chosen, outstanding.key);
         const balance = try owner.ledger(adaptive_subject.task);
         try std.testing.expectEqual(outstanding.key, balance.outstanding);
         try std.testing.expectEqual(estimate, balance.reserved);
@@ -2231,7 +2236,7 @@ pub fn armedRecord(
     const arguments = try protean.contracts.encodeOwned(Types.Input, a, text("selected"));
     const resident = try owner.host.start(prepared, a, arguments);
     defer expectCleanup(owner.host.discardResident(resident));
-    try Certification.arm(owner.host, resident, key);
+    try Certification.arm(owner.host, resident, key.raw());
     try owner.host.beginAdvance(resident, .none, 1);
     try std.testing.expectEqual(.suspended, try owner.host.pump(resident, 1));
     try std.testing.expect((try owner.host.pump(resident, std.math.maxInt(u64))) == .cut);
@@ -2454,7 +2459,7 @@ test "native_certification. replay measurement tiles a sliced job and keeps verd
     var previous: u64 = 0;
     for (slices, 1..) |slice, count| {
         try std.testing.expectEqual(count == slices.len, slice.end != null);
-        try std.testing.expectEqual(job.key.toKey(), slice.binding.key);
+        try std.testing.expectEqual(job.key.raw(), slice.binding.key);
         try std.testing.expectEqual(sha256(evidence), slice.binding.capture);
         try std.testing.expectEqual(previous, slice.from);
         try std.testing.expect(slice.next >= slice.from);
@@ -2598,7 +2603,7 @@ fn overlapProbation(service: anytype, guest: *evaluator.Program) !certification.
     defer service.namespace.store.rollback();
     try owner.settle(early_subject, 1, used, try early.source(), null);
     try service.namespace.commit("test.overlap-probation");
-    try std.testing.expectEqual(null, try owner.evidence(a, .of(attempt.key)));
+    try std.testing.expectEqual(null, try owner.evidence(a, attempt.key));
     const row = try owner.pairState(used.pair);
     try std.testing.expectEqual(33, row.publications);
     try std.testing.expectEqual(32, row.mandatory);
@@ -2646,7 +2651,7 @@ fn refuseAtCapacity(service: anytype, guest: *evaluator.Program) !void {
     if (refused != .captured) return error.MissingAttempt;
     const key = refused.captured.key;
     try settleRefusal(owner, omitted_subject, 33, refused, try driver.source());
-    try std.testing.expect(try hasEvidence(owner, .of(key)));
+    try std.testing.expect(try hasEvidence(owner, key));
     const state = try owner.pairState(used.pair);
     try std.testing.expectEqual(32, state.pending_publications);
     try std.testing.expectEqual(1, state.probation_refusals);
@@ -3032,7 +3037,7 @@ fn inspectSealedRoot(
     ) orelse return error.MissingSealedRootRequest;
     defer saved.deinit();
     const attempt = candidate.attempt.?;
-    try std.testing.expectEqual(certification.Id.of(attempt.key), saved.value.key.?);
+    try std.testing.expectEqual(attempt.key, saved.value.key.?);
     try std.testing.expectEqualDeep(certification.Code.of(attempt.pair), saved.value.pair);
     try std.testing.expectEqualSlices(u8, attempt.record, saved.value.record.bytes);
     var root = try owner.namespace.store.decodedTask(owner.allocator, subject.task);
@@ -3728,7 +3733,7 @@ fn pinnedOrigin(service: anytype, guest: *evaluator.Program, refusal: bool) !voi
         try ns.commit("test.pinned-publication");
         try driver.discard();
     }
-    const job = try jobRow(owner, .of(attempt.key)) orelse return error.MissingJob;
+    const job = try jobRow(owner, attempt.key) orelse return error.MissingJob;
     try std.testing.expectEqual(refusal, job.outcome == .refusal);
     const stored = try owner.storedOrigin(a, artifact, job.image) orelse return error.LostOrigin;
     defer a.free(stored.image);
@@ -4127,10 +4132,6 @@ fn attemptPair(attempt: native.testing.state.OpenAttempt) certification.Pair {
     return .{ .artifact = attempt.artifact, .compiler = attempt.compiler, .code = attempt.code };
 }
 
-fn attemptKey(attempt: native.testing.state.OpenAttempt) certification.Id {
-    return .{ .issuer = attempt.issuer, .sequence = attempt.sequence };
-}
-
 fn parkedWork(
     service: *OwnerService,
     scratch: std.mem.Allocator,
@@ -4217,7 +4218,7 @@ test "native_certification. a refused parked work turn's settled key leaves the 
     const scratch = arena.allocator();
     const parked = try parkWorkspaceTurn(&service, &owned);
     const owner = service.certifier.?;
-    const key = attemptKey(parked.attempt);
+    const key = parked.attempt.key;
     const prior = try owner.pairState(attemptPair(parked.attempt));
     defer evaluator.kosmos_refusals = .{};
     evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .times = 1 };
@@ -4229,7 +4230,7 @@ test "native_certification. a refused parked work turn's settled key leaves the 
     try std.testing.expectEqual(.publication_refused, refused.blocker.?);
     try expectBlockedRevision(&service, scratch, parked.task);
     if (refused.outer_operation) |turn| if (turn.attempt) |kept|
-        try std.testing.expect(!contracts.eql(attemptKey(kept), key));
+        try std.testing.expect(!contracts.eql(kept.key, key));
     refused.cut.?.premises = @splat(0);
     try namespace.store.begin();
     const Work = native.workspace.Work;
@@ -4413,7 +4414,7 @@ fn deferAndSettle(owned: *Owned, scratch: std.mem.Allocator, refuse_first: bool)
         try std.testing.expect(contracts.eql(before.cut, deferred.cut));
     }
     const kept = deferred.outer_operation.?.attempt.?;
-    try std.testing.expect(contracts.eql(attemptKey(kept), attemptKey(parked.attempt)));
+    try std.testing.expect(contracts.eql(kept.key, parked.attempt.key));
     try settleParkedTurn(&service, parked);
     const path = try std.fmt.allocPrint(scratch, "{s}.bundle", .{owned.path});
     _ = try service.exportCheckpoint(scratch, parked.task, path);
@@ -5182,7 +5183,7 @@ pub fn parkStartedWorkspaceTurn(
     const parked = try service.workspaceWork(scratch, task, id);
     const pending = parked.value.outer_operation orelse return error.TurnNotParked;
     const attempt = pending.attempt orelse return error.AttemptNotRetained;
-    try std.testing.expect(service.namespace.attempt_keys.durable >= attempt.sequence);
+    try std.testing.expect(service.namespace.attempt_keys.durable >= attempt.key.sequence);
     _ = try drain(service);
     return .{ .task = task, .work = id, .attempt = attempt };
 }
@@ -5980,7 +5981,7 @@ fn capturedRefusal(
     const a = std.testing.allocator;
     const resident = try owner.host.start(prepared, a, arguments);
     defer expectCleanup(owner.host.discardResident(resident));
-    try Certification.arm(owner.host, resident, key);
+    try Certification.arm(owner.host, resident, key.raw());
     const refused = owner.host.publish(resident, .{ .encoded = a }, .resume_yield, .{
         .quantum = 256,
         .checkpoint = .receipt,
@@ -5990,7 +5991,7 @@ fn capturedRefusal(
         if (published.checkpoint) |checkpoint| a.free(checkpoint.state);
         return error.ExpectedSemanticRefusal;
     } else |err| try std.testing.expectEqual(error.InvalidState, native.kosmos.Scope.code(err));
-    const bytes = (try Certification.takeRecord(owner.host, resident, a, key)).?;
+    const bytes = (try Certification.takeRecord(owner.host, resident, a, key.raw())).?;
     try settleRefusal(owner, adaptive_subject, 1, .{ .captured = .{
         .key = key,
         .pair = pair,
@@ -6019,7 +6020,7 @@ fn probationRefusalBatch(comptime count: usize) !void {
     for (keys) |key| try capturedRefusal(owner, source, prepared, args, key, pair);
     try namespace.barrier();
     const limit = @min(count, certification.refusal_envelope);
-    for (keys[0..limit]) |key| try std.testing.expect(try hasEvidence(owner, .of(key)));
+    for (keys[0..limit]) |key| try std.testing.expect(try hasEvidence(owner, key));
     if (count > limit) {
         const id = certification.Overflow.id(.of(pair), limit + 1);
         const raw = (try namespace.store.certification(a, @backingInt(
@@ -6028,7 +6029,7 @@ fn probationRefusalBatch(comptime count: usize) !void {
         defer a.free(raw);
         const row = std.mem.bytesToValue(certification.Overflow, raw);
         try std.testing.expectEqual(.probation_refusal_envelope, row.boundary);
-        try std.testing.expectEqual(certification.Id.of(keys[limit]), row.key);
+        try std.testing.expectEqual(keys[limit], row.key);
     }
     try std.testing.expectEqual(limit, try drain(&service));
     const state = try owner.pairState(pair);
@@ -6079,7 +6080,7 @@ test "native_certification. sixty-five selections inside one transaction all rec
     const refused = keys[keys.len - 17 ..];
     for (refused) |key| try capturedRefusal(owner, source, prepared, args, key, pair);
     try namespace.barrier();
-    for (refused) |key| try std.testing.expect(try hasEvidence(owner, .of(key)));
+    for (refused) |key| try std.testing.expect(try hasEvidence(owner, key));
     try std.testing.expectEqual(refused.len, try drain(&service));
     const state = try owner.pairState(pair);
     try std.testing.expectEqual(refused.len, state.refusals);
@@ -6167,7 +6168,6 @@ fn expectDurableOverflows() !void {
     try std.testing.expectEqual(state.publications + state.refusals, state.ordinal);
     try std.testing.expectEqual(excess_refusals, state.overflow);
     for (keys, state.refusals - keys.len + 1..) |key, ordinal| {
-        const id = certification.Id.of(key);
         const raw = try namespace.store.certification(
             a,
             @backingInt(certification.Kind.overflow),
@@ -6176,7 +6176,7 @@ fn expectDurableOverflows() !void {
         defer a.free(raw);
         try std.testing.expectEqual(@sizeOf(certification.Overflow), raw.len);
         const row = std.mem.bytesToValue(certification.Overflow, raw);
-        try std.testing.expectEqual(id, row.key);
+        try std.testing.expectEqual(key, row.key);
         try std.testing.expectEqual(certification.Code.of(pair), row.pair);
         try std.testing.expectEqual(@as([16]u8, @splat(9)), row.task);
         try std.testing.expectEqual(1, row.has_work);
@@ -6188,7 +6188,7 @@ fn expectDurableOverflows() !void {
         try std.testing.expectEqual(.refusal, row.outcome);
         try std.testing.expectEqual(.probation, row.obligation);
         try std.testing.expectEqual(.probation_refusal_envelope, row.boundary);
-        try std.testing.expect(try owner.evidence(a, id) == null);
+        try std.testing.expect(try owner.evidence(a, key) == null);
     }
 }
 
@@ -6228,7 +6228,7 @@ test "native_certification. retrying a selected refusal settlement preserves one
     const jobs = try owner.jobs(a);
     defer a.free(jobs);
     try std.testing.expectEqual(1, jobs.len);
-    try std.testing.expectEqual(certification.Id.of(key), jobs[0].key);
+    try std.testing.expectEqual(key, jobs[0].key);
     try std.testing.expectEqual(.adaptive, jobs[0].obligation);
     try std.testing.expectEqual(.refusal, jobs[0].outcome);
     const ledger = try owner.ledger(subject.task);
@@ -6571,10 +6571,23 @@ fn interruptInitialRequest(owned: *Owned, a: std.mem.Allocator, fund: bool) !Sta
 }
 
 var compared_key: ?certification.Id = null;
+var compared_verdict: ?Certification.Key = null;
 
-fn keepComparedKey(verdict: certification.Verdict) certification.Verdict {
-    if (verdict == .agreement) compared_key = .of(verdict.agreement.key);
+fn observeComparison(owner: *certification.Owner) void {
+    compared_key = null;
+    compared_verdict = null;
+    owner.probe.verdict = keepComparedVerdict;
+    owner.probe.agreed = keepComparedKey;
+}
+
+fn keepComparedVerdict(verdict: certification.Verdict) certification.Verdict {
+    if (verdict == .agreement) compared_verdict = verdict.agreement.key;
     return verdict;
+}
+
+fn keepComparedKey(_: *certification.Owner, held: certification.Held) !void {
+    try std.testing.expectEqual(held.key.raw(), compared_verdict orelse return error.NoAgreement);
+    compared_key = held.key;
 }
 
 test "native_certification. a staged selection survives without a workspace work row" {
@@ -6614,7 +6627,7 @@ test "native_certification. a staged selection survives without a workspace work
     );
     const kind = @backingInt(certification.Kind.ledger);
     try store.putCertification(kind, &saved.task, std.mem.asBytes(&ledger));
-    try owner.retireAttempt(subject, saved.key.toKey());
+    try owner.retireAttempt(subject, saved.key);
     try ns.commit("test.keep-stage");
     try std.testing.expectEqual(chosen, (try owner.selection(saved.task)).?);
     try certification.request_stage.discard(&ns, owner, subject);
@@ -6634,9 +6647,8 @@ test "native_certification. a private staged workspace request resumes its exact
     defer expectCleanup(namespace.close());
     var service = try owned.service(&namespace);
     defer expectCleanup(service.close(owned.parent));
-    compared_key = null;
     const owner = service.certifier.?;
-    owner.probe.verdict = keepComparedKey;
+    observeComparison(owner);
     const resumed = try service.workspaceStart(
         a,
         "staged-question",
@@ -6885,8 +6897,7 @@ test "native_certification. an advanced incomplete workspace request takes its o
     try std.testing.expectEqual(@as(usize, 1), rows.len);
     const stage = try protean.contracts.decodeOwned(certification.RequestStage, a, rows[0]);
     const key = stage.value.key orelse return error.MissingStagedEvidence;
-    compared_key = null;
-    owner.probe.verdict = keepComparedKey;
+    observeComparison(owner);
     for (0..2) |attempt| {
         const admission = try service.workspaceControl(
             a,
@@ -6984,8 +6995,7 @@ test "native_certification. a work request retried after a crash compares its or
     defer expectCleanup(namespace.close());
     var service = try owned.service(&namespace);
     defer expectCleanup(service.close(owned.parent));
-    compared_key = null;
-    service.certifier.?.probe.verdict = keepComparedKey;
+    observeComparison(service.certifier.?);
     const yielded = held.yielded;
     _ = try service.workspaceControl(
         a,
@@ -7025,8 +7035,7 @@ test "native_certification. a work parked by a control before release takes its 
     const parked = (try service.workspaceWork(a, held.task, held.work)).value;
     try std.testing.expectEqual(yielded.control_revision + 1, parked.control_revision);
     try std.testing.expectEqual(null, parked.blocker);
-    compared_key = null;
-    service.certifier.?.probe.verdict = keepComparedKey;
+    observeComparison(service.certifier.?);
     _ = try service.workspaceControl(
         a,
         "request-after-park",
@@ -7125,9 +7134,8 @@ test "native_certification. R16.2 cold reopened suspended work matches staged se
             const expected_control = held.yielded.control_revision + 1;
             try std.testing.expectEqual(expected_control, current.control_revision);
         }
-        compared_key = null;
+        observeComparison(service.certifier.?);
         staged_saves = 0;
-        service.certifier.?.probe.verdict = keepComparedKey;
         service.certifier.?.probe.staged = countStagedSave;
         const work_ref = try workspace_support.workspaceRef(a, .work, held.work);
         _ = try service.workspacePump(a, "reopen-cut", held.task, .{
@@ -7522,7 +7530,7 @@ fn readmitRefusal(service: *IdentityFixture.Service, overflow: u64) !void {
         .record = try std.testing.allocator.dupe(u8, "retained"),
     } }, source);
     try service.namespace.barrier();
-    try std.testing.expect(try hasEvidence(owner, .of(key)));
+    try std.testing.expect(try hasEvidence(owner, key));
     const state = try owner.pairState(pair);
     try std.testing.expectEqual(overflow, state.overflow);
 }
@@ -7592,7 +7600,7 @@ test "native_certification. a superseding publication surrenders only its own su
     try owner.settle(other, 1, null, source, null);
     try namespace.commit("test.other-subject");
     const reserved = try owner.ledger(subject.task);
-    try std.testing.expectEqual(certification.Id.of(choice), reserved.outstanding);
+    try std.testing.expectEqual(choice, reserved.outstanding);
     try std.testing.expectEqual(10, reserved.reserved);
     try namespace.store.begin();
     try owner.settle(subject, 1, null, source, null);
@@ -10245,7 +10253,7 @@ fn failProbationRun(
 ) !void {
     try runProbation(service, job, .{
         .replay = .{
-            .key = job.key.toKey(),
+            .key = job.key,
             .artifact = job.pair.artifact,
             .authorized = @splat(0),
             .runtime = "",
@@ -10264,7 +10272,7 @@ fn failProbationRun(
 fn killProbationRun(service: anytype, job: certification.Job) !void {
     try runProbation(service, job, .{
         .replay = .{
-            .key = job.key.toKey(),
+            .key = job.key,
             .artifact = job.pair.artifact,
             .authorized = @splat(0),
             .runtime = "",
@@ -10321,7 +10329,7 @@ fn expectPacedProbation(service: anytype, key: certification.Id) !void {
     for (0..jobs.len) |_| {
         if (!try service.certify()) break;
         const issued = try issuedRun(owner);
-        try std.testing.expect(!contracts.eql(key.toKey(), issued.replay.key));
+        try std.testing.expect(!contracts.eql(key, issued.replay.key));
         try awaitVerifier(service);
     } else return error.NoIdleTurn;
     try std.testing.expectEqual(@as(?certification.Job, waiting), try jobRow(owner, key));
@@ -10348,7 +10356,7 @@ test "native_certification. a probation replay that exhausts or hangs retries wi
     try std.testing.expect(try owner.work(.due));
     try VerifyHold.reached();
     const reissued = try issuedRun(owner);
-    try std.testing.expectEqual(target.key.toKey(), reissued.replay.key);
+    try std.testing.expectEqual(target.key, reissued.replay.key);
     try std.testing.expectEqual(2 * verification_testing.whole_cpu_us, reissued.cpu_us);
     try std.testing.expectEqual(@as(u64, 1), reissued.stalls);
     VerifyHold.release();
@@ -10496,7 +10504,7 @@ test "native_certification. an operationally failing probation replay waits its 
     defer VerifyHold.disarm();
     try std.testing.expect(try service.certify());
     try VerifyHold.reached();
-    try std.testing.expectEqual(later.key.toKey(), (try issuedRun(owner)).replay.key);
+    try std.testing.expectEqual(later.key, (try issuedRun(owner)).replay.key);
     VerifyHold.release();
     try awaitVerifier(service);
     try std.testing.expectEqual(null, try jobRow(owner, later.key));
@@ -10608,7 +10616,7 @@ test "native_certification. a replay killed at a lower inherited CPU limit close
     const closed = try replays.settle(a, key, pair, .{ .retry = .restricted });
     try std.testing.expect(closed == .decided);
     try std.testing.expect(closed.decided == .incomplete);
-    try std.testing.expectEqual(key, closed.decided.incomplete.key);
+    try std.testing.expectEqual(key.raw(), closed.decided.incomplete.key);
     try std.testing.expectEqual(.capture, closed.decided.incomplete.reason);
     const fresh = try replays.settle(a, key, pair, .{ .retry = .operational });
     try std.testing.expect(fresh == .retry);
@@ -10793,7 +10801,7 @@ test "native_certification. T-B7 a sliced work's transient refusal retries from 
     const scratch = arena.allocator();
     const parked = try parkWorkspaceTurn(&service, &owned);
     const held = try parkedWork(&service, scratch, parked);
-    const key = attemptKey(parked.attempt);
+    const key = parked.attempt.key;
     const owner = service.certifier.?;
     const before = try owner.pairState(parkedPair(parked));
     evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .site = .pump, .times = 2 };
@@ -10813,7 +10821,7 @@ test "native_certification. T-B7 a sliced work's transient refusal retries from 
     try std.testing.expectEqual(before.unchecked, after.unchecked);
     try std.testing.expectEqual(null, try keyedJob(owner, scratch, key));
     try namespace.barrier();
-    try std.testing.expect(!namespace.custody.contains(.{ key.issuer, key.sequence }));
+    try std.testing.expect(!namespace.custody.contains(key));
     try service.validateWorkspace(scratch, parked.task);
     const job = for (0..64) |_| {
         if (try keyedJob(owner, scratch, key)) |job| break job;
@@ -10963,7 +10971,7 @@ fn writeClientCut(owned: *Owned, end: ClientCutEnd) ![16]u8 {
     const scratch = arena.allocator();
     const parked = try parkWorkspaceTurn(&service, owned);
     const held = try parkedWork(&service, scratch, parked);
-    const key = attemptKey(parked.attempt);
+    const key = parked.attempt.key;
     const owner = service.certifier.?;
     const prior = try owner.pairState(parkedPair(parked));
     _ = try requestParkedCut(&service, scratch, parked, held, "held-cut");
@@ -11088,7 +11096,7 @@ test "native_certification. L12 a refusal under a guard reference key is recorde
     const pending = suspended.guard.?.reference_operation orelse
         return error.ReferenceNotSuspended;
     const attempt = pending.attempt orelse return error.AttemptNotRetained;
-    const key = attemptKey(attempt);
+    const key = attempt.key;
     const prior = try owner.pairState(attemptPair(attempt));
     defer evaluator.kosmos_refusals = .{};
     evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .site = .pump, .times = 1 };
@@ -11099,12 +11107,12 @@ test "native_certification. L12 a refusal under a guard reference key is recorde
     const refused = (try service.workspaceWork(a, started.task, started.work)).value;
     try std.testing.expectEqual(.publication_refused, refused.blocker.?);
     if (refused.guard) |guard| if (guard.reference_operation) |turn| if (turn.attempt) |held|
-        try std.testing.expect(!contracts.eql(attemptKey(held), key));
+        try std.testing.expect(!contracts.eql(held.key, key));
     const job = try keyedJob(owner, a, key) orelse return error.SettlementLost;
     try std.testing.expectEqual(.refusal, job.outcome);
     try std.testing.expectEqual(prior.ordinal + 1, job.ordinal);
     try namespace.barrier();
-    try std.testing.expect(!namespace.custody.contains(.{ key.issuer, key.sequence }));
+    try std.testing.expect(!namespace.custody.contains(key));
     try service.validateWorkspace(a, started.task);
 }
 
@@ -11128,10 +11136,10 @@ test "native_certification. a restored adaptive refusal transfers its reservatio
     var service = try owned.service(&ns);
     defer expectCleanup(service.close(a));
     const owner = service.certifier.?;
-    const key = attemptKey(parked.attempt);
+    const key = parked.attempt.key;
     const before = try owner.ledger(parked.task);
     try std.testing.expectEqual(key, before.outstanding);
-    try std.testing.expect(!ns.custody.contains(.{ key.issuer, key.sequence }));
+    try std.testing.expect(!ns.custody.contains(key));
     defer evaluator.kosmos_refusals = .{};
     evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .site = .pump, .times = 1 };
     try pumpWork(&service, scratch, try parkedWork(&service, scratch, parked));
@@ -11163,7 +11171,7 @@ test "native_certification. T-B7 an adaptive key's transient work refusal retrie
     const parked = try parkAdaptiveTurn(&service, &owned, scratch);
     const held = try parkedWork(&service, scratch, parked);
     const pair = attemptPair(parked.attempt);
-    const key = attemptKey(parked.attempt);
+    const key = parked.attempt.key;
     const before = try owner.pairState(pair);
     evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .site = .pump, .times = 2 };
     defer evaluator.kosmos_refusals = .{};
@@ -11179,7 +11187,7 @@ test "native_certification. T-B7 an adaptive key's transient work refusal retrie
     try std.testing.expectEqual(before.overflow, after.overflow);
     try std.testing.expectEqual(null, try keyedJob(owner, scratch, key));
     try namespace.barrier();
-    try std.testing.expect(!namespace.custody.contains(.{ key.issuer, key.sequence }));
+    try std.testing.expect(!namespace.custody.contains(key));
     const kept = try owner.selection(parked.task) orelse return error.SelectionLost;
     try std.testing.expect(contracts.eql(kept.key, key));
     try service.validateWorkspace(scratch, parked.task);
@@ -11215,8 +11223,8 @@ fn tm1WorkSlot(path: Tm1Work) !void {
         break :blk try tm1QuestionSlot(&service, scratch, task, program);
     } else try parkAdaptiveTurn(&service, &owned, scratch);
     const held = try parkedWork(&service, scratch, parked);
-    const key = attemptKey(parked.attempt);
-    try std.testing.expect(namespace.custody.contains(.{ key.issuer, key.sequence }));
+    const key = parked.attempt.key;
+    try std.testing.expect(namespace.custody.contains(key));
     if (path == .hold) {
         owner.hold = true;
         evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .site = .pump, .times = 1 };
@@ -11236,7 +11244,7 @@ fn tm1WorkSlot(path: Tm1Work) !void {
         try std.testing.expect(!namespace.store.fenced);
     } else try tm1Drop(&service, scratch, parked, held, path);
     try namespace.barrier();
-    try std.testing.expect(!namespace.custody.contains(.{ key.issuer, key.sequence }));
+    try std.testing.expect(!namespace.custody.contains(key));
     if (try owner.selection(parked.task)) |chosen|
         try std.testing.expect(!contracts.eql(chosen.key, key));
     try std.testing.expect(!contracts.eql((try owner.ledger(parked.task)).outstanding, key));
@@ -11248,7 +11256,7 @@ fn tm1WorkSlot(path: Tm1Work) !void {
         else
             .{ .task = parked.task, .work = parked.work };
         const following = try parkNextAdaptiveTurn(&service, scratch, started);
-        const fresh = attemptKey(following.attempt);
+        const fresh = following.attempt.key;
         try std.testing.expect(!contracts.eql(fresh, key));
         try std.testing.expect(contracts.eql((try owner.ledger(parked.task)).outstanding, fresh));
     }
@@ -11265,13 +11273,12 @@ fn tm1HoldAcquire(service: *OwnerService, parked: Parked) !void {
     owner.frozen = owner.now() + 1000 * slice_charge;
     const fresh = try owner.adaptive(subject, pair, estimate, owner.now()) orelse
         return error.NoAdaptiveSelection;
-    const id = certification.Id.of(fresh);
-    try std.testing.expect(!contracts.eql(id, attemptKey(parked.attempt)));
-    try std.testing.expect(contracts.eql((try owner.ledger(parked.task)).outstanding, id));
+    try std.testing.expect(!contracts.eql(fresh, parked.attempt.key));
+    try std.testing.expect(contracts.eql((try owner.ledger(parked.task)).outstanding, fresh));
     const chosen = try owner.selection(parked.task) orelse return error.SelectionLost;
     try std.testing.expect(chosen.has_work != 0);
     try std.testing.expectEqual(parked.work, chosen.work);
-    try std.testing.expect(contracts.eql(chosen.key, id));
+    try std.testing.expect(contracts.eql(chosen.key, fresh));
     const certifier = owner.certifier();
     try certifier.surrender.?(certifier.context, subject, fresh);
     try service.namespace.barrier();
@@ -11284,7 +11291,7 @@ fn tm1Drop(
     held: native.workspace.Work,
     path: Tm1Work,
 ) !void {
-    const key = attemptKey(parked.attempt);
+    const key = parked.attempt.key;
     const owner = service.certifier.?;
     const pair = attemptPair(parked.attempt);
     const before = try owner.pairState(pair);
@@ -11294,14 +11301,14 @@ fn tm1Drop(
         .times = if (path == .capacity) 2 else 1,
     };
     defer evaluator.kosmos_refusals = .{};
-    try std.testing.expectEqual(key, attemptKey(held.outer_operation.?.attempt.?));
+    try std.testing.expectEqual(key, held.outer_operation.?.attempt.?.key);
     {
         KeyEvents.start();
         defer KeyEvents.stop();
         try s6cPumpQuantum(service, scratch, held, if (path == .suspend_turn) 1 else 1048576);
         var drops: u32 = 0;
         for (KeyEvents.entries.items) |entry|
-            drops += @intFromBool(entry.event == .drop and contracts.eql(entry.key, key.toKey()));
+            drops += @intFromBool(entry.event == .drop and contracts.eql(entry.key, key));
         try std.testing.expectEqual(1, drops);
     }
     const fires: u32 = if (path == .capacity) 2 else 1;
@@ -11313,7 +11320,7 @@ fn tm1Drop(
         try std.testing.expectEqual(null, pending.attempt);
         const omission = pending.omission orelse return error.MissingOmission;
         const dropped = omission.dropped orelse return error.MissingDroppedKey;
-        try std.testing.expect(contracts.eql(certification.Id.of(dropped.key), key));
+        try std.testing.expect(contracts.eql(dropped.key, key));
         try std.testing.expect(dropped.bytes != 0);
     } else {
         if (path == .capacity) {
@@ -11372,7 +11379,7 @@ fn tm1QuestionSlot(
             const attempt = pending.attempt orelse return error.AttemptNotRetained;
             try std.testing.expect(chosen.has_work != 0);
             try std.testing.expectEqual(id, chosen.work);
-            try std.testing.expect(contracts.eql(chosen.key, attemptKey(attempt)));
+            try std.testing.expect(contracts.eql(chosen.key, attempt.key));
             return .{ .task = task, .work = id, .attempt = attempt };
         }
         try s6cPumpQuantum(service, scratch, held, 1048576);
@@ -11438,7 +11445,7 @@ fn parkNextAdaptiveTurn(
             try std.testing.expectEqual(started.work, chosen.work);
             const pending = held.outer_operation orelse return error.TurnNotParked;
             const attempt = pending.attempt orelse return error.AttemptNotRetained;
-            try std.testing.expect(contracts.eql(chosen.key, attemptKey(attempt)));
+            try std.testing.expect(contracts.eql(chosen.key, attempt.key));
             return .{ .task = started.task, .work = started.work, .attempt = attempt };
         }
         try std.testing.expect(!held.terminal());
@@ -11552,7 +11559,7 @@ test "native_certification. failed first refusal read restarts with the committe
     try std.testing.expect(contracts.eql(original.outer_operation, restored.outer_operation));
     try std.testing.expectEqual(original.execution_revision, restored.execution_revision);
     try std.testing.expectEqual(null, restored.cut);
-    const key = attemptKey(parked.attempt);
+    const key = parked.attempt.key;
     try std.testing.expectEqual(null, try jobRow(service.certifier.?, key));
     try pumpWork(&service, a, restored);
     try namespace.barrier();
@@ -11615,8 +11622,7 @@ fn failedSuspend(owned: *Owned, scratch: std.mem.Allocator) !Suspended {
     try std.testing.expect(namespace.store.fenced);
     const active = service.active orelse return error.MissingResident;
     const key = active.driver.work.slotKey() orelse return error.MissingAttempt;
-    try std.testing.expectEqual(parked.attempt.issuer, key.issuer);
-    try std.testing.expectEqual(parked.attempt.sequence, key.sequence);
+    try std.testing.expectEqual(parked.attempt.key, key);
     return .{ parked, held };
 }
 
@@ -11651,7 +11657,7 @@ fn expectCustodyHeld(
 ) !void {
     var keys = namespace.custody.keyIterator();
     while (keys.next()) |held| {
-        const key: certification.Key = .{ .issuer = held[0], .sequence = held[1] };
+        const key = held.*;
         const live = root.custodyKey();
         if (live != null and contracts.eql(live.?, key)) continue;
         if (roots.reaper().holdsKey(key)) continue;
@@ -11719,7 +11725,7 @@ test "native_certification. L1 a rebase moves a handed key with the root's drive
     if (origin) |held| try held.bind(owner);
     try owner.settleIn(settling.subject, settling.revision, settlement, settling.image);
     try namespace.commit("certification.refusal");
-    const job = try queuedJob(owner, .of(key)) orelse return error.MissingRefusalJob;
+    const job = try queuedJob(owner, key) orelse return error.MissingRefusalJob;
     try std.testing.expectEqual(.refusal, job.outcome);
     try std.testing.expectEqual(.probation, job.obligation);
 }
@@ -11810,8 +11816,7 @@ fn suspendDropped(site: evaluator.RefusalSite, times: u32) !void {
     try std.testing.expectEqual(null, pending.attempt);
     const omission = pending.omission orelse return error.LostOmission;
     const dropped = omission.dropped orelse return error.LostDroppedKey;
-    try std.testing.expectEqual(parked.attempt.issuer, dropped.key.issuer);
-    try std.testing.expectEqual(parked.attempt.sequence, dropped.key.sequence);
+    try std.testing.expectEqual(parked.attempt.key, dropped.key);
     try service.validateWorkspace(scratch, parked.task);
     evaluator.kosmos_refusals = .{};
     if (site == .runtime) {
@@ -11840,12 +11845,12 @@ test "native_certification. L1 a parked work's slot key has one holder at each b
     defer arena.deinit();
     const scratch = arena.allocator();
     const parked = try parkWorkspaceTurn(&service, &owned);
-    const key = attemptKey(parked.attempt);
+    const key = parked.attempt.key;
     try workspace_support.expectKeyLinearity(&service, scratch);
-    try std.testing.expect(!namespace.custody.contains(.{ key.issuer, key.sequence }));
+    try std.testing.expect(!namespace.custody.contains(key));
     var named: usize = 0;
     for (try workspace_support.committedSlotKeys(&service, scratch)) |slot|
-        named += @intFromBool(slot.issuer == key.issuer and slot.sequence == key.sequence);
+        named += @intFromBool(contracts.eql(slot, key));
     try std.testing.expectEqual(1, named);
     evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .site = .pump, .times = 2 };
     defer evaluator.kosmos_refusals = .{};
@@ -12265,7 +12270,7 @@ fn s6cAdaptiveTransition(store: *Store, transition: []const u8) anyerror!void {
         try std.testing.expectEqual(@intFromBool(held.work != null), chosen.has_work);
         if (held.work) |id| try std.testing.expectEqual(id, chosen.work);
         held.selected += 1;
-        fair.s6c_step_b.key = .{ chosen.key.issuer, chosen.key.sequence };
+        fair.s6c_step_b.key = chosen.key;
         cell.inject();
         return;
     }
@@ -12614,10 +12619,8 @@ fn seedExposureWindow(
     };
     var window: certification.ExposureWindow = .{ .fixed = .{} };
     try window.track(job.key, job.revision);
-    const second: certification.Id = .{
-        .issuer = job.key.issuer,
-        .sequence = job.key.sequence + 10,
-    };
+    var second = job.key;
+    second.sequence += 10;
     try window.track(second, job.revision + 1);
     try namespace.store.begin();
     try namespace.store.putCertification(
@@ -13270,7 +13273,7 @@ fn publishAfterCopy(mode: ForkOrigin, agree: bool) !void {
     try std.testing.expectEqual(count, prior.unchecked);
     try expectShared(owner, zero, pair, common);
     const key = try selectStepsAt(&held.namespace, &held.service, zero, slice_charge, 8);
-    const job = (try queuedJob(owner, .{ .issuer = key.issuer, .sequence = key.sequence })).?;
+    const job = (try queuedJob(owner, key)).?;
     try held.namespace.store.begin();
     defer held.namespace.store.rollback();
     const pending = (try owner.exposure(zero, pair)).?;
@@ -13429,7 +13432,7 @@ fn holdCancellation(service: *OwnerService, a: std.mem.Allocator) !native.worksp
 }
 
 fn trackComparison(verdict: certification.Verdict) certification.Verdict {
-    return keepComparedKey(countComparison(verdict));
+    return keepComparedVerdict(countComparison(verdict));
 }
 
 fn abandonedStage(failure: native.kosmos.Error) !void {
@@ -13486,7 +13489,7 @@ fn abandonedStage(failure: native.kosmos.Error) !void {
     try certification.request_stage.requireParked(a, &namespace.store, held.task);
     try service.validateWorkspace(a, held.task);
     hold_comparisons = 0;
-    compared_key = null;
+    observeComparison(service.certifier.?);
     service.certifier.?.probe.verdict = trackComparison;
     try pumpWork(&service, a, queued);
     try std.testing.expect(!contracts.eql(previous, compared_key.?));
@@ -13638,14 +13641,13 @@ fn reserveAlias(holder: AliasHolder) !void {
     const estimate = std.time.ns_per_ms;
     try std.testing.expectEqual(null, try owner.adaptive(subject, pair, estimate, owner.now()));
     const chosen = (try reselect(owner, subject, pair, estimate)) orelse return error.NoSelection;
-    const key = certification.Id.of(chosen);
     const certifier = owner.certifier();
     if (holder != .resident) certifier.release.?(certifier.context, chosen);
     const store = &namespace.store;
     try store.begin();
     defer store.rollback();
     if (holder == .related or holder == .unrelated)
-        return arrivingSelection(owner, subject, key, holder == .related);
+        return arrivingSelection(owner, subject, chosen, holder == .related);
     if (holder == .marker) {
         const id = subject.task ++ subject.work.? ++ [1]u8{2};
         try store.putCertification(@backingInt(certification.Kind.request_stage), &id, &.{});
@@ -13654,7 +13656,7 @@ fn reserveAlias(holder: AliasHolder) !void {
             return error.SelectionStranded;
         try std.testing.expect(!contracts.eql(chosen, next));
         try std.testing.expectEqual(
-            certification.Id.of(next),
+            next,
             (try owner.ledger(subject.task)).outstanding,
         );
         return;
@@ -13664,11 +13666,11 @@ fn reserveAlias(holder: AliasHolder) !void {
     if (holder == .resident) {
         try owner.settlePublication(.of(subject, .boot), 1, null, source, null);
     } else try owner.settle(subject, 1, null, source, null);
-    try std.testing.expectEqual(key, (try owner.ledger(subject.task)).outstanding);
+    try std.testing.expectEqual(chosen, (try owner.ledger(subject.task)).outstanding);
     try std.testing.expectEqual(estimate, (try owner.ledger(subject.task)).reserved);
-    try std.testing.expectEqual(key, (try owner.selection(subject.task)).?.key);
+    try std.testing.expectEqual(chosen, (try owner.selection(subject.task)).?.key);
     try owner.retireAttempt(subject, chosen);
-    try std.testing.expectEqual(key, (try owner.selection(subject.task)).?.key);
+    try std.testing.expectEqual(chosen, (try owner.selection(subject.task)).?.key);
     if (holder == .resident) {
         certifier.release.?(certifier.context, chosen);
     } else {
@@ -13694,7 +13696,7 @@ fn arrivingSelection(
     const store = &owner.namespace.store;
     const task = subject.task;
     const work = subject.work.?;
-    try retainAlias(owner, subject, key.toKey(), any_pair);
+    try retainAlias(owner, subject, key, any_pair);
     const T = native.testing.state.ControllerResidual;
     const raw = (try store.recordBytes(owner.allocator, "controller_residual", work, task)).?;
     defer owner.allocator.free(raw);
@@ -13902,11 +13904,11 @@ const CloseAllocators = struct {
             try std.testing.expect(!namespace.store.fenced);
             const chosen = try owner.selection(started.task) orelse return error.MissingSelection;
             try std.testing.expectEqual(started.work, chosen.work);
-            const key = chosen.key.toKey();
+            const key = chosen.key;
             const active = service.active orelse return error.MissingResident;
             try std.testing.expect(active.turn == null and active.root_control == null);
             try std.testing.expectEqual(key, active.driver.work.custodyKey().?);
-            try std.testing.expect(namespace.custody.contains(.{ key.issuer, key.sequence }));
+            try std.testing.expect(namespace.custody.contains(key));
             try std.testing.expectEqual(0, namespace.refusals.count);
             return key;
         }
@@ -13996,7 +13998,7 @@ fn closeAfterSelection(supplied: bool, retain_job: bool, failure: CloseFailure) 
     try std.testing.expectEqual(0, namespace.fences.borrowers.count());
     try std.testing.expectEqual(0, namespace.refusals.count);
     try std.testing.expect(namespace.refusals.owners == null);
-    try std.testing.expect(!namespace.custody.contains(.{ key.issuer, key.sequence }));
+    try std.testing.expect(!namespace.custody.contains(key));
     try std.testing.expectEqual(failure != .none, namespace.store.fenced);
 }
 
@@ -14314,10 +14316,8 @@ fn keyedBoot(agree: bool, release_first: bool, inspect: bool, history: KeyedBoot
     const pair = first.pair.toPair();
     const source = service.roots.source();
     const boot: certification.Subject = .{ .task = task, .work = @splat(2) };
-    const key: certification.Key = .{
-        .issuer = first.key.issuer,
-        .sequence = first.key.sequence + 1,
-    };
+    const key = try owner.lease();
+    try std.testing.expectEqual(first.key.origin, key.origin);
     const record = try armedRecord(held.fixture.arena.allocator(), owner, source, key);
     try store.begin();
     defer store.rollback();
@@ -14326,7 +14326,7 @@ fn keyedBoot(agree: bool, release_first: bool, inspect: bool, history: KeyedBoot
         .pair = pair,
         .attempt = .{ .key = key, .pair = pair, .record = record },
     }, source, null);
-    const pending = (try queuedJob(owner, .of(key))).?;
+    const pending = (try queuedJob(owner, key)).?;
     try owner.activateController(task, @splat(5), boot.work.?);
     try successionWithWork(owner, task, 2, .activated, 1, null, null, null);
     try rootAt(owner, task, 1, 4);
